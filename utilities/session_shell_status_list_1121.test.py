@@ -298,7 +298,7 @@ class ListLogicTest(unittest.TestCase):
         self.assertEqual(first[run + 4], '  all 5 ▸')
         self.assertFalse([line for line in first if 'RUN_FOUR' in line or 'DONE_ONE' in line or 'LATER_ONE' in line])
         self.assertEqual([line for line in first if line.lstrip().startswith('▸')], ['  ▸ 최근에 끝난 것 2', '  ▸ 나중에 할 것 1'])
-        self.assertEqual(first[-1], '  full document ›')
+        self.assertEqual(first[-1], '  full document')
         self.assertEqual(out['tinted'], [at + 1])
         self.assertEqual(out['first_sel'].split(':')[0], 'i')
         # Everything that can be chosen, in order, and the ends stay.
@@ -415,7 +415,7 @@ const make=()=>{
 const settle=()=>new Promise(r=>setTimeout(r,15));
 const text=rows=>rows.map(row=>row.map(p=>p.text).join(''));
 const LIST=(extra={})=>({ok:true,kind:'status',title:'STATUS x',styles:[{}],rows:[],part:'list',has_doc:true,
-  list:[{rows:[[['  ',0,2],['full document ›',0,15]]],key:'full'}],...extra});
+  list:[{rows:[[['  ',0,2],['full document',0,15]]],key:'full'}],...extra});
 const HAND=tag=>({ok:true,kind:'status',title:'STATUS x',styles:[{}],rows:[[['HAND '+tag,0,6]]],part:'list',has_doc:true});
 const DOC=tag=>({ok:true,kind:'status',title:'STATUS x',styles:[{}],rows:[[['DOC '+tag,0,5]]],part:'doc',has_doc:true});
 const FLEET=tag=>({ok:true,kind:'status',styles:[{}],rows:[[['FLEET '+tag,0,7]]],part:'fleet'});
@@ -728,7 +728,7 @@ const frame=s=>box(s)?box(s).rows:[];
   const v0=count('vm'),r0=count('read-start');
   // The first screen: the document only, under a second, and nothing asked of Fleet.
   const began=Date.now();await opened();
-  let r=await until(shows('full document ›'),'the list screen');
+  let r=await until(shows('full document'),'the list screen');
   checks.first_ms=Date.now()-began;checks.first_vm=count('vm')-v0;
   checks.first_rows=rowsOf(r.s);checks.first_chosen=chosen(r.s);checks.title=frame(r.s)[0];checks.keys=frame(r.s).slice(-3,-1).join(' ');
   checks.whole_doc_on_first=shows('갱신 2026')(r.s);
@@ -759,8 +759,8 @@ const frame=s=>box(s)?box(s).rows:[];
   await key('\r');await until(s=>!shows('DONE_ONE')(s),'the group folded');
   // ←→ are still the sections: → leaves the status popup, ← comes back to a fresh list.
   await key('\x1b[C',350);r=await screen();checks.right_title=frame(r)[0]||'';
-  checks.right_not_list=!shows('full document ›')(r);
-  await key('\x1b[D',350);r=await until(shows('full document ›'),'back at the status popup by ←');checks.left_chosen=chosen(r.s);
+  checks.right_not_list=!shows('full document')(r);
+  await key('\x1b[D',350);r=await until(shows('full document'),'back at the status popup by ←');checks.left_chosen=chosen(r.s);
   // A press on a folded heading opens it (the wheel and PgUp/PgDn are the popup's own).
   const spot=await at('나중에 할 것');await press(spot.x,spot.y,300);r=await until(shows('LATER_ONE'),'the press opened the group');checks.press_open=shows('▾ 나중에 할 것')(r.s);
   const again=await at('▾ 나중에 할 것');await press(again.x,again.y,300);await until(s=>!shows('LATER_ONE')(s),'the press folded the group');   // (the popup is centred: it moved as it grew)
@@ -768,19 +768,19 @@ const frame=s=>box(s)?box(s).rows:[];
   const vBefore=count('vm');
   await key('\x1b[B',150);await key('\x1b[B',150);await key('\x1b[B',150);checks.at_full=chosen(await screen());
   await key('\r',300);r=await until(shows('갱신 2026-11-21 11:02'),'the document read whole');
-  checks.full_has_table_word=shows('LISTONE')(r.s);checks.full_list_gone=!shows('full document ›')(r.s);
+  checks.full_has_table_word=shows('LISTONE')(r.s);checks.full_list_gone=!shows('full document')(r.s);
   checks.full_keys=frame(r.s).slice(-3,-1).join(' ');
   r=await until(shows('FLEET_STATUS_LINE'),'Fleet\'s line in the full document',15000);checks.fleet_in_full=count('vm')-vBefore;
   checks.full_guide_rows=frame(r.s).filter(l=>/section|PgUp|Ctrl\+\]/.test(l)).length;checks.full_esc_words=(frame(r.s).join(' ').match(/Esc/g)||[]).length;
   checks.full_whole=shows('LISTONE')(r.s);
-  await key('\x1b',400);r=await screen();checks.esc_back=shows('full document ›')(r)&&!!box(r);checks.esc_back_chosen=chosen(r);
+  await key('\x1b',400);r=await screen();checks.esc_back=shows('full document')(r)&&!!box(r);checks.esc_back_chosen=chosen(r);
   // (again: what the popup has of the document and of Fleet is shown at once and asked for no more)
   const vReuse=count('vm');await key('\r',300);r=await until(shows('갱신 2026-11-21 11:02'),'the document again');
   checks.reuse_fleet_line=shows('FLEET_STATUS_LINE')(r.s);await sleep(600);checks.reuse_vm=count('vm')-vReuse;
-  await key('\r',300);r=await until(shows('full document ›'),'Enter went back');checks.enter_back=!!box(r.s);
+  await key('\r',300);r=await until(shows('full document'),'Enter went back');checks.enter_back=!!box(r.s);
   await key('\x1b',400);await until(s=>!box(s),'Esc closed it');checks.esc_closed=true;
   // A document that changes under an open popup: the chosen line stays on its words; a group stays open by its name; a line gone falls to the top.
-  await opened();await until(shows('full document ›'),'the list again');const vList=count('vm');
+  await opened();await until(shows('full document'),'the list again');const vList=count('vm');
   await key('\x1b[B',150);checks.before_edit=chosen(await screen());           // RUN_TWO
   await key('\x1b[B',150);await key('\x1b[B',150);await key('\x1b[B',150); // → the folded `최근에 끝난 것`
   await key('\r',200);await until(shows('DONE_ONE'),'the group opened before the change');
@@ -799,8 +799,8 @@ const frame=s=>box(s)?box(s).rows:[];
   edit('- RUN_ONE_EDITED ','- RUN_ONE_AGAIN ');
   r=await until(shows('RUN_ONE_AGAIN'),'the changed document read whole',15000);
   for(let i=0;i<60&&count('vm')===vFull;i++)await sleep(100);
-  checks.refleet_on_full=count('vm')-vFull;checks.refleet_line=shows('FLEET_STATUS_LINE')((await screen()));checks.full_still=!shows('full document ›')(r.s);
-  await key('\x1b',400);r=await until(shows('full document ›'),'back at the list after the change');checks.after_change_list=shows('RUN_ONE_AGAIN')(r.s);
+  checks.refleet_on_full=count('vm')-vFull;checks.refleet_line=shows('FLEET_STATUS_LINE')((await screen()));checks.full_still=!shows('full document')(r.s);
+  await key('\x1b',400);r=await until(shows('full document'),'back at the list after the change');checks.after_change_list=shows('RUN_ONE_AGAIN')(r.s);
   await close();
   fs.writeFileSync(cfg.result,JSON.stringify({checks}));
 }catch(error){console.error(error.stack);process.exitCode=1;}
@@ -817,7 +817,7 @@ const rowsOf=s=>{const b=box(s);return b?b.rows.slice(1,-1).map(l=>l.replace(/^�
   await opened();
   let r=await until(popupHas('HANDDOC_ONE'),'the hand-written page');
   r=await until(popupHas('FLEET_STATUS_LINE'),'Fleet\'s lines above it',15000);
-  checks.rows=rowsOf(r.s);checks.no_list=!popupHas('full document ›')(r.s);
+  checks.rows=rowsOf(r.s);checks.no_list=!popupHas('full document')(r.s);
   await key('\x1b[B');await key('\r');checks.after_keys=rowsOf(await screen());
   await key('\x1b',400);await until(s=>!box(s),'Esc closed it at once');checks.esc_closed=true;
   fs.writeFileSync(cfg.result,JSON.stringify({checks}));
@@ -954,7 +954,7 @@ class PtyTest(unittest.TestCase):
         self.assertTrue(c['left_chosen'] and c['left_chosen'][0].startswith('▶ RUN_ONE 일 하나입니다'), c)        # a fresh list
         self.assertTrue(c['press_open'], c)
         # `full document ›` is the screen the popup always had; Fleet is asked for only then; Esc and Enter go back, Esc again closes.
-        self.assertIn('full document ›', c['at_full'][0])
+        self.assertIn('full document', c['at_full'][0])
         self.assertTrue(c['full_has_table_word'] and c['full_list_gone'], c)
         self.assertEqual((c['full_guide_rows'], c['full_esc_words']), (1, 1), c)          # one row of keys, which say Esc once
         self.assertNotIn('back to the list', c['full_keys'])
@@ -963,7 +963,7 @@ class PtyTest(unittest.TestCase):
         self.assertEqual(c['reuse_vm'], 0, c)                                             # and not asked for again
         self.assertEqual(c['fleet_in_full'], 1, c)
         self.assertTrue(c['esc_back'], c)
-        self.assertIn('full document ›', c['esc_back_chosen'][0])                          # on the line it left
+        self.assertIn('full document', c['esc_back_chosen'][0])                          # on the line it left
         self.assertTrue(c['enter_back'] and c['esc_closed'], c)
         # A document that changes under the popup.
         self.assertTrue(c['before_edit'][0].startswith('▶ RUN_TWO'), c)

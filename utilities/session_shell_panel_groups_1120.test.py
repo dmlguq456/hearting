@@ -75,19 +75,19 @@ for(const status of [undefined,doc(),doc(GROUPS),doc([]),{word:'STATUS',has_doc:
     const v=draw({status,side,width:side?44:100,height:side?60:14,peers:true,tab:'records'}),ls=lines(v);
     assert(!ls.some(l=>/╭─ STATUS|하는 중|기다리는 것|⠋ 시험용 작업 가/.test(l)),JSON.stringify(status)+'\n'+ls.join('\n'));
     const presses=v.hits.filter(h=>h.action==='popup:STATUS');
-    if(status&&status.word){assert.equal(presses.length,1,JSON.stringify(status));assert(side?/^STATUS +›$/.test(inside(v)[presses[0].row]):/STATUS › │$/.test(ls[1]),ls.join('\n'));}
+    if(status&&status.word){assert.equal(presses.length,1,JSON.stringify(status));assert(side?/^\s*STATUS(?: \+\d+)? *$/.test(inside(v)[presses[0].row]):/STATUS(?: \+\d+)? +│$/.test(ls[1]),ls.join('\n'));}
     else assert.equal(presses.length,0,JSON.stringify(status));
   }
 }
 // 11-26 (panel B): the REPO row is one row, `REPO   hearting (branch ✓)  wt 12`, with no button.
 {const ls=lines(draw({status:doc(GROUPS),height:60,tab:'records'}));assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(ls[1]),ls[1]);assert(!draw({status:doc(GROUPS),height:60,tab:'records'}).hits.some(h=>h.row===1));}
 // The head's word: the section head's title role with a document, plain dim without one; `›` dim in both.
-{const row=v=>{const at=inside(v).findIndex(l=>/^STATUS/.test(l));return v.rows[at];};
+{const row=v=>{const at=inside(v).findIndex(l=>/^\s*STATUS/.test(l));return v.rows[at];};
  const a=draw({status:doc(GROUPS),height:60,tab:'records'}),b=draw({status:{word:'STATUS',has_doc:false},height:60,tab:'records'});
- const wa=row(a).find(p=>p.text==='STATUS'),wb=row(b).find(p=>p.text==='STATUS');
- assert.equal(wa.role,'title');assert.equal(wb.role,undefined);assert.equal(wb.dim,true);assert.equal(row(a).findLast(p=>p.text==='›').dim,true);}
+ const wa=row(a).find(p=>p.role==='button'),wb=row(b).find(p=>p.role==='button');
+ assert(wa&&wa.text.includes('STATUS')&&wa.dim!==true);assert(wb&&wb.dim===true&&wb.background!==undefined);assert(!row(a).some(p=>p.text==='›')&&!row(b).some(p=>p.text==='›'));}
 // With a document and without one the drawing is the same letter for letter, rows and presses, and the cells differ in the head word's look only (side and bottom panels).
-const strip=v=>JSON.stringify(v.rows.map(r=>r.map(p=>p.text==='STATUS'?{text:p.text}:p)));
+const strip=v=>JSON.stringify(v.rows.map(r=>r.map(p=>p.role==='button'?{text:String(p.text).trim()}:p.text==='STATUS'?{text:p.text}:p)));
 let n=0;
 for(const [side,widths,heights] of [[true,[59,44,36,32],[60,34,24,16]],[false,[100,80,60],[14,8,6]]])
   for(const width of widths)for(const height of heights)for(const question of [false,true])for(const routes of [0,2])for(const peers of [false,true]){
@@ -104,14 +104,14 @@ for(const side of [true,false]){const o={side,width:side?44:100,height:side?40:1
         self.node(r"""
 const v=draw({status:doc(),question:true,peers:true,height:70,tab:'records'}),ls=inside(v),all=lines(v);
 // 12-01 (the tabs): the STATUS head is the records tab's (no longer under REPO). 11-26 (panel B): the REPO group: its one row (repo, git words in parentheses, wt), no GIT row, then PEERS, then the SESSION rule (no word).
-const g=headAt(ls,/^ GIT /),pe=headAt(ls,/^ PEERS /),st=headAt(ls,/^STATUS +›$/),se=headAt(ls,/^─+$/),mo=headAt(ls,/^ MODEL /);
+const g=headAt(ls,/^ GIT /),pe=headAt(ls,/^ PEERS /),st=headAt(ls,/^\s*STATUS(?: \d+)? *$/),se=headAt(ls,/^─+$/),mo=headAt(ls,/^ MODEL /);
 assert(/^│  REPO   hearting \(branch ✓\)  wt 12 +│$/.test(all[1]),all[1]);
 assert(g<0&&!ls.some(l=>/SESSION/.test(l)),ls.join('\n'));
 assert(pe===2&&se===3&&mo===se+1,ls.join('\n'));   // (index 0 is the frame's top line, 1 the REPO row)
 // The SESSION group: MODEL (11-27: the context reading at its right end, no CTX row), TITLE, NOW, the tab row, QUESTIONS, then the tab's own: the route box (work), MESSAGES (requests), STATUS and MEM (records).
 const head=[/^ MODEL .* 41%$/,/^ TITLE /,/^ NOW /,/^ 작업( \d+)? │ 소통 │ 기록/,/^╭─ 1 QUESTIONS/];   // (12-02: `작업 2`, its routes)
 const ordered=(x,tail)=>{const o=[...head,...tail].map(re=>headAt(x,re));return o.every((y,k)=>y>se&&(!k||y>o[k-1]))?'':o+'\n'+x.join('\n');};
-assert.equal(ordered(ls,[/^STATUS +›$/,/^MEM +›$/]),'');
+assert.equal(ordered(ls,[/^\s*STATUS(?: \d+)? *$/,/^MEM\b/]),'');
 assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'work'})),[/^╭─ 2 DISPATCH/]),'');   // (12-02, the work tab's boxes: the routes stand in a box per zone; the model gives no zone, so `dispatch`)
 assert.equal(ordered(inside(draw({status:doc(),question:true,peers:true,height:70,tab:'requests'})),[/^MESSAGES/]),'');
 assert(headAt(ls,/^ CTX /)<0&&headAt(ls,/^ TITLE /)===mo+1);
@@ -124,13 +124,13 @@ const repoLabel=v.rows[1].find(p=>p.text.trim()==='REPO');assert(repoLabel&&repo
 // The bottom layout has no group heads (its first row carries the repository and the session together): first row with the buttons, GIT, PEERS, the title and NOW row, the route box.
 {const w=draw({status:doc(GROUPS),side:false,width:100,height:20,peers:true}),ws=lines(w);
  const at=re=>ws.findIndex(l=>re.test(l));
- const [r0,gi,pe2,ti,ro]=[/^│ hearting .* STATUS › │$/,/^│ branch /,/^│ PEERS /,/^│ 시험용 세션 │ NOW/,/^│ ╭─ route /].map(at);
+ const [r0,gi,pe2,ti,ro]=[/^│ hearting .*STATUS(?: \+\d+)? +│$/,/^│ branch /,/^│ PEERS /,/^│ 시험용 세션 │ NOW/,/^│ ╭─ route /].map(at);
  assert(r0===1&&gi===2&&pe2===3&&ti===4&&ro===5,ws.join('\n'));
  assert(!ws.some(l=>/^│ (REPO|SESSION)/.test(l)),ws.join('\n'));
  assert.deepEqual(w.hits.filter(h=>h.action==='popup:STATUS').map(h=>h.row),[1]);}
 // 12-01 (the tabs): REPO (one row), PEERS, the SESSION rule, then MODEL; the STATUS head (no document: dim) is the records tab's, under QUESTIONS.
 {const ls=lines(draw({status:{word:'STATUS',has_doc:false},height:40,peers:true,tab:'records'}));
- assert(/^│  REPO /.test(ls[1])&&/^│  PEERS /.test(ls[2])&&/^│ ─+ │$/.test(ls[3])&&/^│  MODEL /.test(ls[4])&&ls.some(l=>/^│ STATUS +› │$/.test(l))&&!ls.some(l=>/ GIT /.test(l)),ls.join('\n'));}
+ assert(/^│  REPO /.test(ls[1])&&/^│  PEERS /.test(ls[2])&&/^│ ─+ │$/.test(ls[3])&&/^│  MODEL /.test(ls[4])&&ls.some(l=>/^│ +STATUS(?: \d+)? +│$/.test(l))&&!ls.some(l=>/ GIT /.test(l)),ls.join('\n'));}
 """)
 
     def test_a_narrow_panel_and_the_session_head_that_folds(self):
@@ -185,7 +185,7 @@ assert(table.every((r,i)=>!i||(r.msg<=table[i-1].msg&&r.mem<=table[i-1].mem)),'a
 const sm=inside(draw({status:doc(),height:26,width:40,tab:'requests'})),sr=inside(draw({status:doc(),height:26,width:40,tab:'records'}));
 assert(sm.some(l=>/^ [←→] \[7\d\] 시험용 메시지/.test(l))&&sr.some(l=>/^ ◆ \dm (decision )?시험용 기억/.test(l)),sm.join('\n')+'\n'+sr.join('\n'));
 const few=inside(draw({status:doc(),height:13,width:40,question:true,tab:'requests'}));
-assert(sm.some(l=>/^MESSAGES +›$/.test(l))&&few.some(l=>/^MESSAGES \+\d+ +›$/.test(l)),sm.join('\n')+'\n'+few.join('\n'));
+assert(sm.some(l=>/^MESSAGES *$/.test(l))&&few.some(l=>/^MESSAGES \+\d+ *$/.test(l)),sm.join('\n')+'\n'+few.join('\n'));
 """)
 
     def test_the_mem_popup_reads_each_record_whole_from_what_the_panel_holds(self):
@@ -211,13 +211,13 @@ assert(!view.memoryBody({model:{styles,memory_items:[{text:'a\u001b[31mb',body:'
 // 100 x 12, three routes, five messages: the `messages` head and one message, the route box with its rows hidden counted, whatever the status value is.
 for(const status of [undefined,{word:'STATUS',has_doc:false},doc([]),doc(GROUPS)]){
   const ws=lines(draw({status,side:false,width:100,height:12,routes:3,messages:5}));
-  assert(ws.some(l=>/^│ messages \+4 ─+ › │$/.test(l))&&ws.some(l=>/^│ ← \[75\] /.test(l)),JSON.stringify(status)+'\n'+ws.join('\n'));
+  assert(ws.some(l=>/^│ messages \+4 ─+ +│$/.test(l))&&ws.some(l=>/^│ ← \[75\] /.test(l)),JSON.stringify(status)+'\n'+ws.join('\n'));
   assert(ws.some(l=>/^│ ╭─ route 3 /.test(l))&&ws.some(l=>/↓ 2 more ─╯ │$/.test(l)),ws.join('\n'));}
 // Short of rows the route box (the job that runs now) stays and the button stays on the first row: 100 x 8..14, one route.
 for(let h=8;h<=14;h++){
   const v=draw({status:doc(GROUPS),side:false,width:100,height:h,routes:1}),ws=lines(v);
   assert(ws.length===h&&ws.every(l=>cells(l)===100),h+'\n'+ws.join('\n'));
-  assert(ws.some(l=>/^│ ╭─ route /.test(l))&&/STATUS › │$/.test(ws[1])&&v.hits.some(x=>x.row===1&&x.action==='popup:STATUS'),h+'\n'+ws.join('\n'));}
+  assert(ws.some(l=>/^│ ╭─ route /.test(l))&&/STATUS(?: \+\d+)? +│$/.test(ws[1])&&v.hits.some(x=>x.row===1&&x.action==='popup:STATUS'),h+'\n'+ws.join('\n'));}
 """)
 
 

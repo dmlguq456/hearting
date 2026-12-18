@@ -198,7 +198,7 @@ for(const width of [50,44,30]){
   // (11-26, panel B: a row is state first, then the kind's word, the date, the title; the head `+N` the items not shown.)
   assert(lines.some(l=>/· —       TASK —     Sa/.test(l))&&lines.some(l=>/· —       FIX  —     Sa/.test(l)),lines.join('\n'));
   if(width>=44)assert(lines.some(l=>/TASK —     Sample one/.test(l)),lines.join('\n'));
-  assert(lines.some(l=>/^│ BACKLOG \+4 +› │$/.test(l)),lines.join('\n'));
+  assert(lines.some(l=>/^│ +BACKLOG \+4 +│$/.test(l)),lines.join('\n'));
 }
 """
         result = subprocess.run([NODE, "-e", script, str(SHELL)], capture_output=True, text=True, timeout=120)

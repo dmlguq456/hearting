@@ -71,7 +71,7 @@ class MemRowsTest(unittest.TestCase):
 // 12-01: MEM is the records tab's section (MESSAGES the requests tab's).
 const v=draw({tab:'records'}),m=mem(v);
 assert(m,lines(v).join('\n'));
-assert.match(m.head,/^│ MEM +› │$/,'the head ends in `›` now: a press opens the popup (11-22: no rule, one cell in for its records)');
+assert.match(m.head,/^│ MEM +│$/,'the head carries no arrow (12-18): a press opens the popup (11-22: no rule, one cell in for its records)');
 // A record on up to two rows, the newest first, the mark, the age and the kind, then the headline; its second row goes on with it (`…` where
 // it still goes on); a headline that fits takes one row.
 assert.equal(m.firsts.length,5,m.rows.join('\n'));

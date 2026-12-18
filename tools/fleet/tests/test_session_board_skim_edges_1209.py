@@ -216,8 +216,8 @@ class Keys(Folder):
                               input=json.dumps({"before": before, "after": after, "sel": second}))
         self.assertEqual(done.returncode, 0, done.stderr)
         out = json.loads(done.stdout)
-        self.assertEqual(out["before"], ["  · 다른 것", "  · 확인 ›", "▶ · 확인 ›"])
-        self.assertEqual(out["after"], ["  · 다른 것", "▶ · 확인 ›"])
+        self.assertEqual(out["before"], ["  · 다른 것", "  · 확인", "▶ · 확인"])
+        self.assertEqual(out["after"], ["  · 다른 것", "▶ · 확인"])
         self.assertEqual(out["sel"], second)
 
 
@@ -234,7 +234,7 @@ const c={statusList,cellWidth:t=>[...String(t)].reduce((n,ch)=>n+(ch.codePointAt
   statusEntries:r=>statusList.entriesOf(r),pending:[],readAction(extra){return new Promise(done=>c.pending.push({extra,done}));}};
 vm.createContext(c);vm.runInContext('let table=null,tableAsking=false,tableAgain=false;'+body+';this.set=t=>{table=t};',c);
 const answer=(part,value)=>{const at=c.pending.findIndex(p=>p.extra.part===part);assert(at>=0,part);c.pending.splice(at,1)[0].done(value);};
-const items=rows=>rows.map(r=>r.map(p=>p.text).join('').replace(/\s+›$/,' ›').trimEnd()).filter(r=>/^(▶ |  )· /.test(r));
+const items=rows=>rows.map(r=>r.map(p=>p.text).join('').replace(/\s+›$/,'').trimEnd()).filter(r=>/^(▶ |  )· /.test(r));
 const settle=()=>new Promise(done=>setTimeout(done,10));
 (async()=>{
   // The popup opened on an item (a press on the records tab's row: `popup:BOARD:<key>`), then read again after a line above it went.

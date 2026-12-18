@@ -922,6 +922,62 @@ function sections(){
   return SECTIONS.filter(name=>has[name]||name===current);
 }
 function label(name,fallback){return panelModel.labels?.[name]||fallback;}
+// 12-18: the finished results the panel holds (past the counted current routes), newest first --
+// the rows the ROUTE box folds into its `+N` button and the RESULTS popup lists whole.
+function finishedResults(panel=panelModel){
+  const routes=Array.isArray(panel.routes)?panel.routes:[];
+  const counted=routes.slice(0,Math.max(0,panel.route_count??routes.length));
+  return routes.slice(counted.length)
+    .filter(r=>r&&typeof r==='object'&&r.state==='done'&&r.outcome&&typeof r.id==='string'&&r.id)
+    .sort((a,b)=>((b.result_at||0)-(a.result_at||0)));
+}
+// 12-18: close finished results by id (the panel row's ✕, a popup row's ✕, `x`/`a` there): they
+// leave the panel at once and are written to the closed-results record through the backend; the
+// next projection reads the record, and the reload after the write settles it for good.
+function resultsDismiss(ids){
+  const wanted=new Set((Array.isArray(ids)?ids:[ids]).filter(id=>typeof id==='string'&&id));
+  if(!wanted.size)return;
+  const closing=finishedResults().filter(r=>wanted.has(r.id));
+  if(!closing.length)return;
+  panelModel={...panelModel,routes:(panelModel.routes||[]).filter(r=>!(r&&wanted.has(r.id)))};
+  if(table&&table.kind==='RESULTS'){
+    const left=finishedResults().length;
+    if(Number.isInteger(table.sel))table.sel=Math.max(0,Math.min(table.sel,Math.max(0,left-1)));
+  }
+  queueDisplay();
+  source('dismiss-results',{results:closing.map(r=>({id:r.id,result_at:Number.isFinite(r.result_at)?r.result_at:null,passed:r.passed===true||r.outcome_key==='lvl_g'}))})
+    .then(()=>queueProjection());
+}
+function resultsCloseSel(t){
+  const ids=t.resultIds||finishedResults().map(r=>r.id),id=ids[Math.max(0,Math.min(t.sel||0,ids.length-1))];
+  if(id)resultsDismiss([id]);
+}
+function resultsCloseAll(t){resultsDismiss(finishedResults().map(r=>r.id));}
+function resultsMove(t,delta){
+  const ids=t.resultIds||finishedResults().map(r=>r.id);
+  if(!ids.length)return;
+  t.sel=Math.max(0,Math.min(ids.length-1,(Number.isInteger(t.sel)?t.sel:0)+delta));
+  const space=Math.max(1,t.space||8);
+  if(t.sel<t.scroll)t.scroll=t.sel;
+  else if(t.sel>=t.scroll+space)t.scroll=t.sel-space+1;
+  queueDisplay();
+}
+// The RESULTS popup's rows: `resultsBody`'s, the row stood on tinted, each row's ✕ its press.
+function resultsRows(t,inner){
+  const rows=panelView.resultsBody({model:panelModel,columns:inner,cellWidth,configuration:displayConfiguration});
+  t.resultIds=Array.isArray(rows.ids)?rows.ids:[];
+  if(!Number.isInteger(t.sel)||t.sel<0||t.sel>=t.resultIds.length)t.sel=0;
+  t.hits=[];
+  rows.forEach((row,i)=>{
+    if(i===t.sel)row.forEach(p=>{p.tint=true;});
+    let at=0;
+    for(const p of row){const w=cellWidth(String(p.text));
+      if((p.role==='button'||String(p.text).trim()==='[✕]')&&String(p.text).includes('✕')&&t.resultIds[i])
+        t.hits.push({row:i,left:at,right:at+w-1,action:['dismiss-result',t.resultIds[i]]});
+      at+=w;}
+  });
+  return rows;
+}
 // The popup's own words: its keys, for this kind (the panel fold key says which way it goes).
 function tableGuide(kind){
   const own=kind==='ROUTE'?label(table?.page?table.basis?'popup_basis':'popup_route_page':'popup_route','↑↓ route · Enter open')
@@ -931,6 +987,7 @@ function tableGuide(kind){
     // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End); 11-29 adds `o` (topic).
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
     :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
+  if(kind==='RESULTS')return [label('popup_results_keys','↑↓ move · Enter/x close · a close all')];
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
   // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has.
   // 12-10: its line keys `a` `c` `x` with `e` and `q`, and while its input line stands that line's keys alone)
@@ -973,6 +1030,7 @@ function tableTitle(kind){
     return whole.startsWith(word)&&whole.length>word.length?[dim(word),{text:whole.slice(word.length)}]:[dim(whole)];}
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
+  if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
   if(kind==='MEM'||kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
@@ -989,6 +1047,7 @@ function staleWords(stale){
 }
 function tableRows(inner){
   const t=table;
+  if(t.kind==='RESULTS')return resultsRows(t,inner);
   if(t.kind==='MESSAGES')return [...panelView.messagesBody({model:panelModel,columns:inner,cellWidth}),...actionLines];
   if(t.kind==='MEM')return panelView.memoryBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SHELL')return panelView.shellBody({model:panelModel,columns:inner,cellWidth});
@@ -1022,7 +1081,7 @@ function tableRows(inner){
   }
   return t.rows;
 }
-// The status popup is on its list screen (a generated campaign page; the document read whole is `full document ›`).
+// The status popup is on its list screen (a generated campaign page; the document read whole is `full document`).
 function statusListing(t){return !!t&&listed(t.kind)&&!!t.listing&&t.screen==='list';}
 // The backlog board's entries (`backlog-board.cjs`) at `inner` cells (the popup's inside; before the first drawing, its width's). The same board,
 // grouping, state shown, what is found and width give the entries made last (a drawing does not lay a long backlog out again).
@@ -1142,7 +1201,7 @@ function nowRows(t){
 function popupNow(){
   if(!popupShown())return null;
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
-  const names=sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
+  const names=table&&table.kind==='RESULTS'?[...sections(),'RESULTS']:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
@@ -1365,7 +1424,7 @@ function askTable(){
   }).finally(()=>{
     tableAsking=false;
     if(tableAgain)askTable();
-    // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document ›` is opened
+    // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document` is opened
     // (and a page read again while that is on screen asks for its document and Fleet's lines again, as the popup always did).
     // (12-09: the memo board's summary lines stand over its list screen too)
     else if(headed(t.kind)&&loaded&&(!t.listing||t.kind==='BOARD'))askFleet();
@@ -1380,7 +1439,7 @@ function keepStatus(t,generation){
     fleetGeneration:t.fleetGeneration,fleetWidth:t.fleetWidth,width:t.width,generation};
 }
 // The document read whole of a page with a list screen: the document's own answer (`part: 'doc'`, the rows and budget it always had),
-// asked for when `full document ›` is opened and again when the page is read again while that is on screen; Fleet's lines follow it.
+// asked for when `full document` is opened and again when the page is read again while that is on screen; Fleet's lines follow it.
 // One at a time like Fleet's; an answer for another width or page, a gone popup or another session is not kept.
 let docAsking=false,docAgain=false,docWidth=0,docGeneration=0;
 function askDoc(){
@@ -1671,6 +1730,7 @@ function moveRow(delta){
     return;
   }
   if(t.kind==='NOW'&&!t.page){moveSel(delta);return;}
+  if(t.kind==='RESULTS'){resultsMove(t,delta);return;}
   if(t.kind==='ROUTE'&&!t.page&&t.routes.length){
     const at=t.routes.indexOf(t.open),next=at<0?(delta>0?0:t.routes.length-1):Math.max(0,Math.min(t.routes.length-1,at+delta));
     if(t.routes[next]!==t.open){t.open=t.routes[next];t.follow=true;askTable();}return;
@@ -1680,6 +1740,7 @@ function moveRow(delta){
 // Enter: the unfolded route's page (Fleet's route page) and back to the table.
 function enterRow(){
   const t=table;if(!t)return;
+  if(t.kind==='RESULTS'){resultsCloseSel(t);return;}
   if(t.kind==='NOW'){enterNow(t);return;}
   if(listed(t.kind)&&t.listing){if(t.screen==='full'||t.screen==='link')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
   // (A popup opened on a route's page has not followed the unfolded row yet: back at the table it does.)
@@ -1707,7 +1768,7 @@ function leaveBasis(t){
   queueDisplay();askTable();
 }
 // 11-21: Enter or a press on a line of the status popup's list screen. A heading or `all N ▸` opens or closes its group, an item
-// its whole text, and `full document ›` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
+// its whole text, and `full document` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
 // goes back to the list, on the line it left.
 function statusActivate(t,key){
   const did=statusList.press(t,statusList.layout(t.listing,t),key);
@@ -2601,9 +2662,13 @@ function panelAction(action){
   if(action==='resources'&&!settings){resourcesOpen=!resourcesOpen;queueDisplay();return;}
   // 12-01: a press on a tab's name shows that tab; the box it shows starts at its top.
   if(action.startsWith('tab:')&&!settings){const next=action.slice(4);if(next!==panelTab&&panelView.tabs.includes(next)){panelTab=next;routeScroll=0;}queueDisplay();return;}
+  // 12-18: a finished result row's ✕ button closes that result (the rest of its row still opens it).
+  if(action.startsWith('dismiss-result:')&&!settings){resultsDismiss([action.slice('dismiss-result:'.length)]);return;}
   if(action.startsWith('popup:')&&!settings){
     const [,name,...rest]=action.split(':');
-    if(SECTIONS.includes(name)){openPopup(name,rest.join(':'),name==='ROUTE');return;}
+    // 12-18: RESULTS is no section of the ←→ cycle (the +N button opens it); it stands in the
+    // sections line only while its own popup stands (popupNow).
+    if(SECTIONS.includes(name)||name==='RESULTS'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
   }
   queueDisplay();
 }
@@ -2738,6 +2803,7 @@ function popupMouse(code,x,y,release){
     else if(verb==='basis'&&second===table.open)enterBasis(table);
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
+    else if(verb==='dismiss-result'&&second)resultsDismiss([second]);
   }
   return true;
 }
@@ -2974,6 +3040,9 @@ function tableInput(data){
     }
     const c=text[0];text=text.slice(1);
     if(table.kind==='STEWARD'){stewardInput(table,c);continue;}
+    // 12-18: the finished-results popup's own keys (`a` closes every result, `x` the one stood on;
+    // Enter does the same through `enterRow`, Esc leaves as everywhere).
+    if(table.kind==='RESULTS'&&(c==='a'||c==='x')){if(c==='a')resultsCloseAll(table);else resultsCloseSel(table);continue;}
     // 11-26: the backlog's board: while a title or an area is being found every key is the finder's; else `k`/`a`/`d` group, `t` the state, `/` finds.
     if(boardOn(table)&&backlogBoard.typing(table.boardState)){
       const named=c==='\t'?'tab':c==='\r'||c==='\n'?'enter':c==='\x7f'||c==='\x08'?'backspace':'';

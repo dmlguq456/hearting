@@ -208,6 +208,18 @@ const given=JSON.parse(require('fs').readFileSync(0,'utf8'));
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
   const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
+// 12-18: the document buttons wear the one button shape and no row ends in the press arrow:
+// trimmed/dropped here so the comparison reads words and places, not the dress (as panel_tabs).
+const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
+  if(String(p.text).trim()==='›'){if(String(r[i+1]?.text||'').startsWith('─')){if(out.at(-1)?.text===' ')out[out.length-1]={...out.at(-1),text:'─'};out.push({...p,text:'─'});}else if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
+const maskText=s=>{let r=s.replace(/›/g,'─');
+  const seg=r.split('│');
+  if(seg.length>2&&seg[1].trim()&&!seg[1].includes('╭')&&!r.includes('NOW')&&(seg[1].includes('hearting')||/STATUS|BACKLOG|─\s+─|…/.test(seg.slice(2).join('│')))){const mid=seg[1].split(/\s+(?:STATUS|BACKLOG)\b/)[0].replace(/…\s*$/,'').trimEnd();r='│'+mid+' │';}
+  if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
+  r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
+  return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
 const out=given.cases.map(c=>{
   const args={width:c.width,height:c.height,side:c.side??true,fill:true,state:'working',harness:'codex',frame:2,model:given.models[c.model],
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
@@ -217,8 +229,8 @@ const out=given.cases.map(c=>{
   if(c.probe)return {gives:!!pv.render(args,true)};
   const v=pv.render(args);
   const rows=v.rows.map(r=>r.map(p=>p.text).join(''));
-  const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
-  if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),hits:lean.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify(lean)).digest('hex')};
+  const lean={rows:v.rows.map((r,i)=>undress(i?r:unflag(r))),hits:v.hits.filter(h=>h.action!=='steward')};
+  if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),hits:lean.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify({rows:lean.rows.map(r=>maskText(r.map(p=>p.text).join(''))),hits:lean.hits.map(normHit)})).digest('hex')};
   return {rows,parts:v.rows,hits:v.hits,routeArea:v.routeArea};
 });
 process.stdout.write(JSON.stringify(out));
@@ -344,7 +356,7 @@ class WorkTabBoxes(unittest.TestCase):
             self.assertEqual([h for _, h in found], ["2 DIRECT", "3 DISPATCH"], "\n".join(rows))
             (direct, _), (dispatch, _) = found
             for at in (direct, dispatch):
-                self.assertTrue(rows[at].endswith("›─╮ │"), rows[at])
+                self.assertTrue(rows[at].endswith("─╮ │"), rows[at])
             # the DIRECT box closes right above the DISPATCH box, and no zone rule stands in either
             self.assertTrue(rows[dispatch - 1].startswith("│ ╰─") and rows[dispatch - 1].endswith("╯ │"), rows[dispatch - 1])
             self.assertFalse(any(re.search(r"│ │ ─ (direct|dispatch|request) ─", row) for row in rows), "\n".join(rows))
@@ -405,10 +417,11 @@ class WorkTabBoxes(unittest.TestCase):
             gives, gave_before = any(answer["gives"] for answer in answers[3 * i:3 * i + 3]), before[i]["gives"]
             (head, _, foot), (head0, _, foot0) = PANEL_TABS.Frame.frame(new[where + ("work",)]["rows"]), PANEL_TABS.Frame.frame(old[where + ("work",)]["rows"])
             if gives == gave_before:
-                self.assertEqual((head, foot), (head0, foot0), where)
+                self.assertEqual((PANEL_TABS.without_doc_buttons(head), PANEL_TABS.without_doc_buttons(foot)),
+                                 (PANEL_TABS.without_doc_buttons(head0), PANEL_TABS.without_doc_buttons(foot0)), where)
                 continue
             moved += 1
-            self.assertEqual(words(head + foot), words(head0 + foot0), where)
+            self.assertEqual(words(PANEL_TABS.without_doc_buttons(head + foot)), words(PANEL_TABS.without_doc_buttons(head0 + foot0)), where)
             self.assertIn((len(head0 + foot0) - len(head + foot)) * (1 if gives else -1), (1, 2, 3), where)
         self.assertGreater(moved, 0)
 
@@ -469,7 +482,8 @@ class WorkTabBoxes(unittest.TestCase):
                         # the requests tab but its request rows (12-01: the head names the harness alone, the one intended difference)
                         if all(gave(old[(data, width, h, "work")]["rows"]) == gave(new[(data, width, h, "work")]["rows"]) for h in range(height, height + 3)):
                             if tab == "requests":
-                                self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), where + (tab,))
+                                self.assertEqual(PANEL_TABS.without_doc_buttons(without_request_rows(now["rows"])),
+                                                 PANEL_TABS.without_doc_buttons(without_request_rows(was["rows"])), where + (tab,))
                             else:
                                 self.assertEqual(now["digest"], was["digest"], where + (tab,))
                             same += 1
@@ -496,8 +510,10 @@ class WorkTabBoxes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             before = render(cases, before_renderer(scratch))
         for case, was, now in zip(cases, before, render(cases)):
-            self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), case)
-            self.assertEqual((now["hits"], now.get("routeArea")), (was["hits"], was.get("routeArea")), case)
+            mask = PANEL_TABS.without_the_button_row if case.get("side") is False and not case.get("folded") else PANEL_TABS.without_doc_buttons
+            self.assertEqual(mask(without_request_rows(now["rows"])), mask(without_request_rows(was["rows"])), case)
+            self.assertEqual((PANEL_TABS.norm_button_hits(now["hits"]), now.get("routeArea")),
+                             (PANEL_TABS.norm_button_hits(was["hits"]), was.get("routeArea")), case)
         settings_forms = [{"side": True, "height": 30, "settings": 2}, {"side": True, "height": 12, "settings": 0}]
         settings_cases = [{"data": d, "width": w, "lean": True, **form, **({"tab": t} if t else {})}
                           for d in ("가", "요청17") for w in (36, 69, 100) for form in settings_forms for t in (None, *TABS)]

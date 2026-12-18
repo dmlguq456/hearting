@@ -76,10 +76,10 @@ TAB_ROW = re.compile(r"작업( \d+)? │ 소통")
 BEFORE_THREE = {(0, 36): 23, (0, 60): 22, (1, 36): 26, (1, 60): 25}
 # Its BACKLOG head at 36 cells (`counts.topics` 39, no job count): every part as it was.
 OLD_HEAD = [{"text": "│", "dim": False, "role": "frame-state", "foreground": None, "bold": False},
-            {"text": " ", "dim": True, "foreground": None, "bold": False}, {"text": "BACKLOG", "bold": True, "foreground": None, "dim": False},
-            {"text": " +39", "foreground": 253, "dim": False, "bold": False}, {"text": " " * 19, "dim": True, "foreground": None, "bold": False},
-            {"text": " ", "dim": True, "foreground": None, "bold": False}, {"text": "›", "dim": True, "foreground": None, "bold": False},
-            {"text": " ", "dim": True, "foreground": None, "bold": False}, {"text": "│", "dim": False, "role": "frame-state", "foreground": None, "bold": False}]
+            {"text": " ", "dim": True, "foreground": None, "bold": False},
+            {"text": " BACKLOG +39 ", "foreground": 253, "role": "button", "dim": False, "bold": False, "background": 237},
+            {"text": " " * 20, "dim": True, "foreground": None, "bold": False},
+            {"text": "│", "dim": False, "role": "frame-state", "foreground": None, "bold": False}]
 
 
 def render(*cases):
@@ -119,7 +119,7 @@ class RecordsRoom(unittest.TestCase):
             self.assertEqual((items, mem_rows), (5, 5), "\n".join(rows))
             for gone in ("Sixth item", "PRs in English"):
                 self.assertNotIn(gone, "".join(rows))
-            mem = find(rows, re.compile(r"^│ MEM +› │$"))
+            mem = find(rows, re.compile(r"^│ MEM +│$"))
             sizes = []
             for row in rows[mem + 1:]:
                 if re.match(r"^│  [◆◇·] ", row):
@@ -136,17 +136,17 @@ class RecordsRoom(unittest.TestCase):
     def test_2_the_backlog_head_counts_topics_and_jobs_and_an_older_backend_keeps_the_head(self):
         new, old, more, narrow = render({"tab": "records"}, {"tab": "records", "backlog": "old"}, {"tab": "records", "more": True},
                                         {"tab": "records", "width": 20, "height": 40})
-        at = find(new["rows"], "│ BACKLOG")
-        self.assertRegex(new["rows"][at], r"^│ BACKLOG 39 · 128 +› │$")
-        parts = {p["text"]: p for p in new["parts"][at]}
-        self.assertTrue(parts["BACKLOG"]["bold"])
-        self.assertEqual((parts[" 39"]["foreground"], parts[" · "]["dim"], parts["128"]["foreground"]), (253, True, 253))
+        at = find(new["rows"], "BACKLOG 39")
+        self.assertRegex(new["rows"][at], r"^│ +BACKLOG 39 · 128 +│$")
+        button = next(p for p in new["parts"][at] if p.get("role") == "button")
+        self.assertEqual(button["text"].strip(), "BACKLOG 39 · 128")
+        self.assertEqual((button["foreground"], button["background"]), (253, 237))
         self.assertIn("popup:BACKLOG", {h["action"] for h in new["hits"] if h["row"] == at})
         # A backend that sends no job count: the head as it was, every part.
-        self.assertEqual(old["parts"][find(old["rows"], "│ BACKLOG")], OLD_HEAD)
+        self.assertEqual(old["parts"][find(old["rows"], "BACKLOG +39")], OLD_HEAD)
         # A partial read marks both counts; short of cells the head is the topic badge as before.
-        self.assertRegex(more["rows"][find(more["rows"], "│ BACKLOG")], r"^│ BACKLOG 39\+ · 128\+ +› │$")
-        self.assertRegex(narrow["rows"][find(narrow["rows"], "│ BACKLOG")], r"^│ BACKLOG \+39 +› │$")
+        self.assertRegex(more["rows"][find(more["rows"], "BACKLOG 39+")], r"^│ +BACKLOG 39\+ · 128\+ +│$")
+        self.assertRegex(narrow["rows"][find(narrow["rows"], "BACKLOG +39")], r"^│ +BACKLOG \+39 +│$")
 
     def test_2_the_backend_sends_the_job_count_with_the_topics_and_the_host_passes_it(self):
         from fleet import session_status
@@ -209,7 +209,7 @@ class RecordsRoom(unittest.TestCase):
             items, mem, second = records(rows)
             # nothing stands past the foot: the middle ends before USAGE (or what is left of it), and its sections come whole and in order
             usage = frame(rows)[1]
-            heads = [find(rows, re.compile(r"^│ " + name)) for name in ("STATUS", "BACKLOG", "MEM")]
+            heads = [find(rows, re.compile(r"^│ +" + name)) for name in ("STATUS", "BACKLOG", "MEM")]
             self.assertTrue(0 < heads[0] < heads[1] < heads[2] < usage, (label, rows))
             self.assertTrue(all(i < usage for i, r in enumerate(rows) if r.startswith(("│   · ", "│  ◆", "│  ◇"))), (label, rows))
             # the order: the second rows go first, then MEM's fifth and fourth records, then BACKLOG's fifth and fourth
@@ -227,7 +227,7 @@ class RecordsRoom(unittest.TestCase):
     def test_6_a_press_on_a_second_row_opens_that_records_popup(self):
         for view in render(*({"tab": "records", "width": width, "height": 45} for width in (36, 60))):
             rows = view["rows"]
-            mem = find(rows, re.compile(r"^│ MEM +› │$"))
+            mem = find(rows, re.compile(r"^│ MEM +│$"))
             record = -1
             for i in range(mem + 1, len(rows)):
                 if re.match(r"^│  [◆◇·] ", rows[i]):

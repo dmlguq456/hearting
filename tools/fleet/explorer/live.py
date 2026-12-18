@@ -4383,12 +4383,19 @@ def session_route_status(snapshot, now=None, *, include_details=False, records_o
         if not pass_routes:
             pass_routes.append(_collect_routes(snapshot))
         return pass_routes[0]
+    # 12-18: every finished result the retention rule keeps -- a passed one within its hour, any
+    # other until the person closes it -- newest first; the panel shows the newest two as rows and
+    # folds the rest into one `+N` button. A result the person closed is not sent again.
+    from ..session_panel import dismissed_results, result_kept
+    closed = dismissed_results()
     for tag, info in index.items():
         selected = [r for r in routes if r.get("session_tag") == tag and r.get("current") is True]
         recent = sorted((r for r in routes if r.get("session_tag") == tag and not r.get("current")
-                         and r.get("state") == "done" and r.get("outcome") and r.get("result_at") is not None),
-                        key=lambda r: r["result_at"], reverse=True)
-        selected += recent[:2]
+                         and r.get("state") == "done" and r.get("outcome")
+                         and result_kept(r.get("state"), r.get("outcome"), r.get("result_at"), now,
+                                         str(r.get("id") or "") in closed)),
+                        key=lambda r: r["result_at"] or 0, reverse=True)
+        selected += recent
         records = []
         # Spec rule 23: every current route (the panel shows them all, scrolling in place).
         for route in selected:

@@ -251,7 +251,7 @@ class Panel(Folder):
                 rows = {action: row for action, row in with_board["hits"]}
                 # One head row each, one under another; BOARD's as STATUS's (` BOARD 4 … ›`), the press opens its popup.
                 self.assertEqual([rows["popup:STATUS"] + 1, rows["popup:STATUS"] + 2], [rows["popup:BOARD"], rows["popup:BACKLOG"]])
-                self.assertRegex(with_board["rows"][rows["popup:BOARD"]], r"^│ BOARD 4 +› │$")
+                self.assertRegex(with_board["rows"][rows["popup:BOARD"]], r"^│ BOARD 4 +│$")
                 # STATUS as it was, the frame above it as it was, and every row of the other parts still shown (none pushed out).
                 at = rows["popup:STATUS"]
                 self.assertEqual(with_board["rows"][:at + 1], without["rows"][:at + 1])

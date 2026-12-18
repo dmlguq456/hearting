@@ -1,6 +1,7 @@
 """Bounded shell presentation of Fleet-owned facts, never input authority."""
 import functools
 import json
+import os
 import re
 from pathlib import Path
 from .config import ui_text
@@ -1551,11 +1552,93 @@ def resource_gpu_brief(gpu):
     return out
 
 
-# A finished route's result row (the producer keeps the two most recent after the current
-# routes) is news: it stays until the person's next input, ten minutes at most (the bound the
-# notice line's news used), and a result that did not pass takes Fleet's failure mark.
-RESULT_SECONDS = 600
+# 12-18 (the person: "2개 이상이면 +N 식으로 띄우고, 최대 1시간으로 하고, 세션에 입력에 무관하게
+# 두는게 어때? 그 대신 사용자가 직접 체크를 눌러서 닫을 수 있게"; then "체크가 아니라 x 표시를
+# 하는게 맞을듯"): a finished route's result row stays until the person closes it with the row's
+# ✕ button -- a passed result for at most RESULT_SECONDS (one hour), a result that did not pass
+# until it is closed -- and the session's own human input never clears it. A result that did not
+# pass takes Fleet's failure mark. The producer sends every finished route this rule keeps (the
+# panel shows the newest two as rows and folds the rest into one `+N` button).
+RESULT_SECONDS = 3600
 PASSED = re.compile(r"(?i)pass(ed)?|success(ful)?|succeeded|ok|done|complete(d)?")
+# The closed-results record's bound: entries past their result's hour go first, then the oldest
+# beyond this many stay gone by the cap alone (the record never grows without bound).
+RESULT_DISMISSED_MAX = 1000
+
+
+def _passed(outcome):
+    return PASSED.fullmatch((outcome or "").strip()) is not None
+
+
+def result_kept(state, outcome, result_at, now, dismissed=False):
+    """Whether a finished route's result row stands at ``now``: not dismissed, and -- for a result
+    that passed -- ended within ``RESULT_SECONDS``; any other result stands until dismissed. The
+    person's input in the session plays no part. With no clock (``now`` is None) a result stands,
+    as it did before the rule had a clock to read."""
+    if dismissed or state != "done" or not outcome:
+        return False
+    if _passed(outcome):
+        return now is None or (type(result_at) in (int, float) and 0 <= now - result_at <= RESULT_SECONDS)
+    return True
+
+
+def _dismissed_path(environ=None):
+    """The panel's closed-results record: the hearting state folder (not a config file), so a
+    result closed in the panel stays closed when the panel reopens or the machine restarts."""
+    env = os.environ if environ is None else environ
+    xdg = env.get("XDG_STATE_HOME") or str(Path(env.get("HOME") or Path.home()) / ".local" / "state")
+    return Path(xdg) / "hearting" / "panel-results-dismissed.json"
+
+
+def _dismissed_shape(value):
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for rid, entry in value.items():
+        if not isinstance(rid, str) or not rid or len(rid) > 128 or not isinstance(entry, dict):
+            continue
+        out[rid] = {"at": entry.get("at") if type(entry.get("at")) in (int, float) else 0,
+                    "result_at": entry.get("result_at") if type(entry.get("result_at")) in (int, float) else None,
+                    "passed": entry.get("passed") is True}
+    return out
+
+
+def dismissed_results(environ=None):
+    """The closed-results record as ``{route id: {at, result_at, passed}}``; {} when there is none
+    or it cannot be read (a result then stands by the retention rule alone)."""
+    try:
+        return _dismissed_shape(json.loads(_dismissed_path(environ).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+
+
+def dismiss_results(rows, now=None, environ=None):
+    """Record the results the person closed (each ``{id, result_at, passed}``) and prune the
+    record: a passed entry whose hour has passed goes (its result has left by the rule anyway),
+    then the oldest entries beyond ``RESULT_DISMISSED_MAX``. Returns the record as written."""
+    import time
+    now = time.time() if now is None else now
+    stored = dismissed_results(environ)
+    for row in rows if isinstance(rows, (list, tuple)) else ():
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("id")
+        if not isinstance(rid, str) or not rid or len(rid) > 128:
+            continue
+        stored[rid] = {"at": now,
+                       "result_at": row.get("result_at") if type(row.get("result_at")) in (int, float) else None,
+                       "passed": row.get("passed") is True}
+    stored = {rid: entry for rid, entry in stored.items()
+              if not (entry["passed"] and entry["result_at"] is not None and now - entry["result_at"] > RESULT_SECONDS)}
+    if len(stored) > RESULT_DISMISSED_MAX:
+        keep = sorted(stored, key=lambda rid: stored[rid]["at"], reverse=True)[:RESULT_DISMISSED_MAX]
+        stored = {rid: stored[rid] for rid in keep}
+    path = _dismissed_path(environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(stored, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+    return stored
 
 
 def route_bands(items):
@@ -1676,16 +1759,21 @@ def _direction_entries(raw, routes, since, now):
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
     clean = lambda value: sanitize_title(str(value or ""))[:320]
     shown = {route["id"]: route for route in routes if route.get("id")}
+    closed = dismissed_results() if now is not None else {}
     found = []
     for row in raw if isinstance(raw, list) else ():
         facts = row.get("direction") if isinstance(row, dict) else None
         if not isinstance(facts, dict) or facts.get("state") not in ("open", "done"):
             continue
         rid, route = clean(row.get("id")), shown.get(clean(row.get("id")))
+        if rid in closed:
+            continue                    # the person closed this route's result (12-18): its box goes with it
         done = facts["state"] == "done"
         at = row.get("result_at") if type(row.get("result_at")) in (int, float) else None
         if row.get("direction_only") is True:
-            if not done or (now is not None and (at is None or not at > since or not 0 <= now - at <= RESULT_SECONDS)):
+            # 12-18: an ended direction check whose route is gone follows the results' rule (one
+            # hour from when the check ended), whatever the person's input since.
+            if not done or (now is not None and (at is None or not 0 <= now - at <= RESULT_SECONDS)):
                 continue
         elif route is None or route.get("kind") == "dead" or (not done and route.get("state") == "done"):
             continue
@@ -1733,14 +1821,16 @@ def direction_rows(raw, routes, since, now):
     three, and ``directions_open`` counts every open one (the tab row's `⇄N`, whatever the boxes shown).
 
     While the check is open its route row must still stand (the box takes that row's place). Once it ended the box
-    follows the route results' rule (``RESULT_SECONDS`` after the route closed, or until the person's next input);
-    a route still settling keeps it, a stopped one keeps its own route line. ``routes`` are the rows already shown."""
+    follows the route results' rule (a passed result's ``RESULT_SECONDS``, any other until the person closes it,
+    the session's input never clearing it; 12-18); a route still settling keeps it, a stopped one keeps its own
+    route line. ``routes`` are the rows already shown."""
     return _direction_entries(raw, routes, since, now)[:_DIRECTION_BOXES]
 
 
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
-    """``display`` and ``now`` (the session's prompt display and the clock) let a finished
-    route's result leave the ROUTE box after the person's next input or ten minutes."""
+    """``now`` (the clock) lets a passed finished route's result leave the ROUTE box after its
+    hour; a result that did not pass stands until the person closes it, and the session's human
+    input (``display``) never clears one (12-18)."""
     key = harness + "\0" + sid
     raw = (view.get("route_panels") or {}).get(key)
     routes = []
@@ -1788,17 +1878,25 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                         # A resume-later route's wake time rides the ROUTE row (12-14); a
                         # record that carries none leaves the row unchanged.
                         "retry_at": _retry_label(row.get("retry_at"), now)})
-    since = 0
+    # 12-18: a finished result stands by ``result_kept`` alone -- a passed one for an hour, any
+    # other until the person closes it -- and never for the session's human input; a result the
+    # person closed (``dismissed_results``) never stands again.
+    finished = [route for route in routes if route["state"] == "done" and route["outcome"]]
     if now is not None:
-        human = (display or {}).get("human") or {}
-        since = human.get("at") if type(human.get("at")) in (int, float) else 0
-        routes = [route for route in routes if not (route["state"] == "done" and route["outcome"])
-                  or route["result_at"] is not None and route["result_at"] > since
-                  and 0 <= now - route["result_at"] <= RESULT_SECONDS]
-    directions = _direction_entries(raw, routes, since, now)
+        closed = dismissed_results()
+        kept = {id(route) for route in finished}
+        routes = [route for route in routes if id(route) not in kept
+                  or result_kept(route["state"], route["outcome"], route["result_at"], now,
+                                 route["id"] in closed)]
+        finished = [route for route in routes if route["state"] == "done" and route["outcome"]]
+    # The current routes first, the finished results after them (the panel counts the current
+    # ones by that prefix: `route_count` below), whatever order the producer sent.
+    routes.sort(key=lambda route: route["state"] == "done" and bool(route["outcome"]))
+    directions = _direction_entries(raw, routes, 0, now)
     for route in routes:
         if route["state"] == "done" and route["outcome"]:
-            passed = PASSED.fullmatch(route["outcome"].strip()) is not None
+            passed = _passed(route["outcome"])
+            route["passed"] = passed
             route["outcome_key"] = "lvl_g" if passed else "g_dead"
             if not passed and route.get("kind") == "done":
                 from .session_line import route_glyph
@@ -1863,6 +1961,11 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     from .session_board import LINE_CELLS
     labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
     # Fixed words are English in every language (spec rule 3).
+    # 12-18: the folded finished-results button's words (templates: the panel owns the counts).
+    labels["results_more"] = ui_text("fleet.session_panel.results_more")
+    labels["results_failed"] = ui_text("fleet.session_panel.results_failed")
+    labels["popup_results"] = ui_text("fleet.session_panel.popup_results")
+    labels["popup_results_keys"] = ui_text("fleet.session_panel.popup_results_keys")
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion",
                   # The panel ⚙ allocation strategy values, short enough for its narrow rows.
@@ -1875,12 +1978,11 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     count = values.get("answer_wait")
     # The producer's count is the session's whole current-route count; the kept
     # current rows (the recent finished ones follow them) are counted apart from it.
-    current, total = len(routes), None
+    current, total = len(routes) - len(finished), None
     from .session_line import ROUTE_LABEL
     match = ROUTE_LABEL.match(values.get("route_label") or "")
     if match:
         total = int(match.group(1))
-        current = min(len(routes), total)
     mcp = values.get("mcp")
     # OpenCode's hidden native sidebar listed these servers; keep the count.
     mcp_parts = ([("MCP ", "dim"), (f"{mcp.get('connected', 0)}/{mcp['total']}",

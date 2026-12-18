@@ -217,14 +217,14 @@ class PanelViewTest(unittest.TestCase):
         self.assertIn("FAIL · synthetic rt-failed", panel)
 
     def test_the_panel_route_page_box_writes_the_count(self):
-        for item, page in zip((FAILED, RUNNING), self.drawn["pages"]):
+        for item, page in zip(sorted((FAILED, RUNNING), key=lambda it: it["state"] == "done" and bool(it["outcome"])), self.drawn["pages"]):   # (presentation: current routes first, then finished)
             line = next((row for row in page if " stage " in row), None)
             self.assertIsNotNone(line, "\n".join(page))
             self.assertIn(COUNT[item["id"]], line, "\n".join(page))
 
     def test_a_route_with_a_parallel_pair_writes_the_same_count_on_the_panel(self):
         panel = "\n".join(self.paired["panel"])
-        for item, page in zip(PAIRED, self.paired["pages"]):
+        for item, page in zip(sorted(PAIRED, key=lambda it: it["state"] == "done" and bool(it["outcome"])), self.paired["pages"]):
             with self.subTest(route=item["id"]):
                 self.assertIn(COUNT[item["id"]] + ": " + item["stages"][stage_at(item["stages"])]["name"], panel)
                 line = next((row for row in page if " stage " in row), "")
