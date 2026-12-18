@@ -1946,6 +1946,32 @@ class FinalizeTest(ProducerTestBase):
         self.assertEqual(again["status"], "already-sealed")
         self.assertEqual(P.status(self.root)["cycle_counts"], {"sealed": 1})
 
+    def _seal_with_three_wavs(self, thresholds):
+        import artifact_raw_audit as RA
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result, "plans/cycle/final_report.md", b"report\n")
+        for index in range(3):
+            self.write_output(result, f"data/u{index}.wav", b"w" * (index + 1))
+        self.close(route, route_file)
+        with mock.patch.object(RA.Thresholds, "defaults", classmethod(lambda cls: thresholds)):
+            return P.finalize(self.root, cycle_id=result["cycle_id"])
+
+    def test_seal_warns_about_raw_data_without_blocking(self):
+        import artifact_raw_audit as RA
+        sealed = self._seal_with_three_wavs(
+            RA.Thresholds(large_file_bytes=10 ** 9, group_files=3, group_bytes=10 ** 9))
+        self.assertEqual(sealed["status"], "sealed")
+        self.assertIn("3 files, 6 bytes", sealed["raw_data_warning"])
+        self.assertIn("raw_data_dir", sealed["raw_data_warning"])
+
+    def test_seal_is_silent_about_raw_data_below_thresholds(self):
+        import artifact_raw_audit as RA
+        sealed = self._seal_with_three_wavs(
+            RA.Thresholds(large_file_bytes=10 ** 9, group_files=4, group_bytes=10 ** 9))
+        self.assertEqual(sealed["status"], "sealed")
+        self.assertNotIn("raw_data_warning", sealed)
+
     def test_reader_documents_carry_user_audience_and_status_document_is_primary(self):
         # W4 2026-11-02: Cairn shows `audience: "user"` rows by default, folds the rest as
         # work records, and pins a cycle whose primary is a status document as the

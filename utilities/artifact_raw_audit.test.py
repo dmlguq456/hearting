@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""Read-only raw data audit: verdicts, aliases, hashes, move list, allow-listed remote reads."""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import gzip
+import hashlib
+import json
+import stat
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import artifact_raw_audit as A
+
+FAR_FUTURE = time.time() + 10_000_000   # `now` that makes every fixture file old
+
+
+def wav_bytes(channels=1, rate=16000, frames=4):
+    fmt = (1).to_bytes(2, "little") + channels.to_bytes(2, "little") + rate.to_bytes(4, "little") \
+        + (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    data = b"\x00\x00" * frames
+    body = b"WAVE" + b"fmt " + len(fmt).to_bytes(4, "little") + fmt + b"data" + len(data).to_bytes(4, "little") + data
+    return b"RIFF" + len(body).to_bytes(4, "little") + body
+
+
+def tree_state(root):
+    rows = []
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in sorted(dirs + files):
+            info = os.lstat(os.path.join(current, name))
+            rows.append((os.path.join(current, name), info.st_size, info.st_mtime_ns, info.st_ino))
+    return sorted(rows)
+
+
+def read_gz(path):
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.zoo = self.tmp / "NN_Zoo"
+        self.raw_out = self.tmp / "out" / "raw"
+        self.report_out = self.tmp / "out" / "report"
+        self.db = self.tmp / "DB" / "_agent_raw"
+
+    def put(self, root, rel, data=b"x"):
+        path = Path(root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def collect(self, root, th):
+        events, cands = [], []
+        totals = A.walk(root, th, event_sink=events.append, candidate_sink=cands.append, now=FAR_FUTURE)
+        return totals, events, cands
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_kinds_and_keep_and_jsonl(self):
+        self.assertEqual(A.classify("a/b/x.wav"), "audio")
+        self.assertEqual(A.classify("a/x.mat"), "array")
+        self.assertEqual(A.classify("experiments/e/runs/r/ckpt/last.pt"), "weights")
+        self.assertEqual(A.classify("experiments/e/runs/r/ckpt/config.json"), "checkpoint")
+        self.assertEqual(A.classify("a/report.md"), "keep")
+        self.assertEqual(A.classify("a/summary.json"), "keep")
+        self.assertEqual(A.classify("a/log.jsonl"), "jsonl")
+        self.assertIsNone(A.classify("a/notes"))
+        self.assertFalse(A.is_candidate_kind("keep"))
+        self.assertFalse(A.is_candidate_kind(None))
+
+    def test_backup_eligibility_copies_the_wrapper_filters(self):
+        outputs = "campaigns/c/y/artifacts/experiments/e/outputs/r/cond/wav/u1.wav"
+        self.assertFalse(A.backup_eligible(outputs, 10))
+        self.assertTrue(A.backup_eligible("campaigns/c/y/artifacts/experiments/e/outputs/r/cond/summary.json", 10))
+        self.assertFalse(A.backup_eligible(".runtime/routes/x.json", 1))
+        self.assertFalse(A.backup_eligible("a/__pycache__/m.pyc", 1))
+        self.assertFalse(A.backup_eligible("a/scratch/pytest-1/f", 1))
+        self.assertFalse(A.backup_eligible("a/x.lock", 1))
+        self.assertFalse(A.backup_eligible("a/link", 1, is_link=True))
+        self.assertFalse(A.backup_eligible("a/big", A.BACKUP_MAX_SIZE + 1))
+        self.assertTrue(A.backup_eligible("a/big", A.BACKUP_MAX_SIZE))
+
+    def test_warning_line_threshold_edges(self):
+        th = A.Thresholds(large_file_bytes=100, group_files=5, group_bytes=1000)
+        self.assertIsNone(A.warning_line(4, 999, None, 99, th))
+        self.assertIn("5 files", A.warning_line(5, 10, "a/x.wav", 3, th))
+        self.assertIn("1000 bytes", A.warning_line(1, 1000, "a/x.wav", 99, th))
+        self.assertIn("a/big.pt", A.warning_line(1, 100, "a/big.pt", 100, th))
+        self.assertIn("raw_data_dir", A.warning_line(1, 100, "a/big.pt", 100, th))
+
+
+class WalkTests(Fixture):
+    def test_single_large_file_boundary_is_measured_at_minus_one_and_plus_one(self):
+        th = A.Thresholds(large_file_bytes=1000, group_files=100, group_bytes=10 ** 9)
+        root = self.tmp / "r"
+        for size, name in ((999, "below.pt"), (1000, "at.pt"), (1001, "above.pt")):
+            path = self.put(root, f"ckpt/{name}")
+            os.truncate(path, size)
+        _totals, _events, cands = self.collect(root, th)
+        files = {c["rel"] for c in cands if c["type"] == "file"}
+        self.assertEqual(files, {"ckpt/at.pt", "ckpt/above.pt"})
+
+    def test_small_file_accumulation_is_one_group_not_many_rows(self):
+        th = A.Thresholds(large_file_bytes=10 ** 6, group_files=5, group_bytes=10 ** 9)
+        root = self.tmp / "r"
+        for i in range(4):
+            self.put(root, f"four/wav/u{i}.wav", wav_bytes())
+        for i in range(6):
+            self.put(root, f"six/wav/u{i}.wav", wav_bytes())
+        _totals, _events, cands = self.collect(root, th)
+        groups = [c for c in cands if c["type"] == "group"]
+        self.assertEqual([g["rel"] for g in groups], ["six/wav"])
+        self.assertEqual(groups[0]["files"], 6)
+        self.assertEqual(len(cands), 1)
+
+    def test_group_by_bytes_and_child_groups_are_not_double_counted(self):
+        th = A.Thresholds(large_file_bytes=10 ** 6, group_files=1000, group_bytes=100)
+        root = self.tmp / "r"
+        self.put(root, "a/wav/1.wav", b"x" * 60)
+        self.put(root, "a/wav/2.wav", b"x" * 60)      # child dir crosses: group a/wav
+        self.put(root, "a/other/3.wav", b"x" * 60)    # leftover 60 < 100, no group
+        _totals, _events, cands = self.collect(root, th)
+        self.assertEqual([c["rel"] for c in cands], ["a/wav"])
+
+    def test_report_example_referenced_by_same_cycle_report_is_not_a_candidate(self):
+        th = A.Thresholds(large_file_bytes=10, group_files=100, group_bytes=10 ** 9)
+        root = self.tmp / "r"
+        cycle = "campaigns/camp/cyc/artifacts"
+        self.put(root, f"{cycle}/report.md", b"see examples/a.wav for the sample\n")
+        self.put(root, f"{cycle}/examples/a.wav", wav_bytes(frames=40))
+        self.put(root, f"{cycle}/examples/b.wav", wav_bytes(frames=40))   # not referenced
+        totals, _events, cands = self.collect(root, th)
+        self.assertEqual([c["rel"] for c in cands], [f"{cycle}/examples/b.wav"])
+        self.assertEqual(totals["protected_examples"], 1)
+
+    def test_unreadable_directory_is_listed_with_unknown_bytes(self):
+        if os.getuid() == 0:
+            self.skipTest("root reads mode 000 directories")
+        th = A.Thresholds()
+        root = self.tmp / "r"
+        self.put(root, "ok/a.txt", b"abc")
+        locked = root / "locked"
+        locked.mkdir()
+        (locked / "hidden.bin").write_bytes(b"1" * 50)
+        locked.chmod(0)
+        self.addCleanup(lambda: locked.chmod(0o755))
+        totals, events, _cands = self.collect(root, th)
+        self.assertEqual(totals["unreadable"], 1)
+        self.assertEqual(totals["bytes"], 3)
+        self.assertEqual([e["rel"] for e in events if e["t"] == "unreadable"], ["locked"])
+
+    def test_links_are_not_followed_and_hardlinks_count_once(self):
+        th = A.Thresholds()
+        root = self.tmp / "r"
+        outside = self.tmp / "outside"
+        self.put(outside, "big.bin", b"z" * 500)
+        self.put(root, "a/one.txt", b"12345")
+        os.link(root / "a" / "one.txt", root / "a" / "two.txt")
+        os.symlink(outside, root / "link")
+        totals, events, _cands = self.collect(root, th)
+        self.assertEqual((totals["files"], totals["bytes"]), (1, 5))
+        self.assertEqual(totals["links"], 1)
+        self.assertEqual(totals["hardlink_duplicates"], 1)
+        self.assertEqual([e["rel"] for e in events if e["t"] == "link"], ["link"])
+
+    def test_recent_files_are_flagged(self):
+        th = A.Thresholds(large_file_bytes=1, recent_seconds=3600)
+        root = self.tmp / "r"
+        self.put(root, "ckpt/new.pt", b"abc")
+        cands = []
+        A.walk(root, th, candidate_sink=cands.append, now=time.time())
+        self.assertTrue(cands[0]["recent"])
+
+    def test_root_name_that_is_a_link_is_refused_by_the_walker(self):
+        real = self.tmp / "real"
+        real.mkdir()
+        os.symlink(real, self.tmp / "alias")
+        with self.assertRaises(OSError):
+            A.walk(self.tmp / "alias", A.Thresholds(), now=FAR_FUTURE)
+
+
+class AliasTests(Fixture):
+    def test_root_level_link_is_one_physical_root_and_one_scan(self):
+        real = self.zoo / "ProjA" / ".claude_reports"
+        self.put(real, "ckpt/m.pt", b"w" * 40)
+        os.symlink(".claude_reports", self.zoo / "ProjA" / ".agent_reports")
+        groups = A.alias_map(A.discover_roots(self.zoo))
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["physical"], str(real.resolve()))
+        self.assertEqual(len(groups[0]["aliases"]), 2)
+        th = A.Thresholds(large_file_bytes=10, group_files=100, group_bytes=10 ** 9)
+        summary = A.scan(A.discover_roots(self.zoo), self.raw_out, self.report_out, th, nas_list=True, now=FAR_FUTURE)
+        self.assertEqual(summary["alias_groups"], 1)
+        self.assertEqual(summary["totals"]["files"], 1)
+        self.assertEqual(len(read_gz(self.raw_out / "candidates.jsonl.gz")), 1)
+        listing = gzip.open(self.raw_out / "nas-backup-list.tsv.gz", "rt").read().splitlines()
+        self.assertEqual(len(listing), 2)   # one remote copy per name
+
+    def test_project_level_link_resolves_to_the_physical_project_name(self):
+        real = self.zoo / "TF-Refiner" / ".claude_reports"
+        self.put(real, "ckpt/m.pt", b"w" * 40)
+        os.symlink("TF-Refiner", self.zoo / "TF-Rehancer")
+        roots = A.discover_roots(self.zoo)
+        self.assertEqual(len(roots), 2)
+        groups = A.alias_map(roots)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["project"], "TF-Refiner")
+        summary = A.scan(roots, self.raw_out, self.report_out, A.Thresholds(large_file_bytes=10), now=FAR_FUTURE)
+        self.assertEqual(summary["totals"]["files"], 1)
+        self.assertEqual(summary["aliases"][0]["names"].__len__(), 2)
+
+
+class WriteRootTests(Fixture):
+    def test_write_roots_inside_audited_roots_or_destination_prefix_are_refused(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        root.mkdir(parents=True)
+        groups = A.alias_map([root])
+        with self.assertRaises(A.AuditError):
+            A.check_write_roots(root / "x", self.report_out, groups, self.db)
+        with self.assertRaises(A.AuditError):
+            A.check_write_roots(self.raw_out, self.db / "ProjA" / "inv", groups, self.db)
+        # Hearting's own raw folder is another project: allowed.
+        raw, report = A.check_write_roots(self.db / "hearting" / "inventory", self.report_out, groups, self.db)
+        self.assertTrue(raw.endswith("hearting/inventory"))
+
+    def test_scan_refuses_before_writing_anything(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        self.put(root, "a.txt")
+        with self.assertRaises(A.AuditError):
+            A.scan([root], root / "out", self.report_out, A.Thresholds(), now=FAR_FUTURE)
+        self.assertFalse((root / "out").exists())
+
+
+class PipelineFixture(Fixture):
+    """Two projects: cycle layout, declared output, raw-results, checkpoint, legacy, active cycle."""
+
+    def build(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        self.root = root
+        sealed = "campaigns/camp1/cycSealed"
+        for i in range(6):
+            self.put(root, f"{sealed}/artifacts/experiments/e1/outputs/r1/c1/wav/u{i}.wav", wav_bytes(frames=i + 1))
+        self.put(root, f"{sealed}/artifacts/report.md", b"# report\n")
+        self.put(root, f"{sealed}/manifest.json", json.dumps({"routes": [{"route_id": "rt-aaa"}]}).encode())
+        self.put(root, ".runtime/routes/rt-aaa.json",
+                 json.dumps({"nodes": [{"outputs": ["experiments/e1/outputs/declared"]}]}).encode())
+        for i in range(6):
+            self.put(root, f"{sealed}/artifacts/experiments/e1/outputs/declared/u{i}.wav", wav_bytes())
+        self.put(root, f"{sealed}/artifacts/raw-results/a.mat", b"MATLAB 5.0 MAT-file" + b"\0" * 140)
+        self.put(root, "experiments/slug/runs/run1/ckpt/last.pt", b"PK\x03\x04" + b"w" * 3000)
+        self.put(root, "legacy_dump/old/a.npy", b"\x93NUMPY\x01\x00" + (v := b"{'descr': '<f4', 'fortran_order': False, 'shape': (3,), }").__len__().to_bytes(2, "little") + v + b"\0" * 20)
+        active = "campaigns/camp1/cycActive"
+        for i in range(6):
+            self.put(root, f"{active}/artifacts/out/wav{i}.wav", wav_bytes())
+        self.th = A.Thresholds(large_file_bytes=2000, group_files=5, group_bytes=10 ** 9)
+        return root
+
+    def run_pipeline(self, root=None, *, on_chunk=None):
+        root = root or self.build()
+        A.scan([root], self.raw_out, self.report_out, self.th, db_root=self.db, now=FAR_FUTURE)
+        counts = A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                                   thresholds=self.th, on_chunk=on_chunk)
+        groups = A.alias_map([root])
+        return counts, A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                                   groups, self.db, self.th)
+
+
+class MoveListTests(PipelineFixture):
+    def rows_by_suffix(self, result):
+        return {os.path.relpath(r["source"], self.root): r for r in result["rows"]}
+
+    def test_rows_carry_sha_bytes_destination_rules_and_holds(self):
+        counts, result = self.run_pipeline()
+        self.assertEqual(counts, {"ok": len(result["rows"])})
+        rows = self.rows_by_suffix(result)
+        ckpt = rows["experiments/slug/runs/run1/ckpt/last.pt"]
+        data = (self.root / "experiments/slug/runs/run1/ckpt/last.pt").read_bytes()
+        self.assertEqual(ckpt["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(ckpt["bytes"], len(data))
+        self.assertEqual(ckpt["destination"], str(self.db / "ProjA/experiments/slug/runs/run1/ckpt/last.pt"))
+        self.assertEqual((ckpt["layout"], ckpt["hold"]), ("checkpoint", []))
+        self.assertEqual(ckpt["evidence"][0]["format"], "zip")
+        group = rows["campaigns/camp1/cycSealed/artifacts/experiments/e1/outputs/r1/c1/wav"]
+        self.assertEqual(group["destination"], str(
+            self.db / "ProjA/campaigns/camp1/cycSealed/experiments/e1/outputs/r1/c1/wav"))
+        self.assertEqual((group["layout"], group["type"], group["files"]), ("cycle", "group", 6))
+        self.assertEqual(group["hold"], [])
+        self.assertEqual(group["evidence"][0]["format"], "wav")
+        self.assertEqual(group["evidence"][0]["sample_rate"], 16000)
+        listing = read_gz(group["list_file"])
+        self.assertEqual(len(listing), 6)
+        self.assertEqual(group["sha256"], hashlib.sha256(Path(group["list_file"]).read_bytes()).hexdigest())
+        self.assertEqual(group["bytes"], sum(row["bytes"] for row in listing))
+
+    def test_declared_output_and_raw_results_and_active_cycle_are_held(self):
+        _counts, result = self.run_pipeline()
+        rows = self.rows_by_suffix(result)
+        declared = rows["campaigns/camp1/cycSealed/artifacts/experiments/e1/outputs/declared"]
+        self.assertIn("declared-output", declared["hold"])
+        self.assertEqual(rows["campaigns/camp1/cycSealed/artifacts/experiments/e1/outputs/r1/c1/wav"]["hold"], [])
+        active = rows["campaigns/camp1/cycActive/artifacts/out"]
+        self.assertIn("active-run", active["hold"])
+        self.assertEqual(result["summary"]["unresolved_routes"], 0)
+
+    def test_raw_results_path_and_directory_bundle_descriptor_hold_candidates(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        cycle = "campaigns/camp/cycB"
+        self.put(root, f"{cycle}/manifest.json", b"{}")
+        for i in range(6):
+            self.put(root, f"{cycle}/artifacts/raw-results/m{i}.mat", b"MATLAB 5.0 MAT-file")
+            self.put(root, f"{cycle}/artifacts/bundled/n{i}.mat", b"MATLAB 5.0 MAT-file")
+            self.put(root, f"{cycle}/artifacts/plain/p{i}.mat", b"MATLAB 5.0 MAT-file")
+        self.put(root, f"{cycle}/artifacts/_internal/directory-bundles/b.json",
+                 json.dumps({"directory": {"kind": "cycle-relative", "path": "artifacts/bundled"}}).encode())
+        th = A.Thresholds(large_file_bytes=2000, group_files=5, group_bytes=10 ** 9)
+        A.scan([root], self.raw_out, self.report_out, th, now=FAR_FUTURE)
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz")
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, th)
+        holds = {os.path.basename(r["source"]): r["hold"] for r in result["rows"]}
+        self.assertEqual(holds["raw-results"], ["raw-results-bundle"])
+        self.assertEqual(holds["bundled"], ["raw-results-bundle"])
+        self.assertEqual(holds["plain"], [])
+
+    def test_unresolved_route_is_counted_and_recent_candidate_is_active(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        cycle = "campaigns/camp/cycC"
+        self.put(root, f"{cycle}/manifest.json", json.dumps({"routes": [{"route_id": "rt-missing"}]}).encode())
+        self.put(root, f"{cycle}/artifacts/big.npz", b"w" * 3000)
+        th = A.Thresholds(large_file_bytes=2000, group_files=5, group_bytes=10 ** 9)
+        A.scan([root], self.raw_out, self.report_out, th, now=time.time())   # the fixture is brand new
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz")
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, th)
+        self.assertEqual(result["summary"]["unresolved_routes"], 1)
+        self.assertEqual(result["rows"][0]["hold"], ["active-run"])
+
+    def test_other_filesystem_destination_is_held(self):
+        root = self.build()
+        real = A._device_of_existing
+        with mock.patch.object(A, "_device_of_existing",
+                               side_effect=lambda path: -7 if str(path).startswith(str(self.db)) else real(path)):
+            _counts, result = self.run_pipeline(root)
+        self.assertTrue(all("cross-filesystem" in r["hold"] for r in result["rows"]))
+
+    def test_legacy_layout_and_destination_conflict(self):
+        self.build()
+        conflict = self.db / "ProjA/experiments/slug/runs/run1/ckpt/last.pt"
+        conflict.parent.mkdir(parents=True)
+        conflict.write_bytes(b"already here")
+        _counts, result = self.run_pipeline(self.root)
+        rows = self.rows_by_suffix(result)
+        self.assertIn("destination-conflict", rows["experiments/slug/runs/run1/ckpt/last.pt"]["hold"])
+        self.assertEqual(conflict.read_bytes(), b"already here")
+
+    def test_legacy_destination_names_the_physical_root(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        self.put(root, "stray/ckpt/old.pt", b"w" * 3000)
+        th = A.Thresholds(large_file_bytes=2000, group_files=5, group_bytes=10 ** 9)
+        A.scan([root], self.raw_out, self.report_out, th, now=FAR_FUTURE)
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz")
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, th)
+        row = result["rows"][0]
+        self.assertEqual(row["layout"], "legacy")
+        self.assertEqual(row["destination"], str(self.db / "ProjA/legacy/.claude_reports/stray/ckpt/old.pt"))
+
+    def test_referenced_candidate_is_held(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        cycle = "campaigns/c/y"
+        self.put(root, f"{cycle}/manifest.json", b"{}")
+        self.put(root, f"{cycle}/artifacts/data/big.npz", b"w" * 3000)
+        self.put(root, f"{cycle}/artifacts/summary.md", b"results come from data/big.npz\n")
+        th = A.Thresholds(large_file_bytes=2000, group_files=5, group_bytes=10 ** 9)
+        A.scan([root], self.raw_out, self.report_out, th, now=FAR_FUTURE)
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz")
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, th)
+        self.assertEqual(result["rows"][0]["hold"], ["referenced"])
+
+    def test_file_changing_while_hashed_is_held_as_changing(self):
+        root = self.build()
+        target = root / "experiments/slug/runs/run1/ckpt/last.pt"
+        state = {"done": False}
+
+        def append_once(rel):
+            if rel.endswith("last.pt") and not state["done"]:
+                state["done"] = True
+                with open(target, "ab") as stream:
+                    stream.write(b"more")
+        counts, result = self.run_pipeline(root, on_chunk=append_once)
+        self.assertEqual(counts.get("changing"), 1)
+        row = self.rows_by_suffix(result)["experiments/slug/runs/run1/ckpt/last.pt"]
+        self.assertIn("changing", row["hold"])
+        self.assertIsNone(row["sha256"])
+
+    def test_deadline_marks_remaining_as_not_hashed_and_rerun_resumes(self):
+        root = self.build()
+        A.scan([root], self.raw_out, self.report_out, self.th, now=FAR_FUTURE)
+        counts = A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                                   thresholds=self.th, deadline=time.monotonic() - 1)
+        self.assertEqual(list(counts), ["not-hashed: deadline"])
+        again = A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                                  thresholds=self.th, resume=True)
+        self.assertEqual(again, {})   # every id already has a row; none is recomputed
+        statuses = {r["status"] for r in read_gz(self.raw_out / "hashes.jsonl.gz")}
+        self.assertEqual(statuses, {"not-hashed: deadline"})
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, self.th)
+        self.assertTrue(all("not-hashed" in r["hold"] for r in result["rows"]))
+
+    def test_whole_pipeline_changes_nothing_and_creates_no_destination(self):
+        root = self.build()
+        before = tree_state(root)
+        self.run_pipeline(root)
+        self.assertEqual(tree_state(root), before)
+        self.assertFalse(self.db.exists())
+        # Only the two write roots were created.
+        self.assertEqual({p.name for p in (self.tmp / "out").iterdir()}, {"raw", "report"})
+
+
+class RemoteFixture(Fixture):
+    FAKE_SSH = r"""#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_DIR/ssh-args"
+while [ "$#" -gt 0 ]; do
+  case "$1" in -o|-p|-F) shift 2 ;; -*) shift ;; *) shift; break ;; esac
+done
+case "$FAKE_SSH_MODE" in
+  unreachable) echo "ssh: connect to host xavier.invalid port 1689: Connection refused" >&2; exit 255 ;;
+  hang) exec sleep 30 ;;
+esac
+exec bash -c "$*"
+"""
+    FAKE_RCLONE = r"""#!/bin/sh
+verb=$1
+printf '%s\0' "$@" >> "$FAKE_DIR/rclone-args"
+printf '\n' >> "$FAKE_DIR/rclone-args"
+echo "$verb" >> "$FAKE_DIR/verbs"
+case "$verb" in
+  version) echo "rclone v1.99" ;;
+  about)
+    if [ "$FAKE_RCLONE_MODE" = "auth" ]; then echo "401 Unauthorized: token expired" >&2; exit 1; fi
+    echo '{"total":1000,"used":600,"free":400}' ;;
+  size) echo '{"count":3,"bytes":42}' ;;
+  lsf)
+    for last; do :; done
+    case "$*" in
+      *--dirs-only*) cat "$FAKE_DIR/dirs" ;;
+      *) key=$(printf '%s' "$last" | tr '/: ' '___')
+         [ "$FAKE_RCLONE_MODE" = "lsf-fail" ] && { echo "boom" >&2; exit 4; }
+         cat "$FAKE_DIR/lsf-$key" ;;
+    esac ;;
+  *) echo "unexpected verb $verb" >&2; exit 9 ;;
+esac
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = self.tmp / "fake"
+        (self.fake / "bin").mkdir(parents=True)
+        (self.fake / "home").mkdir()
+        for name, text in (("ssh", self.FAKE_SSH), ("rclone", self.FAKE_RCLONE)):
+            path = self.fake / "bin" / name
+            path.write_text(text)
+            path.chmod(0o755)
+        # PATH is only added by the login shell, like the real ~/.local/bin/rclone.
+        (self.fake / "home" / ".bash_profile").write_text(f'export PATH="{self.fake}/bin:$PATH"\n')
+        config = self.tmp / "hosts.yaml"
+        config.write_text("schema_version: 1\nrun_root: /tmp/run-root\nhosts:\n  xavier:\n"
+                          "    ssh_host: xavier.invalid\n    ssh_user: tester\n    ssh_port: 1689\n", encoding="utf-8")
+        env = {"COMPUTE_HOSTS_CONFIG": str(config), "HOME": str(self.fake / "home"), "FAKE_DIR": str(self.fake),
+               "PATH": f"{self.fake}/bin:{os.environ['PATH']}", "FAKE_SSH_MODE": "", "FAKE_RCLONE_MODE": ""}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (self.fake / "dirs").write_text("NN_Zoo/\nNN_Zoo/ProjA/\nNN_Zoo/ProjB/\nOnlyRemote/\n")
+        self.listing("onedrive:artifact_backup/NN_Zoo/ProjA", "a/x.txt\t5\nb c/y\tz.wav\t7\n")
+        self.listing("onedrive:artifact_backup/NN_Zoo/ProjB", "q.md\t9\n")
+        self.listing("onedrive:artifact_backup/OnlyRemote", "r.bin\t3\n")
+
+    def listing(self, remote_path, text):
+        key = remote_path.replace("/", "_").replace(":", "_").replace(" ", "_")
+        (self.fake / f"lsf-{key}").write_text(text)
+
+    def verbs(self):
+        path = self.fake / "verbs"
+        return path.read_text().split() if path.exists() else []
+
+
+class RemoteTests(RemoteFixture):
+    def test_only_allowed_verbs_build_a_script(self):
+        for action in ("lsf-files", "lsf-dirs", "size", "about", "version"):
+            self.assertTrue(A.build_remote_script(action, "onedrive:x").startswith("rclone "))
+        for forbidden in ("sync", "delete", "purge", "copy", "move", "mkdir", "lsf-files; rm -rf /", "cleanup"):
+            with self.assertRaises(A.AuditError):
+                A.build_remote_script(forbidden, "onedrive:x")
+        self.assertFalse(A.remote_verb_allowed("sync"))
+        self.assertTrue(A.remote_verb_allowed("lsf"))
+
+    def test_ssh_argv_comes_from_ssh_prefix_with_user_port_and_one_quoted_word(self):
+        A.remote_json("xavier", "size", "onedrive:artifact_backup_trash")
+        args = (self.fake / "ssh-args").read_text().splitlines()
+        self.assertIn("BatchMode=yes", args)
+        self.assertEqual(args[args.index("-p") + 1], "1689")
+        self.assertIn("tester@xavier.invalid", args)
+        self.assertTrue(args[-1].startswith("bash -lc "))
+        self.assertEqual(sum(1 for word in args if word.startswith("bash -lc")), 1)
+
+    def test_listing_carries_real_tabs_and_awkward_remote_paths_survive_the_second_shell(self):
+        awkward = "onedrive:artifact_backup/NN_Zoo/we ird\tname's \"x\""
+        self.listing(awkward, "f g\t11\n")
+        row = A.remote_list("xavier", awkward, self.tmp / "out" / "awkward.lsf.gz", timeout=60)
+        args = (self.fake / "rclone-args").read_text().split("\0")
+        self.assertIn(awkward, args)           # one intact argument
+        self.assertIn("\t", args)              # --separator arrived as a real tab
+        self.assertIn("lsf", args)
+        self.assertEqual((row["status"], row["files"], row["bytes"]), ("measured", 1, 11))
+
+    def test_probe_reasons(self):
+        self.assertTrue(A.remote_probe("xavier")["ok"])
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
+            self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "ssh-unreachable"})
+        with mock.patch.dict(os.environ, {"FAKE_RCLONE_MODE": "auth"}):
+            self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "auth-failed"})
+        (self.fake / "bin" / "rclone").unlink()
+        self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "rclone-missing"})
+
+    def test_measure_totals_only_complete_prefixes_and_names_remote_only_prefixes(self):
+        result = A.remote_measure("xavier", self.raw_out, prefixes=None)
+        names = [row["name"] for row in result["prefixes"]]
+        self.assertEqual(names, ["NN_Zoo/ProjA", "NN_Zoo/ProjB", "OnlyRemote"])
+        self.assertEqual(result["status"], "measured")
+        self.assertEqual((result["totals"]["files"], result["totals"]["bytes"]), (4, 24))
+        self.assertEqual(result["trash"]["value"], {"count": 3, "bytes": 42})
+        self.assertEqual(result["host"], "xavier")
+        self.assertNotIn("1689", json.dumps(result))
+        self.assertNotIn("tester", json.dumps(result))
+        self.assertLessEqual(set(self.verbs()), {"version", "about", "lsf", "size"})
+
+    def test_failed_prefix_is_unmeasured_never_zero(self):
+        with mock.patch.dict(os.environ, {"FAKE_RCLONE_MODE": "lsf-fail"}):
+            result = A.remote_measure("xavier", self.raw_out, prefixes=["NN_Zoo/ProjA"])
+        row = result["prefixes"][0]
+        self.assertEqual(row["status"], "unmeasured")
+        self.assertIn("rclone-failed", row["reason"])
+        self.assertNotIn("files", row)
+        self.assertEqual(result["totals"]["files"], 0)
+        self.assertEqual(result["status"], "partial")
+
+    def test_prefix_timeout_is_partial_and_not_in_totals(self):
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "hang"}):
+            row = A.remote_list("xavier", "onedrive:artifact_backup/NN_Zoo/ProjA", self.tmp / "t.lsf.gz", timeout=1)
+        self.assertEqual((row["status"], row["reason"]), ("partial", "timeout"))
+
+    def test_probe_failure_leaves_the_whole_remote_stage_unmeasured(self):
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
+            result = A.remote_measure("xavier", self.raw_out)
+        self.assertEqual((result["status"], result["reason"]), ("unmeasured", "ssh-unreachable"))
+        self.assertEqual(result["prefixes"], [])
+
+    def test_unknown_host_is_refused(self):
+        with self.assertRaises(A.AuditError):
+            A.remote_probe("nope")
+
+
+class CompareTests(Fixture):
+    def gz(self, name, text):
+        path = self.tmp / name
+        with gzip.open(path, "wt", encoding="utf-8") as stream:
+            stream.write(text)
+        return path
+
+    def test_missing_extra_and_size_difference_are_counted(self):
+        nas = self.gz("nas.gz", "d/b\t2\nd/a\t1\nd/c\t3\nd/only-nas\t9\n")
+        remote1 = self.gz("r1.gz", "d/a\t1\nd/c\t4\n")
+        remote2 = self.gz("r2.gz", "d/b\t2\nd/only-remote\t5\n")
+        counts = A.compare_lists(nas, [remote1, remote2], self.tmp / "work")
+        self.assertEqual((counts["nas_only"], counts["remote_only"], counts["size_diff"], counts["same"]),
+                         (1, 1, 1, 2))
+        self.assertEqual(counts["nas_only_bytes"], 9)
+        self.assertEqual(counts["samples"]["size_diff"], ["d/c"])
+
+
+class InventoryTests(RemoteFixture):
+    """`audit inventory`: five resumable stages and the six report files, against fake ssh/rclone."""
+
+    TH = {"large_file_bytes": 2000, "group_files": 5, "group_bytes": 10 ** 9, "recent_seconds": -1}
+
+    def setUp(self):
+        super().setUp()
+        PipelineFixture.build(self)            # ProjA/.claude_reports: cycles, ckpt, legacy, declared output
+        self.put(self.zoo / "ProjB" / ".agent_reports", "experiments/s/runs/r/ckpt/m.pt", b"PK\x03\x04" + b"w" * 3000)
+        (self.zoo / "ProjA" / ".agent_reports").symlink_to(".claude_reports")          # root-level alias
+        (self.zoo / "ProjAlias").symlink_to("ProjA")                                    # project-level alias
+        self.put(self.zoo / "ProjA_artifacts", "big/a.wav", wav_bytes(frames=3000))     # sized only
+        self.put(self.zoo / "_artifact_scratch_archive", "x/b.bin", b"b" * 70)
+        (self.fake / "dirs").write_text("NN_Zoo/\nNN_Zoo/ProjA/\nNN_Zoo/ProjAlias/\nNN_Zoo/ProjB/\nOnlyRemote/\n")
+        self.listing("onedrive:artifact_backup/NN_Zoo/ProjA",
+                     ".claude_reports/campaigns/camp1/cycSealed/artifacts/report.md\t9\n.claude_reports/ghost.txt\t4\n"
+                     ".agent_reports/campaigns/camp1/cycSealed/artifacts/report.md\t99\n")
+        self.listing("onedrive:artifact_backup/NN_Zoo/ProjAlias", ".claude_reports/ghost.txt\t4\n")
+        self.spec_path = self.tmp / "spec.json"
+        self.write_spec()
+
+    def write_spec(self, **override):
+        spec = {"schema": A.SPEC_SCHEMA, "nas_parent": str(self.zoo), "thresholds": self.TH,
+                "root_globs": ["*/.agent_reports", "*/.claude_reports"],
+                "size_only_globs": ["*_artifacts", "_artifact_scratch_archive"],
+                "raw_out": str(self.raw_out), "report_out": str(self.report_out), "db_root": str(self.db),
+                "remote": {"host": "xavier", "root": "onedrive:artifact_backup",
+                           "trash_root": "onedrive:artifact_backup_trash", "prefix_timeout": 60,
+                           "total_deadline": 120},
+                "hash_deadline_seconds": 600}
+        spec.update(override)
+        self.spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        return spec
+
+    def summary(self):
+        return json.loads((self.report_out / "inventory-summary.json").read_text(encoding="utf-8"))
+
+    def test_inventory_runs_end_to_end_and_changes_nothing(self):
+        before = tree_state(self.zoo)
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path)]), 0)
+        self.assertEqual(tree_state(self.zoo), before)
+        self.assertFalse(self.db.exists())
+        for name in A.INVENTORY_FILES:
+            self.assertTrue((self.report_out / name).is_file(), name)
+        summary = self.summary()
+        # totals equal an independent scan of the same roots
+        roots = A.discover_roots(self.zoo)
+        independent = A.scan(roots, self.tmp / "chk" / "raw", self.tmp / "chk" / "report",
+                             A.Thresholds(**self.TH), now=FAR_FUTURE)
+        nas = summary["nas"]["totals"]
+        self.assertEqual((nas["files"], nas["bytes"]), (independent["totals"]["files"], independent["totals"]["bytes"]))
+        self.assertEqual(len(summary["nas"]["physical_roots"]), 2)       # ProjA (one scan for 4 names) + ProjB
+        self.assertEqual(len(summary["aliases"]), 1)
+        self.assertEqual(len(summary["aliases"][0]["names"]), 4)
+        archives = A.scan([str(self.zoo / "ProjA_artifacts"), str(self.zoo / "_artifact_scratch_archive")],
+                          self.tmp / "chk2" / "raw", self.tmp / "chk2" / "report", A.Thresholds(**self.TH), now=FAR_FUTURE)
+        self.assertEqual(summary["size_only"]["totals"]["bytes"], archives["totals"]["bytes"])
+        self.assertEqual(summary["size_only"]["totals"]["files"], 2)
+        # the size-only folders are not in the move list
+        moves = [json.loads(line) for name in ("move-list.jsonl", "holds.jsonl")
+                 for line in (self.report_out / name).read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(moves)
+        self.assertFalse([m for m in moves if "_artifacts" in m["source"] or "_artifact_scratch" in m["source"]])
+        self.assertEqual(summary["move_list"]["rows"], len(moves))
+        for row in moves:
+            self.assertTrue(row["sha256"])
+            self.assertEqual(row["sha256"] if row["type"] == "file" else None,
+                             hashlib.sha256(Path(row["source"]).read_bytes()).hexdigest() if row["type"] == "file" else None)
+        # remote: every alias copy is counted separately, remote-only prefix named, trash and account apart
+        remote = summary["remote"]
+        kinds = {p["prefix"]: p["kind"] for p in remote["prefixes"]}
+        self.assertEqual(kinds, {"NN_Zoo/ProjA": "nas-physical", "NN_Zoo/ProjAlias": "alias-copy",
+                                 "NN_Zoo/ProjB": "nas-physical", "OnlyRemote": "remote-only"})
+        self.assertEqual(remote["status"], "measured")
+        self.assertEqual(remote["trash"]["bytes"], 42)
+        self.assertEqual(remote["account_usage"]["used"], 600)
+        compare = summary["compare"]
+        self.assertEqual(compare["status"], "measured")
+        self.assertEqual(compare["size_diff"], 1)          # .agent_reports copy of report.md differs (99 vs 9)
+        self.assertGreaterEqual(compare["remote_only"], 2)  # ghost.txt twice
+        self.assertGreater(compare["nas_only"], 0)
+        # reports: host name only, 11-month figures as baseline, header of the move list
+        text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
+        self.assertIn("xavier", text)
+        for secret in ("1689", "tester", "xavier.invalid"):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, json.dumps(summary))
+        self.assertIn("비교 기준", text)
+        self.assertIn("258.3", text)
+        md = (self.report_out / "move-list.md").read_text(encoding="utf-8")
+        for needle in ("원격 보존 위험", "90일", "사용자 확인이 먼저", "이동·삭제하지 않았다", "같은 파일시스템", "SHA256"):
+            self.assertIn(needle, md)
+        # raw index lists every raw file with a matching SHA256
+        index = json.loads((self.report_out / "raw-index.json").read_text(encoding="utf-8"))
+        listed = {f["path"]: f for f in index["files"]}
+        hashes = str(self.raw_out / "targets" / "hashes.jsonl.gz")
+        self.assertIn(hashes, listed)
+        self.assertEqual(listed[hashes]["sha256"], hashlib.sha256(Path(hashes).read_bytes()).hexdigest())
+        on_disk = {str(p) for p in self.raw_out.rglob("*") if p.is_file()}
+        self.assertEqual(set(listed), on_disk)
+
+    def test_second_run_skips_finished_stages(self):
+        first = A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        self.assertEqual(first["skipped_stages"], [])
+        verbs_before = len(self.verbs())
+        second = A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        self.assertEqual(set(second["skipped_stages"]),
+                         {"scan-targets", "scan-archives", "hash", "move-list", "remote", "compare"})
+        self.assertEqual(len(self.verbs()), verbs_before)          # no second remote call
+        self.assertEqual(second["status"], "complete")
+
+    def test_remote_failure_reads_as_incomplete_and_rerun_retries_only_the_remote(self):
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
+            first = A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        self.assertEqual(first["status"], "incomplete")
+        self.assertTrue(first["nas_complete"])
+        summary = self.summary()
+        self.assertEqual(summary["remote"]["status"], "unmeasured")
+        self.assertEqual(summary["remote"]["reason"], "ssh-unreachable")
+        self.assertEqual(summary["compare"]["status"], "incomplete")
+        text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
+        self.assertIn("미완료", text)
+        self.assertIn("ssh-unreachable", text)
+        self.assertNotIn("measured", summary["remote"]["prefixes"])
+        second = A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        self.assertEqual(second["status"], "complete")
+        self.assertNotIn("remote", second["skipped_stages"])
+        self.assertIn("hash", second["skipped_stages"])
+        self.assertEqual(self.summary()["remote"]["status"], "measured")
+
+    def test_hash_deadline_leaves_not_hashed_and_a_rerun_finishes_it(self):
+        self.write_spec(remote=None)
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--deadline-seconds", "1e-9"]), 3)
+        self.assertIn("not-hashed", (self.report_out / "move-list.md").read_text(encoding="utf-8"))
+        held = [json.loads(line) for line in (self.report_out / "holds.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(held and all("not-hashed" in row["hold"] for row in held))
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path)]), 0)
+        rows = [json.loads(line) for name in ("move-list.jsonl", "holds.jsonl")
+                for line in (self.report_out / name).read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(all(r["sha256"] for r in rows))
+        self.assertFalse([r for r in rows if "not-hashed" in r["hold"]])
+
+    def test_write_root_inside_an_audited_root_is_refused_before_anything_is_written(self):
+        self.write_spec(raw_out=str(self.zoo / "ProjB" / ".agent_reports" / "inv"))
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path)]), 2)
+        self.assertFalse((self.zoo / "ProjB" / ".agent_reports" / "inv").exists())
+        self.assertFalse(self.report_out.exists())
+
+    def test_spec_without_required_keys_is_refused(self):
+        self.spec_path.write_text(json.dumps({"nas_parent": str(self.zoo)}), encoding="utf-8")
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path)]), 2)
+
+
+class CliTests(Fixture):
+    def test_scan_and_move_list_commands_write_only_the_two_roots(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        self.put(root, "experiments/s/runs/r/ckpt/m.pt", b"w" * 50)
+        common = ["--root", str(root), "--raw-out", str(self.raw_out), "--report-out", str(self.report_out),
+                  "--db-root", str(self.db), "--large-file-bytes", "10", "--recent-seconds", "0"]
+        self.assertEqual(A.main(["scan", *common]), 0)
+        self.assertEqual(A.main(["hash", "--raw-out", str(self.raw_out), "--report-out", str(self.report_out),
+                                 "--large-file-bytes", "10"]), 0)
+        self.assertEqual(A.main(["move-list", *common]), 0)
+        result = json.loads((self.report_out / "move-list.json").read_text())
+        self.assertEqual(result["summary"]["movable"], 1)
+        self.assertFalse(self.db.exists())
+
+    def test_refused_write_root_exits_with_error(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        self.put(root, "a.txt")
+        code = A.main(["scan", "--root", str(root), "--raw-out", str(root / "o"), "--report-out", str(self.report_out)])
+        self.assertEqual(code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

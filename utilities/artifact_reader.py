@@ -424,6 +424,10 @@ def _emit(payload) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     values = list(sys.argv[1:] if argv is None else argv)
+    if values and values[0] == "audit":
+        # Long read-only audit of raw data; takes explicit roots only, never the injected context.
+        import artifact_raw_audit
+        return artifact_raw_audit.main(values[1:])
     if values and values[0] in {"bucket-dirs", "glob", "spec-dir", "resolve", "hold"}:
         explicit_root = None
         for index, value in enumerate(values):

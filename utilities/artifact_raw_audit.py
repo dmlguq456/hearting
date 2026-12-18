@@ -1,0 +1,1849 @@
+#!/usr/bin/env python3
+"""Read-only audit of raw data that piled up inside artifact folders.
+
+Streams every audited root without following links, groups per-sample dumps
+into one candidate per directory, hashes candidates, writes a move list, and
+measures an allow-listed set of remote reads.  It never moves, deletes or
+creates anything outside its two write roots (`--raw-out` for bulk lists,
+`--report-out` for reports); both are checked against the audited roots first.
+
+Stdlib only.  `classify` is also the cheap per-file check the checkpoint and
+the seal use for the storage-time warning.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import datetime
+import glob
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+import shlex
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+import artifact_nofollow
+
+SCHEMA = "hearting-raw-audit/v1"
+REPORT_FOLDERS = (".agent_reports", ".claude_reports")
+CHUNK_BYTES = 1024 * 1024
+REFERENCE_FILE_BYTES = 2 * 1024 * 1024
+REFERENCE_MAX_FILES = 400
+EVIDENCE_HEAD_BYTES = 4096
+
+RAW_SUFFIXES = {
+    ".wav": "audio", ".flac": "audio", ".mat": "array", ".npy": "array", ".npz": "array",
+    ".h5": "array", ".hdf5": "array", ".pt": "weights", ".pth": "weights", ".ckpt": "weights",
+    ".safetensors": "weights", ".bin": "binary", ".pkl": "binary",
+}
+KEEP_SUFFIXES = frozenset({".json", ".yaml", ".yml", ".csv", ".md", ".html", ".png", ".pdf", ".txt", ".tsv"})
+EXAMPLE_DIRS = ("figures", "examples", "samples", "audio")
+RAW_PATH_PARTS = ("ckpt", "checkpoints")
+
+# Origin: agent-config integrations/onedrive-bisync/artifact-backup.sh (the
+# `rclone sync` filter list and --max-size).  Copied so the audit can split NAS
+# totals into "would be backed up" and "never uploaded".
+BACKUP_EXCLUDED_DIRS = frozenset({"__pycache__", ".git", "node_modules", ".pytest_cache"})
+BACKUP_OUTPUT_SUBDIRS = frozenset({"wav", "vad", "doa"})
+BACKUP_MAX_SIZE = 2 * 1024 ** 3
+
+# Remote reads this module may issue.  Anything else is refused before a
+# command string exists.
+ALLOWED_RCLONE_VERBS = frozenset({"lsf", "size", "about", "version"})
+_LSF_LIST_FLAGS = "-R --files-only --format ps --separator $'\\t'"
+_LSF_DIR_FLAGS = "-R --dirs-only --max-depth 2"
+_VERB_FLAGS = {"lsf-files": ("lsf", _LSF_LIST_FLAGS), "lsf-dirs": ("lsf", _LSF_DIR_FLAGS),
+               "size": ("size", "--json"), "about": ("about", "--json"), "version": ("version", "")}
+
+
+class AuditError(RuntimeError):
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    large_file_bytes: int = 32 * 1024 * 1024
+    group_files: int = 2000
+    group_bytes: int = 256 * 1024 * 1024
+    recent_seconds: float = 3600.0
+
+    @classmethod
+    def defaults(cls) -> "Thresholds":
+        """Start values come from the checkpoint limits so the two never drift."""
+        try:
+            import artifact_producer_interim as interim
+            limits = interim.CheckpointLimits()
+            return cls(large_file_bytes=limits.max_file_bytes, group_files=limits.max_files,
+                       group_bytes=limits.max_total_bytes)
+        except Exception:  # noqa: BLE001 - the audit must work without producer modules
+            return cls()
+
+
+# ---------------------------------------------------------------- classification
+
+def classify(rel: str, size: int = 0) -> Optional[str]:
+    """Raw-candidate kind of one relative path, "keep" for tables and reports, else None.
+
+    `size` is accepted so callers pass what they already stat; the kind never
+    depends on it.  A `.jsonl` is "jsonl": it counts only inside a grouped
+    accumulation and is never a candidate on its own.
+    """
+    parts = rel.split("/")
+    name = parts[-1].lower()
+    suffix = os.path.splitext(name)[1]
+    if suffix in RAW_SUFFIXES:
+        return RAW_SUFFIXES[suffix]
+    if suffix == ".jsonl":
+        return "jsonl"
+    dirs = parts[:-1]
+    if any(part == "ckpt" or part.startswith("checkpoints") for part in dirs):
+        return "checkpoint"
+    if suffix in KEEP_SUFFIXES:
+        return "keep"
+    if _per_sample_output(parts):
+        return "per-sample"
+    return None
+
+
+def _per_sample_output(parts: Sequence[str]) -> bool:
+    for index, part in enumerate(parts[:-1]):
+        if part == "outputs" and index + 3 < len(parts) and parts[index + 3] in BACKUP_OUTPUT_SUBDIRS:
+            return True
+    return False
+
+
+def is_candidate_kind(kind: Optional[str]) -> bool:
+    return kind not in (None, "keep")
+
+
+def in_example_dir(rel: str) -> bool:
+    parts = rel.split("/")[:-1]
+    return any(part in EXAMPLE_DIRS or part.startswith("report") for part in parts)
+
+
+def warning_line(files: int, total_bytes: int, largest: Optional[str], largest_bytes: int = 0,
+                 thresholds: Optional[Thresholds] = None) -> Optional[str]:
+    """One short line when raw candidates in an artifact folder cross a threshold; else None."""
+    th = thresholds or Thresholds.defaults()
+    if files < th.group_files and total_bytes < th.group_bytes and largest_bytes < th.large_file_bytes:
+        return None
+    shown = f", largest {largest}" if largest else ""
+    return (f"raw data in artifacts: {files} files, {total_bytes} bytes{shown}; "
+            "use raw_data_dir (AGENT_RAW_DATA_DIR) for raw output")
+
+
+def backup_eligible(rel: str, size: int, is_link: bool = False, max_size: int = BACKUP_MAX_SIZE) -> bool:
+    """Whether artifact-backup.sh would upload this file (its exclude list, --max-size, --skip-links)."""
+    if is_link or size > max_size:
+        return False
+    parts = rel.split("/")
+    if parts[0] == ".runtime" or parts[-1].endswith(".lock"):
+        return False
+    dirs = parts[:-1]
+    if any(part in BACKUP_EXCLUDED_DIRS for part in dirs):
+        return False
+    for index, part in enumerate(dirs[:-1]):
+        if part == "scratch" and dirs[index + 1].startswith("pytest-"):
+            return False
+    for index, part in enumerate(parts[:-1]):
+        if part == "artifacts" and index + 1 < len(parts) - 1 and parts[index + 1] == "experiments":
+            for j in range(index + 2, len(parts)):
+                if parts[j] == "outputs" and j + 3 < len(parts) and parts[j + 3] in BACKUP_OUTPUT_SUBDIRS:
+                    return False
+    return True
+
+
+# ---------------------------------------------------------------- roots and aliases
+
+def discover_roots(parent: Any) -> List[str]:
+    """`<parent>/*/{.agent_reports,.claude_reports}` names that exist (links included)."""
+    found = []
+    base = os.fspath(parent)
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return found
+    for name in names:
+        for folder in REPORT_FOLDERS:
+            path = os.path.join(base, name, folder)
+            if os.path.isdir(path):
+                found.append(path)
+    return found
+
+
+def alias_map(roots: Iterable[Any]) -> List[Dict[str, Any]]:
+    """Group root names by physical directory: `stat -L` identity -> physical root and its aliases."""
+    groups: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    order: List[Tuple[int, int]] = []
+    for root in roots:
+        name = os.path.abspath(os.fspath(root))
+        try:
+            info = os.stat(name)
+        except OSError:
+            groups.setdefault((-1, hash(name)), {"physical": name, "aliases": [name], "project": project_of(name),
+                                                  "error": "not-found"})
+            order.append((-1, hash(name)))
+            continue
+        key = (info.st_dev, info.st_ino)
+        physical = os.path.realpath(name)
+        if key not in groups:
+            groups[key] = {"physical": physical, "aliases": [], "project": project_of(physical), "device": info.st_dev}
+            order.append(key)
+        if name not in groups[key]["aliases"]:
+            groups[key]["aliases"].append(name)
+    return [groups[key] for key in dict.fromkeys(order)]
+
+
+def project_of(physical_root: str) -> str:
+    """The project is the directory holding the report folder (same rule as raw_data_dir)."""
+    return os.path.basename(os.path.dirname(os.path.abspath(physical_root)))
+
+
+def check_write_roots(raw_out: Any, report_out: Any, groups: Sequence[Mapping[str, Any]],
+                      db_root: Optional[Any] = None) -> Tuple[str, str]:
+    """Refuse a write root inside an audited root or an audited project's move destination."""
+    forbidden = [os.path.realpath(g["physical"]) for g in groups]
+    if db_root:
+        forbidden += [os.path.join(os.path.realpath(os.fspath(db_root)), g["project"]) for g in groups]
+    resolved = []
+    for label, value in (("raw-out", raw_out), ("report-out", report_out)):
+        path = os.path.realpath(os.fspath(value))
+        for prefix in forbidden:
+            if path == prefix or path.startswith(prefix + os.sep):
+                raise AuditError("write-root-refused", f"{label} {path} is inside {prefix}")
+        resolved.append(path)
+    return resolved[0], resolved[1]
+
+
+# ---------------------------------------------------------------- streaming walk
+
+def _scan_entries(root_fd: int, parts: Sequence[str]) -> Iterator[Tuple[str, Optional[os.stat_result], Optional[OSError]]]:
+    """Entries of one directory opened without following links; the fd closes when the iterator ends."""
+    fd = artifact_nofollow.open_relative(root_fd, list(parts)) if parts else os.dup(root_fd)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise NotADirectoryError(os.sep.join(parts))
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                try:
+                    yield entry.name, entry.stat(follow_symlinks=False), None
+                except OSError as exc:
+                    yield entry.name, None, exc
+    finally:
+        os.close(fd)
+
+
+class _Frame:
+    __slots__ = ("parts", "subdirs", "files", "bytes", "res_files", "res_bytes", "res_kinds", "res_recent",
+                 "raw_files", "raw_bytes", "ext", "groups", "unreadable", "links", "recent_raw")
+
+    def __init__(self, parts: Tuple[str, ...]):
+        self.parts = parts
+        self.subdirs: List[str] = []
+        self.files = self.bytes = self.res_files = self.res_bytes = self.res_recent = 0
+        self.raw_files = self.raw_bytes = self.links = self.unreadable = self.recent_raw = 0
+        self.res_kinds: Dict[str, List[int]] = {}
+        self.ext: Dict[str, List[int]] = {}
+        self.groups: List[str] = []
+
+
+def _add(table: Dict[str, List[int]], key: str, size: int) -> None:
+    row = table.setdefault(key, [0, 0])
+    row[0] += 1
+    row[1] += size
+
+
+class _References:
+    """Same-cycle report text (md/html/json, bounded) for 'is this raw file referenced' checks."""
+
+    def __init__(self, root_fd: int):
+        self.root_fd = root_fd
+        self.cycle: Optional[Tuple[str, ...]] = None
+        self.text = ""
+
+    def text_for(self, cycle_parts: Tuple[str, ...]) -> str:
+        if cycle_parts != self.cycle:
+            self.cycle, self.text = cycle_parts, self._load(cycle_parts)
+        return self.text
+
+    def _load(self, cycle_parts: Tuple[str, ...]) -> str:
+        chunks: List[str] = []
+        stack: List[Tuple[str, ...]] = [cycle_parts]
+        files = 0
+        while stack and files < REFERENCE_MAX_FILES:
+            parts = stack.pop()
+            try:
+                entries = list(_scan_entries(self.root_fd, parts))
+            except OSError:
+                continue
+            for name, info, _error in entries:
+                if info is None:
+                    continue
+                if stat.S_ISDIR(info.st_mode) and name != "_internal" and len(parts) - len(cycle_parts) < 4:
+                    stack.append(parts + (name,))
+                elif (stat.S_ISREG(info.st_mode) and os.path.splitext(name)[1].lower() in (".md", ".html", ".json")
+                      and info.st_size <= REFERENCE_FILE_BYTES and files < REFERENCE_MAX_FILES):
+                    files += 1
+                    try:
+                        fd = artifact_nofollow.open_relative(self.root_fd, list(parts) + [name])
+                        with os.fdopen(fd, "rb") as stream:
+                            chunks.append(stream.read(REFERENCE_FILE_BYTES).decode("utf-8", "replace"))
+                    except OSError:
+                        continue
+        return "\n".join(chunks)
+
+
+def cycle_parts_of(rel_parts: Sequence[str]) -> Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]]:
+    """(cycle dir parts, parts below its `artifacts/`) for a cycle-layout path, else None."""
+    if len(rel_parts) >= 4 and rel_parts[0] == "campaigns":
+        for width in (3, 4):  # campaigns/<camp>/<cycle>  and  campaigns/<camp>/cycles/<cycle>
+            if width == 4 and rel_parts[2] != "cycles":
+                continue
+            if len(rel_parts) > width and rel_parts[width] == "artifacts":
+                return tuple(rel_parts[:width]), tuple(rel_parts[width + 1:])
+    return None
+
+
+def walk(root: Any, thresholds: Thresholds, *, event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+         candidate_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+         file_sink: Optional[Callable[[str, int], None]] = None, now: Optional[float] = None,
+         before_directory: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """Stream one physical root: per-directory aggregates, candidates, totals.  Rows are never retained."""
+    root_path = os.path.abspath(os.fspath(root))
+    now = time.time() if now is None else now
+    event = event_sink or (lambda row: None)
+    emit = candidate_sink or (lambda row: None)
+    totals: Dict[str, Any] = {"root": root_path, "dirs": 0, "files": 0, "bytes": 0, "links": 0, "unreadable": 0,
+                              "hardlink_duplicates": 0, "recent_files": 0, "raw": {}, "ext": {},
+                              "backup": {"files": 0, "bytes": 0}, "never_uploaded": {"files": 0, "bytes": 0},
+                              "candidates": {"files": 0, "groups": 0, "bytes": 0}, "protected_examples": 0}
+    root_fd = artifact_nofollow.open_root(root_path)
+    seen: set = set()
+    refs = _References(root_fd)
+    try:
+        stack = [_Frame(())]
+        _fill(stack[0], root_fd, thresholds, now, totals, event, emit, file_sink, seen, refs, before_directory)
+        while stack:
+            frame = stack[-1]
+            if frame.subdirs:
+                child = _Frame(frame.parts + (frame.subdirs.pop(),))
+                _fill(child, root_fd, thresholds, now, totals, event, emit, file_sink, seen, refs, before_directory)
+                stack.append(child)
+                continue
+            stack.pop()
+            rel = "/".join(frame.parts)
+            if frame.res_files >= thresholds.group_files or frame.res_bytes >= thresholds.group_bytes:
+                emit({"id": rel or ".", "type": "group", "root": root_path, "rel": rel, "files": frame.res_files,
+                      "bytes": frame.res_bytes, "kinds": frame.res_kinds, "recent": frame.res_recent,
+                      "exclude": sorted(frame.groups)})
+                totals["candidates"]["groups"] += 1
+                totals["candidates"]["bytes"] += frame.res_bytes
+                frame.groups = [rel]
+                frame.res_files = frame.res_bytes = frame.res_recent = 0
+                frame.res_kinds = {}
+            event({"t": "dir", "rel": rel, "files": frame.files, "bytes": frame.bytes, "raw_files": frame.raw_files,
+                   "raw_bytes": frame.raw_bytes, "links": frame.links, "unreadable": frame.unreadable,
+                   "ext": frame.ext})
+            if stack:
+                parent = stack[-1]
+                parent.res_files += frame.res_files
+                parent.res_bytes += frame.res_bytes
+                parent.res_recent += frame.res_recent
+                for kind, (count, size) in frame.res_kinds.items():
+                    row = parent.res_kinds.setdefault(kind, [0, 0])
+                    row[0] += count
+                    row[1] += size
+                parent.groups.extend(frame.groups)
+    finally:
+        os.close(root_fd)
+    return totals
+
+
+def _fill(frame: _Frame, root_fd: int, th: Thresholds, now: float, totals: Dict[str, Any],
+          event: Callable, emit: Callable, file_sink: Optional[Callable], seen: set, refs: _References,
+          before_directory: Optional[Callable[[str], None]]) -> None:
+    rel_dir = "/".join(frame.parts)
+    totals["dirs"] += 1
+    if before_directory:
+        before_directory(rel_dir)
+    try:
+        for name, info, error in _scan_entries(root_fd, frame.parts):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if info is None:
+                frame.unreadable += 1
+                totals["unreadable"] += 1
+                event({"t": "unreadable", "rel": rel, "errno": getattr(error, "errno", None)})
+                continue
+            mode = info.st_mode
+            if stat.S_ISLNK(mode):
+                frame.links += 1
+                totals["links"] += 1
+                try:
+                    target = os.readlink(os.path.join(totals["root"], rel))
+                except OSError:
+                    target = None
+                event({"t": "link", "rel": rel, "target": target})
+                continue
+            if stat.S_ISDIR(mode):
+                frame.subdirs.append(name)
+                continue
+            if not stat.S_ISREG(mode):
+                continue
+            if info.st_nlink > 1:
+                key = (info.st_dev, info.st_ino)
+                if key in seen:
+                    totals["hardlink_duplicates"] += 1
+                    continue
+                seen.add(key)
+            _count_file(frame, rel, info, th, now, totals, emit, file_sink, refs)
+    except OSError as exc:
+        frame.unreadable += 1
+        totals["unreadable"] += 1
+        event({"t": "unreadable", "rel": rel_dir or ".", "errno": exc.errno, "directory": True})
+
+
+def _count_file(frame: _Frame, rel: str, info: os.stat_result, th: Thresholds, now: float,
+                totals: Dict[str, Any], emit: Callable, file_sink: Optional[Callable], refs: _References) -> None:
+    size = info.st_size
+    frame.files += 1
+    frame.bytes += size
+    totals["files"] += 1
+    totals["bytes"] += size
+    suffix = os.path.splitext(rel)[1].lower() or "(none)"
+    _add(frame.ext, suffix, size)
+    _add(totals["ext"], suffix, size)
+    recent = now - info.st_mtime <= th.recent_seconds
+    if recent:
+        totals["recent_files"] += 1
+    if backup_eligible(rel, size):
+        totals["backup"]["files"] += 1
+        totals["backup"]["bytes"] += size
+        if file_sink:
+            file_sink(rel, size)
+    else:
+        totals["never_uploaded"]["files"] += 1
+        totals["never_uploaded"]["bytes"] += size
+    kind = classify(rel, size)
+    if not is_candidate_kind(kind):
+        return
+    if kind != "jsonl" and in_example_dir(rel):
+        split = cycle_parts_of(rel.split("/"))
+        if split is not None:
+            text = refs.text_for(split[0])
+            below = "/".join(split[1])
+            if below and (below in text or os.path.basename(rel) in text):
+                totals["protected_examples"] += 1
+                return
+    frame.raw_files += 1
+    frame.raw_bytes += size
+    _add(totals["raw"], kind, size)
+    if kind != "jsonl" and size >= th.large_file_bytes:
+        emit({"id": rel, "type": "file", "root": totals["root"], "rel": rel, "bytes": size, "kind": kind,
+              "recent": recent, "mtime_ns": info.st_mtime_ns})
+        totals["candidates"]["files"] += 1
+        totals["candidates"]["bytes"] += size
+        return
+    frame.res_files += 1
+    frame.res_bytes += size
+    frame.res_recent += 1 if recent else 0
+    _add(frame.res_kinds, kind, size)
+
+
+def iter_group_files(root: Any, rel: str, exclude: Sequence[str], th: Thresholds) -> Iterator[Tuple[str, int]]:
+    """Candidate member files of a group directory: below `rel`, outside child groups, under the large-file size."""
+    root_path = os.path.abspath(os.fspath(root))
+    skip = set(exclude)
+    root_fd = artifact_nofollow.open_root(root_path)
+    try:
+        stack: List[Tuple[str, ...]] = [tuple(p for p in rel.split("/") if p)]
+        seen: set = set()
+        while stack:
+            parts = stack.pop()
+            here = "/".join(parts)
+            if here in skip:
+                continue
+            for name, info, _error in _scan_entries(root_fd, parts):
+                child = f"{here}/{name}" if here else name
+                if info is None or stat.S_ISLNK(info.st_mode):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    stack.append(parts + (name,))
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink > 1:
+                        key = (info.st_dev, info.st_ino)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    kind = classify(child, info.st_size)
+                    if is_candidate_kind(kind) and not (kind != "jsonl" and info.st_size >= th.large_file_bytes):
+                        yield child, info.st_size
+    finally:
+        os.close(root_fd)
+
+
+# ---------------------------------------------------------------- content evidence
+
+def content_evidence(root: Any, rel: str, kind: str = "file", limit: int = 3) -> List[Dict[str, Any]]:
+    """Header facts of up to `limit` sample files (4 KiB heads); jsonl keeps key names only."""
+    root_path = os.path.abspath(os.fspath(root))
+    samples: List[str] = []
+    root_fd = artifact_nofollow.open_root(root_path)
+    try:
+        if kind == "file":
+            samples = [rel]
+        else:
+            for child, _size in iter_group_files(root_path, rel, (), Thresholds(large_file_bytes=1 << 62)):
+                samples.append(child)
+                if len(samples) >= limit:
+                    break
+        found = []
+        for child in sorted(samples)[:limit]:
+            found.append({"file": child, **_head_facts(root_fd, child)})
+        return found
+    finally:
+        os.close(root_fd)
+
+
+def _head_facts(root_fd: int, rel: str) -> Dict[str, Any]:
+    try:
+        fd = artifact_nofollow.open_relative(root_fd, rel.split("/"))
+        with os.fdopen(fd, "rb") as stream:
+            head = stream.read(EVIDENCE_HEAD_BYTES)
+    except OSError as exc:
+        return {"format": "unreadable", "errno": exc.errno}
+    suffix = os.path.splitext(rel)[1].lower()
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        facts: Dict[str, Any] = {"format": "wav"}
+        index = head.find(b"fmt ", 12)
+        if index >= 0 and len(head) >= index + 24:
+            channels = int.from_bytes(head[index + 10:index + 12], "little")
+            rate = int.from_bytes(head[index + 12:index + 16], "little")
+            facts.update(channels=channels, sample_rate=rate)
+        return facts
+    if head.startswith(b"MATLAB 5.0"):
+        return {"format": "mat-v5", "header": head[:20].decode("ascii", "replace").strip()}
+    if head.startswith(b"\x89HDF\r\n\x1a\n"):
+        return {"format": "hdf5-or-mat-v7.3"}
+    if head.startswith(b"\x93NUMPY"):
+        facts = {"format": "npy"}
+        try:
+            length = int.from_bytes(head[8:10], "little") if head[6] == 1 else int.from_bytes(head[8:12], "little")
+            start = 10 if head[6] == 1 else 12
+            header = ast.literal_eval(head[start:start + length].decode("latin-1").strip())
+            facts.update(dtype=str(header.get("descr")), shape=list(header.get("shape", ())))
+        except (ValueError, SyntaxError, IndexError, AttributeError):
+            facts["header"] = "unparsed"
+        return facts
+    if head.startswith(b"PK\x03\x04"):
+        return {"format": "zip"}
+    if head[:1] == b"\x80":
+        return {"format": "pickle"}
+    if suffix == ".jsonl":
+        line = head.split(b"\n", 1)[0]
+        try:
+            record = json.loads(line.decode("utf-8", "replace"))
+            return {"format": "jsonl", "keys": sorted(record) if isinstance(record, dict) else type(record).__name__}
+        except ValueError:
+            return {"format": "jsonl", "keys": "unparsed"}
+    return {"format": "unknown", "head_hex": head[:8].hex()}
+
+
+# ---------------------------------------------------------------- hashing
+
+def _identity(info: os.stat_result) -> Tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def hash_file(root_fd: int, rel: str, on_chunk: Optional[Callable[[str], None]] = None) -> Tuple[str, int]:
+    """SHA256 and size of one file; raises AuditError('changing') when it changed while read."""
+    fd = artifact_nofollow.open_relative(root_fd, rel.split("/"))
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise AuditError("non-regular", rel)
+        digest = hashlib.sha256()
+        size = 0
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            while True:
+                chunk = stream.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+                if on_chunk:
+                    on_chunk(rel)
+        after = os.fstat(fd)
+        if _identity(before) != _identity(after) or size != after.st_size:
+            raise AuditError("changing", rel)
+        return digest.hexdigest(), size
+    finally:
+        os.close(fd)
+
+
+class _GzipWriter(gzip.GzipFile):
+    """Deterministic gzip (no name or time in the header) that also closes the file it wrote to."""
+
+    def __init__(self, path: Path, mode: str):
+        self._raw = open(path, mode)
+        super().__init__(filename="", mode=mode, fileobj=self._raw, mtime=0)
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._raw.close()
+
+
+def _open_gz_write(path: Path, mode: str = "wb") -> gzip.GzipFile:
+    return _GzipWriter(path, mode)
+
+
+def _read_jsonl_gz(path: Path) -> Iterator[Dict[str, Any]]:
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                yield json.loads(line)
+
+
+def _file_sha256(path: Path) -> Tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(CHUNK_BYTES), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def hash_candidates(list_gz: Any, out_gz: Any, *, thresholds: Optional[Thresholds] = None, resume: bool = True,
+                    deadline: Optional[float] = None, on_chunk: Optional[Callable[[str], None]] = None,
+                    retry_not_hashed: bool = False) -> Dict[str, int]:
+    """Hash every candidate in `list_gz`, appending one result line each; a rerun skips finished ids.
+
+    Group members are written to `<out dir>/group-lists/<id>.jsonl.gz`; the result row carries the list file's
+    own SHA256.  A deadline marks the rest `not-hashed: deadline`; with `retry_not_hashed` a rerun hashes those
+    again (the newest row of an id wins in `move_list`).
+    """
+    th = thresholds or Thresholds.defaults()
+    out = Path(out_gz)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    done: set = set()
+    if resume and out.exists():
+        try:
+            latest = {row["id"] + "\0" + row["root"]: row["status"] for row in _read_jsonl_gz(out)}
+            done = {key for key, status in latest.items()
+                    if not (retry_not_hashed and str(status).startswith("not-hashed"))}
+        except (OSError, EOFError, ValueError):
+            done = set()
+    counts: Dict[str, int] = {}
+    fds: Dict[str, int] = {}
+    mode = "ab" if resume and out.exists() else "wb"
+    try:
+        with _open_gz_write(out, mode) as sink:
+            for row in _read_jsonl_gz(Path(list_gz)):
+                key = row["id"] + "\0" + row["root"]
+                if key in done:
+                    continue
+                result = {"id": row["id"], "root": row["root"], "type": row["type"]}
+                if deadline is not None and time.monotonic() > deadline:
+                    result["status"] = "not-hashed: deadline"
+                else:
+                    root_fd = fds.get(row["root"])
+                    if root_fd is None:
+                        try:
+                            root_fd = fds[row["root"]] = artifact_nofollow.open_root(row["root"])
+                        except OSError as exc:
+                            root_fd = None
+                            result["status"] = "unreadable"
+                            result["errno"] = exc.errno
+                    if root_fd is not None:
+                        _hash_row(row, result, root_fd, out.parent, th, deadline, on_chunk)
+                counts[result["status"]] = counts.get(result["status"], 0) + 1
+                sink.write((json.dumps(result, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+    return counts
+
+
+def _hash_row(row: Mapping[str, Any], result: Dict[str, Any], root_fd: int, out_dir: Path, th: Thresholds,
+              deadline: Optional[float], on_chunk: Optional[Callable[[str], None]]) -> None:
+    try:
+        if row["type"] == "file":
+            sha, size = hash_file(root_fd, row["rel"], on_chunk)
+            result.update(status="ok", sha256=sha, bytes=size)
+            return
+        lists = out_dir / "group-lists"
+        lists.mkdir(parents=True, exist_ok=True)
+        name = hashlib.sha256((row["root"] + "\0" + row["id"]).encode("utf-8")).hexdigest()[:24]
+        target = lists / f"{name}.jsonl.gz"
+        temp = lists / f"{name}.jsonl.gz.partial"
+        files = total = 0
+        status = "ok"
+        with _open_gz_write(temp) as sink:
+            for rel, _size in iter_group_files(row["root"], row["rel"], row.get("exclude", ()), th):
+                if deadline is not None and time.monotonic() > deadline:
+                    status = "not-hashed: deadline"
+                    break
+                try:
+                    sha, size = hash_file(root_fd, rel, on_chunk)
+                except AuditError as exc:
+                    sink.write((json.dumps({"rel": rel, "status": exc.code}) + "\n").encode("utf-8"))
+                    status = "changing" if status == "ok" else status
+                    continue
+                except OSError as exc:
+                    sink.write((json.dumps({"rel": rel, "status": "unreadable", "errno": exc.errno}) + "\n").encode("utf-8"))
+                    status = "unreadable" if status == "ok" else status
+                    continue
+                files += 1
+                total += size
+                sink.write((json.dumps({"rel": rel, "sha256": sha, "bytes": size}, sort_keys=True) + "\n").encode("utf-8"))
+        if status == "not-hashed: deadline":
+            os.unlink(temp)
+            result["status"] = status
+            return
+        os.replace(temp, target)
+        list_sha, list_size = _file_sha256(target)
+        result.update(status=status, sha256=list_sha, bytes=total, files=files, list_file=str(target),
+                      list_bytes=list_size)
+    except AuditError as exc:
+        result["status"] = exc.code
+    except OSError as exc:
+        result["status"] = "unreadable"
+        result["errno"] = exc.errno
+
+
+# ---------------------------------------------------------------- move list
+
+def _declared_outputs(root: str, cycle_rel: Tuple[str, ...]) -> Tuple[List[str], int]:
+    """Declared output prefixes of a cycle's routes, and how many routes could not be resolved."""
+    cycle = Path(root, *cycle_rel)
+    try:
+        manifest = json.loads((cycle / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], 0
+    declared: List[str] = []
+    unresolved = 0
+    for route in manifest.get("routes") or []:
+        route_id = route.get("route_id") if isinstance(route, dict) else None
+        record = Path(root, ".runtime", "routes", f"{route_id}.json") if route_id else None
+        try:
+            data = json.loads(record.read_text(encoding="utf-8")) if record else None
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            unresolved += 1
+            continue
+        for node in data.get("nodes") or []:
+            for output in (node.get("outputs") or []) if isinstance(node, dict) else []:
+                if isinstance(output, str) and output:
+                    declared.append(output.strip("/"))
+    return declared, unresolved
+
+
+def _bundle_dirs(root: str, cycle_rel: Tuple[str, ...]) -> List[str]:
+    folder = Path(root, *cycle_rel, "artifacts", "_internal", "directory-bundles")
+    found = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return found
+    for name in names:
+        try:
+            body = json.loads((folder / name).read_text(encoding="utf-8"))
+            path = (body.get("directory") or {}).get("path")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(path, str):
+            found.append(path.strip("/"))
+    return found
+
+
+def destination_for(db_root: str, project: str, physical_name: str, rel: str) -> Tuple[str, str]:
+    """(destination path, layout) for a source path relative to its report root."""
+    parts = rel.split("/")
+    base = os.path.join(db_root, project)
+    split = cycle_parts_of(parts)
+    if split is not None:
+        cycle_dir, below = split
+        campaign, cycle = (cycle_dir[1], cycle_dir[-1])
+        return os.path.join(base, "campaigns", campaign, cycle, *below), "cycle"
+    if len(parts) >= 5 and parts[0] == "experiments" and parts[2] == "runs" and "ckpt" in parts[4:]:
+        return os.path.join(base, *parts), "checkpoint"
+    return os.path.join(base, "legacy", physical_name, *parts), "legacy"
+
+
+def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, Any]], db_root: Any,
+              thresholds: Optional[Thresholds] = None) -> Dict[str, Any]:
+    """Rows `{source, destination, sha256, bytes, kind, evidence, hold, group_id}`; nothing is moved."""
+    th = thresholds or Thresholds.defaults()
+    db = os.path.abspath(os.fspath(db_root))
+    by_root = {os.path.abspath(g["physical"]): g for g in groups}
+    hashed = {row["id"] + "\0" + row["root"]: row for row in _read_jsonl_gz(Path(hashes_gz))} if hashes_gz else {}
+    rows: List[Dict[str, Any]] = []
+    declared_cache: Dict[Tuple[str, Tuple[str, ...]], Tuple[List[str], int]] = {}
+    bundle_cache: Dict[Tuple[str, Tuple[str, ...]], List[str]] = {}
+    unresolved_routes = 0
+    refs: Dict[str, _References] = {}
+    fds: Dict[str, int] = {}
+    try:
+        for cand in _read_jsonl_gz(Path(candidates_gz)):
+            root = cand["root"]
+            group = by_root.get(root, {"project": project_of(root)})
+            rel = cand["rel"]
+            parts = tuple(p for p in rel.split("/") if p)
+            dest, layout = destination_for(db, group["project"], os.path.basename(root), rel)
+            hold: List[str] = []
+            result = hashed.get(cand["id"] + "\0" + root)
+            sha, size = None, cand.get("bytes")
+            if result is None:
+                hold.append("not-hashed")
+            elif result["status"] == "ok":
+                sha, size = result["sha256"], result.get("bytes", size)
+            elif result["status"].startswith("not-hashed"):
+                hold.append("not-hashed")
+            else:
+                hold.append(result["status"])  # changing / unreadable
+            if cand.get("recent") or cand.get("type") == "group" and cand.get("recent"):
+                hold.append("active-run")
+            split = cycle_parts_of(parts)
+            if "raw-results" in parts:
+                hold.append("raw-results-bundle")
+            if split is not None:
+                cycle_dir, below = split
+                key = (root, cycle_dir)
+                if key not in declared_cache:
+                    declared_cache[key] = _declared_outputs(root, cycle_dir)
+                    unresolved_routes += declared_cache[key][1]
+                    bundle_cache[key] = _bundle_dirs(root, cycle_dir)
+                below_path = "/".join(below)
+                for output in declared_cache[key][0]:
+                    if below_path == output or below_path.startswith(output + "/") or output.startswith(below_path + "/"):
+                        hold.append("declared-output")
+                        break
+                for bundle in bundle_cache[key]:
+                    inner = bundle[len("artifacts/"):] if bundle.startswith("artifacts/") else bundle
+                    if below_path == inner or below_path.startswith(inner + "/") or inner.startswith(below_path + "/"):
+                        hold.append("raw-results-bundle")
+                        break
+                if not os.path.isfile(os.path.join(root, *cycle_dir, "manifest.json")):
+                    hold.append("active-run")
+                if root not in fds:
+                    fds[root] = artifact_nofollow.open_root(root)
+                    refs[root] = _References(fds[root])
+                text = refs[root].text_for(cycle_dir)
+                if below_path and (below_path in text or os.path.basename(below_path) in text):
+                    hold.append("referenced")
+            if os.path.lexists(dest):
+                hold.append("destination-conflict")
+            if _device_of_existing(dest) not in (None, _device_of_existing(os.path.join(root, rel))):
+                hold.append("cross-filesystem")
+            try:
+                evidence = content_evidence(root, rel, "file" if cand["type"] == "file" else "group")
+            except OSError:
+                evidence = []
+            row = {"source": os.path.join(root, rel), "destination": dest, "sha256": sha, "bytes": size,
+                   "kind": cand.get("kind") or sorted((cand.get("kinds") or {"mixed": 0}))[0],
+                   "type": cand["type"], "layout": layout, "project": group["project"], "evidence": evidence,
+                   "hold": sorted(set(hold)), "group_id": cand["id"] if cand["type"] == "group" else None}
+            if cand["type"] == "group" and result:
+                row.update(files=result.get("files"), list_file=result.get("list_file"),
+                           list_bytes=result.get("list_bytes"))
+            rows.append(row)
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+    movable = [r for r in rows if not r["hold"]]
+    return {"schema": SCHEMA, "rows": rows,
+            "summary": {"rows": len(rows), "movable": len(movable), "held": len(rows) - len(movable),
+                        "movable_bytes": sum(r["bytes"] or 0 for r in movable),
+                        "held_bytes": sum(r["bytes"] or 0 for r in rows if r["hold"]),
+                        "unresolved_routes": unresolved_routes}}
+
+
+def _device_of_existing(path: str) -> Optional[int]:
+    current = os.path.abspath(path)
+    while True:
+        try:
+            return os.lstat(current).st_dev
+        except OSError:
+            parent = os.path.dirname(current)
+            if parent == current:
+                return None
+            current = parent
+
+
+# ---------------------------------------------------------------- remote (allow-listed reads)
+
+def _compute_hosts():
+    spec = importlib.util.spec_from_file_location("_audit_compute_hosts", Path(__file__).with_name("compute-hosts.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def build_remote_script(action: str, target: str = "") -> str:
+    """Fixed template for one allowed rclone read; the remote path is quoted as one word."""
+    if action not in _VERB_FLAGS:
+        verb = action.split("-")[0]
+        raise AuditError("verb-not-allowed", verb)
+    verb, flags = _VERB_FLAGS[action]
+    if verb not in ALLOWED_RCLONE_VERBS:
+        raise AuditError("verb-not-allowed", verb)
+    parts = ["rclone", verb] + ([flags] if flags else []) + ([shlex.quote(target)] if target else [])
+    return " ".join(parts)
+
+
+def remote_verb_allowed(verb: str) -> bool:
+    return verb in ALLOWED_RCLONE_VERBS
+
+
+def _remote_argv(hosts_module, host: Mapping[str, Any], script: str) -> List[str]:
+    prefix = hosts_module.ssh_prefix(host)
+    return prefix + [f"bash -lc {shlex.quote(script)}"] if prefix else ["bash", "-lc", script]
+
+
+def _resolve_host(name: str) -> Tuple[Any, Mapping[str, Any]]:
+    hosts = _compute_hosts()
+    try:
+        config = hosts.load_config()
+    except Exception as exc:  # noqa: BLE001
+        raise AuditError("host-config", str(exc)) from exc
+    host = config["hosts"].get(name)
+    if host is None:
+        raise AuditError("unknown-host", name)
+    return hosts, host
+
+
+def _classify_failure(returncode: int, stderr: str) -> str:
+    text = stderr.lower()
+    if "timed out" in text and returncode == 255:
+        return "timeout"
+    if returncode == 255 or "connection" in text or "ssh:" in text:
+        return "ssh-unreachable"
+    if "command not found" in text or returncode == 127 or "rclone: not found" in text:
+        return "rclone-missing"
+    if any(word in text for word in ("unauthorized", "token", "oauth", "auth")):
+        return "auth-failed"
+    return f"rclone-failed rc={returncode}"
+
+
+def remote_probe(host_name: str, remote_root: str = "onedrive:") -> Dict[str, Any]:
+    """First step: rclone present and the account answers `about`.  Failure names its reason."""
+    hosts, host = _resolve_host(host_name)
+    script = (f"command -v rclone >/dev/null || {{ echo 'rclone: command not found' >&2; exit 127; }}; "
+              f"{build_remote_script('version')} | head -1 && {build_remote_script('about', remote_root)}")
+    done = hosts.remote(host, script, timeout=120)
+    if done.returncode != 0:
+        return {"ok": False, "reason": _classify_failure(done.returncode, (done.stderr or "") + (done.stdout or ""))}
+    about = None
+    for line in reversed((done.stdout or "").splitlines()):
+        if line.startswith("{"):
+            try:
+                about = json.loads(line)
+            except ValueError:
+                pass
+            break
+    if about is None:
+        text = (done.stdout or "")
+        try:
+            about = json.loads(text[text.index("{"):])
+        except ValueError:
+            about = None
+    return {"ok": True, "about": about}
+
+
+def _gz_listing_stats(path: Path) -> Tuple[int, int, bool]:
+    files = total = 0
+    try:
+        with gzip.open(path, "rb") as stream:
+            for line in stream:
+                text = line.rstrip(b"\n")
+                if not text:
+                    continue
+                _name, _sep, size = text.rpartition(b"\t")
+                files += 1
+                total += int(size) if size.isdigit() else 0
+        return files, total, True
+    except (OSError, EOFError):
+        return files, total, False
+
+
+def remote_list(host_name: str, remote_path: str, out_gz: Any, *, timeout: float = 3600.0) -> Dict[str, Any]:
+    """Stream `rclone lsf` of one prefix, gzip-compressed on the remote side, into a local file."""
+    hosts, host = _resolve_host(host_name)
+    script = "set -o pipefail; " + build_remote_script("lsf-files", remote_path) + " | gzip -c"
+    argv = _remote_argv(hosts, host, script)
+    out = Path(out_gz)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    err = out.with_suffix(out.suffix + ".err")
+    status: Dict[str, Any] = {"prefix": remote_path, "list_file": str(out)}
+    with open(out, "wb") as sink, open(err, "wb") as errsink:
+        proc = subprocess.Popen(argv, stdout=sink, stderr=errsink, start_new_session=True)
+        try:
+            proc.wait(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                proc.kill()
+            proc.wait()
+            timed_out = True
+    stderr = err.read_text(encoding="utf-8", errors="replace")
+    os.unlink(err)
+    files, total, intact = _gz_listing_stats(out)
+    if timed_out:
+        status.update(status="partial", reason="timeout", files=files, bytes=total)
+    elif proc.returncode != 0:
+        status.update(status="unmeasured", reason=_classify_failure(proc.returncode, stderr))
+    elif not intact:
+        status.update(status="partial", reason="truncated-listing", files=files, bytes=total)
+    else:
+        status.update(status="measured", files=files, bytes=total)
+    return status
+
+
+def remote_dirs(host_name: str, remote_root: str, timeout: float = 600.0) -> List[str]:
+    hosts, host = _resolve_host(host_name)
+    done = hosts.remote(host, build_remote_script("lsf-dirs", remote_root), timeout=timeout)
+    if done.returncode != 0:
+        raise AuditError("remote-dirs", _classify_failure(done.returncode, done.stderr or ""))
+    names = [line.strip("/") for line in (done.stdout or "").splitlines() if line.strip()]
+    top = {n for n in names if "/" not in n}
+    deep = {n for n in names if n.count("/") == 1}
+    with_children = {n.split("/")[0] for n in deep}
+    return sorted(deep | (top - with_children))
+
+
+def remote_json(host_name: str, action: str, target: str, timeout: float = 3600.0) -> Dict[str, Any]:
+    hosts, host = _resolve_host(host_name)
+    done = hosts.remote(host, build_remote_script(action, target), timeout=timeout)
+    if done.returncode != 0:
+        return {"status": "unmeasured", "reason": _classify_failure(done.returncode, done.stderr or "")}
+    try:
+        return {"status": "measured", "value": json.loads(done.stdout)}
+    except ValueError:
+        return {"status": "unmeasured", "reason": "unparsable-output"}
+
+
+def remote_measure(host_name: str, raw_out: Any, *, remote_root: str = "onedrive:artifact_backup",
+                   trash_root: str = "onedrive:artifact_backup_trash", prefixes: Optional[Sequence[str]] = None,
+                   prefix_timeout: float = 3600.0, total_deadline: float = 14400.0) -> Dict[str, Any]:
+    """Measure the remote tree; unmeasured parts say why and never count as zero."""
+    result: Dict[str, Any] = {"schema": SCHEMA, "host": host_name, "remote_root": remote_root, "prefixes": []}
+    probe = remote_probe(host_name)
+    if not probe["ok"]:
+        result.update(status="unmeasured", reason=probe["reason"])
+        return result
+    result["account"] = probe.get("about")
+    started = time.monotonic()
+    try:
+        names = list(prefixes) if prefixes else remote_dirs(host_name, remote_root)
+    except AuditError as exc:
+        result.update(status="unmeasured", reason=exc.detail or exc.code)
+        return result
+    folder = Path(raw_out) / "remote"
+    for name in names:
+        remaining = total_deadline - (time.monotonic() - started)
+        safe = name.replace("/", "__") or "root"
+        if remaining <= 0:
+            result["prefixes"].append({"prefix": name, "status": "unmeasured", "reason": "deadline"})
+            continue
+        row = remote_list(host_name, f"{remote_root}/{name}", folder / f"{safe}.lsf.gz",
+                          timeout=min(prefix_timeout, remaining))
+        row["name"] = name
+        result["prefixes"].append(row)
+    result["trash"] = remote_json(host_name, "size", trash_root)
+    measured = [p for p in result["prefixes"] if p["status"] == "measured"]
+    result["totals"] = {"files": sum(p["files"] for p in measured), "bytes": sum(p["bytes"] for p in measured),
+                        "measured_prefixes": len(measured),
+                        "incomplete_prefixes": len(result["prefixes"]) - len(measured)}
+    result["status"] = "measured" if len(measured) == len(result["prefixes"]) else "partial"
+    return result
+
+
+def _sorted_listing(source: Path, target: Path) -> None:
+    """LC_ALL=C external sort of a `path<TAB>size` gz listing (bounded memory)."""
+    env = dict(os.environ, LC_ALL="C")
+    with gzip.open(source, "rb") as stream, open(target, "wb") as sink:
+        proc = subprocess.Popen(["sort", "-S", "256M"], stdin=subprocess.PIPE, stdout=sink, env=env)
+        for chunk in iter(lambda: stream.read(CHUNK_BYTES), b""):
+            proc.stdin.write(chunk)
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise AuditError("sort-failed")
+
+
+def _iter_sorted(path: Path) -> Iterator[Tuple[bytes, int]]:
+    with open(path, "rb") as stream:
+        for line in stream:
+            text = line.rstrip(b"\n")
+            name, _sep, size = text.rpartition(b"\t")
+            yield name, int(size) if size.isdigit() else -1
+
+
+def compare_lists(nas_gz: Any, remote_gz_files: Sequence[Any], work_dir: Any) -> Dict[str, Any]:
+    """Merge-compare sorted NAS and remote listings by path and size: nas-only, remote-only, size-diff."""
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    nas_sorted = work / "nas.sorted"
+    remote_joined = work / "remote.joined.gz"
+    remote_sorted = work / "remote.sorted"
+    _sorted_listing(Path(nas_gz), nas_sorted)
+    with gzip.open(remote_joined, "wb") as out:
+        for part in remote_gz_files:
+            with gzip.open(part, "rb") as stream:
+                for chunk in iter(lambda: stream.read(CHUNK_BYTES), b""):
+                    out.write(chunk)
+    _sorted_listing(remote_joined, remote_sorted)
+    counts = {"nas_only": 0, "remote_only": 0, "size_diff": 0, "same": 0, "nas_only_bytes": 0,
+              "remote_only_bytes": 0, "samples": {"nas_only": [], "remote_only": [], "size_diff": []}}
+    left, right = _iter_sorted(nas_sorted), _iter_sorted(remote_sorted)
+    a, b = next(left, None), next(right, None)
+
+    def sample(kind: str, name: bytes) -> None:
+        if len(counts["samples"][kind]) < 20:
+            counts["samples"][kind].append(name.decode("utf-8", "replace"))
+
+    while a is not None or b is not None:
+        ka = a[0] + b"\t" if a else None
+        kb = b[0] + b"\t" if b else None
+        if b is None or (a is not None and ka < kb):
+            counts["nas_only"] += 1
+            counts["nas_only_bytes"] += max(a[1], 0)
+            sample("nas_only", a[0])
+            a = next(left, None)
+        elif a is None or kb < ka:
+            counts["remote_only"] += 1
+            counts["remote_only_bytes"] += max(b[1], 0)
+            sample("remote_only", b[0])
+            b = next(right, None)
+        else:
+            if a[1] != b[1]:
+                counts["size_diff"] += 1
+                sample("size_diff", a[0])
+            else:
+                counts["same"] += 1
+            a, b = next(left, None), next(right, None)
+    for temp in (nas_sorted, remote_joined, remote_sorted):
+        temp.unlink(missing_ok=True)
+    return counts
+
+
+# ---------------------------------------------------------------- scan driver and CLI
+
+def _write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def scan(roots: Sequence[Any], raw_out: Any, report_out: Any, thresholds: Optional[Thresholds] = None, *,
+         db_root: Optional[Any] = None, nas_list: bool = False, now: Optional[float] = None) -> Dict[str, Any]:
+    """Walk each physical root once; aliases are reported once.  Writes only under raw_out and report_out."""
+    th = thresholds or Thresholds.defaults()
+    groups = alias_map(roots)
+    raw, report = check_write_roots(raw_out, report_out, groups, db_root)
+    Path(raw).mkdir(parents=True, exist_ok=True)
+    Path(report).mkdir(parents=True, exist_ok=True)
+    summary: Dict[str, Any] = {"schema": SCHEMA, "thresholds": th.__dict__, "roots": [], "alias_groups": 0,
+                               "aliases": []}
+    with _open_gz_write(Path(raw) / "scan-dirs.jsonl.gz") as dirs, \
+            _open_gz_write(Path(raw) / "candidates.jsonl.gz") as cands, \
+            _open_gz_write(Path(raw) / "nas-backup-list.tsv.gz") as listing:
+        def write(sink):
+            return lambda row: sink.write((json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+        for group in groups:
+            if group.get("error"):
+                summary["roots"].append({"root": group["physical"], "error": group["error"]})
+                continue
+            names = [n for n in group["aliases"]]
+            summary["alias_groups"] += 1
+            if len(names) > 1:
+                summary["aliases"].append({"physical": group["physical"], "names": names})
+            fan = [name for name in names] or [group["physical"]]
+
+            def file_sink(rel: str, size: int, fan=fan) -> None:
+                if nas_list:
+                    for name in fan:
+                        listing.write(f"{_backup_key(name)}/{rel}\t{size}\n".encode("utf-8"))
+            totals = walk(group["physical"], th, event_sink=write(dirs), candidate_sink=write(cands),
+                          file_sink=file_sink, now=now)
+            totals.update(project=group["project"], names=names)
+            summary["roots"].append(totals)
+    summary["totals"] = {key: sum(r.get(key, 0) for r in summary["roots"] if isinstance(r.get(key), int))
+                         for key in ("dirs", "files", "bytes", "links", "unreadable", "hardlink_duplicates",
+                                     "recent_files")}
+    _write_json(Path(report) / "scan-summary.json", summary)
+    return summary
+
+
+def _backup_key(name: str) -> str:
+    """`<parent>/<project>/<folder>` of a root name, the layout artifact-backup.sh uses remotely."""
+    parts = os.path.abspath(name).split("/")
+    return "/".join(parts[-3:])
+
+
+# ---------------------------------------------------------------- inventory (five stages, resumable)
+
+SPEC_SCHEMA = "hearting-raw-audit-spec/v1"
+# 2026-11 records, kept only as a comparison baseline; never used as a current value.
+BASELINE_2026_11 = {"nas_files": 2911680, "nas_gb": 258.3, "remote_sr_corrnet_gb": 98.5,
+                    "artifact_backup_gb": 395.4}
+INVENTORY_FILES = ("inventory-report.md", "inventory-summary.json", "move-list.md", "move-list.jsonl",
+                   "holds.jsonl", "raw-index.json")
+_REMOTE_WAIT_SLACK = 5400.0   # probe + directory discovery + trash size can run past the prefix deadline
+
+
+def load_spec(path: Any) -> Dict[str, Any]:
+    try:
+        spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AuditError("spec-unreadable", f"{path}: {exc}") from exc
+    missing = [key for key in ("nas_parent", "root_globs", "raw_out", "report_out", "db_root") if not spec.get(key)]
+    if missing:
+        raise AuditError("spec-invalid", "missing " + ", ".join(missing))
+    return spec
+
+
+def _expand_globs(parent: str, patterns: Sequence[str]) -> List[str]:
+    found: List[str] = []
+    for pattern in patterns:
+        for path in sorted(glob.glob(os.path.join(parent, pattern))):
+            if os.path.isdir(path) and path not in found:
+                found.append(path)
+    return found
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_json(path: Path) -> Optional[Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+class _Stages:
+    """Per-stage completion marks under `<raw_out>/stages`; a rerun skips a stage that has one."""
+
+    def __init__(self, raw: Path):
+        self.dir = raw / "stages"
+
+    def get(self, name: str) -> Optional[Any]:
+        return _read_json(self.dir / f"{name}.done.json")
+
+    def mark(self, name: str, payload: Any) -> None:
+        _write_json(self.dir / f"{name}.done.json", payload)
+
+
+def _start_remote(remote: Mapping[str, Any], work: Path) -> Optional[subprocess.Popen]:
+    """Separate process, so the remote listing never shares the NAS walk's time or memory."""
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "status").mkdir(exist_ok=True)
+    (work / "status" / "remote-measure.json").unlink(missing_ok=True)
+    reader = Path(__file__).resolve().with_name("artifact_reader.py")
+    argv = [sys.executable, "-I", str(reader), "audit", "remote-measure", "--raw-out", str(work),
+            "--report-out", str(work / "status"), "--host", str(remote["host"]),
+            "--remote-root", str(remote.get("root", "onedrive:artifact_backup")),
+            "--trash-root", str(remote.get("trash_root", "onedrive:artifact_backup_trash")),
+            "--prefix-timeout", str(remote.get("prefix_timeout", 3600)),
+            "--total-deadline", str(remote.get("total_deadline", 14400))]
+    with open(work / "stdout.log", "wb") as out, open(work / "stderr.log", "wb") as err:
+        return subprocess.Popen(argv, stdout=out, stderr=err, start_new_session=True)
+
+
+def _finish_remote(proc: subprocess.Popen, remote: Mapping[str, Any], work: Path) -> Dict[str, Any]:
+    wait = float(remote.get("total_deadline", 14400)) + _REMOTE_WAIT_SLACK
+    try:
+        proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            proc.kill()
+        proc.wait()
+        return {"status": "unmeasured", "reason": "timeout", "host": remote["host"], "prefixes": []}
+    result = _read_json(work / "status" / "remote-measure.json")
+    if not isinstance(result, dict):
+        return {"status": "unmeasured", "reason": f"remote-process-failed rc={proc.returncode}",
+                "host": remote["host"], "prefixes": []}
+    return result
+
+
+def _prefixed_listing(source: Path, prefix: str, target: Path) -> None:
+    lead = prefix.encode("utf-8") + b"/"
+    with gzip.open(source, "rb") as stream, gzip.open(target, "wb") as out:
+        for line in stream:
+            if line.strip():
+                out.write(lead + line)
+
+
+def _hash_tally(hashes_gz: Path) -> Dict[str, int]:
+    latest: Dict[str, str] = {}
+    if hashes_gz.exists():
+        for row in _read_jsonl_gz(hashes_gz):
+            latest[row["id"] + "\0" + row["root"]] = row["status"]
+    counts: Dict[str, int] = {}
+    for status in latest.values():
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def _root_summary(totals: Mapping[str, Any]) -> Dict[str, Any]:
+    ext = sorted(totals.get("ext", {}).items(), key=lambda item: -item[1][1])[:5]
+    return {"root": totals.get("root"), "error": totals.get("error"), "project": totals.get("project"),
+            "names": totals.get("names", []), "dirs": totals.get("dirs", 0), "files": totals.get("files", 0),
+            "bytes": totals.get("bytes", 0), "links": totals.get("links", 0),
+            "unreadable_paths": totals.get("unreadable", 0), "unknown_bytes": None,
+            "hardlink_duplicates": totals.get("hardlink_duplicates", 0), "recent_files": totals.get("recent_files", 0),
+            "raw_by_kind": {k: {"files": v[0], "bytes": v[1]} for k, v in sorted(totals.get("raw", {}).items())},
+            "backup_rule": totals.get("backup", {"files": 0, "bytes": 0}),
+            "never_uploaded": totals.get("never_uploaded", {"files": 0, "bytes": 0}),
+            "candidates": totals.get("candidates", {}), "protected_examples": totals.get("protected_examples", 0),
+            "top_extensions": [{"ext": k, "files": v[0], "bytes": v[1]} for k, v in ext]}
+
+
+def _sum(rows: Iterable[Mapping[str, Any]], key: str) -> int:
+    return sum(int(row.get(key) or 0) for row in rows)
+
+
+def _remote_section(remote: Optional[Mapping[str, Any]], nas_groups: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    if remote is None:
+        return {"status": "not-requested", "reason": "spec has no remote section", "prefixes": []}
+    physical = {f"{_backup_key(g['physical']).rsplit('/', 1)[0]}" for g in nas_groups if not g.get("error")}
+    alias_copies = set()
+    known = set(physical)
+    for group in nas_groups:
+        for name in group.get("aliases", []):
+            prefix = _backup_key(name).rsplit("/", 1)[0]
+            known.add(prefix)
+            if prefix not in physical:
+                alias_copies.add(prefix)
+    prefixes = []
+    for row in remote.get("prefixes", []):
+        name = row.get("name") or row.get("prefix")
+        kind = "alias-copy" if name in alias_copies else ("nas-physical" if name in known else "remote-only")
+        item = {"prefix": name, "kind": kind, "status": row.get("status")}
+        for key in ("files", "bytes", "reason"):
+            if key in row:
+                item[key] = row[key]
+        prefixes.append(item)
+    trash = remote.get("trash") or {}
+    trash_value = trash.get("value") if trash.get("status") == "measured" else None
+    return {"status": remote.get("status"), "reason": remote.get("reason"), "host": remote.get("host"),
+            "remote_root": remote.get("remote_root"), "prefixes": prefixes, "totals": remote.get("totals"),
+            "trash": ({"status": "measured", "files": trash_value.get("count"), "bytes": trash_value.get("bytes")}
+                      if isinstance(trash_value, dict) else
+                      {"status": trash.get("status") or "unmeasured", "reason": trash.get("reason", "not measured")}),
+            "account_usage": remote.get("account")}
+
+
+def _hold_counts(rows: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for row in rows:
+        for reason in row.get("hold", []):
+            counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = None,
+              now: Optional[float] = None) -> Dict[str, Any]:
+    """Five resumable stages (scan, size-only scan, hash, move list, remote), then the six report files."""
+    started_at = _utc_now()
+    clock = time.monotonic()
+    budget = deadline_seconds if deadline_seconds else spec.get("hash_deadline_seconds")
+    deadline = clock + float(budget) if budget else None
+    th = replace(Thresholds.defaults(), **dict(spec.get("thresholds") or {}))
+    parent = os.path.abspath(spec["nas_parent"])
+    targets = _expand_globs(parent, spec["root_globs"])
+    archives = _expand_globs(parent, spec.get("size_only_globs") or [])
+    if not targets:
+        raise AuditError("no-roots", f"{parent} has no folder matching {spec['root_globs']}")
+    groups = alias_map(targets)
+    archive_groups = alias_map(archives) if archives else []
+    db_root = os.path.abspath(spec["db_root"])
+    raw, report = check_write_roots(spec["raw_out"], spec["report_out"], groups, db_root)
+    check_write_roots(raw, report, archive_groups, None)
+    raw_dir, report_dir = Path(raw), Path(report)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    stages = _Stages(raw_dir)
+    skipped: List[str] = []
+    incomplete: List[str] = []
+    remote_cfg = spec.get("remote")
+    remote_proc: Optional[subprocess.Popen] = None
+    remote_work = raw_dir / "remote-run"
+    remote_result: Optional[Dict[str, Any]] = None
+    try:
+        if remote_cfg:
+            previous = stages.get("remote")
+            if previous and previous.get("status") == "measured":
+                remote_result = previous
+                skipped.append("remote")
+            else:
+                remote_proc = _start_remote(remote_cfg, remote_work)
+        targets_dir, archives_dir = raw_dir / "targets", raw_dir / "archives"
+
+        def scan_stage(name: str, roots: List[str], folder: Path, **options: Any) -> Dict[str, Any]:
+            mark = stages.get(name)
+            summary_file = folder / "summary" / "scan-summary.json"
+            if mark is not None and summary_file.exists():
+                skipped.append(name)
+                return _read_json(summary_file)
+            result = scan(roots, folder, folder / "summary", th, now=now, **options)
+            stages.mark(name, {"roots": len(roots), "finished_at": _utc_now()})
+            return result
+
+        scan_summary = scan_stage("scan-targets", targets, targets_dir, db_root=db_root, nas_list=True)
+        archive_summary: Optional[Dict[str, Any]] = None
+        if archives:
+            try:
+                archive_summary = scan_stage("scan-archives", archives, archives_dir)
+            except (AuditError, OSError) as exc:
+                incomplete.append(f"크기만 재는 보관처 순회 실패: {exc}")
+        candidates, hashes = targets_dir / "candidates.jsonl.gz", targets_dir / "hashes.jsonl.gz"
+        hash_mark = stages.get("hash")
+        if hash_mark is not None:
+            skipped.append("hash")
+            hash_counts = hash_mark["counts"]
+        else:
+            hash_candidates(candidates, hashes, thresholds=th, resume=True, retry_not_hashed=True, deadline=deadline)
+            hash_counts = _hash_tally(hashes)
+            if not any(str(status).startswith("not-hashed") for status in hash_counts):
+                stages.mark("hash", {"counts": hash_counts, "finished_at": _utc_now()})
+            else:
+                incomplete.append("해시 마감에 걸려 일부 항목이 not-hashed 상태다(다시 실행하면 이어서 한다)")
+        rows_file = targets_dir / "move-list-rows.json"
+        ml_mark = stages.get("move-list")
+        moved = _read_json(rows_file) if ml_mark is not None else None
+        if moved is not None:
+            skipped.append("move-list")
+        else:
+            moved = move_list(candidates, hashes, groups, db_root, th)
+            _write_json(rows_file, moved)
+            if stages.get("hash") is not None:
+                stages.mark("move-list", {"rows": len(moved["rows"]), "finished_at": _utc_now()})
+        if remote_proc is not None:
+            remote_result = _finish_remote(remote_proc, remote_cfg, remote_work)
+            remote_proc = None
+            if remote_result.get("status") == "measured":
+                stages.mark("remote", remote_result)
+        compare: Optional[Dict[str, Any]] = None
+        if remote_result is not None and remote_result.get("status") == "measured":
+            compare_file = raw_dir / "compare" / "compare.json"
+            if stages.get("compare") is not None and compare_file.exists():
+                skipped.append("compare")
+                compare = _read_json(compare_file)
+            else:
+                pieces = []
+                for index, row in enumerate(remote_result.get("prefixes", [])):
+                    target = raw_dir / "compare" / f"remote-prefixed-{index}.tsv.gz"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _prefixed_listing(Path(row["list_file"]), row["name"], target)
+                    pieces.append(target)
+                compare = compare_lists(targets_dir / "nas-backup-list.tsv.gz", pieces, raw_dir / "compare" / "work")
+                _write_json(compare_file, compare)
+                stages.mark("compare", {"finished_at": _utc_now()})
+                for piece in pieces:
+                    piece.unlink(missing_ok=True)
+        elif remote_cfg:
+            incomplete.append("원격(OneDrive) 측정 미완료: " + str((remote_result or {}).get("reason") or "unmeasured"))
+        else:
+            incomplete.append("원격(OneDrive) 측정이 spec에 없다: 미완료")
+    finally:
+        if remote_proc is not None:
+            try:
+                os.killpg(remote_proc.pid, 9)
+            except OSError:
+                pass
+            remote_proc.wait()
+    if remote_result is not None and remote_result.get("status") == "partial":
+        incomplete.append("원격(OneDrive) 측정 일부 접두만 완료: 미완료")
+    finished_at = _utc_now()
+    summary = _build_summary(spec, th, started_at, finished_at, parent, targets, archives, groups, scan_summary,
+                             archive_summary, remote_result, compare, moved, hash_counts, skipped, incomplete, db_root)
+    _write_json(report_dir / "inventory-summary.json", summary)
+    _render_outputs(report_dir, summary, moved)
+    _write_json(report_dir / "raw-index.json", _raw_index(raw_dir))
+    nas_incomplete = [item for item in incomplete if not item.startswith("원격")]
+    return {"status": "incomplete" if incomplete else "complete", "nas_complete": not nas_incomplete,
+            "incomplete": incomplete, "skipped_stages": skipped,
+            "files": [str(report_dir / name) for name in INVENTORY_FILES]}
+
+
+def _build_summary(spec, th, started_at, finished_at, parent, targets, archives, groups, scan_summary,
+                   archive_summary, remote_result, compare, moved, hash_counts, skipped, incomplete,
+                   db_root) -> Dict[str, Any]:
+    roots = [_root_summary(row) for row in scan_summary["roots"]]
+    by_name = []
+    for row in roots:
+        for name in row["names"]:
+            by_name.append({"name": name, "physical": row["root"], "files": row["files"], "bytes": row["bytes"]})
+    uploads = sum(r["backup_rule"]["bytes"] * max(len(r["names"]), 1) for r in roots)
+    upload_files = sum(r["backup_rule"]["files"] * max(len(r["names"]), 1) for r in roots)
+    rows = moved["rows"]
+    movable = [r for r in rows if not r["hold"]]
+    held = [r for r in rows if r["hold"]]
+    cross = [r for r in rows if "cross-filesystem" in r["hold"]]
+    archive_rows = [_root_summary(row) for row in (archive_summary or {}).get("roots", [])]
+    return {
+        "schema": SCHEMA,
+        "measured": {"started_at": started_at, "finished_at": finished_at, "host": (spec.get("remote") or {}).get("host")},
+        "scope": {"nas_parent": parent, "root_globs": list(spec["root_globs"]),
+                  "size_only_globs": list(spec.get("size_only_globs") or []), "target_roots": targets,
+                  "size_only_roots": archives, "thresholds": dict(th.__dict__),
+                  "remote_root": (spec.get("remote") or {}).get("root"),
+                  "trash_root": (spec.get("remote") or {}).get("trash_root")},
+        "aliases": scan_summary.get("aliases", []),
+        "nas": {"physical_roots": roots, "by_name": by_name,
+                "totals": {"files": _sum(roots, "files"), "bytes": _sum(roots, "bytes"), "dirs": _sum(roots, "dirs"),
+                           "links": _sum(roots, "links"),
+                           "backup_rule": {"files": sum(r["backup_rule"]["files"] for r in roots),
+                                           "bytes": sum(r["backup_rule"]["bytes"] for r in roots)},
+                           "backup_rule_with_alias_copies": {"files": upload_files, "bytes": uploads},
+                           "never_uploaded": {"files": sum(r["never_uploaded"]["files"] for r in roots),
+                                              "bytes": sum(r["never_uploaded"]["bytes"] for r in roots)},
+                           "hardlink_duplicates": _sum(roots, "hardlink_duplicates"),
+                           "unreadable_paths": _sum(roots, "unreadable_paths"), "unknown_bytes": None,
+                           "candidates": {"files": sum((r["candidates"] or {}).get("files", 0) for r in roots),
+                                          "groups": sum((r["candidates"] or {}).get("groups", 0) for r in roots),
+                                          "bytes": sum((r["candidates"] or {}).get("bytes", 0) for r in roots)}}},
+        "size_only": {"roots": archive_rows,
+                      "totals": {"files": _sum(archive_rows, "files"), "bytes": _sum(archive_rows, "bytes"),
+                                 "unreadable_paths": _sum(archive_rows, "unreadable_paths")},
+                      "status": "measured" if archive_summary else ("not-requested" if not archives else "unmeasured")},
+        "remote": _remote_section(remote_result, groups),
+        "compare": ({"status": "measured", **compare} if compare else
+                    {"status": "incomplete", "reason": "원격이 측정되지 않아 비교를 건너뛰었다"}),
+        "baseline_2026_11": dict(BASELINE_2026_11, note="비교 기준일 뿐 현재 값이 아니다"),
+        "move_list": {"rows": len(rows), "movable_rows": len(movable), "held_rows": len(held),
+                      "movable_bytes": sum(r["bytes"] or 0 for r in movable),
+                      "held_bytes": sum(r["bytes"] or 0 for r in held),
+                      "hold_reasons": _hold_counts(rows), "cross_filesystem_rows": len(cross),
+                      "same_filesystem_rows": len(rows) - len(cross), "db_root": db_root,
+                      "db_root_exists": os.path.exists(db_root), "unresolved_routes": moved["summary"]["unresolved_routes"],
+                      "hash_status": hash_counts},
+        "stages": {"skipped_on_rerun": skipped},
+        "incomplete": incomplete,
+    }
+
+
+def _fmt_bytes(value: Any) -> str:
+    if value is None:
+        return "미상"
+    number = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(number) < 1000 or unit == "TB":
+            return f"{int(number)} B" if unit == "B" else f"{number:.1f} {unit}"
+        number /= 1000
+    return str(value)
+
+
+def _cell(value: Any) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> List[str]:
+    lines = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    lines += ["| " + " | ".join(_cell(c) for c in row) + " |" for row in rows]
+    return lines
+
+
+def _render_report(summary: Mapping[str, Any]) -> str:
+    nas, remote = summary["nas"], summary["remote"]
+    totals = nas["totals"]
+    out = ["# NAS·OneDrive 산출물 인벤토리", "",
+           f"- 측정 시작: {summary['measured']['started_at']} (UTC)",
+           f"- 측정 끝: {summary['measured']['finished_at']} (UTC)",
+           f"- 원격 측정 host: {summary['measured']['host'] or '없음'}",
+           f"- 상태: {'완료' if not summary['incomplete'] else '미완료 항목 있음'}", ""]
+    if summary["incomplete"]:
+        out += ["## 미완료 항목", ""] + [f"- {item}" for item in summary["incomplete"]] + [""]
+    scope = summary["scope"]
+    out += ["## 1. 실측 범위", "", f"- NAS 상위 폴더: `{scope['nas_parent']}`",
+            f"- 이동 목록 대상 규칙: {', '.join(scope['root_globs'])}(실행 시점 glob 결과 {len(scope['target_roots'])}개 이름)",
+            f"- 크기만 재는 보관처 규칙: {', '.join(scope['size_only_globs']) or '없음'}(결과 {len(scope['size_only_roots'])}개)",
+            f"- 임계값: 낱개 대형 {_fmt_bytes(scope['thresholds']['large_file_bytes'])}, 묶음 파일 수 "
+            f"{scope['thresholds']['group_files']}, 묶음 크기 {_fmt_bytes(scope['thresholds']['group_bytes'])}", ""]
+    out += ["### 별칭 표", ""]
+    out += (_table(["물리 루트", "이름(별칭 포함)"], [(a["physical"], ", ".join(a["names"])) for a in summary["aliases"]])
+            if summary["aliases"] else ["별칭 없음(모든 이름이 서로 다른 물리 루트다)."])
+    out += ["", "## 2. NAS 실측(물리 루트별)", ""]
+    out += _table(["물리 루트", "프로젝트", "이름 수", "파일", "바이트", "링크", "읽지 못한 경로", "하드링크 중복"],
+                  [(r["root"], r["project"], len(r["names"]), r["files"], f"{r['bytes']} ({_fmt_bytes(r['bytes'])})",
+                    r["links"], r["unreadable_paths"], r["hardlink_duplicates"]) for r in nas["physical_roots"]])
+    out += ["", "### 이름별", ""]
+    out += _table(["이름", "물리 루트", "파일", "바이트"],
+                  [(n["name"], n["physical"], n["files"], _fmt_bytes(n["bytes"])) for n in nas["by_name"]])
+    out += ["", "### 합계", "",
+            f"- NAS 전체(물리, 중복 제외): {totals['files']:,}개, {totals['bytes']} B ({_fmt_bytes(totals['bytes'])})",
+            f"- 백업 규칙 적용분(물리): {totals['backup_rule']['files']:,}개, {_fmt_bytes(totals['backup_rule']['bytes'])}",
+            f"- 백업 규칙 적용분(이름별 사본 포함): {totals['backup_rule_with_alias_copies']['files']:,}개, "
+            f"{_fmt_bytes(totals['backup_rule_with_alias_copies']['bytes'])}",
+            f"- 백업 규칙 밖(올리지 않는 파일): {totals['never_uploaded']['files']:,}개, "
+            f"{_fmt_bytes(totals['never_uploaded']['bytes'])}",
+            f"- 하드링크 중복(한 번만 센 건수): {totals['hardlink_duplicates']}",
+            f"- 읽지 못한 경로: {totals['unreadable_paths']}곳(바이트는 미상)",
+            f"- 원시 후보: 낱개 {totals['candidates']['files']:,}개 + 묶음 {totals['candidates']['groups']:,}개, "
+            f"{_fmt_bytes(totals['candidates']['bytes'])}", ""]
+    kinds: Dict[str, List[int]] = {}
+    for root in nas["physical_roots"]:
+        for kind, row in root["raw_by_kind"].items():
+            slot = kinds.setdefault(kind, [0, 0])
+            slot[0] += row["files"]
+            slot[1] += row["bytes"]
+    if kinds:
+        out += ["### 원시 후보 종류별", ""] + _table(["종류", "파일", "바이트"],
+                                                   [(k, v[0], _fmt_bytes(v[1])) for k, v in sorted(kinds.items())]) + [""]
+    size_only = summary["size_only"]
+    out += ["## 3. 크기만 잰 보관처(이동 목록·해시 제외)", ""]
+    out += (_table(["폴더", "파일", "바이트", "읽지 못한 경로"],
+                   [(r["root"], r["files"], _fmt_bytes(r["bytes"]), r["unreadable_paths"]) for r in size_only["roots"]])
+            if size_only["roots"] else [f"측정 없음({size_only['status']})."])
+    out += ["", "## 4. 원격(OneDrive artifact_backup)", ""]
+    if remote["status"] != "measured":
+        out += [f"**미완료** — 원격 상태: {remote['status']}, 이유: {remote.get('reason') or '일부 접두 미측정'}", ""]
+    if remote["prefixes"]:
+        out += _table(["접두", "종류", "상태", "파일", "바이트", "이유"],
+                      [(p["prefix"], p["kind"], p["status"], p.get("files", "미측정"),
+                        _fmt_bytes(p["bytes"]) if "bytes" in p else "미측정", p.get("reason", "")) for p in remote["prefixes"]])
+        rt = remote.get("totals") or {}
+        out += ["", f"- 완료한 접두 합계: {rt.get('files', 0):,}개, {_fmt_bytes(rt.get('bytes', 0))} "
+                    f"(미완료 접두 {rt.get('incomplete_prefixes', 0)}개는 합계에 넣지 않았다)"]
+    trash = remote.get("trash") or {}
+    out += ["", "### 휴지통(별도)", ""]
+    out += ([f"- artifact_backup_trash: {trash.get('files')}개, {_fmt_bytes(trash.get('bytes'))}"]
+            if trash.get("status") == "measured" else [f"- 미완료: {trash.get('reason', '미측정')}"])
+    account = remote.get("account_usage")
+    out += ["", "### 계정 사용량(별도)", ""]
+    out += ([f"- {json.dumps(account, sort_keys=True)}"] if account else ["- 미완료: 측정하지 못했다"])
+    out += ["", "## 5. 비교(NAS 백업 대상 ↔ 원격)", ""]
+    compare = summary["compare"]
+    if compare["status"] == "measured":
+        out += [f"- NAS에만 있음(nas-only, 누락): {compare['nas_only']:,}개, {_fmt_bytes(compare['nas_only_bytes'])}",
+                f"- 원격에만 있음(remote-only): {compare['remote_only']:,}개, {_fmt_bytes(compare['remote_only_bytes'])}",
+                f"- 크기 다름(size-diff): {compare['size_diff']:,}개", f"- 같음: {compare['same']:,}개",
+                "- 규칙 재현은 근사다. 차이는 위 숫자로 드러난다."]
+    else:
+        out += [f"**미완료** — {compare['reason']}"]
+    base = summary["baseline_2026_11"]
+    out += ["", "## 6. 11월 기록(비교 기준, 현재 값 아님)", "",
+            f"- NAS {base['nas_gb']} GB, {base['nas_files']:,}개 / 원격 SR_CorrNet {base['remote_sr_corrnet_gb']} GB / "
+            f"artifact_backup {base['artifact_backup_gb']} GB", "",
+            "## 7. 이동 목록 요약", ""]
+    ml = summary["move_list"]
+    out += [f"- 행 {ml['rows']}개: 이동 후보 {ml['movable_rows']}개({_fmt_bytes(ml['movable_bytes'])}), "
+            f"보류 {ml['held_rows']}개({_fmt_bytes(ml['held_bytes'])})",
+            f"- 보류 사유: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
+            "- 이번 작업은 읽기와 해시만 했다. 실제 이동·삭제는 없다. 자세한 행은 `move-list.md`."]
+    return "\n".join(out) + "\n"
+
+
+def _evidence_text(row: Mapping[str, Any]) -> str:
+    text = json.dumps(row.get("evidence") or [], ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= 400 else text[:397] + "..."
+
+
+_MD_ROW_LIMIT = 300
+
+
+def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -> str:
+    ml = summary["move_list"]
+    rows = moved["rows"]
+    out = ["# 소급 이동 목록", "",
+           "> **실행 전 확인(원격 보존 위험)**: 원본을 옮긴 뒤 다음 `sync --backup-dir`가 돌면 원격 `artifact_backup`의 "
+           "사본이 휴지통(`artifact_backup_trash`)으로 가고 90일 뒤 비워진다. 사용자 확인이 먼저다.",
+           "> **이번에는 아무것도 이동·삭제하지 않았다.** 이 문서는 읽기와 해시 결과만 담는다.", "",
+           f"- 측정 끝: {summary['measured']['finished_at']} (UTC)",
+           f"- 목적지 루트: `{ml['db_root']}`(존재: {'예' if ml['db_root_exists'] else '아니오 — 가장 가까운 상위 폴더의 장치로 비교'})",
+           f"- 같은 파일시스템 행: {ml['same_filesystem_rows']}개, 다른 장치(보류) 행: {ml['cross_filesystem_rows']}개",
+           f"- 행 {ml['rows']}개: 이동 후보 {ml['movable_rows']}개({_fmt_bytes(ml['movable_bytes'])}), "
+           f"보류 {ml['held_rows']}개({_fmt_bytes(ml['held_bytes'])})",
+           f"- 보류 사유 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
+           f"- 해석하지 못한 route 기록: {ml['unresolved_routes']}개(선언 출력 보류의 한계)",
+           "- `not-hashed`는 해시 마감에 걸려 SHA256을 아직 못 구한 행이다. 다시 실행하면 이어서 한다.", ""]
+    for title, selected in (("이동 후보", [r for r in rows if not r["hold"]]), ("보류", [r for r in rows if r["hold"]])):
+        selected = sorted(selected, key=lambda r: -(r["bytes"] or 0))
+        out += [f"## {title} ({len(selected)}개)", ""]
+        for index, row in enumerate(selected[:_MD_ROW_LIMIT], 1):
+            out += [f"### {index}. {row['source']}",
+                    f"- 종류: {row['type']} / {row['kind']} / layout {row['layout']} / 프로젝트 {row['project']}",
+                    f"- 원본: `{row['source']}`", f"- 목적지: `{row['destination']}`",
+                    f"- SHA256: {row['sha256'] or 'not-hashed'}"
+                    + (" (묶음은 파일별 목록 파일의 SHA256)" if row["type"] == "group" and row["sha256"] else ""),
+                    f"- 바이트: {row['bytes'] if row['bytes'] is not None else '미상'}"
+                    + (f" ({_fmt_bytes(row['bytes'])})" if row["bytes"] is not None else ""),
+                    f"- 내용 확인 근거: `{_evidence_text(row)}`"]
+            if row["type"] == "group":
+                out.append(f"- 파일 수: {row.get('files')}, 파일별 목록: `{row.get('list_file')}`")
+            out.append(f"- 보류 사유: {', '.join(row['hold']) if row['hold'] else '없음'}")
+            out.append("")
+        if len(selected) > _MD_ROW_LIMIT:
+            out += [f"(바이트 큰 순으로 {_MD_ROW_LIMIT}개만 표시. 나머지 {len(selected) - _MD_ROW_LIMIT}개는 "
+                    f"`{'move-list.jsonl' if title == '이동 후보' else 'holds.jsonl'}`에 모두 있다.)", ""]
+    return "\n".join(out) + "\n"
+
+
+def _write_text(path: Path, text: str) -> None:
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _render_outputs(report_dir: Path, summary: Mapping[str, Any], moved: Mapping[str, Any]) -> None:
+    _write_text(report_dir / "inventory-report.md", _render_report(summary))
+    _write_text(report_dir / "move-list.md", _render_move_list_md(summary, moved))
+    for name, selected in (("move-list.jsonl", [r for r in moved["rows"] if not r["hold"]]),
+                           ("holds.jsonl", [r for r in moved["rows"] if r["hold"]])):
+        _write_text(report_dir / name, "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n"
+                                                for r in selected))
+
+
+def _raw_index(raw: Path) -> Dict[str, Any]:
+    files = []
+    for current, dirs, names in os.walk(raw, followlinks=False):
+        dirs.sort()
+        for name in sorted(names):
+            path = Path(current, name)
+            if path.is_symlink():
+                continue
+            sha, size = _file_sha256(path)
+            files.append({"path": str(path), "sha256": sha, "bytes": size})
+    return {"schema": SCHEMA, "raw_out": str(raw), "files": files,
+            "total_bytes": sum(f["bytes"] for f in files)}
+
+
+def _resolve_db_root(value: Optional[str]) -> str:
+    if value:
+        return value
+    try:
+        import worker_bootstrap
+        setting = worker_bootstrap.raw_data_root_setting()
+    except Exception:  # noqa: BLE001
+        setting = ""
+    if not setting:
+        raise AuditError("db-root-missing", "pass --db-root or set raw_data_root in compute-hosts.yaml")
+    return setting
+
+
+def _thresholds(args: argparse.Namespace) -> Thresholds:
+    base = Thresholds.defaults()
+    return Thresholds(
+        large_file_bytes=args.large_file_bytes if args.large_file_bytes is not None else base.large_file_bytes,
+        group_files=args.group_files if args.group_files is not None else base.group_files,
+        group_bytes=args.group_bytes if args.group_bytes is not None else base.group_bytes,
+        recent_seconds=args.recent_seconds if args.recent_seconds is not None else base.recent_seconds)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="audit", description="read-only raw data audit of artifact folders")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p: argparse.ArgumentParser, *, roots: bool = True) -> None:
+        if roots:
+            p.add_argument("--root", action="append", default=[], help="report folder (repeatable)")
+            p.add_argument("--nas-parent", help="directory whose */{.agent_reports,.claude_reports} are audited")
+        p.add_argument("--raw-out", required=True)
+        p.add_argument("--report-out", required=True)
+        p.add_argument("--db-root")
+        p.add_argument("--large-file-bytes", type=int)
+        p.add_argument("--group-files", type=int)
+        p.add_argument("--group-bytes", type=int)
+        p.add_argument("--recent-seconds", type=float)
+
+    p = sub.add_parser("scan")
+    common(p)
+    p.add_argument("--nas-list", action="store_true")
+    p = sub.add_parser("hash")
+    common(p, roots=False)
+    p.add_argument("--deadline-seconds", type=float)
+    p = sub.add_parser("move-list")
+    common(p)
+    p = sub.add_parser("remote-measure")
+    common(p, roots=False)
+    p.add_argument("--host", required=True)
+    p.add_argument("--remote-root", default="onedrive:artifact_backup")
+    p.add_argument("--trash-root", default="onedrive:artifact_backup_trash")
+    p.add_argument("--prefix", action="append")
+    p.add_argument("--prefix-timeout", type=float, default=3600.0)
+    p.add_argument("--total-deadline", type=float, default=14400.0)
+    p = sub.add_parser("remote-compare")
+    common(p, roots=False)
+    p.add_argument("--nas-list", required=True)
+    p.add_argument("--remote-list", action="append", required=True)
+    p = sub.add_parser("inventory", help="scan, hash, move list and remote measure from a spec file; resumable")
+    p.add_argument("--spec", required=True)
+    p.add_argument("--deadline-seconds", type=float)
+    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        return _run(args)
+    except AuditError as exc:
+        print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+        return 2
+
+
+def _roots(args: argparse.Namespace) -> List[str]:
+    roots = list(args.root)
+    if args.nas_parent:
+        roots += discover_roots(args.nas_parent)
+    if not roots:
+        raise AuditError("no-roots", "pass --root or --nas-parent")
+    return roots
+
+
+def _run(args: argparse.Namespace) -> int:
+    if args.command == "inventory":
+        result = inventory(load_spec(args.spec), deadline_seconds=args.deadline_seconds)
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0 if result["nas_complete"] else 3
+    th = _thresholds(args)
+    raw, report = Path(args.raw_out), Path(args.report_out)
+    if args.command == "scan":
+        summary = scan(_roots(args), raw, report, th, db_root=args.db_root, nas_list=args.nas_list)
+        print(json.dumps(summary["totals"], sort_keys=True))
+        return 0
+    if args.command == "move-list":
+        groups = alias_map(_roots(args))
+        db_root = _resolve_db_root(args.db_root)
+        check_write_roots(raw, report, groups, db_root)
+        result = move_list(raw / "candidates.jsonl.gz", raw / "hashes.jsonl.gz", groups, db_root, th)
+        _write_json(report / "move-list.json", result)
+        print(json.dumps(result["summary"], sort_keys=True))
+        return 0
+    check_write_roots(raw, report, [], args.db_root)
+    if args.command == "hash":
+        deadline = time.monotonic() + args.deadline_seconds if args.deadline_seconds else None
+        counts = hash_candidates(raw / "candidates.jsonl.gz", raw / "hashes.jsonl.gz", thresholds=th, deadline=deadline)
+        print(json.dumps(counts, sort_keys=True))
+        return 0
+    if args.command == "remote-measure":
+        result = remote_measure(args.host, raw, remote_root=args.remote_root, trash_root=args.trash_root,
+                                prefixes=args.prefix, prefix_timeout=args.prefix_timeout,
+                                total_deadline=args.total_deadline)
+        _write_json(report / "remote-measure.json", result)
+        print(json.dumps({k: result.get(k) for k in ("status", "reason", "totals")}, sort_keys=True))
+        return 0
+    counts = compare_lists(args.nas_list, args.remote_list, raw / "compare")
+    _write_json(report / "remote-compare.json", counts)
+    print(json.dumps({k: counts[k] for k in ("nas_only", "remote_only", "size_diff", "same")}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
