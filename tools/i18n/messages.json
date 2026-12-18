@@ -4174,6 +4174,10 @@
    "en": "running {count}",
    "ko": "실행 중 {count}"
   },
+  "fleet.sync.count_truncated": {
+   "en": "{count} jobs not shown",
+   "ko": "작업 {count}개 생략"
+  },
   "fleet.sync.count_unobserved": {
    "en": "unobserved {count}",
    "ko": "미관측 {count}"
@@ -4197,6 +4201,10 @@
   "fleet.sync.job_stalled": {
    "en": "sync {job} stalled",
    "ko": "동기화 {job} 정체"
+  },
+  "fleet.sync.job_time_budget": {
+   "en": "sync {job} status not read in time",
+   "ko": "동기화 {job} 상태를 제때 읽지 못함"
   },
   "fleet.sync.job_unobserved": {
    "en": "sync {job} unobserved",

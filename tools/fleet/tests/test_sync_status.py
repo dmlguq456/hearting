@@ -135,6 +135,41 @@ class CollectTest(_Home):
         self.assertEqual(result["state"], "failed")
         self.assertEqual([row["level"] for row in result["jobs"]], ["unreadable"])
 
+    def test_time_budget_leaves_the_rest_unreadable_not_fine(self):
+        for name in ("a-job", "b-job", "c-job"):
+            self.put(name)
+        ticks = [0, 0, 0, 0, 0] + [9]       # deadline, three directory entries, first job: in time; then over
+        calls = []
+
+        def clock():
+            calls.append(1)
+            return ticks[min(len(calls), len(ticks)) - 1]
+        result = sync_status.collect(self.setting(), NOW, clock=clock, budget=1.0)
+        rows = {row["job"]: row for row in result["jobs"]}
+        self.assertEqual(rows["a-job"]["level"], "none")
+        for name in ("b-job", "c-job"):
+            self.assertEqual((rows[name]["level"], rows[name]["reason"]), ("unreadable", "time-budget"))
+
+    def test_time_budget_ending_the_directory_read_is_a_failed_read(self):
+        self.put("a-job")
+        ticks = [0, 9]
+        calls = []
+
+        def clock():
+            calls.append(1)
+            return ticks[min(len(calls), len(ticks)) - 1]
+        result = sync_status.collect(self.setting({"a-job": {"interval_seconds": 60, "scheduled": True}}), NOW,
+                                     clock=clock, budget=1.0)
+        self.assertEqual((result["state"], result["reason"]), ("failed", "time-budget"))
+        self.assertEqual([(r["job"], r["level"]) for r in result["jobs"]], [("a-job", "unreadable")])
+
+    def test_job_names_past_the_limit_are_counted_not_silently_dropped(self):
+        specs = {"j%02d" % i: {"interval_seconds": 60, "scheduled": True} for i in range(sync_status.MAX_JOBS + 2)}
+        result = sync_status.collect(self.setting(specs), NOW)
+        self.assertEqual(len(result["jobs"]), sync_status.MAX_JOBS)
+        self.assertEqual(result["truncated"], 2)
+        self.assertNotIn("truncated", sync_status.collect(self.setting({"only": {"scheduled": True}}), NOW))
+
     def test_unconfigured_and_invalid_read_nothing(self):
         for setting, state in (({"state": "unconfigured"}, "unconfigured"),
                                ({"state": "invalid", "reason": "x"}, "invalid")):
@@ -295,6 +330,28 @@ class ScreenTest(_Home):
         self.assertIn("later news", self.rows(vm)[-3])
         status = self.rows(vm, "SYSTEM")[-1]
         self.assertIn("sync ok 1 / paused 1", status)
+
+    def test_paused_job_shows_its_last_observation_or_that_there_is_none(self):
+        off = {"artifact-backup": {"interval_seconds": 10800, "scheduled": False}}
+        status = self.rows(self.model(self.observation(off)), "SYSTEM")[-1]
+        self.assertIn("paused 1 (never observed)", status)
+        self.put("artifact-backup", updated_at=1729990000)
+        vm = self.model(self.observation(off))
+        status = self.rows(vm, "SYSTEM")[-1]
+        self.assertIn("paused 1 (last seen ", status)
+        self.assertNotIn("never observed", status)
+        self.assertNotIn("sync_alert", vm.system)       # paused still comes before any warning rule
+
+    def test_time_budget_and_truncated_names_reach_the_screen(self):
+        self.put("a-job")
+        observation = self.observation()
+        observation["truncated"] = 3
+        vm = self.model(observation)
+        self.assertIn("3 jobs not shown", self.rows(vm, "SYSTEM")[-1])
+        stuck = dict(self.observation({"b-job": {"interval_seconds": 60, "scheduled": True}}))
+        stuck["jobs"] = [dict(row, level="unreadable", reason="time-budget") for row in stuck["jobs"]]
+        line = self.rows(self.model(stuck))[-3]
+        self.assertIn("status not read in time", line)
 
     def test_running_counts_apart_from_warnings(self):
         self.put("bisync-mpwav", state="running", stale=0)

@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
@@ -330,6 +331,43 @@ class MoveListTests(PipelineFixture):
         self.assertEqual(holds["bundled"], ["raw-results-bundle"])
         self.assertEqual(holds["plain"], [])
 
+    def _group_holds(self, root, th):
+        A.scan([root], self.raw_out, self.report_out, th, now=FAR_FUTURE)
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz")
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, th)
+        return {os.path.basename(r["source"]): r for r in result["rows"]}
+
+    def test_group_row_holding_a_raw_results_member_is_held(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        cycle = "campaigns/camp/cycB"
+        self.put(root, f"{cycle}/manifest.json", b"{}")
+        for name in ("a.wav", "b.wav", "c.wav"):
+            self.put(root, f"{cycle}/artifacts/gather/{name}", wav_bytes())
+        self.put(root, f"{cycle}/artifacts/gather/raw-results/x.bin", b"x" * 40)
+        self.put(root, f"{cycle}/artifacts/plain/p0.wav", wav_bytes())
+        self.put(root, f"{cycle}/artifacts/plain/p1.wav", wav_bytes())
+        self.put(root, f"{cycle}/artifacts/plain/p2.wav", wav_bytes())
+        th = A.Thresholds(large_file_bytes=10 ** 6, group_files=3, group_bytes=10 ** 9)
+        rows = self._group_holds(root, th)
+        self.assertEqual(rows["gather"]["type"], "group")
+        self.assertEqual(rows["gather"]["hold"], ["raw-results-bundle"])
+        self.assertEqual(rows["plain"]["hold"], [])   # no raw-results below it: still a candidate
+
+    def test_group_row_containing_a_declared_output_is_held(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        cycle = "campaigns/camp/cycB"
+        self.put(root, f"{cycle}/manifest.json", json.dumps({"routes": [{"route_id": "rt-d"}]}).encode())
+        self.put(root, ".runtime/routes/rt-d.json",
+                 json.dumps({"nodes": [{"outputs": ["gather/out/final.bin"]}]}).encode())
+        for name in ("a.wav", "b.wav", "c.wav"):
+            self.put(root, f"{cycle}/artifacts/gather/{name}", wav_bytes())
+        self.put(root, f"{cycle}/artifacts/gather/out/final.bin", b"x" * 40)
+        th = A.Thresholds(large_file_bytes=10 ** 6, group_files=3, group_bytes=10 ** 9)
+        rows = self._group_holds(root, th)
+        self.assertEqual(rows["gather"]["type"], "group")
+        self.assertIn("declared-output", rows["gather"]["hold"])
+
     def test_unresolved_route_is_counted_and_recent_candidate_is_active(self):
         root = self.zoo / "ProjA" / ".claude_reports"
         cycle = "campaigns/camp/cycC"
@@ -416,6 +454,26 @@ class MoveListTests(PipelineFixture):
         result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
                              A.alias_map([root]), self.db, self.th)
         self.assertTrue(all("not-hashed" in r["hold"] for r in result["rows"]))
+
+    def test_resume_after_a_killed_writer_drops_the_cut_tail_and_move_list_still_runs(self):
+        root = self.build()
+        A.scan([root], self.raw_out, self.report_out, self.th, now=FAR_FUTURE)
+        cands, out = self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz"
+        A.hash_candidates(cands, out, thresholds=self.th)
+        total = len(read_gz(out))
+        data = out.read_bytes()
+        out.write_bytes(data[:-12])                      # what a SIGKILL mid-write leaves behind
+        groups = A.alias_map([root])
+        cut = A.move_list(cands, out, groups, self.db, self.th)   # a cut tail must not stop the readers
+        self.assertTrue(cut["rows"])
+        self.assertIsInstance(A._hash_tally(out), dict)
+        A.hash_candidates(cands, out, thresholds=self.th, resume=True)
+        rows = read_gz(out)                              # strict read: the file is whole again
+        self.assertEqual(len(rows), total)
+        self.assertEqual({r["status"] for r in rows}, {"ok"})
+        self.assertFalse(out.with_name(out.name + ".partial").exists())
+        result = A.move_list(cands, out, groups, self.db, self.th)
+        self.assertFalse(any("not-hashed" in r["hold"] for r in result["rows"]))
 
     def test_whole_pipeline_changes_nothing_and_creates_no_destination(self):
         root = self.build()
@@ -532,6 +590,32 @@ class RemoteTests(RemoteFixture):
             self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "auth-failed"})
         (self.fake / "bin" / "rclone").unlink()
         self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "rclone-missing"})
+
+    def _remote_timing_out(self, marker):
+        hosts = A._compute_hosts()
+        real = hosts.remote
+
+        def remote(host, script, **kwargs):
+            if marker in script:
+                raise subprocess.TimeoutExpired(cmd="ssh", timeout=kwargs.get("timeout") or 1)
+            return real(host, script, **kwargs)
+        hosts.remote = remote
+        return mock.patch.object(A, "_compute_hosts", return_value=hosts)
+
+    def test_probe_timeout_is_unmeasured_not_a_traceback(self):
+        with self._remote_timing_out("rclone version"):
+            self.assertEqual(A.remote_probe("xavier"), {"ok": False, "reason": "timeout"})
+            result = A.remote_measure("xavier", self.raw_out, prefixes=["NN_Zoo/ProjA"])
+        self.assertEqual((result["status"], result["reason"]), ("unmeasured", "timeout"))
+
+    def test_trash_timeout_leaves_prefix_results_intact(self):
+        with self._remote_timing_out("rclone size"):
+            result = A.remote_measure("xavier", self.raw_out, prefixes=["NN_Zoo/ProjA", "NN_Zoo/ProjB"])
+        self.assertEqual(result["trash"], {"status": "unmeasured", "reason": "timeout"})
+        self.assertEqual([(p["name"], p["status"]) for p in result["prefixes"]],
+                         [("NN_Zoo/ProjA", "measured"), ("NN_Zoo/ProjB", "measured")])
+        self.assertEqual(result["totals"]["files"], 3)
+        self.assertEqual(result["status"], "measured")
 
     def test_measure_totals_only_complete_prefixes_and_names_remote_only_prefixes(self):
         result = A.remote_measure("xavier", self.raw_out, prefixes=None)
@@ -755,6 +839,21 @@ class CliTests(Fixture):
         result = json.loads((self.report_out / "move-list.json").read_text())
         self.assertEqual(result["summary"]["movable"], 1)
         self.assertFalse(self.db.exists())
+
+    def test_remote_compare_prefix_makes_a_listing_comparable_and_a_wrong_count_is_refused(self):
+        def gz(name, text):
+            path = self.tmp / name
+            with gzip.open(path, "wt", encoding="utf-8") as stream:
+                stream.write(text)
+            return str(path)
+        nas = gz("nas.gz", "NN_Zoo/ProjA/a\t1\nNN_Zoo/ProjA/b\t2\n")
+        remote = gz("remote.gz", "a\t1\nb\t2\n")             # as `rclone lsf` prints it: relative to the prefix
+        base = ["remote-compare", "--raw-out", str(self.raw_out), "--report-out", str(self.report_out),
+                "--nas-list", nas, "--remote-list", remote]
+        self.assertEqual(A.main(base + ["--remote-prefix", "NN_Zoo/ProjA"]), 0)
+        counts = json.loads((self.report_out / "remote-compare.json").read_text())
+        self.assertEqual((counts["nas_only"], counts["remote_only"], counts["same"]), (0, 0, 2))
+        self.assertEqual(A.main(base + ["--remote-prefix", "x", "--remote-prefix", "y"]), 2)
 
     def test_refused_write_root_exits_with_error(self):
         root = self.zoo / "ProjA" / ".claude_reports"

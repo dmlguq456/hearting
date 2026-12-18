@@ -3352,7 +3352,12 @@ def _sync_record(snapshot, now=None):
         return {"state": state}, {"kind": "config", "level": "unreadable", "reason": "config_invalid"}
     rows = [row for row in (_get(seen, "jobs", default=()) or ()) if isinstance(row, Mapping)]
     counts = sync_status.summarize(rows)
+    paused_at = max((_num(row.get("last_observed_at")) or 0 for row in rows if row.get("level") == "paused"),
+                    default=0) or None
+    truncated = _get(seen, "truncated")
     sync = {"state": state, "counts": counts, "last_good": bool(_get(seen, "last_good", default=False)),
+            "paused_observed": stamp(paused_at),
+            "truncated": truncated if isinstance(truncated, int) and not isinstance(truncated, bool) else 0,
             "jobs": [{"job": _text(row.get("job")) or "?", "level": _text(row.get("level")) or "none",
                       "last_observed": stamp(row.get("last_observed_at")),
                       "scheduled": row.get("scheduled")} for row in rows]}
@@ -3370,6 +3375,8 @@ def _sync_record(snapshot, now=None):
     level = worst["level"]
     reason = {"unobserved": "unobserved", "unreadable": "unreadable", "gap": "gap",
               "warn": "remote_left"}.get(level)
+    if level == "unreadable" and worst.get("reason") == "time-budget":
+        reason = "time_budget"
     if level == "alert":
         reason = "stalled" if worst.get("stale") else "failed"
     alert = {"kind": "job", "level": level, "reason": reason, "job": _text(worst.get("job")) or "?",

@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import time
+import zlib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -246,7 +247,7 @@ def _scan_entries(root_fd: int, parts: Sequence[str]) -> Iterator[Tuple[str, Opt
 
 class _Frame:
     __slots__ = ("parts", "subdirs", "files", "bytes", "res_files", "res_bytes", "res_kinds", "res_recent",
-                 "raw_files", "raw_bytes", "ext", "groups", "unreadable", "links", "recent_raw")
+                 "raw_files", "raw_bytes", "ext", "groups", "unreadable", "links", "recent_raw", "raw_results")
 
     def __init__(self, parts: Tuple[str, ...]):
         self.parts = parts
@@ -256,6 +257,7 @@ class _Frame:
         self.res_kinds: Dict[str, List[int]] = {}
         self.ext: Dict[str, List[int]] = {}
         self.groups: List[str] = []
+        self.raw_results = False  # a `raw-results` directory sits below this frame, outside any child group
 
 
 def _add(table: Dict[str, List[int]], key: str, size: int) -> None:
@@ -346,8 +348,9 @@ def walk(root: Any, thresholds: Thresholds, *, event_sink: Optional[Callable[[Di
             if frame.res_files >= thresholds.group_files or frame.res_bytes >= thresholds.group_bytes:
                 emit({"id": rel or ".", "type": "group", "root": root_path, "rel": rel, "files": frame.res_files,
                       "bytes": frame.res_bytes, "kinds": frame.res_kinds, "recent": frame.res_recent,
-                      "exclude": sorted(frame.groups)})
+                      "exclude": sorted(frame.groups), "raw_results": frame.raw_results})
                 totals["candidates"]["groups"] += 1
+                frame.raw_results = False
                 totals["candidates"]["bytes"] += frame.res_bytes
                 frame.groups = [rel]
                 frame.res_files = frame.res_bytes = frame.res_recent = 0
@@ -365,6 +368,7 @@ def walk(root: Any, thresholds: Thresholds, *, event_sink: Optional[Callable[[Di
                     row[0] += count
                     row[1] += size
                 parent.groups.extend(frame.groups)
+                parent.raw_results = parent.raw_results or frame.raw_results
     finally:
         os.close(root_fd)
     return totals
@@ -397,6 +401,8 @@ def _fill(frame: _Frame, root_fd: int, th: Thresholds, now: float, totals: Dict[
                 continue
             if stat.S_ISDIR(mode):
                 frame.subdirs.append(name)
+                if name == "raw-results":
+                    frame.raw_results = True
                 continue
             if not stat.S_ISREG(mode):
                 continue
@@ -609,11 +615,27 @@ def _open_gz_write(path: Path, mode: str = "wb") -> gzip.GzipFile:
     return _GzipWriter(path, mode)
 
 
-def _read_jsonl_gz(path: Path) -> Iterator[Dict[str, Any]]:
-    with gzip.open(path, "rt", encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                yield json.loads(line)
+def _read_jsonl_gz(path: Path, on_truncated: Optional[Callable[[], None]] = None) -> Iterator[Dict[str, Any]]:
+    """Rows of a gzip jsonl file.  With `on_truncated`, a cut-off or corrupt tail (a killed writer) ends the
+    iteration after the complete rows and calls it once; without it the error is raised."""
+    if on_truncated is None:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    yield json.loads(line)
+        return
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        on_truncated()
+                        return
+                    yield row
+    except (EOFError, zlib.error, gzip.BadGzipFile, UnicodeDecodeError):
+        on_truncated()
 
 
 def _file_sha256(path: Path) -> Tuple[str, int]:
@@ -639,16 +661,26 @@ def hash_candidates(list_gz: Any, out_gz: Any, *, thresholds: Optional[Threshold
     out = Path(out_gz)
     out.parent.mkdir(parents=True, exist_ok=True)
     done: set = set()
+    mode = "wb"
     if resume and out.exists():
         try:
-            latest = {row["id"] + "\0" + row["root"]: row["status"] for row in _read_jsonl_gz(out)}
+            cut: List[bool] = []
+            kept = list(_read_jsonl_gz(out, on_truncated=lambda: cut.append(True)))
+            if cut:
+                # A killed run left a cut-off tail: keep the complete rows, drop the rest, then append to them.
+                partial = out.with_name(out.name + ".partial")
+                with _open_gz_write(partial) as sink:
+                    for row in kept:
+                        sink.write((json.dumps(row, sort_keys=True) + "\n").encode("utf-8"))
+                os.replace(partial, out)
+            latest = {row["id"] + "\0" + row["root"]: row["status"] for row in kept}
             done = {key for key, status in latest.items()
                     if not (retry_not_hashed and str(status).startswith("not-hashed"))}
-        except (OSError, EOFError, ValueError):
-            done = set()
+            mode = "ab"
+        except (OSError, KeyError, TypeError):
+            done, mode = set(), "wb"
     counts: Dict[str, int] = {}
     fds: Dict[str, int] = {}
-    mode = "ab" if resume and out.exists() else "wb"
     try:
         with _open_gz_write(out, mode) as sink:
             for row in _read_jsonl_gz(Path(list_gz)):
@@ -790,7 +822,8 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
     th = thresholds or Thresholds.defaults()
     db = os.path.abspath(os.fspath(db_root))
     by_root = {os.path.abspath(g["physical"]): g for g in groups}
-    hashed = {row["id"] + "\0" + row["root"]: row for row in _read_jsonl_gz(Path(hashes_gz))} if hashes_gz else {}
+    hashed = ({row["id"] + "\0" + row["root"]: row
+               for row in _read_jsonl_gz(Path(hashes_gz), on_truncated=lambda: None)} if hashes_gz else {})
     rows: List[Dict[str, Any]] = []
     declared_cache: Dict[Tuple[str, Tuple[str, ...]], Tuple[List[str], int]] = {}
     bundle_cache: Dict[Tuple[str, Tuple[str, ...]], List[str]] = {}
@@ -818,7 +851,8 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
             if cand.get("recent") or cand.get("type") == "group" and cand.get("recent"):
                 hold.append("active-run")
             split = cycle_parts_of(parts)
-            if "raw-results" in parts:
+            if "raw-results" in parts or cand.get("raw_results"):
+                # D-123: raw-results and its ancestors stay; a group row that holds one is not movable either.
                 hold.append("raw-results-bundle")
             if split is not None:
                 cycle_dir, below = split
@@ -944,7 +978,10 @@ def remote_probe(host_name: str, remote_root: str = "onedrive:") -> Dict[str, An
     hosts, host = _resolve_host(host_name)
     script = (f"command -v rclone >/dev/null || {{ echo 'rclone: command not found' >&2; exit 127; }}; "
               f"{build_remote_script('version')} | head -1 && {build_remote_script('about', remote_root)}")
-    done = hosts.remote(host, script, timeout=120)
+    try:
+        done = hosts.remote(host, script, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "timeout"}
     if done.returncode != 0:
         return {"ok": False, "reason": _classify_failure(done.returncode, (done.stderr or "") + (done.stdout or ""))}
     about = None
@@ -1017,7 +1054,10 @@ def remote_list(host_name: str, remote_path: str, out_gz: Any, *, timeout: float
 
 def remote_dirs(host_name: str, remote_root: str, timeout: float = 600.0) -> List[str]:
     hosts, host = _resolve_host(host_name)
-    done = hosts.remote(host, build_remote_script("lsf-dirs", remote_root), timeout=timeout)
+    try:
+        done = hosts.remote(host, build_remote_script("lsf-dirs", remote_root), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise AuditError("remote-dirs", "timeout") from exc
     if done.returncode != 0:
         raise AuditError("remote-dirs", _classify_failure(done.returncode, done.stderr or ""))
     names = [line.strip("/") for line in (done.stdout or "").splitlines() if line.strip()]
@@ -1029,7 +1069,10 @@ def remote_dirs(host_name: str, remote_root: str, timeout: float = 600.0) -> Lis
 
 def remote_json(host_name: str, action: str, target: str, timeout: float = 3600.0) -> Dict[str, Any]:
     hosts, host = _resolve_host(host_name)
-    done = hosts.remote(host, build_remote_script(action, target), timeout=timeout)
+    try:
+        done = hosts.remote(host, build_remote_script(action, target), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"status": "unmeasured", "reason": "timeout"}
     if done.returncode != 0:
         return {"status": "unmeasured", "reason": _classify_failure(done.returncode, done.stderr or "")}
     try:
@@ -1061,8 +1104,11 @@ def remote_measure(host_name: str, raw_out: Any, *, remote_root: str = "onedrive
         if remaining <= 0:
             result["prefixes"].append({"prefix": name, "status": "unmeasured", "reason": "deadline"})
             continue
-        row = remote_list(host_name, f"{remote_root}/{name}", folder / f"{safe}.lsf.gz",
-                          timeout=min(prefix_timeout, remaining))
+        try:
+            row = remote_list(host_name, f"{remote_root}/{name}", folder / f"{safe}.lsf.gz",
+                              timeout=min(prefix_timeout, remaining))
+        except subprocess.TimeoutExpired:
+            row = {"prefix": f"{remote_root}/{name}", "status": "unmeasured", "reason": "timeout"}
         row["name"] = name
         result["prefixes"].append(row)
     result["trash"] = remote_json(host_name, "size", trash_root)
@@ -1297,7 +1343,7 @@ def _prefixed_listing(source: Path, prefix: str, target: Path) -> None:
 def _hash_tally(hashes_gz: Path) -> Dict[str, int]:
     latest: Dict[str, str] = {}
     if hashes_gz.exists():
-        for row in _read_jsonl_gz(hashes_gz):
+        for row in _read_jsonl_gz(hashes_gz, on_truncated=lambda: None):
             latest[row["id"] + "\0" + row["root"]] = row["status"]
     counts: Dict[str, int] = {}
     for status in latest.values():
@@ -1783,10 +1829,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--prefix", action="append")
     p.add_argument("--prefix-timeout", type=float, default=3600.0)
     p.add_argument("--total-deadline", type=float, default=14400.0)
-    p = sub.add_parser("remote-compare")
+    p = sub.add_parser("remote-compare", help="compare a NAS backup listing with remote `path<TAB>size` listings; "
+                       "remote paths must start at the same level as the NAS list (NN/project/...), "
+                       "or pass one --remote-prefix per --remote-list to add it")
     common(p, roots=False)
-    p.add_argument("--nas-list", required=True)
-    p.add_argument("--remote-list", action="append", required=True)
+    p.add_argument("--nas-list", required=True, help="gzip `path<TAB>size` listing of what the NAS side would back up")
+    p.add_argument("--remote-list", action="append", required=True,
+                   help="gzip `path<TAB>size` listing of one remote prefix (repeatable)")
+    p.add_argument("--remote-prefix", action="append",
+                   help="path prefix to put before every line of the matching --remote-list, e.g. NN_Zoo/ProjA; "
+                        "give one per --remote-list, in the same order (the inventory command does this itself)")
     p = sub.add_parser("inventory", help="scan, hash, move list and remote measure from a spec file; resumable")
     p.add_argument("--spec", required=True)
     p.add_argument("--deadline-seconds", type=float)
@@ -1839,7 +1891,18 @@ def _run(args: argparse.Namespace) -> int:
         _write_json(report / "remote-measure.json", result)
         print(json.dumps({k: result.get(k) for k in ("status", "reason", "totals")}, sort_keys=True))
         return 0
-    counts = compare_lists(args.nas_list, args.remote_list, raw / "compare")
+    remote_lists: List[Any] = list(args.remote_list)
+    if args.remote_prefix:
+        if len(args.remote_prefix) != len(remote_lists):
+            raise AuditError("remote-prefix-count", "pass one --remote-prefix per --remote-list, in the same order")
+        folder = raw / "compare"
+        folder.mkdir(parents=True, exist_ok=True)
+        remote_lists = []
+        for index, (source, prefix) in enumerate(zip(args.remote_list, args.remote_prefix)):
+            target = folder / f"remote-prefixed-cli-{index}.tsv.gz"
+            _prefixed_listing(Path(source), prefix.strip("/"), target)
+            remote_lists.append(target)
+    counts = compare_lists(args.nas_list, remote_lists, raw / "compare")
     _write_json(report / "remote-compare.json", counts)
     print(json.dumps({k: counts[k] for k in ("nas_only", "remote_only", "size_diff", "same")}, sort_keys=True))
     return 0

@@ -167,6 +167,12 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
     # 11-20: a unit route has no intensity (one unit does one job, nothing checks it), so its worker is
     # told neither a `qa:` nor an `intensity:` value. The row and the environment keep the recorded `quick`.
     qa, intensity = ("-", "-") if getattr(args, "capability", None) == "unit" else (args.qa, args.intensity)
+    artifact_env = {
+        **os.environ,
+        "AGENT_RUNTIME_DIR": getattr(args, "runtime_dir", ""),
+        "AGENT_RAW_DATA_DIR": getattr(args, "raw_data_dir", ""),
+        "AGENT_RAW_DATA_SOURCE": getattr(args, "raw_data_source", ""),
+    }
     return (
         "Dispatch metadata:\n"
         f"- capability: {args.capability}\n"
@@ -191,8 +197,7 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
         f"- owner_harness: {args.owner_harness or '-'}\n"
         f"- worktree: {args.worktree}\n"
         f"- artifact_root: {args.artifact_root}\n"
-        f"{h.artifact_context_prompt({**os.environ, 'AGENT_RUNTIME_DIR': getattr(args, 'runtime_dir', ''), 'AGENT_RAW_DATA_DIR': getattr(args, 'raw_data_dir', ''),
-        'AGENT_RAW_DATA_SOURCE': getattr(args, 'raw_data_source', '')})}"
+        f"{h.artifact_context_prompt(artifact_env)}"
     )
 
 

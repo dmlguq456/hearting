@@ -149,9 +149,18 @@ def _sync_status_suffix(system):
     counts = sync.get("counts") if isinstance(sync, Mapping) else None
     if not isinstance(counts, Mapping):
         return ""
-    parts = [ui_text("fleet.sync.count_" + name, count=counts.get(name))
-             for name in ("ok", "running", "warn", "unobserved", "paused")
-             if isinstance(counts.get(name), int) and counts.get(name) > 0]
+    parts = []
+    for name in ("ok", "running", "warn", "unobserved", "paused"):
+        if isinstance(counts.get(name), int) and counts.get(name) > 0:
+            text = ui_text("fleet.sync.count_" + name, count=counts.get(name))
+            if name == "paused":
+                # A switched-off job is not a quiet one: say when it was last seen, or that it never was.
+                seen = sync.get("paused_observed")
+                text += " (" + (ui_text("fleet.sync.observed", when=seen) if seen
+                                else ui_text("fleet.sync.never_observed")) + ")"
+            parts.append(text)
+    if isinstance(sync.get("truncated"), int) and sync["truncated"] > 0:
+        parts.append(ui_text("fleet.sync.count_truncated", count=sync["truncated"]))
     if sync.get("state") != "success":
         parts.append(ui_text("fleet.sync.count_read_failed"))
     return (" · " + ui_text("fleet.sync.label") + " " + " / ".join(parts)) if parts else ""

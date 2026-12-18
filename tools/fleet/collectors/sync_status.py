@@ -8,9 +8,11 @@ the silence that let a stalled backup go unseen for weeks.
 """
 import os
 import stat
+import time
 
 MAX_BYTES = 64 * 1024
 MAX_JOBS = 32
+BUDGET_SECONDS = 1.0  # the whole collection; what is not read in time shows as unreadable, never as fine
 DETAIL_LIMIT = 200
 GRACE_SECONDS = 300
 _KEYS = ("job", "state", "run_id", "started_at", "updated_at", "last_success_at",
@@ -60,7 +62,7 @@ def _read_file(path):
     return fields
 
 
-def _judge(name, fields, spec, now, *, unreadable=False):
+def _judge(name, fields, spec, now, *, unreadable=False, reason=None):
     """One job's row. ``fields`` is None when no file exists; the first rule that fits decides."""
     spec = spec or {}
     scheduled = spec.get("scheduled", True) if spec else None
@@ -74,6 +76,8 @@ def _judge(name, fields, spec, now, *, unreadable=False):
            "last_success_at": _epoch(fields.get("last_success_at")),
            "scheduled": scheduled, "interval_seconds": interval,
            "stale": fields.get("stale") == "1", "recovered": fields.get("recovered") == "1"}
+    if reason:
+        row["reason"] = reason
     if spec and spec.get("scheduled") is False:
         row["level"] = "paused"
     elif unreadable:
@@ -91,9 +95,12 @@ def _judge(name, fields, spec, now, *, unreadable=False):
     return row
 
 
-def collect(setting, now):
+def collect(setting, now, *, clock=time.monotonic, budget=BUDGET_SECONDS):
     """``{"state", "jobs", "observed_at"}`` for a sync setting; ``state`` is ``success``,
-    ``failed`` (the directory could not be read), ``unconfigured`` or ``invalid``."""
+    ``failed`` (the directory could not be read in time), ``unconfigured`` or ``invalid``.
+    ``truncated`` counts job names left out past ``MAX_JOBS``. The whole collection has one time
+    budget (``clock`` is injectable for tests); work left when it ends is ``unreadable``
+    with reason ``time-budget``."""
     state = (setting or {}).get("state")
     if state != "configured":
         out = {"state": state if state in ("unconfigured", "invalid") else "invalid",
@@ -103,18 +110,30 @@ def collect(setting, now):
         return out
     specs = setting.get("jobs") or {}
     directory = setting["dir"]
+    deadline = clock() + budget
     try:
+        found = []
         with os.scandir(directory) as entries:
-            found = sorted(entry.name[:-len(".status")] for entry in entries
-                           if entry.name.endswith(".status") and len(entry.name) > len(".status"))
+            for entry in entries:
+                if clock() > deadline:
+                    jobs = [_judge(name, None, spec, now, unreadable=True, reason="time-budget")
+                            for name, spec in sorted(specs.items())]
+                    return {"state": "failed", "jobs": jobs, "observed_at": now, "reason": "time-budget"}
+                if entry.name.endswith(".status") and len(entry.name) > len(".status"):
+                    found.append(entry.name[:-len(".status")])
+        found.sort()
     except OSError as exc:
         # The directory itself cannot be read: every scheduled job is unread, none is called fine.
         jobs = [_judge(name, None, spec, now, unreadable=True) for name, spec in sorted(specs.items())]
         return {"state": "failed", "jobs": jobs, "observed_at": now, "reason": type(exc).__name__}
-    names = sorted(set(specs) | set(found))[:MAX_JOBS]
+    every = sorted(set(specs) | set(found))
+    names = every[:MAX_JOBS]
     jobs = []
     for name in names:
         spec = specs.get(name)
+        if clock() > deadline:
+            jobs.append(_judge(name, None, spec, now, unreadable=True, reason="time-budget"))
+            continue
         if name not in found:
             jobs.append(_judge(name, None, spec, now))
             continue
@@ -124,7 +143,10 @@ def collect(setting, now):
             jobs.append(_judge(name, None, spec, now, unreadable=True))
             continue
         jobs.append(_judge(name, fields, spec, now))
-    return {"state": "success", "jobs": jobs, "observed_at": now}
+    out = {"state": "success", "jobs": jobs, "observed_at": now}
+    if len(every) > len(names):
+        out["truncated"] = len(every) - len(names)
+    return out
 
 
 def summarize(jobs):
