@@ -237,8 +237,8 @@ class RawDataDirCandidateTest(unittest.TestCase):
         def expected(why):
             return ("- artifact_cycle_id: cyc_x\n- artifact_output_dir: /a/artifacts\n"
                     "- runtime_dir: /p/.agent_runtime\n"
-                    "- Put environments, caches, external checkouts, checkpoints and raw results under runtime_dir "
-                    f"(no separate raw_data_dir{why}); keep reports and provenance in artifacts.\n"
+                    "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
+                    f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n"
                     "- Resolve relative artifact paths beneath artifact_output_dir.\n")
         base = {"AGENT_ARTIFACT_CYCLE_ID": "cyc_x", "AGENT_ARTIFACT_OUTPUT_DIR": "/a/artifacts",
                 "AGENT_RUNTIME_DIR": "/p/.agent_runtime"}
@@ -474,10 +474,10 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                 if configured:
                     self.assertEqual(receipt.get("raw_data_source"), "configured", output)
                     self.assertIn(f"raw_data_dir ({expected_raw})", prompt)
-                    self.assertNotIn("no separate raw_data_dir", prompt)
+                    self.assertNotIn("no raw_data_dir", prompt)
                 else:
                     self.assertEqual(receipt.get("raw_data_source"), "not-configured", output)
-                    self.assertIn("(no separate raw_data_dir: not-configured)", prompt)
+                    self.assertIn("(no raw_data_dir: not-configured)", prompt)
                     self.assertNotIn("raw_data_dir (", prompt)
                     # The child never sees the reason: it would recompute a false one.
                     self.assertNotIn("AGENT_RAW_DATA_SOURCE", child["env"])

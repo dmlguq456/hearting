@@ -663,8 +663,8 @@ def artifact_context_prompt(environ) -> str:
         source = environ.get("AGENT_RAW_DATA_SOURCE", "")
         why = f": {source}" if source else ""
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts, checkpoints and raw results under runtime_dir "
-                        f"(no separate raw_data_dir{why}); keep reports and provenance in artifacts.\n")
+                        "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
+                        f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n")
     else:
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         "- Put environments, caches, external checkouts under runtime_dir; "
