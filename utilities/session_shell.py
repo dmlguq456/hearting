@@ -3072,7 +3072,7 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     draws its own dim word and keeps nothing, so the next opening reads it again) and Fleet's part is not asked. Without
     ``part``: both, as one answer. ``list`` (11-21) is the popup's first screen: for the campaign page Hearting generates it
     answers ``list``, the list screen as entries the host lays out by its own state (``session_status.listing_entries``),
-    and no rows (the document read whole is asked for with ``doc`` when ``full document ›`` is opened, and is the
+    and no rows (the document read whole is asked for with ``doc`` when ``full document`` is opened, and is the
     answer it always was, rows and budget, whatever the list weighs); a list that alone passes the answer's size, and any
     other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``. 12-09: the memo board's ``list``
     is its list screen (``session_board.board_entries``) and ``link`` the file one of its items links to (``open``: the item's key),

@@ -149,7 +149,7 @@ for(const width of [50,36]){
   if(!head)continue;
   const waitRows=rows.filter(r=>/◑ 답 대기/.test(r)).length;
   // (the head names the waits it leaves out)
-  assert(/^│ 5 QUESTIONS \+\d +› │$/.test(head)&&Number(/\+(\d)/.exec(head)[1])===5-waitRows&&!rows.some(r=>/╭─ 5 QUESTIONS/.test(r)),h+'\n'+rows.join('\n'));plain++;}
+  assert(/^│ 5 QUESTIONS \+\d +│$/.test(head)&&Number(/\+(\d)/.exec(head)[1])===5-waitRows&&!rows.some(r=>/╭─ 5 QUESTIONS/.test(r)),h+'\n'+rows.join('\n'));plain++;}
  assert(plain>0);}
 """)
 
@@ -210,7 +210,7 @@ for(const width of [50,36]){
  // The requests tab holds all twelve in a box of its own, no zone rule, `12 REQUESTS` for its title.
  const all=rowsOf(draw({width,tab:'requests',model:{requests:twelve}}));
  assert(all.rule>0&&all.body.length===24&&!all.rows.some(r=>/─ request ─|\+\d/.test(r)),all.rows.join('\n'));
- assert(/^│ ╭─ 12 REQUESTS ─+ ›─╮ │$/.test(all.rows[all.rule]),all.rows.join('\n'));
+ assert(/^│ ╭─ 12 REQUESTS ─+╮ │$/.test(all.rows[all.rule]),all.rows.join('\n'));
  // The bottom layout has no tabs: three requests, the other nine `+9`, a press opens MESSAGES.
  const bv=draw({width,side:false,model:{requests:twelve}}),bo=rowsOf(bv),bl=width+' bottom\n'+bo.rows.join('\n');
  assert(bo.rule>0&&bo.body.length===3,bl);

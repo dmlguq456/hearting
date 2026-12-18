@@ -214,7 +214,7 @@ const many={...golden.scenes.na,routes:Array.from({length:6},(_,i)=>({...golden.
 // (12-02, the work tab's boxes: no request stands in the work tab, so the six routes stand whole down to 16 rows; the box hides two of them, four standing, at 14 rows, was 17.)
 const at=s=>pv.render({width:40,height:14,side:true,fill:true,model:many,state:'working',configuration:{},routeScroll:s});
 const top=at(0),down=at(2);assert(top.routeArea&&top.routeArea.max>0,JSON.stringify(top.routeArea));
-assert.notDeepEqual(top.rows.map(txt),down.rows.map(txt));assert(down.rows.map(txt).some(s=>/ ↑ 2 more ›─╮/.test(s)),down.rows.map(txt).join('\n'));
+assert.notDeepEqual(top.rows.map(txt),down.rows.map(txt));assert(down.rows.map(txt).some(s=>/ ↑ 2 more ─╮/.test(s)),down.rows.map(txt).join('\n'));
 assert.equal(down.routeArea.offset,2);
 """)
 
@@ -232,7 +232,7 @@ const requestRow=s=>/^│ │ (← \[e7\]|→ \[52\])/.test(s);
 const checkMessages=(rows,m,side,label)=>{
  // MESSAGES: the three messages, one row each beside the native area (11-26 panel B: no body row; 12-02: a long one on two rows), two below it, no `+N`
  // for the requests.
- assert(/^│ (MESSAGES +|messages ─+ )› │$/.test(rows[m]),label);
+ assert(/^│ (MESSAGES +|messages ─+ +)│$/.test(rows[m]),label);
  const ind=/^│ MESSAGES/.test(rows[m])?1:0;   // 11-22: beside the native area an item stands one cell in
  const heads=side?rows.slice(m+1).filter(s=>/^│  [←→] \[/.test(s)):[1,3,5].map(i=>rows[m+i]);
  assert.deepEqual(heads.map(s=>s.slice(2+ind,8+ind)),['← [e7]','→ [52]','← [e1]'],label);

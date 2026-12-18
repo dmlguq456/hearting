@@ -128,7 +128,7 @@ class RequestsRoom(unittest.TestCase):
             rows = view["rows"]
             shown = messages(rows)
             self.assertEqual(len(shown), 5, "\n".join(rows))
-            self.assertRegex(rows[find(rows, re.compile(r"^│ MESSAGES"))], r"^│ MESSAGES \+3 +› │$")
+            self.assertRegex(rows[find(rows, re.compile(r"^│ MESSAGES"))], r"^│ MESSAGES \+3 +│$")
             for word, (first, second) in zip(NEWEST, reversed(shown)):
                 self.assertIn(word, first, "\n".join(rows))
                 self.assertRegex(first, r" 09:0\d │$")       # the time stays at the first row's end

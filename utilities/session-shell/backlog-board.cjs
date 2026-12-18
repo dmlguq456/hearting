@@ -146,7 +146,7 @@ function itemRow(board, r, cols, inner, measure) {
 function number(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
 
 // The board's entries for the status list at `inner` cells: the head (title, `updated …`, the counts, what the board shows), the groups and
-// their items, then `full document ›`. Items are `lazy` (their lines are asked for when opened) and carry their whole title where the row cut it.
+// their items, then `full document`. Items are `lazy` (their lines are asked for when opened) and carry their whole title where the row cut it.
 function entries(board, bs, { width = 96, measure = defaultMeasure } = {}) {
   const S = painter(board), inner = Math.max(8, width), out = [];
   const one = parts => [cutParts(parts, inner, measure)];
@@ -187,7 +187,7 @@ function entries(board, bs, { width = 96, measure = defaultMeasure } = {}) {
   }
   if (!shown.length) out.push(E(one([S('  '), S('nothing matches · Esc clears', 'dim')])));
   out.push(E([[]]));
-  out.push(E(one([S('  '), S('full document ›', 'soft')]), { key: 'full' }));
+  out.push(E(one([S('  '), S('full document', 'soft')]), { key: 'full' }));
   return out;
 }
 function cutParts(parts, cells, measure) {

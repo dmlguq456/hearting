@@ -141,11 +141,24 @@ const buttons=r=>r.rows.flatMap(row=>row).filter(p=>p.role==='button').map(p=>[p
   assert.deepEqual(body.ids,['rt-p1','rt-p2','rt-p3','rt-f1','rt-p4']);
   for(const row of body)assert.ok(row.map(p=>p.text).join('').trimEnd().endsWith('✕'), row.map(p=>p.text).join(''));
 }
-// STATUS and BACKLOG wear the same button shape (the bottom layout's first-row buttons).
+// STATUS and BACKLOG wear the same button shape (the bottom layout's first-row buttons, and
+// beside the native area their heads in the records tab).
 {
   const r=render(model,{side:false}),btns=buttons(r).map(([t])=>t);
   assert.ok(btns.some(t=>t.includes('STATUS')), JSON.stringify(btns));
   assert.ok(btns.some(t=>t.includes('BACKLOG')), JSON.stringify(btns));
+  const rec=buttons(render(model,{tab:'records'})).map(([t])=>t);
+  assert.ok(rec.some(t=>t.includes('STATUS')), JSON.stringify(rec));
+  assert.ok(rec.some(t=>t.includes('BACKLOG')), JSON.stringify(rec));
+}
+// No row ends in the press arrow any more (the presses stay): the side panel, the bottom
+// layout and the records tab draw no `›` affordance. (The route page's head keeps its path
+// separator; these models carry no such page.)
+{
+  for(const extra of [{},{side:false},{tab:'records'},{side:false,tab:'records'}]){
+    const text=lines(render(model,extra)).join('\n');
+    assert.ok(!text.includes('›'), 'no arrow affordance: '+text);
+  }
 }
 console.log('ok');
 """

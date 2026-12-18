@@ -202,8 +202,8 @@ class PopupList(Folder):
         # An item with a link: ` ›` at the right end of the row, Enter opens it (no whole words to open in place).
         turn = rows.index(["사용자 차례 4"])
         linked = entries[turn + 1]
-        self.assertEqual((rows[turn + 1], linked["link"], "text" in linked), (["  · 실패 312건을 버릴지" + " " * 15 + " ›"], True, False))
-        self.assertEqual(rows[turn + 2], ["  · 평가 B 결과 표" + " " * 20 + " ›"])          # (its words stay, then the mark)
+        self.assertEqual((rows[turn + 1], linked["link"], "text" in linked), (["  · 실패 312건을 버릴지"], True, False))
+        self.assertEqual(rows[turn + 2], ["  · 평가 B 결과 표"])          # (its words stay; 12-18: no mark)
         self.assertTrue(all(sum(2 if ord(c) > 0x2e7f else 1 for c in row[0]) <= 40 for row in rows if row))
         # A board that does not run over has no such line; the wide popup's rows stand whole.
         self.board.write_text("## 마감\n- 12-12 중간 발표\n", encoding="utf-8")
@@ -366,16 +366,16 @@ class RecordsTab(unittest.TestCase):
         full, = records({"width": 40, "height": 30, "board": {"total": 48, "over": True, "items": ITEMS}})
         at = {action: row for action, row in full["hits"]}
         head = at["popup:BOARD"]
-        self.assertRegex(full["rows"][head], r"^│ BOARD 48 · 넘침 +› │$")
+        self.assertRegex(full["rows"][head], r"^│ BOARD 48 · 넘침 +│$")
         self.assertEqual(full["tone"], {str(head): 3})                                    # (the word in the caution yellow)
-        self.assertEqual(full["rows"][head + 1:head + 6], ["│   · 12-12 중간 발표                  │", "│   · 실패 312건을 버릴지 다시 돌릴… › │",
+        self.assertEqual(full["rows"][head + 1:head + 6], ["│   · 12-12 중간 발표                  │", "│   · 실패 312건을 버릴지 다시 돌릴지… │",
                                                           "│   · 평가셋 B 공개 여부               │", "│   · 평가는 A · B 둘 다               │",
-                                                          "│   · 평가 A 결과                    › │"])
+                                                          "│   · 평가 A 결과                      │"])
         # Each row pressed opens the popup on its item.
         self.assertEqual([at.get("popup:BOARD:" + item["key"]) for item in ITEMS], list(range(head + 1, head + 6)))
         # A board that does not run over: no word; one with no item: the head alone.
         calm, empty = records({"width": 40, "height": 30, "board": {"total": 2, "items": ITEMS[:2]}}, {"width": 40, "height": 30, "board": {"total": 0}})
-        self.assertRegex(calm["rows"][dict(calm["hits"])["popup:BOARD"]], r"^│ BOARD 2 +› │$")
+        self.assertRegex(calm["rows"][dict(calm["hits"])["popup:BOARD"]], r"^│ BOARD 2 +│$")
         self.assertEqual(sum(1 for action, _row in empty["hits"] if action.startswith("popup:BOARD")), 1)
         # At every height every other part stands as it does without the board: the board and its items take rows left empty, one
         # each, the head first and the items after it, five at most; short of rows they go (the 12-08 rule).

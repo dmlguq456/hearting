@@ -1889,6 +1889,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                   or result_kept(route["state"], route["outcome"], route["result_at"], now,
                                  route["id"] in closed)]
         finished = [route for route in routes if route["state"] == "done" and route["outcome"]]
+    # The current routes first, the finished results after them (the panel counts the current
+    # ones by that prefix: `route_count` below), whatever order the producer sent.
+    routes.sort(key=lambda route: route["state"] == "done" and bool(route["outcome"]))
     directions = _direction_entries(raw, routes, 0, now)
     for route in routes:
         if route["state"] == "done" and route["outcome"]:

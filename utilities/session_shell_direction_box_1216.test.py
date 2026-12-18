@@ -1017,7 +1017,7 @@ class EndedBox(Case):
         self.assertIn("끝", rows[0])
         self.assertEqual([inside(row) for row in rows[1:-1]],
                          ["✓ " + TITLE, "결론: 사설 접속을 기본으로", "정한 것 2", "남은 쟁점: 휴대폰 접속은 나중에",
-                          "이어진 작업: code(team·standard) ›"])
+                          "이어진 작업: code(team·standard)"])
         self.assertIn("정한 것 2 · 대신 정함", "\n".join(box_rows(other["rows"], "DISCUSSION")))
         self.assertEqual(action_at(view, "이어진 작업:"), ["popup:ROUTE:" + CODE])
         self.assertEqual(action_at(view, "결론:"), ["popup:ROUTE:" + CODE])
@@ -1032,7 +1032,7 @@ class EndedBox(Case):
         neither_left = model_for([frame_row({**DONE, "next": {**DONE["next"], "route_id": gone}}, done=True, direction_only=True)])
         shown, hidden, left = render({"model": fleet_only, "width": 48}, {"model": neither, "width": 48},
                                      {"model": neither_left, "width": 48})
-        self.assertIn("이어진 작업: code(team·standard) ›", "\n".join(shown["rows"]))
+        self.assertIn("이어진 작업: code(team·standard)", "\n".join(shown["rows"]))
         self.assertEqual(action_at(shown, "이어진 작업:"), ["popup:ROUTE:" + gone])
         for view, own in ((hidden, "popup:ROUTE:" + FRAME), (left, "popup:ROUTE")):
             rows = [inside(row) for row in box_rows(view["rows"], "DISCUSSION")]
@@ -1065,7 +1065,7 @@ class Narrow(Case):
                 self.assertLessEqual(sum(2 if ord(c) > 0x2E7F else 1 for c in row), width, (width, row))
         view, = render({"model": model, "width": 32})
         rows = [inside(row) for row in box_rows(view["rows"], "DISCUSSION")]
-        self.assertIn("이어진 작업: code ›", rows, "the next work drops its bracket before it is cut")
+        self.assertIn("이어진 작업: code", rows, "the next work drops its bracket before it is cut")
         self.assertIn("정한 것 2 · 대신 정함", rows)
 
     def test_7_short_of_rows_the_open_points_go_first(self):

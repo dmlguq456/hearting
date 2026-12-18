@@ -824,7 +824,7 @@ let routePopup=null;
 // records the panel already holds (`panelView.memoryBody`): no reading, no new kind of popup.
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
-const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','RESULTS','SHELL','SCHEDULED','MESSAGES','MEM'];
+const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
 const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
@@ -917,7 +917,6 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    RESULTS:finishedResults().length>0,
     SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions),MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
@@ -1082,7 +1081,7 @@ function tableRows(inner){
   }
   return t.rows;
 }
-// The status popup is on its list screen (a generated campaign page; the document read whole is `full document ›`).
+// The status popup is on its list screen (a generated campaign page; the document read whole is `full document`).
 function statusListing(t){return !!t&&listed(t.kind)&&!!t.listing&&t.screen==='list';}
 // The backlog board's entries (`backlog-board.cjs`) at `inner` cells (the popup's inside; before the first drawing, its width's). The same board,
 // grouping, state shown, what is found and width give the entries made last (a drawing does not lay a long backlog out again).
@@ -1202,7 +1201,7 @@ function nowRows(t){
 function popupNow(){
   if(!popupShown())return null;
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
-  const names=sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
+  const names=table&&table.kind==='RESULTS'?[...sections(),'RESULTS']:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
@@ -1425,7 +1424,7 @@ function askTable(){
   }).finally(()=>{
     tableAsking=false;
     if(tableAgain)askTable();
-    // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document ›` is opened
+    // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document` is opened
     // (and a page read again while that is on screen asks for its document and Fleet's lines again, as the popup always did).
     // (12-09: the memo board's summary lines stand over its list screen too)
     else if(headed(t.kind)&&loaded&&(!t.listing||t.kind==='BOARD'))askFleet();
@@ -1440,7 +1439,7 @@ function keepStatus(t,generation){
     fleetGeneration:t.fleetGeneration,fleetWidth:t.fleetWidth,width:t.width,generation};
 }
 // The document read whole of a page with a list screen: the document's own answer (`part: 'doc'`, the rows and budget it always had),
-// asked for when `full document ›` is opened and again when the page is read again while that is on screen; Fleet's lines follow it.
+// asked for when `full document` is opened and again when the page is read again while that is on screen; Fleet's lines follow it.
 // One at a time like Fleet's; an answer for another width or page, a gone popup or another session is not kept.
 let docAsking=false,docAgain=false,docWidth=0,docGeneration=0;
 function askDoc(){
@@ -1769,7 +1768,7 @@ function leaveBasis(t){
   queueDisplay();askTable();
 }
 // 11-21: Enter or a press on a line of the status popup's list screen. A heading or `all N ▸` opens or closes its group, an item
-// its whole text, and `full document ›` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
+// its whole text, and `full document` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
 // goes back to the list, on the line it left.
 function statusActivate(t,key){
   const did=statusList.press(t,statusList.layout(t.listing,t),key);
@@ -2667,7 +2666,9 @@ function panelAction(action){
   if(action.startsWith('dismiss-result:')&&!settings){resultsDismiss([action.slice('dismiss-result:'.length)]);return;}
   if(action.startsWith('popup:')&&!settings){
     const [,name,...rest]=action.split(':');
-    if(SECTIONS.includes(name)){openPopup(name,rest.join(':'),name==='ROUTE');return;}
+    // 12-18: RESULTS is no section of the ←→ cycle (the +N button opens it); it stands in the
+    // sections line only while its own popup stands (popupNow).
+    if(SECTIONS.includes(name)||name==='RESULTS'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
   }
   queueDisplay();
 }

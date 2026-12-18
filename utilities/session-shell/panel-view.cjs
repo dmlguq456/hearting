@@ -42,7 +42,9 @@ const MESSAGES_MAX=3,MESSAGES_TAB=5;
 // 11-22 (the person, on the three drafts of the panel's tidy-up: "두칸이 아니라 한칸만 띄우도록 하자 그러면"): the line forms are one table (`core/references/session-shell.md`, *Two groups*). A group
 // head is its bold name, its value and a rule, no indent (REPO, SESSION). The rows under it stand one cell in (GIT, PEERS, STATUS, BACKLOG; MODEL, CTX, TITLE, NOW), the items of STATUS and BACKLOG two. An activity
 // is a rounded box with its `›` at the right end of its top line (QUESTIONS, ROUTE). The sections at the bottom are their name and a `›` at the right end, no rule, their items one cell in, a message's second row two.
-// Every row a press opens ends in that one `›`. The line between CTX and TITLE is gone; `rule motion`'s light runs over the SESSION head's rule alone. Short of rows the SESSION head takes MODEL's value
+// Every row a press opens ends in that one `›`. (12-18: the `›` marks are gone everywhere --
+// the presses stay; what a press opens is told by the button shape and the row itself.)
+// The line between CTX and TITLE is gone; `rule motion`'s light runs over the SESSION head's rule alone. Short of rows the SESSION head takes MODEL's value
 // and row (`SESSION Opus 5.5 xhigh ───`), so the rows give way in the order and at the heights they did. What a row shows is cut by the old rule in the cells the indent leaves.
 // 11-26 (panel B, the person's pick; `core/references/session-shell.md`, *Two groups*): beside the native area the REPO group is the one REPO row
 // (`REPO   trial (main ↑2 ↓5)  wt 12`, the Git words in parentheses; no GIT row), PEERS, `STATUS 5 ›` alone and the BACKLOG head with the items the backend
@@ -940,7 +942,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // no hue shows); stage 0 carries the count, stage 1 the word alone. A document that is not
     // there keeps its dim word, unbuttoned, as before.
     const listButton=(doc,stage,beside=false)=>{
-      if(stage>=2)return [text('›','dim')];
+      if(stage>=2)return [];
       const word=clean(doc.word).trim(),has=doc.has_doc===true;
       let badge='';
       if(stage===0&&has){
@@ -948,7 +950,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         else if(listTotalOf(doc)>0)badge=(beside?'':'+')+listTotalOf(doc);
       }
       const label=word+(badge?' '+badge:'');
-      return has?[buttonPart(label)]:[text(label,'dim')];
+      return has?[buttonPart(label)]:[buttonPart(label,'dim')];
     };
     const buttonDocs=()=>[['STATUS',statusDoc],['BACKLOG',backlogDoc]].filter(([,d])=>d);
     const placeButtons=(docs,stage,b=false)=>{const parts=[],spans=[];let used=0;
@@ -1021,8 +1023,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const docs=buttonDocs();
         if(docs.length){
           let made=null;
-          for(const stage of [0,1,2]){const placed=placeButtons(docs,stage,true),room=inner-placed.used-1,whole=repoWhole(room);
-            if(whole||stage===2){made=buildButtons(whole||repoFit(Math.max(1,room)),placed,inner,0);break;}}
+          for(const stage of [0,1]){const placed=placeButtons(docs,stage,true),room=inner-placed.used-1,whole=repoWhole(room);
+            if(placed.used>=inner)break;
+            if(whole||stage===1){made=buildButtons(whole||repoFit(Math.max(1,room)),placed,inner,0);break;}}
           repoButtons=made;
         }
         repoAt=top.length;
@@ -1096,8 +1099,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // the label stays dim). No color keeps the weight, as the steward's `⚑` (rule 35 (a)).
       const own='hb_'+(['claude','codex','opencode'].includes(harness)?harness:'other');
       if(title)field('TITLE',[{...text(title,own),bold:true}]);
-      // 11-17: a press on the NOW (its rows end in `›`, as a section's head does) opens the NOW popup.
-      if(now){const from=top.length;field('NOW',line(now,nowKey),Infinity,[text(' '),text('›','dim')]);for(let i=from;i<top.length;i++)topActions.set(i,'popup:NOW');}
+      // 11-17: a press on the NOW row opens the NOW popup (12-18: with no `›` at its end).
+      if(now){const from=top.length;field('NOW',line(now,nowKey),Infinity);for(let i=from;i<top.length;i++)topActions.set(i,'popup:NOW');}
       if(tidy&&!asking){
         // 11-16: a notice of something that ended well (`tidy_quiet`) is one or two dim rows without `⚠`; what
         // leaves the person something to do keeps the caution look on up to three rows.
@@ -1165,7 +1168,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
           docs.forEach(([name,d],i)=>{const b=listButton(d,stage),gap=i?[text('  ')]:[];parts.push(...gap,...b);used+=size(gap);spans.push({name,left:used,width:size(b)});used+=size(b);});
           return {parts,spans,used:size(parts)};
         };
-        for(const stage of [0,1,2]){
+        for(const stage of [0,1]){
           const made=place([],stage);
           if(size(row)+1+made.used<=inner){
             const start=inner-made.used;
@@ -1173,7 +1176,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
             return [...row,pad(inner-size(row)-made.used),...made.parts];
           }
         }
-        const made=place([],2),room=Math.max(1,inner-made.used-1),keep=Math.min(size(row),room);
+        const made=place([],1);
+        if(made.used>=inner)return row;
+        const room=Math.max(1,inner-made.used-1),keep=Math.min(size(row),room);
         topActions.set(0,made.spans.map((sp,i)=>({left:i?inner-made.used+sp.left:0,right:i===made.spans.length-1?inner-1:inner-made.used+made.spans[i+1].left-1,action:'popup:'+sp.name})));
         return [...cut(row,room),pad(Math.max(1,inner-keep-made.used)),...made.parts];
       };
@@ -1198,22 +1203,22 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(title||now){
         // Title and NOW share what the answer wait leaves: each keeps at least half of it.
         const nowParts=now?[text('NOW ','dim'),text(now,nowKey)]:[],titleParts=title?line(title,'loc_repo'):[];
-        // A NOW ends the row in `›`, a press on the row opens the NOW popup. The row is laid out without it.
-        const arrow=now?[text(' '),text('›','dim')]:[],avail=inner-(title&&now?3:0),
+        // A press on the NOW row opens the NOW popup (12-18: no `›` at its end).
+        const avail=inner-(title&&now?3:0),
           titleRoom=title&&now?Math.max(Math.min(size(titleParts),Math.floor(avail/2)),avail-size(nowParts)):avail;
         if(now)topActions.set(top.length,'popup:NOW');
-        top.push(tailed(cut(joined([cut(titleParts,Math.max(1,titleRoom)),cut(nowParts,Math.max(1,avail-(title?Math.min(size(titleParts),titleRoom):0)))]),inner),inner,arrow));
+        top.push(cut(joined([cut(titleParts,Math.max(1,titleRoom)),cut(nowParts,Math.max(1,avail-(title?Math.min(size(titleParts),titleRoom):0)))]),inner));
       }
     }
     const rows=height-2;
     // 11-15 (popup design E): under the head, one section per kind of work, each its head row and
     // its few rows. The head has one form for every section: the count (where it has one), the name
-    // tag in dark gray upper case, the counts by state, a thin rule, and `›` where a press opens the
-    // section's popup (Fleet's own table, whole). A press on the head or on any row of a section
+    // tag in dark gray upper case, the counts by state, and a thin rule (12-18: no `›` at its end,
+    // where a press opens the section's popup -- Fleet's own table, whole). A press on the head or on any row of a section
     // opens it there; nothing opens in place. The rows are the table's own columns, picked.
     const sectionHead=(count,name,after=[],rights=[[]],arrow=true,faint=false,alts=[])=>{
       const lead=[...count,...(count.length?[text(' ')]:[]),faint?text(name,'dim'):{...text(name,'dim'),role:'title'}];
-      const close=arrow?[text(' '),text('›','dim')]:[];
+      const close=[];   // 12-18: no `›` ends a head a press opens (the press stays)
       for(const a of [after,...alts,[]])for(const r of rights){
         const head=[...lead,...(a.length?[text(' '),...a]:[])],tail=[...(r.length?[text(' '),...r]:[]),...close];
         const rest=inner-size(head)-size(tail);
@@ -1552,11 +1557,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     // A note on the right of a border (the route box's hidden counts) shows whole or not at all.
     // 11-22: a box that a press on its top line opens (`arrow`) ends that line in `›` at the right end (`╭─ 3 QUESTIONS ───── ›─╮`), after a hidden count where it has one.
+    // (12-18: the `›` is gone; the hidden count still stands after the title, the press stays.)
     // 11-27 (the eight marks; review of #1905): a note has a short form too (`short`, the hidden count's `↑2`): the whole note
     // (`↑ 2 more`) stands only where it fits and leaves the title as the short one leaves it, else the short one, so the count
     // never goes for want of cells and the title and the link stand where they stood.
     const boxTop=(label,key,{action,ellipsis=false,note=[],short=[],alt=[],arrow=false}={})=>{
-      const room=Math.max(0,inner-2),mark=arrow&&room>=8?[text('›','dim')]:[];
+      const room=Math.max(0,inner-2),mark=[];   // 12-18: no `›` ends the top line (the press stays)
       const tailOf=n=>n.length&&size(n)+3+(mark.length?2:0)<=room?[L(' ',key),...n,...(mark.length?[L(' ',key),...mark,L('─',key)]:[L(' ─',key)])]:mark.length?[L(' ',key),...mark,L('─',key)]:[];
       // A shorter form of the title (the route box's `REQUEST`, then its route count alone, never a count without its
       // name) stands where the whole one does not fit.
@@ -2243,8 +2249,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const recordItems=sentItems(recordBacklog),boardItems=sentItems(recordBoard);
     // 12-09 (sian 1209 §3.7): a BOARD item as a BACKLOG topic's row, `  · Deadline on the 12th`, cut with `…`, and ` ›` at the right end of
     // one that ends in a link.
-    const boardLine=item=>{const tail=item.link===true?2:0,row=cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner-tail);
-      return tail?[...row,pad(inner-tail-size(row)),text(' ›','dim')]:row;};
+    const boardLine=item=>cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner);
     // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
     // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
     // (12-01: in the records tab a head stands as a section's, at the row's start: `inset` false.) 12-02 (the person: "백로그에 주제 개수 + 세부
@@ -2255,13 +2260,21 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (12-08: the memo board's head as STATUS's, ` BOARD 4 ›`: its items. 12-09: ` BOARD 48 · over ›` where a line runs past its cells or a
       // part past its five, the word the caution yellow.)
       const over=entry.name==='BOARD'&&doc.over===true&&!faint?[text(' · ','dim'),text(t('board_over','over'),'lvl_y')]:[];
-      if(entry.name==='STATUS'||entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
+      // 12-18: beside the native area the STATUS and BACKLOG heads are the document buttons
+      // themselves, in the one button shape (no `›` at the row's end; the press stays). The
+      // BOARD head keeps its section form, and a missing document keeps its dim word.
+      if(entry.name==='STATUS'){
+        if(!side)return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
+        return within(()=>[buttonPart('STATUS'+(!faint&&total>0?' '+total:''),faint?'dim':'loc_repo'),...over]);
+      }
+      if(entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
       const badge=faint?'':topicBadge(doc);
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
-      const tries=[...(pair?[[text(' '+c.topics+more,'loc_repo'),text(' · ','dim'),text(c.items+more,'loc_repo')]]:[]),...(badge?[[text(' '+badge,'loc_repo')]]:[]),[]];
+      const tries=[...(pair?[' '+c.topics+more+' · '+c.items+more]:[]),...(badge?[' '+badge]:[]),''];
       return within(()=>{
-        for(const more of tries){const head=[word,...more],rest=inner-size(head)-2;if(rest>=0)return [...head,pad(rest),text(' '),text('›','dim')];}
+        if(side||!inset)for(const label of tries){const btn=[buttonPart('BACKLOG'+label,faint?'dim':'loc_repo')];if(size(btn)<=inner)return btn;}
+        for(const label of tries){const head=[word,...(label?[text(label,'plain')]:[])],rest=inner-size(head);if(rest>=0)return head;}
         return cut([word],inner);});
     };
     // A BACKLOG item (B; the person picked "백로그는 상태 첫 열"): `  · Ready   TASK 11-26 Fit long titles`: the dim dot, the state in seven cells
@@ -2419,7 +2432,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const label=clean(l.label).trim(),body=clean(l.text).trim();
         if(l.field==='next'){
           // The next work as its route row draws it (kind, form and intensity in their own colors), shorter forms before it is cut.
-          const route=nextRoute(l.route),opens=nextOpens(l),lead=[pad(2),text(label+' ','loc_repo')],tail=opens?[text(' ›','dim')]:[];
+          const route=nextRoute(l.route),opens=nextOpens(l),lead=[pad(2),text(label+' ','loc_repo')],tail=[];
           const forms=route?[chainParts(route,{past:false}),chainParts(route,{past:false,tail:false}),chainParts(route,{past:false,inten:false})].filter(f=>f.length):[];
           const shapes=forms.length?forms:[[text(body,'loc_repo')]];
           const fit=shapes.find(f=>size(lead)+size(f)+size(tail)<=room)||shapes[shapes.length-1];

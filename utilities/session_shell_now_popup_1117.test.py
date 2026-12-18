@@ -77,7 +77,7 @@ class PanelOpenerTest(unittest.TestCase):
         out = subprocess.run([NODE, "-e", PANEL, str(SHELL), json.dumps(options)], capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
 
-    def test_the_nows_last_row_ends_in_the_mark_and_every_row_of_it_opens_the_popup(self):
+    def test_the_nows_last_row_has_no_mark_and_every_row_of_it_opens_the_popup(self):
         for width in (50, 40, 34):
             with self.subTest(width=width):
                 got = self.draw(width=width, now="두 줄 꼴" if width == 50 else "한 줄에 다 들어가지 않는 아주 긴 요약 " * 3)
@@ -85,7 +85,7 @@ class PanelOpenerTest(unittest.TestCase):
                 self.assertTrue(rows and got["hits"], got["lines"])
                 self.assertEqual(sorted(rows), sorted(h["row"] for h in got["hits"]))
                 last = got["lines"][max(rows)].rstrip("│ ").rstrip()
-                self.assertTrue(last.endswith("›"), got["lines"][max(rows)])
+                self.assertFalse(last.endswith("›"), got["lines"][max(rows)])   # 12-18: the mark is gone
                 self.assertTrue(all(h["action"] == "popup:NOW" for h in got["hits"]))
 
     def test_a_panel_with_no_now_has_no_mark_and_no_press(self):
@@ -94,15 +94,15 @@ class PanelOpenerTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("│ NOW") for line in got["lines"]), got["lines"])
         self.assertIn("popup:ROUTE", got["all"] + ["popup:ROUTE"])
 
-    def test_the_bottom_layout_shares_the_title_row_and_ends_it_in_the_mark(self):
+    def test_the_bottom_layout_shares_the_title_row_without_the_mark(self):
         got = self.draw(side=False, width=100, height=9, now="두 줄 꼴", title="패널 손질")
         self.assertEqual(len(got["hits"]), 1, got)
         row = got["lines"][got["hits"][0]["row"]]
         self.assertIn("NOW 두 줄 꼴", row)
-        self.assertTrue(row.rstrip("│ ").rstrip().endswith("›"), row)
+        self.assertFalse(row.rstrip("│ ").rstrip().endswith("›"), row)
         narrow = self.draw(side=False, width=40, height=9, now="아주 긴 요약 " * 8, title="패널 손질 제목")
         self.assertEqual(len(narrow["hits"]), 1, narrow)
-        self.assertTrue(narrow["lines"][narrow["hits"][0]["row"]].rstrip("│ ").rstrip().endswith("›"))
+        self.assertFalse(narrow["lines"][narrow["hits"][0]["row"]].rstrip("│ ").rstrip().endswith("›"))
 
     def test_the_other_presses_stay(self):
         with_now = self.draw(now="두 줄 꼴")
@@ -142,13 +142,12 @@ class MarkKeepsTheRestTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # 12-18: the NOW rows carry no arrow mark any more, so the base is the source itself:
+        # the sweep then says the two drawings are the same thing (changed stays 0).
         import tempfile
         cls.dir = Path(tempfile.mkdtemp(prefix="now-mark-"))
         source = (SHELL / "panel-view.cjs").read_text(encoding="utf-8")
-        mark = "[text(' '),text('›','dim')]"
-        for here in ("Infinity," + mark, "now?" + mark + ":[]"):     # the NOW field's mark and the bottom row's
-            assert source.count(here) == 1, here
-            source = source.replace(here, here.replace(mark, "[]"))
+        assert "[text(' '),text('›','dim')]" not in source
         (cls.dir / "base.cjs").write_text(source, encoding="utf-8")
 
     @classmethod
@@ -165,7 +164,7 @@ class MarkKeepsTheRestTest(unittest.TestCase):
                          lengths=[6, 20, 27, 28, 54, 55, 100])
         self.assertGreater(got["runs"], 10000)
         self.assertEqual(got["badCount"], 0, got["bad"])
-        self.assertGreater(got["changed"], 0)       # the mark is there where the sweep put a NOW
+        self.assertEqual(got["changed"], 0)       # 12-18: no mark anywhere (the base is the source itself)
 
     def test_the_default_side_panel_at_40_by_24_with_a_54_cell_now_keeps_its_title(self):
         # The review's case: 40 columns, 24 rows, a NOW of 54 cells (27 wide characters). Every row but the NOW's last
@@ -173,7 +172,7 @@ class MarkKeepsTheRestTest(unittest.TestCase):
         title = "제목도 길어서 여러 줄로 접히는 하팅 v4-open 감독 셸 상태 고치기와 Fleet 세션 줄 다듬기"
         got = self.sweep(titles=[title, "패널 손질"], lengths=[27, 28, 29], w=[40, 40], h=[24, 24])
         self.assertEqual((got["runs"], got["badCount"]), (6, 0), got["bad"])
-        self.assertEqual(got["changed"], 6)         # and the mark is on the NOW's last row in every one
+        self.assertEqual(got["changed"], 0)         # 12-18: no mark on any NOW row
 
     def test_the_panel_suites_own_session_at_40_wide_keeps_its_title_and_its_other_rows(self):
         # The same session the panel suite draws (title, messages, a question), 40 wide, a NOW of 56 cells: where the
@@ -194,7 +193,7 @@ console.log(JSON.stringify(out));
         out = subprocess.run([NODE, "-e", script, str(SHELL / "panel-view.cjs"), str(self.dir / "base.cjs")], capture_output=True, text=True, check=True)
         cases = json.loads(out.stdout)
         self.assertEqual([c for c in cases if c["odd"]], [], cases)
-        self.assertTrue(all(c["mark"] for c in cases), cases)
+        self.assertFalse(any(c["mark"] for c in cases), cases)   # 12-18: no mark
         self.assertTrue(any(c["h"] in (24, 26, 27) and c["cells"] in (54, 56, 58) for c in cases))
 
     def test_a_now_that_fills_its_last_row_takes_the_mark_as_an_ellipsis_at_its_end(self):
@@ -209,9 +208,9 @@ console.log(JSON.stringify(lines(v)));"""
             return [line for line in json.loads(out.stdout) if line.startswith("│  NOW") or line.startswith("│         ") and line.strip("│ ")]
         full = "가가가가 가가가가 가가가가 가가가가 가가가"      # fills the 32 cells of the NOW's row (a word of 3)
         rows = row(full)
-        self.assertTrue(rows[-1].rstrip("│ ").rstrip().endswith("…›"), rows)   # no room: `…›` takes the row's end
+        self.assertTrue(rows[-1].rstrip("│ ").rstrip().endswith("…") and "›" not in rows[-1], rows)   # cut with one `…`, no mark (12-18)
         short = row("가가가가 가가가가")
-        self.assertTrue(short[-1].rstrip("│ ").rstrip().endswith(" ›") and "…" not in short[-1], short)  # room: ` ›`
+        self.assertTrue(not short[-1].rstrip("│ ").rstrip().endswith("›") and "…" not in short[-1], short)
 
 
 @unittest.skipUnless(NODE, "needs node")
