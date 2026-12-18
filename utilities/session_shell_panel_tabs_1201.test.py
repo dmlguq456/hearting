@@ -68,13 +68,18 @@ const given=JSON.parse(require('fs').readFileSync(0,'utf8')),models=given.models
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
   const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
+// 12-18: the document buttons wear the one button shape (their word on the chosen tint, no
+// trailing arrow part): trimmed here, and an arrow part dropped, so what is compared is the
+// words and their places, not the buttons' dress.
+const undress=r=>{const out=[];for(const p of r){if(String(p.text).trim()==='›'){if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
 const out=(Array.isArray(given)?given:given.cases).map(c=>{
   const args={width:c.width??36,height:c.height??50,side:c.side??true,fill:true,harness:'codex',model:c.model?models[c.model]:model(c),state:'working',frame:1,brief:briefOf(c),
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
   const v=pv.render(args);
-  const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
+  const lean={rows:v.rows.map((r,i)=>undress(i?r:unflag(r))),hits:v.hits.filter(h=>h.action!=='steward')};
   if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),
     ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify(lean)).digest('hex'),hits:lean.hits}:{})};
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,routeArea:v.routeArea,json:JSON.stringify({rows:v.rows,hits:v.hits})};

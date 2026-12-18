@@ -3526,6 +3526,14 @@
    "en": "Enter back to the list",
    "ko": "Enter 목록으로 돌아가기"
   },
+  "fleet.session_panel.popup_results": {
+   "en": "Finished results",
+   "ko": "끝난 결과"
+  },
+  "fleet.session_panel.popup_results_keys": {
+   "en": "↑↓ move · Enter/x close · a close all",
+   "ko": "↑↓ 이동 · Enter/x 닫기 · a 모두 닫기"
+  },
   "fleet.session_panel.popup_route": {
    "en": "↑↓ route · Enter its page",
    "ko": "↑↓ route · Enter 펼치기"
@@ -3681,6 +3689,14 @@
   "fleet.session_panel.results": {
    "en": "Results & connected work",
    "ko": "결과 · 연결된 일"
+  },
+  "fleet.session_panel.results_failed": {
+   "en": " · {n} failed",
+   "ko": " · 실패 {n}"
+  },
+  "fleet.session_panel.results_more": {
+   "en": "+{n} finished",
+   "ko": "+{n} 끝난 작업"
   },
   "fleet.session_panel.review_none": {
    "en": "Review ?",

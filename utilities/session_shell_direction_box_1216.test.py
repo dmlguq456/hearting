@@ -596,14 +596,15 @@ class TheBoxAndTheResultRule(Case):
         self.assertEqual(panel([frame_row(OPEN, direction_only=True)])["directions"], [])
 
     def test_2_ended_stays_as_a_route_result_does(self):
-        for closed_at, shown in ((NOW - 60, True), (NOW - 599, True), (NOW - 601, False)):
+        # 12-18: the ended box follows the results' rule -- one hour from when the check ended.
+        for closed_at, shown in ((NOW - 60, True), (NOW - 3599, True), (NOW - 3601, False)):
             for extra in ({}, {"direction_only": True}):
                 model = panel([frame_row(DONE, done=True, result_at=closed_at, **extra)])
                 self.assertEqual(bool(model["directions"]), shown, (closed_at, extra))
-        # The person's next input ends it, as it ends a route's result.
+        # The person's next input no longer ends it (12-18: input never clears a result).
         after = {"human": {"at": NOW - 30}}
         for extra in ({}, {"direction_only": True}):
-            self.assertEqual(panel([frame_row(DONE, done=True, **extra)], display=after)["directions"], [])
+            self.assertTrue(panel([frame_row(DONE, done=True, **extra)], display=after)["directions"])
         # A record added for its box alone is never a route row.
         model = panel([code_row(), frame_row(DONE, done=True, direction_only=True)], label="route 1")
         self.assertEqual([route["id"] for route in model["routes"]], [CODE])
@@ -657,7 +658,7 @@ class AttachedByFleet(Case):
         self.attach(records, self.session(self.node(FRAME), self.node(CODE, capability="autopilot-code", state="open")))
         self.assertEqual([(r["id"], r.get("direction_only", False)) for r in records], [(CODE, False), (FRAME, True)])
         self.assertEqual((records[1]["title"], records[1]["state"], records[1]["result_at"]), (TITLE, "done", NOW - 60))
-        for node in (self.node(FRAME, at=NOW - 700), self.node(FRAME, state="open"), self.node(FRAME, capability="autopilot-code")):
+        for node in (self.node(FRAME, at=NOW - 3700), self.node(FRAME, state="open"), self.node(FRAME, capability="autopilot-code")):
             records = [{"id": CODE, "shape": "staged"}]
             read = self.attach(records, self.session(node))
             self.assertEqual(len(records), 1, node)
