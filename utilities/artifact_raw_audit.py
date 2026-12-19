@@ -317,6 +317,21 @@ def cycle_parts_of(rel_parts: Sequence[str]) -> Optional[Tuple[Tuple[str, ...], 
     return None
 
 
+def is_protected_example(rel: str, kind: Optional[str], refs: "_References") -> bool:
+    """A non-jsonl file in a report example folder that a same-cycle report names: it is not a candidate.
+
+    One rule for the scanner, the group member lists and the move list, so a group never carries a member the
+    scanner left out."""
+    if kind == "jsonl" or not in_example_dir(rel):
+        return False
+    split = cycle_parts_of(rel.split("/"))
+    if split is None:
+        return False
+    text = refs.text_for(split[0])
+    below = "/".join(split[1])
+    return bool(below) and (below in text or os.path.basename(rel) in text)
+
+
 def walk(root: Any, thresholds: Thresholds, *, event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
          candidate_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
          file_sink: Optional[Callable[[str, int], None]] = None, now: Optional[float] = None,
@@ -443,14 +458,9 @@ def _count_file(frame: _Frame, rel: str, info: os.stat_result, th: Thresholds, n
     kind = classify(rel, size)
     if not is_candidate_kind(kind):
         return
-    if kind != "jsonl" and in_example_dir(rel):
-        split = cycle_parts_of(rel.split("/"))
-        if split is not None:
-            text = refs.text_for(split[0])
-            below = "/".join(split[1])
-            if below and (below in text or os.path.basename(rel) in text):
-                totals["protected_examples"] += 1
-                return
+    if is_protected_example(rel, kind, refs):
+        totals["protected_examples"] += 1
+        return
     frame.raw_files += 1
     frame.raw_bytes += size
     _add(totals["raw"], kind, size)
@@ -467,10 +477,13 @@ def _count_file(frame: _Frame, rel: str, info: os.stat_result, th: Thresholds, n
 
 
 def iter_group_files(root: Any, rel: str, exclude: Sequence[str], th: Thresholds) -> Iterator[Tuple[str, int]]:
-    """Candidate member files of a group directory: below `rel`, outside child groups, under the large-file size."""
+    """Candidate member files of a group directory: below `rel`, outside child groups, under the large-file size.
+
+    Report examples that a same-cycle report names are left out, by the scanner's own rule."""
     root_path = os.path.abspath(os.fspath(root))
     skip = set(exclude)
     root_fd = artifact_nofollow.open_root(root_path)
+    refs = _References(root_fd)
     try:
         stack: List[Tuple[str, ...]] = [tuple(p for p in rel.split("/") if p)]
         seen: set = set()
@@ -493,6 +506,8 @@ def iter_group_files(root: Any, rel: str, exclude: Sequence[str], th: Thresholds
                         seen.add(key)
                     kind = classify(child, info.st_size)
                     if is_candidate_kind(kind) and not (kind != "jsonl" and info.st_size >= th.large_file_bytes):
+                        if is_protected_example(child, kind, refs):
+                            continue
                         yield child, info.st_size
     finally:
         os.close(root_fd)
@@ -816,9 +831,51 @@ def destination_for(db_root: str, project: str, physical_name: str, rel: str) ->
     return os.path.join(base, "legacy", physical_name, *parts), "legacy"
 
 
+MOVE_LIST_RULES = 2   # 2: a group row's member list leaves out report examples a same-cycle report names
+
+
+def _exclude_protected_members(result: Mapping[str, Any], refs: _References,
+                               lists_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """Member list of a group row without the report examples the scanner protects, or None when none is in it.
+
+    The members keep the path, size and SHA256 they were hashed with; nothing is hashed again.  The old list file
+    is left as it is; the filtered list is a second file beside it (`<id>.protected-excluded.jsonl.gz`)."""
+    old = Path(result["list_file"])
+    kept: List[Dict[str, Any]] = []
+    gone_files = gone_bytes = 0
+    for member in _read_jsonl_gz(old):
+        rel = member.get("rel", "")
+        if is_protected_example(rel, classify(rel, member.get("bytes", 0)), refs):
+            gone_files += 1
+            gone_bytes += int(member.get("bytes") or 0)
+        else:
+            kept.append(member)
+    if not gone_files:
+        return None
+    folder = Path(lists_dir) if lists_dir else old.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = old.name[:-len(".jsonl.gz")] if old.name.endswith(".jsonl.gz") else old.name
+    target = folder / f"{stem}.protected-excluded.jsonl.gz"
+    temp = folder / (target.name + ".partial")
+    with _open_gz_write(temp) as sink:
+        for member in kept:
+            sink.write((json.dumps(member, sort_keys=True) + "\n").encode("utf-8"))
+    os.replace(temp, target)
+    list_sha, list_size = _file_sha256(target)
+    hashed = [m for m in kept if "sha256" in m]
+    return {"list_file": str(target), "list_bytes": list_size, "sha256": list_sha, "members": len(kept),
+            "files": len(hashed), "bytes": sum(int(m.get("bytes") or 0) for m in hashed),
+            "protected_excluded": {"files": gone_files, "bytes": gone_bytes}}
+
+
 def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, Any]], db_root: Any,
-              thresholds: Optional[Thresholds] = None) -> Dict[str, Any]:
-    """Rows `{source, destination, sha256, bytes, kind, evidence, hold, group_id}`; nothing is moved."""
+              thresholds: Optional[Thresholds] = None, lists_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Rows `{source, destination, sha256, bytes, kind, evidence, hold, group_id}`; nothing is moved.
+
+    A group row's members never include a report example a same-cycle report names (the scanner's own rule); the
+    members taken out are counted in the row's `protected_excluded`, and a group left with no member has no row
+    and is only counted in `summary.protected_excluded`.  `lists_dir` is where a filtered member list is written
+    (default: beside the list it was made from)."""
     th = thresholds or Thresholds.defaults()
     db = os.path.abspath(os.fspath(db_root))
     by_root = {os.path.abspath(g["physical"]): g for g in groups}
@@ -830,6 +887,14 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
     unresolved_routes = 0
     refs: Dict[str, _References] = {}
     fds: Dict[str, int] = {}
+    excluded_groups: List[Dict[str, Any]] = []
+
+    def refs_for(root_path: str) -> _References:
+        if root_path not in fds:
+            fds[root_path] = artifact_nofollow.open_root(root_path)
+            refs[root_path] = _References(fds[root_path])
+        return refs[root_path]
+
     try:
         for cand in _read_jsonl_gz(Path(candidates_gz)):
             root = cand["root"]
@@ -848,6 +913,19 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                 hold.append("not-hashed")
             else:
                 hold.append(result["status"])  # changing / unreadable
+            filtered: Optional[Dict[str, Any]] = None
+            if cand["type"] == "group" and result is not None and result.get("list_file"):
+                try:
+                    filtered = _exclude_protected_members(result, refs_for(root), lists_dir)
+                except (OSError, ValueError):
+                    hold.append("member-list-unreadable")
+                if filtered is not None:
+                    excluded_groups.append({"source": os.path.join(root, rel), "group_id": cand["id"],
+                                            "row_dropped": filtered["members"] == 0, **filtered["protected_excluded"]})
+                    if filtered["members"] == 0:
+                        continue
+                    if result["status"] == "ok":
+                        sha, size = filtered["sha256"], filtered["bytes"]
             if cand.get("recent") or cand.get("type") == "group" and cand.get("recent"):
                 hold.append("active-run")
             split = cycle_parts_of(parts)
@@ -873,10 +951,7 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                         break
                 if not os.path.isfile(os.path.join(root, *cycle_dir, "manifest.json")):
                     hold.append("active-run")
-                if root not in fds:
-                    fds[root] = artifact_nofollow.open_root(root)
-                    refs[root] = _References(fds[root])
-                text = refs[root].text_for(cycle_dir)
+                text = refs_for(root).text_for(cycle_dir)
                 if below_path and (below_path in text or os.path.basename(below_path) in text):
                     hold.append("referenced")
             if os.path.lexists(dest):
@@ -894,6 +969,9 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
             if cand["type"] == "group" and result:
                 row.update(files=result.get("files"), list_file=result.get("list_file"),
                            list_bytes=result.get("list_bytes"))
+                if filtered is not None:
+                    row.update(files=filtered["files"], list_file=filtered["list_file"],
+                               list_bytes=filtered["list_bytes"], protected_excluded=filtered["protected_excluded"])
             rows.append(row)
     finally:
         for fd in fds.values():
@@ -903,7 +981,12 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
             "summary": {"rows": len(rows), "movable": len(movable), "held": len(rows) - len(movable),
                         "movable_bytes": sum(r["bytes"] or 0 for r in movable),
                         "held_bytes": sum(r["bytes"] or 0 for r in rows if r["hold"]),
-                        "unresolved_routes": unresolved_routes}}
+                        "unresolved_routes": unresolved_routes,
+                        "protected_excluded": {"groups": len(excluded_groups),
+                                              "files": sum(g["files"] for g in excluded_groups),
+                                              "bytes": sum(g["bytes"] for g in excluded_groups),
+                                              "dropped_rows": sum(1 for g in excluded_groups if g["row_dropped"]),
+                                              "items": excluded_groups}}}
 
 
 def _device_of_existing(path: str) -> Optional[int]:
@@ -1416,6 +1499,85 @@ def _remote_section(remote: Optional[Mapping[str, Any]], nas_groups: Sequence[Ma
             "account_usage": remote.get("account")}
 
 
+def _group_member_stats(list_file: Optional[str]) -> Optional[Dict[str, int]]:
+    """Member count and the members hashing could not read or saw change (their size is unknown)."""
+    if not list_file:
+        return None
+    members = unread = 0
+    try:
+        for member in _read_jsonl_gz(Path(list_file), on_truncated=lambda: None):
+            members += 1
+            if "sha256" not in member:
+                unread += 1
+    except OSError:
+        return None
+    return {"members": members, "unread_members": unread}
+
+
+def _byte_reconcile(candidates_gz: Path, moved: Mapping[str, Any]) -> Dict[str, Any]:
+    """Scan-time candidate bytes against hash-time move-list row bytes, itemized per candidate.
+
+    Every candidate is paired with its row by source path.  A pair whose bytes differ is a change after the scan
+    (or a hashed size that differs); the item is that pair's exact byte difference, never an estimate.  Candidates
+    with no row and rows with no candidate are items of their own.  What the items do not sum to is reported as
+    `unexplained_bytes`, not filled in."""
+    cand_list = list(_read_jsonl_gz(candidates_gz, on_truncated=lambda: None))
+    cands: Dict[str, Mapping[str, Any]] = {os.path.join(c["root"], c["rel"]): c for c in cand_list}
+    rows = {r["source"]: r for r in moved["rows"]}
+    # the two totals are summed from the lists themselves, not from the pairing, so a duplicate key shows up
+    cand_bytes = sum(int(c.get("bytes") or 0) for c in cand_list)
+    row_bytes = sum(int(r.get("bytes") or 0) for r in moved["rows"])
+    changed: List[Dict[str, Any]] = []
+    for source, row in rows.items():
+        cand = cands.get(source)
+        if cand is None:
+            continue
+        delta = int(row.get("bytes") or 0) - int(cand.get("bytes") or 0)
+        if delta == 0 and (row.get("files") is None or int(row.get("files") or 0) == int(cand.get("files") or 0)):
+            continue
+        item: Dict[str, Any] = {"source": source, "type": row["type"], "delta_bytes": delta,
+                                "candidate_bytes": int(cand.get("bytes") or 0), "row_bytes": int(row.get("bytes") or 0),
+                                "active_run": "active-run" in row.get("hold", [])}
+        if row["type"] == "group":
+            files_delta = int(row.get("files") or 0) - int(cand.get("files") or 0)
+            item.update(candidate_files=int(cand.get("files") or 0), row_files=int(row.get("files") or 0),
+                        files_delta=files_delta)
+            item["change"] = ("members-added" if files_delta > 0 else "members-removed" if files_delta < 0
+                              else "member-sizes-changed")
+            stats = _group_member_stats(row.get("list_file"))
+            if stats:
+                item["unread_members"] = stats["unread_members"]
+        else:
+            item["change"] = "file-size-changed"
+        changed.append(item)
+    no_row = [{"source": src, "type": c["type"], "candidate_bytes": int(c.get("bytes") or 0)}
+              for src, c in cands.items() if src not in rows]
+    no_candidate = [{"source": src, "type": r["type"], "row_bytes": int(r.get("bytes") or 0)}
+                    for src, r in rows.items() if src not in cands]
+    by_change: Dict[str, Dict[str, int]] = {}
+    for item in changed:
+        slot = by_change.setdefault(item["change"], {"items": 0, "bytes": 0, "active_run_items": 0, "active_run_bytes": 0})
+        slot["items"] += 1
+        slot["bytes"] += item["delta_bytes"]
+        if item["active_run"]:
+            slot["active_run_items"] += 1
+            slot["active_run_bytes"] += item["delta_bytes"]
+    no_row_bytes = -sum(i["candidate_bytes"] for i in no_row)
+    no_candidate_bytes = sum(i["row_bytes"] for i in no_candidate)
+    explained = sum(v["bytes"] for v in by_change.values()) + no_row_bytes + no_candidate_bytes
+    diff = row_bytes - cand_bytes
+    excluded = moved["summary"].get("protected_excluded") or {"groups": 0, "files": 0, "bytes": 0, "dropped_rows": 0, "items": []}
+    return {"candidate_bytes": cand_bytes, "candidate_count": len(cand_list), "row_bytes": row_bytes, "row_count": len(moved["rows"]),
+            "difference_bytes": diff, "by_change": by_change, "changed": sorted(changed, key=lambda i: -abs(i["delta_bytes"])),
+            "candidates_without_row": {"count": len(no_row), "bytes": no_row_bytes, "items": no_row},
+            "rows_without_candidate": {"count": len(no_candidate), "bytes": no_candidate_bytes, "items": no_candidate},
+            "explained_bytes": explained, "unexplained_bytes": diff - explained, "all_explained": diff == explained,
+            "protected_members_left_out": {k: excluded.get(k, 0) for k in ("groups", "files", "bytes", "dropped_rows")},
+            "protected_members_note": "보호 구성원은 이동 목록 행에서 이미 빼서 행 합에 들어가지 않으므로 차이의 항목이 아니다(참고).",
+            "limit": "스캔 때는 묶음의 구성원 목록을 남기지 않아 추가·삭제·크기 변화가 섞인 묶음은 순증감(파일 수 차이의 부호)으로만 "
+                     "가른다. 해시 때 읽지 못한 구성원은 크기를 몰라 개수만 적는다."}
+
+
 def _hold_depth(held: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
     """Held rows by how many reasons each has (a row can have several), at least 1 to 3 shown."""
     depth = max([3] + [len(r["hold"]) for r in held])
@@ -1589,6 +1751,11 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
                                  state["scan_summary"], state["archive_summary"], remote_result, state["compare"],
                                  state["moved"], state["hash_counts"], state["skipped"], incomplete, db_root,
                                  measurement, render_only)
+        reconcile = _byte_reconcile(raw_dir / "targets" / "candidates.jsonl.gz", state["moved"])
+        reconcile.update(scan_finished_at=measurement["nas_listing_at"]["finished_at"],
+                         hash_finished_at=measurement["hash_finished_at"])
+        summary["byte_reconcile"] = reconcile
+        summary["move_list"]["protected_excluded"] = state["moved"]["summary"].get("protected_excluded")
         _write_json(report_dir / "inventory-summary.json", summary)
         _render_outputs(report_dir, summary, state["moved"])
         _append_run(runs_file, current)
@@ -1659,19 +1826,7 @@ def _run_stages(spec, th, now, deadline, targets, archives, groups, db_root, raw
                 stages.mark("hash", {"counts": hash_counts, "started_at": began, "finished_at": _utc_now()})
             else:
                 incomplete.append("해시 마감에 걸려 일부 항목이 not-hashed 상태다(다시 실행하면 이어서 한다)")
-        rows_file = targets_dir / "move-list-rows.json"
-        ml_mark = stages.get("move-list")
-        moved = _read_json(rows_file) if ml_mark is not None else None
-        if moved is not None:
-            skipped.append("move-list")
-        else:
-            began = _utc_now()
-            call["move-list"] = {"started_at": began}
-            ran.append("move-list")
-            moved = move_list(candidates, hashes, groups, db_root, th)
-            _write_json(rows_file, moved)
-            if stages.get("hash") is not None:
-                stages.mark("move-list", {"rows": len(moved["rows"]), "started_at": began, "finished_at": _utc_now()})
+        moved = _move_list_stage(stages, th, db_root, groups, targets_dir, skipped, ran, call)
         if remote_proc is not None:
             remote_result = _finish_remote(remote_proc, remote_cfg, remote_work)
             remote_proc = None
@@ -1690,6 +1845,38 @@ def _run_stages(spec, th, now, deadline, targets, archives, groups, db_root, raw
     return {"scan_summary": scan_summary, "archive_summary": archive_summary, "remote_result": remote_result,
             "compare": compare, "moved": moved, "hash_counts": hash_counts, "skipped": skipped,
             "incomplete": incomplete, "ran": ran, "call": call}
+
+
+def _move_list_current(stages: "_Stages") -> bool:
+    """A move list is reused only when its mark is of the present rule version (a mark with none is version 1)."""
+    mark = stages.get("move-list")
+    if not isinstance(mark, dict):
+        return False
+    try:
+        return int(mark.get("rules", 1)) >= MOVE_LIST_RULES
+    except (TypeError, ValueError):
+        return False
+
+
+def _move_list_stage(stages, th, db_root, groups, targets_dir, skipped, ran, call) -> Dict[str, Any]:
+    """Reuse a finished move list of the present rule version, else compute it from the local results (candidates,
+    hashes, member lists and the same-cycle reports).  It never walks the whole tree, hashes or calls the remote."""
+    rows_file = targets_dir / "move-list-rows.json"
+    moved = _read_json(rows_file) if _move_list_current(stages) else None
+    if moved is not None:
+        skipped.append("move-list")
+        return moved
+    began = _utc_now()
+    call["move-list"] = {"started_at": began}
+    ran.append("move-list")
+    moved = move_list(targets_dir / "candidates.jsonl.gz", targets_dir / "hashes.jsonl.gz", groups, db_root, th,
+                      lists_dir=targets_dir / "group-lists")
+    _write_json(rows_file, moved)
+    if stages.get("hash") is not None:
+        stages.mark("move-list", {"rows": len(moved["rows"]), "rules": MOVE_LIST_RULES, "started_at": began,
+                                  "finished_at": _utc_now()})
+    call["move-list"]["finished_at"] = _utc_now()
+    return moved
 
 
 def _compare_stage(stages, raw_dir, targets_dir, remote_result, skipped, ran, call) -> Optional[Dict[str, Any]]:
@@ -1731,8 +1918,9 @@ def _remote_incomplete(remote_cfg, remote_result, incomplete: List[str]) -> None
 
 
 def _render_only_stages(spec, th, now, deadline, targets, archives, groups, db_root, raw_dir, stages) -> Dict[str, Any]:
-    """Read what the finished stages left; never walk, hash, move-list or start the remote."""
-    skipped = ["scan-targets", "hash", "move-list"]
+    """Read what the finished stages left; never walk, hash or start the remote.  A move list of an older rule
+    version is computed again from local results (see `_move_list_stage`)."""
+    skipped = ["scan-targets", "hash"]
     incomplete: List[str] = []
     ran: List[str] = []
     call: Dict[str, Dict[str, Any]] = {}
@@ -1746,7 +1934,7 @@ def _render_only_stages(spec, th, now, deadline, targets, archives, groups, db_r
             skipped.append("scan-archives")
         else:
             incomplete.append("크기만 재는 보관처 순회 결과가 없다(render-only는 순회하지 않는다)")
-    moved = _read_json(targets_dir / "move-list-rows.json")
+    moved = _move_list_stage(stages, th, db_root, groups, targets_dir, skipped, ran, call)
     hash_counts = stages.get("hash")["counts"]
     remote_cfg = spec.get("remote")
     remote_result: Optional[Dict[str, Any]] = None
@@ -2065,8 +2253,60 @@ def _render_report(summary: Mapping[str, Any]) -> str:
             f"보류 {ml['held_rows']}개({_fmt_bytes(ml['held_bytes'])})",
             f"- {_hold_summary_line(ml)}",
             f"- 보류 사유별 행 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
-            "- 이번 작업은 읽기와 해시만 했다. 실제 이동·삭제는 없다. 자세한 행은 `move-list.md`."]
+            f"- 이동 목록 규칙 버전: {MOVE_LIST_RULES}(묶음 행의 구성원에서 보고서 예시를 뺀다)"]
+    pe = ml.get("protected_excluded") or {}
+    out += [f"- 묶음 구성원에서 뺀 보호 구성원(보고서 예시): 묶음 {pe.get('groups', 0)}개, {pe.get('files', 0):,}개, "
+            f"{pe.get('bytes', 0)} B ({_fmt_bytes(pe.get('bytes', 0))}); 구성원이 없어져 행을 만들지 않은 묶음 "
+            f"{pe.get('dropped_rows', 0)}개"]
+    for item in sorted(pe.get("items") or [], key=lambda i: -i["bytes"])[:20]:
+        out.append(f"  - `{item['source']}`: {item['files']:,}개, {_fmt_bytes(item['bytes'])}"
+                   + (" (행 없음)" if item["row_dropped"] else ""))
+    out += ["- 이번 작업은 읽기와 해시만 했다. 실제 이동·삭제는 없다. 자세한 행은 `move-list.md`.", ""]
+    out += _render_byte_reconcile(summary["byte_reconcile"])
     return "\n".join(out) + "\n"
+
+
+_CHANGE_LABEL = {"members-added": "구성원 추가(순증가)", "members-removed": "구성원 삭제(순감소)",
+                 "member-sizes-changed": "구성원 크기 변화(파일 수 같음)", "file-size-changed": "낱개 파일 크기 변화"}
+
+
+def _signed(value: int) -> str:
+    return f"{value:+,} B"
+
+
+def _render_byte_reconcile(rec: Mapping[str, Any]) -> List[str]:
+    out = ["## 8. 바이트 대조(스캔 시점 후보 합 ↔ 해시 시점 이동 목록 행 합)", "",
+           f"- 스캔 시점 후보 합: {rec['candidate_bytes']:,} B ({_fmt_bytes(rec['candidate_bytes'])}), 후보 {rec['candidate_count']:,}개 "
+           f"(스캔 끝 {_when(rec.get('scan_finished_at'))} UTC)",
+           f"- 해시 시점 이동 목록 행 합(이동 후보+보류): {rec['row_bytes']:,} B ({_fmt_bytes(rec['row_bytes'])}), 행 {rec['row_count']:,}개 "
+           f"(해시 끝 {_when(rec.get('hash_finished_at'))} UTC)",
+           f"- 차이(행 합 − 후보 합): {_signed(rec['difference_bytes'])}", "", "차이의 항목(후보와 행을 원본 경로로 짝지어 각 짝의 바이트 차이를 센다):", ""]
+    table = []
+    for change, label in _CHANGE_LABEL.items():
+        slot = rec["by_change"].get(change)
+        if slot:
+            table.append((label, slot["items"], _signed(slot["bytes"]),
+                          f"활성 실행 보류 {slot['active_run_items']}개, {_signed(slot['active_run_bytes'])}"))
+    cw, rw = rec["candidates_without_row"], rec["rows_without_candidate"]
+    table.append(("후보는 있으나 행 없음", cw["count"], _signed(cw["bytes"]), "묶음의 구성원이 모두 보호 구성원이거나 없어진 경우 등"))
+    table.append(("행은 있으나 후보 없음", rw["count"], _signed(rw["bytes"]), ""))
+    out += _table(["항목", "개수", "바이트", "비고"], table)
+    out += ["", f"- 항목 합: {_signed(rec['explained_bytes'])}"]
+    out += (["- **모두 설명됨**: 항목 합이 차이와 같다."] if rec["all_explained"] else
+            [f"- **설명되지 않음**: {_signed(rec['unexplained_bytes'])}(0이나 추정으로 채우지 않았다)"])
+    left = rec["protected_members_left_out"]
+    out += [f"- (참고) 묶음에서 뺀 보호 구성원: 묶음 {left['groups']}개, {left['files']:,}개, {left['bytes']:,} B — "
+            f"{rec['protected_members_note']}"]
+    if rec["changed"]:
+        out += ["", "### 바뀐 짝(바이트 차이 큰 순, 최대 20개)", ""]
+        out += _table(["원본", "변화", "후보 바이트", "행 바이트", "차이", "파일 수(후보→행)", "활성 실행", "읽지 못한 구성원"],
+                      [(i["source"], _CHANGE_LABEL.get(i["change"], i["change"]), i["candidate_bytes"], i["row_bytes"],
+                        _signed(i["delta_bytes"]),
+                        f"{i['candidate_files']}→{i['row_files']}" if "candidate_files" in i else "-",
+                        "예" if i["active_run"] else "아니오", i.get("unread_members", "-"))
+                       for i in rec["changed"][:20]])
+    out += ["", f"- 한계: {rec['limit']}"]
+    return out
 
 
 def _evidence_text(row: Mapping[str, Any]) -> str:
@@ -2095,6 +2335,8 @@ def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -
            f"- {_hold_summary_line(ml)}",
            f"- 보류 사유별 행 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
            f"- 해석하지 못한 route 기록: {ml['unresolved_routes']}개(선언 출력 보류의 한계)",
+           f"- 묶음 행의 구성원에서 뺀 보호 구성원(보고서 예시): {(ml.get('protected_excluded') or {}).get('files', 0):,}개, "
+           f"{_fmt_bytes((ml.get('protected_excluded') or {}).get('bytes', 0))}(규칙 버전 {MOVE_LIST_RULES})",
            "- `not-hashed`는 해시 마감에 걸려 SHA256을 아직 못 구한 행이다. 다시 실행하면 이어서 한다.", ""]
     for title, selected in (("이동 후보", [r for r in rows if not r["hold"]]), ("보류", [r for r in rows if r["hold"]])):
         selected = sorted(selected, key=lambda r: -(r["bytes"] or 0))
@@ -2110,6 +2352,9 @@ def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -
                     f"- 내용 확인 근거: `{_evidence_text(row)}`"]
             if row["type"] == "group":
                 out.append(f"- 파일 수: {row.get('files')}, 파일별 목록: `{row.get('list_file')}`")
+                if row.get("protected_excluded"):
+                    out.append(f"- 뺀 보호 구성원(보고서 예시): {row['protected_excluded']['files']}개, "
+                               f"{row['protected_excluded']['bytes']} B(원래 목록은 같은 폴더의 옛 파일에 그대로 있다)")
             out.append(f"- 보류 사유: {', '.join(row['hold']) if row['hold'] else '없음'}")
             out.append("")
         if len(selected) > _MD_ROW_LIMIT:

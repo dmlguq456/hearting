@@ -485,6 +485,185 @@ class MoveListTests(PipelineFixture):
         self.assertEqual({p.name for p in (self.tmp / "out").iterdir()}, {"raw", "report"})
 
 
+class ProtectedMemberTests(Fixture):
+    """A report example a same-cycle report names is no candidate; it is no group member either."""
+
+    CYCLE = "campaigns/camp/cyc"
+    TH = A.Thresholds(large_file_bytes=10 ** 6, group_files=3, group_bytes=10 ** 9)
+
+    def build(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        self.root = root
+        art = f"{self.CYCLE}/artifacts"
+        self.put(root, f"{self.CYCLE}/manifest.json", b"{}")
+        self.put(root, f"{art}/report.md", b"see examples/a.wav for the sample\n")
+        self.put(root, f"{art}/data/examples/a.wav", wav_bytes(frames=500))      # named by the report -> protected
+        for i in range(4):
+            self.put(root, f"{art}/data/c{i}.wav", wav_bytes(frames=100 + i))
+        self.cands = self.raw_out / "candidates.jsonl.gz"
+        self.hashes = self.raw_out / "hashes.jsonl.gz"
+        return root
+
+    def scan_and_hash(self):
+        A.scan([self.root], self.raw_out, self.report_out, self.TH, now=FAR_FUTURE)
+        A.hash_candidates(self.cands, self.hashes, thresholds=self.TH)
+
+    def group_cand(self):
+        return [c for c in read_gz(self.cands) if c["type"] == "group"][0]
+
+    def old_style_hashes(self, include_only=None):
+        """The hash result a build before this rule made: the member list holds the protected example too."""
+        group = self.group_cand()
+        members = []
+        for path in sorted((self.root / group["rel"]).rglob("*.wav")):
+            data = path.read_bytes()
+            members.append({"rel": str(path.relative_to(self.root)), "sha256": hashlib.sha256(data).hexdigest(),
+                            "bytes": len(data)})
+        if include_only:
+            members = [m for m in members if m["rel"].endswith(include_only)]
+        old = self.raw_out / "old-lists" / "g.jsonl.gz"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(old, "wt", encoding="utf-8") as stream:
+            for member in members:
+                stream.write(json.dumps(member, sort_keys=True) + "\n")
+        sha, size = A._file_sha256(old)
+        row = {"id": group["id"], "root": group["root"], "type": "group", "status": "ok", "sha256": sha,
+               "bytes": sum(m["bytes"] for m in members), "files": len(members), "list_file": str(old), "list_bytes": size}
+        out = self.raw_out / "hashes-old.jsonl.gz"
+        with gzip.open(out, "wt", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, sort_keys=True) + "\n")
+        return out, old, members
+
+    def test_a_new_hash_leaves_the_protected_example_out_of_the_member_list(self):
+        self.build()
+        self.scan_and_hash()
+        group = self.group_cand()
+        row = read_gz(self.hashes)[0]
+        members = read_gz(row["list_file"])
+        self.assertEqual(sorted(m["rel"] for m in members), sorted(f"{self.CYCLE}/artifacts/data/c{i}.wav" for i in range(4)))
+        self.assertFalse(any(m["rel"].endswith("examples/a.wav") for m in members))
+        self.assertEqual((row["files"], row["bytes"]), (group["files"], group["bytes"]))
+        # the scanner never listed it on its own either
+        self.assertFalse([c for c in read_gz(self.cands) if c["rel"].endswith("examples/a.wav")])
+
+    def test_move_list_drops_protected_members_of_an_old_list_without_hashing_again(self):
+        self.build()
+        self.scan_and_hash()
+        old_hashes, old_list, members = self.old_style_hashes()
+        self.assertEqual(len(members), 5)
+        old_sha = A._file_sha256(old_list)
+        group = self.group_cand()
+        with mock.patch.object(A, "hash_file", side_effect=AssertionError("hash")):
+            result = A.move_list(self.cands, old_hashes, A.alias_map([self.root]), self.db, self.TH,
+                                 lists_dir=self.raw_out / "group-lists")
+        self.assertEqual(len(result["rows"]), 1)
+        row = result["rows"][0]
+        protected = [m for m in members if m["rel"].endswith("examples/a.wav")][0]
+        self.assertEqual(row["protected_excluded"], {"files": 1, "bytes": protected["bytes"]})
+        self.assertEqual((row["files"], row["bytes"]), (group["files"], group["bytes"]))   # the scanner's candidate
+        self.assertEqual(A._file_sha256(old_list), old_sha)                                 # old list untouched
+        self.assertNotEqual(row["list_file"], str(old_list))
+        self.assertTrue(row["list_file"].endswith(".protected-excluded.jsonl.gz"))
+        self.assertTrue(Path(row["list_file"]).is_relative_to(self.raw_out / "group-lists"))
+        new_members = read_gz(row["list_file"])
+        self.assertEqual(len(new_members), 4)
+        self.assertFalse(any(m["rel"].endswith("examples/a.wav") for m in new_members))
+        for member in new_members:                                                          # hashes carried over
+            self.assertEqual(member, next(m for m in members if m["rel"] == member["rel"]))
+        self.assertEqual(row["sha256"], hashlib.sha256(Path(row["list_file"]).read_bytes()).hexdigest())
+        self.assertEqual(row["list_bytes"], Path(row["list_file"]).stat().st_size)
+        self.assertEqual(row["bytes"], sum(m["bytes"] for m in new_members))
+        excluded = result["summary"]["protected_excluded"]
+        self.assertEqual((excluded["groups"], excluded["files"], excluded["bytes"], excluded["dropped_rows"]),
+                         (1, 1, protected["bytes"], 0))
+
+    def test_a_group_left_with_no_member_has_no_row_and_is_only_counted(self):
+        self.build()
+        self.scan_and_hash()
+        old_hashes, _old, members = self.old_style_hashes(include_only="examples/a.wav")
+        self.assertEqual(len(members), 1)
+        result = A.move_list(self.cands, old_hashes, A.alias_map([self.root]), self.db, self.TH,
+                             lists_dir=self.raw_out / "group-lists")
+        self.assertEqual(result["rows"], [])
+        excluded = result["summary"]["protected_excluded"]
+        self.assertEqual((excluded["groups"], excluded["files"], excluded["dropped_rows"]), (1, 1, 1))
+        self.assertTrue(excluded["items"][0]["row_dropped"])
+
+    def test_a_list_without_protected_members_is_used_as_it_is(self):
+        self.build()
+        self.scan_and_hash()
+        result = A.move_list(self.cands, self.hashes, A.alias_map([self.root]), self.db, self.TH)
+        row = result["rows"][0]
+        self.assertNotIn("protected_excluded", row)
+        self.assertEqual(row["list_file"], read_gz(self.hashes)[0]["list_file"])
+        self.assertEqual(result["summary"]["protected_excluded"]["files"], 0)
+
+
+class ByteReconcileTests(Fixture):
+    """Scan-time candidate bytes against hash-time row bytes: the items add up to the difference."""
+
+    TH = A.Thresholds(large_file_bytes=10 ** 6, group_files=3, group_bytes=10 ** 9)
+
+    def test_members_overwritten_and_deleted_after_the_scan_are_itemized_per_group(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        art = "campaigns/camp/cyc/artifacts"
+        self.put(root, "campaigns/camp/cyc/manifest.json", b"{}")
+        self.put(root, f"{art}/report.md", b"see a.wav\n")
+        self.put(root, f"{art}/g1/examples/a.wav", wav_bytes(frames=300))        # protected example inside g1
+        for i in range(4):
+            self.put(root, f"{art}/g1/x{i}.wav", wav_bytes(frames=50 + i))
+            self.put(root, f"{art}/g2/y{i}.wav", wav_bytes(frames=60 + i))
+        cands, hashes = self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz"
+        A.scan([root], self.raw_out, self.report_out, self.TH, now=FAR_FUTURE)
+        scanned = {c["rel"]: c for c in read_gz(cands)}
+        self.assertEqual(sorted(scanned), [f"{art}/g1", f"{art}/g2"])
+        # after the scan: g1 loses x2 and gets x1 overwritten (members removed), g2 gets y1 overwritten (sizes)
+        removed = (root / art / "g1" / "x2.wav").stat().st_size
+        (root / art / "g1" / "x2.wav").unlink()
+        (root / art / "g1" / "x1.wav").write_bytes(wav_bytes(frames=500))
+        (root / art / "g2" / "y1.wav").write_bytes(wav_bytes(frames=900))
+        A.hash_candidates(cands, hashes, thresholds=self.TH)
+        moved = A.move_list(cands, hashes, A.alias_map([root]), self.db, self.TH)
+        rec = A._byte_reconcile(cands, moved)
+        want_g1 = (len(wav_bytes(frames=500)) - len(wav_bytes(frames=51))) - removed
+        want_g2 = len(wav_bytes(frames=900)) - len(wav_bytes(frames=61))
+        self.assertEqual(rec["candidate_bytes"], sum(c["bytes"] for c in scanned.values()))
+        self.assertEqual(rec["row_bytes"], sum(r["bytes"] for r in moved["rows"]))
+        self.assertEqual(rec["difference_bytes"], want_g1 + want_g2)
+        self.assertEqual(rec["by_change"]["members-removed"]["bytes"], want_g1)
+        self.assertEqual(rec["by_change"]["members-removed"]["items"], 1)
+        self.assertEqual(rec["by_change"]["member-sizes-changed"]["bytes"], want_g2)
+        self.assertEqual(rec["explained_bytes"], rec["difference_bytes"])
+        self.assertEqual(rec["unexplained_bytes"], 0)
+        self.assertTrue(rec["all_explained"])
+        changed = {i["source"]: i for i in rec["changed"]}
+        g1 = changed[str(root / art / "g1")]
+        self.assertEqual((g1["candidate_files"], g1["row_files"], g1["files_delta"]), (4, 3, -1))
+        # the protected example never entered a row: it is a note, not an item of the difference
+        self.assertEqual(rec["protected_members_left_out"]["files"], 0)
+        # the report text and the summary carry the section
+        summary = {"byte_reconcile": rec}
+        text = "\n".join(A._render_byte_reconcile(rec))
+        self.assertIn("모두 설명됨", text)
+        self.assertEqual(json.loads(json.dumps(summary))["byte_reconcile"]["difference_bytes"], want_g1 + want_g2)
+
+    def test_a_pair_the_items_do_not_cover_is_reported_unexplained_not_filled_in(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        for i in range(4):
+            self.put(root, f"campaigns/camp/cyc/artifacts/g/x{i}.wav", wav_bytes(frames=40 + i))
+        self.put(root, "campaigns/camp/cyc/manifest.json", b"{}")
+        cands, hashes = self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz"
+        A.scan([root], self.raw_out, self.report_out, self.TH, now=FAR_FUTURE)
+        A.hash_candidates(cands, hashes, thresholds=self.TH)
+        moved = A.move_list(cands, hashes, A.alias_map([root]), self.db, self.TH)
+        moved["rows"].append({**moved["rows"][0], "source": "/nowhere/else", "bytes": 7})     # a row twice under one key
+        moved["rows"].append({**moved["rows"][0], "source": "/nowhere/else", "bytes": 5})
+        rec = A._byte_reconcile(cands, moved)
+        self.assertFalse(rec["all_explained"])
+        self.assertNotEqual(rec["unexplained_bytes"], 0)
+        self.assertIn("설명되지 않음", "\n".join(A._render_byte_reconcile(rec)))
+
+
 class RemoteFixture(Fixture):
     FAKE_SSH = r"""#!/bin/sh
 printf '%s\n' "$@" > "$FAKE_DIR/ssh-args"
@@ -938,6 +1117,45 @@ class InventoryTests(RemoteFixture):
         text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
         self.assertIn("--render-only", text)
         self.assertIn("일부 접두(3/4) 측정", text)
+
+    def test_render_only_recomputes_a_move_list_of_an_older_rule_version_from_local_results_only(self):
+        A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        fresh = json.loads((self.raw_out / "targets" / "move-list-rows.json").read_text(encoding="utf-8"))
+        marker = A._Stages(self.raw_out).get("move-list")
+        self.assertEqual(marker["rules"], A.MOVE_LIST_RULES)
+        # an older run: no version in the mark, stale rows on disk
+        stale = {**fresh, "rows": fresh["rows"][:1]}
+        (self.raw_out / "targets" / "move-list-rows.json").write_text(json.dumps(stale), encoding="utf-8")
+        A._Stages(self.raw_out).mark("move-list", {"rows": 1, "finished_at": marker["finished_at"]})
+        hashes_before = (self.raw_out / "targets" / "hashes.jsonl.gz").read_bytes()
+        before_zoo, verbs = tree_state(self.zoo), self.verbs()
+        guards = [mock.patch.object(A, name, side_effect=AssertionError(name))
+                  for name in ("walk", "scan", "hash_candidates", "hash_file", "remote_measure", "_start_remote", "_finish_remote")]
+        for guard in guards:
+            guard.start()
+            self.addCleanup(guard.stop)
+        with mock.patch.object(A, "move_list", wraps=A.move_list) as spy, \
+                mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
+            self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--render-only"]), 0)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(self.verbs(), verbs)
+        self.assertEqual(tree_state(self.zoo), before_zoo)
+        self.assertEqual((self.raw_out / "targets" / "hashes.jsonl.gz").read_bytes(), hashes_before)
+        again = json.loads((self.raw_out / "targets" / "move-list-rows.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(again["rows"]), len(fresh["rows"]))
+        self.assertEqual(A._Stages(self.raw_out).get("move-list")["rules"], A.MOVE_LIST_RULES)
+        summary = self.summary()
+        self.assertEqual(summary["move_list"]["rows"], len(fresh["rows"]))
+        row = self.stage_row(summary, "move-list")
+        self.assertTrue(row["this_call"] and not row["reused"])
+        self.assertTrue(self.stage_row(summary, "hash")["reused"])
+        self.assertTrue(summary["byte_reconcile"]["all_explained"])
+        text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
+        self.assertIn("## 8. 바이트 대조", text)
+        self.assertIn("모두 설명됨", text)
+        # a current mark is reused: the next render-only does not compute it again
+        with mock.patch.object(A, "move_list", side_effect=AssertionError("move_list")):
+            self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--render-only"]), 0)
 
     def test_render_only_without_finished_stages_writes_nothing_and_exits_2(self):
         self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--render-only"]), 2)
