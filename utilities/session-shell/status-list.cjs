@@ -97,7 +97,7 @@ function neighbour(view, delta) {
 }
 
 // Enter, or a press, on a row: a heading or `all N ▸` opens or closes its group; a cut item opens or closes its whole text in place
-// of its row (an item that was not cut has nothing to open); `full document ›` is the document read whole; an item with a link is
+// of its row (an item that was not cut has nothing to open); `full document` is the document read whole; an item with a link is
 // that file (12-09: one key, one meaning: such an item does not open in place). The row pressed is the
 // one chosen. Returns what happened: 'full', 'link', 'fold', 'item', 'choose' (only the choice moved) or ''.
 function press(state, view, key) {

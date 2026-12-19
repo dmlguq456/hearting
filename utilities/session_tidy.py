@@ -4995,6 +4995,15 @@ def _queue_counts(seat: Seat) -> dict:
     return counts
 
 
+def cmd_structure(args) -> int:
+    """``structure``: an explicit, foreground classification of older records (memory-system D-91)."""
+    import memory_structure
+    harness = args.harness or session_from_env(None)[0] or "claude"
+    return memory_structure.run(args.cwd or os.getcwd(), harness, batch_size=args.batch_size,
+                                batches=args.batches, dry_run=args.dry_run,
+                                include_reviewed=args.include_reviewed, list_only=args.list)
+
+
 def cmd_status(args) -> int:
     harness, sid = session_from_env(None)
     seat = resolve_seat(harness, args.cwd or os.getcwd(), sid=sid)
@@ -5110,6 +5119,15 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true")
     status.add_argument("--cwd")
     status.set_defaults(func=cmd_status)
+    structure = sub.add_parser("structure", help="classify older unclassified memory records (memory-system D-91)")
+    structure.add_argument("--cwd")
+    structure.add_argument("--harness", choices=HARNESSES)
+    structure.add_argument("--batch-size", type=int, default=40)
+    structure.add_argument("--batches", type=int, default=1)
+    structure.add_argument("--dry-run", action="store_true")
+    structure.add_argument("--include-reviewed", action="store_true")
+    structure.add_argument("--list", action="store_true")
+    structure.set_defaults(func=cmd_structure)
     return parser
 
 

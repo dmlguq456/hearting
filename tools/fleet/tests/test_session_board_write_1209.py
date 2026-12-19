@@ -388,7 +388,7 @@ class Command(Folder):
         self.assertEqual([line for line in lines[:len(popup)] if not line.startswith("  · ")], [row for row in popup if not row.startswith("  · ")])
         self.assertIn("  +2 더 ▸", lines)
         self.assertIn("  · " + "가" * 29 + "…", lines)                        # (62 cells: cut at 60)
-        self.assertIn("  · 결과 0" + " " * 54 + " ›", lines)                    # (a link: ` ›` past the 60 cells)
+        self.assertTrue(any(line.startswith("  · 결과 0") for line in lines))                    # (a link item: its words, no mark past the 60 cells (12-18))
         self.assertTrue(all(session_board.cells(line) <= 66 for line in lines[:len(popup)]))
         self.assertEqual(lines[-2:], ['규칙: 칸(## ) 아래 한 줄 항목(- ) · 한 줄 60칸 · 칸마다 5개 · 자세한 것은 --link 파일 · 더하기 add "<한 줄>" '
                                       '[--part 칸] · 지우기 done "<줄 앞부분>"', "파일: %s" % self.board])

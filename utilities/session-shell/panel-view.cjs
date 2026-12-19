@@ -42,7 +42,9 @@ const MESSAGES_MAX=3,MESSAGES_TAB=5;
 // 11-22 (the person, on the three drafts of the panel's tidy-up: "두칸이 아니라 한칸만 띄우도록 하자 그러면"): the line forms are one table (`core/references/session-shell.md`, *Two groups*). A group
 // head is its bold name, its value and a rule, no indent (REPO, SESSION). The rows under it stand one cell in (GIT, PEERS, STATUS, BACKLOG; MODEL, CTX, TITLE, NOW), the items of STATUS and BACKLOG two. An activity
 // is a rounded box with its `›` at the right end of its top line (QUESTIONS, ROUTE). The sections at the bottom are their name and a `›` at the right end, no rule, their items one cell in, a message's second row two.
-// Every row a press opens ends in that one `›`. The line between CTX and TITLE is gone; `rule motion`'s light runs over the SESSION head's rule alone. Short of rows the SESSION head takes MODEL's value
+// Every row a press opens ends in that one `›`. (12-18: the `›` marks are gone everywhere --
+// the presses stay; what a press opens is told by the button shape and the row itself.)
+// The line between CTX and TITLE is gone; `rule motion`'s light runs over the SESSION head's rule alone. Short of rows the SESSION head takes MODEL's value
 // and row (`SESSION Opus 5.5 xhigh ───`), so the rows give way in the order and at the heights they did. What a row shows is cut by the old rule in the cells the indent leaves.
 // 11-26 (panel B, the person's pick; `core/references/session-shell.md`, *Two groups*): beside the native area the REPO group is the one REPO row
 // (`REPO   trial (main ↑2 ↓5)  wt 12`, the Git words in parentheses; no GIT row), PEERS, `STATUS 5 ›` alone and the BACKLOG head with the items the backend
@@ -246,6 +248,10 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     // without a shade (frame 244/243, route 245/243, messages 242/245); an
     // unknown face keeps the terminal's own, mono keeps no hue.
     else if(LINES.has(role)&&known&&theme!=='mono'){foreground=F[role];dim=false;}
+    // 12-18: a button's tint is the popup chosen row's ground (the one named value, `chosen` in
+    // each face) wherever hue can be shown; mono, NO_COLOR and eight colors draw the bracketed
+    // word instead (the press shape is the word in render, and no background is set here).
+    const buttonBg=role==='button'&&theme!=='mono'?popupTone(F,'chosen',colors):undefined;
     if(shade){
       // On a shade nothing is dimmed on top: secondary text and lines take their own color.
       if(LINES.has(role)){foreground=F[role];dim=false;}
@@ -255,7 +261,7 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
       else if((role==='kind'||role==='zone-rule')&&foreground!==null){/* kept as it is */}
       else if(foreground===null||dim||role==='secondary'){foreground=foreground===null&&!dim&&role!=='secondary'?F.body:F.secondary;dim=false;}
       const gt=ground?groundTone(ground,shade,colors):undefined;
-      return {...part,foreground,dim,bold,background:gt!==undefined?gt:F[shade]};
+      return {...part,foreground,dim,bold,background:buttonBg!==undefined?buttonBg:gt!==undefined?gt:F[shade]};
     }
     // A declared light terminal: secondary text takes its color instead of a dim default.
     if(theme==='light'&&foreground===null&&dim){foreground=F.secondary;dim=false;}
@@ -264,6 +270,7 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     // where the host sampled one (opencode); everywhere else they keep the
     // terminal's own, exactly as before.
     if(ground&&done.background===undefined){const gt=groundTone(ground,'ground',colors);if(gt!==undefined)done.background=gt;}
+    if(buttonBg!==undefined)done.background=buttonBg;
     return done;
   }));
 }
@@ -455,6 +462,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const cfg={...defaults,...configuration};
   const labels=model.labels||{},styles=model.styles||{},t=(k,f)=>labels[k]||f;
   const text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  // 12-18 (the person: "버튼 같아보이도록 뭔갈 해야할듯"; of the two drawn designs, (가) the tinted
+  // button): the one button shape -- a word with one blank cell each side on the chosen tint
+  // (``role:'button'``, painted in `appearance` from the faces' `chosen`) -- shared by the
+  // finished-result ✕, the folded `+N` button and the STATUS · BACKLOG buttons. Where no hue
+  // can be shown (mono, NO_COLOR, eight colors) the same word stands in brackets instead.
+  const plainButton=cfg.theme==='mono'||model.no_color===true||(model.colors??256)<256;
+  const buttonPart=(label,key='loc_repo')=>plainButton?text('['+label+']',key):{...text(' '+label+' ',key),role:'button'};
   const line=(value,key)=>[text(value,key)];
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
   const measure=cellWidth|| (s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
@@ -924,16 +938,19 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const n=doc.counts?.topics;
       return Number.isInteger(n)&&n>=0?'+'+n+(doc.more===true?'+':''):'';
     };
+    // 12-18: a document button in the one button shape (the word and its count, bracketed where
+    // no hue shows); stage 0 carries the count, stage 1 the word alone. A document that is not
+    // there keeps its dim word, unbuttoned, as before.
     const listButton=(doc,stage,beside=false)=>{
-      const arrow=text('›','dim');
-      if(stage>=2)return [arrow];
+      if(stage>=2)return [];
       const word=clean(doc.word).trim(),has=doc.has_doc===true;
       let badge='';
       if(stage===0&&has){
         if(word==='BACKLOG')badge=topicBadge(doc);
         else if(listTotalOf(doc)>0)badge=(beside?'':'+')+listTotalOf(doc);
       }
-      return [text(word,has?'loc_repo':'dim'),...(badge?[text(' '),text(badge,'loc_repo')]:[]),text(' '),arrow];
+      const label=word+(badge?' '+badge:'');
+      return has?[buttonPart(label)]:[buttonPart(label,'dim')];
     };
     const buttonDocs=()=>[['STATUS',statusDoc],['BACKLOG',backlogDoc]].filter(([,d])=>d);
     const placeButtons=(docs,stage,b=false)=>{const parts=[],spans=[];let used=0;
@@ -1006,8 +1023,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const docs=buttonDocs();
         if(docs.length){
           let made=null;
-          for(const stage of [0,1,2]){const placed=placeButtons(docs,stage,true),room=inner-placed.used-1,whole=repoWhole(room);
-            if(whole||stage===2){made=buildButtons(whole||repoFit(Math.max(1,room)),placed,inner,0);break;}}
+          for(const stage of [0,1]){const placed=placeButtons(docs,stage,true),room=inner-placed.used-1,whole=repoWhole(room);
+            if(placed.used>=inner)break;
+            if(whole||stage===1){made=buildButtons(whole||repoFit(Math.max(1,room)),placed,inner,0);break;}}
           repoButtons=made;
         }
         repoAt=top.length;
@@ -1081,8 +1099,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // the label stays dim). No color keeps the weight, as the steward's `⚑` (rule 35 (a)).
       const own='hb_'+(['claude','codex','opencode'].includes(harness)?harness:'other');
       if(title)field('TITLE',[{...text(title,own),bold:true}]);
-      // 11-17: a press on the NOW (its rows end in `›`, as a section's head does) opens the NOW popup.
-      if(now){const from=top.length;field('NOW',line(now,nowKey),Infinity,[text(' '),text('›','dim')]);for(let i=from;i<top.length;i++)topActions.set(i,'popup:NOW');}
+      // 11-17: a press on the NOW row opens the NOW popup (12-18: with no `›` at its end).
+      if(now){const from=top.length;field('NOW',line(now,nowKey),Infinity);for(let i=from;i<top.length;i++)topActions.set(i,'popup:NOW');}
       if(tidy&&!asking){
         // 11-16: a notice of something that ended well (`tidy_quiet`) is one or two dim rows without `⚠`; what
         // leaves the person something to do keeps the caution look on up to three rows.
@@ -1150,7 +1168,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
           docs.forEach(([name,d],i)=>{const b=listButton(d,stage),gap=i?[text('  ')]:[];parts.push(...gap,...b);used+=size(gap);spans.push({name,left:used,width:size(b)});used+=size(b);});
           return {parts,spans,used:size(parts)};
         };
-        for(const stage of [0,1,2]){
+        for(const stage of [0,1]){
           const made=place([],stage);
           if(size(row)+1+made.used<=inner){
             const start=inner-made.used;
@@ -1158,7 +1176,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
             return [...row,pad(inner-size(row)-made.used),...made.parts];
           }
         }
-        const made=place([],2),room=Math.max(1,inner-made.used-1),keep=Math.min(size(row),room);
+        const made=place([],1);
+        if(made.used>=inner)return row;
+        const room=Math.max(1,inner-made.used-1),keep=Math.min(size(row),room);
         topActions.set(0,made.spans.map((sp,i)=>({left:i?inner-made.used+sp.left:0,right:i===made.spans.length-1?inner-1:inner-made.used+made.spans[i+1].left-1,action:'popup:'+sp.name})));
         return [...cut(row,room),pad(Math.max(1,inner-keep-made.used)),...made.parts];
       };
@@ -1183,22 +1203,22 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(title||now){
         // Title and NOW share what the answer wait leaves: each keeps at least half of it.
         const nowParts=now?[text('NOW ','dim'),text(now,nowKey)]:[],titleParts=title?line(title,'loc_repo'):[];
-        // A NOW ends the row in `›`, a press on the row opens the NOW popup. The row is laid out without it.
-        const arrow=now?[text(' '),text('›','dim')]:[],avail=inner-(title&&now?3:0),
+        // A press on the NOW row opens the NOW popup (12-18: no `›` at its end).
+        const avail=inner-(title&&now?3:0),
           titleRoom=title&&now?Math.max(Math.min(size(titleParts),Math.floor(avail/2)),avail-size(nowParts)):avail;
         if(now)topActions.set(top.length,'popup:NOW');
-        top.push(tailed(cut(joined([cut(titleParts,Math.max(1,titleRoom)),cut(nowParts,Math.max(1,avail-(title?Math.min(size(titleParts),titleRoom):0)))]),inner),inner,arrow));
+        top.push(cut(joined([cut(titleParts,Math.max(1,titleRoom)),cut(nowParts,Math.max(1,avail-(title?Math.min(size(titleParts),titleRoom):0)))]),inner));
       }
     }
     const rows=height-2;
     // 11-15 (popup design E): under the head, one section per kind of work, each its head row and
     // its few rows. The head has one form for every section: the count (where it has one), the name
-    // tag in dark gray upper case, the counts by state, a thin rule, and `›` where a press opens the
-    // section's popup (Fleet's own table, whole). A press on the head or on any row of a section
+    // tag in dark gray upper case, the counts by state, and a thin rule (12-18: no `›` at its end,
+    // where a press opens the section's popup -- Fleet's own table, whole). A press on the head or on any row of a section
     // opens it there; nothing opens in place. The rows are the table's own columns, picked.
     const sectionHead=(count,name,after=[],rights=[[]],arrow=true,faint=false,alts=[])=>{
       const lead=[...count,...(count.length?[text(' ')]:[]),faint?text(name,'dim'):{...text(name,'dim'),role:'title'}];
-      const close=arrow?[text(' '),text('›','dim')]:[];
+      const close=[];   // 12-18: no `›` ends a head a press opens (the press stays)
       for(const a of [after,...alts,[]])for(const r of rights){
         const head=[...lead,...(a.length?[text(' '),...a]:[])],tail=[...(r.length?[text(' '),...r]:[]),...close];
         const rest=inner-size(head)-size(tail);
@@ -1276,11 +1296,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // rows opens the route popup with that route unfolded, on its top border the route popup, on a
     // request row the MESSAGES popup; nothing opens in place any more.
     const routeLine=['time','model'].includes(cfg.route_line)?cfg.route_line:'time';
-    // Routes: the current ones the statusline counts, one row each, then the recent results
-    // the producer keeps after them (a finished route with its outcome, at most two): the
-    // notice line under Claude's input no longer carries them (2026-11-14).
+    // Routes: the current ones the statusline counts, one row each, then the finished results
+    // the producer keeps after them (12-18: every one its retention rule keeps, whether or not
+    // anything still runs): the newest two stand as rows and the rest fold into one `+N` button
+    // (below), its failed count among the folded.
     const countedRoutes=routes.slice(0,Math.max(0,model.route_count??routes.length));
-    const shown=countedRoutes.length?[...countedRoutes,...routes.slice(countedRoutes.length).filter(r=>r&&r.state==='done'&&r.outcome)]:countedRoutes;
+    const finishedRoutes=routes.slice(countedRoutes.length).filter(r=>r&&r.state==='done'&&r.outcome);
+    const shown=[...countedRoutes,...finishedRoutes.slice(0,2)];
+    const finishedMore=finishedRoutes.slice(2),finishedFailed=finishedMore.filter(r=>r.outcome_key==='g_dead').length;
+    const resultButton=r=>r&&r.state==='done'&&r.outcome?[buttonPart('✕')]:[];
     // The whole count is the producer's. Spec rule 23: every current route gets a
     // row; a count the producer did not send rows for shows only in the box's lower border.
     const total=Number.isInteger(model.route_total)&&model.route_total>=countedRoutes.length?model.route_total:countedRoutes.length;
@@ -1468,6 +1492,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     function folded(r,laid){
       // 11-18: beside the native area the one-row form is the leader's; under it the row reads the owner, whose NOW stands under it.
       const p=side?r.paint||{}:leadPaint(r),ind=indentOf(r),lead=[...(ind?[text(' '.repeat(ind))]:[]),routeGlyph(r,p.harness),text(' ')];
+      // 12-18: a finished result's one row ends in its ✕ button, after the time at the right end.
+      const rbtn=resultButton(r),rtail=rbtn.length?[text(' '),...rbtn]:[],rbtnW=rtail.length?size(rtail):0;
       if(!side){
         const lay=laid||bottomLayout(),{ow,gw,plan}=lay,C=lay.C,calledRow=ind>0;
         // A called row is drawn into columns it did not make: its title is cut to what is left of the title's; its worker cell is the
@@ -1484,7 +1510,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
           const at=C.set.indexOf(r),kind=at>=0?plan.kinds[at]:kindCell(r),cell=kind?kind[plan.level]:[],name=fit(titleOf(r),plan.title-shift);
           const parts=[...row,...name,pad(plan.title-shift-size(name)),text(' │ '),...doer,pad(ow-size(doer)),text(' │ '),
             ...(p.gauge5||[]),pad(gw-size(p.gauge5||[])),text(' │ '),...cell];
-          const end=[...(stamp.length?[text(' '),...stamp]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[])],left=cut(parts,inner-size(end));clipped=size(parts)>inner-size(end);
+          const end=[...(stamp.length?[text(' '),...stamp]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[]),...rtail],left=cut(parts,inner-size(end));clipped=size(parts)>inner-size(end);
           return [...left,pad(inner-size(left)-size(end)),...end];
         }
         // The title gives way first, but keeps half of what the stage column would take.
@@ -1492,7 +1518,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const base=[...row,...name,pad(titleWidth-shift-size(name)),text(' │ '),...doer,pad(ow-size(doer)),text(' │ '),
           ...(p.gauge5||[]),pad(gw-size(p.gauge5||[]))];
         // The elapsed time keeps the right edge; the stage gives way first, whole (spec rule 30 (d)).
-        const end=[...(stamp.length?[text(' '),...stamp]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[])],whole=[...base,text(' │ '),...third(r)];
+        const end=[...(stamp.length?[text(' '),...stamp]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[]),...rtail],whole=[...base,text(' │ '),...third(r)];
         const left=cut(third(r).length&&size(whole)<=inner-size(end)?whole:base,inner-size(end));clipped=size(base)>inner-size(end);
         return [...left,pad(inner-size(left)-size(end)),...end];
       }
@@ -1503,8 +1529,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const drops=routeLine==='model'?[[H,M,C],[H,M],[H],[]]:[[H,C,E],[H,E],[E],[]];
       const join=values=>values.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
       const right=drops.map(join).find(values=>!values.length||inner-2-size(values)-1>=4)||[];
-      const room=inner-2-ind-size(right)-(right.length?1:0),name=cut(titleOf(r),Math.max(1,room));
-      return cut([...lead,...name,pad(inner-2-ind-size(name)-size(right)),...right],inner);
+      const room=inner-2-ind-size(right)-(right.length?1:0)-rbtnW,name=cut(titleOf(r),Math.max(1,room));
+      return cut([...lead,...name,pad(inner-2-ind-size(name)-size(right)-rbtnW),...right,...rtail],inner);
     }
     // Spec rule 14: the route box is the one thin rounded box (11-15: the questions section has
     // none, its count and `◑` keep the question's rose). Strength of color tells the sections
@@ -1531,11 +1557,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     // A note on the right of a border (the route box's hidden counts) shows whole or not at all.
     // 11-22: a box that a press on its top line opens (`arrow`) ends that line in `›` at the right end (`╭─ 3 QUESTIONS ───── ›─╮`), after a hidden count where it has one.
+    // (12-18: the `›` is gone; the hidden count still stands after the title, the press stays.)
     // 11-27 (the eight marks; review of #1905): a note has a short form too (`short`, the hidden count's `↑2`): the whole note
     // (`↑ 2 more`) stands only where it fits and leaves the title as the short one leaves it, else the short one, so the count
     // never goes for want of cells and the title and the link stand where they stood.
     const boxTop=(label,key,{action,ellipsis=false,note=[],short=[],alt=[],arrow=false}={})=>{
-      const room=Math.max(0,inner-2),mark=arrow&&room>=8?[text('›','dim')]:[];
+      const room=Math.max(0,inner-2),mark=[];   // 12-18: no `›` ends the top line (the press stays)
       const tailOf=n=>n.length&&size(n)+3+(mark.length?2:0)<=room?[L(' ',key),...n,...(mark.length?[L(' ',key),...mark,L('─',key)]:[L(' ─',key)])]:mark.length?[L(' ',key),...mark,L('─',key)]:[];
       // A shorter form of the title (the route box's `REQUEST`, then its route count alone, never a count without its
       // name) stands where the whole one does not fit.
@@ -1831,13 +1858,17 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(!chains[0].length)return null;
       const wait=directionWait(r)?[text(' · ','dim'),text(t('direction_wait','waiting for direction'),'dim')]:[];
       const width=inner,room=width-2;     // the box's inner width, read now (the row is drawn after the box's width is given back)
-      const time=clean(r.elapsed||'').trim(),retry=r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[],end=time?measure(time)+1+size(retry):size(retry);
+      const time=clean(r.elapsed||'').trim(),retry=r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[];
+      // 12-18: a finished result's first line ends in its ✕ button (after the time, whose cells
+      // are set aside here), so the kind chain gives way for it as it does for the time.
+      const btn=resultButton(r),btnW=btn.length?size(btn)+1:0,end=(time?measure(time)+1:0)+size(retry)+btnW;
       // `blink`: the first line's dot pulses; `stage.blinks`: the stage's name blinks where it stands on this line, and the dot then stands still.
       return (blink,stage=null)=>{
         const finish=(body,named=false)=>{
           const dot=blink&&!(named&&stage&&stage.blinks);
           const mark=wait.length?{...text('◑','g_blocked'),role:'state:blocked'}:live(r)?zonePaint(r,dot?pulse('●'):{...text('●','g_work'),role:'state:working'}):routeGlyph(r);
-          const row=[mark,text(' '),...body],out=time?[...row,pad(Math.max(1,width-size(row)-measure(time)-size(retry))),text(time,'dim'),...retry]:(retry.length?[...row,...retry]:row);
+          const row=[mark,text(' '),...body],tail=btn.length?[text(' '),...btn]:[],
+            out=time?[...row,pad(Math.max(1,width-size(row)-measure(time)-size(retry)-btnW)),text(time,'dim'),...retry,...tail]:[...row,...retry,...tail];
           out.named=named;       // (whether the stage's name stands on this line: the caller draws the stage line apart when it does not)
           return out;
         };
@@ -1916,6 +1947,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const session=side&&!open?ownerSession(r,supervising,!!boxed?.closed):null;
         routeRows.push({zone:r.zone==='direct'?'direct':'dispatch',parts:folded(r),two:side,bnow:side?null:nowRow(leadPaint(r),r.kind,2),first,
           session,
+          // 12-18: a finished result's id (its ✕ button stands on its first line) and the button.
+          result:resultButton(r).length?r.id:null,rbtn:resultButton(r),
           stampTail,
           names:bare?[]:names,name:bare?[]:[cut(title,inner-2-aside)],glyph,place,action:key,kind:r.kind,
           // The stage name blinks while the stage line stands and a stage runs; else the first line's dot does.
@@ -1990,7 +2023,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(headStage&&headStage.name&&showPlace&&!head.named){apart=true;head=x.first(!x.stageBlinks,headStage);}
         out.push(head);out.push(...names.map(row=>[indent,...row]));
       }
-      else out.push([...x.glyph,...names[0],...x.stampTail(names[0])],...names.slice(1).map(row=>[indent,...row]));
+      else out.push([...x.glyph,...names[0],...x.stampTail(names[0]),...(x.rbtn&&x.rbtn.length?[text(' '),...x.rbtn]:[])],...names.slice(1).map(row=>[indent,...row]));
       const owner=x.session?doerRowsOf(x.session,!!boxed&&boxed===x.boxed.closed).filter(Boolean):[];
       out.push(...owner);
       const standing=[text(owner.length?'    ':'  ')];
@@ -2088,9 +2121,28 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
           }
         }
         before=item;
-        // A press on any row of a route opens the route popup with it unfolded.
-        for(const parts of item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts])block.push(boxRow({parts,action:item.action},boxKey));
+        // A press on any row of a route opens the route popup with it unfolded; a press on a
+        // finished result's ✕ button (12-18, at its first line's right end) closes that result.
+        const forms=item.two||item.bnow||item.calledRows&&item.calledRows.length?routeForm(item):[item.parts];
+        forms.forEach((parts,i)=>{
+          const row=boxRow({parts,action:item.action},boxKey);
+          if(i===0&&item.result){
+            let at=0,span=null;
+            for(const p of row.parts){const w=size([p]);
+              if((p.role==='button'||clean(p.text).trim()==='[✕]')&&clean(p.text).includes('✕')){span={left:at,right:at+w-1,action:'dismiss-result:'+item.result};break;}
+              at+=w;}
+            if(span)row.action=[span,{left:0,right:inner+1,action:item.action}];
+          }
+          block.push(row);
+        });
       });
+      // 12-18: the finished results past the two shown fold into one button row counting them
+      // (and the failures among them); a press opens their list popup.
+      if(finishedMore.length){
+        const word=t('results_more','+{n} finished').replace('{n}',String(finishedMore.length))
+          +(finishedFailed?t('results_failed',' · {n} failed').replace('{n}',String(finishedFailed)):'');
+        block.push(boxRow({parts:[buttonPart(word)],action:'popup:RESULTS'},boxKey));
+      }
       // Give the folded requests a MESSAGES hit on the bottom edge when the zone rule cannot carry it.
       const count=[text('+'+requestHidden,'loc_repo')];
       const overflow=!requestsCounted&&requestHidden&&size(count)+3<=inner-2?count:[];
@@ -2197,8 +2249,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const recordItems=sentItems(recordBacklog),boardItems=sentItems(recordBoard);
     // 12-09 (sian 1209 §3.7): a BOARD item as a BACKLOG topic's row, `  · Deadline on the 12th`, cut with `…`, and ` ›` at the right end of
     // one that ends in a link.
-    const boardLine=item=>{const tail=item.link===true?2:0,row=cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner-tail);
-      return tail?[...row,pad(inner-tail-size(row)),text(' ›','dim')]:row;};
+    const boardLine=item=>cut([pad(2),text('· ','dim'),text(clean(item.text).trim(),'loc_repo')],inner);
     // The heads of the two parts (B): ` STATUS 5        ›` (the board's whole count; the word dim, not titled, where its document is not there) and
     // ` BACKLOG +40 ›` for a backlog with 40 named topics, at every number of preview rows.
     // (12-01: in the records tab a head stands as a section's, at the row's start: `inset` false.) 12-02 (the person: "백로그에 주제 개수 + 세부
@@ -2209,13 +2260,21 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (12-08: the memo board's head as STATUS's, ` BOARD 4 ›`: its items. 12-09: ` BOARD 48 · over ›` where a line runs past its cells or a
       // part past its five, the word the caution yellow.)
       const over=entry.name==='BOARD'&&doc.over===true&&!faint?[text(' · ','dim'),text(t('board_over','over'),'lvl_y')]:[];
-      if(entry.name==='STATUS'||entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
+      // 12-18: beside the native area the STATUS and BACKLOG heads are the document buttons
+      // themselves, in the one button shape (no `›` at the row's end; the press stays). The
+      // BOARD head keeps its section form, and a missing document keeps its dim word.
+      if(entry.name==='STATUS'){
+        if(!side)return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
+        return within(()=>[buttonPart('STATUS'+(!faint&&total>0?' '+total:''),faint?'dim':'loc_repo'),...over]);
+      }
+      if(entry.name==='BOARD')return within(()=>sectionHead([],entry.name,!faint&&total>0?[text(String(total),'loc_repo'),...over]:[],[[]],true,faint));
       const badge=faint?'':topicBadge(doc);
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
-      const tries=[...(pair?[[text(' '+c.topics+more,'loc_repo'),text(' · ','dim'),text(c.items+more,'loc_repo')]]:[]),...(badge?[[text(' '+badge,'loc_repo')]]:[]),[]];
+      const tries=[...(pair?[' '+c.topics+more+' · '+c.items+more]:[]),...(badge?[' '+badge]:[]),''];
       return within(()=>{
-        for(const more of tries){const head=[word,...more],rest=inner-size(head)-2;if(rest>=0)return [...head,pad(rest),text(' '),text('›','dim')];}
+        if(side||!inset)for(const label of tries){const btn=[buttonPart('BACKLOG'+label,faint?'dim':'loc_repo')];if(size(btn)<=inner)return btn;}
+        for(const label of tries){const head=[word,...(label?[text(label,'plain')]:[])],rest=inner-size(head);if(rest>=0)return head;}
         return cut([word],inner);});
     };
     // A BACKLOG item (B; the person picked "백로그는 상태 첫 열"): `  · Ready   TASK 11-26 Fit long titles`: the dim dot, the state in seven cells
@@ -2373,7 +2432,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const label=clean(l.label).trim(),body=clean(l.text).trim();
         if(l.field==='next'){
           // The next work as its route row draws it (kind, form and intensity in their own colors), shorter forms before it is cut.
-          const route=nextRoute(l.route),opens=nextOpens(l),lead=[pad(2),text(label+' ','loc_repo')],tail=opens?[text(' ›','dim')]:[];
+          const route=nextRoute(l.route),opens=nextOpens(l),lead=[pad(2),text(label+' ','loc_repo')],tail=[];
           const forms=route?[chainParts(route,{past:false}),chainParts(route,{past:false,tail:false}),chainParts(route,{past:false,inten:false})].filter(f=>f.length):[];
           const shapes=forms.length?forms:[[text(body,'loc_repo')]];
           const fit=shapes.find(f=>size(lead)+size(f)+size(tail)<=room)||shapes[shapes.length-1];
@@ -3655,6 +3714,40 @@ function scheduledBody({model={},columns=72,cellWidth}={}){
   }
   return out.length?out:[[text('·')]];
 }
+// 12-18: the finished-results popup's rows, from the routes the panel already holds: every
+// finished result not yet closed (the newest two the panel shows as rows included), newest
+// first, each its outcome mark and word, its title, its time and its ✕ button at the right
+// end. `out.ids` stands beside the rows: the route each row closes.
+function resultsBody({model={},columns=72,cellWidth,configuration={}}={}){
+  const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
+  const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+  const plainBtn=model.no_color===true||configuration.theme==='mono'||(model.colors??256)<256;
+  const button=value=>plainBtn?text('['+value+']','loc_repo'):{...text(' '+value+' ','loc_repo'),role:'button'};
+  const routes=Array.isArray(model.routes)?model.routes:[];
+  const counted=routes.slice(0,Math.max(0,model.route_count??routes.length));
+  const finished=routes.slice(counted.length)
+    .filter(r=>r&&typeof r==='object'&&r.state==='done'&&r.outcome&&typeof r.id==='string'&&r.id)
+    .sort((a,b)=>((b.result_at||0)-(a.result_at||0)));
+  const out=[];out.ids=[];
+  for(const r of finished){
+    const failed=r.outcome_key==='g_dead',mark=text(failed?'✕':'✓',failed?'g_dead':'lvl_g');
+    const btn=button('✕'),time=clean(r.elapsed||'').trim();
+    const tail=(time?measure(time)+1:0)+1+measure(clean(btn.text));
+    // (a title too long for the row is cut before the button, never over it)
+    const head=[mark,text(' '),text(clean(r.outcome),r.outcome_key||'lvl_g'),text(' · ','dim')];
+    const room=Math.max(1,columns-tail-head.reduce((n,p)=>n+measure(clean(p.text)),0));
+    const title=[...clean(r.title||r.id)];
+    let kept='',used=0;
+    for(const c of title){const w=measure(c);if(used+w>room)break;kept+=c;used+=w;}
+    if(kept.length<title.length&&room>4)kept=[...kept].slice(0,room-1).join('')+'…';
+    const lead=[...head,text(kept,'loc_repo')];
+    const leadW=lead.reduce((n,p)=>n+measure(clean(p.text)),0);
+    out.push([...lead,text(' '.repeat(Math.max(1,columns-leadW-tail))),...(time?[text(time,'dim')]:[]),btn].filter(p=>p.text));
+    out.ids.push(r.id);
+  }
+  return out.length?out:[[text('·')]];
+}
 // 11-15 (popup design E): the MESSAGES popup's rows: the requests this session sent or received
 // (their numbers, reports and body) and the recent messages, the newest first, each its head (the
 // direction, the other session, then dim harness, time, kind and a sent one's delivery state) and
@@ -4012,7 +4105,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,scheduledBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,scheduledBody,resultsBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

@@ -84,7 +84,7 @@ for(const [name,set] of Object.entries(job.sets)){
   for(const width of job.widths){
     const r=view.render({width,height:job.height||40,side:true,tab:'records',model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
     const lines=r.rows.map(row=>row.map(p=>p.text).join(''));
-    const at=lines.findIndex(s=>/^│ MEM +› │$/.test(s));
+    const at=lines.findIndex(s=>/^│ MEM +│$/.test(s));
     // (12-02: a record's first row; its second, two cells further in, follows it)
     const all=[];for(let k=at+1;at>=0&&k<lines.length&&/^│  ([◆◇·] | {2}\S)/.test(lines[k]);k++)all.push(r.rows[k]);
     const rows=all.filter(row=>/^│  [◆◇·] /.test(row.map(p=>p.text).join('')));

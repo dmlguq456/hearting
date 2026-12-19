@@ -312,7 +312,7 @@ const until=async(test,what,ms=20000)=>{const began=Date.now();while(Date.now()-
   throw Error('never '+what+'\n'+(await screen()).join('\n'));};
 const has=word=>s=>s.some(line=>word instanceof RegExp?word.test(line):line.includes(word));
 // 11-21: the STATUS head stands under the REPO group (` STATUS +N        ›`), the panel's only drawing of the status.
-const hasButton=s=>s.some(line=>/STATUS( \+?\d+)? +›/.test(line));   // (11-26, panel B: beside the native area the head says the whole count, `STATUS 5 ›`)
+const hasButton=s=>s.some(line=>/STATUS(?: \+\d+)? +/.test(line));   // (11-26, panel B: beside the native area the head says the whole count, `STATUS 5 ›`)
 const press=async(x,y,ms=100)=>{child.write(`\x1b[<0;${x+1};${y+1}M\x1b[<0;${x+1};${y+1}m`);await sleep(ms);};
 const key=async(bytes,ms=250)=>{child.write(bytes);await sleep(ms);};
 // A key, then the screen it leads to: the host redraws once it has read the key, so the wait ends the moment `test`
@@ -451,11 +451,11 @@ const checks={};
     // standing on it; the group of this window's campaign is open on top and the others are folded; an item with detail opens under its row.
     // 11-26 (panel B): the items are the ones the person ranked (`priority:`), three at most; the head `BACKLOG +N · Discuss n ›`.
     // (12-02: the records tab's head counts the topics and the jobs, `BACKLOG 1 · 6 ›`.)
-    await tab('기록');await until(s=>s.some(l=>/BACKLOG \d+ · \d+ +›/.test(l)),'the BACKLOG head');
+    await tab('기록');await until(s=>s.some(l=>/BACKLOG \d+ · \d+ +/.test(l)),'the BACKLOG head');
     const panel=await screen();
     checks.head=panel.find(l=>/BACKLOG \d+ · /.test(l));checks.items=panel.filter(l=>/BL_ITEM|BL_OTHER_ITEM/.test(l)).length;
     checks.ranked=panel.filter(l=>l.includes('BL_TOPIC')).length;   // (a title is cut at the panel's width)
-    checks.status_head=panel.some(l=>/STATUS( \+?\d+)? +›/.test(l));
+    checks.status_head=panel.some(l=>/STATUS(?: \+\d+)? +/.test(l));
     const spot=await at('BL_TOPIC');await press(spot.x,spot.y,0);
     let r=await until(popupHas('BL_ITEM_ONE'),'the BACKLOG popup');
     const b=box(r.s);checks.title=b.rows[0];checks.band=b.rows.at(-1);
@@ -508,21 +508,21 @@ const checks={};
     await tab('소통');
     await until(has('BL_MSG_ONE'),'the message in the requests tab');
     {const s=await screen();checks.message_row=s.find(l=>l.includes('BL_MSG_ONE'))||'';}
-    {const spot=await at(/MESSAGES( \+\d+)? +›/);await press(spot.x+2,spot.y,0);r=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('MESSAGES');},'the MESSAGES popup from its head');
+    {const spot=await at(/MESSAGES(?: \+\d+)? +/);await press(spot.x+2,spot.y,0);r=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('MESSAGES');},'the MESSAGES popup from its head');
      checks.messages_head=popupHas('BL_MSG_ONE')(r.s);await close();}
-    await tab('기록');await until(s=>s.some(l=>/BACKLOG \d+ · \d+ +›/.test(l)),'the records tab again');
+    await tab('기록');await until(s=>s.some(l=>/BACKLOG \d+ · \d+ +/.test(l)),'the records tab again');
     // 12-01: the REPO row no longer carries the STATUS and BACKLOG buttons, in a short window too; the heads stay in the records tab.
     rows=16;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
     {const s=await screen();checks.repo_row=s.find(l=>/│ +REPO /.test(l))||'';checks.repo_row_buttons=/REPO .*›/.test(checks.repo_row);}
     checks.folded_backlog=true;
-    {const spot=await at(/STATUS( \+?\d+)? +›/);if(spot){await press(spot.x+2,spot.y,0);await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('STATUS');},'the status popup from the STATUS head');checks.folded_status=true;await close();}}
+    {const spot=await at(/STATUS(?: \+\d+)? +/);if(spot){await press(spot.x+2,spot.y,0);await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('STATUS');},'the status popup from the STATUS head');checks.folded_status=true;await close();}}
     rows=40;term.resize(cols,rows);child.resize(cols,rows);await sleep(300);
   }
   if(cfg.scenario==='mem'){
     // 11-20: the MEM section's records are one row each (12-02: up to two); a press on a record opens the MEM popup (the MESSAGES popup's frame and keys) on it.
     // STATUS, BOARD and BACKLOG arrive together from askStatus and move MEM down
     // three rows. Two identical scans before that read finishes can both be stale.
-    const records=async()=> (await until(s=>!box(s)&&hasButton(s)&&has(/│ MEM +› │/)(s)
+    const records=async()=> (await until(s=>!box(s)&&hasButton(s)&&has(/│ MEM +│/)(s)
       &&has('MEMREC_ONE')(s)&&has('MEMREC_TWO')(s),'the records tab with STATUS and both memories')).s;
     // Every popup lists MEM in its footer. Only the title identifies the open section.
     const memOpen=s=>box(s)?.rows[0].includes('MEM')&&popupHas('MEMREC_ONE_END')(s);
@@ -540,7 +540,7 @@ const checks={};
     await close();
     // The head opens it too; ←→ walk the sections (MEM is the last).
     await records();
-    const head=await at(/│ MEM +› │/);await press(head.x+2,head.y,0);
+    const head=await at(/│ MEM +│/);await press(head.x+2,head.y,0);
     r=await until(memOpen,'the MEM popup from its head');checks.head_first=body(r.s)[0];
     await step('\x1b[D',s=>{const b=box(s);return !!b&&!b.rows[0].includes('MEM');},'a section before MEM');
     await step('\x1b[C',memOpen,'MEM again by →');checks.walk=true;
@@ -732,7 +732,7 @@ class PtyTest(unittest.TestCase):
         # 11-26 (panel B): the three the person ranked first, in that order (the fourth ranked and the unranked ones are `+N`); Discuss counts the document's.
         self.assertEqual(checks['items'], 0, checks)
         self.assertEqual(checks['ranked'], 1, checks)
-        self.assertRegex(checks['head'], r'BACKLOG 1 · 6 +›', checks)      # one topic, six jobs in the document (12-02: both counted)
+        self.assertRegex(checks['head'], r'BACKLOG 1 · 6 +', checks)      # one topic, six jobs in the document (12-02: both counted)
         self.assertTrue(checks['status_head'], checks)
         self.assertIn('BACKLOG', checks['title'], checks)
         self.assertIn('╰─ STATUS · BOARD · BACKLOG · ', checks['band'], checks)   # (12-08: the memo board's part after STATUS)

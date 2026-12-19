@@ -112,6 +112,18 @@ they replace their counterparts in the previous card (untouched sections
 keep their previous bytes; with no previous card `--edit` writes as new).
 The stored card is the complete merged card either way.
 
+The memory worker of a tidy also links new and changed records to existing
+topics and related records, and classifies up to 20 unclassified records of the
+last 21 days, oldest first (memory-system D-90). Topics and candidate links the
+worker infers stay in this machine's local classification table of memory.db;
+records, exchange and delivery do not change, and `mem tidy-undo <batch>
+--classification-only` removes one batch's classification alone. Older
+unclassified records are classified only on an explicit
+`hearting run session_tidy structure` (memory-system D-91): `--dry-run` shows
+the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
+shows this project's batches with their undo commands, and a worker session is
+refused. Each batch prints one line with `mem tidy-undo <batch>`.
+
 ### Card Format
 
 This block is the single format definition used by the shared writer and the

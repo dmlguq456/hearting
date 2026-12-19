@@ -596,14 +596,15 @@ class TheBoxAndTheResultRule(Case):
         self.assertEqual(panel([frame_row(OPEN, direction_only=True)])["directions"], [])
 
     def test_2_ended_stays_as_a_route_result_does(self):
-        for closed_at, shown in ((NOW - 60, True), (NOW - 599, True), (NOW - 601, False)):
+        # 12-18: the ended box follows the results' rule -- one hour from when the check ended.
+        for closed_at, shown in ((NOW - 60, True), (NOW - 3599, True), (NOW - 3601, False)):
             for extra in ({}, {"direction_only": True}):
                 model = panel([frame_row(DONE, done=True, result_at=closed_at, **extra)])
                 self.assertEqual(bool(model["directions"]), shown, (closed_at, extra))
-        # The person's next input ends it, as it ends a route's result.
+        # The person's next input no longer ends it (12-18: input never clears a result).
         after = {"human": {"at": NOW - 30}}
         for extra in ({}, {"direction_only": True}):
-            self.assertEqual(panel([frame_row(DONE, done=True, **extra)], display=after)["directions"], [])
+            self.assertTrue(panel([frame_row(DONE, done=True, **extra)], display=after)["directions"])
         # A record added for its box alone is never a route row.
         model = panel([code_row(), frame_row(DONE, done=True, direction_only=True)], label="route 1")
         self.assertEqual([route["id"] for route in model["routes"]], [CODE])
@@ -657,7 +658,7 @@ class AttachedByFleet(Case):
         self.attach(records, self.session(self.node(FRAME), self.node(CODE, capability="autopilot-code", state="open")))
         self.assertEqual([(r["id"], r.get("direction_only", False)) for r in records], [(CODE, False), (FRAME, True)])
         self.assertEqual((records[1]["title"], records[1]["state"], records[1]["result_at"]), (TITLE, "done", NOW - 60))
-        for node in (self.node(FRAME, at=NOW - 700), self.node(FRAME, state="open"), self.node(FRAME, capability="autopilot-code")):
+        for node in (self.node(FRAME, at=NOW - 3700), self.node(FRAME, state="open"), self.node(FRAME, capability="autopilot-code")):
             records = [{"id": CODE, "shape": "staged"}]
             read = self.attach(records, self.session(node))
             self.assertEqual(len(records), 1, node)
@@ -1016,7 +1017,7 @@ class EndedBox(Case):
         self.assertIn("끝", rows[0])
         self.assertEqual([inside(row) for row in rows[1:-1]],
                          ["✓ " + TITLE, "결론: 사설 접속을 기본으로", "정한 것 2", "남은 쟁점: 휴대폰 접속은 나중에",
-                          "이어진 작업: code(team·standard) ›"])
+                          "이어진 작업: code(team·standard)"])
         self.assertIn("정한 것 2 · 대신 정함", "\n".join(box_rows(other["rows"], "DISCUSSION")))
         self.assertEqual(action_at(view, "이어진 작업:"), ["popup:ROUTE:" + CODE])
         self.assertEqual(action_at(view, "결론:"), ["popup:ROUTE:" + CODE])
@@ -1031,7 +1032,7 @@ class EndedBox(Case):
         neither_left = model_for([frame_row({**DONE, "next": {**DONE["next"], "route_id": gone}}, done=True, direction_only=True)])
         shown, hidden, left = render({"model": fleet_only, "width": 48}, {"model": neither, "width": 48},
                                      {"model": neither_left, "width": 48})
-        self.assertIn("이어진 작업: code(team·standard) ›", "\n".join(shown["rows"]))
+        self.assertIn("이어진 작업: code(team·standard)", "\n".join(shown["rows"]))
         self.assertEqual(action_at(shown, "이어진 작업:"), ["popup:ROUTE:" + gone])
         for view, own in ((hidden, "popup:ROUTE:" + FRAME), (left, "popup:ROUTE")):
             rows = [inside(row) for row in box_rows(view["rows"], "DISCUSSION")]
@@ -1064,7 +1065,7 @@ class Narrow(Case):
                 self.assertLessEqual(sum(2 if ord(c) > 0x2E7F else 1 for c in row), width, (width, row))
         view, = render({"model": model, "width": 32})
         rows = [inside(row) for row in box_rows(view["rows"], "DISCUSSION")]
-        self.assertIn("이어진 작업: code ›", rows, "the next work drops its bracket before it is cut")
+        self.assertIn("이어진 작업: code", rows, "the next work drops its bracket before it is cut")
         self.assertIn("정한 것 2 · 대신 정함", rows)
 
     def test_7_short_of_rows_the_open_points_go_first(self):

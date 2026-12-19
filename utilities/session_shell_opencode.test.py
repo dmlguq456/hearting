@@ -50,6 +50,10 @@ const fsModule=new vm.SyntheticModule(['readFileSync'],function(){this.setExport
                       ['session.execution.started'],['session.execution.interrupted'],['session.execution.started'],['session.execution.failed']])
      listener({details:{type,data:{sessionID:'ses_first',...(reply?{reply}:{})}}});
    await drain();
+ }else if(process.argv[3]==='variant'){
+   for(const slot of slots)slot.render({});await drain();
+   model={modelID:'fixture-model',variant:'low'};
+   listener({details:{type:'session.updated',data:{sessionID:'ses_first'}}});await drain();
  }else{
    for(const slot of slots)slot.render({});await drain();
    route={type:'session',sessionID:'ses_second'};for(const slot of slots)slot.render({});await drain();
@@ -86,6 +90,12 @@ class OpenCodeShellSelectionTest(unittest.TestCase):
         self.assertTrue(any(row.get('mcp')=={'total':3,'connected':1,'failed':1} for row in shown))
         self.assertFalse(any(row.get('op')=='display-subscribe' for row in data['events']))
         self.assertEqual(data['slots'],1,'only the app lifecycle slot; no sidebar.content section')
+
+    def test_a_variant_only_change_is_observed_on_the_next_event_without_a_slot_render(self):
+        data=self.probe('variant')
+        shown=[row for row in data['events'] if row.get('op')=='display-observation']
+        self.assertTrue(any(row.get('effort')=='high' for row in shown))
+        self.assertTrue(any(row.get('model')=='fixture-model' and row.get('effort')=='low' for row in shown))
 
     def test_an_answered_or_approved_wait_resumes_the_turn_at_once(self):
         # Spec rule 26 table: as Claude's and Codex's PostToolUse after a wait, the

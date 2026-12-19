@@ -133,7 +133,7 @@ class ShellBoxTests(unittest.TestCase):
             at = next(i for i, row in enumerate(rows) if "7 SHELL" in row)
             self.assertIn("DISPATCH", "".join(rows[:at]))
             box = [row[2:-2] for row in rows[at:at + 10]]
-            self.assertRegex(box[0], r"^╭─ 7 SHELL ─+ ›─╮$")
+            self.assertRegex(box[0], r"^╭─ 7 SHELL ─+╮$")
             self.assertRegex(box[1], r"^│ ⠙ Run the whole suite +12m │$")
             self.assertRegex(box[2], r"^│   python3 tools/run-tests.py +│$")     # (12-09: its second row, the command under the description)
             self.assertRegex(box[3], r"^│   └ 1532 passed, 3 failed in 12\S* *│$")

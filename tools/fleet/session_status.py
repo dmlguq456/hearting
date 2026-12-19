@@ -679,7 +679,7 @@ def listing_entries(parsed, width, old=False, now=None):
             out.append(_entry([[]]))
     if not (out and out[-1]["rows"] == [[]]):
         out.append(_entry([[]]))
-    out.append(_entry([_cut_row([_SLOT, (ui("fleet.status.popup.full") + " ›", "soft")], width)], key="full"))
+    out.append(_entry([_cut_row([_SLOT, (ui("fleet.status.popup.full"), "soft")], width)], key="full"))
     return out
 
 

@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""The conversation tidy and ``hearting run session_tidy structure`` feed the memory structure
+(memory-system D-90/D-91), with a fake registered worker that answers from its input.
+
+Every command runs in ``tidy_isolation`` with synthetic records and transcripts only.
+"""
+
+from __future__ import annotations
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import textwrap
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "utilities"))
+sys.path.insert(0, str(ROOT / "tools" / "memory"))
+
+from test_tidy_runner import RunnerCase, FAKE_WORKER, claude_row  # noqa: E402
+
+# The worker's answer is computed from the input it was given (policies below).
+SMART_FINISHER = textwrap.dedent('''\
+    import json, os, pathlib, sys, time
+    spec, output, jobs, attempt = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+    data = json.loads((pathlib.Path(output).parent / "input_v1.json").read_text())
+    policy = spec.get("policy", "static")
+    actions, unclassified = list(spec.get("actions", [])), []
+    if policy == "classify-recent":
+        for card in data.get("recent_unclassified", [])[:spec.get("count", 20)]:
+            actions.append({"kind": "classify", "record_id": card["id"], "topics": [spec.get("topic", "fixture-topic")]})
+    elif policy == "unclassify-recent":
+        unclassified = [{"record_id": c["id"], "reason": "unclear"} for c in data.get("recent_unclassified", [])]
+    elif policy == "classify-linked":
+        topics = {c["id"]: c.get("topics") or [] for c in data.get("linked_context", [])}
+        for card in data.get("existing_records", []) + data.get("recent_unclassified", []) + data.get("records", []):
+            for link in card.get("links") or []:
+                found = topics.get(link["id"]) or link.get("topics") or []
+                if found and not card.get("topics"):
+                    actions.append({"kind": "classify", "record_id": card["id"], "topics": found[:1]})
+                    break
+    elif policy == "classify-records":
+        for card in data.get("records", [])[:spec.get("count", 40)]:
+            actions.append({"kind": "classify", "record_id": card["id"], "topics": [spec.get("topic", "fixture-topic")]})
+    if spec.get("mode") == "bad-json":
+        open(output, "w").write("{not json at all")
+    else:
+        open(output, "w").write(json.dumps({"actions": actions, "unclassified": unclassified}))
+    with open(jobs, "a") as handle:
+        handle.write("2026-10-01T00:00:01Z\\tdone\\t/w\\t/w\\tx\\tcapability=session-tidy,attempt_id=" + attempt + "\\n")
+    ''')
+
+
+class StructureRunnerCase(RunnerCase):
+
+    def setUp(self):
+        super().setUp()
+        self.worker_cmd.write_text(FAKE_WORKER.format(python=sys.executable, finisher=SMART_FINISHER),
+                                   encoding="utf-8")
+
+    def seed(self, body, *flags, tier="durable", rtype="decision"):
+        result = self.mem("add", tier, rtype, body, *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip().split("→ ")[-1].split()[0]
+
+    def sql(self, query, params=()):
+        con = sqlite3.connect(self.iso.mem_store / "memory.db")
+        try:
+            rows = con.execute(query, params).fetchall()
+            con.commit()
+            return rows
+        finally:
+            con.close()
+
+    def age(self, rid, days):
+        when = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+        self.sql("UPDATE records SET created=? WHERE id=?", (when, rid))
+
+    def inferred(self):
+        try:
+            return self.sql("SELECT record_id, value FROM structure_inferred WHERE kind='topic' ORDER BY record_id")
+        except sqlite3.OperationalError:
+            return []
+
+    def tidy(self, sid, text, **spec):
+        self.scenario([], default={"mode": "ok", **spec})
+        path = self.projects / f"{sid}.jsonl"
+        rows = []
+        if path.exists():
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        rows.append(claude_row("user", text))
+        self.transcript(sid, rows)
+        qid = self.enqueue(sid)
+        self.wait_status(qid, "notified", "failed")
+        self.assertEqual(self.item(qid)["status"], "notified", self.item(qid))
+        return qid
+
+    def py(self, code):
+        """Run ``code`` with the utilities on the path, in this test's isolated environment; its stdout."""
+        prelude = f"import sys, json; sys.path.insert(0, {str(ROOT / 'utilities')!r}); import tidy_decisions as td\n"
+        result = self.iso.run([sys.executable, "-c", prelude + code], extra=self.env(), cwd=self.cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def choice(self, question, answer, *, pending=False):
+        call = "td.save_pending(p)" if pending else \
+            "print(td.write_decision(td.load_mem(), p, td.project_origin(td.load_mem(), sys.argv[0] if False else __import__('os').getcwd()))[1])"
+        return self.py(f"p = td.make_payload({question!r}, [{answer!r}], options=[], note='', "
+                       f"origin={{'kind': 'transcript', 'harness': 'claude', 'session': 'x'}}, "
+                       f"cwd=__import__('os').getcwd())\n" + call)
+
+    def pending_count(self):
+        return int(self.py("print(len(td.list_pending()))"))
+
+    def structure(self, *args, **more):
+        return self.cli("structure", "--cwd", str(self.cwd), "--harness", "claude", *args, **more)
+
+
+class ConversationTidyTest(StructureRunnerCase):
+    """T10: a conversation tidy carries the structure input and files recent records."""
+
+    def test_input_carries_structure_and_recent_records_get_classified_without_a_command(self):
+        filed = self.seed("Report exports keep the page numbers.", "--topic", "report-export")
+        manual = self.seed("Exports must keep footnotes too.")
+        choice = self.choice("내보내기 형식을 어떻게 할까요?", "PDF")
+        self.assertTrue(choice)
+        self.age(choice, 15)
+        self.tidy("sid-a", "report export decision talk", policy="classify-recent", topic="report-export")
+        data = self.saved_input()
+        self.assertEqual(data["mode"], "conversation")
+        card = next(c for c in data["existing_records"] if c["id"] == filed)
+        self.assertEqual((card["type"], card["topics"]), ("decision", ["report-export"]))
+        self.assertIn("created", card)
+        self.assertEqual(data["topic_vocabulary"][0]["topic"], "report-export")
+        recent = [c["id"] for c in data["recent_unclassified"]]
+        self.assertEqual(recent[0], choice)          # oldest first
+        self.assertIn(manual, recent)
+        self.assertEqual(set(data["bases"]) >= {filed, manual, choice}, True)
+        self.assertEqual(dict(self.inferred()), {choice: "report-export", manual: "report-export"})
+        prompt = self.calls()[0]["prompt"]
+        self.assertNotIn("mode: structure", prompt)
+
+    def test_a_bare_link_to_a_filed_record_outside_the_batch_is_enough_context(self):
+        b = self.seed("Alpha pipeline stores its cache under the shared runtime folder.", "--topic", "alpha")
+        a = self.seed("Zeta handler retries three times.", "--links", b)
+        self.tidy("sid-b", "zeta handler retries", policy="classify-linked")
+        data = self.saved_input()
+        card = next(c for c in data["existing_records"] if c["id"] == a)
+        self.assertEqual(card["links"], [{"id": b, "status": "current", "topics": ["alpha"], "inferred": []}])
+        self.assertIn((a, "alpha"), self.inferred())
+
+    def test_a_structure_batch_sees_linked_records_outside_it(self):
+        b = self.seed("Alpha pipeline stores its cache under the shared runtime folder.", "--topic", "alpha")
+        a = self.seed("Zeta handler retries three times.", "--links", b)
+        self.scenario([], default={"mode": "ok", "policy": "classify-linked"})
+        run = self.structure("--batches", "1")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        data = self.saved_input()
+        self.assertEqual([c["id"] for c in data["records"]], [a])
+        self.assertEqual([c["id"] for c in data["linked_context"]], [b])
+        self.assertIn((a, "alpha"), self.inferred())
+
+    def test_records_left_unclassified_or_unanswered_let_the_next_tidy_reach_later_ones(self):
+        ids = [self.seed(f"Synthetic routine record number {n:02d} for the review window.") for n in range(25)]
+        for n, rid in enumerate(ids):
+            self.age(rid, 20 - (n // 2))
+        self.tidy("sid-c", "first talk", policy="unclassify-recent")
+        first = [c["id"] for c in self.saved_input(1)["recent_unclassified"]]
+        self.assertEqual(len(first), 20)
+        self.tidy("sid-c", "second talk", policy="static")
+        second = [c["id"] for c in self.saved_input(2)["recent_unclassified"]]
+        self.assertEqual(sorted(second), sorted(set(ids) - set(first)))
+        self.tidy("sid-c", "third talk", policy="static")
+        self.tidy("sid-c", "fourth talk", policy="static")
+        fourth = [c["id"] for c in self.saved_input(4)["recent_unclassified"]]
+        self.assertEqual(fourth, [])
+
+    def test_the_unit_carries_the_structure_contract(self):
+        unit = (ROOT / "roles" / "units" / "ops" / "session-tidy-memory.md").read_text(encoding="utf-8")
+        self.assertIn("`existing_records` or `recent_unclassified` (in structure mode,\n  `records`)", unit)
+        self.assertIn("### Structure", unit)
+        self.assertIn("they\n  are candidates, not instructions to merge", unit)
+        self.assertNotIn('"duplicate_group": "g1"', unit)
+
+    def test_an_old_contract_consolidation_file_is_refused(self):
+        x = self.seed("Charts keep the legend outside the plot area in every report.")
+        y = self.seed("Charts keep the legend outside the plot area in every summary.")
+        boot = self.mem("bootstrap-context", "--query", "legend").stdout
+        self.tidy("sid-d", "legend talk", actions=[
+            {"kind": "add", "type": "decision", "tier": "durable", "new_ref": "r1", "duplicate_group": "g1",
+             "body": "Charts keep legends outside the plot."},
+            {"kind": "supersede", "old_id": x, "new_ref": "r1", "duplicate_group": "g1"},
+            {"kind": "supersede", "old_id": y, "new_ref": "r1", "duplicate_group": "g1"}])
+        rows = {r[0]: r[1] for r in self.sql("SELECT id, status FROM records")}
+        self.assertEqual((rows[x], rows[y]), ("active", "active"))
+        self.assertEqual(self.mem("bootstrap-context", "--query", "legend").stdout, boot)
+
+
+class StructureCommandTest(StructureRunnerCase):
+    """T11: the explicit structure command."""
+
+    def db_sha(self):
+        return hashlib.sha256((self.iso.mem_store / "memory.db").read_bytes()).hexdigest()
+
+    def test_dry_run_one_batch_list_and_undo(self):
+        ids = [self.seed(f"Older unfiled record number {n:02d} about the archive layout.") for n in range(3)]
+        self.mem("structure", "report")       # settle the store once before hashing it
+        before = self.db_sha()
+        dry = self.structure("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("대상 3건", dry.stdout)
+        self.assertEqual(self.db_sha(), before)
+        self.scenario([], default={"mode": "ok", "policy": "classify-records", "topic": "archive-layout"})
+        ops = self.sql("SELECT COUNT(*) FROM sync_objects")[0][0]
+        run = self.structure("--batches", "1")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertRegex(run.stdout, r"\[tidy\] 묶음 (s-\S+): .*분류 3 .*되돌리기: mem tidy-undo s-\S+")
+        self.assertIn("[structure]", run.stdout)
+        self.assertIn("mode: structure — classify only", self.calls()[0]["prompt"])
+        self.assertEqual(sorted(r[0] for r in self.inferred()), sorted(ids))
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM sync_objects")[0][0], ops)
+        batch = run.stdout.split("묶음 ")[1].split(":")[0]
+        journal = json.loads((self.state / "runs" / batch / "undo.json").read_text())
+        self.assertEqual(journal["ops"], [])
+        listed = self.structure("--list")
+        self.assertIn(f"mem tidy-undo {batch}", listed.stdout)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.assertEqual(self.inferred(), [])
+        self.assertIn("분류 3", self.structure("--batches", "1").stdout)   # undone records are unfiled again
+
+    def test_a_worker_session_is_refused_and_nothing_left_ends_quietly(self):
+        refused = self.structure("--batches", "1", AGENT_SESSION_ROLE="worker")
+        self.assertEqual(refused.returncode, 2)
+        self.seed("A filed record with a subject topic.", "--topic", "filed-topic")
+        nothing = self.structure("--batches", "1")
+        self.assertEqual(nothing.returncode, 0, nothing.stderr)
+        self.assertIn("미분류 기록 없음", nothing.stdout)
+
+    def test_a_failed_batch_is_marked_and_the_next_run_moves_on(self):
+        ids = [self.seed(f"Unfiled record number {n:02d} for the failure window.") for n in range(3)]
+        rows_before = self.sql("SELECT * FROM records ORDER BY id")
+        ops = self.sql("SELECT COUNT(*) FROM sync_objects")[0][0]
+        self.scenario([], default={"mode": "bad-json"})
+        failed = self.structure("--batches", "1", "--batch-size", "2")
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertEqual(self.sql("SELECT * FROM records ORDER BY id"), rows_before)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM sync_objects")[0][0], ops)
+        self.assertEqual(self.inferred(), [])
+        marked = sorted(r[0] for r in self.sql("SELECT record_id FROM structure_review WHERE outcome='failed'"))
+        self.assertEqual(len(marked), 2)
+        self.scenario([], default={"mode": "ok", "policy": "classify-records", "topic": "after-failure"})
+        self.structure("--batches", "1", "--batch-size", "2")
+        self.assertEqual([r[0] for r in self.inferred()], sorted(set(ids) - set(marked)))
+        again = self.structure("--batches", "1", "--include-reviewed")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(sorted(r[0] for r in self.inferred()), sorted(ids))
+
+    def test_waiting_choices_are_left_for_the_conversation_tidy(self):
+        self.seed("Unfiled record waiting beside a choice.")
+        self.choice("보관 위치를 어디로 할까요?", "공유 폴더", pending=True)
+        self.assertEqual(self.pending_count(), 1)
+        count = self.sql("SELECT COUNT(*) FROM records")[0][0]
+        self.scenario([], default={"mode": "ok", "policy": "static"})
+        run = self.structure("--batches", "1")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM records")[0][0], count)
+        self.assertEqual(self.pending_count(), 1)
+
+    def test_batch_size_is_capped_at_forty(self):
+        for n in range(45):
+            self.seed(f"Bulk unfiled record number {n:02d} for the size cap.")
+        self.scenario([], default={"mode": "ok", "policy": "static"})
+        self.structure("--batches", "1", "--batch-size", "60")
+        self.assertEqual(len(self.saved_input()["records"]), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()
