@@ -1476,7 +1476,10 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
     artifact_env["AGENT_RUNTIME_DIR"] = runtime_dir
     # The raw data folder is named only when the recorded grant already holds it.
     raw_data_dir = artifact_env.get("AGENT_RAW_DATA_DIR") or runtime_dir
+    raw_data_source = launch.get("raw_data_source", "")
     if raw_data_dir not in {str(Path(root)) for root in effective["writable_roots"]}:
+        if raw_data_dir != runtime_dir:
+            raw_data_source = "recorded-grant-missing"
         raw_data_dir = runtime_dir
     artifact_env["AGENT_RAW_DATA_DIR"] = raw_data_dir
 
@@ -1488,7 +1491,8 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
     args = SimpleNamespace(
         attempt_id=attempt_id, command_attempt_id=attempt_id, jobs_path=jobs,
         worktree=row_fields[3], slug=row_fields[4], artifact_root=artifact_root,
-        runtime_dir=runtime_dir, raw_data_dir=raw_data_dir, route_file=route_file, route_id=route_id,
+        runtime_dir=runtime_dir, raw_data_dir=raw_data_dir, raw_data_source=raw_data_source,
+        route_file=route_file, route_id=route_id,
         route_hash=route_hash, route_node=launch.get("route_node") or metadata.get("route_node", ""),
         owner_route_binding=owner_binding, worker_type="owner", dispatch_depth=1,
         capability=resolved.get("capability", ""), capability_mode=resolved.get("capability_mode", ""),
@@ -2018,7 +2022,7 @@ def main(argv: list[str]) -> int:
         args.artifact_root = resolve_artifact_root(args.worktree)
         args.runtime_dir = WRAPPER_COMMON.prepare_runtime_root(
             args.artifact_root, repository_kind=args.repository_kind, source_root=args.worktree)
-        args.raw_data_dir = WRAPPER_COMMON.prepare_raw_data_root(
+        args.raw_data_dir, args.raw_data_source = WRAPPER_COMMON.prepare_raw_data_root_with_source(
             args.artifact_root, args.runtime_dir, source_root=args.worktree)
         args.report_bundle_root = resolve_report_bundle_root(args.route_file, args.route_node)
     except ValueError as e:

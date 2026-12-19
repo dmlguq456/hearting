@@ -35,6 +35,8 @@ export default {id:'hearting.session-shell',setup(ctx) {
     const key=JSON.stringify(mcp);if(key===lastMcp)return;lastMcp=key;
     display({op:'display-observation',mcp});
   }
+  // A throwing model read must never drop a lifecycle send; it runs after them.
+  function watchModel(){try{observeModel();}catch{}}
   function send(event,session=sid) {
     if(!session)return;
     const selected=generation,body={op:'event',event,harness:'opencode',sid:session,token,pid:process.pid,start,
@@ -58,25 +60,28 @@ export default {id:'hearting.session-shell',setup(ctx) {
       send('select');
       const native=ctx.data.session.status(sid);
       if(native==='idle')send('idle');else if(native==='running')send('working');
-      observeModel();
     }else if(previous)send('deselect',previous);
+    watchModel();
   }
   const off=ctx.data.listen(({details:event})=>{
-    select();observeModel();const data=event.data||{},owner=data.sessionID||data.form?.sessionID||event.sessionID;
-    if(!sid||owner!==sid)return;
-    if(event.type==='session.execution.started')send('submit');
-    // A turn stopped by the person (Esc) or by OpenCode ends like a finished one: idle,
-    // not a wait that stays until the next prompt. A failed turn keeps its wait.
-    else if(['session.execution.succeeded','session.execution.interrupted'].includes(event.type))send('stop');
-    else if(['form.created','permission.asked','session.execution.failed'].includes(event.type))send('blocked');
-    // An answered or approved wait resumes the turn (Claude and Codex: the PostToolUse
-    // that follows it): the border leaves `waiting` now, not at the turn's end. A rejected
-    // permission resumes nothing; the turn's own end says what follows.
-    else if(event.type==='permission.replied'&&data.reply!=='reject'||['form.replied','form.cancelled'].includes(event.type))send('working');
+    select();const data=event.data||{},owner=data.sessionID||data.form?.sessionID||event.sessionID;
+    if(sid&&owner===sid){
+      if(event.type==='session.execution.started')send('submit');
+      // A turn stopped by the person (Esc) or by OpenCode ends like a finished one: idle,
+      // not a wait that stays until the next prompt. A failed turn keeps its wait.
+      else if(['session.execution.succeeded','session.execution.interrupted'].includes(event.type))send('stop');
+      else if(['form.created','permission.asked','session.execution.failed'].includes(event.type))send('blocked');
+      // An answered or approved wait resumes the turn (Claude and Codex: the PostToolUse
+      // that follows it): the border leaves `waiting` now, not at the turn's end. A rejected
+      // permission resumes nothing; the turn's own end says what follows.
+      else if(event.type==='permission.replied'&&data.reply!=='reject'||['form.replied','form.cancelled'].includes(event.type))send('working');
+    }
+    // Every event observes the selected model, so an effort change shows without a render.
+    watchModel();
   });
   // The native app slot runs inside its reactive route tree, including home.
   // Reading the selected route here observes navigation with no polling loop.
-  const unmount=ctx.ui.slot({append:'app',render:()=>{select();observeModel();return null;}});
+  const unmount=ctx.ui.slot({append:'app',render:()=>{select();watchModel();return null;}});
   select();
   return ()=>{disposed=true;generation++;unmount();off();if(sid)send('deselect');};
 }};

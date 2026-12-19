@@ -947,6 +947,13 @@ def _enrich(snapshot, *, include_report_verification=True, required=True,
         except Exception:
             peer_state = "failed"
         observations = dict(getattr(value, "observations", None) or {})
+        try:
+            from . import config as fleet_config
+            from .collectors import sync_status
+            sync_view = sync_status.collect(fleet_config.sync_status_setting(), time.time())
+        except Exception:
+            sync_view = {"state": "failed", "jobs": [], "observed_at": time.time()}
+        observations["optional:sync"] = sync_view         # "unconfigured" reads nothing and shows nothing
         observations["optional:steward"] = {"state": steward_state, "observed_at": time.time()}
         observations["optional:peers"] = {
             "state": peer_state,
@@ -1256,6 +1263,18 @@ def retain_optional_last_good(previous, current):
                 new_peers, last_good=True,
                 last_good_observed_at=old_peers.get("observed_at",
                                                    old_peers.get("last_good_observed_at")))
+
+    # A failed read of the shared status directory never turns the last good rows into "fine":
+    # they stay, marked last good with their own observation time, and the screen says so.
+    old_sync = old_observations.get("optional:sync", {})
+    new_sync = new_observations.get("optional:sync", {})
+    if new_sync.get("state") == "failed" and (old_sync.get("state") == "success"
+                                              or old_sync.get("last_good")):
+        new_observations["optional:sync"] = dict(
+            new_sync, jobs=copy.deepcopy(old_sync.get("jobs") or []), last_good=True,
+            last_good_observed_at=old_sync.get("observed_at", old_sync.get("last_good_observed_at")))
+    elif new_sync.get("state") is None and old_sync:
+        new_observations["optional:sync"] = copy.deepcopy(old_sync)
 
     new.observations = new_observations
     return current

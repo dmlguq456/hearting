@@ -316,14 +316,25 @@ def worker_temp_environment(path: str) -> dict[str, str]:
     return {key: path for key in WORKER_TEMP_ENV_KEYS} if path else {}
 
 
-def prepare_raw_data_root(artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> str:
-    """The launch's raw_data_dir: this project's folder below the user's raw
-    data root, else exactly ``runtime_dir`` (never a gate or a question)."""
+def prepare_raw_data_root_with_source(
+        artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> tuple[str, str]:
+    """`(raw_data_dir, reason)`: the project folder below the user's raw data
+    root, else exactly ``runtime_dir`` (never a gate or a question). The
+    reason is `configured` or why the launch fell back to ``runtime_dir``."""
     import worker_bootstrap
     values = os.environ if environ is None else environ
-    candidate = worker_bootstrap.raw_data_dir_candidate(
+    candidate, reason = worker_bootstrap.raw_data_dir_resolution(
         artifact_root, runtime_dir, values, source_root=source_root)
-    return worker_bootstrap.prepare_raw_data_dir(candidate, runtime_dir)
+    prepared = worker_bootstrap.prepare_raw_data_dir(candidate, runtime_dir)
+    if reason == "configured" and prepared != candidate:
+        reason = "prepare-failed"
+    return prepared, reason
+
+
+def prepare_raw_data_root(artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> str:
+    """The launch's raw_data_dir (see ``prepare_raw_data_root_with_source``)."""
+    return prepare_raw_data_root_with_source(
+        artifact_root, runtime_dir, environ, source_root=source_root)[0]
 
 
 def raw_data_grant(args) -> str:
