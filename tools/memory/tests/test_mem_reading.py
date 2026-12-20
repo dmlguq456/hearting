@@ -16,6 +16,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import tarfile
@@ -46,6 +47,19 @@ _ARCHIVE = {}
 
 
 class ReadingCase(StructureCase):
+    def hook_env(self):
+        # CI checks out under the runner's real home. Keep the hook's runtime
+        # inside this test's private directory, including its Python imports.
+        home = self.iso.root / "hook-runtime"
+        memory = home / "tools" / "memory"
+        memory.mkdir(parents=True)
+        for module in (ROOT / "tools" / "memory").glob("*.py"):
+            shutil.copyfile(module, memory / module.name)
+        utilities = home / "utilities"
+        utilities.mkdir()
+        for name in ("artifact_identity.py", "artifact_root_selection.py", "claude_project_dir.py"):
+            shutil.copyfile(ROOT / "utilities" / name, utilities / name)
+        return {"AGENT_HOME": str(home)}
 
     def old_tree(self):
         if "bytes" not in _ARCHIVE:
@@ -145,7 +159,8 @@ class SessionStartNotesTest(ReadingCase):
         # Two cleanup signals: a durable near-duplicate pair and a working record near expiry.
         twin = self.seed("Durable rule twin for the release train (written apart).")
         self.sql("UPDATE records SET body=? WHERE id=?", ("Durable rule 0 for the release train.", twin))
-        self.sql("UPDATE records SET expires=date('now','+1 day') WHERE id=?", (work[0],))
+        # Use the same local date as inject, with room for the test to cross midnight.
+        self.sql("UPDATE records SET expires=date(?, '+2 days') WHERE id=?", (mem_base.today(), work[0]))
         # Four durable lines are shown of five; three of them hold the topic, so two or three share it.
         self.classify_many({**{rid: ["build-matrix"] for rid in work[:3]},
                             **{rid: ["release-train"] for rid in durable[1:4]}})
@@ -407,10 +422,11 @@ class CandidateNotesTest(ReadingCase):
         payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "매출표 환불 표시",
                               "cwd": str(self.proj), "session_id": "worker-s"})
         hook = ROOT / "hooks" / "mem-recall-inject.sh"
+        home = self.hook_env()
         worker = self.iso.run(["bash", str(hook)], input=payload, cwd=self.proj,
-                              extra={"AGENT_HOME": str(ROOT), "AGENT_SESSION_ROLE": "worker"})
+                              extra={**home, "AGENT_SESSION_ROLE": "worker"})
         self.assertEqual((worker.returncode, worker.stdout), (0, ""))
-        main = self.iso.run(["bash", str(hook)], input=payload, cwd=self.proj, extra={"AGENT_HOME": str(ROOT)})
+        main = self.iso.run(["bash", str(hook)], input=payload, cwd=self.proj, extra=home)
         self.assertIn("confirmed: replaces 1 earlier decision", main.stdout)
 
 
@@ -559,7 +575,7 @@ class RuntimeParityTest(ReadingCase):
 
     def test_three_runtimes_receive_the_same_notes(self):
         r1, _r2, _r3 = self.approved_case()
-        home = {"AGENT_HOME": str(ROOT)}
+        home = self.hook_env()
         topic_note = f"  {TOPIC}: 2 of the lines above"
         # SessionStart.
         claude = self.iso.run([sys.executable, str(ROOT / "tools/memory/mem.py"), "inject", "--hook"],
