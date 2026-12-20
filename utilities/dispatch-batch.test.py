@@ -2407,22 +2407,36 @@ class DispatchBatchTest(unittest.TestCase):
 
     def test_a_peer_whose_reviewed_input_changed_is_not_a_same_command_wait(self):
         # Waiting cannot settle a PASS that is already over: the same command would return the same
-        # answer forever. Only a peer that is still running or unproven keeps the wait.
+        # answer forever. A changed input no revision recorded ends in the existing integrity refusal
+        # with its `revise` guidance (the ordinary round path when that guidance cannot be built); a
+        # superseded PASS takes the ordinary round path; only a peer still running or unproven waits.
+        import dispatch_contract_gates
         _claude, _codex, _partial = self._launched_gap_fixture()
-        for detail, waits in (
-            ("continuation-source-node-unverified:plan-replica:review-input-content-changed", False),
-            ("partial-continuation-peer-superseded:plan-replica", False),
-            ("continuation-source-node-unverified:plan-replica:attempt-link", True),
-            ("continuation-source-verdict-not-pass:plan-replica:FAIL", True),
+        changed = "continuation-source-node-unverified:plan-replica:review-input-content-changed"
+        marker_dir = self.base / "completion"
+        marker_dir.mkdir()
+        (marker_dir / "plan-replica.json").write_text("{}", encoding="utf-8")
+        revise = "capability-route.py revise --route r.json --node plan --evidence p.md"
+        for detail, guidance, expected in (
+            (changed, revise, ("completion-marker-integrity-broken", revise)),
+            (changed, None, None),
+            ("partial-continuation-peer-superseded:plan-replica", revise, None),
+            ("continuation-source-node-unverified:plan-replica:attempt-link", revise,
+             ("partial-continuation-peer-unsettled", "same-command")),
+            ("continuation-source-verdict-not-pass:plan-replica:FAIL", revise,
+             ("partial-continuation-peer-unsettled", "same-command")),
         ):
-            with self.subTest(detail=detail), process_state("quiescent"), mock.patch.object(
-                    BATCH.ROUTE_MODULE, "partial_group_continuation", side_effect=ValueError(detail)):
-                if waits:
-                    with self.assertRaises(BATCH.BatchError) as wait:
+            with self.subTest(detail=detail, guidance=guidance), process_state("quiescent"), \
+                    mock.patch.object(BATCH.ROUTE_MODULE, "partial_group_continuation",
+                                      side_effect=ValueError(detail)), \
+                    mock.patch.object(BATCH.ROUTE_MODULE, "completion_dir", return_value=marker_dir), \
+                    mock.patch.object(dispatch_contract_gates, "_review_input_revision_action",
+                                      return_value=guidance):
+                if expected:
+                    with self.assertRaises(BATCH.BatchError) as refused:
                         BATCH.discover_unstarted_partial_group(
-                            self.jobs, self.route, self.route["nodes"], "plan")
-                    self.assertEqual((wait.exception.reason, wait.exception.next_action),
-                                     ("partial-continuation-peer-unsettled", "same-command"))
+                            self.jobs, self.route, self.route["nodes"], "plan", route_file=Path("r.json"))
+                    self.assertEqual((refused.exception.reason, refused.exception.next_action), expected)
                 else:
                     self.assertEqual(BATCH.discover_unstarted_partial_group(
                         self.jobs, self.route, self.route["nodes"], "plan"), (None, None))

@@ -1326,6 +1326,14 @@ def _supersession_records(route, node_id, jobs=None):
         return []
     return [{"supersedes": [marker["attempt_id"]], "superseded_by": marker.get("superseded_by")}]
 
+def _has_refresh_boundary(route):
+    """Whether the route ends its reused prefix in a refreshable plan shape; a malformed boundary
+    is the same reuse-evidence mismatch as no boundary."""
+    try:
+        return _ancestor_refresh_boundary(route) is not None
+    except ValueError:
+        return False
+
 def _dependency_revisions(route, node, jobs=None, *, reviewed_input=None):
     """13.59.3 rule 7's closure-check eligibility set: every revision
     recorded on any node this one `depends_on`, plus the node's own marker
@@ -1337,7 +1345,9 @@ def _dependency_revisions(route, node, jobs=None, *, reviewed_input=None):
                if node.get("kind") == "review-worker"
                or node.get("completion_gate") == "code-test" else [route])
     dependencies = list(node.get("depends_on", []))
-    if (node.get("unit")=="qa/plan-review" and route.get("ancestor_plan_refresh") is not None
+    # The boundary is only named here; the review lineage above has already proved the refresh.
+    if (node.get("unit")=="qa/plan-review" and node.get("kind")=="review-worker"
+            and route.get("ancestor_plan_refresh") is not None
             and node.get("id") in ancestor_refresh_review_ids(route)):
         dependencies = list(node.get("source_depends_on") or [])
     return [
@@ -1401,7 +1411,7 @@ def _continuation_node_projection(parent_node, reused_nodes):
     return expected
 
 
-def review_lineage_routes(route, node_id):
+def review_lineage_routes(route, node_id, *, proved_refresh=None):
     """Exact node ancestry shared by review admission and disposition.
 
     A continuation's new route ID is not a fresh review budget. The hash-
@@ -1414,7 +1424,9 @@ def review_lineage_routes(route, node_id):
         lineage = verified_route_lineage(route, artifact_root=route.get("artifact_root"))
     except RouteLineageError as exc:
         raise ValueError(exc.code) from exc
-    refresh=verified_ancestor_plan_refresh(route)
+    # A caller that has just proved this route's refresh in the same action passes that proof on,
+    # so the owner and history checks run once for it.
+    refresh=proved_refresh if proved_refresh is not None else verified_ancestor_plan_refresh(route)
     for current, parent in zip(lineage, lineage[1:]):
         if parent.get("effective_intensity") != current.get("effective_intensity"):
             raise ValueError("owner-closure-lineage-context-mismatch:effective_intensity")
@@ -1453,7 +1465,7 @@ def review_lineage_routes(route, node_id):
                     and current["route_id"]==refresh["source_route_id"]
                     and parent["route_id"]==refresh["ancestor_route_id"]
                     and refreshed_at is not None
-                    and _ancestor_refresh_boundary(current) is not None
+                    and _has_refresh_boundary(current)
                     and len(expected_reused)==len(reused)
                     and canonical(expected_reused[:refreshed_at]+expected_reused[refreshed_at+1:])
                         ==canonical(reused[:refreshed_at]+reused[refreshed_at+1:])

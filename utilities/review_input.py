@@ -31,11 +31,12 @@ def is_review_node(node):
 
 def _refreshed_review(route, node):
     """True when the node is one of the plan reviews a corrected ancestor plan reopens
-    (the one boundary helper decides which); an unprovable refresh is left to the caller."""
+    (the one boundary helper decides which). A boundary that cannot be computed leaves every
+    plan review to the refresh branch, whose proof refuses all of them the same way."""
     try:
         return node.get("id") in _route_module().ancestor_refresh_review_ids(route)
     except (OSError, ValueError, KeyError, TypeError, DC.DispatchContractError):
-        return node.get("id") == "plan-check"
+        return is_plan_review_node(node)
 
 
 def is_plan_review_node(node):
@@ -158,7 +159,7 @@ def resolve_input(route, node, jobs, reviewed_evidence=None, *, retry_of=None):
             try:
                 module = _route_module()
                 proof = module.verified_ancestor_plan_refresh(route)
-                module.review_lineage_routes(route, node["id"])
+                module.review_lineage_routes(route, node["id"], proved_refresh=proof)
                 candidate = _file(proof["current_evidence"]["path"])
                 if candidate != proof["current_evidence"]:
                     raise ValueError("revised ancestor plan changed")

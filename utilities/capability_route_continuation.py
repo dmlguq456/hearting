@@ -607,8 +607,11 @@ def _verified_ancestor_plan_refresh(source_route, *, expected=None):
         raise ValueError("ancestor-revision-refresh-drift")
     return proof
 
-def _ancestor_refresh_source(route):
-    """(sealed proof, the continuation whose plan was refreshed), reproved, or (None, None)."""
+def _ancestor_refresh_source(route, *, reprove=True):
+    """(sealed proof, the continuation whose plan was refreshed), reproved, or (None, None).
+
+    `reprove=False` only locates the source through the hash-verified lineage; the full proof
+    (owner ended and quiescent, marker history) is for a caller that acts on it."""
     proof=route.get("ancestor_plan_refresh")
     if proof is None:
         return None,None
@@ -619,7 +622,7 @@ def _ancestor_refresh_source(route):
     source=next((row for row in lineage[1:] if row["route_id"]==proof.get("source_route_id")),None)
     if source is None:
         raise ValueError("ancestor-revision-source-route-mismatch")
-    if _verified_ancestor_plan_refresh(source,expected=proof) is None:
+    if reprove and _verified_ancestor_plan_refresh(source,expected=proof) is None:
         raise ValueError("ancestor-revision-refresh-absent")
     return proof,source
 
@@ -628,9 +631,11 @@ def verified_ancestor_plan_refresh(route):
     return _ancestor_refresh_source(route)[0]
 
 def ancestor_refresh_review_ids(route):
-    """The plan reviews a refreshed continuation reopens on the corrected plan, derived from the
-    proved source route by the one boundary helper (empty when the route carries no refresh)."""
-    _proof,source=_ancestor_refresh_source(route)
+    """The plan reviews a refreshed continuation reopens on the corrected plan, by the one boundary
+    helper on the hash-verified source route (empty when the route carries no refresh). This only
+    names the boundary: whoever sets an input or admits a review on it proves the refresh with
+    `verified_ancestor_plan_refresh` first, so the owner and history checks run once per action."""
+    _proof,source=_ancestor_refresh_source(route,reprove=False)
     if source is None:
         return []
     boundary=_ancestor_refresh_boundary(source)

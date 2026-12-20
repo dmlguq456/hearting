@@ -5868,6 +5868,9 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
     "version","source_route_id","ancestor_route_id","ancestor_route_hash","node_id",
     "old_marker_digest","current_marker_digest","current_evidence","terminal_attempt_id",
     "revision_author_attempt_id"})
+   self.assertEqual((proof["version"],proof["node_id"]),(1,"plan"))
+   self.assertEqual((proof["source_route_id"],proof["ancestor_route_id"],proof["ancestor_route_hash"]),
+     (prior["route_id"],source["route_id"],source["route_hash"]))
    self.assertEqual(proof["revision_author_attempt_id"],"att-fixture-owner")
    self.assertEqual(successor["ancestor_revision_digest"],R._sha256_record(proof))
    self.assertEqual(R.verified_ancestor_plan_refresh(successor),proof)
