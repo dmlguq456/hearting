@@ -1112,7 +1112,7 @@ def main(argv: list[str]) -> int:
         args.artifact_root = resolve_artifact_root(args.worktree)
         args.runtime_dir = WRAPPER_COMMON.prepare_runtime_root(
             args.artifact_root, repository_kind=args.repository_kind, source_root=args.worktree)
-        args.raw_data_dir = WRAPPER_COMMON.prepare_raw_data_root(
+        args.raw_data_dir, args.raw_data_source = WRAPPER_COMMON.prepare_raw_data_root_with_source(
             args.artifact_root, args.runtime_dir, source_root=args.worktree)
         args.report_bundle_root = resolve_report_bundle_root(args.route_file, args.route_node)
         args.opencode_config_content = scoped_external_directory_config(

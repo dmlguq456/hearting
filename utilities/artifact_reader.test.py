@@ -251,6 +251,24 @@ class HoldTests(unittest.TestCase):
             self.assertEqual(actual, params, name)
             self.assertEqual(str(sig.return_annotation), ret, name)
 
+    def test_audit_delegates_to_the_raw_audit_with_explicit_roots_only(self):
+        import contextlib
+        import io
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Proj" / ".claude_reports"
+            (root / "ckpt").mkdir(parents=True)
+            (root / "ckpt" / "m.pt").write_bytes(b"w" * 64)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = reader.main(["audit", "scan", "--root", str(root), "--raw-out", str(Path(tmp) / "raw"),
+                                    "--report-out", str(Path(tmp) / "report"), "--large-file-bytes", "10"])
+            self.assertEqual(code, 0)
+            totals = json.loads(out.getvalue().strip().splitlines()[-1])
+            self.assertEqual((totals["files"], totals["bytes"]), (1, 64))
+            self.assertTrue((Path(tmp) / "report" / "scan-summary.json").is_file())
+            self.assertEqual(sorted(os.listdir(root)), ["ckpt"])   # the audited root was not touched
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ import artifact_cycle_titles as CT
 import artifact_checkpoint_trigger as T
 import artifact_manifest as m
 import artifact_producer as P
+import artifact_raw_audit as RA
 from split_module_fixture import patch_split
 
 spec = importlib.util.spec_from_file_location(
@@ -166,6 +167,40 @@ class InterimManifestTest(CheckpointTestBase):
         self.assertEqual(result["status"], "emitted", result)
         self.assertEqual(report.read_bytes(), b"report")
         self.assertTrue(P.open_manifest_path(self.root, self.cycle_id).exists())
+
+    def test_checkpoint_counts_raw_candidates_before_filters_and_reports_them(self):
+        cycle = Path(self.result["cycle_dir"])
+        self.write_output(self.result, "data/big.npy", b"n" * 100)        # dropped as binary
+        self.write_output(self.result, "data/a.wav", b"w" * 40)            # dropped as oversize
+        self.write_output(self.result, "reports/summary.md", b"report")
+        self.write_output(self.result, "logs/run.jsonl", b"{}\n")          # only counts inside groups
+        scan = P._checkpoint_scan(cycle, {}, P.CheckpointLimits(max_file_bytes=32))
+        self.assertEqual(scan["raw_data"], {"files": 2, "bytes": 140, "largest_rel": "artifacts/data/big.npy",
+                                            "largest_bytes": 100})
+        self.assertEqual(scan["excluded"]["binary"], 1)
+        self.assertEqual(scan["excluded"]["oversize"], 1)
+        result = P.checkpoint(self.root, cycle_id=self.cycle_id,
+                              limits=P.CheckpointLimits(max_file_bytes=32))
+        self.assertEqual(result["raw_data"], {"files": 2, "bytes": 140, "largest_rel": "artifacts/data/big.npy"})
+        self.assertNotIn("raw_data_warning", result)
+        small = RA.Thresholds(large_file_bytes=10 ** 9, group_files=2, group_bytes=10 ** 9)
+        with mock.patch.object(RA.Thresholds, "defaults", classmethod(lambda cls: small)):
+            warned = P.checkpoint(self.root, cycle_id=self.cycle_id,
+                                  limits=P.CheckpointLimits(max_file_bytes=32), trigger="explicit")
+        self.assertIn("2 files, 140 bytes", warned["raw_data_warning"])
+        self.assertIn("raw_data_dir", warned["raw_data_warning"])
+
+    def test_raw_data_counts_survive_an_early_limit_skip(self):
+        cycle = Path(self.result["cycle_dir"])
+        for index in range(4):
+            self.write_output(self.result, f"data/u{index}.wav", b"w" * 10)
+        scan = P._checkpoint_scan(cycle, {}, P.CheckpointLimits(max_files=1))
+        self.assertEqual(scan["skip"], "file-count-limit")
+        self.assertEqual(scan["raw_data"]["files"], 2)      # counted up to the file that tripped the limit
+        self.assertEqual(scan["raw_data"]["bytes"], 20)
+        result = P.checkpoint(self.root, cycle_id=self.cycle_id, limits=P.CheckpointLimits(max_files=1))
+        self.assertEqual(result["status"], "skipped", result)
+        self.assertEqual(result["raw_data"]["files"], 2)
 
     def test_checkpoint_prunes_each_marked_payload_tree_before_limits(self):
         cycle = Path(self.result["cycle_dir"])

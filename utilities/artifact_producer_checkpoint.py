@@ -17,6 +17,7 @@ import artifact_payload
 import artifact_cycle_titles
 import artifact_identity
 import artifact_manifest
+import artifact_raw_audit
 
 from artifact_producer_store import (
     _canonical, _digest, _ensure_dir, _json_bytes, _read_json, _rfc3339, _write_atomic,
@@ -53,8 +54,9 @@ def _checkpoint_scan(directory: Path, previous: Mapping[str, Any], limits: Check
     the refreshed digest cache, exclusion counts and the newest file mtime, or a
     `skip` reason as soon as a limit is exceeded (the walk stops there)."""
     artifacts = directory / "artifacts"
+    raw = {"files": 0, "bytes": 0, "largest_rel": None, "largest_bytes": 0}
     if not artifacts.is_dir() or artifacts.is_symlink():
-        return {"skip": "artifacts-dir-missing"}
+        return {"skip": "artifacts-dir-missing", "raw_data": raw}
     excluded = {"hidden": 0, "binary": 0, "oversize": 0, "non-regular": 0,
                 "invalid-locator": 0, "self-excluded": 0}
     excluded_roots: List[str] = []
@@ -108,6 +110,14 @@ def _checkpoint_scan(directory: Path, previous: Mapping[str, Any], limits: Check
                     excluded["non-regular"] += 1
                     continue
                 newest = max(newest, info.st_mtime)
+                # Counted before any filter or limit: raw output never shows up
+                # elsewhere because weights and arrays are filtered out below.
+                raw_kind = artifact_raw_audit.classify(rel, info.st_size)
+                if artifact_raw_audit.is_candidate_kind(raw_kind) and raw_kind != "jsonl":
+                    raw["files"] += 1
+                    raw["bytes"] += info.st_size
+                    if info.st_size > raw["largest_bytes"]:
+                        raw["largest_bytes"], raw["largest_rel"] = info.st_size, rel
                 if name.startswith("."):
                     excluded["hidden"] += 1
                     continue
@@ -126,13 +136,13 @@ def _checkpoint_scan(directory: Path, previous: Mapping[str, Any], limits: Check
                     continue
                 visited += 1
                 if visited > limits.max_walk_entries:
-                    return {"skip": "walk-limit", "visited": visited}
+                    return {"skip": "walk-limit", "visited": visited, "raw_data": raw}
                 candidates.append((rel, path, info))
                 total += info.st_size
                 if len(candidates) > limits.max_files:
-                    return {"skip": "file-count-limit", "files": len(candidates)}
+                    return {"skip": "file-count-limit", "files": len(candidates), "raw_data": raw}
                 if total > limits.max_total_bytes:
-                    return {"skip": "byte-size-limit", "bytes": total}
+                    return {"skip": "byte-size-limit", "bytes": total, "raw_data": raw}
     facts: List[Tuple[str, str, int]] = []
     stats: Dict[str, List[Any]] = {}
     for rel, path, info in sorted(candidates):
@@ -150,8 +160,19 @@ def _checkpoint_scan(directory: Path, previous: Mapping[str, Any], limits: Check
         facts.append((rel, digest, size))
         stats[rel] = [size, info.st_mtime_ns, digest]
     return {"facts": facts, "stats": stats, "excluded": excluded,
-            "excluded_roots": excluded_roots, "newest_mtime": newest,
+            "excluded_roots": excluded_roots, "newest_mtime": newest, "raw_data": raw,
             "total_bytes": sum(size for _rel, _digest_value, size in facts)}
+
+
+def _raw_data_field(scan: Mapping[str, Any]) -> Dict[str, Any]:
+    raw = scan.get("raw_data") or {}
+    return {"files": raw.get("files", 0), "bytes": raw.get("bytes", 0), "largest_rel": raw.get("largest_rel")}
+
+
+def _raw_data_warning(scan: Mapping[str, Any]) -> Optional[str]:
+    raw = scan.get("raw_data") or {}
+    return artifact_raw_audit.warning_line(raw.get("files", 0), raw.get("bytes", 0), raw.get("largest_rel"),
+                                           raw.get("largest_bytes", 0))
 
 
 def _checkpoint_target(root: Path, cycle_id: Optional[str], route_file: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -347,12 +368,20 @@ def _checkpoint_commit(
         return result
 
     if scan.get("skip"):
-        detail = {key: value for key, value in scan.items() if key != "skip"}
-        return settle("skipped", scan["skip"], limit_detail=detail)
+        detail = {key: value for key, value in scan.items() if key not in ("skip", "raw_data")}
+        extra = {"raw_data": _raw_data_field(scan)}
+        raw_warning = _raw_data_warning(scan)
+        if raw_warning:
+            extra["raw_data_warning"] = raw_warning
+        return settle("skipped", scan["skip"], limit_detail=detail, **extra)
     facts = scan["facts"]
     common = {"stats": scan["stats"], "excluded": scan["excluded"],
               "excluded_roots": scan.get("excluded_roots", []),
-              "artifact_count": len(facts), "total_bytes": scan["total_bytes"]}
+              "artifact_count": len(facts), "total_bytes": scan["total_bytes"],
+              "raw_data": _raw_data_field(scan)}
+    raw_warning = _raw_data_warning(scan)
+    if raw_warning:
+        common["raw_data_warning"] = raw_warning
     if not had_interim and not facts:
         return settle("skipped", "no-output", scanned=False, **common)
     if (trigger != "explicit" and not had_interim and scan["newest_mtime"]

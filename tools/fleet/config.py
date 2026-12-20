@@ -30,6 +30,62 @@ def _read():
     return language.strip()
 
 
+_SYNC_JOB_NAME = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+
+
+def sync_status_setting():
+    """The optional sync-status location and scheduled jobs, read on their own.
+
+    It reads ``fleet.json`` directly, not through ``_read()`` or ``config_path()``, so a bad
+    ``title_language`` never hides a good sync setting and a bad sync key never changes
+    ``title_language()``. Every failure becomes ``invalid``; nothing is raised.
+    Returns ``{"state": "unconfigured"}``, ``{"state": "invalid", "reason": ...}`` or
+    ``{"state": "configured", "dir": str, "jobs": {name: {"interval_seconds": int|None,
+    "scheduled": bool}}}``. ``FLEET_SYNC_STATUS_DIR`` wins over ``sync_status_dir``.
+    """
+    try:
+        root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
+        if not root.is_absolute():
+            return {"state": "invalid", "reason": "XDG_CONFIG_HOME must be absolute"}
+        path = root / "hearting" / "fleet.json"
+        value = {}
+        if path.is_symlink():
+            return {"state": "invalid", "reason": "Fleet config must be a regular file"}
+        if path.is_file():
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                value = None
+            if not isinstance(value, dict):
+                return {"state": "invalid", "reason": "Fleet config must contain a JSON object"}
+        directory = (os.environ.get("FLEET_SYNC_STATUS_DIR") or "").strip() or value.get("sync_status_dir")
+        if directory is None:
+            return {"state": "unconfigured"}
+        if (not isinstance(directory, str) or not directory.strip()
+                or not os.path.isabs(directory.strip())):
+            return {"state": "invalid", "reason": "sync_status_dir must be an absolute path"}
+        declared = value.get("sync_status_jobs", {})
+        if not isinstance(declared, dict) or len(declared) > 32:
+            return {"state": "invalid", "reason": "sync_status_jobs must be an object of at most 32 jobs"}
+        jobs = {}
+        for name, entry in declared.items():
+            if (not isinstance(name, str) or not name or len(name) > 64
+                    or not all(ch in _SYNC_JOB_NAME for ch in name) or name.startswith(".")
+                    or not isinstance(entry, dict)):
+                return {"state": "invalid", "reason": "sync_status_jobs has a bad job entry"}
+            interval = entry.get("interval_seconds")
+            scheduled = entry.get("scheduled", True)
+            if interval is not None and (not isinstance(interval, int) or isinstance(interval, bool)
+                                         or interval <= 0):
+                return {"state": "invalid", "reason": "interval_seconds must be a positive integer"}
+            if not isinstance(scheduled, bool):
+                return {"state": "invalid", "reason": "scheduled must be true or false"}
+            jobs[name] = {"interval_seconds": interval, "scheduled": scheduled}
+        return {"state": "configured", "dir": directory.strip(), "jobs": jobs}
+    except Exception as exc:  # noqa: BLE001 -- a bad sync setting never reaches the screen as an error
+        return {"state": "invalid", "reason": type(exc).__name__}
+
+
 def title_language():
     try:
         return _read()

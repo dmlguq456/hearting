@@ -4170,6 +4170,102 @@
    "en": "updated: could not read the time",
    "ko": "갱신: 시각을 읽지 못함"
   },
+  "fleet.sync.config_invalid": {
+   "en": "⚠ sync status setting is invalid",
+   "ko": "⚠ 동기화 상태 설정이 올바르지 않습니다"
+  },
+  "fleet.sync.count_mismatch": {
+   "en": "set to unscheduled but running {count}",
+   "ko": "예약 해제로 설정됐으나 실행 중 {count}"
+  },
+  "fleet.sync.count_ok": {
+   "en": "ok {count}",
+   "ko": "정상 {count}"
+  },
+  "fleet.sync.count_paused": {
+   "en": "paused {count}",
+   "ko": "중지 {count}"
+  },
+  "fleet.sync.count_read_failed": {
+   "en": "status unread",
+   "ko": "상태 읽기 실패"
+  },
+  "fleet.sync.count_running": {
+   "en": "running {count}",
+   "ko": "실행 중 {count}"
+  },
+  "fleet.sync.count_truncated": {
+   "en": "{count} jobs not shown",
+   "ko": "작업 {count}개 생략"
+  },
+  "fleet.sync.count_unobserved": {
+   "en": "unobserved {count}",
+   "ko": "미관측 {count}"
+  },
+  "fleet.sync.count_warn": {
+   "en": "warning {count}",
+   "ko": "경고 {count}"
+  },
+  "fleet.sync.job_failed": {
+   "en": "sync {job} failed",
+   "ko": "동기화 {job} 실패"
+  },
+  "fleet.sync.job_gap": {
+   "en": "sync {job} overdue",
+   "ko": "동기화 {job} 예정 시각 지남"
+  },
+  "fleet.sync.job_remote_left": {
+   "en": "sync {job} remote alert file left",
+   "ko": "동기화 {job} 원격 경고 파일이 남음"
+  },
+  "fleet.sync.job_stalled": {
+   "en": "sync {job} stalled",
+   "ko": "동기화 {job} 정체"
+  },
+  "fleet.sync.job_time_budget": {
+   "en": "sync {job} status not read in time",
+   "ko": "동기화 {job} 상태를 제때 읽지 못함"
+  },
+  "fleet.sync.job_unobserved": {
+   "en": "sync {job} unobserved",
+   "ko": "동기화 {job} 미관측"
+  },
+  "fleet.sync.job_unreadable": {
+   "en": "sync {job} status file unreadable",
+   "ko": "동기화 {job} 상태 파일 읽기 실패"
+  },
+  "fleet.sync.label": {
+   "en": "sync",
+   "ko": "동기화"
+  },
+  "fleet.sync.never_observed": {
+   "en": "never observed",
+   "ko": "마지막 관측 없음"
+  },
+  "fleet.sync.observed": {
+   "en": "last seen {when}",
+   "ko": "마지막 관측 {when}"
+  },
+  "fleet.sync.publish_clear_failed": {
+   "en": "alert clear failed",
+   "ko": "경고 해제 실패"
+  },
+  "fleet.sync.publish_failed": {
+   "en": "alert publish failed",
+   "ko": "경고 게시 실패"
+  },
+  "fleet.sync.publish_pending": {
+   "en": "alert publish pending",
+   "ko": "경고 게시 대기"
+  },
+  "fleet.sync.read_failed": {
+   "en": "⚠ sync status read failed · {seen}",
+   "ko": "⚠ 동기화 상태 읽기 실패 · {seen}"
+  },
+  "fleet.sync.started": {
+   "en": "started {when}",
+   "ko": "시작 {when}"
+  },
   "fleet.work_basis.changed": {
    "en": "changes",
    "ko": "교정"

@@ -703,6 +703,11 @@ provenance in artifacts; records point to raw files with path, SHA256 and byte
 size. Use job-scoped cache variables when isolation is needed. Dataset
 bulk copies should generally be referenced by path and hash, without automatic
 classification or copying.
+`utilities/artifact_reader.py audit` (`scan`, `hash`, `move-list`, `remote-measure`,
+`remote-compare`, `inventory`) reads artifact folders without changing them and lists what could move
+to `raw_data_dir`; checkpoint and seal results carry `raw_data` or `raw_data_warning`
+when raw output piles up in a cycle. When the raw data root falls back to the runtime
+location, the runtime guidance line and the launch receipt name that fallback and its reason.
 
 ### §5.2. Tier Definitions
 
