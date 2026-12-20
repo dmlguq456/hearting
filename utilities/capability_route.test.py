@@ -5544,11 +5544,10 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
  _complete_prefix=TestContinuation._complete_prefix
  _write_attempt_row=TestContinuation._write_attempt_row
  _is_fixture_registry=staticmethod(TestContinuation._is_fixture_registry)
- def _terminal_owner(self, route, cycle_dir):
-  attempt="att-fixture-owner"
-  report=Path(cycle_dir)/"artifacts"/"plans"/"owner-blocked.md"
+ def _terminal_owner(self, route, cycle_dir, *, attempt="att-fixture-owner", status="done"):
+  report=Path(cycle_dir)/"artifacts"/"plans"/f"owner-blocked-{attempt}.md"
   report.write_text("# Blocked\n",encoding="utf-8")
-  log=Path(self._tmp_home.name)/"owner.jsonl"
+  log=Path(self._tmp_home.name)/("owner.jsonl" if attempt=="att-fixture-owner" else f"{attempt}.jsonl")
   log.write_text("\n".join(json.dumps(row) for row in (
    {"type":"turn.started"},
    {"type":"item.completed","item":{"type":"agent_message",
@@ -5566,10 +5565,11 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
    "log_file":str(log),
   }
   with self._jobs.open("a",encoding="utf-8") as handle:
-   handle.write("\t".join(["2026-09-28T00:00:00Z","done",str(R.ROOT),
+   handle.write("\t".join(["2026-09-28T00:00:00Z",status,str(R.ROOT),
       str(R.ROOT),"fixture-owner",",".join(f"{key}={value}" for key,value in metadata.items())])+"\n")
   return attempt
- def _revised_fixture(self, root, *, revision_author=None):
+ def _revised_fixture(self, root, *, revision_author=None, intensity="standard",
+                      extra_owners=(), revision_author_index=None):
   import artifact_producer as AP
   previous_root=os.environ.get("AGENT_ARTIFACT_ROOT")
   os.environ["AGENT_ARTIFACT_ROOT"]=str(root)
@@ -5580,7 +5580,7 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
         "drift_verdict":"within-spec","workflow_mode":"tracked",
         "artifact_guard":{"satisfied":True,"source":"conductor-prechecked"}}
   source=R.compile_route(
-   "autopilot-code","dev","standard",R.ROOT,root,predicates=[],
+   "autopilot-code","dev",intensity,R.ROOT,root,predicates=[],
    signals=["shared-contract"],transport="headless",tracking="tracked",
    tracked_gate_evidence=gate,dispatch_evidence=self._dispatch(),
    campaign_key="revised-ancestor-fixture",
@@ -5603,7 +5603,10 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
   self.assertIsNone(prior.get("first_runnable_blocker"),prior.get("first_runnable_blocker"))
   R.publish_continuation_route(prior,source,R.canonical_route_path(root,prior["route_id"]))
   AP.bind_cycle_route(root,begun["cycle_id"],prior)
-  owner=self._terminal_owner(prior,begun["cycle_dir"])
+  owners=[self._terminal_owner(prior,begun["cycle_dir"])]
+  for name,status in extra_owners:
+   owners.append(self._terminal_owner(prior,begun["cycle_dir"],attempt=name,status=status))
+  owner=owners[revision_author_index or 0]
   evidence.write_text("revised plan after owner correction\n",encoding="utf-8")
   R.publish_revision_locked(source,"plan",evidence,basis="owner-correction",
      reason="correct the plan",author_attempt_id=revision_author or owner,jobs=self._jobs)
@@ -5761,6 +5764,128 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
    forged["route_id"]="rt-"+forged["route_hash"].split(":",1)[1][:16]
    with self.assertRaisesRegex(ValueError,"ancestor-revision-refresh-drift"):
     R.review_lineage_routes(forged,"plan-check")
+
+ def _assert_every_plan_review_reads_the_revised_plan(self, root, source, prior, evidence, review_ids):
+  """One shape check shared by the strong and several-owner cases: the successor reopens
+  every plan review on the same new plan, through the one boundary helper."""
+  import review_input
+  dn_spec=importlib.util.spec_from_file_location("revised_ancestor_dispatch_node_many",P.with_name("dispatch-node.py"))
+  DN=importlib.util.module_from_spec(dn_spec); dn_spec.loader.exec_module(DN)
+  with patch_split(review_input,"_route_module",return_value=R):
+   successor=R.build_continuation_route(
+    prior,resume_from_node="plan-check",requested_boundary="plan-check",
+    reason="review revised plan",artifact_root=root,
+   )
+   self.assertIn("ancestor_plan_refresh",successor,
+                 [row["node_id"] for row in prior["reused_nodes"]])
+   self.assertIsNone(successor["first_runnable_blocker"])
+   proof=successor["ancestor_plan_refresh"]
+   self.assertEqual(proof["current_evidence"]["sha256"],R.evidence_digest(evidence))
+   self.assertEqual(proof["node_id"],"plan")
+   self.assertEqual(successor["ancestor_revision_digest"],R._sha256_record(proof))
+   self.assertEqual([n["id"] for n in successor["nodes"]][:len(review_ids)],review_ids)
+   for node_id in review_ids:
+    node=next(n for n in successor["nodes"] if n["id"]==node_id)
+    self.assertEqual([route["route_id"] for route in R.review_lineage_routes(successor,node_id)],
+                     [successor["route_id"],prior["route_id"],source["route_id"]],node_id)
+    dependencies={row["node_id"]:row["marker_digest"] for row in node["reused_dependencies"]}
+    self.assertEqual(dependencies["plan"],proof["current_marker_digest"],node_id)
+    resolved=review_input.resolve_input(successor,node,self._jobs)
+    self.assertEqual(resolved["sha256"],proof["current_evidence"]["sha256"],node_id)
+    admission=DN.admit_round(successor,node,self._jobs,record_auto_revisions=False)
+    self.assertEqual(admission.budget.state,"admit",node_id)
+    self.assertEqual(admission.reviewed_input["sha256"],proof["current_evidence"]["sha256"],node_id)
+  for node_id in review_ids:
+   before={row["node_id"]:row["marker_digest"]
+           for row in next(n for n in prior["nodes"] if n["id"]==node_id)["reused_dependencies"]}
+   after={row["node_id"]:row["marker_digest"]
+          for row in next(n for n in successor["nodes"] if n["id"]==node_id)["reused_dependencies"]}
+   self.assertEqual(set(before),set(after),node_id)
+   for dependency in before:
+    if dependency=="plan":
+     self.assertNotEqual(before[dependency],after[dependency],node_id)
+    else:
+     self.assertEqual(before[dependency],after[dependency],
+                      f"{node_id}: the uncorrected {dependency} stays the row the review read")
+  return successor,proof
+
+ def test_a_strong_shape_with_two_plans_and_two_reviews_reopens_both_on_the_corrected_plan(self):
+  # 12월 17일 모양: strong은 plan·plan-alternative를 재사용하고 plan-check·plan-check-alternative를 다시 연다.
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(root,intensity="strong")
+   self.assertEqual([row["node_id"] for row in prior["reused_nodes"]][-2:],["plan","plan-alternative"])
+   self._assert_every_plan_review_reads_the_revised_plan(
+    root,source,prior,evidence,["plan-check","plan-check-alternative"])
+
+ def _several_ended_owners(self, intensity, reviews, author_index):
+  # One fixture registry per test: a shared one would repeat the fixed owner attempt ids.
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(
+    root,intensity=intensity,extra_owners=(("att-fixture-owner-2","done"),),
+    revision_author_index=author_index)
+   _successor,proof=self._assert_every_plan_review_reads_the_revised_plan(
+    root,source,prior,evidence,reviews)
+   self.assertEqual(proof["revision_author_attempt_id"],
+                    ("att-fixture-owner","att-fixture-owner-2")[author_index])
+
+ def test_several_ended_owners_let_the_first_one_correct_a_strong_plan(self):
+  self._several_ended_owners("strong",["plan-check","plan-check-alternative"],0)
+
+ def test_several_ended_owners_let_the_recovering_one_correct_a_strong_plan(self):
+  self._several_ended_owners("strong",["plan-check","plan-check-alternative"],1)
+
+ def test_several_ended_owners_let_either_one_correct_a_standard_plan(self):
+  self._several_ended_owners("standard",["plan-check"],1)
+
+ def test_an_owner_attempt_that_is_still_running_refuses_the_correction(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   source,prior,_begun,_evidence=self._revised_fixture(
+    Path(tmp)/".agent_reports",intensity="strong",
+    extra_owners=(("att-fixture-owner-2","running"),))
+   with self.assertRaisesRegex(ValueError,"ancestor-revision-source-owner-not-terminal"):
+    R.build_continuation_route(prior,resume_from_node="plan-check",
+      requested_boundary="plan-check",reason="owner two lives",artifact_root=source["artifact_root"])
+
+ def test_an_author_that_is_no_owner_of_the_continuation_still_refuses_the_correction(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   source,prior,_begun,_evidence=self._revised_fixture(
+    Path(tmp)/".agent_reports",intensity="strong",revision_author="att-other",
+    extra_owners=(("att-fixture-owner-2","done"),))
+   with self.assertRaisesRegex(ValueError,"ancestor-revision-author-unverified"):
+    R.build_continuation_route(prior,resume_from_node="plan-check",
+      requested_boundary="plan-check",reason="wrong author",artifact_root=source["artifact_root"])
+
+ def test_a_standard_correction_with_one_owner_keeps_the_sealed_proof_shape(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(root)
+   successor=R.build_continuation_route(prior,resume_from_node="plan-check",
+     requested_boundary="plan-check",reason="review revised plan",artifact_root=root)
+   proof=successor["ancestor_plan_refresh"]
+   self.assertEqual(set(proof),{
+    "version","source_route_id","ancestor_route_id","ancestor_route_hash","node_id",
+    "old_marker_digest","current_marker_digest","current_evidence","terminal_attempt_id",
+    "revision_author_attempt_id"})
+   self.assertEqual(proof["revision_author_attempt_id"],"att-fixture-owner")
+   self.assertEqual(successor["ancestor_revision_digest"],R._sha256_record(proof))
+   self.assertEqual(R.verified_ancestor_plan_refresh(successor),proof)
+
+ def test_revising_a_node_a_continuation_only_reuses_points_at_its_original_route(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,evidence=self._revised_fixture(root)
+   with self.assertRaises(ValueError) as caught:
+    R.publish_revision_locked(prior,"plan",evidence,basis="owner-correction",
+      reason="again",author_attempt_id="att-fixture-owner",jobs=self._jobs)
+   message=str(caught.exception)
+   self.assertTrue(message.startswith("unknown route node: plan"),message)
+   self.assertIn(source["route_id"],message)
+   with self.assertRaises(ValueError) as unknown:
+    R.publish_revision_locked(prior,"no-such-node",evidence,basis="owner-correction",
+      reason="again",author_attempt_id="att-fixture-owner",jobs=self._jobs)
+   self.assertEqual(str(unknown.exception),"unknown route node: no-such-node")
 
 
 

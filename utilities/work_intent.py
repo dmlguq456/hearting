@@ -1428,40 +1428,62 @@ def _failure_kind(line, *, verified=False) -> str | None:
     return "failure"
 
 
-def _result_line(route, t, remaining=(), *, limits=(), follow_up=(), verified=()) -> str:
+def _plan_position(route):
+    """`(index, legs, later)` of the approved plan this route is a leg of; `(None, None, [])` when it
+    is no leg or the decision cannot be read. `later`: requested results the plan leaves out."""
+    plan = route.get("route_plan")
+    if not isinstance(plan, dict):
+        return None, None, []
+    try:
+        record = json.loads((Path(route["artifact_root"]) / plan["decision"]).read_text(encoding="utf-8"))
+        proposal = record["decision"]["proposal"]
+        legs, index = len(proposal["legs"]), int(plan["index"])
+        later = [item for item in proposal.get("later") or [] if isinstance(item, str)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None, []
+    return index, legs, later
+
+
+def _result_line(route, t, remaining=(), *, limits=(), follow_up=(), verified=(), items=None) -> str:
     """Name a failure only from the failed/skipped, unverified and remaining-work lines.
 
     Follow-ups never make a finished task read as failed. A line that cannot be told apart (a
     fixed past failure, a possible one), a limit or risk, and a failed check row or verification
-    line point at the report instead of asserting a failure or a clean close."""
+    line point at the report instead of asserting a failure or a clean close. `items` (the leg's
+    `done_when` states, `route_plan.leg_item_states`) turns an unmet item into a failure and an
+    unconfirmed one into "not confirmed"; neither reads as done. The plan's `later` results make
+    the last leg read as "done, with results left outside the plan"."""
     kinds = ({_failure_kind(item) for item in remaining}
              | {"check" for item in limits if _failure_kind(item)}
              | {_failure_kind(line, verified=True) for line in verified})
+    if items and items.get("unmet"):
+        kinds.add("failure")
+    unconfirmed = bool(items and items.get("unconfirmed"))
     has_failure = "failure" in kinds
     has_decision = any(word in str(item).casefold() for item in (*remaining, *limits, *follow_up)
                        if not _is_none_item(item) for word in _DECISION_WORDS)
     note = (t("completion.result_check") if "check" in kinds
             else t("completion.result_follow_up") if any(not _is_none_item(item) for item in follow_up)
             else "")
-    plan = route.get("route_plan")
-    if isinstance(plan, dict):
-        try:
-            record = json.loads((Path(route["artifact_root"]) / plan["decision"]).read_text(encoding="utf-8"))
-            legs = len(record["decision"]["proposal"]["legs"])
-            index = int(plan["index"])
-        except (OSError, ValueError, KeyError, TypeError):
-            legs = index = None
-        if legs is not None and index + 1 < legs:
-            result = t("completion.result_leg", index=index + 1, legs=legs)
-            if has_failure:
-                return result + " · " + t("completion.result_with_remaining")
-            if has_decision:
-                return result + " · " + t("completion.result_decision")
-            return result + " · " + note if note else result
+    index, legs, later = _plan_position(route)
+    if legs is not None and index + 1 < legs:
+        result = t("completion.result_leg", index=index + 1, legs=legs)
+        if has_failure:
+            return result + " · " + t("completion.result_with_remaining")
+        if has_decision:
+            return result + " · " + t("completion.result_decision")
+        if unconfirmed:
+            return result + " · " + t("completion.result_unconfirmed")
+        return result + " · " + note if note else result
     if has_failure:
         return t("completion.result_with_remaining")
     if has_decision:
         return t("completion.result_decision")
+    if unconfirmed:
+        return t("completion.result_unconfirmed")
+    if legs is not None and later:
+        outside = t("completion.result_outside_plan", count=len(later))
+        return outside + " — " + note if note else outside
     if "check" in kinds:
         return t("completion.result_done") + " — " + note
     return t("completion.result_done") + " · " + note if note else t("completion.result_done")
@@ -1530,7 +1552,7 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None, same_model=None) -> str:
+                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1546,6 +1568,9 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `same_model` (`[(node, model, status)]`) names each review leg that judged with its producer's
     model and says only what was done: no other usable model was found, the person's tier was kept,
     or (without that search) it simply ran on the same model.
+    `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
+    an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
+    the request's own `done` sentence is shown under the intent when the summary has room for it.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1570,7 +1595,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     code_report = route.get("capability") == "autopilot-code" or Path(str(primary or "")).name == "final_report.md"
     sections = report_sections(text, numbered=code_report)
     result = _result_line(route, t, sections.get("remaining") or [], limits=sections.get("limits") or [],
-                          follow_up=sections.get("follow_up") or [], verified=sections.get("verified") or [])
+                          follow_up=sections.get("follow_up") or [], verified=sections.get("verified") or [],
+                          items=leg_items)
     if assessment == "FAIL":
         findings = t("completion.result_audit_findings")
         result = findings if result == t("completion.result_done") else result + " · " + findings
@@ -1587,16 +1613,19 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     if cost is not None:
         lines.append(cost_line(cost, t))
     degraded = _review_degraded(route_file)
+    runtime_rest = _runtime_remaining(route, t, leg_items)
     if sections:
         if sections.get("changed"):
             lines.append(t("completion.changed", items=_joined(sections["changed"])))
         checks = _verified_summary(sections.get("verified") or [], t)
         lines.append(t("completion.checks", items=checks))
-        rest = [line for field in ("remaining", "limits", "follow_up") for line in sections.get(field) or []
-                if not is_publication_line(line)]
+        rest = runtime_rest + [line for field in ("remaining", "limits", "follow_up") for line in sections.get(field) or []
+                               if not is_publication_line(line) and not (runtime_rest and _is_none_item(line))]
         lines.append(t("completion.remaining", items=_joined(rest, MAX_REMAINING_CHARS) or t("completion.no_remaining")))
     else:
         lines.append(t("completion.unreadable"))
+        if runtime_rest:
+            lines.append(t("completion.remaining", items=_joined(runtime_rest, MAX_REMAINING_CHARS)))
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
     if same_model:
@@ -1621,7 +1650,23 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     if tier_line:
         lines.insert(tier_at, tier_line)
         rendered = "\n".join(line for line in lines if line.strip())
+    asked_done = t("completion.intent_done", done=_line(intent["done"], 100)) if intent.get("done") else ""
+    if asked_done and len(asked_done) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
+        lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
+        rendered = "\n".join(line for line in lines if line.strip())
     return rendered[:MAX_SUMMARY_CHARS].rstrip() + "\n" + _results_tables(text)
+
+
+def _runtime_remaining(route, t, leg_items) -> list:
+    """What the runtime itself knows is not done, ahead of the report's own lines: each unmet or
+    unconfirmed `done_when` item of the leg (`id` and its sentence), then the plan's `later` results."""
+    rows = []
+    items = leg_items if isinstance(leg_items, dict) else {}
+    texts = items.get("texts") or {}
+    for key, field in (("unmet", "completion.item_unmet"), ("unconfirmed", "completion.item_unconfirmed")):
+        rows += [t(field, id=item, text=_line(texts.get(item) or "", 60)) for item in items.get(key) or []]
+    rows += [t("completion.outside_plan_item", item=_line(item, 60)) for item in _plan_position(route)[2]]
+    return rows
 
 
 def _tier_note_line(tier_notes, t, room) -> str:

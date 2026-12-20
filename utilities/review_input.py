@@ -29,6 +29,15 @@ def is_review_node(node):
     return is_plan_review_node(node) or is_spec_review_node(node)
 
 
+def _refreshed_review(route, node):
+    """True when the node is one of the plan reviews a corrected ancestor plan reopens
+    (the one boundary helper decides which); an unprovable refresh is left to the caller."""
+    try:
+        return node.get("id") in _route_module().ancestor_refresh_review_ids(route)
+    except (OSError, ValueError, KeyError, TypeError, DC.DispatchContractError):
+        return node.get("id") == "plan-check"
+
+
 def is_plan_review_node(node):
     return (isinstance(node, dict) and node.get("kind") == "review-worker"
             and (node.get("unit") == "qa/plan-review"
@@ -144,7 +153,8 @@ def resolve_input(route, node, jobs, reviewed_evidence=None, *, retry_of=None):
             original = {**original, **explicit}
         return {k: original[k] for k in ("path", "sha256", "producer") if k in original}
     if not has_plan_producer(route, node):
-        if route.get("ancestor_plan_refresh") is not None and node.get("id")=="plan-check":
+        if (route.get("ancestor_plan_refresh") is not None and is_plan_review_node(node)
+                and _refreshed_review(route, node)):
             try:
                 module = _route_module()
                 proof = module.verified_ancestor_plan_refresh(route)

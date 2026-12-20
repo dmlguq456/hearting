@@ -279,6 +279,11 @@ def revalidate_partial_peers(
     try:
         for sealed in realized:
             node_id = str(sealed["node_id"])
+            if ROUTE_MODULE._reused_pass_superseded(route, node_id):
+                # The sealed peer PASS was superseded after the seal: it no longer covers
+                # the current input, which is a peer proof that drifted.
+                raise BatchError(
+                    "partial-continuation-peer-proof-drift", f"node={node_id}")
             current, _last_turn = ROUTE_MODULE._continuation_reused_evidence(
                 route, by_id[node_id]
             )
@@ -734,6 +739,14 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
                 gap_leg_id=str(member["route_node"]))
         except ValueError as exc:
             detail = str(exc)
+            if (detail.startswith("partial-continuation-peer-superseded")
+                    or detail.endswith(":review-input-content-changed")):
+                # A peer PASS that is no longer current (a revision superseded it, or the
+                # reviewed input changed after it) is finished, so waiting for the same
+                # command never settles it. This group is not a partial-continuation source:
+                # the ordinary round path opens its legs on the current input and answers
+                # an unrecorded change with its existing revise refusal.
+                continue
             if ("continuation-source-node-unverified" in detail
                     or "continuation-source-verdict-not-pass" in detail):
                 error = BatchError("partial-continuation-peer-unsettled", detail[:512])

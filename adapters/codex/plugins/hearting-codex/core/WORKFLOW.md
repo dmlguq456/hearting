@@ -548,7 +548,7 @@ earlier version drew), which starts at `standard`.
 The selected option's frame mark identifies that brief throughout start and replay.
 Graph compatibility alone does not establish identity: automatic agreement and
 single-option presentation also require the same completion, verification,
-handover, parallel, extra-stage, execution-scope and preparation boundaries.
+handover, parallel, extra-stage, left-for-later, execution-scope and preparation boundaries.
 An unmarked legacy choice with ambiguous different boundaries is not verified.
 After the answers, the same `start` records the decision, compiles and starts the first leg only
 (`--route-plan <record>#0`, `--parent-cycle <frame cycle>`), and closes the frame
@@ -596,7 +596,9 @@ The owner may use `parallel` to assign workers or permitted sub-sessions; these
 notes are owner guidance, not route nodes or parallel groups, and a slice without
 a result is unfinished. A `qa/*` stage records
 each item beside its artifact as `<artifact>.items.json` (`leg_items_v1`, read by
-`route_plan.read_leg_items`). A leg may name its existing worktree with optional
+`route_plan.read_leg_items`). A proposal's optional `later` names requested results its
+legs leave out: the route question and every leg's plan show them, no leg starts them,
+and the last leg's summary names them as remaining. A leg may name its existing worktree with optional
 `cwd`; validation, first launch, later legs and the printed compose command use
 that folder and check dispatch there. Relative paths are based on the frame's
 original cwd. Omission keeps the existing worktree preparation and inheritance;
@@ -1257,6 +1259,7 @@ A continuation or recovery notice resumes that same original task; its receipt
 adds context but does not replace, narrow, or discharge the user's requested
 content, evidence, or output format.
 Writing a report file does not by itself complete the user-facing report.
+Compare the request's Done with the evidence: a result without it — a plan's `later` item, an unmet or unconfirmed `done_when` item, a leg or PR that delivered part of it — is remaining, not the whole request done. A printed plan (`--explain`), a composed route or a registered request is not a start.
 
 **Runtime completion summary.** When the runtime seals a registered owner's
 completion it also writes `completion-summary.md`, once, beside the owner
@@ -1268,7 +1271,7 @@ counted as `unknown`, and one whose started turn or step left no count makes
 the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
-unverified or remains, nodes closed without an independent review, and the
+unverified or remains (led by the requested Done when it fits, the plan's `later` results and unmet or unconfirmed `done_when` items read from the items files, where an item the file leaves out or marks `unknown` is unconfirmed), nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay

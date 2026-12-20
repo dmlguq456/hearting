@@ -484,7 +484,7 @@ def _plan_fields(raw, index, notes):
         else:
             bad("extra_stages")
     return fields
-_DOCUMENT_FIELDS = frozenset({"summary", "legs", "entry_approvals", "execution_scope"})
+_DOCUMENT_FIELDS = frozenset({"summary", "legs", "entry_approvals", "execution_scope", "later"})
 
 
 def _normal_leg(raw, index, notes=None):
@@ -653,9 +653,27 @@ def parse_proposal_with_notes(text: str) -> tuple:
     if not isinstance(approvals, list) or len(approvals) > MAX_APPROVALS:
         raise ProposalError("schema-invalid:entry_approvals")
     rows = _approval_rows(approvals, len(legs))[0]
-    return ({"summary": _text(body.get("summary"), name="summary", required=True),
-             "legs": [_normal_leg(raw, index, notes) for index, raw in enumerate(legs)],
-             "entry_approvals": rows, "execution_scope": scope}, source, notes)
+    proposal = {"summary": _text(body.get("summary"), name="summary", required=True),
+                "legs": [_normal_leg(raw, index, notes) for index, raw in enumerate(legs)],
+                "entry_approvals": rows, "execution_scope": scope}
+    later = _later_results(body, notes)
+    if later:
+        proposal["later"] = later
+    return proposal, source, notes
+
+
+def _later_results(body, notes) -> list:
+    """The proposal's optional `later`: requested results no leg delivers, 1-8 lines of up to 200
+    characters. A malformed one is left out and named in `notes`; none of it is ever started."""
+    if "later" not in body:
+        return []
+    values = body["later"] if isinstance(body["later"], list) else [body["later"]]
+    kept = [value.strip() if isinstance(value, str) and value.strip() and len(value) <= 200 else None
+            for value in values]
+    if values and len(values) <= MAX_PLAN_NOTES and all(kept):
+        return kept
+    notes.append("ignored:later")
+    return []
 
 
 def leg_arguments(leg) -> dict:
@@ -837,7 +855,8 @@ def same_start_meaning(rows) -> bool:
         proposal = row["proposal"]
         return (proposal.get("execution_scope", "complete"),
                 [{key: leg.get(key) for key in ("field", "done_when", "verify", "hands_over", "parallel", "extra_stages")}
-                 for leg in proposal["legs"]], row.get("repository_preparation") or [])
+                 for leg in proposal["legs"]], row.get("repository_preparation") or [],
+                proposal.get("later") or [])
     return meaning(rows[0]) == meaning(rows[1])
 
 
@@ -1150,6 +1169,7 @@ def leg_plan(route):
     adopted = (marked or rows or [{}])[0].get("brief_path")
     legs, index = binding["legs"], binding["index"]
     return {"index": index, "leg": binding["leg"], "legs": legs, "adopted_brief": adopted,
+            "later": list(decision["proposal"].get("later") or []),
             "handed_over": [{"leg": at, "items": legs[at]["hands_over"]} for at in range(index)
                             if isinstance(legs[at], dict) and legs[at].get("hands_over")]}
 
@@ -1183,7 +1203,62 @@ def read_leg_items(route, artifact):
             return None
         states[item["id"]] = item["state"]
     return {"ids": ids, "unmet": [i for i in ids if states.get(i) != "met"],
+            "states": {i: states.get(i, "unknown") for i in ids},
             "node": value.get("node"), "attempt_id": value.get("attempt_id")}
+
+
+def leg_item_states(route, readings):
+    """`{ids, unmet, unconfirmed, texts}` from the `states` of `read_leg_items` readings, or None when
+    there is none. An id some reading marks `unmet` is unmet; else one some reading marks `met` is
+    met; else (the file says `unknown`, or no file lists it) it is unconfirmed. Differs from
+    `read_leg_items["unmet"]`, which counts an id the file leaves out as unmet: a completion summary
+    names it unconfirmed, and neither reads as done."""
+    readings = [row for row in readings or [] if isinstance(row, dict) and isinstance(row.get("states"), dict)]
+    if not readings:
+        return None
+    ids = readings[0]["ids"]
+    seen = [row["states"] for row in readings]
+    unmet = [i for i in ids if any(states.get(i) == "unmet" for states in seen)]
+    confirmed = [i for i in ids if i not in unmet and any(states.get(i) == "met" for states in seen)]
+    texts = {item["id"]: item["text"] for item in ((leg_plan(route) or {}).get("leg") or {}).get("done_when") or []}
+    return {"ids": ids, "unmet": unmet, "unconfirmed": [i for i in ids if i not in unmet and i not in confirmed],
+            "texts": texts}
+
+
+def route_leg_items(route, primary, *, jobs=None):
+    """What the items files say about this route's `done_when`, for a completion summary: the file beside
+    the owner's `primary` report plus the one beside each current `qa/*` stage marker's evidence (the
+    same route, node and attempt only; a superseded marker is skipped). Reads only; None when no
+    reading can be judged. A file or marker that cannot be read leaves that reading out."""
+    readings = []
+    try:
+        reading = read_leg_items(route, primary) if primary else None
+    except (OSError, ValueError, TypeError):
+        reading = None
+    if reading:
+        readings.append(reading)
+    try:
+        import capability_route_base as base
+        directory = base.completion_dir(route["route_id"], jobs=jobs)
+    except Exception:  # noqa: BLE001 -- no marker directory only means no stage reading
+        directory = None
+    for node in (route.get("nodes") or []) if directory is not None else ():
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if not node_id or not str(node.get("unit") or "").startswith("qa/"):
+            continue
+        try:
+            marker = json.loads((directory / f"{node_id}.json").read_text(encoding="utf-8"))
+            if marker.get("state") == "superseded-by-upstream-revision":
+                continue
+            reading = read_leg_items(route, marker["evidence"]["path"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if reading and reading.get("node") == node_id and reading.get("attempt_id") == marker.get("attempt_id"):
+            readings.append(reading)
+    try:
+        return leg_item_states(route, readings)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 # --- The plan cursor -------------------------------------------------------------------

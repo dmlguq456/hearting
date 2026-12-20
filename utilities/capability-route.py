@@ -161,7 +161,8 @@ from capability_route_continuation import (  # noqa: F401
     _registered_marker_fence, _scope_touches_spec, _sha256_record, _single_owner_nodes,
     _source_evidence_prefix, _source_evidence_snapshot, _source_lineage_unverifiable,
     _terminal_owner_for_revised_ancestor, _validate_tracking_evidence,
-    _validate_tuple_parent_identity, _verified_ancestor_plan_refresh,
+    _ancestor_refresh_boundary, _reused_pass_superseded, _validate_tuple_parent_identity,
+    _verified_ancestor_plan_refresh, ancestor_refresh_review_ids,
     _verify_continuation_gate_release_proofs, _verify_continuation_route,
     bind_continuation_cycle, partial_group_continuation, publish_continuation_route,
     source_evidence_digest, SOURCE_LINEAGE_GIT_TIMEOUT, source_lineage_verdict, SourceLineage,
@@ -701,6 +702,10 @@ def build_continuation_route(
         return result
     route_nodes=[]
     descriptors=[]
+    refresh_review_ids=()
+    if (inherited_refresh is not None
+            and source_route["route_id"]==inherited_refresh["source_route_id"]):
+        refresh_review_ids=(_ancestor_refresh_boundary(source_route) or ((),()))[1]
     for offset,source_node in enumerate(source_nodes[resume_index:]):
         source_contract_hash=_continuation_contract_hash(source_node)
         node=_continuation_node_projection(source_node,reused)
@@ -710,12 +715,15 @@ def build_continuation_route(
                 expected_worktree=source_route.get("cwd"),require_scope=True)
         if (inherited_refresh is not None
                 and source_route["route_id"]==inherited_refresh["source_route_id"]
-                and node["id"]=="plan-check"):
+                and node["id"] in refresh_review_ids):
+            # Only the corrected `plan` row moves to its new marker; an uncorrected
+            # `plan-alternative` row stays exactly as the review already read it.
             dependencies=node.get("reused_dependencies") or []
-            if (len(dependencies)!=1 or dependencies[0].get("node_id")!="plan"
-                    or dependencies[0].get("marker_digest")!=inherited_refresh["old_marker_digest"]):
+            corrected=[row for row in dependencies if row.get("node_id")=="plan"]
+            if (len(corrected)!=1
+                    or corrected[0].get("marker_digest")!=inherited_refresh["old_marker_digest"]):
                 raise ValueError("ancestor-revision-review-dependency-invalid")
-            dependencies[0]["marker_digest"]=inherited_refresh["current_marker_digest"]
+            corrected[0]["marker_digest"]=inherited_refresh["current_marker_digest"]
         route_nodes.append(node)
         descriptors.append({
             "node_id":str(source_node["id"]),

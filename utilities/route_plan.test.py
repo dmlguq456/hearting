@@ -164,6 +164,32 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(proposal["legs"][0]["parallel"], [f"p{i}" for i in range(16)])
         self.assertEqual(notes, ["ignored:legs[0].hands_over"])
 
+    def test_later_results_are_read_only_when_valid_and_never_change_a_proposal_without_them(self):
+        plain, _, plain_notes = RP.parse_proposal_with_notes(brief([DIRECT]))
+        self.assertNotIn("later", plain)
+        self.assertEqual(plain_notes, [])
+        for written, kept in ((["a result", " padded "], ["a result", "padded"]), ("one result", ["one result"])):
+            with self.subTest(written=written):
+                proposal, _, notes = RP.parse_proposal_with_notes(brief([DIRECT], later=written))
+                self.assertEqual((proposal["later"], notes), (kept, []))
+        for bad in ([""], ["   "], ["x" * 201], [f"r{i}" for i in range(9)], [1], ["ok", None]):
+            with self.subTest(bad=bad):
+                proposal, _, notes = RP.parse_proposal_with_notes(brief([DIRECT], later=bad or None))
+                if bad:
+                    self.assertNotIn("later", proposal)
+                    self.assertEqual(notes, ["ignored:later"])
+        edge, _, _ = RP.parse_proposal_with_notes(brief([DIRECT], later=["x" * 200] * 8))
+        self.assertEqual(len(edge["later"]), 8)
+        rows = lambda later: [{"proposal": RP.parse_proposal_with_notes(brief([DIRECT], later=later))[0],
+                               "facts": {"legs": [], "start_approvals": []}} for _ in range(1)]
+        same = rows(["a"]) + rows(["a"])
+        other = rows(["a"]) + rows(["b"])
+        none = rows(["a"]) + rows(None)
+        self.assertTrue(RP.same_start_meaning(same))
+        self.assertFalse(RP.same_start_meaning(other))
+        self.assertFalse(RP.same_start_meaning(none))
+        self.assertTrue(RP.same_start_meaning(rows(None) + rows(None)))
+
     def approvals_of(self, *questions, key="full-run"):
         rows = "".join(f"    - {{key: {key}, leg: 0, question: {q}}}\n" for q in questions)
         text = ("route_proposal_v1:\n  summary: s\n  legs:\n    - {capability: autopilot-code, shape: direct}\n"
@@ -689,6 +715,87 @@ class PlanFixture(S.StartBase):
 
     def binding(self, index=0):
         return RP.read_route_plan(f"{self.decision_path}#{index}", self.root)
+
+
+class LaterAndItemsTest(S.StartBase):
+    """`later` reaches the sealed leg plan; the items files merge into one reading of the leg's `done_when`."""
+
+    PLANNED = {**CODE_STAGED, "done_when": ["the abort tests pass", "latency report written"]}
+
+    def start_leg(self, later):
+        self.set_briefs([self.PLANNED], [self.PLANNED], later=later)
+        self.set_interview({"legs": [self.PLANNED], **({"later": later} if later else {})})
+        self.settle()
+        (path,) = self.leg_routes()
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def write(self, artifact, route, items, **extra):
+        RP.leg_items_path(artifact).write_text(json.dumps(
+            {"schema": RP.LEG_ITEMS_SCHEMA, "route_id": route["route_id"], "node": "test", "attempt_id": "att-1",
+             "items": [{"id": i, "state": state} for i, state in items], **extra}), encoding="utf-8")
+
+    def test_the_sealed_leg_plan_carries_later_and_a_plan_without_it_is_unchanged(self):
+        route = self.start_leg(["a result left out", "another"])
+        self.assertEqual(RP.leg_plan(route)["later"], ["a result left out", "another"])
+        self.assertEqual(self.record()["decision"]["proposal"]["later"], ["a result left out", "another"])
+        self.tearDown()
+        self.setUp()
+        plain = self.start_leg(None)
+        self.assertEqual(RP.leg_plan(plain)["later"], [])
+        self.assertNotIn("later", self.record()["decision"]["proposal"])
+
+    def test_the_items_reading_names_each_id_state_and_the_summary_reading_merges_files(self):
+        route = self.start_leg(None)
+        artifact = self.root / "test-report.md"
+        self.write(artifact, route, [("d1", "met")])                                  # d2 left out
+        reading = RP.read_leg_items(route, artifact)
+        self.assertEqual((reading["unmet"], reading["states"]), (["d2"], {"d1": "met", "d2": "unknown"}))
+        states = RP.leg_item_states(route, [reading])
+        # The older reading counts the id the file left out as unmet; the summary reading as unconfirmed.
+        self.assertEqual((states["unmet"], states["unconfirmed"], states["ids"]), ([], ["d2"], ["d1", "d2"]))
+        self.assertEqual(states["texts"], {"d1": "the abort tests pass", "d2": "latency report written"})
+        self.write(artifact, route, [("d1", "met"), ("d2", "unmet")])
+        unmet = RP.read_leg_items(route, artifact)
+        other = {**unmet, "states": {"d1": "unknown", "d2": "met"}}
+        merged = RP.leg_item_states(route, [unmet, other])                             # unmet wins, then met
+        self.assertEqual((merged["unmet"], merged["unconfirmed"]), (["d2"], []))
+        self.assertEqual(RP.leg_item_states(route, [{**unmet, "states": {"d1": "met", "d2": "met"}}])["unmet"], [])
+        self.assertIsNone(RP.leg_item_states(route, []))
+        self.assertIsNone(RP.leg_item_states(route, [{"ids": ["d1"], "unmet": ["d1"]}]))       # no `states`: not read
+
+    def marker(self, route, node, evidence, **fields):
+        import capability_route_base as base
+        directory = base.completion_dir(route["route_id"], jobs=self.jobs)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{node}.json").write_text(json.dumps(
+            {"node_id": node, "attempt_id": "att-1", "evidence": {"path": str(evidence), "sha256": "x"}, **fields}),
+            encoding="utf-8")
+
+    def test_the_summary_reading_takes_a_current_stage_files_only_for_its_own_node_and_attempt(self):
+        route = self.start_leg(None)
+        node = next(n["id"] for n in route["nodes"] if str(n.get("unit") or "").startswith("qa/"))
+        owner_report, evidence = self.root / "final_report.md", self.root / "stage-report.md"
+        owner_report.write_text("r\n", encoding="utf-8")
+        evidence.write_text("e\n", encoding="utf-8")
+        self.assertIsNone(RP.route_leg_items(route, owner_report, jobs=self.jobs))              # nothing to read
+        self.write(evidence, route, [("d1", "met"), ("d2", "unmet")], node=node)
+        self.marker(route, node, evidence)
+        read = RP.route_leg_items(route, owner_report, jobs=self.jobs)
+        self.assertEqual((read["unmet"], read["unconfirmed"]), (["d2"], []))
+        self.write(evidence, route, [("d1", "met"), ("d2", "unmet")], node=node, attempt_id="att-other")
+        self.assertIsNone(RP.route_leg_items(route, owner_report, jobs=self.jobs))              # another attempt
+        self.write(evidence, route, [("d1", "met"), ("d2", "unmet")], node="somewhere-else")
+        self.assertIsNone(RP.route_leg_items(route, owner_report, jobs=self.jobs))              # another node
+        self.write(evidence, route, [("d1", "met"), ("d2", "unmet")], node=node)
+        self.marker(route, node, evidence, state="superseded-by-upstream-revision")
+        self.assertIsNone(RP.route_leg_items(route, owner_report, jobs=self.jobs))              # an old PASS
+        self.marker(route, node, self.root / "gone.md")
+        self.assertIsNone(RP.route_leg_items(route, owner_report, jobs=self.jobs))              # unreadable evidence
+        # The owner's own file and a stage's file are read together; one unmet id is enough.
+        self.write(owner_report, route, [("d1", "met"), ("d2", "met")], node="owner", attempt_id="att-9")
+        self.marker(route, node, evidence)
+        merged = RP.route_leg_items(route, owner_report, jobs=self.jobs)
+        self.assertEqual((merged["unmet"], merged["unconfirmed"]), (["d2"], []))
 
 
 class NonGitDocumentPlanTest(PlanFixture):

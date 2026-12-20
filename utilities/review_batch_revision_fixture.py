@@ -853,6 +853,51 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         for path, data in original.items():
             self.assertEqual(path.read_bytes(), data, str(path))
 
+    def _gap_waiting_fixture(self):
+        """A group whose one leg died while its sibling finished: the gap waits for a start."""
+        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(self.base / "death-once"))
+        first = self.launch()
+        gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
+        sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
+        self.settle({"legs": [sibling]})
+        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
+            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
+            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
+        return first, gap, sibling
+
+    def _partial_seals(self):
+        directory = self.jobs.parent / "recovery" / "partial-group"
+        return sorted(directory.glob("*")) if directory.is_dir() else []
+
+    def _case_test_revision_while_a_gap_waits_opens_both_legs_on_the_new_input(self):
+        # A correction of the reviewed work lands while one leg waits for its replacement. The
+        # sibling's PASS covered the old input, so it is not a peer to reuse: the first group start
+        # after the correction opens both legs on the current input, in one review round.
+        first, gap, sibling = self._gap_waiting_fixture()
+        self.assertEqual(self._partial_seals(), [])
+        self.evidence.write_text("owner correction while the gap waits\n")
+        self.route_cmd("revise", "--node", "execute", "--evidence", str(self.evidence),
+            "--basis", "owner-correction", "--reason", "correct the work while a review leg is lost",
+            "--author-attempt-id", self.owner)
+        self.assertEqual(self.marker("execute")["sequence"], 2)
+        self.assertEqual(self.marker(sibling["node"])["state"], "superseded-by-upstream-revision")
+        self.inline_execute("att-inline-execute-3")
+        before_rows = self.jobs.read_text().splitlines()
+        receipt = self.launch()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertEqual({leg["node"] for leg in receipt["legs"]}, {gap["node"], sibling["node"]})
+        old = {gap["attempt_id"], sibling["attempt_id"]}
+        self.assertTrue(old.isdisjoint({leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+        self.assertEqual(self._partial_seals(), [], "the superseded PASS must not seal a partial continuation")
+        for line in before_rows:
+            self.assertIn(line, self.jobs.read_text().splitlines())
+        self.settle(receipt)
+        replay = self.launch(slug="changed-label")
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
+                         [leg["attempt_id"] for leg in receipt["legs"]])
+
     def _case_test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
         # A round-capped review group counts its launched original as a verdict-less round, so
         # it continues at most once: a successor that also ends without a result binds the node.

@@ -38,7 +38,8 @@ from capability_route_base import (
 
 from capability_route_continuation import (
     _continuation_contract_hash, _continuation_source_jobs, _registered_marker_fence,
-    _sha256_record, _source_evidence_snapshot, verified_ancestor_plan_refresh,
+    _ancestor_refresh_boundary, _sha256_record, _source_evidence_snapshot,
+    ancestor_refresh_review_ids, verified_ancestor_plan_refresh,
 )
 
 from capability_route_dispatch import (
@@ -1336,8 +1337,8 @@ def _dependency_revisions(route, node, jobs=None, *, reviewed_input=None):
                if node.get("kind") == "review-worker"
                or node.get("completion_gate") == "code-test" else [route])
     dependencies = list(node.get("depends_on", []))
-    if (node.get("id")=="plan-check" and route.get("ancestor_plan_refresh") is not None):
-        verified_ancestor_plan_refresh(route)
+    if (node.get("unit")=="qa/plan-review" and route.get("ancestor_plan_refresh") is not None
+            and node.get("id") in ancestor_refresh_review_ids(route)):
         dependencies = list(node.get("source_depends_on") or [])
     return [
         revision
@@ -1445,13 +1446,19 @@ def review_lineage_routes(route, node_id):
             # marker. Only a successor carrying a reverified official plan
             # revision may cross this one stale edge, and only after resuming
             # at the first affected review node.
+            # Only the corrected `plan` row may differ (old marker -> current marker); every
+            # other reused row, such as an uncorrected `plan-alternative`, is the same.
+            refreshed_at=reused_ids.index("plan") if "plan" in reused_ids else None
             if not (refresh is not None
                     and current["route_id"]==refresh["source_route_id"]
                     and parent["route_id"]==refresh["ancestor_route_id"]
-                    and reused_ids and reused_ids[-1]=="plan"
-                    and canonical(expected_reused[:-1])==canonical(reused[:-1])
-                    and expected_reused[-1].get("marker_digest")==refresh["current_marker_digest"]
-                    and reused[-1].get("marker_digest")==refresh["old_marker_digest"]):
+                    and refreshed_at is not None
+                    and _ancestor_refresh_boundary(current) is not None
+                    and len(expected_reused)==len(reused)
+                    and canonical(expected_reused[:refreshed_at]+expected_reused[refreshed_at+1:])
+                        ==canonical(reused[:refreshed_at]+reused[refreshed_at+1:])
+                    and expected_reused[refreshed_at].get("marker_digest")==refresh["current_marker_digest"]
+                    and reused[refreshed_at].get("marker_digest")==refresh["old_marker_digest"]):
                 raise ValueError("owner-closure-lineage-node-mismatch:reuse-evidence")
         if parent_node is None:
             raise ValueError("owner-closure-lineage-node-mismatch")
@@ -1482,12 +1489,13 @@ def review_lineage_routes(route, node_id):
         if (refresh is not None
                 and parent["route_id"]==refresh["source_route_id"]
                 and current.get("resume_from_node")=="plan-check"
-                and node_id=="plan-check"):
+                and node_id in (_ancestor_refresh_boundary(parent) or ((),()))[1]):
             dependencies=expected_node.get("reused_dependencies") or []
-            if (len(dependencies)!=1 or dependencies[0].get("node_id")!="plan"
-                    or dependencies[0].get("marker_digest")!=refresh["old_marker_digest"]):
+            corrected=[row for row in dependencies if row.get("node_id")=="plan"]
+            if (len(corrected)!=1
+                    or corrected[0].get("marker_digest")!=refresh["old_marker_digest"]):
                 raise ValueError("owner-closure-lineage-node-mismatch:assignment")
-            dependencies[0]["marker_digest"]=refresh["current_marker_digest"]
+            corrected[0]["marker_digest"]=refresh["current_marker_digest"]
         if expected_node != child_node:
             raise ValueError("owner-closure-lineage-node-mismatch:assignment")
     return lineage

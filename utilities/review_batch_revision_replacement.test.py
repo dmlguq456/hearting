@@ -10,6 +10,9 @@ class RevisionBatchCLI(RevisionBatchFixture):
     def test_death_partial_replacement_then_revision_and_cap_replay(self):
         self._case_test_death_partial_replacement_then_revision_and_cap_replay()
 
+    def test_revision_while_a_gap_waits_opens_both_legs_on_the_new_input(self):
+        self._case_test_revision_while_a_gap_waits_opens_both_legs_on_the_new_input()
+
     def test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
         self._case_test_review_group_continues_once_then_stops_at_the_verdictless_bound()
 

@@ -71,9 +71,11 @@ LAB_SETUP = {"capability": "autopilot-lab", "mode": "setup", "shape": "staged",
 ROUTE_LABELS = ("예, 이 경로로 진행", "아니요, 다르게 할게요")
 
 
-def brief(legs, *, summary="Do the work", approvals=None, section=True, tail=""):
+def brief(legs, *, summary="Do the work", approvals=None, section=True, tail="", later=None):
     """A direction brief whose section 8 carries one route_proposal_v1 block."""
     body = {"summary": summary, "legs": legs}
+    if later:
+        body["later"] = later
     if approvals:
         body["entry_approvals"] = approvals
     import yaml
@@ -1352,7 +1354,8 @@ class LegPlanTest(StartBase):
         self.assertIsNone(RP.read_leg_items(route, artifact))                      # no file: cannot judge
         write([{"id": "d1", "state": "met", "note": "ok"}, {"id": "d2", "state": "unknown"}])
         self.assertEqual(RP.read_leg_items(route, artifact),
-                         {"ids": ["d1", "d2"], "unmet": ["d2"], "node": "test", "attempt_id": "att-1"})
+                         {"ids": ["d1", "d2"], "unmet": ["d2"], "states": {"d1": "met", "d2": "unknown"},
+                          "node": "test", "attempt_id": "att-1"})
         write([{"id": "d1", "state": "met"}])                                      # a left-out id is unmet
         self.assertEqual(RP.read_leg_items(route, artifact)["unmet"], ["d2"])
         for items, extra in (([{"id": "d3", "state": "met"}], {}), ([{"id": "d1", "state": "done"}], {}),
@@ -2051,6 +2054,149 @@ class FirstLegStateReplayTest(StartBase):
         self.assertNotIn("plan_advanced", again)
         self.assertEqual(self.cursor(), [])
         self.untouched(before)
+
+    def test_a_registered_next_leg_is_not_a_start_and_the_replay_starts_it_once(self):
+        """Condition 3: a next-leg cursor row that was registered but never admitted is not a start."""
+        staged_second = {**CODE_STAGED, "why": "then the staged second"}
+        self.set_briefs([DIRECT, staged_second], [DIRECT, staged_second])
+        self.set_interview({"legs": [DIRECT, staged_second]})
+        self.settle()
+        route, leg_path = self.leg()
+        self.finish_leg(route, leg_path)
+        refuse = lambda command, **kw: self.leg_calls.append(command) or subprocess.CompletedProcess(
+            command, 65, "check=failed\nreason=x\n", "")
+        with mock.patch.object(W, "join_selected_attempts", return_value={"state": "timeout", "children": []}):
+            refused = W.start_work(route, leg_path, self.jobs, run=refuse)
+            registered = self.cursor()
+            self.assertEqual(len(registered), 1, "the next leg is registered")
+            self.assertEqual(len(self.leg_calls), 1)
+            self.assertNotIn(refused["state"], ("running", "inline", "completed"), refused)
+            self.assertEqual(refused["state"], "needs-attention", refused)
+            self.assertEqual(refused["plan_advanced"]["leg"], 1)
+            self.assertEqual(self.registry_rows(), [], "nothing was admitted: no owner row exists")
+            legs_before = len(self.leg_routes())
+            again = W.start_work(route, leg_path, self.jobs, run=self.fake_run)
+            self.assertEqual(again["state"], "running", again)
+            self.assertEqual(again["plan_advanced"]["leg"], 1)
+            self.assertEqual((again["route_id"], len(self.cursor()), len(self.leg_routes())),
+                             (registered[0]["route_id"], 1, legs_before))
+            self.assertEqual((len(self.registry_rows()), len(self.leg_calls)), (1, 2))
+            repeated = W.start_work(route, leg_path, self.jobs, run=self.fake_run)
+            self.assertEqual(repeated["owner_attempt_id"], again["owner_attempt_id"])
+        self.assertEqual((len(self.cursor()), len(self.registry_rows()), len(self.leg_routes()),
+                          len(self.leg_calls)), (1, 1, legs_before, 2))
+
+    LATER = ["새로 저장한 기록의 출처 연결 집계"]
+    REPORT_NONE = "## 검증\n- 가상 확인\n\n## 남은 것\n- 없음\n"
+
+    def leg_summary(self, route, text=None, *, request=None):
+        """The completion summary of a finished leg, as the terminal commit renders it (items read)."""
+        import work_intent as WI
+        report = self.root / "final_report.md"
+        report.write_text(self.REPORT_NONE if text is None else text, encoding="utf-8")
+        route = {**route, "work_request": {"text": request, "owner_harness": None}} if request else route
+        return WI.completion_summary(route, report, leg_items=RP.route_leg_items(route, report))
+
+    @staticmethod
+    def line(summary, prefix):
+        return next((row for row in summary.splitlines() if row.startswith(prefix)), "")
+
+    def test_a_plan_that_leaves_a_requested_result_for_later_does_not_read_as_all_done(self):
+        """Condition 1: the plan's first (only) leg succeeded, but a requested result sits outside it."""
+        import worker_bootstrap as WB
+        self.set_briefs([DIRECT], [DIRECT], later=self.LATER)
+        self.set_interview({"legs": [DIRECT], "later": self.LATER})
+        self.settle()
+        route, leg_path = self.leg()
+        self.assertEqual(self.record()["decision"]["proposal"]["later"], self.LATER)
+        self.assertEqual(RP.leg_plan(route)["later"], self.LATER)
+        self.finish_leg(route, leg_path)
+        summary = self.leg_summary(route)
+        self.assertIn("계획 밖에 남긴 결과 1건", self.line(summary, "결과:"))
+        self.assertNotEqual(self.line(summary, "결과:"), "결과: 완료")
+        self.assertIn("계획 밖: 새로 저장한 기록의 출처 연결 집계", self.line(summary, "미검증·남은 것"))
+        self.assertNotIn("없음", self.line(summary, "미검증·남은 것"))
+        self.assertIn("Outside this plan", WB.plan_leg_prompt(route))
+        self.assertIn("no leg starts them", WB.plan_leg_prompt(route))
+        before = self.snapshot()
+        again = self.replay()
+        self.assertEqual((again["state"], again["required_action"]), ("completed", "advance-completed"), again)
+        self.assertNotIn("next_leg", again)                       # nothing outside the plan starts
+        self.assertEqual(self.cursor(), [])
+        self.untouched(before)
+
+    def test_a_wide_request_without_later_reads_as_before_and_shows_only_the_asked_done(self):
+        """The control of condition 1: no word guessing; only a plan's `later` or an items file changes the result."""
+        self.set_briefs([DIRECT], [DIRECT])
+        self.set_interview({"legs": [DIRECT]})
+        self.settle()
+        route, leg_path = self.leg()
+        self.finish_leg(route, leg_path)
+        plain = self.leg_summary(route)
+        self.assertEqual(self.line(plain, "결과:"), "결과: 완료")
+        self.assertNotIn("요청한 완료 기준", plain)
+        wide = self.leg_summary(route, request="의도: 기존·신규 기록의 연결을 확인한다\n완료: 기존·신규 실측 둘 다\n\nBody")
+        self.assertEqual(self.line(wide, "결과:"), "결과: 완료")
+        self.assertIn("요청한 완료 기준: 기존·신규 실측 둘 다", wide)
+        self.assertEqual(wide.splitlines().index("요청한 완료 기준: 기존·신규 실측 둘 다"), 2)
+        self.assertIn("산출물:", wide)
+
+    def test_a_report_plan_with_later_still_waits_and_names_the_outside_result(self):
+        """Condition 5: report-only approval starts nothing, and `later` stays information beside `next_leg`."""
+        self.set_briefs([DIRECT, self.SECOND], [DIRECT, self.SECOND], later=self.LATER)
+        self.set_interview({"legs": [DIRECT, self.SECOND], "execution_scope": "report", "later": self.LATER})
+        self.settle()
+        route, leg_path = self.leg()
+        self.finish_leg(route, leg_path)
+        summary = self.leg_summary(route)
+        self.assertIn("이 leg(1/2) 완료 — 다음 leg가 남음", self.line(summary, "결과:"))
+        self.assertIn("계획 밖: 새로 저장한 기록의 출처 연결 집계", self.line(summary, "미검증·남은 것"))
+        before = self.snapshot()
+        again = self.replay()
+        self.assertEqual((again["state"], again["next_leg"]["index"]), ("completed", 1), again)
+        self.assertNotIn("plan_advanced", again)
+        self.assertEqual(self.cursor(), [])
+        self.untouched(before)
+
+    def two_leg_last(self):
+        """Leg two of a two-leg plan whose second leg has two `done_when` items, finished."""
+        steps = [{**DIRECT, "done_when": ["한 결정 전달을 확인한다"]},
+                 {**self.SECOND, "done_when": ["기존 기록을 집계한다", "새로 저장한 기록을 집계한다"]}]
+        self.set_briefs(steps, steps)
+        self.set_interview({"legs": steps})
+        self.settle()
+        route, leg_path = self.leg()
+        self.finish_leg(route, leg_path)
+        second = self.replay()
+        last, last_path = self.started_leg(second)
+        self.finish_leg(last, last_path)
+        return last
+
+    def write_items(self, route, items, **extra):
+        sidecar = RP.leg_items_path(self.root / "final_report.md")
+        sidecar.write_text(json.dumps({"schema": RP.LEG_ITEMS_SCHEMA, "route_id": route["route_id"], "items": items,
+                                       **extra}), encoding="utf-8")
+
+    def test_a_last_leg_with_an_unmet_or_missing_done_when_item_does_not_read_as_done(self):
+        """Condition 6: the report says nothing remains, yet the leg's own items file says otherwise."""
+        last = self.two_leg_last()
+        met = lambda *ids: [{"id": i, "state": "met"} for i in ids]
+        self.assertEqual(self.line(self.leg_summary(last), "결과:"), "결과: 완료")         # no items file: as before
+        self.write_items(last, met("d1"))                                                     # d2 left out
+        summary = self.leg_summary(last)
+        self.assertEqual(self.line(summary, "결과:"), "결과: 끝남 — 확인 안 된 완료 조건 있음(아래)")
+        self.assertIn("d2 확인 안 됨: 새로 저장한 기록을 집계한다", self.line(summary, "미검증·남은 것"))
+        self.assertEqual(RP.read_leg_items(last, self.root / "final_report.md")["unmet"], ["d2"])   # the older reading
+        self.write_items(last, [*met("d1"), {"id": "d2", "state": "unknown"}])
+        self.assertIn("확인 안 된 완료 조건", self.line(self.leg_summary(last), "결과:"))
+        self.write_items(last, [*met("d1"), {"id": "d2", "state": "unmet"}])
+        summary = self.leg_summary(last)
+        self.assertEqual(self.line(summary, "결과:"), "결과: 끝남 — 실패·못 한 것 있음(아래)")
+        self.assertIn("d2 미충족: 새로 저장한 기록을 집계한다", self.line(summary, "미검증·남은 것"))
+        self.write_items(last, met("d1", "d2"), route_id="rt-other")                          # another route's file
+        self.assertEqual(self.line(self.leg_summary(last), "결과:"), "결과: 완료")
+        self.write_items(last, met("d1", "d2"))
+        self.assertEqual(self.line(self.leg_summary(last), "결과:"), "결과: 완료")
 
     def test_a_leg_composed_again_keeps_its_stages_intensity_pins_and_plan(self):
         self.staged_leg()

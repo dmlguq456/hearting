@@ -746,6 +746,85 @@ class CompletionSummaryTest(unittest.TestCase):
         followed = WI.completion_summary({**self.route, "route_plan": {**plan, "index": 0}}, self.report)
         self.assertIn("결과: 이 leg(1/2) 완료 — 다음 leg가 남음 · 후속 있음(아래)", followed)
 
+    def plan_route(self, index, legs=2, **proposal):
+        decision = self.root / "campaigns/c/cyc/artifacts/shards/frame/route-decision.json"
+        decision.parent.mkdir(parents=True, exist_ok=True)
+        decision.write_text(json.dumps({"decision": {"frame_route": {"route_id": "rt-aaaaaaaaaaaaaaaa"},
+                                                     "proposal": {"legs": [{}] * legs, **proposal}}}))
+        plan = {"decision": str(decision.relative_to(self.root)), "digest": "sha256:" + "0" * 64, "index": index}
+        return {**self.route, "route_plan": plan}
+
+    ITEMS = {"ids": ["d1", "d2"], "unmet": [], "unconfirmed": [], "texts": {"d1": "첫째를 한다", "d2": "둘째를 한다"}}
+
+    def test_a_plans_later_results_and_unmet_or_unconfirmed_items_are_never_read_as_done(self):
+        self.report.write_text("## 검증\npython3 tools/check.py 통과\n\n## 남은 것\n- 없음\n")
+        last = self.plan_route(1)
+        self.assertIn("결과: 완료", WI.completion_summary(last, self.report))                    # unchanged without both
+        self.assertIn("결과: 완료", WI.completion_summary(last, self.report, leg_items=self.ITEMS))  # items all met
+        outside = self.plan_route(0, legs=1, later=["출처 연결 집계", "정리"])
+        text = WI.completion_summary(outside, self.report)
+        self.assertIn("결과: 계획한 leg 완료 — 계획 밖에 남긴 결과 2건(아래)", text)
+        self.assertIn("미검증·남은 것: 계획 밖: 출처 연결 집계 · 계획 밖: 정리", text)          # the report's "없음" is dropped
+        middle = self.plan_route(0, later=["출처 연결 집계"])
+        text = WI.completion_summary(middle, self.report)
+        self.assertIn("결과: 이 leg(1/2) 완료 — 다음 leg가 남음\n", text)
+        self.assertIn("계획 밖: 출처 연결 집계", text)
+        unconfirmed = {**self.ITEMS, "unconfirmed": ["d2"]}
+        text = WI.completion_summary(last, self.report, leg_items=unconfirmed)
+        self.assertIn("결과: 끝남 — 확인 안 된 완료 조건 있음(아래)", text)
+        self.assertIn("미검증·남은 것: d2 확인 안 됨: 둘째를 한다", text)
+        self.assertIn("이 leg(1/2) 완료 — 다음 leg가 남음 · 끝남 — 확인 안 된 완료 조건 있음(아래)",
+                      WI.completion_summary(middle, self.report, leg_items=unconfirmed))
+        unmet = {**self.ITEMS, "unmet": ["d1"], "unconfirmed": ["d2"]}
+        text = WI.completion_summary(last, self.report, leg_items=unmet)
+        self.assertIn("결과: 끝남 — 실패·못 한 것 있음(아래)", text)
+        self.assertIn("d1 미충족: 첫째를 한다 · d2 확인 안 됨: 둘째를 한다", text)
+        # With `later` too, a failure leads and the results outside the plan still follow it.
+        both = WI.completion_summary(self.plan_route(0, legs=1, later=["정리"]), self.report, leg_items=unmet)
+        self.assertIn("결과: 끝남 — 실패·못 한 것 있음(아래)", both)
+        self.assertIn("계획 밖: 정리", both)
+
+    def test_runtime_remaining_items_stand_even_when_the_report_has_no_readable_sections(self):
+        self.report.write_text("free text without headings\n")
+        text = WI.completion_summary(self.plan_route(0, legs=1, later=["정리"]), self.report,
+                                     leg_items={**self.ITEMS, "unmet": ["d1"]})
+        self.assertIn("검증·남은 것: 보고서 형식이 달라 기계 요약 안 함", text)
+        self.assertIn("미검증·남은 것: d1 미충족: 첫째를 한다 · 계획 밖: 정리", text)
+
+    def test_the_requested_done_line_sits_under_the_intent_only_when_the_summary_has_room(self):
+        route = {**self.route, "work_request": {"text": "의도: 의도를 고정한다\n완료: 두 결과를 모두 확인한다\n\nBody", "owner_harness": None}}
+        lines = WI.completion_summary(route, self.report).splitlines()
+        self.assertEqual(lines[2], "요청한 완료 기준: 두 결과를 모두 확인한다")
+        self.assertTrue(lines[1].startswith("의도:"))
+        self.assertTrue(any(line.startswith("산출물:") for line in lines))
+        self.assertNotIn("요청한 완료 기준", WI.completion_summary(self.route, self.report))   # no `완료:` header
+        # A summary that already fills the 1,600 characters leaves no room: the line is left out and the
+        # artifact path stays the last line (the room check is the one the tier note uses).
+        base = len(WI.completion_summary(self.route, self.report).rstrip("\n"))
+        deep = self.root
+        for _ in range(8):
+            deep = deep / ("d" * 200)
+            if base + len(str(deep)) - len(str(self.report)) + 200 > 1550:
+                break
+        deep.mkdir(parents=True)
+        long_report = deep / "final_report.md"
+        long_report.write_text(self.report.read_text())
+        filler = 1550 - len(WI.completion_summary(self.route, long_report).rstrip("\n"))
+        if filler > 0:
+            deeper = deep / ("e" * min(filler, 200))
+            deeper.mkdir()
+            long_report = deeper / "final_report.md"
+            long_report.write_text(self.report.read_text())
+        asked = {"text": "의도: 의도를 고정한다\n완료: " + "다" * 90 + "\n\nBody", "owner_harness": None}
+        asks = {**self.route, "work_request": asked}
+        asks_not = {**self.route, "work_request": {**asked, "text": asked["text"].replace("완료: " + "다" * 90, "")}}
+        plain = WI.completion_summary(asks_not, long_report).rstrip("\n")
+        self.assertTrue(1480 < len(plain) < 1600, len(plain))
+        crowded = WI.completion_summary(asks, long_report).rstrip("\n")
+        self.assertEqual(crowded, plain)                                   # no room for the ~110-character line
+        self.assertTrue(crowded.splitlines()[-1].startswith("산출물:"))
+        self.assertIn(str(long_report), crowded)
+
     def test_unnumbered_headings_match_by_words_and_unknown_formats_are_named(self):
         self.report.write_text("# 보고\n\n## 사용자용 3줄\n- 한 줄\n\n## 검증\n- 시험 통과\n\n## 미검증·한계\n- 실기 미확인\n")
         text = WI.completion_summary(self.route, self.report)

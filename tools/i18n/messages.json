@@ -626,9 +626,21 @@
    "en": "Intent: {intent}{original}",
    "ko": "의도: {intent}{original}"
   },
+  "completion.intent_done": {
+   "en": "Requested done: {done}",
+   "ko": "요청한 완료 기준: {done}"
+  },
   "completion.intent_original": {
    "en": " (original \"{original}\")",
    "ko": " (원문 \"{original}\")"
+  },
+  "completion.item_unconfirmed": {
+   "en": "{id} not confirmed: {text}",
+   "ko": "{id} 확인 안 됨: {text}"
+  },
+  "completion.item_unmet": {
+   "en": "{id} not met: {text}",
+   "ko": "{id} 미충족: {text}"
   },
   "completion.no_artifact": {
    "en": "Artifact: none",
@@ -641,6 +653,10 @@
   "completion.no_remaining": {
    "en": "Unverified or remaining work could not be extracted reliably; see the report",
    "ko": "미검증·남은 일을 확실히 추출하지 못함 · 보고서 확인"
+  },
+  "completion.outside_plan_item": {
+   "en": "outside the plan: {item}",
+   "ko": "계획 밖: {item}"
   },
   "completion.owner_changed": {
    "en": "Owner: {actual} — differs from the request ({requested})",
@@ -685,6 +701,14 @@
   "completion.result_leg": {
    "en": "This leg ({index}/{legs}) is done — a later leg remains",
    "ko": "이 leg({index}/{legs}) 완료 — 다음 leg가 남음"
+  },
+  "completion.result_outside_plan": {
+   "en": "Every planned leg is done — {count} requested result(s) were left outside the plan (below)",
+   "ko": "계획한 leg 완료 — 계획 밖에 남긴 결과 {count}건(아래)"
+  },
+  "completion.result_unconfirmed": {
+   "en": "Finished — some done-when items are not confirmed (below)",
+   "ko": "끝남 — 확인 안 된 완료 조건 있음(아래)"
   },
   "completion.result_with_remaining": {
    "en": "Finished with failures or unfinished work (below)",
@@ -4477,6 +4501,10 @@
   "frame.note_truncated": {
    "en": "…(truncated)",
    "ko": "…(잘림)"
+  },
+  "frame.route_later": {
+   "en": "Left outside this route: {items}. No leg starts them; they are reported as remaining.",
+   "ko": "이 경로 밖에 남기는 결과: {items}. 어느 leg도 시작하지 않고 끝난 뒤 남은 일로 보고합니다."
   },
   "frame.route_scope_complete": {
    "en": "Runs all {legs} legs through to the end, without asking again in between.",
