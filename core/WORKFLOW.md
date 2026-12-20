@@ -598,7 +598,7 @@ a result is unfinished. A `qa/*` stage records
 each item beside its artifact as `<artifact>.items.json` (`leg_items_v1`, read by
 `route_plan.read_leg_items`). A proposal's optional `later` names requested results its
 legs leave out: the route question and every leg's plan show them, no leg starts them,
-and the last leg's summary names them as remaining. A leg may name its existing worktree with optional
+and every leg's summary names them as remaining. A leg may name its existing worktree with optional
 `cwd`; validation, first launch, later legs and the printed compose command use
 that folder and check dispatch there. Relative paths are based on the frame's
 original cwd. Omission keeps the existing worktree preparation and inheritance;
@@ -1263,15 +1263,17 @@ Compare the request's Done with the evidence: a result without it — a plan's `
 
 **Runtime completion summary.** When the runtime seals a registered owner's
 completion it also writes `completion-summary.md`, once, beside the owner
-envelope: the intent (§0.4) with any task-bound quotation, the result (one leg of a
-plan says a later leg remains), one cost line (time from the route's first
+envelope: the intent (§0.4) with any task-bound quotation and, when there is room, the requested
+done line right under it, the result (one leg of a plan says a later leg remains; an unmet item
+reads as failed or unfinished, an unconfirmed one as some done-when items unconfirmed; the last leg
+names how many requested results the plan left outside it), one cost line (time from the route's first
 registered attempt to the seal, and the session tokens its owner, workers and
 retries wrote into their own attempt logs, summed; a session that wrote none is
 counted as `unknown`, and one whose started turn or step left no count makes
 the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
-unverified or remains (led by the requested Done when it fits, the plan's `later` results and unmet or unconfirmed `done_when` items read from the items files, where an item the file leaves out or marks `unknown` is unconfirmed), nodes closed without an independent review, and the
+unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay

@@ -1184,27 +1184,46 @@ def read_leg_items(route, artifact):
     or None when it cannot be judged (no `done_when`, no file, another route, a malformed file, or an
     id the plan did not seal). `ids` follow the sealed `done_when` order; `unmet` is every id whose
     state is not `met`, an id the file leaves out included."""
+    kind, reading = _items_file(route, artifact)
+    return reading if kind == "read" else None
+
+
+def _items_file(route, artifact):
+    """`(kind, reading)` for the sidecar beside `artifact`: `read` with the `read_leg_items` reading;
+    `unreadable` when the file is there for this route (or names no route) but malformed, with every
+    id `unknown`; `none` when there is nothing to judge (no `done_when`, no file, another route's file)."""
     plan = leg_plan(route)
     ids = [item["id"] for item in ((plan or {}).get("leg") or {}).get("done_when") or []]
     if not ids:
-        return None
+        return "none", None
     try:
         value = json.loads(leg_items_path(artifact).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "none", None
     except (OSError, ValueError):
-        return None
+        return "unreadable", _unreadable_reading(ids, None)
+    if isinstance(value, dict) and value.get("route_id") not in (None, route.get("route_id")):
+        return "none", None                       # an older route's file: not this route's reading
     items = value.get("items") if isinstance(value, dict) else None
     if (value.get("schema") != LEG_ITEMS_SCHEMA if isinstance(value, dict) else True) \
             or value.get("route_id") != route.get("route_id") or not isinstance(items, list):
-        return None
+        return "unreadable", _unreadable_reading(ids, value)
     states = {}
     for item in items:
         if (not isinstance(item, dict) or item.get("id") not in ids or item["id"] in states
                 or item.get("state") not in LEG_ITEM_STATES):
-            return None
+            return "unreadable", _unreadable_reading(ids, value)
         states[item["id"]] = item["state"]
-    return {"ids": ids, "unmet": [i for i in ids if states.get(i) != "met"],
-            "states": {i: states.get(i, "unknown") for i in ids},
-            "node": value.get("node"), "attempt_id": value.get("attempt_id")}
+    return "read", {"ids": ids, "unmet": [i for i in ids if states.get(i) != "met"],
+                    "states": {i: states.get(i, "unknown") for i in ids},
+                    "node": value.get("node"), "attempt_id": value.get("attempt_id")}
+
+
+def _unreadable_reading(ids, value):
+    """A file that is there but cannot be read says nothing is confirmed: every id `unknown`."""
+    value = value if isinstance(value, dict) else {}
+    return {"ids": ids, "unmet": list(ids), "states": {i: "unknown" for i in ids},
+            "node": value.get("node"), "attempt_id": value.get("attempt_id"), "unreadable": True}
 
 
 def leg_item_states(route, readings):
@@ -1227,33 +1246,45 @@ def leg_item_states(route, readings):
 
 def route_leg_items(route, primary, *, jobs=None):
     """What the items files say about this route's `done_when`, for a completion summary: the file beside
-    the owner's `primary` report plus the one beside each current `qa/*` stage marker's evidence (the
-    same route, node and attempt only; a superseded marker is skipped). Reads only; None when no
-    reading can be judged. A file or marker that cannot be read leaves that reading out."""
+    the owner's `primary` report plus the one beside the current verification stage's marker evidence
+    (`worker_bootstrap.VERIFICATION_UNIT`; the same route, node and attempt only; a superseded marker is
+    skipped). A review stage's file (`qa/plan-review`, `qa/code-review`) is written for its own consumers
+    and is not read here: a plan review judged before the work existed must not outvote the test that
+    ran on it. Parallel verification stages at one place agree only when none says unmet. Reads only;
+    None when no reading can be judged. A marker that cannot be read leaves that reading out; a file
+    that is there but malformed reads as every id unknown, never as no file."""
     readings = []
     try:
-        reading = read_leg_items(route, primary) if primary else None
+        reading = _items_file(route, primary)[1] if primary else None
     except (OSError, ValueError, TypeError):
         reading = None
     if reading:
         readings.append(reading)
     try:
         import capability_route_base as base
+        from worker_bootstrap import VERIFICATION_UNIT
         directory = base.completion_dir(route["route_id"], jobs=jobs)
     except Exception:  # noqa: BLE001 -- no marker directory only means no stage reading
         directory = None
     for node in (route.get("nodes") or []) if directory is not None else ():
         node_id = node.get("id") if isinstance(node, dict) else None
-        if not node_id or not str(node.get("unit") or "").startswith("qa/"):
+        if not node_id or node.get("unit") != VERIFICATION_UNIT:
             continue
         try:
             marker = json.loads((directory / f"{node_id}.json").read_text(encoding="utf-8"))
             if marker.get("state") == "superseded-by-upstream-revision":
                 continue
-            reading = read_leg_items(route, marker["evidence"]["path"])
+            _kind, reading = _items_file(route, marker["evidence"]["path"])
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
-        if reading and reading.get("node") == node_id and reading.get("attempt_id") == marker.get("attempt_id"):
+        if not reading:
+            continue
+        attempt = marker.get("attempt_id")
+        bound = (reading.get("node"), reading.get("attempt_id")) == (node_id, attempt)
+        # A malformed file names no node or attempt to compare; one that does must still match.
+        loose = reading.get("unreadable") and reading.get("node") in (None, node_id) \
+            and reading.get("attempt_id") in (None, attempt)
+        if bound or loose:
             readings.append(reading)
     try:
         return leg_item_states(route, readings)

@@ -1425,8 +1425,10 @@ def review_lineage_routes(route, node_id, *, proved_refresh=None):
     except RouteLineageError as exc:
         raise ValueError(exc.code) from exc
     # A caller that has just proved this route's refresh in the same action passes that proof on,
-    # so the owner and history checks run once for it.
-    refresh=proved_refresh if proved_refresh is not None else verified_ancestor_plan_refresh(route)
+    # so the owner and history checks run once for it. A proof that is not this route's own sealed
+    # refresh is not taken on trust: it is ignored and the full proof runs.
+    refresh=proved_refresh if (proved_refresh is not None
+                               and proved_refresh==route.get("ancestor_plan_refresh")) else verified_ancestor_plan_refresh(route)
     for current, parent in zip(lineage, lineage[1:]):
         if parent.get("effective_intensity") != current.get("effective_intensity"):
             raise ValueError("owner-closure-lineage-context-mismatch:effective_intensity")

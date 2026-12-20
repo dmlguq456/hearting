@@ -5765,6 +5765,52 @@ class RevisedAncestorSuccessorTest(unittest.TestCase):
    with self.assertRaisesRegex(ValueError,"ancestor-revision-refresh-drift"):
     R.review_lineage_routes(forged,"plan-check")
 
+ def test_a_passed_on_refresh_proof_is_taken_only_when_it_is_the_routes_own_sealed_refresh(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   source,prior,_begun,evidence=self._revised_fixture(Path(tmp)/".agent_reports")
+   successor=R.build_continuation_route(prior,resume_from_node="plan-check",
+      requested_boundary="plan-check",reason="fresh review",artifact_root=source["artifact_root"])
+   proof=successor["ancestor_plan_refresh"]
+   ids=[source["route_id"],prior["route_id"],successor["route_id"]]
+   self.assertEqual(sorted(row["route_id"] for row in R.review_lineage_routes(successor,"plan-check",proved_refresh=proof)),sorted(ids))
+   # Another route's proof does not lend `prior` a refresh it does not carry: the full proof runs.
+   with self.assertRaisesRegex(ValueError,"reuse-evidence"):
+    R.review_lineage_routes(prior,"plan-check",proved_refresh=proof)
+   # A proof that differs from the sealed one is ignored, not trusted: the sealed proof is reproved.
+   other={**proof,"current_marker_digest":"sha256:"+"0"*64}
+   self.assertEqual(sorted(row["route_id"] for row in R.review_lineage_routes(successor,"plan-check",proved_refresh=other)),sorted(ids))
+
+ def test_a_review_budget_spent_before_the_ancestor_plan_was_corrected_is_observed_at_the_successor(self):
+  import review_input
+  dn_spec=importlib.util.spec_from_file_location("revised_ancestor_dispatch_node_cap",P.with_name("dispatch-node.py"))
+  DN=importlib.util.module_from_spec(dn_spec); dn_spec.loader.exec_module(DN)
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)/".agent_reports"
+   source,prior,_begun,_evidence=self._revised_fixture(root)
+   cap=DN.REVIEW_ROUND_CAP.max_review_rounds(source["effective_intensity"])
+   with patch_split(review_input,"_route_module",return_value=R):
+    successor=R.build_continuation_route(prior,resume_from_node="plan-check",
+       requested_boundary="plan-check",reason="review revised plan",artifact_root=root)
+    node=successor["nodes"][0]
+    with self._jobs.open("a",encoding="utf-8") as handle:
+     for route_id in (source["route_id"],):
+      for round_no in range(1,cap+1):
+       handle.write(
+        f"2026-09-01T00:00:{round_no:02d}Z\tdone\t{R.ROOT}\t{R.ROOT}\t"
+        f"spent-plan-check-{route_id[-4:]}-{round_no}\t"
+        "attempt_schema_version=2,dispatch_depth=2,registered_worker=1,worker_type=review,"
+        f"route_id={route_id},route_node=plan-check,note=completed-review-blocking,"
+        f"attempt_id=att-spent-{route_id[-4:]}-{round_no}\n")
+    # Observed, not changed (plan section 9): the corrected ancestor plan does not renew the review
+    # budget by itself. The plan's owner-correction revision answers no spent FAIL row, so the lineage
+    # still counts the earlier rounds and admission refuses with the existing "exhausted" state; the
+    # reviewed input is the corrected plan all the same.
+    admission=DN.admit_round(successor,node,self._jobs,record_auto_revisions=False)
+    budget=admission.budget
+    self.assertEqual((budget.state,budget.verdict_rounds,budget.cap),("exhausted",cap,cap))
+    self.assertEqual((budget.round_kind,budget.next_round),("correction",cap+1))
+    self.assertEqual(admission.reviewed_input["sha256"],successor["ancestor_plan_refresh"]["current_evidence"]["sha256"])
+
  def _assert_every_plan_review_reads_the_revised_plan(self, root, source, prior, evidence, review_ids):
   """One shape check shared by the strong and several-owner cases: the successor reopens
   every plan review on the same new plan, through the one boundary helper."""
