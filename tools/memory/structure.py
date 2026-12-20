@@ -913,11 +913,17 @@ def display_topic(name) -> str:
 
 def _note_topics(con, rid, project) -> list:
     """``[(key, display)]`` of the valid inferred topics of ``rid`` written for ``project``, first
-    recorded first, one per key; a topic that cannot be shown is left out."""
-    if not tables_exist(con):
+    recorded first, omitting authored topics and names that cannot be shown."""
+    rows = _valid_rows(con, rid, KIND_TOPIC, project=project)
+    if not rows:
         return []
-    out, seen = [], set()
-    for _kind, value, _key, _batch in _valid_rows(con, rid, KIND_TOPIC, project=project):
+    # Adding an authored topic later leaves the classification fingerprint intact.
+    record = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
+    if record is None:
+        return []
+    seen = {topic_key(name) for name in subject_topics(record[0])}
+    out = []
+    for _kind, value, _key, _batch in rows:
         key, shown = topic_key(value), display_topic(value)
         if not key or not shown or key in seen:
             continue

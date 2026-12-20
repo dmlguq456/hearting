@@ -538,7 +538,9 @@ add or remove a record, and the notes drop first when space runs out:
 
 Every note uses only records inside this project's structure fence (active working/durable; not pending, flagged,
 expired, a disputed preference or in an unresolved sync conflict; history also admits the superseded end) and only
-classification rows whose fingerprint still matches and that no undo removed. A topic name is shown whole with
+classification rows whose fingerprint still matches and that no undo removed. On each record an authored topic
+takes precedence over the same inferred topic, ignoring case and repeated whitespace. Adding it later leaves the
+classification intact and removes that topic from the record's inferred notes and recall seeds. A topic name is shown whole with
 control characters blanked (a name over 60 characters is not shown) and is never put into a command. A missing or
 unreadable classification table leaves every output as it was. There is no switch; worker sessions still get no
 candidates or SessionStart summary, and `bootstrap-context` is unchanged. Authored-topic members of a related

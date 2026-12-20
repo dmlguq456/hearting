@@ -186,6 +186,13 @@ class SessionStartNotesTest(ReadingCase):
         self.classify_many({r1: [TOPIC]})
         self.assertEqual(self.inject(self.mem), self.inject(self.old))
 
+    def test_later_authored_topic_no_longer_counts_as_shared_inference(self):
+        r1, r2, _ = self.approved_case()
+        self.ok("add", "durable", "decision", R1_BODY, "--headline", R1_TITLE, "--topic", TOPIC)
+        after = self.inject(self.mem)
+        self.assertCountEqual(self.events("session-inject")[-1]["injected_ids"], [r1, r2])
+        self.assertNotIn(INJECT_HEAD, after)
+
     def test_a_member_left_out_by_the_cap_does_not_count(self):
         self.approved_case()
         extra = {"MEM_INJECT_MAX_DURABLE": "1"}
@@ -289,6 +296,15 @@ class CandidateNotesTest(ReadingCase):
         self.assertEqual(new_event["result_ids"], old_event["result_ids"])
         self.assertEqual(new_event["suppressed_count"], old_event["suppressed_count"])
         self.assertEqual(new_event["output_utf8_bytes"], len(after.rstrip("\n").encode("utf-8")))
+
+    def test_later_authored_topic_leaves_history_and_other_inferences(self):
+        r1, _r2, _r3 = self.approved_case()
+        self.infer(r1, "quarterly ledger")
+        self.ok("add", "durable", "decision", R1_BODY, "--headline", R1_TITLE, "--topic", TOPIC.upper())
+        lines = self.cand(self.mem, "환불", "--session-id", "later", "--limit", "1").splitlines()
+        at = lines.index(f"- [durable/decision] {r1}: {R1_TITLE}")
+        self.assertEqual(lines[at + 1:at + 3], ["  confirmed: replaces 1 earlier decision",
+                                                "  inferred topic (not evidence): quarterly ledger"])
 
     def test_notes_fit_in_the_byte_budget_history_first(self):
         r1, _r2, _r3 = self.approved_case()
@@ -561,11 +577,26 @@ class RecallRelatedTest(ReadingCase):
         self.assertNotIn("handwritten", tail)
         self.assertIn("  (+1 more under the same topics; list them with `mem topics <topic>`)", tail)
 
+    def test_later_authored_topic_cannot_seed_related_suggestions(self):
+        r1, r2, _ = self.approved_case()
+        self.ok("add", "durable", "decision", R1_BODY, "--headline", R1_TITLE, "--topic", TOPIC)
+        result = self.recall(self.mem, "환불", "--no-touch")
+        self.assertIn(r1, result)
+        self.assertNotIn(RELATED_HEAD, result)
+        # The other record still has an inference and can find the authored member.
+        other = self.recall(self.mem, "휴무일", "--no-touch")
+        self.assertIn(r2, other)
+        self.assertIn(f"…_{r1[-6:]} · {TOPIC}", other.split(RELATED_HEAD, 1)[1])
+
     def test_authored_topic_spacing_from_the_seed_is_found(self):
         seed = self.seed("분기 매출 요약은 표 아래에 쓴다.", "--topic", "monthly  sales")
         member = self.seed("분기 매출 표는 열 너비를 고정한다.", "--headline", "매출 표 열 너비", "--topic", "monthly  sales")
         self.assertIn("monthly  sales", self.row(member)["topics"])
         self.infer(seed, "monthly sales")
+        self.assertNotIn(RELATED_HEAD, self.recall(self.mem, "요약은", "--no-touch"))
+        # A separate result supplies the inference, the first supplies the original spelling.
+        other = self.seed("연간 매출 요약은 부록에서 따로 설명한다.")
+        self.infer(other, "monthly sales")
         tail = self.recall(self.mem, "요약은", "--no-touch").split(RELATED_HEAD, 1)[1]
         self.assertIn(f"…_{member[-6:]} · monthly sales: 매출 표 열 너비", tail)
 
