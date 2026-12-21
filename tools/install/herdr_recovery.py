@@ -23,6 +23,7 @@ Backup paths (`backup_path`: restricted store, record source) and runtime paths
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import datetime as dt
 import fcntl
@@ -50,6 +51,12 @@ STATE_MAX_BYTES = 4 * 1024 * 1024
 PAYLOAD_MAX_BYTES = 256 * 1024 * 1024
 MAX_WORKSPACES, MAX_TABS, MAX_PANES, MAX_DEPTH = 128, 64, 256, 64
 DEFAULT_MAX_AGE_MINUTES = 60
+# Save cadence: knobs of the one shared policy (env or flags), never per-host entries.
+DEFAULT_COALESCE_SECONDS = 30            # a changed layout settles this long before one record is written
+DEFAULT_MAX_DEFER_SECONDS = 300          # ... but a burst never delays the write beyond this bound
+DEFAULT_TRANSCRIPT_INTERVAL_MINUTES = 30  # full restricted generation (native conversation files)
+FETCH_TIMEOUT_SECONDS = 90
+CADENCE_FILE = "cadence.json"
 SOCKET_PATH_LIMIT = 100
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
@@ -937,10 +944,149 @@ def _host_facts(env) -> dict:
 
 # ---------------------------------------------------------------- snapshot
 
+def cadence_policy(env, *, coalesce_seconds=None, max_defer_seconds=None, transcript_interval_minutes=None,
+                   keep_recent=None, keep_daily=None) -> dict:
+    """Effective knobs: flag > shared-policy environment > default. Invalid values are refused, not guessed."""
+    def pick(flag, name, default, low):
+        raw = flag if flag is not None else env.get(name)
+        if raw in (None, ""):
+            return default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise RecoveryError("policy-invalid", f"{name} must be an integer", exit_code=64) from None
+        if value < low:
+            raise RecoveryError("policy-invalid", f"{name} must be at least {low}", exit_code=64)
+        return value
+    return {"coalesce_seconds": pick(coalesce_seconds, "HEARTING_RECOVERY_COALESCE_SECONDS", DEFAULT_COALESCE_SECONDS, 0),
+            "max_defer_seconds": pick(max_defer_seconds, "HEARTING_RECOVERY_MAX_DEFER_SECONDS", DEFAULT_MAX_DEFER_SECONDS, 0),
+            "transcript_interval_minutes": pick(transcript_interval_minutes, "HEARTING_RECOVERY_TRANSCRIPT_INTERVAL_MINUTES",
+                                                DEFAULT_TRANSCRIPT_INTERVAL_MINUTES, 0),
+            "keep_recent": pick(keep_recent, "HEARTING_RECOVERY_KEEP_RECENT", None, 1),
+            "keep_daily": pick(keep_daily, "HEARTING_RECOVERY_KEEP_DAILY", None, 0)}
+
+
+def portable_digest(state: dict, mapping: list[dict]) -> str:
+    """Digest of exactly what the portable record carries as state: layout plus each pane's native reference.
+    Capture status, payloads and every timestamp are left out, so it is the same before and after a capture."""
+    refs = []
+    for e in mapping:
+        item = [e["workspace"], e["tab"], e["pane"], e["runtime"], e["native_id"], e["ref_source"]]
+        if e["status"] == "mapping-invalid":
+            item.append(e.get("reason"))
+        refs.append(item)
+    return _sha(canonical({"state": state, "refs": sorted(refs, key=lambda r: [str(x) for x in r])}))
+
+
+def _store_time(text) -> dt.datetime | None:
+    """A memory-store timestamp (ISO with or without zone, or SQLite `YYYY-MM-DD HH:MM:SS` in UTC)."""
+    if not isinstance(text, str):
+        return None
+    try:
+        when = dt.datetime.fromisoformat(text.strip().replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)
+
+
+def _age_minutes(when: dt.datetime | None, now: dt.datetime) -> float | None:
+    return None if when is None else round(max((now - when).total_seconds(), 0) / 60, 1)
+
+
+def _cadence_load(ns: Path) -> dict:
+    """Host-local cadence memory (digests and times only). Missing or unreadable means a fresh start."""
+    try:
+        raw, _ = read_stable(ns / CADENCE_FILE, 64 * 1024)
+        data = json.loads(raw)
+    except (RecoveryError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("schema") == 1 else {}
+
+
+def _cadence_save(ns: Path, data: dict) -> None:
+    tmp = ns / f".cadence-{secrets.token_hex(4)}"
+    _write_private(tmp, canonical({**data, "schema": 1}) + b"\n")
+    os.replace(tmp, ns / CADENCE_FILE)
+
+
+def transcript_fingerprint(mapping: list[dict], env) -> str | None:
+    """Cheap change marker for the conversation files the mapping points at (size and mtime, content unread).
+    ``None`` means it cannot be told cheaply (OpenCode is exported through its CLI, not read from a file), so a
+    due full generation then always captures."""
+    wanted = {(e["runtime"], e["native_id"]) for e in mapping if e["native_id"] and e["runtime"] in RUNTIMES}
+    if any(runtime == "opencode" for runtime, _ in wanted):
+        return None
+    roots, items = native_roots(env), []
+    for runtime, native_id in sorted(wanted):
+        for path in _find_files(runtime, roots[runtime], native_id):
+            with contextlib.suppress(OSError):
+                st = os.lstat(path)
+                items.append([runtime, native_id, st.st_size, st.st_mtime_ns])
+    return _sha(canonical(items))
+
+
+def _remote_view(row: dict | None, now: dt.datetime) -> dict:
+    """Remote confirmation (phase b) of one record, from what the memory store exposes; never guessed."""
+    ex = (row or {}).get("exchange")
+    if not isinstance(ex, dict):
+        return {"status": "remote-confirmation-unsupported", "reason": "store-does-not-expose-exchange-state",
+                "remote_confirmed_age_minutes": None}
+    if ex.get("origin") == "remote":
+        return {"status": "remote-confirmation-unsupported", "reason": "record-from-another-host",
+                "remote_confirmed_age_minutes": None, "fetched_age_minutes": _age_minutes(_store_time(ex.get("applied_at")), now)}
+    if row.get("remote_enabled") is False:
+        return {"status": "remote-not-configured", "remote_confirmed_age_minutes": None, "outbox_state": ex.get("outbox_state")}
+    if ex.get("outbox_state") == "confirmed" and _store_time(ex.get("confirmed_at")):
+        return {"status": "confirmed", "remote_confirmed_age_minutes": _age_minutes(_store_time(ex["confirmed_at"]), now),
+                "outbox_state": "confirmed"}
+    return {"status": "pending", "remote_confirmed_age_minutes": None, "outbox_state": ex.get("outbox_state"),
+            "queued_age_minutes": _age_minutes(_store_time(ex.get("queued_at")), now)}
+
+
+def fetch_remote(env, mem_cli=None, timeout=FETCH_TIMEOUT_SECONDS) -> dict:
+    """Phase (c): fetch and fold recent remote memory state now, through the existing sync command, instead of
+    waiting for lazy read sync. A failure is reported and discovery falls back to the local store."""
+    fallback = {"fallback": "local-state"}
+    try:
+        done = _mem(["sync", "--json"], env, mem_cli, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"status": "fetch-failed", "reason": "timeout", **fallback}
+    except (OSError, subprocess.SubprocessError):
+        return {"status": "fetch-failed", "reason": "memory-command-unavailable", **fallback}
+    data = None
+    for line in reversed((done.stdout or "").splitlines()):
+        if line.startswith("{"):
+            with contextlib.suppress(ValueError):
+                data = json.loads(line)
+                break
+    if not isinstance(data, dict):
+        return {"status": "fetch-failed", "reason": f"sync-output-unreadable (exit {done.returncode})", **fallback}
+    status, code, reason = data.get("status"), data.get("exit_code"), data.get("reason")
+    if status in ("remote-confirmed", "folded") and code == 0:
+        return {"status": "fetched", "sync_status": status}
+    if status == "fetched":
+        return {"status": "fetched", "sync_status": status, "warning": reason}
+    if status in ("local-only", "not-configured"):
+        return {"status": "fetch-not-configured", "reason": "no memory exchange remote is configured", **fallback}
+    return {"status": "fetch-failed", "reason": str(reason or status)[:120], **fallback}
+
+
+# ---------------------------------------------------------------- snapshot
+
 def snapshot(*, session=None, source_root=None, session_json=None, backup_root=None, keep_recent=None,
-             keep_daily=None, publish_record=False, layout_only=False, env=None, now=None, mem_cli=None) -> dict:
+             keep_daily=None, publish_record=False, layout_only=False, cadence=False, force=False,
+             coalesce_seconds=None, max_defer_seconds=None, transcript_interval_minutes=None,
+             env=None, now=None, mem_cli=None) -> dict:
+    """Save the layout record and/or a full generation.
+
+    Without ``cadence`` this is the explicit snapshot: one full generation, then the record. With ``cadence`` it is
+    the change-driven tick a scheduler runs: unchanged state writes nothing, a burst is coalesced into one write,
+    and the full generation (native conversation files) follows its own, slower interval."""
     env = dict(os.environ if env is None else env)
     when = _now(now)
+    policy = cadence_policy(env, coalesce_seconds=coalesce_seconds, max_defer_seconds=max_defer_seconds,
+                            transcript_interval_minutes=transcript_interval_minutes, keep_recent=keep_recent,
+                            keep_daily=keep_daily)
     endpoint = _check_endpoint(session or "default")
     root = resolve_backup_root(backup_root, env)
     identity = snapshot_identity(env)
@@ -950,12 +1096,33 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         raise _unavailable("source-state-missing", f"no saved Herdr state at {src_json} (method {source['method']})")
     ns = _private_dir(_private_dir(root, identity), endpoint)
     with _namespace_lock(ns):
-        for leftover in ns.glob(".stage-*"):     # we hold the lock: any earlier stage is a crashed run
-            _safe_unlink_tree(leftover)
-        for leftover in ns.glob(".trash-*"):
-            _safe_unlink_tree(leftover)
+        for leftover in (*ns.glob(".stage-*"), *ns.glob(".trash-*"), *ns.glob(".cadence-*")):
+            _safe_unlink_tree(leftover)           # we hold the lock: any earlier stage is a crashed run
         gens = list_generations(ns)
         previous = (gens[0][0], gens[0][1]) if gens else None
+        cs = _cadence_load(ns)
+        raw, st = read_stable(src_json, STATE_MAX_BYTES)
+        try:
+            state, mapping_now, _ = normalize_state(json.loads(raw))
+        except ValueError as exc:
+            raise RecoveryError("inconsistent-state", "saved state is not JSON") from exc
+        digest = portable_digest(state, mapping_now)
+        fingerprint = transcript_fingerprint(mapping_now, env)
+        saved_at = dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
+        plan = _plan_cadence(cs, previous, digest, fingerprint, saved_at, when, policy, publish_record, force) if cadence \
+            else {"mode": "full"}
+        base = {"cadence": cadence, "policy": {k: policy[k] for k in ("coalesce_seconds", "max_defer_seconds",
+                                                                         "transcript_interval_minutes")},
+                "portable_digest": digest, "runtime_path": source["session_dir"], "source_method": source["method"],
+                "backup_path": str(ns), "saved_at": _iso(saved_at)}
+        if plan["mode"] in ("unchanged", "deferred-burst"):
+            cs = {**cs, "checked_at": _iso(when), **plan.get("cs", {})}
+            _cadence_save(ns, cs)
+            return {**base, "status": plan["mode"], "exit": 0, "mode": plan["mode"], "detail": plan["detail"],
+                    "ages": _ages(cs, previous, when), "record": None}
+        if plan["mode"] == "record":
+            return _light_record(ns, cs, previous, state, mapping_now, digest, saved_at, source, identity, endpoint,
+                                 env, when, mem_cli, base)
         stage = ns / f".stage-{secrets.token_hex(6)}"
         os.mkdir(stage, 0o700)
         try:
@@ -968,20 +1135,90 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
             shutil.rmtree(stage, ignore_errors=True)
             raise
         _fsync_dir(ns)
-        verified, digest = verify_bundle(ns / gen, full=False)
-        pruned = _prune(ns, keep_recent, keep_daily)
-        result = {"status": "complete" if verified["complete"] else "partial", "exit": 0, "generation": gen,
-                  "backup_path": str(ns / gen), "runtime_path": source["session_dir"],
-                  "source_method": source["method"], "saved_at": verified["saved_at"],
-                  "captured_at": verified["captured_at"], "manifest_sha256": digest, "pruned": pruned,
+        verified, manifest_digest = verify_bundle(ns / gen, full=False)
+        pruned = _prune(ns, policy["keep_recent"], policy["keep_daily"])
+        cs = {**cs, "full_generation": gen, "full_digest": portable_digest(verified["state"], verified["mapping"]),
+              "full_fingerprint": fingerprint, "full_at": verified["captured_at"], "checked_at": _iso(when)}
+        _cadence_save(ns, cs)
+        result = {**base, "status": "complete" if verified["complete"] else "partial", "exit": 0, "mode": "full",
+                  "generation": gen, "backup_path": str(ns / gen), "saved_at": verified["saved_at"],
+                  "captured_at": verified["captured_at"], "manifest_sha256": manifest_digest, "pruned": pruned,
                   "summary": summarize(verified), "omissions": verified["omissions"], "record": None}
         if publish_record:
             try:
-                result["record"] = publish_record_for(verified, digest, f"{identity}/{endpoint}/{gen}", env, mem_cli)
+                result["record"] = publish_record_for(verified, manifest_digest, f"{identity}/{endpoint}/{gen}", env, mem_cli,
+                                                      now=when)
+                cs = {**cs, "published_digest": cs["full_digest"], "published_generation": gen,
+                      "published_at": _iso(when), "pending_since": None}
+                _cadence_save(ns, cs)
             except RecoveryError as exc:
-                result.update(record={"status": exc.code, "detail": exc.detail}, exit=1,
-                              status="record-publish-failed")
+                result.update(record={"status": exc.code, "detail": exc.detail}, exit=1, status="record-publish-failed")
+        result["ages"] = _ages(cs, (gen, verified), when)
         return result
+
+
+def _ages(cs: dict, latest, now: dt.datetime) -> dict:
+    """Phase (a) ages from host-local facts: when the record's state was saved, when the full generation
+    (native conversation files) was saved, and when a tick last confirmed the state is still covered."""
+    transcript = _parse_iso(latest[1]["captured_at"]) if latest else None
+    published = _store_time(cs.get("published_at"))
+    return {"saved_age_minutes": _age_minutes(published, now), "transcript_saved_age_minutes": _age_minutes(transcript, now),
+            "last_tick_age_minutes": _age_minutes(_store_time(cs.get("checked_at")), now)}
+
+
+def _plan_cadence(cs, latest, digest, fingerprint, saved_at, when, policy, publish_record, force) -> dict:
+    """Decide one tick: ``unchanged`` | ``deferred-burst`` | ``record`` (layout/mapping only) | ``full``."""
+    layout_changed = publish_record and digest != cs.get("published_digest")
+    # A record whose pointer trails the newest generation (its publication failed once) is republished at once.
+    pointer_behind = publish_record and latest is not None and cs.get("published_generation") != latest[0]
+    interval = dt.timedelta(minutes=policy["transcript_interval_minutes"])
+    first = latest is None
+    stale_cs = cs.get("full_generation") != (latest[0] if latest else None)
+    interval_elapsed = first or when - _parse_iso(latest[1]["captured_at"]) >= interval
+    full_due = force or first or (interval_elapsed and (stale_cs or digest != cs.get("full_digest")
+                                                       or fingerprint is None or fingerprint != cs.get("full_fingerprint")))
+    if not layout_changed and not pointer_behind and not full_due:
+        return {"mode": "unchanged", "detail": "no portable change and no conversation change since the last save",
+                "cs": {"pending_since": None}}
+    if layout_changed and not force:
+        quiet = (when - saved_at).total_seconds()
+        pending = _store_time(cs.get("pending_since")) or when
+        waited = (when - pending).total_seconds()
+        if quiet < policy["coalesce_seconds"] and waited < policy["max_defer_seconds"]:
+            return {"mode": "deferred-burst", "cs": {"pending_since": _iso(pending)},
+                    "detail": f"state changed {max(quiet, 0):.0f}s ago (coalesce {policy['coalesce_seconds']}s); "
+                              f"deferred {waited:.0f}s of at most {policy['max_defer_seconds']}s"}
+    return {"mode": "full" if full_due else "record"}
+
+
+def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, identity, endpoint, env, when,
+                  mem_cli, base) -> dict:
+    """Publish the layout and native-ID mapping alone; conversations come from the newest full generation."""
+    name, manifest = latest
+    _, manifest_digest = verify_bundle(ns / name, full=False)
+    payload_of = {(e["runtime"], e["native_id"]): e for e in manifest["mapping"] if e["status"] == "resume-eligible"}
+    mapping = []
+    for entry in mapping_now:
+        known = payload_of.get((entry["runtime"], entry["native_id"]))
+        mapping.append({**entry, "status": "resume-eligible"} if known else dict(entry))
+        if known:
+            mapping[-1].pop("reason", None)
+    doc = {"producer": {**_host_facts(env), "hearting": "herdr-recovery/1"}, "source": {"endpoint": endpoint},
+           "generation": name, "captured_at": _iso(when), "saved_at": _iso(saved_at), "state": state, "mapping": mapping,
+           "complete": all(e["status"] == "resume-eligible" for e in mapping), "transcript_saved_at": manifest["captured_at"]}
+    result = {**base, "mode": "record", "generation": name, "captured_at": doc["captured_at"], "saved_at": doc["saved_at"],
+              "manifest_sha256": manifest_digest, "summary": summarize(doc), "record": None}
+    try:
+        result["record"] = publish_record_for(doc, manifest_digest, f"{identity}/{endpoint}/{name}", env, mem_cli, now=when)
+    except RecoveryError as exc:
+        result.update(record={"status": exc.code, "detail": exc.detail}, exit=1, status="record-publish-failed",
+                      ages=_ages(cs, latest, when))
+        return result                              # nothing advanced: the last record stays, the next tick retries
+    cs = {**cs, "published_digest": digest, "published_generation": name, "published_at": _iso(when),
+          "pending_since": None, "checked_at": _iso(when)}
+    _cadence_save(ns, cs)
+    result.update(status="record-published", exit=0, ages=_ages(cs, latest, when))
+    return result
 
 
 def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when, layout_only, previous):
@@ -1081,6 +1318,8 @@ def build_record(doc: dict, digest: str, pointer: str) -> bytes:
         mapping.append(item)
     record = {"schema": RECORD_SCHEMA, "source": f"{doc['producer']['identity']}/{doc['source']['endpoint']}",
               "generation": doc["generation"], "captured_at": doc["captured_at"], "saved_at": doc["saved_at"],
+              "transcript_saved_at": doc.get("transcript_saved_at") or doc["captured_at"],
+              "portable_digest": portable_digest(doc["state"], doc["mapping"]),
               "machine": {"identity": doc["producer"]["identity"], "hostname": doc["producer"]["hostname"],
                           "herdr_version": doc["producer"]["herdr_version"],
                           "runtime_versions": doc["producer"]["runtime_versions"]},
@@ -1107,11 +1346,11 @@ def validate_record(body) -> dict:
     if not isinstance(doc, dict) or doc.get("schema") != RECORD_SCHEMA:
         raise RecoveryError("record-unsupported", "record schema")
     _forbid(doc)
-    if set(doc) != {"schema", "source", "generation", "captured_at", "saved_at", "machine", "state", "mapping",
-                    "complete", "pointer", "workflow_state"}:
+    if set(doc) != {"schema", "source", "generation", "captured_at", "saved_at", "transcript_saved_at", "portable_digest",
+                    "machine", "state", "mapping", "complete", "pointer", "workflow_state"}:
         raise RecoveryError("record-unknown-field", "top level")
     _forbid(doc)
-    _parse_iso(doc["captured_at"]), _parse_iso(doc["saved_at"])
+    _parse_iso(doc["captured_at"]), _parse_iso(doc["saved_at"]), _parse_iso(doc["transcript_saved_at"])
     if not GEN_RE.fullmatch(str(doc["generation"])) or not re.fullmatch(r"[\w.-]{1,128}/[\w.-]{1,64}", str(doc["source"])):
         raise RecoveryError("record-malformed", "generation or source")
     machine = doc["machine"]
@@ -1124,6 +1363,8 @@ def validate_record(body) -> dict:
         raise RecoveryError("record-malformed", "machine facts")
     state, _, _ = normalize_state(doc["state"], strict=True)
     validate_mapping(doc["state"], doc["mapping"])
+    if doc["portable_digest"] != portable_digest(doc["state"], doc["mapping"]):
+        raise RecoveryError("record-malformed", "portable digest differs from the layout and mapping")
     pointer = doc["pointer"]
     if (not isinstance(pointer, dict) or set(pointer) != {"store", "manifest_sha256"}
             or not POINTER_RE.fullmatch(str(pointer["store"])) or not SHA_RE.fullmatch(str(pointer["manifest_sha256"]))
@@ -1140,11 +1381,14 @@ def _mem_cli(mem_cli) -> list[str]:
 
 
 def _mem(args, env, mem_cli, timeout=120):
-    return subprocess.run([*_mem_cli(mem_cli), *args], capture_output=True, text=True, timeout=timeout,
-                          env=dict(env), cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL)
+    # An empty private working directory: the memory command treats its cwd as a project root, and a shared temp
+    # directory could contain the exchange checkout (which it refuses to sit inside a project tree).
+    with tempfile.TemporaryDirectory(prefix="hrec-cwd-") as cwd:
+        return subprocess.run([*_mem_cli(mem_cli), *args], capture_output=True, text=True, timeout=timeout,
+                              env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL)
 
 
-def publish_record_for(doc, digest, pointer, env, mem_cli=None) -> dict:
+def publish_record_for(doc, digest, pointer, env, mem_cli=None, now=None) -> dict:
     """Write the source-keyed record into the memory exchange. Called only after the generation verified."""
     body = build_record(doc, digest, pointer).decode("utf-8")
     key = f"herdr-recovery:{doc['producer']['identity']}:{doc['source']['endpoint']}"
@@ -1159,12 +1403,15 @@ def publish_record_for(doc, digest, pointer, env, mem_cli=None) -> dict:
     found = [r for r in read_records(env, mem_cli)[0] if r.get("source_key") == key and r["body"] == body]
     if not found:
         raise RecoveryError("record-publish-failed", "stored body differs from what was published (masked or stale)")
-    return {"status": "published", "source": doc["source"]["endpoint"], "key": key, "bytes": len(body.encode())}
+    return {"status": "published", "source": doc["source"]["endpoint"], "key": key, "bytes": len(body.encode()),
+            "remote": _remote_view(found[0], _now(now))}
 
 
 def read_records(env, mem_cli=None) -> tuple[list[dict], str | None]:
     try:
         done = _mem(["recovery-records"], env, mem_cli, timeout=60)
+        if done.returncode == 2 and "invalid choice" in (done.stderr or ""):
+            raise _unavailable("memory-tool-outdated", "the memory tool in use predates recovery records; update Hearting there")
         data = json.loads(done.stdout)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise _unavailable("memory-unavailable", "the memory store could not be read") from exc
@@ -1174,13 +1421,18 @@ def read_records(env, mem_cli=None) -> tuple[list[dict], str | None]:
     for row in data.get("records", []):
         source = row.get("source") or ""
         row["source_key"] = source
+        row["remote_enabled"] = data.get("remote_enabled")
         rows.append(row)
     return rows, data.get("last_sync_applied_at")
 
 
-def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, backup_root=None, now=None) -> dict:
-    """Group the local store's recovery records per source; newest valid wins, conflicts are reported."""
+def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, backup_root=None, now=None, fetch=False) -> dict:
+    """Group the local store's recovery records per source; newest valid wins, conflicts are reported.
+
+    ``fetch`` first runs the explicit remote fetch (phase c); its outcome is reported and a failure falls
+    back to what this store already holds."""
     when = _now(now)
+    fetched = fetch_remote(env, mem_cli) if fetch else {"status": "fetch-skipped"}
     rows, applied = read_records(env, mem_cli)
     by_source: dict[str, list] = {}
     problems = []
@@ -1213,12 +1465,17 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
             except RecoveryError:
                 state = {"status": "bundle-unavailable", "reason": "generation-not-found"}
         sources.append({"source": name, "generation": doc["generation"], "captured_at": doc["captured_at"],
-                        "age_minutes": round(age, 1), "stale": age > max_age_minutes, "complete": doc["complete"],
+                        "age_minutes": round(age, 1), "saved_age_minutes": round(age, 1),
+                        "transcript_saved_at": doc["transcript_saved_at"],
+                        "transcript_saved_age_minutes": _age_minutes(_parse_iso(doc["transcript_saved_at"]), when),
+                        "remote": _remote_view(row, when),
+                        "remote_confirmed_age_minutes": _remote_view(row, when)["remote_confirmed_age_minutes"],
+                        "stale": age > max_age_minutes, "complete": doc["complete"],
                         "store_updated": row.get("store_updated"), "pointer": state,
                         "conflict": len(items) > 1, "record_id": row.get("id"),
                         "summary": {"agent_panes": len(doc["mapping"]),
                                     "resume_eligible": sum(1 for e in doc["mapping"] if e["status"] == "resume-eligible")}})
-    return {"sources": sources, "problems": problems, "last_sync_applied_at": applied,
+    return {"sources": sources, "problems": problems, "last_sync_applied_at": applied, "fetch": fetched,
             "backup_path": str(root) if root else None, "backup_root_status": root_note or "ok"}
 
 
@@ -1229,7 +1486,8 @@ def check_bundle(path, env, *, require_complete=False) -> dict:
     return {"status": _classify(doc), "exit": 1 if require_complete and not doc["complete"] else 0,
             "generation": doc["generation"], "backup_path": str(path), "manifest_sha256": digest,
             "summary": summarize(doc), "findings": _compat(doc["state"], doc["mapping"], env),
-            "producer": doc["producer"], "captured_at": doc["captured_at"], "omissions": doc["omissions"]}
+            "producer": doc["producer"], "captured_at": doc["captured_at"], "omissions": doc["omissions"],
+            "ages": {"transcript_saved_age_minutes": _age_minutes(_parse_iso(doc["captured_at"]), _now())}}
 
 
 def _classify(doc) -> str:
@@ -1263,11 +1521,17 @@ def _compat(state: dict, mapping: list[dict], env) -> list[dict]:
 
 
 def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, require_complete=False,
-                 env=None, now=None) -> dict:
+                 env=None, now=None, mem_cli=None) -> dict:
+    """Newest verified generation of this host, plus the three distinct ages.
+
+    Freshness is judged by the last tick that confirmed the saved state still covers the source, not by the age of
+    the newest generation: an idle host takes no new generation and must not read as stale. A host with no tick
+    record (a generation taken before cadence existed) falls back to the generation's age."""
     env = dict(os.environ if env is None else env)
     endpoint = _check_endpoint(session or "default")
     root = resolve_backup_root(backup_root, env)
-    ns = root / snapshot_identity(env) / endpoint
+    identity = snapshot_identity(env)
+    ns = root / identity / endpoint
     if not ns.is_dir():
         return {"status": "no-verified-generation", "exit": 1, "backup_path": str(ns),
                 "detail": "no snapshot has been taken for this host and endpoint"}
@@ -1276,16 +1540,35 @@ def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_
         return {"status": "no-verified-generation", "exit": 1, "backup_path": str(ns),
                 "detail": "no generation verifies"}
     name, doc, digest = latest
-    age = (_now(now) - _parse_iso(doc["captured_at"])).total_seconds() / 60
+    when = _now(now)
+    cs = _cadence_load(ns)
+    age = (when - _parse_iso(doc["captured_at"])).total_seconds() / 60
+    ages = _ages(cs, (name, doc), when)
+    basis, fresh_age = ("last-tick", ages["last_tick_age_minutes"]) if ages["last_tick_age_minutes"] is not None \
+        else ("generation", age)
     status, code = _classify(doc), 0
-    if age > max_age_minutes:
+    if fresh_age > max_age_minutes:
         status, code = "stale", 1
     elif require_complete and not doc["complete"]:
         status, code = "incomplete", 1
     return {"status": status, "exit": code, "generation": name, "backup_path": str(ns / name),
             "captured_at": doc["captured_at"], "age_minutes": round(age, 1), "max_age_minutes": max_age_minutes,
+            "stale_basis": basis, "ages": ages, "remote": _own_remote(identity, endpoint, env, mem_cli, when),
             "complete": doc["complete"], "manifest_sha256": digest, "summary": summarize(doc),
             "omissions": doc["omissions"]}
+
+
+def _own_remote(identity, endpoint, env, mem_cli, when) -> dict:
+    """Remote confirmation (phase b) of this host's own record, from the memory store; typed when it cannot be told."""
+    try:
+        rows, _ = read_records(env, mem_cli)
+    except RecoveryError as exc:
+        return {"status": "remote-confirmation-unsupported", "reason": exc.code, "remote_confirmed_age_minutes": None}
+    key = f"herdr-recovery:{identity}:{endpoint}"
+    mine = [r for r in rows if r.get("source_key") == key]
+    if not mine:
+        return {"status": "no-record-published", "remote_confirmed_age_minutes": None}
+    return _remote_view(mine[0], when)
 
 
 # ---------------------------------------------------------------- restore
@@ -1332,7 +1615,7 @@ def _live_ids(env) -> set[tuple[str, str]]:
     return out
 
 
-def _load_view(bundle, record, backup_root, env, mem_cli, now):
+def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
     """Unified restore source: ``{state, mapping, origin, bundle_dir, unavailable_reason, ...}``."""
     if bundle:
         _assert_trusted_location(Path(bundle))
@@ -1340,7 +1623,7 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now):
         return {"origin": "bundle", "doc": doc, "state": doc["state"], "mapping": doc["mapping"],
                 "bundle_dir": Path(bundle), "reason": None, "generation": doc["generation"],
                 "backup_path": str(bundle), "source": f"{doc['producer']['identity']}/{doc['source']['endpoint']}"}
-    found = discover(env, mem_cli, backup_root=backup_root, now=now)
+    found = discover(env, mem_cli, backup_root=backup_root, now=now, fetch=fetch)
     wanted = [s for s in found["sources"] if record in (s["source"], s["source"].replace("/", ":"))]
     if not wanted:
         if found["problems"]:
@@ -1362,9 +1645,9 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now):
         root = resolve_backup_root(backup_root, env)
         try:
             manifest, digest = verify_bundle(root / doc["pointer"]["store"], full=True)
-            if digest == doc["pointer"]["manifest_sha256"] and manifest["state"] == doc["state"]:
+            if digest == doc["pointer"]["manifest_sha256"]:
                 bundle_dir = root / doc["pointer"]["store"]
-                doc = {**doc, "mapping": manifest["mapping"]}
+                doc = {**doc, "mapping": _join_payloads(doc["mapping"], manifest["mapping"])}
             else:
                 reason = "bundle-mismatch"
         except RecoveryError as exc:
@@ -1373,11 +1656,30 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now):
         reason = state.get("reason") or state["status"]
     return {"origin": "record", "doc": doc, "state": doc["state"], "mapping": doc["mapping"],
             "bundle_dir": bundle_dir, "reason": reason, "generation": doc["generation"],
-            "backup_path": str(bundle_dir) if bundle_dir else None, "source": doc["source"]}
+            "backup_path": str(bundle_dir) if bundle_dir else None, "source": doc["source"],
+            "fetch": found.get("fetch")}
+
+
+def _join_payloads(record_mapping: list[dict], bundle_mapping: list[dict]) -> list[dict]:
+    """The record's layout and mapping are the truth for panes; a conversation is attached only where the (newer or
+    older) full generation holds a verified payload for the very same runtime and native ID. A pane the
+    generation lacks keeps its mapping and simply has no conversation: it never invalidates the layout."""
+    held = {(e["runtime"], e["native_id"]): e for e in bundle_mapping if e["status"] == "resume-eligible" and e.get("payload")}
+    out = []
+    for entry in record_mapping:
+        known = held.get((entry["runtime"], entry["native_id"]))
+        if known:
+            out.append({**entry, "status": "resume-eligible", "payload": known["payload"]})
+            out[-1].pop("reason", None)
+        else:
+            out.append({**entry, "status": entry["status"] if entry["status"] != "resume-eligible" else "mapping-only",
+                        "reason": entry.get("reason") or "payload-not-captured"})
+            out[-1].pop("payload", None)
+    return out
 
 
 def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume=False, source_fenced=False,
-            backup_root=None, env=None, now=None, mem_cli=None) -> dict:
+            backup_root=None, env=None, now=None, mem_cli=None, fetch=False) -> dict:
     env = dict(os.environ if env is None else env)
     if bool(bundle) == bool(record):
         raise RecoveryError("usage", "pass exactly one of --bundle or --record", exit_code=64)
@@ -1387,7 +1689,7 @@ def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume
                             exit_code=64)
     if enable_native_resume and not apply:
         raise RecoveryError("usage", "--enable-native-resume only applies with --apply", exit_code=64)
-    view = _load_view(bundle, record, backup_root, env, mem_cli, now)
+    view = _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=fetch)
     into = Path(into)
     extra = ([Path(view["backup_path"])] if view["backup_path"] else []) + list(native_roots(env).values())
     _guard_target(into, env, extra)
@@ -1396,7 +1698,8 @@ def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume
               "source": view["source"], "generation": view["generation"], "backup_path": view["backup_path"],
               "runtime_path": str(into), "native_resume": bool(enable_native_resume), "panes": plan["panes"],
               "findings": plan["findings"], "layout": summarize({"state": view["state"], "mapping": view["mapping"]}),
-              "attach": str(into / "attach.sh"), "conversation_reason": view["reason"]}
+              "attach": str(into / "attach.sh"), "conversation_reason": view["reason"],
+              "fetch": view.get("fetch") or {"status": "fetch-skipped"}}
     if not apply:
         return result
     _stage(into, view, plan, env, enable_native_resume, result)
@@ -1551,6 +1854,13 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--keep-daily", type=int, help="Also keep the newest verified generation of the last D days")
     p.add_argument("--publish-record", action="store_true", help="Publish the portable record through the memory exchange")
     p.add_argument("--layout-only", action="store_true", help="Skip conversation payloads")
+    p.add_argument("--cadence", action="store_true",
+                   help="Scheduler tick: write nothing when unchanged, coalesce bursts, take a full generation on its own interval")
+    p.add_argument("--force", action="store_true", help="With --cadence: write now, ignoring unchanged/coalescing")
+    p.add_argument("--coalesce-seconds", type=int, help=f"Settle time for a changed layout (HEARTING_RECOVERY_COALESCE_SECONDS, default {DEFAULT_COALESCE_SECONDS})")
+    p.add_argument("--max-defer-seconds", type=int, help=f"Longest a burst may delay a write (HEARTING_RECOVERY_MAX_DEFER_SECONDS, default {DEFAULT_MAX_DEFER_SECONDS})")
+    p.add_argument("--transcript-interval-minutes", type=int,
+                   help=f"Full generation interval (HEARTING_RECOVERY_TRANSCRIPT_INTERVAL_MINUTES, default {DEFAULT_TRANSCRIPT_INTERVAL_MINUTES})")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("check", help="Verify a generation (or the newest one) and the compatibility of this host")
     group = p.add_mutually_exclusive_group(required=True)
@@ -1564,6 +1874,8 @@ def add_parsers(session_sub, parser_class) -> None:
     p = sub.add_parser("list", help="List recovery records that reached this store through the memory exchange")
     p.add_argument("--max-age-minutes", type=int, default=DEFAULT_MAX_AGE_MINUTES)
     p.add_argument("--backup-root")
+    p.add_argument("--fetch", action=argparse.BooleanOptionalAction, default=True,
+                   help="Fetch recent remote memory state through `mem sync` first (default on; --no-fetch uses the local store as is)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("restore", help="Dry-run (default) or stage a recovered layout in a new isolated root")
     group = p.add_mutually_exclusive_group(required=True)
@@ -1571,6 +1883,8 @@ def add_parsers(session_sub, parser_class) -> None:
     group.add_argument("--record", help="Source from `recovery list` (identity/endpoint)")
     p.add_argument("--into", required=True, help="New root to build; it must not exist")
     p.add_argument("--backup-root")
+    p.add_argument("--fetch", action=argparse.BooleanOptionalAction, default=True,
+                   help="With --record: fetch recent remote memory state through `mem sync` first (default on)")
     p.add_argument("--apply", action="store_true", help="Build the isolated root (default is a dry run)")
     p.add_argument("--enable-native-resume", action="store_true",
                    help="Turn on Herdr native resume in the isolated config and install payloads (needs --source-fenced)")
@@ -1587,20 +1901,23 @@ def run(args) -> dict:
         if cmd == "snapshot":
             result = snapshot(session=args.session, source_root=args.source_root, session_json=args.session_json,
                               backup_root=args.backup_root, keep_recent=args.keep_recent, keep_daily=args.keep_daily,
-                              publish_record=args.publish_record, layout_only=args.layout_only, env=env)
+                              publish_record=args.publish_record, layout_only=args.layout_only, env=env,
+                              cadence=args.cadence, force=args.force, coalesce_seconds=args.coalesce_seconds,
+                              max_defer_seconds=args.max_defer_seconds,
+                              transcript_interval_minutes=args.transcript_interval_minutes)
         elif cmd == "check":
             result = (check_bundle(args.bundle, env, require_complete=args.require_complete) if args.bundle else
                       check_latest(session=args.session, backup_root=args.backup_root,
                                    max_age_minutes=args.max_age_minutes, require_complete=args.require_complete, env=env))
         elif cmd == "list":
-            result = discover(env, backup_root=args.backup_root, max_age_minutes=args.max_age_minutes)
+            result = discover(env, backup_root=args.backup_root, max_age_minutes=args.max_age_minutes, fetch=args.fetch)
             result.update(status="ok", exit=0 if result["sources"] else UNAVAILABLE if not result["problems"] else 1)
             if not result["sources"]:
                 result["status"] = "no-records"
         else:
             result = restore(into=args.into, bundle=args.bundle, record=args.record, apply=args.apply,
                              enable_native_resume=args.enable_native_resume, source_fenced=args.source_fenced,
-                             backup_root=args.backup_root, env=env)
+                             backup_root=args.backup_root, env=env, fetch=bool(args.record) and args.fetch)
     except RecoveryError as exc:
         result = {"status": exc.code, "exit": exc.exit_code, "detail": exc.detail}
     result["operation"] = operation
@@ -1617,11 +1934,13 @@ def render_lines(cmd: str, r: dict) -> list[str]:
     if r.get("runtime_path"):
         lines.append(f"  runtime_path: {r['runtime_path']}")
     if cmd == "list":
+        lines.append(f"  fetch: {_fetch_line(r.get('fetch'))}")
         for s in r.get("sources", []):
-            lines.append(f"  {s['source']}  captured {s['captured_at']} ({s['age_minutes']} min ago"
+            lines.append(f"  {s['source']}  captured {s['captured_at']} (saved_age {s['saved_age_minutes']} min"
                          f"{', STALE' if s['stale'] else ''}); panes with conversations "
                          f"{s['summary']['resume_eligible']}/{s['summary']['agent_panes']}; "
                          f"store {s['pointer']['status']}{' (conflicting records)' if s['conflict'] else ''}")
+            lines.append(f"    transcript_saved_age {s['transcript_saved_age_minutes']} min; {_remote_line(s['remote'])}")
         for p in r.get("problems", []):
             lines.append(f"  record {p['id']}: {p['status']} {p['detail']}")
         if r.get("last_sync_applied_at"):
@@ -1647,8 +1966,30 @@ def render_lines(cmd: str, r: dict) -> list[str]:
             lines.append("  dry run: nothing was written; add --apply to build the isolated root")
         else:
             lines.append(f"  attach: {r['attach']}   (rollback: stop that Herdr, then remove {r['runtime_path']})")
+    if r.get("ages"):
+        a = r["ages"]
+        lines.append(f"  saved_age {a.get('saved_age_minutes')} min; transcript_saved_age {a.get('transcript_saved_age_minutes')} min"
+                     f"; last_tick_age {a.get('last_tick_age_minutes')} min")
+    if r.get("remote"):
+        lines.append(f"  {_remote_line(r['remote'])}")
+    if cmd == "restore" and r.get("fetch"):
+        lines.append(f"  fetch: {_fetch_line(r['fetch'])}")
     if r.get("record"):
         lines.append(f"  record: {r['record']['status']} {r['record'].get('detail', '')}".rstrip())
+        if r["record"].get("remote"):
+            lines.append(f"  {_remote_line(r['record']['remote'])}")
     if r.get("pruned"):
         lines.append(f"  pruned {len(r['pruned'])} older generation(s)")
     return lines
+
+
+def _remote_line(remote: dict) -> str:
+    age = remote.get("remote_confirmed_age_minutes")
+    detail = f" ({remote['reason']})" if remote.get("reason") else ""
+    return f"remote: {remote['status']}{detail}" + (f", remote_confirmed_age {age} min" if age is not None else "")
+
+
+def _fetch_line(fetch: dict | None) -> str:
+    fetch = fetch or {"status": "fetch-skipped"}
+    extra = f" ({fetch['reason']}; using local state)" if fetch.get("fallback") else ""
+    return fetch["status"] + extra

@@ -7709,7 +7709,7 @@ def recovery_records():
     caller (tools/install/herdr_recovery.py) validates each body against its own
     allowlisted schema. ``last_sync_applied_at`` is this store's newest folded
     operation, so a record that just arrived is not read as freshly captured."""
-    rows, applied = [], None
+    rows, applied, exchange, remote = [], None, {}, None
     if DB.exists():
         con = get_con()
         try:
@@ -7720,12 +7720,41 @@ def recovery_records():
                 applied = con.execute("SELECT MAX(applied_at) FROM sync_applied").fetchone()[0]
             except sqlite3.Error:
                 applied = None
+            try:
+                remote = bool(sync_v2.remote_policy(_sync_environment()).get("enabled"))
+            except Exception:
+                remote = None
+            for r in rows:
+                exchange[r[0]] = _recovery_exchange_state(con, r[0])
         finally:
             con.close()
     print(json.dumps({
-        "records": [{"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4]}
-                    for r in rows],
+        "records": [{"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4],
+                     "exchange": exchange.get(r[0])} for r in rows],
+        "remote_enabled": remote,
         "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
+
+
+def _recovery_exchange_state(con, record_id):
+    """Where the newest operation of one record stands in the exchange (read-only; no bodies).
+
+    ``origin: local`` rows carry the outbox state and, once the protected ref was fetched and the
+    operation found on it, ``confirmed_at``. ``origin: remote`` rows arrived from another host:
+    only the time this store folded them is known. ``None`` when the store keeps no such row."""
+    try:
+        row = con.execute(
+            "SELECT f.op_id,ob.state,ob.confirmation_fetched_at,ob.queued_at,ap.applied_at "
+            "FROM sync_frontier f LEFT JOIN sync_outbox ob ON ob.op_id=f.op_id "
+            "LEFT JOIN sync_applied ap ON ap.op_id=f.op_id "
+            "WHERE f.record_id=? ORDER BY f.updated_at DESC,f.op_id DESC LIMIT 1", (record_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    if row[1] is not None:
+        return {"origin": "local", "outbox_state": row[1], "confirmed_at": row[2] if row[1] == "confirmed" else None,
+                "queued_at": row[3]}
+    return {"origin": "remote", "applied_at": row[4]}
 
 
 def conflicts(json_output=False):

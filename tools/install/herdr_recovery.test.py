@@ -803,9 +803,9 @@ class ExchangeFixture(Fixture):
             done = self.mem(name, "sync", "--json", remote=True, ok=False)
             self.assertIn(done.returncode, (0, 1), done.stderr + done.stdout)
 
-    def with_store(self, host, name):
+    def with_store(self, host, name, remote=False):
         env = dict(host["env"])
-        env.update({k: v for k, v in self.mem_env(name).items() if k.startswith(("MEM_", "GIT_")) or k in ("XDG_STATE_HOME",)})
+        env.update({k: v for k, v in self.mem_env(name, remote).items() if k.startswith(("MEM_", "GIT_")) or k in ("XDG_STATE_HOME",)})
         env["XDG_CONFIG_HOME"] = host["env"]["XDG_CONFIG_HOME"]
         env["HOME"] = host["env"]["HOME"]
         return env
@@ -986,6 +986,348 @@ class MemoryExchangeTests(ExchangeFixture):
                                str(self.backup), "--into", str(self.host_b["base"] / "vc"), "--json"], env=env_b, text=True,
                               capture_output=True, timeout=120)
         self.assertEqual(json.loads(done.stdout)["status"], "dry-run")
+
+
+class CadenceTests(ExchangeFixture):
+    """Save cadence: change-driven record, coalesced bursts, separate full-generation interval, three distinct phases."""
+
+    def setUp(self):
+        super().setUp()
+        self.t0 = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+    # -- helpers -------------------------------------------------------------------
+
+    def tick(self, at=0, host=None, remote=False, **kw):
+        host = host or self.host
+        env = self.with_store(host, "a", remote)
+        kw.setdefault("publish_record", True)
+        return rec.snapshot(backup_root=str(self.backup), env=env, cadence=True,
+                            now=self.t0 + dt.timedelta(seconds=at), **kw)
+
+    def edit(self, mutate, mtime_at=-600):
+        """Rewrite the saved Herdr state and stamp its mtime relative to t0 (old = settled, recent = a burst)."""
+        state = copy.deepcopy(self.state)
+        mutate(state)
+        self.state = state
+        self.install_state(self.host, state)
+        stamp = (self.t0 + dt.timedelta(seconds=mtime_at)).timestamp()
+        os.utime(self.source_dir(self.host) / "session.json", (stamp, stamp))
+
+    def without_opencode(self):
+        self.edit(lambda st: st["workspaces"][1]["tabs"][0]["panes"]["1"].pop("agent_session"))
+
+    def ops(self, name="a"):
+        con = sqlite3.connect(self.root / f"store-{name}" / "memory.db")
+        try:
+            return con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
+        finally:
+            con.close()
+
+    def stored_record(self, name="a"):
+        row = json.loads(self.mem(name, "recovery-records").stdout)["records"][0]
+        return json.loads(row["body"])
+
+    def mapping_ids(self, record):
+        return sorted(e["native_id"] for e in record["mapping"] if e["native_id"])
+
+    # -- record cadence --------------------------------------------------------------
+
+    def test_unchanged_writes_nothing_and_a_changed_layout_or_mapping_writes_exactly_once(self):
+        self.edit(lambda st: None)
+        first = self.tick(0)
+        self.assertEqual((first["mode"], first["status"], first["record"]["status"]), ("full", "partial", "published"))
+        ops, gens = self.ops(), self.gens()
+        self.assertEqual(len(gens), 1)
+        for at in (60, 120):
+            idle = self.tick(at)
+            self.assertEqual((idle["status"], idle["exit"]), ("unchanged", 0))
+            self.assertIsNone(idle["record"])
+        self.assertEqual((self.ops(), self.gens()), (ops, gens))
+        # A changed native mapping: one write, no new generation.
+        new_id = "44444444-4444-4444-8444-444444444444"
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["panes"]["3"].update(
+            agent_session={"agent": "codex", "kind": "id", "source": "herdr:codex", "value": new_id}))
+        moved = self.tick(180)
+        self.assertEqual((moved["mode"], moved["status"], moved["record"]["status"]), ("record", "record-published", "published"))
+        self.assertEqual((self.ops(), self.gens()), (ops + 1, gens))
+        self.assertIn(new_id, self.mapping_ids(self.stored_record()))
+        self.assertEqual(self.tick(240)["status"], "unchanged")
+        # A changed layout: one more write.
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.7))
+        self.assertEqual(self.tick(300)["status"], "record-published")
+        self.assertEqual((self.ops(), self.gens()), (ops + 2, gens))
+        self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.7)
+        self.assertEqual(self.tick(360)["status"], "unchanged")
+        self.assertEqual(self.ops(), ops + 2)
+
+    def test_a_burst_is_deferred_then_written_once_and_max_deferral_is_honored(self):
+        self.edit(lambda st: None)
+        self.tick(0)
+        ops = self.ops()
+        base = 1000
+        ratios = iter([0.31, 0.32, 0.33, 0.34])
+        # Changes keep arriving: each tick sees a fresh mtime inside the coalesce window.
+        for at in (0, 10, 20):
+            self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=next(ratios)), mtime_at=base + at)
+            burst = self.tick(base + at + 2)
+            self.assertEqual((burst["status"], burst["exit"], burst["mode"]), ("deferred-burst", 0, "deferred-burst"))
+            self.assertIn("coalesce 30s", burst["detail"])
+        self.assertEqual(self.ops(), ops)
+        self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.4)
+        settled = self.tick(base + 20 + 31)                 # quiet for longer than the window: the burst is one write
+        self.assertEqual(settled["status"], "record-published")
+        self.assertEqual(self.ops(), ops + 1)
+        self.assertEqual(self.stored_record()["state"]["workspaces"][0]["tabs"][0]["layout"]["Split"]["ratio"], 0.33)
+        # A change that never settles is written once the maximum deferral is reached.
+        ops = self.ops()
+        results = []
+        for at in (0, 20, 40, 60, 80, 100):
+            self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.5 + at / 1000),
+                      mtime_at=3000 + at)
+            results.append(self.tick(3000 + at + 1, max_defer_seconds=90, transcript_interval_minutes=1000)["status"])
+        self.assertEqual(results, ["deferred-burst"] * 5 + ["record-published"])      # written at the bound, not when quiet
+        self.assertEqual(self.ops(), ops + 1)
+
+    def test_full_generation_cadence_is_independent_and_reports_coverage(self):
+        self.without_opencode()
+        self.assertEqual(self.tick(0)["mode"], "full")
+        self.assertEqual(len(self.gens()), 1)
+        # Within the interval a layout change is a record only: the conversations are older than the layout.
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.6))
+        light = self.tick(60)
+        self.assertEqual((light["mode"], len(self.gens())), ("record", 1))
+        ages = light["ages"]
+        self.assertEqual((ages["saved_age_minutes"], ages["transcript_saved_age_minutes"]), (0.0, 1.0))
+        self.assertEqual(self.stored_record()["transcript_saved_at"], self.manifest(self.gens()[0])["captured_at"])
+        # Interval elapsed: the layout moved since the last generation, so one is taken; then idle ticks take none.
+        again = self.tick(31 * 60)
+        self.assertEqual((again["mode"], len(self.gens())), ("full", 2))
+        self.assertEqual(self.tick(61 * 60)["status"], "unchanged")
+        self.assertEqual(len(self.gens()), 2)
+        # A grown conversation brings a generation once the interval has passed, not before.
+        claude_file = next(Path(self.host["env"]["CLAUDE_CONFIG_DIR"]).rglob(f"{CLAUDE_ID}.jsonl"))
+        claude_file.write_text(claude_file.read_text() + json.dumps({"type": "assistant", "sessionId": CLAUDE_ID, "message": "later"}) + "\n")
+        self.assertEqual(self.tick(40 * 60)["status"], "unchanged")
+        full = self.tick(62 * 60)
+        self.assertEqual((full["mode"], full["record"]["status"]), ("full", "published"))
+        self.assertEqual(len(self.gens()), 3)
+        self.assertEqual(full["ages"]["transcript_saved_age_minutes"], 0.0)
+        self.assertEqual(self.stored_record()["generation"], full["generation"])      # the pointer moved with the new generation
+        # The interval knob is its own: a short interval brings the next one sooner.
+        claude_file.write_text(claude_file.read_text() + json.dumps({"type": "assistant", "sessionId": CLAUDE_ID, "message": "again"}) + "\n")
+        self.assertEqual(self.tick(62 * 60 + 4 * 60, transcript_interval_minutes=5)["status"], "unchanged")
+        self.assertEqual(self.tick(62 * 60 + 6 * 60, transcript_interval_minutes=5)["mode"], "full")
+        # Coverage is reported by check as well.
+        checked = rec.check_latest(backup_root=str(self.backup), env=self.with_store(self.host, "a"),
+                                   now=self.t0 + dt.timedelta(seconds=62 * 60 + 7 * 60))
+        self.assertEqual(checked["stale_basis"], "last-tick")
+        self.assertEqual(checked["ages"]["transcript_saved_age_minutes"], 1.0)
+
+    def test_an_opencode_pane_has_no_cheap_marker_so_a_due_generation_always_captures(self):
+        self.tick(0, )
+        self.edit(lambda st: None)
+        before = len(self.gens())
+        again = self.tick(31 * 60)
+        self.assertEqual((again["mode"], len(self.gens())), ("full", before + 1))
+
+    def test_idle_host_is_not_stale_and_a_stopped_ticker_is(self):
+        self.without_opencode()
+        self.tick(0)
+        for at in (60, 3600, 7200):
+            self.tick(at)
+        env = self.with_store(self.host, "a")
+        ok = rec.check_latest(backup_root=str(self.backup), env=env, now=self.t0 + dt.timedelta(seconds=7230))
+        self.assertEqual((ok["status"], ok["exit"]), ("partial", 0))                    # generation is 2 h old, ticks are not
+        self.assertGreater(ok["age_minutes"], 100)
+        gone = rec.check_latest(backup_root=str(self.backup), env=env, now=self.t0 + dt.timedelta(seconds=7200 + 3 * 3600))
+        self.assertEqual((gone["status"], gone["exit"], gone["stale_basis"]), ("stale", 1, "last-tick"))
+
+    # -- the three phases ------------------------------------------------------------------
+
+    def test_saved_age_and_remote_confirmed_age_are_reported_or_typed_unsupported(self):
+        self.without_opencode()
+        done = self.tick(0, remote=True)
+        self.assertEqual(done["record"]["remote"]["status"], "pending")                   # queued locally, not yet on the remote
+        env_a = self.with_store(self.host, "a", remote=True)
+        later = self.t0 + dt.timedelta(seconds=120)
+        pending = rec.check_latest(backup_root=str(self.backup), env=env_a, now=later)
+        self.assertEqual(pending["remote"]["status"], "pending")
+        self.assertIsNone(pending["remote"]["remote_confirmed_age_minutes"])
+        self.assertIn("saved_age_minutes", pending["ages"])
+        self.sync("a", "b")
+        confirmed = rec.check_latest(backup_root=str(self.backup), env=env_a, now=dt.datetime.now(dt.timezone.utc))
+        self.assertEqual(confirmed["remote"]["status"], "confirmed")
+        self.assertIsInstance(confirmed["remote"]["remote_confirmed_age_minutes"], float)
+        # The other store knows when it folded the record, not when the source confirmed it: typed, never guessed.
+        env_b = self.with_store(self.host_b, "b", remote=True)
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        listed = rec.discover(env_b)["sources"][0]
+        self.assertEqual(listed["remote"]["status"], "remote-confirmation-unsupported")
+        self.assertEqual(listed["remote"]["reason"], "record-from-another-host")
+        self.assertIsNone(listed["remote_confirmed_age_minutes"])
+        self.assertIn("saved_age_minutes", listed)
+        self.assertIn("transcript_saved_age_minutes", listed)
+        self.assertIsInstance(listed["remote"]["fetched_age_minutes"], float)
+        # No exchange remote configured: reported as such. Memory unavailable: typed.
+        plain = rec.check_latest(backup_root=str(self.backup), env=self.with_store(self.host, "a"),
+                                 now=dt.datetime.now(dt.timezone.utc))
+        self.assertEqual(plain["remote"]["status"], "remote-not-configured")
+        gone = rec.check_latest(backup_root=str(self.backup), env=env_a, now=dt.datetime.now(dt.timezone.utc),
+                                mem_cli=[sys.executable, str(self.root / "no-such-mem.py")])
+        self.assertEqual((gone["remote"]["status"], gone["remote"]["reason"]), ("remote-confirmation-unsupported", "memory-unavailable"))
+        text = "\n".join(rec.render_lines("list", {**rec.discover(env_b), "status": "ok"}))
+        self.assertIn("saved_age", text)
+        self.assertIn("remote-confirmation-unsupported", text)
+        self.assertNotRegex(text, r"(?i)\blag\b|within \d+ ?(s|min)")                      # no lag promise anywhere
+
+    def test_explicit_fetch_brings_recent_remote_state_before_discovery(self):
+        self.without_opencode()
+        self.tick(0, remote=True)
+        self.sync("a")                                    # the source pushed; store b has not read anything yet
+        env_b = self.with_store(self.host_b, "b", remote=True)
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        self.assertEqual(rec.discover(env_b)["sources"], [])             # lazy path: nothing folded yet
+        found = rec.discover(env_b, fetch=True)
+        self.assertEqual(found["fetch"]["status"], "fetched", found["fetch"])
+        self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
+        # restore --record fetches by default through the CLI and reports it.
+        fresh = self.with_store(self.host_b, "b", remote=True)
+        fresh["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        dry = rec.restore(into=self.host_b["base"] / "rf", record="host-a/default", env=fresh, fetch=True)
+        self.assertEqual((dry["status"], dry["fetch"]["status"]), ("dry-run", "fetched"))
+        skipped = rec.restore(into=self.host_b["base"] / "rg", record="host-a/default", env=fresh)
+        self.assertEqual(skipped["fetch"]["status"], "fetch-skipped")
+
+    def test_failed_or_unconfigured_fetch_falls_back_to_the_local_store_and_says_so(self):
+        self.without_opencode()
+        self.tick(0, remote=True)
+        self.sync("a", "b")
+        env_b = self.with_store(self.host_b, "b", remote=True)
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        env_b["MEM_SYNC_REMOTE_URL"] = str(self.root / "no-such-remote.git")
+        down = rec.discover(env_b, fetch=True)
+        self.assertEqual(down["fetch"]["status"], "fetch-failed")
+        self.assertEqual(down["fetch"]["fallback"], "local-state")
+        self.assertEqual([s["source"] for s in down["sources"]], ["host-a/default"])      # local state still lists
+        lines = rec.render_lines("list", {**down, "status": "ok"})
+        self.assertTrue(any("fetch-failed" in l and "using local state" in l for l in lines))
+        offline = self.with_store(self.host_b, "b")
+        offline["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        self.assertEqual(rec.discover(offline, fetch=True)["fetch"]["status"], "fetch-not-configured")
+        missing = rec.fetch_remote(offline, [sys.executable, str(self.root / "no-such-mem.py")])
+        self.assertEqual((missing["status"], missing["fallback"]), ("fetch-failed", "local-state"))
+
+    def test_a_newer_layout_than_the_conversations_still_restores_and_marks_missing_ones(self):
+        self.without_opencode()
+        self.tick(0)
+        new_id = "55555555-5555-4555-8555-555555555555"
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["panes"]["3"].update(
+            agent_session={"agent": "claude", "kind": "id", "source": "herdr:claude", "value": new_id}))
+        self.assertEqual(self.tick(90)["mode"], "record")
+        self.sync("a", "b")
+        env_b = self.with_store(self.host_b, "b")
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        dry = rec.restore(into=self.host_b["base"] / "rn", record="host-a/default", env=env_b)
+        by_id = {p["native_id"]: p["payload"] for p in dry["panes"]}
+        self.assertEqual((by_id[CLAUDE_ID], by_id[CODEX_ID]), ("ready", "ready"))     # from the older full generation
+        self.assertEqual(by_id[new_id], "conversation-unavailable")                    # not captured yet; layout unaffected
+        self.assertEqual(dry["layout"]["panes"], 6)
+        self.assertIsNone(dry["conversation_reason"])
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.root / "unmounted")
+        alone = rec.restore(into=self.host_b["base"] / "ro", record="host-a/default", apply=True, env=env_b)
+        staged = json.loads((self.host_b["base"] / "ro" / "xdg-config" / "herdr" / "session.json").read_text())
+        self.assertIn(new_id, json.dumps(staged))
+        self.assertEqual(alone["status"], "staged")
+
+    # -- failures keep the last good record and generation ----------------------------------------
+
+    def test_failed_capture_in_every_mode_keeps_the_last_good_record_and_generation(self):
+        self.without_opencode()
+        self.tick(0)
+        good_record = self.mem("a", "recovery-records").stdout
+        gens, ops = self.gens(), self.ops()
+
+        def untouched():
+            self.assertEqual((self.mem("a", "recovery-records").stdout, self.gens(), self.ops()), (good_record, gens, ops))
+
+        # full mode: capture fails
+        with mock.patch.object(rec, "capture_payload", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                self.tick(10, force=True)
+        untouched()
+        self.assertEqual(self.tick(20)["status"], "unchanged")
+        # record mode: publication fails, oversize refuses, source unreadable; nothing advances and the retry writes once
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.55))
+        with mock.patch.object(rec, "publish_record_for", side_effect=rec.RecoveryError("record-publish-failed", "boom")):
+            failed = self.tick(30)
+        self.assertEqual((failed["status"], failed["exit"]), ("record-publish-failed", 1))
+        untouched()
+        with mock.patch.object(rec, "RECORD_MAX_BYTES", 200):
+            big = self.tick(40)
+        self.assertEqual((big["status"], big["record"]["status"]), ("record-publish-failed", "record-oversize"))
+        untouched()
+        src = self.source_dir(self.host) / "session.json"
+        saved = src.read_bytes()
+        src.write_text("{not json")
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            self.tick(50)
+        self.assertEqual(ctx.exception.code, "inconsistent-state")
+        untouched()
+        src.write_bytes(saved)
+        os.utime(src, ((self.t0 - dt.timedelta(seconds=600)).timestamp(),) * 2)
+        retry = self.tick(60)
+        self.assertEqual((retry["status"], self.ops()), ("record-published", ops + 1))
+        # full mode where the record fails after the generation verified: the generation stays, the old record stays,
+        # and the next tick publishes it as a record that points at the newer generation.
+        good_record, ops = self.mem("a", "recovery-records").stdout, self.ops()
+        claude_file = next(Path(self.host["env"]["CLAUDE_CONFIG_DIR"]).rglob(f"{CLAUDE_ID}.jsonl"))
+        claude_file.write_text(claude_file.read_text() + json.dumps({"type": "assistant", "sessionId": CLAUDE_ID, "message": "n"}) + "\n")
+        with mock.patch.object(rec, "publish_record_for", side_effect=rec.RecoveryError("record-publish-failed", "boom")):
+            half = self.tick(40 * 60)
+        self.assertEqual((half["mode"], half["status"], len(self.gens())), ("full", "record-publish-failed", 2))
+        self.assertEqual(self.mem("a", "recovery-records").stdout, good_record)
+        healed = self.tick(40 * 60 + 60)
+        self.assertEqual((healed["status"], self.ops()), ("record-published", ops + 1))
+        self.assertEqual(self.stored_record()["generation"], self.gens()[-1].name)
+
+    # -- policy and the public command ---------------------------------------------------------
+
+    def test_knobs_come_from_the_shared_policy_environment_and_bad_values_are_refused(self):
+        env = {"HEARTING_RECOVERY_COALESCE_SECONDS": "12", "HEARTING_RECOVERY_MAX_DEFER_SECONDS": "99",
+               "HEARTING_RECOVERY_TRANSCRIPT_INTERVAL_MINUTES": "7", "HEARTING_RECOVERY_KEEP_RECENT": "9"}
+        self.assertEqual(rec.cadence_policy(env), {"coalesce_seconds": 12, "max_defer_seconds": 99, "transcript_interval_minutes": 7,
+                                                   "keep_recent": 9, "keep_daily": None})
+        self.assertEqual(rec.cadence_policy({}, coalesce_seconds=3)["coalesce_seconds"], 3)             # flag beats environment
+        self.assertEqual(rec.cadence_policy({})["transcript_interval_minutes"], rec.DEFAULT_TRANSCRIPT_INTERVAL_MINUTES)
+        for bad in ({"HEARTING_RECOVERY_COALESCE_SECONDS": "soon"}, {"HEARTING_RECOVERY_KEEP_RECENT": "0"},
+                    {"HEARTING_RECOVERY_MAX_DEFER_SECONDS": "-1"}):
+            with self.assertRaises(rec.RecoveryError) as ctx:
+                rec.cadence_policy(bad)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("policy-invalid", 64))
+
+    def test_public_command_tick_is_idempotent_and_typed(self):
+        self.without_opencode()
+        host_env = self.with_store(self.host, "a")
+
+        def run(*extra):
+            done = subprocess.run([str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup),
+                                   "--publish-record", "--cadence", *extra, "--json"], env=host_env, text=True,
+                                  capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
+            return done.returncode, json.loads(done.stdout)
+        code, first = run()
+        self.assertEqual(code, 0, first)
+        self.assertIn(first["status"], ("partial", "complete", "deferred-burst"))          # a state saved just now may still be settling
+        self.edit(lambda st: None)
+        code, second = run("--force")
+        self.assertEqual((code, second["mode"]), (0, "full"))
+        code, third = run()
+        self.assertEqual((code, third["status"], third["exit"]), (0, "unchanged", 0))
+        self.assertEqual(third["policy"], {"coalesce_seconds": 30, "max_defer_seconds": 300, "transcript_interval_minutes": 30})
+        self.assertIn("saved_age_minutes", third["ages"])
+        done = subprocess.run([str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup), "--cadence"],
+                              env=dict(host_env, HEARTING_RECOVERY_COALESCE_SECONDS="soon"), text=True, capture_output=True,
+                              timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 64, done.stdout + done.stderr)
 
 
 class NativeRecoveryTests(Fixture):
