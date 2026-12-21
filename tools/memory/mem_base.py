@@ -1131,6 +1131,19 @@ def _candidate_defer_requested():
         "1", "on", "true", "yes"}
 
 
+# Reserved type for the portable Herdr recovery record (tools/install/herdr_recovery.py).
+# It rides the memory exchange between servers but is machine data, not recall
+# material: candidates, recall, inject and tidy never offer it; bootstrap-context is
+# already fenced to its own type list. Only `mem recovery-records` reads it.
+RECOVERY_RECORD_TYPE = "herdr-recovery-record"
+
+
+def _recovery_fence_sql(alias="r"):
+    """Read-side fence that keeps the reserved recovery record out of routine recall."""
+    prefix = f"{alias}." if alias else ""
+    return f"{prefix}type<>'{RECOVERY_RECORD_TYPE}'"
+
+
 BOOTSTRAP_MAX_RESULTS = 6
 BOOTSTRAP_MAX_UTF8_BYTES = 8192
 BOOTSTRAP_TYPE_FENCE = (

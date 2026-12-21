@@ -264,6 +264,7 @@ hearting runtime status --runtime all   # 활성 릴리스, 최신 여부, 세�
 hearting update                         # 새 릴리스를 준비·검증한 뒤 전환, 실패하면 되돌림
 hearting config status                  # 사용자가 소유한 모든 설정 파일과 그 상태
 hearting session shell status           # 새 터미널이 패널과 함께 열리는지
+hearting session recovery list           # 다른 호스트가 올린 Herdr 레이아웃 복구 기록(복원: core/references/herdr-host-recovery.md)
 ```
 
 업데이트가 이미 열린 세션의 지침을 다시 읽게 하지는 않습니다. `runtime status`가

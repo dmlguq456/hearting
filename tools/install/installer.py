@@ -43,6 +43,7 @@ import host_probes
 import node_runtime
 import safe_fs
 import model_settings
+import herdr_recovery
 import session_shell_install
 from drivers import get_driver, RUNTIMES
 
@@ -199,6 +200,7 @@ def build_parser():
     p_shell.add_argument("action", choices=("enable", "disable", "status"))
     p_shell.add_argument("--dry-run", action="store_true")
     p_shell.add_argument("--json", action="store_true")
+    herdr_recovery.add_parsers(session_sub, _UsageExitParser)
     p_session_name = session_sub.add_parser(
         "name", help="Register a display name for a session (F-99c)")
     p_session_name.add_argument("name", help="The display name to register")
@@ -1874,6 +1876,8 @@ def cmd_session(args):
         except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
             return {"operation": operation, "checks": [], "drift": [], "exit": EXIT_FAIL,
                     "lines": ["session shell: " + str(exc)]}
+    if args.session_command == "recovery":
+        return herdr_recovery.run(args)
     harness, session_id, err = _resolve_session_identity(args)
     if err:
         return {"operation": operation, "checks": [], "drift": [],

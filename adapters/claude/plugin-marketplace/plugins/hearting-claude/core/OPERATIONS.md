@@ -4232,6 +4232,14 @@ continued overlap leaves the endpoint unknown. On `events_lost`, disconnect,
 or protocol fault, invalidate the endpoint view, resubscribe, and require a
 successful complete snapshot before using cached pane state again.
 
+## Herdr host recovery
+
+`hearting session recovery snapshot|check|list|restore` saves and rebuilds a Herdr workspace layout, its per-pane
+native resume IDs and the original conversations on another host after an outage. The small portable record
+travels through the memory exchange; the full generation stays in the restricted backup root; a restore only
+stages a new isolated root. Operating steps, policy, rollback and limits:
+[herdr-host-recovery](references/herdr-host-recovery.md).
+
 ## Fleet background shell observation
 
 Fleet projects multiple exact native background shell tasks under an

@@ -281,6 +281,7 @@ hearting runtime status --runtime all   # active release, freshness, and whether
 hearting update                         # stage and verify a release, switch, roll back on failure
 hearting config status                  # every user-owned config file and its state
 hearting session shell status           # whether new terminals open with the panel
+hearting session recovery list           # saved Herdr layouts other hosts published (restore: see core/references/herdr-host-recovery.md)
 ```
 
 An update does not reload instructions in sessions that are already open;

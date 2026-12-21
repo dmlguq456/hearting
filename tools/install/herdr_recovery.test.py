@@ -1,0 +1,1091 @@
+"""Portable Herdr recovery: synthetic snapshot/check/list/restore, memory round trip, native checks.
+
+Default suites use only synthetic layouts and conversations, fake runtime launchers that record
+any launch in a sentinel file, and private roots. `NativeRecoveryTests` (opt in with
+HEARTING_REQUIRE_NATIVE_RECOVERY=1) starts the installed Herdr in a disposable XDG root.
+"""
+
+from __future__ import annotations
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import copy
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import shutil
+import signal
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "tools" / "memory" / "tests"))
+import herdr_recovery as rec  # noqa: E402
+
+HARNESS = ROOT / "tools" / "install" / "harness.sh"
+MEM = ROOT / "tools" / "memory" / "mem.py"
+CLAUDE_ID = "11111111-1111-4111-8111-111111111111"
+CODEX_ID = "22222222-2222-4222-8222-222222222222"
+LOST_ID = "33333333-3333-4333-8333-333333333333"
+OPENCODE_ID = "ses_synth0001abcdef"
+AUTH_SENTINEL = "AUTHSENTINEL-do-not-copy-7f3a"
+FINAL = {"claude": "FINAL-CLAUDE-MARK", "codex": "FINAL-CODEX-MARK", "opencode": "FINAL-OPENCODE-MARK"}
+
+FAKE_HERDR = r"""#!/bin/sh
+case "$1" in
+  --version) echo "herdr 0.6.6"; exit 0;;
+  session) if [ "$2" = list ]; then
+             if [ -n "${HEARTING_FAKE_HERDR_LIST:-}" ] && [ -f "$HEARTING_FAKE_HERDR_LIST" ]; then cat "$HEARTING_FAKE_HERDR_LIST"; else echo '{"sessions":[]}'; fi
+             exit 0; fi;;
+esac
+echo "LAUNCHED herdr $*" >> "$HEARTING_SENTINEL"; exit 2
+"""
+FAKE_AGENT = r"""#!/bin/sh
+if [ "$1" = --version ]; then echo "%(ver)s"; exit 0; fi
+echo "LAUNCHED %(name)s $*" >> "$HEARTING_SENTINEL"; exit 0
+"""
+FAKE_OPENCODE = r"""#!/bin/sh
+case "$1" in
+  --version) echo "1.17.13"; exit 0;;
+  export) f="$HEARTING_FAKE_OC_DIR/$2.json"; [ -f "$f" ] && { cat "$f"; exit 0; }; exit 1;;
+  import) echo "IMPORT $2" >> "$HEARTING_SENTINEL"; exit 0;;
+esac
+echo "LAUNCHED opencode $*" >> "$HEARTING_SENTINEL"; exit 0
+"""
+
+
+def tree_state(root: Path) -> list:
+    """Bytes-level picture of a tree (files by digest, links by target), for no-change assertions."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in sorted(dirnames + filenames):
+            full = Path(dirpath) / name
+            if full.is_symlink():
+                out.append((str(full), "link", os.readlink(full)))
+            elif full.is_file():
+                out.append((str(full), "file", hashlib.sha256(full.read_bytes()).hexdigest()))
+            else:
+                out.append((str(full), "dir"))
+    return sorted(out)
+
+
+def pane_node(n):
+    return {"Pane": n}
+
+
+def split(direction, ratio, first, second):
+    return {"Split": {"direction": direction, "ratio": ratio, "first": first, "second": second}}
+
+
+class Fixture(unittest.TestCase):
+    """One synthetic host: private HOME/XDG, native roots, fake launchers, a restricted backup root."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="hrec-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.sentinel = self.root / "sentinel.log"
+        self.host = self.make_host("a")
+        self.backup = self.root / "backup"
+        self.backup.mkdir(mode=0o700)
+        self.cwd = self.root / "work" / "proj"
+        self.cwd.mkdir(parents=True)
+        self.state = self.synthetic_state()
+        self.install_state(self.host, self.state)
+
+    # -- hosts and fixtures ----------------------------------------------------
+
+    def make_host(self, name, identity=None):
+        base = self.root / f"host-{name}"
+        for sub in ("home", "xdg", "claude", "codex", "bin", "oc", "tmp"):
+            (base / sub).mkdir(parents=True)
+        for tool, ver in (("claude", "2.1.353"), ("codex", "0.179.0")):
+            self.script(base / "bin" / tool, FAKE_AGENT % {"name": tool, "ver": ver})
+        self.script(base / "bin" / "herdr", FAKE_HERDR)
+        self.script(base / "bin" / "opencode", FAKE_OPENCODE)
+        env = {"PATH": f"{base / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(base / "home"), "XDG_CONFIG_HOME": str(base / "xdg"),
+               "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex"),
+               "HEARTING_RECOVERY_IDENTITY": identity or f"host-{name}", "HEARTING_SENTINEL": str(self.sentinel),
+               "HEARTING_FAKE_OC_DIR": str(base / "oc"), "TMPDIR": str(base / "tmp"), "AGENT_HOME": str(ROOT),
+               "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+        return {"base": base, "env": env}
+
+    @staticmethod
+    def script(path: Path, text: str) -> None:
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def synthetic_state(self):
+        cwd = str(self.cwd)
+        agent = lambda runtime, ident: {"agent": runtime, "kind": "id", "source": f"herdr:{runtime}", "value": ident}  # noqa: E731
+        return {"version": 3, "active": 1, "selected": 1, "agent_panel_scope": "AllWorkspaces", "sidebar_width": 32,
+                "sidebar_section_split": 0.5, "collapsed_space_keys": [],
+                "workspaces": [
+                    {"id": "w-alpha", "custom_name": "alpha", "identity_cwd": cwd, "active_tab": 0,
+                     "worktree_space": {"key": "k-1", "label": "alpha", "repo_root": cwd, "checkout_path": cwd,
+                                        "is_linked_worktree": False},
+                     "tabs": [{"custom_name": None, "zoomed": False, "focused": 2, "root_pane": 1,
+                               "layout": split("Horizontal", 0.4, pane_node(1), split("Vertical", 0.5, pane_node(2), pane_node(3))),
+                               "panes": {"1": {"cwd": cwd, "agent_session": agent("claude", CLAUDE_ID)},
+                                         "2": {"cwd": cwd, "agent_session": agent("codex", CODEX_ID)},
+                                         "3": {"cwd": cwd}}}]},
+                    {"id": "w-beta", "custom_name": None, "identity_cwd": cwd, "active_tab": 1,
+                     "tabs": [{"custom_name": "one", "zoomed": False, "focused": 1, "root_pane": 1, "layout": pane_node(1),
+                               "panes": {"1": {"cwd": cwd, "agent_session": agent("opencode", OPENCODE_ID)}}},
+                              {"custom_name": None, "zoomed": True, "focused": 5, "root_pane": 4,
+                               "layout": split("Vertical", 0.3, pane_node(4), pane_node(5)),
+                               "panes": {"4": {"cwd": cwd}, "5": {"cwd": cwd, "agent_session": agent("claude", LOST_ID)}}}]}]}
+
+    def source_dir(self, host, name="default"):
+        base = Path(host["env"]["XDG_CONFIG_HOME"]) / "herdr"
+        return base if name == "default" else base / "sessions" / name
+
+    def install_state(self, host, state, name="default"):
+        d = self.source_dir(host, name)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "session.json").write_text(json.dumps(state, indent=2))
+        (d / "session-history.json").write_text('{"screen": "TERMINAL-SCREEN-SENTINEL"}')
+        (d / "config.toml").write_text("[session]\nhook_command = \"AUTHSENTINEL-config-do-not-copy\"\n")
+
+    def install_conversations(self, host):
+        claude = Path(host["env"]["CLAUDE_CONFIG_DIR"])
+        (claude / "projects" / "-work-proj").mkdir(parents=True, exist_ok=True)
+        lines = [{"type": "user", "sessionId": CLAUDE_ID, "cwd": str(self.cwd), "message": FINAL["claude"]}]
+        (claude / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\n")
+        (claude / ".credentials.json").write_text(json.dumps({"token": AUTH_SENTINEL}))
+        codex = Path(host["env"]["CODEX_HOME"])
+        day = codex / "sessions" / "2026" / "12" / "21"
+        day.mkdir(parents=True, exist_ok=True)
+        meta = {"type": "session_meta", "payload": {"id": CODEX_ID, "cwd": str(self.cwd)}}
+        turn = {"type": "event_msg", "payload": {"message": FINAL["codex"]}}
+        (day / f"rollout-2026-12-21T10-00-00-{CODEX_ID}.jsonl").write_text(json.dumps(meta) + "\n" + json.dumps(turn) + "\n")
+        (codex / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": AUTH_SENTINEL}))
+        (Path(host["env"]["HEARTING_FAKE_OC_DIR"]) / f"{OPENCODE_ID}.json").write_text(json.dumps(
+            {"info": {"id": OPENCODE_ID, "directory": str(self.cwd)}, "messages": [{"text": FINAL["opencode"]}]}))
+
+    # -- command helpers ----------------------------------------------------------
+
+    def cli(self, host, *args, expect=None):
+        env = dict(host["env"])
+        done = subprocess.run([str(HARNESS), "session", "recovery", *args, "--json"], env=env, text=True,
+                              capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+        try:
+            data = json.loads(done.stdout)
+        except ValueError:
+            self.fail(f"not JSON: {done.stdout!r} {done.stderr!r}")
+        if expect is not None:
+            self.assertEqual(done.returncode, expect, done.stdout + done.stderr)
+        data["_code"] = done.returncode
+        return data
+
+    def snapshot(self, host=None, *extra, expect=0):
+        host = host or self.host
+        return self.cli(host, "snapshot", "--backup-root", str(self.backup), *extra, expect=expect)
+
+    def launches(self):
+        return [l for l in (self.sentinel.read_text().splitlines() if self.sentinel.exists() else []) if l.startswith("LAUNCHED")]
+
+    def manifest(self, bundle):
+        return json.loads((Path(bundle) / "manifest.json").read_text())
+
+    def mapping_tuples(self, mapping):
+        return sorted((e["workspace"], e["tab"], e["pane"], e["runtime"], e["native_id"]) for e in mapping)
+
+    EXPECTED_MAPPING = sorted([("w-alpha", 0, "1", "claude", CLAUDE_ID), ("w-alpha", 0, "2", "codex", CODEX_ID),
+                               ("w-beta", 0, "1", "opencode", OPENCODE_ID), ("w-beta", 1, "5", "claude", LOST_ID)])
+
+    def gens(self, host=None, name="default"):
+        ns = self.backup / (host or self.host)["env"]["HEARTING_RECOVERY_IDENTITY"] / name
+        return sorted(p for p in ns.glob("gen-*")) if ns.is_dir() else []
+
+
+class SnapshotRestoreTests(Fixture):
+
+    def test_three_runtime_roundtrip_through_the_public_command(self):
+        self.install_conversations(self.host)
+        source_before = tree_state(self.source_dir(self.host))
+        snap = self.snapshot()
+        self.assertEqual(snap["status"], "partial")           # one conversation (LOST_ID) was never on disk
+        self.assertEqual(snap["summary"], {"workspaces": 2, "tabs": 3, "panes": 6, "agent_panes": 4,
+                                           "resume_eligible": 3, "mapping_only": 1, "mapping_invalid": 0})
+        self.assertTrue(snap["backup_path"].startswith(str(self.backup)))
+        self.assertTrue(snap["runtime_path"].startswith(self.host["env"]["XDG_CONFIG_HOME"]))
+        self.assertNotEqual(snap["backup_path"], snap["runtime_path"])
+        self.assertEqual(snap["omissions"], [{"pane": "5", "reason": "payload-not-found"}])
+        self.assertEqual(tree_state(self.source_dir(self.host)), source_before)   # source bytes untouched
+        manifest = self.manifest(snap["backup_path"])
+        self.assertEqual(self.mapping_tuples(manifest["mapping"]), self.EXPECTED_MAPPING)
+        status = {e["native_id"]: e["status"] for e in manifest["mapping"]}
+        self.assertEqual(status, {CLAUDE_ID: "resume-eligible", CODEX_ID: "resume-eligible",
+                                  OPENCODE_ID: "resume-eligible", LOST_ID: "mapping-only"})
+        self.assertEqual(manifest["producer"]["runtime_versions"],
+                         {"claude": "2.1.353", "codex": "0.179.0", "opencode": "1.17.13"})
+        self.assertEqual(manifest["producer"]["herdr_version"], "0.6.6")
+        # Saved layout kept as captured; terminal history and config are never members.
+        members = {m["path"] for m in manifest["members"]}
+        self.assertEqual(members, {"herdr/session.json", "conversations/000-claude.jsonl", "conversations/001-codex.jsonl",
+                                   "conversations/002-opencode.json"})
+
+        checked = self.cli(self.host, "check", "--bundle", snap["backup_path"], expect=0)
+        self.assertEqual(checked["status"], "partial")
+        self.assertIn("workflow-state-not-transferred", {f["code"] for f in checked["findings"]})
+        self.assertEqual(self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), "--require-complete",
+                                  expect=1)["status"], "incomplete")
+
+        # Another host: empty native homes, no live Herdr state; dry-run writes nothing and launches nothing.
+        other = self.make_host("b")
+        into = other["base"] / "restored"
+        before = tree_state(other["base"])
+        dry = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), expect=0)
+        self.assertEqual(dry["status"], "dry-run")
+        self.assertEqual(tree_state(other["base"]), before)
+        self.assertFalse(into.exists())
+        self.assertEqual(dry["layout"]["panes"], 6)
+        panes = {p["native_id"]: p for p in dry["panes"]}
+        self.assertEqual(panes[CLAUDE_ID]["reopen"], f"claude --resume {CLAUDE_ID}")
+        self.assertEqual(panes[CODEX_ID]["reopen"], f"codex resume {CODEX_ID}")
+        self.assertEqual(panes[OPENCODE_ID]["reopen"], f"opencode -s {OPENCODE_ID}")
+        self.assertEqual(panes[CLAUDE_ID]["payload"], "ready")
+        self.assertEqual(panes[LOST_ID]["payload"], "conversation-unavailable")
+        self.assertEqual(self.launches(), [])
+
+        # --apply builds a new isolated root only; refs stay inert because native resume is off.
+        applied = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=0)
+        self.assertEqual(applied["status"], "staged")
+        staged = json.loads((into / "xdg-config" / "herdr" / "session.json").read_text())
+        state, mapping, _ = rec.normalize_state(staged)
+        self.assertEqual(state, manifest["state"])                                    # layout, focus, geometry, cwd
+        self.assertEqual(self.mapping_tuples(mapping), self.EXPECTED_MAPPING)         # exact pane -> runtime -> native ID
+        self.assertIn("resume_agents_on_restore = false", (into / "xdg-config" / "herdr" / "config.toml").read_text())
+        self.assertTrue((into / "native" / "claude" / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl").is_file())
+        self.assertTrue((into / "native" / "opencode" / f"{OPENCODE_ID}.json").is_file())
+        self.assertEqual(list(Path(other["env"]["CLAUDE_CONFIG_DIR"]).iterdir()), [])  # nothing placed in the live home
+        self.assertEqual(oct((into / "attach.sh").stat().st_mode & 0o777), "0o700")
+        self.assertIn("unset", (into / "attach.sh").read_text())
+        self.assertEqual(self.launches(), [])
+        # A second apply refuses the existing root.
+        again = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=1)
+        self.assertEqual(again["status"], "target-exists")
+
+    def test_native_resume_needs_both_flags_and_never_overwrites(self):
+        self.install_conversations(self.host)
+        snap = self.snapshot()
+        other = self.make_host("b")
+        into = other["base"] / "restored"
+        common = ["restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply"]
+        for flags in (["--enable-native-resume"], ["--source-fenced"]):
+            self.assertEqual(self.cli(other, *common, *flags, expect=64)["status"], "usage")
+        self.assertFalse(into.exists())
+        # An existing, different Codex file is a conflict: it is kept as is and its pane gets no reference.
+        existing = Path(other["env"]["CODEX_HOME"]) / "sessions" / "2026" / "12" / "21" / f"rollout-2026-12-21T10-00-00-{CODEX_ID}.jsonl"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("local codex bytes\n")
+        done = self.cli(other, *common, "--enable-native-resume", "--source-fenced", expect=0)
+        self.assertEqual(existing.read_text(), "local codex bytes\n")
+        results = {(i["pane"]): i["status"] for i in done["installed"]}
+        self.assertEqual(results["w-alpha/0/2"], "conflict")
+        self.assertEqual(results["w-alpha/0/1"], "installed")
+        self.assertEqual(results["w-beta/0/1"], "imported")
+        installed = Path(other["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        self.assertIn(FINAL["claude"], installed.read_text())
+        self.assertEqual(oct(installed.stat().st_mode & 0o777), "0o600")
+        self.assertRegex(self.sentinel.read_text(), rf"IMPORT .*/native/opencode/{OPENCODE_ID}\.json")
+        staged = json.loads((into / "xdg-config" / "herdr" / "session.json").read_text())
+        refs = {p["agent_session"]["value"] for w in staged["workspaces"] for t in w["tabs"] for p in t["panes"].values()
+                if "agent_session" in p}
+        self.assertEqual(refs, {CLAUDE_ID, OPENCODE_ID})            # codex conflict and the missing conversation: plain shells
+        self.assertIn("resume_agents_on_restore = true", (into / "xdg-config" / "herdr" / "config.toml").read_text())
+        self.assertEqual(self.launches(), [])                       # nothing launched, nothing replayed
+
+    def test_credentials_config_and_terminal_history_are_never_copied(self):
+        self.install_conversations(self.host)
+        snap = self.snapshot()
+        other = self.make_host("b")
+        into = other["base"] / "restored"
+        self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=0)
+        for tree in (self.backup, into):
+            for dirpath, _, files in os.walk(tree, followlinks=False):
+                for name in files:
+                    data = (Path(dirpath) / name).read_bytes()
+                    for marker in (AUTH_SENTINEL, "AUTHSENTINEL-config", "TERMINAL-SCREEN-SENTINEL"):
+                        self.assertNotIn(marker.encode(), data, f"{marker} in {Path(dirpath) / name}")
+
+    def test_backup_root_resolution_and_safety(self):
+        env = dict(self.host["env"])
+        missing = self.root / "no-mount"
+        self.assertEqual(self.cli(self.host, "snapshot", "--backup-root", str(missing), expect=3)["status"], "backup-root-unavailable")
+        self.assertEqual(self.cli(self.host, "snapshot", expect=3)["status"], "backup-root-unresolved")
+        env["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)           # env is the second source
+        ok = subprocess.run([str(HARNESS), "session", "recovery", "snapshot", "--json"], env=env, text=True, capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        loose = self.root / "loose"
+        loose.mkdir()
+        loose.chmod(0o777)
+        self.assertEqual(self.cli(self.host, "snapshot", "--backup-root", str(loose), expect=1)["status"], "backup-root-insecure")
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        self.assertEqual(self.cli(self.host, "snapshot", "--backup-root", str(repo), expect=1)["status"], "backup-root-insecure")
+        reports = self.root / ".agent_reports"
+        reports.mkdir(mode=0o700)
+        self.assertEqual(self.cli(self.host, "snapshot", "--backup-root", str(reports), expect=1)["status"], "backup-root-insecure")
+        self.assertEqual(self.gens(), [next(iter(self.gens()))])           # only the env-root snapshot exists
+
+    def test_source_state_failures_are_typed_and_publish_nothing(self):
+        d = self.source_dir(self.host)
+        good = (d / "session.json").read_text()
+        cases = {}
+        bad = copy.deepcopy(self.state)
+        bad["version"] = 4
+        cases["unsupported-schema"] = json.dumps(bad)
+        bad = copy.deepcopy(self.state)
+        bad["workspaces"][0]["tabs"][0]["focused"] = 99
+        cases["inconsistent-state"] = json.dumps(bad)
+        bad = copy.deepcopy(self.state)
+        bad["workspaces"][0]["tabs"][0]["panes"].pop("3")
+        cases["inconsistent-state "] = json.dumps(bad)          # layout names a pane the table lacks
+        bad = copy.deepcopy(self.state)
+        bad["workspaces"][0]["tabs"][0]["layout"] = {"Split": {"direction": "Sideways", "ratio": 0.5,
+                                                               "first": pane_node(1), "second": pane_node(2)}}
+        cases["unsupported-schema "] = json.dumps(bad)
+        cases["inconsistent-state  "] = good[: len(good) // 2]  # truncated JSON
+        for code, text in cases.items():
+            (d / "session.json").write_text(text)
+            self.assertEqual(self.snapshot(expect=1)["status"], code.strip(), code)
+        (d / "session.json").write_text("x" * (rec.STATE_MAX_BYTES + 1))
+        self.assertEqual(self.snapshot(expect=1)["status"], "file-oversize")
+        (d / "session.json").unlink()
+        (d / "session.json").symlink_to(self.root / "elsewhere.json")
+        (self.root / "elsewhere.json").write_text(good)
+        self.assertIn(self.snapshot(expect=1)["status"], ("file-unreadable", "file-unsafe"))
+        (d / "session.json").unlink()
+        self.assertEqual(self.snapshot(expect=3)["status"], "source-state-missing")
+        self.assertEqual(self.gens(), [])
+
+    def test_unmatched_duplicate_unknown_and_unreadable_references(self):
+        self.install_conversations(self.host)
+        state = copy.deepcopy(self.state)
+        panes = state["workspaces"][0]["tabs"][0]["panes"]
+        panes["3"]["agent_session"] = dict(panes["1"]["agent_session"])               # duplicate of pane 1's ID
+        panes["2"]["agent_session"]["kind"] = "path"                                   # not an ID reference
+        state["workspaces"][1]["tabs"][0]["panes"]["1"]["agent_session"]["agent"] = "pi"  # a runtime without a payload path
+        self.install_state(self.host, state)
+        snap = self.snapshot()
+        mapping = {e["pane"] + e["workspace"]: e for e in self.manifest(snap["backup_path"])["mapping"]}
+        self.assertEqual(mapping["1w-alpha"]["reason"], "duplicate-native-id")
+        self.assertEqual(mapping["3w-alpha"]["reason"], "duplicate-native-id")
+        self.assertIsNone(mapping["1w-alpha"]["native_id"])
+        self.assertEqual(mapping["2w-alpha"]["reason"], "ref-unsupported-kind")
+        self.assertEqual(mapping["1w-beta"]["reason"], "runtime-unsupported")
+        self.assertEqual(mapping["1w-beta"]["native_id"], OPENCODE_ID)
+        self.assertEqual(mapping["5w-beta"]["reason"], "payload-not-found")
+        self.assertEqual(snap["summary"]["resume_eligible"], 0)
+        # A conversation that is not found never blocks the layout restore.
+        other = self.make_host("b")
+        done = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(other["base"] / "r"), "--apply", expect=0)
+        self.assertEqual(done["status"], "staged")
+        # Ambiguous ID (two files) and a symlinked conversation are refused, not guessed.
+        (Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-other").mkdir(parents=True)
+        (Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-other" / f"{LOST_ID}.jsonl").write_text(
+            json.dumps({"sessionId": LOST_ID}) + "\n")
+        (Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-another").mkdir(parents=True)
+        (Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-another" / f"{LOST_ID}.jsonl").write_text(
+            json.dumps({"sessionId": LOST_ID}) + "\n")
+        self.install_state(self.host, self.state)
+        omitted = {o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}
+        self.assertEqual(omitted["5"], "payload-ambiguous")
+
+    def test_payload_validation_rejects_mismatched_incomplete_and_linked_conversations(self):
+        self.install_conversations(self.host)
+        claude = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj"
+        target = claude / f"{CLAUDE_ID}.jsonl"
+        target.write_text(json.dumps({"sessionId": "someone-else"}) + "\n")
+        self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-id-mismatch")
+        target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + '\n{"truncated": ')
+        self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-incomplete")
+        target.unlink()
+        target.symlink_to(self.root / "outside.jsonl")
+        (self.root / "outside.jsonl").write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
+        self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-unreadable")
+        with mock.patch.object(rec, "PAYLOAD_MAX_BYTES", 10):
+            target.unlink()
+            target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
+            env = dict(self.host["env"])
+            result = rec.snapshot(backup_root=str(self.backup), env=env)
+        self.assertEqual({o["pane"]: o["reason"] for o in result["omissions"]}["1"], "payload-oversize")
+        (Path(self.host["env"]["HEARTING_FAKE_OC_DIR"]) / f"{OPENCODE_ID}.json").write_text(json.dumps({"info": {"id": "ses_other"}}))
+        omitted = {(o["pane"], o["reason"]) for o in self.snapshot()["omissions"]}
+        self.assertIn(("1", "payload-id-mismatch"), omitted)          # the opencode pane (also pane "1")
+
+    def test_missing_worktree_cwd_and_runtime_are_reported_not_hidden(self):
+        self.install_conversations(self.host)
+        snap = self.snapshot()
+        other = self.make_host("b")
+        shutil.rmtree(self.cwd)                                        # the destination lacks the project path and worktree
+        for tool in ("codex", "opencode"):
+            (other["base"] / "bin" / tool).unlink()
+        done = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(other["base"] / "r"), expect=0)
+        codes = [f["code"] for f in done["findings"]]
+        self.assertIn("worktree-missing", codes)
+        self.assertIn("cwd-missing", codes)
+        details = {f["detail"] for f in done["findings"] if f["code"] == "runtime-missing"}
+        self.assertEqual(details, {"codex", "opencode"})
+        checked = self.cli(other, "check", "--bundle", snap["backup_path"], expect=0)
+        self.assertIn("runtime-missing", {f["code"] for f in checked["findings"]})
+
+    def test_tampered_or_unsafe_bundles_fail_cleanly(self):
+        self.install_conversations(self.host)
+        bundle = Path(self.snapshot()["backup_path"])
+        other = self.make_host("b")
+
+        def check(expect_code):
+            result = self.cli(other, "check", "--bundle", str(bundle), expect=None)
+            self.assertEqual(result["status"], expect_code, result)
+            self.assertNotEqual(result["_code"], 0)
+            refusal = self.cli(other, "restore", "--bundle", str(bundle), "--into", str(other["base"] / "r"), "--apply")
+            self.assertNotEqual(refusal["_code"], 0)
+            self.assertFalse((other["base"] / "r").exists())
+
+        pristine = {p: p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+
+        def reset():
+            for extra in [p for p in bundle.rglob("*") if p not in pristine and (p.is_symlink() or p.is_file())]:
+                extra.unlink()
+            for path, data in pristine.items():
+                path.unlink(missing_ok=True)
+                path.write_bytes(data)
+                path.chmod(0o600)
+
+        member = bundle / "conversations" / "000-claude.jsonl"
+        member.write_bytes(member.read_bytes()[:-5])                   # truncated member
+        check("bundle-corrupt")
+        reset()
+        member.write_bytes(member.read_bytes().replace(b"FINAL", b"FINEL"))   # same size, other bytes
+        check("bundle-corrupt")
+        reset()
+        (bundle / "conversations" / "extra.jsonl").write_text("{}")
+        check("bundle-inconsistent")
+        reset()
+        member.unlink()
+        member.symlink_to(self.root / "elsewhere")
+        check("bundle-unsafe")
+        reset()
+        doc = self.manifest(bundle)
+        for mutate, code in (
+                (lambda d: d.update(schema="hearting.herdr-recovery-bundle/v9"), "unsupported-schema"),
+                (lambda d: d["members"][1].update(path="../escape.jsonl"), "manifest-invalid"),
+                (lambda d: d["members"][1].update(path="/etc/passwd"), "manifest-invalid"),
+                (lambda d: d["state"].update(version=7), "unsupported-schema"),
+                (lambda d: d["mapping"][3].update(native_id=d["mapping"][0]["native_id"]), "mapping-invalid"),
+                (lambda d: d["mapping"].pop(0), "manifest-invalid"),
+                (lambda d: d["mapping"][0].update(pane="99"), "mapping-invalid"),
+                (lambda d: d["mapping"][0]["payload"].update(relpath="../../x"), "mapping-invalid"),
+                (lambda d: d["mapping"][0]["payload"].update(relpath="hooks/pre-tool.sh"), "mapping-invalid"),
+                (lambda d: d["mapping"][0]["payload"].update(relpath="settings.json"), "mapping-invalid"),
+                (lambda d: d["mapping"][1]["payload"].update(relpath=f"projects/x/{CODEX_ID}.jsonl"), "mapping-invalid"),
+                (lambda d: d.update(argv=["claude"]), "manifest-invalid")):
+            changed = copy.deepcopy(doc)
+            mutate(changed)
+            (bundle / "manifest.json").write_text(json.dumps(changed))
+            result = self.cli(other, "check", "--bundle", str(bundle))
+            self.assertNotEqual(result["_code"], 0, (code, result))
+            if code:
+                self.assertEqual(result["status"], code)
+            reset()
+        (bundle / "manifest.json").write_text("{ not json")
+        check("manifest-invalid")
+        reset()
+        self.assertEqual(self.cli(other, "check", "--bundle", str(bundle), expect=0)["status"], "partial")
+        bundle.chmod(0o777)
+        check("bundle-unsafe")
+        bundle.chmod(0o700)
+
+    def test_restore_never_targets_live_state(self):
+        snap = self.snapshot()
+        env = dict(self.host["env"])
+        live = Path(env["XDG_CONFIG_HOME"]) / "herdr"
+        named = live / "sessions" / "named"
+        named.mkdir(parents=True)
+        (named / "session.json").write_text(json.dumps(self.state))
+        before = tree_state(live)
+        for target in (live, named, live / "sessions" / "new", Path(env["XDG_CONFIG_HOME"]), live.parent.parent):
+            result = self.cli(self.host, "restore", "--bundle", snap["backup_path"], "--into", str(target), "--apply")
+            self.assertIn(result["status"], ("target-live-state", "target-exists"), (target, result))
+            self.assertNotEqual(result["_code"], 0)
+        # An inherited live socket variable never reaches the staged attach script.
+        listing = self.root / "list.json"
+        elsewhere = self.root / "custom-herdr"
+        elsewhere.mkdir()
+        listing.write_text(json.dumps({"sessions": [{"name": "default", "default": True, "running": True,
+                                                       "session_dir": str(elsewhere), "socket_path": str(elsewhere / "herdr.sock")}]}))
+        env["HEARTING_FAKE_HERDR_LIST"] = str(listing)
+        done = subprocess.run([str(HARNESS), "session", "recovery", "restore", "--bundle", snap["backup_path"], "--into",
+                               str(elsewhere / "inside"), "--json"], env=env, text=True, capture_output=True)
+        self.assertEqual(json.loads(done.stdout)["status"], "target-live-state")      # a custom live root is protected too
+        self.assertEqual(tree_state(live), before)
+        long_target = self.root / ("x" * 80) / ("y" * 40)
+        long_target.parent.mkdir()
+        self.assertEqual(self.cli(self.host, "restore", "--bundle", snap["backup_path"], "--into", str(long_target))["status"],
+                         "target-invalid")
+        self.assertEqual(self.launches(), [])
+
+    def test_source_path_resolution(self):
+        env = dict(self.host["env"])
+        default = rec.resolve_source(None, None, None, env)
+        self.assertEqual((default["method"], default["session_dir"]), ("xdg-default", str(self.source_dir(self.host))))
+        named = rec.resolve_source("work", None, None, env)
+        self.assertEqual(named["session_dir"], str(self.source_dir(self.host, "work")))
+        custom = self.root / "custom-config"
+        explicit = rec.resolve_source("work", str(custom), None, env)
+        self.assertEqual((explicit["method"], explicit["session_json"]), ("explicit-source-root", str(custom / "sessions" / "work" / "session.json")))
+        self.assertEqual(rec.resolve_source(None, str(custom), None, env)["session_json"], str(custom / "session.json"))
+        self.assertEqual(rec.resolve_source(None, None, str(self.root / "x" / "s.json"), env)["method"], "explicit-session-json")
+        env["HERDR_CONFIG_PATH"] = str(self.root / "ignored")                         # alone it does not relocate state
+        self.assertEqual(rec.resolve_source(None, None, None, env)["method"], "xdg-default")
+        listing = self.root / "list.json"
+        moved = self.root / "moved"
+        listing.write_text(json.dumps({"sessions": [{"name": "default", "default": True, "running": True, "session_dir": str(moved),
+                                                       "socket_path": str(moved / "herdr.sock")}]}))
+        env["HEARTING_FAKE_HERDR_LIST"] = str(listing)
+        found = rec.resolve_source(None, None, None, env)
+        self.assertEqual((found["method"], found["session_dir"], found["running"]), ("herdr-session-list", str(moved), True))
+        for bad in ("../x", "a/b", "", "-x"):
+            if bad:
+                with self.assertRaises(rec.RecoveryError):
+                    rec.resolve_source(bad, None, None, env)
+        # The three selectors read the same saved state; the named and the custom roots are snapshot read-only.
+        self.install_state(self.host, self.state, "work")
+        for args in (("--session", "work"), ("--source-root", str(self.source_dir(self.host))),
+                     ("--session-json", str(self.source_dir(self.host, "work") / "session.json"))):
+            before = tree_state(self.source_dir(self.host).parent)
+            snap = self.snapshot(None, *args)
+            self.assertEqual(snap["summary"]["panes"], 6, args)
+            self.assertEqual(tree_state(self.source_dir(self.host).parent), before)
+
+    def test_concurrent_snapshots_and_partial_failure_keep_the_last_good_generation(self):
+        self.install_conversations(self.host)
+        env = dict(self.host["env"])
+        first = rec.snapshot(backup_root=str(self.backup), env=env)
+        ns = Path(first["backup_path"]).parent
+        with open(ns / ".lock", "a") as handle:                         # another writer holds the namespace
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(rec.RecoveryError) as ctx:
+                rec.snapshot(backup_root=str(self.backup), env=env)
+            self.assertEqual(ctx.exception.code, "namespace-busy")
+        calls = []
+        original = rec.capture_payload
+
+        def flaky(entry, index, stage, env_):
+            calls.append(index)
+            if len(calls) == 2:
+                raise OSError("disk went away")
+            return original(entry, index, stage, env_)
+
+        with mock.patch.object(rec, "capture_payload", flaky):
+            with self.assertRaises(OSError):
+                rec.snapshot(backup_root=str(self.backup), env=env)
+        self.assertEqual([p.name for p in ns.iterdir() if p.name.startswith(".stage")], [])
+        self.assertEqual(len(list(ns.glob("gen-*"))), 1)
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=env)["generation"], first["generation"])
+        # The saved state moves under every read: the snapshot refuses instead of mixing two states.
+        reads = []
+        real = rec.read_stable
+
+        def drifting(path, max_bytes, retries=3):
+            data, st = real(path, max_bytes, retries)
+            if path.name == "session.json" and str(path).startswith(env["XDG_CONFIG_HOME"]):
+                reads.append(1)
+                data = data.replace(b'"focused": 2', b'"focused": 2 ' if len(reads) % 2 else b'"focused": 3')
+            return data, st
+
+        with mock.patch.object(rec, "read_stable", drifting):
+            with self.assertRaises(rec.RecoveryError) as ctx:
+                rec.snapshot(backup_root=str(self.backup), env=env)
+        self.assertEqual(ctx.exception.code, "source-unstable")
+        self.assertEqual(len(list(ns.glob("gen-*"))), 1)
+        # Two real processes at once: one wins or both run in turn; every generation verifies, none is partial.
+        procs = [subprocess.Popen([str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup), "--json"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        outs = [p.communicate(timeout=120) for p in procs]
+        codes = sorted(p.returncode for p in procs)
+        self.assertIn(codes, ([0, 0], [0, 1]))
+        for out, p in zip(outs, procs):
+            if p.returncode == 1:
+                self.assertEqual(json.loads(out[0])["status"], "namespace-busy")
+        for gen in ns.glob("gen-*"):
+            rec.verify_bundle(gen, full=True)
+
+    def test_retention_prunes_only_after_a_newer_verified_generation(self):
+        env = dict(self.host["env"])
+        base = dt.datetime(2026, 12, 1, 0, 0, tzinfo=dt.timezone.utc)
+        names = []
+        for step in range(9):
+            when = base + dt.timedelta(hours=12 * step)                                  # two per UTC day
+            names.append(rec.snapshot(backup_root=str(self.backup), env=env, now=when, keep_recent=3, keep_daily=2)["generation"])
+        ns = self.backup / self.host["env"]["HEARTING_RECOVERY_IDENTITY"] / "default"
+        kept = sorted(p.name for p in ns.glob("gen-*"))
+        # newest three; the newest of each of the last two UTC days (names[8], names[7]) is among them
+        self.assertEqual(kept, sorted([names[6], names[7], names[8]]))
+        rec.snapshot(backup_root=str(self.backup), env=env, now=base + dt.timedelta(days=4, hours=13), keep_recent=1, keep_daily=3)
+        again = sorted(p.name for p in ns.glob("gen-*"))
+        self.assertEqual(len(again), 2)                                   # newest (Dec 5 13:00) + Dec 4's newest
+        self.assertEqual(set(again) & set(kept), {names[7]})
+        kept = again
+        # A failed snapshot prunes nothing; an unverifiable generation is not counted and not deleted.
+        broken = ns / names[7] / "herdr" / "session.json"
+        broken.write_text("changed")
+        with mock.patch.object(rec, "capture_payload", side_effect=OSError("boom")):
+            self.install_conversations(self.host)
+            with self.assertRaises(OSError):
+                rec.snapshot(backup_root=str(self.backup), env=env, now=base + dt.timedelta(days=9), keep_recent=1)
+        self.assertEqual(sorted(p.name for p in ns.glob("gen-*")), kept)
+        newest_name = max(kept)
+        latest = rec.check_latest(backup_root=str(self.backup), env=env, now=base + dt.timedelta(days=4, hours=14))
+        self.assertEqual((latest["generation"], latest["status"]), (newest_name, "layout-only"))
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=env, now=base + dt.timedelta(days=4, hours=16),
+                                          max_age_minutes=60)["status"], "stale")
+        # keep_recent=1 never removes the newest verified generation, and an unverifiable one is kept, not counted.
+        final = rec.snapshot(backup_root=str(self.backup), env=env, now=base + dt.timedelta(days=10), keep_recent=1)
+        self.assertEqual({p.name for p in ns.glob("gen-*")}, {final["generation"], names[7]})
+
+    def test_latest_check_reports_missing_stale_and_corrupt(self):
+        env = dict(self.host["env"])
+        none = self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=1)
+        self.assertEqual(none["status"], "no-verified-generation")
+        snap = rec.snapshot(backup_root=str(self.backup), env=env)
+        ok = self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), "--max-age-minutes", "5", expect=0)
+        self.assertEqual(ok["status"], "layout-only")             # four agent panes, none captured (no conversations installed)
+        late = rec.check_latest(backup_root=str(self.backup), env=env, now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=90))
+        self.assertEqual((late["status"], late["exit"]), ("stale", 1))
+        (Path(snap["backup_path"]) / "herdr" / "session.json").write_text("{}")
+        self.assertEqual(self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=1)["status"],
+                         "no-verified-generation")
+
+    def test_opt_in_layout_only_and_default_identity(self):
+        self.install_conversations(self.host)
+        snap = self.snapshot(None, "--layout-only")
+        self.assertEqual(snap["summary"]["resume_eligible"], 0)
+        self.assertEqual({o["reason"] for o in snap["omissions"]}, {"payload-skipped"})
+        self.assertEqual(self.mapping_tuples(self.manifest(snap["backup_path"])["mapping"]), self.EXPECTED_MAPPING)
+        env = dict(self.host["env"])
+        env.pop("HEARTING_RECOVERY_IDENTITY")
+        identity = rec.snapshot_identity(env)
+        self.assertRegex(identity, r"^[A-Za-z0-9_.-]+-[0-9a-f]{8}$")
+        self.assertEqual(identity, rec.snapshot_identity(env))
+
+
+class RecordTests(Fixture):
+
+    def build(self, **changes):
+        self.install_conversations(self.host)
+        snap = rec.snapshot(backup_root=str(self.backup), env=self.host["env"])
+        doc, digest = rec.verify_bundle(Path(snap["backup_path"]), full=True)
+        pointer = f"{doc['producer']['identity']}/{doc['source']['endpoint']}/{doc['generation']}"
+        return doc, digest, pointer
+
+    def test_record_is_allowlisted_small_and_rebuilds_layout_and_mapping_alone(self):
+        doc, digest, pointer = self.build()
+        body = rec.build_record(doc, digest, pointer)
+        self.assertLessEqual(len(body), rec.RECORD_MAX_BYTES)
+        parsed = rec.validate_record(body)
+        self.assertEqual(parsed["state"], doc["state"])
+        self.assertEqual(self.mapping_tuples(parsed["mapping"]), self.EXPECTED_MAPPING)
+        self.assertEqual(parsed["pointer"], {"store": pointer, "manifest_sha256": digest})
+        text = body.decode()
+        for forbidden in (FINAL["claude"], FINAL["codex"], AUTH_SENTINEL, "TERMINAL-SCREEN", '"payload":', '"relpath"', '"members"'):
+            self.assertNotIn(forbidden, text)
+        for key in ('"argv"', '"env"', '"transcript"', '"history"', '"session-history"'):
+            self.assertNotIn(key, text)
+
+    def test_record_refuses_forbidden_unknown_oversize_and_inconsistent_content(self):
+        doc, digest, pointer = self.build()
+        good = json.loads(rec.build_record(doc, digest, pointer))
+        cases = {
+            "record-forbidden-field": [lambda d: d["machine"].update(env={"X": "1"}),
+                                       lambda d: d["state"]["workspaces"][0].update(argv=["claude"]),
+                                       lambda d: d["machine"].update(hostname="token=abcdefghijklmnop"),
+                                       lambda d: d.update(transcript="hello")],
+            "record-unknown-field": [lambda d: d.update(extra=1), lambda d: d["state"]["workspaces"][0].update(zzz=1)],
+            "mapping-invalid": [lambda d: d["mapping"][3].update(native_id=d["mapping"][0]["native_id"]),
+                                lambda d: d["mapping"][0].update(pane="42")],
+            "record-malformed": [lambda d: d.update(captured_at="yesterday"),
+                                 lambda d: d["pointer"].update(store="../../etc"),
+                                 lambda d: d["pointer"].update(manifest_sha256="abc")],
+            "record-unsupported": [lambda d: d.update(schema="hearting.herdr-recovery-record/v2")],
+            "unsupported-schema": [lambda d: d["state"].update(version=9)],
+        }
+        for code, mutations in cases.items():
+            for mutate in mutations:
+                bad = copy.deepcopy(good)
+                mutate(bad)
+                with self.assertRaises(rec.RecoveryError) as ctx:
+                    rec.validate_record(json.dumps(bad))
+                self.assertEqual(ctx.exception.code, code, bad)
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.validate_record(b"x" * (rec.RECORD_MAX_BYTES + 1))
+        self.assertEqual(ctx.exception.code, "record-oversize")
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.validate_record("{not json")
+        self.assertEqual(ctx.exception.code, "record-malformed")
+        huge = copy.deepcopy(doc)
+        ws = huge["state"]["workspaces"][0]
+        huge["state"]["workspaces"] = [dict(copy.deepcopy(ws), id=f"w-{i}") for i in range(120)]
+        huge["mapping"] = []
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.build_record(huge, digest, pointer)                     # refused, never truncated
+        self.assertEqual(ctx.exception.code, "record-oversize")
+
+
+class ExchangeFixture(Fixture):
+    """Two isolated memory stores and one bare exchange; the record travels only through `mem sync`."""
+
+    def setUp(self):
+        super().setUp()
+        from helpers import git, init_bare, load_module  # tools/memory/tests
+        self.git = git
+        self.project = self.root / "project"
+        self.project.mkdir()
+        git(self.project, "init")
+        git(self.project, "remote", "add", "origin", "https://example.invalid/team/project.git")
+        self.remote = init_bare(self.root / "remote.git")
+        (self.root / "runtime-projects").mkdir()
+        gitconfig = self.root / "gitconfig"
+        gitconfig.write_text("[user]\n\tname = recovery tests\n\temail = recovery-tests@example.invalid\n")
+        (self.root / "memcfg" / "hearting").mkdir(parents=True)
+        (self.root / "memcfg" / "hearting" / "memory-sync.json").write_text('{"enabled": false}\n')
+        self.gitconfig = gitconfig
+        for name in ("a", "b"):
+            self.mem(name, "index", "--rebuild")
+            sync = load_module("sync_v2")
+            con = sqlite3.connect(self.root / f"store-{name}" / "memory.db")
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                sync.initialize_fresh_v2_epoch(con, "test-fresh-epoch", proof="empty-store-proof")
+                sync.activate_v2_only_fence(con, "test-fresh-epoch", fence_proof="test-suite-v2-only-writer-proof",
+                                            operator_authorized=True)
+                con.commit()
+            finally:
+                con.close()
+        self.host_b = self.make_host("b", identity="host-b")
+        self.install_conversations(self.host)
+
+    def mem_env(self, name, remote=False):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "CLAUDE", "FLEET_"))}
+        env.update({"AGENT_HOME": str(ROOT), "GIT_CONFIG_GLOBAL": str(self.gitconfig), "HOME": str(self.root / "memhome"),
+                    "MEM_DUMP_COMMIT": "0", "MEM_EXCHANGE_AUTO": "0", "MEM_PROJECTS": str(self.root / "runtime-projects"),
+                    "MEM_STORE": str(self.root / f"store-{name}"), "XDG_CONFIG_HOME": str(self.root / "memcfg"),
+                    "XDG_STATE_HOME": str(self.root / f"state-{name}"), "TMPDIR": str(self.root / "tmp-mem")})
+        (self.root / "memhome").mkdir(exist_ok=True)
+        (self.root / "tmp-mem").mkdir(exist_ok=True)
+        if remote:
+            env.update({"MEM_SYNC_DIR": str(self.root / f"exchange-{name}.git"), "MEM_SYNC_REF": "refs/heads/memory-v2",
+                        "MEM_SYNC_REMOTE": "1", "MEM_SYNC_REMOTE_URL": str(self.remote)})
+        return env
+
+    def mem(self, name, *args, remote=False, ok=True):
+        done = subprocess.run([sys.executable, str(MEM), *args], cwd=self.project, env=self.mem_env(name, remote), text=True,
+                              capture_output=True, timeout=120)
+        if ok:
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        return done
+
+    def sync(self, *names):
+        for name in names:
+            done = self.mem(name, "sync", "--json", remote=True, ok=False)
+            self.assertIn(done.returncode, (0, 1), done.stderr + done.stdout)
+
+    def with_store(self, host, name):
+        env = dict(host["env"])
+        env.update({k: v for k, v in self.mem_env(name).items() if k.startswith(("MEM_", "GIT_")) or k in ("XDG_STATE_HOME",)})
+        env["XDG_CONFIG_HOME"] = host["env"]["XDG_CONFIG_HOME"]
+        env["HOME"] = host["env"]["HOME"]
+        return env
+
+    def publish(self, **kw):
+        env = self.with_store(self.host, "a")
+        return rec.snapshot(backup_root=str(self.backup), env=env, publish_record=True, **kw)
+
+
+class MemoryExchangeTests(ExchangeFixture):
+
+    def test_record_travels_through_memory_and_layout_restores_without_the_restricted_store(self):
+        result = self.publish()
+        self.assertEqual(result["record"]["status"], "published")
+        self.assertEqual(result["status"], "partial")
+        self.sync("a", "b")
+        env_b = self.with_store(self.host_b, "b")
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.root / "unmounted")              # the NAS is not there on host b
+        found = rec.discover(env_b, backup_root=None)
+        self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
+        listed = found["sources"][0]
+        self.assertEqual(listed["pointer"]["status"], "bundle-unavailable")
+        self.assertFalse(listed["stale"])
+        self.assertIn("age_minutes", listed)
+        self.assertIsNotNone(listed["store_updated"])
+        self.assertIsNotNone(found["last_sync_applied_at"])
+        # Dry run and apply from the record alone: layout and mapping are exact, conversations are unavailable.
+        into = self.host_b["base"] / "rc1"
+        dry = rec.restore(into=into, record="host-a/default", env=env_b)
+        self.assertEqual(dry["origin"], "record")
+        self.assertEqual({p["payload"] for p in dry["panes"]}, {"conversation-unavailable"})
+        self.assertFalse(into.exists())
+        applied = rec.restore(into=into, record="host-a:default", apply=True, env=env_b)
+        staged = json.loads((into / "xdg-config" / "herdr" / "session.json").read_text())
+        state, mapping, _ = rec.normalize_state(staged)
+        self.assertEqual(state, self.manifest(result["backup_path"])["state"])
+        self.assertEqual(self.mapping_tuples(mapping), self.EXPECTED_MAPPING)
+        self.assertFalse((into / "native").exists())
+        self.assertEqual(applied["status"], "staged")
+        self.assertEqual(self.launches(), [])
+        # With the restricted store reachable, the same record also stages the original conversations.
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        into2 = self.host_b["base"] / "rc2"
+        full = rec.restore(into=into2, record="host-a/default", apply=True, env=env_b)
+        self.assertEqual({p["payload"] for p in full["panes"] if p["native_id"] != LOST_ID}, {"ready"})
+        self.assertIn(FINAL["codex"], next((into2 / "native" / "codex").rglob("*.jsonl")).read_text())
+        self.assertEqual(rec.discover(env_b)["sources"][0]["pointer"]["status"], "bundle-reachable")
+
+    def test_discovery_reports_missing_malformed_stale_and_broken_pointers(self):
+        env_b = self.with_store(self.host_b, "b")
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        self.assertEqual(rec.discover(env_b)["sources"], [])
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.restore(into=self.host_b["base"] / "r", record="host-a/default", env=env_b)
+        self.assertEqual(ctx.exception.code, "record-missing")
+        listing = self.cli(self.host_b, "list", expect=None)
+        self.assertEqual(listing["_code"], 3)                                   # no memory store configured for this host env
+        result = self.publish()
+        # A record with the right type but a malformed body is a typed problem, not a crash.
+        self.mem("a", "add", "durable", rec.RECORD_TYPE, "this is not json at all, but long enough", "--scope", "global",
+                 "--source", "herdr-recovery:junk:default")
+        self.sync("a", "b")
+        found = rec.discover(env_b)
+        self.assertEqual([p["status"] for p in found["problems"]], ["record-malformed"])
+        self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
+        later = rec.discover(env_b, max_age_minutes=30, now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=45))
+        self.assertTrue(later["sources"][0]["stale"])
+        gen = Path(result["backup_path"])
+        manifest = gen / "manifest.json"
+        saved = manifest.read_bytes()
+        manifest.write_bytes(saved.replace(b"hearting", b"hearTing", 1))
+        self.assertEqual(rec.discover(env_b)["sources"][0]["pointer"]["status"], "bundle-mismatch")
+        manifest.write_bytes(saved)
+        shutil.rmtree(gen)
+        self.assertEqual(rec.discover(env_b)["sources"][0]["pointer"], {"status": "bundle-unavailable", "reason": "generation-not-found"})
+        self.assertEqual(rec.discover(dict(env_b, HEARTING_RECOVERY_BACKUP_ROOT=str(self.root / "gone")))["sources"][0]["pointer"]["reason"],
+                         "backup-root-unavailable")
+
+    def test_a_record_that_disagrees_with_its_bundle_is_not_trusted_for_conversations(self):
+        result = self.publish()
+        self.sync("a", "b")
+        env_b = self.with_store(self.host_b, "b")
+        env_b["HEARTING_RECOVERY_BACKUP_ROOT"] = str(self.backup)
+        manifest = Path(result["backup_path"]) / "manifest.json"
+        saved = manifest.read_bytes()
+        doc = json.loads(saved)
+        doc["state"]["workspaces"][0]["identity_cwd"] = "/somewhere/else"
+        manifest.write_text(json.dumps(doc))
+        view = rec.restore(into=self.host_b["base"] / "r", record="host-a/default", env=env_b)
+        self.assertEqual(view["conversation_reason"], "bundle-mismatch")
+        self.assertEqual({p["payload"] for p in view["panes"]}, {"conversation-unavailable"})
+        manifest.write_bytes(saved)
+
+    def test_newer_record_is_never_replaced_or_preferred_by_an_older_one(self):
+        first = self.publish()
+        self.sync("a", "b")
+        time.sleep(0.01)
+        second = self.publish()
+        self.assertGreater(second["captured_at"], first["captured_at"])
+        self.sync("a", "b")
+        env_a, env_b = self.with_store(self.host, "a"), self.with_store(self.host_b, "b")
+        for env in (env_a, env_b):
+            self.assertEqual(rec.discover(env)["sources"][0]["generation"], second["generation"])
+        # Re-publishing the older body (a late retry) must not bring it back.
+        doc, digest = rec.verify_bundle(Path(first["backup_path"]), full=True)
+        older = rec.build_record(doc, digest, f"host-a/default/{doc['generation']}").decode()
+        self.mem("a", "add", "durable", rec.RECORD_TYPE, older, "--scope", "global", "--source", "herdr-recovery:host-a:default",
+                 ok=False)
+        self.sync("a", "b")
+        for env in (env_a, env_b):
+            self.assertEqual(rec.discover(env)["sources"][0]["generation"], second["generation"])
+        # Two valid records claiming one source: the newest wins and the conflict is reported.
+        rows = [{"id": "r1", "source_key": "herdr-recovery:host-a:default", "store_updated": "t", "body": older},
+                {"id": "r2", "source_key": "herdr-recovery:host-a:default", "store_updated": "t",
+                 "body": rec.build_record(*rec.verify_bundle(Path(second["backup_path"]), full=True)[:1],
+                                          rec.verify_bundle(Path(second["backup_path"]))[1],
+                                          f"host-a/default/{second['generation']}").decode()}]
+        with mock.patch.object(rec, "read_records", return_value=(rows, None)):
+            entry = rec.discover(env_b)["sources"][0]
+        self.assertTrue(entry["conflict"])
+        self.assertEqual(entry["generation"], second["generation"])
+
+    def test_record_is_kept_out_of_routine_recall(self):
+        self.publish()
+        self.sync("a", "b")
+        for name in ("a", "b"):
+            prompt = "herdr recovery host-a default session layout"
+            out = self.mem(name, "candidates", prompt).stdout
+            self.assertNotIn(rec.RECORD_TYPE, out)
+            self.assertNotIn("host-a", out)
+            for query in ("host-a", "herdr recovery", "w-alpha"):
+                for extra in ([], ["--all"], ["--full"]):
+                    shown = self.mem(name, "recall", query, *extra).stdout.split("\n", 1)[1]    # past the echoed query
+                    self.assertNotIn(rec.RECORD_TYPE, shown)
+                    self.assertNotIn("w-alpha", shown)
+            boot = self.mem(name, "bootstrap-context", "--query", "herdr recovery host-a", "--cwd", str(self.project)).stdout
+            self.assertNotIn("w-alpha", boot)
+            injected = self.mem(name, "inject").stdout
+            self.assertNotIn("w-alpha", injected)
+        listed = json.loads(self.mem("b", "recovery-records").stdout)
+        self.assertEqual(len(listed["records"]), 1)
+
+    def test_publish_failures_never_advance_the_record(self):
+        first = self.publish()
+        before = json.loads(self.mem("a", "recovery-records").stdout)["records"][0]["body"]
+        # A failed snapshot publishes nothing.
+        with mock.patch.object(rec, "capture_payload", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                self.publish()
+        self.assertEqual(json.loads(self.mem("a", "recovery-records").stdout)["records"][0]["body"], before)
+        # An oversize record is refused (typed, nothing written) while the generation itself stays valid.
+        with mock.patch.object(rec, "RECORD_MAX_BYTES", 200):
+            result = self.publish()
+        self.assertEqual((result["status"], result["record"]["status"], result["exit"]), ("record-publish-failed", "record-oversize", 1))
+        self.assertEqual(json.loads(self.mem("a", "recovery-records").stdout)["records"][0]["body"], before)
+        rec.verify_bundle(Path(result["backup_path"]), full=True)
+        # The memory command cannot run: typed failure, bundle kept.
+        env = self.with_store(self.host, "a")
+        gone = rec.snapshot(backup_root=str(self.backup), env=env, publish_record=True,
+                            mem_cli=[sys.executable, str(self.root / "no-such-mem.py")])
+        self.assertEqual(gone["status"], "record-publish-failed")
+        self.assertEqual(first["record"]["status"], "published")
+
+    def test_cli_round_trip_between_stores(self):
+        env = self.with_store(self.host, "a")
+        snap = subprocess.run([str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup),
+                               "--publish-record", "--keep-recent", "5", "--keep-daily", "2", "--json"], env=env, text=True,
+                              capture_output=True, timeout=180)
+        self.assertEqual(snap.returncode, 0, snap.stdout + snap.stderr)
+        self.sync("a", "b")
+        env_b = self.with_store(self.host_b, "b")
+        listed = subprocess.run([str(HARNESS), "session", "recovery", "list", "--backup-root", str(self.backup)], env=env_b,
+                                text=True, capture_output=True, timeout=120)
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        self.assertIn("host-a/default", listed.stdout)
+        self.assertIn("bundle-reachable", listed.stdout)
+        done = subprocess.run([str(HARNESS), "session", "recovery", "restore", "--record", "host-a/default", "--backup-root",
+                               str(self.backup), "--into", str(self.host_b["base"] / "vc"), "--json"], env=env_b, text=True,
+                              capture_output=True, timeout=120)
+        self.assertEqual(json.loads(done.stdout)["status"], "dry-run")
+
+
+class NativeRecoveryTests(Fixture):
+    """Installed Herdr in a disposable XDG root; opt in with HEARTING_REQUIRE_NATIVE_RECOVERY=1."""
+
+    @classmethod
+    def setUpClass(cls):
+        if os.environ.get("HEARTING_REQUIRE_NATIVE_RECOVERY") != "1":
+            raise unittest.SkipTest("set HEARTING_REQUIRE_NATIVE_RECOVERY=1 to run against the installed Herdr")
+        if not shutil.which("herdr"):
+            raise unittest.SkipTest("herdr is not installed on this host")
+
+    def setUp(self):
+        super().setUp()
+        self.real_path = os.environ.get("HEARTING_TEST_HOST_PATH") or os.defpath
+        real = shutil.which("herdr")
+        self.herdr_bin = real
+
+    def attach(self, into, *args, check=True, timeout=30):
+        env = {"PATH": f"{self.host['base'] / 'bin2'}:{Path(self.herdr_bin).parent}:/usr/bin:/bin", "HOME": str(self.host["base"] / "home"),
+               "HEARTING_SENTINEL": str(self.sentinel), "XDG_RUNTIME_DIR": str(self.host["base"] / "run")}
+        return subprocess.run([str(into / "attach.sh"), *args], env=env, text=True, capture_output=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, check=check)
+
+    def start_server(self, into):
+        env = {"PATH": f"{self.host['base'] / 'bin2'}:{Path(self.herdr_bin).parent}:/usr/bin:/bin", "HOME": str(self.host["base"] / "home"),
+               "HEARTING_SENTINEL": str(self.sentinel), "XDG_RUNTIME_DIR": str(self.host["base"] / "run")}
+        proc = subprocess.Popen([str(into / "attach.sh"), "server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        sock = into / "xdg-config" / "herdr" / "herdr.sock"
+        for _ in range(100):
+            if sock.exists():
+                time.sleep(0.5)
+                break
+            time.sleep(0.1)
+        self.addCleanup(self.stop_server, into, proc)
+        return proc
+
+    def stop_server(self, into, proc):
+        with_stop = None
+        try:
+            with_stop = self.attach(into, "server", "stop", check=False, timeout=15)
+        except Exception:  # noqa: BLE001 - teardown only touches this fixture's own endpoint
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        return with_stop
+
+    def make_bin2(self):
+        bin2 = self.host["base"] / "bin2"
+        bin2.mkdir(exist_ok=True)
+        for tool in ("claude", "codex"):
+            self.script(bin2 / tool, FAKE_AGENT % {"name": tool, "ver": "9.9.9"})
+        self.script(bin2 / "opencode", FAKE_OPENCODE)
+
+    def test_isolated_herdr_loads_layout_and_native_refs_without_touching_live_state(self):
+        self.install_conversations(self.host)
+        self.make_bin2()
+        snap = self.snapshot()
+        other = self.make_host("b")
+        into = other["base"] / "restored"
+        live = self.source_dir(self.host)
+        live_before = tree_state(live)
+        self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=0)
+        self.start_server(into)
+        workspaces = json.loads(self.attach(into, "workspace", "list").stdout)["result"]["workspaces"]
+        self.assertEqual(sorted(w["workspace_id"] for w in workspaces), ["w-alpha", "w-beta"])
+        self.assertEqual(sorted(w["pane_count"] for w in workspaces), [3, 3])
+        panes = json.loads(self.attach(into, "pane", "list").stdout)["result"]["panes"]
+        refs = {p["agent_session"]["value"] for p in panes if "agent_session" in p}
+        self.assertEqual(refs, {CLAUDE_ID, CODEX_ID, OPENCODE_ID, LOST_ID})              # mapping survives the real server
+        self.assertEqual(self.launches(), [])                                            # auto-resume is off: nothing launched
+        self.assertEqual(tree_state(live), live_before)
+
+    def test_verified_restart_launches_only_exact_eligible_ids(self):
+        self.install_conversations(self.host)
+        self.make_bin2()
+        snap = self.snapshot()
+        other = self.make_host("b")
+        for tool in ("claude", "codex"):
+            self.script(other["base"] / "bin" / tool, FAKE_AGENT % {"name": tool, "ver": "9.9.9"})
+        into = other["base"] / "restored"
+        done = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply",
+                        "--enable-native-resume", "--source-fenced", expect=0)
+        self.assertEqual({i["status"] for i in done["installed"]}, {"installed", "imported"})
+        # The fake launchers sit first on PATH; Herdr (native resume on) must start them with the exact IDs only.
+        bin2 = self.host["base"] / "bin2"
+        for tool in ("claude", "codex"):
+            self.script(bin2 / tool, FAKE_AGENT % {"name": tool, "ver": "9.9.9"})
+        self.start_server(into)
+        time.sleep(2)
+        launched = " ".join(self.launches())
+        self.assertNotIn(LOST_ID, launched)                      # no payload, no reference, no launch
+        self.assertEqual(len(self.launches()), 3)
+        for expected in (f"claude --resume {CLAUDE_ID}", f"codex resume {CODEX_ID}", f"opencode --session {OPENCODE_ID}"):
+            self.assertIn(expected, launched)
+
+
+if __name__ == "__main__":
+    unittest.main()

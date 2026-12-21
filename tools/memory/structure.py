@@ -53,7 +53,7 @@ SHARED_MIN, SHARED_MAX = 2, 8
 VOCABULARY_BYTES = 12 * 1024
 REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed")
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
-NOT_CLASSIFIED_TYPES = ("preference", "profile", "tidy-undo", "handoff")
+NOT_CLASSIFIED_TYPES = ("preference", "profile", "tidy-undo", "handoff", "herdr-recovery-record")
 TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
               "preference", "profile", "handoff", "tidy-undo", "working", "durable", "project", "global")
 RESERVED_PREFIXES = ("field:", "unit:", "repo:", "audience:", "preference-", "structure-", "tidy-")

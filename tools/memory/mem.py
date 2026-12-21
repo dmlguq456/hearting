@@ -107,6 +107,7 @@ from mem_base import (  # noqa: F401
     _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
+    RECOVERY_RECORD_TYPE, _recovery_fence_sql,
     _utf8_prefix, _v2_restore_candidate, _validate_apid_state,
     _validate_repository_apply_group, _validate_repository_undo_group,
     _visible_conflict_projects, _with_lineage_access, _write_actor, _WRITE_EVENT_CWD_UNSET,
@@ -2910,6 +2911,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     # Retired profile records stay archived for an explicit show,
                     # but are never offered as automatic candidates.
                     "AND r.type<>'profile' "
+                    f"AND {_recovery_fence_sql('r')} "
                     f"AND {_unexpired_sql('r')} "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
@@ -3764,6 +3766,7 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
     if not include_superseded:
         conds.append("r.status='active'")
         conds.append(_unexpired_sql("r")); params.append(today())
+    conds.append(_recovery_fence_sql("r"))
     if topic:
         conds.append("EXISTS (SELECT 1 FROM record_topics rt "
                      "WHERE rt.record_id=r.id AND rt.topic=?)")
@@ -3956,6 +3959,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     p.extend(inferred_topic_ids)
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
+                conds.append(_recovery_fence_sql("r"))
                 conds.append(settled)
                 return (" AND ".join(conds) if conds else "1"), p
 
@@ -7696,6 +7700,32 @@ def log(limit=20, action=None, tier=None, actor=None, json_output=False):
               f"{e.get('tier') or '-'}/{e.get('scope') or '-'}/{e.get('type') or '-'}  "
               f"actor={e.get('actor','?')}{snip}")
     return 0
+
+
+def recovery_records():
+    """Print the reserved Herdr recovery records as JSON (``mem recovery-records``).
+
+    The one reader of this type: routine recall never shows it. Read only; the
+    caller (tools/install/herdr_recovery.py) validates each body against its own
+    allowlisted schema. ``last_sync_applied_at`` is this store's newest folded
+    operation, so a record that just arrived is not read as freshly captured."""
+    rows, applied = [], None
+    if DB.exists():
+        con = get_con()
+        try:
+            rows = con.execute(
+                "SELECT id,source,status,updated,body FROM records WHERE type=? AND scope='global' "
+                "AND status='active' ORDER BY id", (RECOVERY_RECORD_TYPE,)).fetchall()
+            try:
+                applied = con.execute("SELECT MAX(applied_at) FROM sync_applied").fetchone()[0]
+            except sqlite3.Error:
+                applied = None
+        finally:
+            con.close()
+    print(json.dumps({
+        "records": [{"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4]}
+                    for r in rows],
+        "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
 
 
 def conflicts(json_output=False):
@@ -11789,6 +11819,8 @@ def _cli_main():
     ac = sub.add_parser("activate", help="Guardedly reactivate a superseded record")
     ac.add_argument("id")
 
+    sub.add_parser("recovery-records", help="Print the reserved Herdr recovery records as JSON")
+
     cf = sub.add_parser("conflicts", help="List unresolved protocol-v2 variants")
     cf.add_argument("--json", dest="json_output", action="store_true")
 
@@ -12079,6 +12111,8 @@ def _cli_main():
         sys.exit(0 if supersede(args.id, args.by_id) else 1)
     elif args.cmd == "activate":
         sys.exit(0 if activate(args.id) else 1)
+    elif args.cmd == "recovery-records":
+        recovery_records()
     elif args.cmd == "conflicts":
         conflicts(json_output=args.json_output)
     elif args.cmd == "show-conflict":
