@@ -6286,5 +6286,94 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(self._state(record), ("expired", "recipient-session-replaced"))
 
 
+class OpenCodeMissingRecordTest(unittest.TestCase):
+    """`recipients` makes the record of a closed completion the close did not make."""
+
+    SID = "ses-opencode-missing-record"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.attempt = "att-opencode-missing-record"
+        self.jobs.write_text(
+            "t\topen\t/repo\t/wt\tchild\t"
+            "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
+            "execution_surface=registered-headless,registered_worker=1,"
+            "fallback_hop=same-harness-headless,worker_type=stage,unit=qa/test,"
+            "launch_claimed=1,launch_outcome=never-launched,"
+            "parent_completion_delivery=opencode-turn,"
+            f"attempt_id={self.attempt},parent_sid={self.SID},harness=opencode\n")
+        import dispatch_contract
+        self.assertTrue(dispatch_contract.close_attempt_row(self.jobs, self.attempt, "dead-exact-pid"))
+        import dispatch_registry_cache
+        dispatch_registry_cache.clear_cache()
+
+    def _recipients(self, create):
+        output = io.StringIO()
+        with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"create": create}))), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(SWEEP.main(["recipients", "--recipient-kind", "opencode-turn",
+                                         "--session", self.SID]), 0)
+        return json.loads(output.getvalue())
+
+    def _records(self):
+        return list((self.root / "pending-delivery").glob("*/*.json"))
+
+    def test_a_full_ask_makes_the_missing_record_and_names_it_in_the_inbox(self):
+        self.assertEqual(self._records(), [])
+        result = self._recipients("full")
+        self.assertEqual(len(self._records()), 1)
+        self.assertEqual(result["creating"], [{"attempt_id": self.attempt, "reason": "created",
+                                               "wait": False, "created": True}])
+        self.assertEqual(len(result["delivery_ids"]), 1)
+        # Asked again, the record exists: nothing to make, no second record.
+        again = self._recipients("full")
+        self.assertNotIn("creating", again)
+        self.assertEqual(len(self._records()), 1)
+
+    def test_a_probe_waits_for_an_unapproved_result_and_makes_it_once_admitted(self):
+        import dispatch_completion_join as join
+        with mock.patch.object(join, "owner_delivery_admission", return_value="pending"):
+            result = self._recipients("probe")
+        self.assertEqual(self._records(), [])
+        self.assertEqual(result["creating"], [{"attempt_id": self.attempt, "reason": "admission-pending",
+                                               "wait": True, "created": False}])
+        result = self._recipients("probe")
+        self.assertEqual(len(self._records()), 1)
+        self.assertTrue(result["creating"][0]["created"])
+
+    def test_a_full_ask_on_an_unapproved_result_names_the_reason_from_the_creator(self):
+        import dispatch_completion_join as join
+        with mock.patch.object(join, "owner_delivery_admission", return_value="blocked"):
+            result = self._recipients("full")
+        self.assertEqual(self._records(), [])
+        self.assertEqual(result["creating"][0]["reason"], "admission-blocked")
+        self.assertTrue(result["creating"][0]["wait"])
+
+    def test_owed_sessions_names_the_session_and_reuses_an_unchanged_generation(self):
+        def ask(handed):
+            output = io.StringIO()
+            with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps(handed))), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(SWEEP.main(["owed-sessions", "--recipient-kind", "opencode-turn"]), 0)
+            return json.loads(output.getvalue())
+
+        first = ask({})
+        self.assertEqual(first["sessions"], [self.SID])
+        self.assertEqual(ask({"generation": first["generation"]}),
+                         {"generation": first["generation"], "unchanged": True, "sessions": []})
+        # Once the record is acked the session is no longer owed.
+        self._recipients("full")
+        import dispatch_pending_delivery as pending
+        record = pending.read(self.root, self.SID, json.loads(self._records()[0].read_text())["delivery_id"])
+        pending.claim(self.root, self.SID, record["delivery_id"], claim_owner="fixture", lease_seconds=30)
+        pending.ack(self.root, self.SID, record["delivery_id"], acked_by="opencode-turn:" + self.SID)
+        self.assertEqual(ask({})["sessions"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

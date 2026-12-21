@@ -2600,48 +2600,80 @@ class CarrierOneClaimGateTest(unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "")
 
-    def test_record_not_yet_materialized_crash_window_is_silent(self):
-        # Intent stamped (row closed), but neither trigger 1 nor trigger 2
-        # has materialized a record yet -- the hook must never materialize
-        # it itself (§4.4) and must go silent, not raise, once its bounded
-        # record grace is spent (grace 0 here).
+    def test_record_not_yet_materialized_is_made_by_the_hook_and_wakes_once(self):
+        # Intent stamped (row closed) but the close's first call made no record
+        # (the reap-watch retry that used to follow is gone): the waiting hook
+        # makes it through the shared creator and wakes the parent once.
         self._open_row()
         self.assertTrue(D.close_attempt_row(self.jobs, "att-owner-1", "completed-marker"))
-        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
-             mock.patch.dict(rewake.os.environ, {"AGENT_CLAUDE_REWAKE_RECORD_GRACE_SECONDS": "0"}):
+        root = self.jobs.resolve(strict=False).parent
+        self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), [])
+        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY):
             code, stdout, stderr = self._run_main()
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
+        self.assertEqual(code, 2)
+        self.assertIn("systemMessage", stdout)
+        records = list((root / "pending-delivery").glob("*/*.json"))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(json.loads(records[0].read_text(encoding="utf-8"))["state"], "sent-ambiguous")
 
-    def test_a_record_that_materializes_during_the_grace_is_claimed_and_wakes(self):
+    def test_a_record_that_materializes_while_the_hook_waits_is_claimed_and_wakes(self):
         # 2026-09-17: an owner's supervisor closed its row while alive; the
         # record appeared only after the process group drained. The carrier
         # must wait for it instead of treating "not yet" as "someone else".
         self._open_row()
         self.assertTrue(D.close_attempt_row(self.jobs, "att-owner-1", "completed-marker"))
         fields = self.jobs.read_text(encoding="utf-8").splitlines()[0].split("\t")
-        calls = {"n": 0}
+        calls = {"sleep": 0, "ask": 0}
         real_sleep = rewake.time.sleep
 
-        def late_materialize(_seconds):
-            calls["n"] += 1
-            if calls["n"] == 2:
-                self.assertIsNotNone(JOIN.materialize_pending_delivery(self.jobs, fields))
+        def not_yet(_seconds):
+            calls["sleep"] += 1
             real_sleep(0)
 
+        def ask(_jobs, _attempt, _memo, **_kwargs):
+            calls["ask"] += 1
+            if calls["ask"] < 3:
+                return JOIN.RecordOutcome(None, "admission-pending", True)
+            path = JOIN.materialize_pending_delivery(self.jobs, fields)
+            return JOIN.RecordOutcome(path, "created", False)
+
         with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
-             mock.patch.object(rewake.time, "sleep", side_effect=late_materialize), \
-             mock.patch.dict(rewake.os.environ, {
-                 "AGENT_CLAUDE_REWAKE_RECORD_GRACE_SECONDS": "60",
-                 "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "1",
-             }):
+             mock.patch.object(rewake, "ensure_completion_record", side_effect=ask), \
+             mock.patch.object(rewake.time, "sleep", side_effect=not_yet), \
+             mock.patch.dict(rewake.os.environ, {"AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "1"}):
             code, stdout, stderr = self._run_main()
         self.assertEqual(code, 2)
         self.assertIn("systemMessage", stdout)
-        self.assertGreaterEqual(calls["n"], 2)
+        self.assertEqual(calls, {"sleep": 2, "ask": 3})
 
-    def test_a_record_claimed_elsewhere_does_not_wait_out_the_grace(self):
+    def test_an_unapproved_result_lapses_the_arm_at_the_main_deadline_and_a_later_arm_wakes_once(self):
+        # No hook successor and no approval for a long while: the hook waits inside its one main
+        # deadline (no side limit), writes nothing, and lapses its arm with the reason it was
+        # waiting for. A later arm, once the result is approved, makes the one record and wakes once.
+        self._open_row()
+        self.assertTrue(D.close_attempt_row(self.jobs, "att-owner-1", "completed-marker"))
+        root = self.jobs.resolve(strict=False).parent
+        waiting = JOIN.RecordOutcome(None, "admission-pending", True)
+        clock = iter(range(0, 100_000_000, 20))
+        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
+             mock.patch.object(rewake, "ensure_completion_record", return_value=waiting) as ask, \
+             mock.patch.object(rewake.time, "sleep", side_effect=lambda _s: None), \
+             mock.patch.object(rewake.time, "monotonic", side_effect=lambda: float(next(clock))), \
+             mock.patch.dict(rewake.os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "3600"}):
+            code, stdout, stderr = self._run_main()
+        self.assertEqual((code, stdout), (0, ""))
+        self.assertGreater(ask.call_count, 3)
+        self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), [])
+        exits = [json.loads(line) for path in self.root.rglob("*.exits.jsonl")
+                 for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(exits[-1]["reason"], "record-wait-timeout:admission-pending")
+        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY):
+            code, stdout, stderr = self._run_main()
+        self.assertEqual(code, 2)
+        self.assertIn("systemMessage", stdout)
+        self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
+
+    def test_a_record_claimed_elsewhere_is_not_waited_for(self):
         self._open_row()
         record_path = self._close_and_materialize()
         record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -2651,8 +2683,7 @@ class CarrierOneClaimGateTest(unittest.TestCase):
             claim_owner="someone-else", lease_seconds=30.0,
         )
         with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
-             mock.patch.object(rewake.time, "sleep", side_effect=AssertionError("must not wait")), \
-             mock.patch.dict(rewake.os.environ, {"AGENT_CLAUDE_REWAKE_RECORD_GRACE_SECONDS": "60"}):
+             mock.patch.object(rewake.time, "sleep", side_effect=AssertionError("must not wait")):
             code, stdout, stderr = self._run_main()
         self.assertEqual(code, 0)
         self.assertEqual(stdout, "")
@@ -3511,10 +3542,12 @@ mod._observe_carrier(mod.Launch(claim.attempt_id, path.parent.parent / "jobs.log
                 self.assertEqual(self.path.read_text(), "original arm")
 
 
-class DispatchOwnerRewakeMaterializeAbsenceTest(unittest.TestCase):
-    def test_hook_module_never_imports_the_materializer(self):
+class DispatchOwnerRewakeCreatorImportTest(unittest.TestCase):
+    def test_hook_module_reaches_the_creator_only_through_the_shared_carrier_function(self):
         source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertIn("ensure_completion_record", source)
         self.assertNotIn("materialize_pending_delivery", source)
+        self.assertNotIn("materialize_after_terminal_close", source)
 
 
 class A12ArmingFailureFixture(unittest.TestCase):
@@ -3528,7 +3561,7 @@ class A12ArmingFailureFixture(unittest.TestCase):
     real launcher process would (§2-b-1) -- this fixture calls
     `close_attempt_row`/`materialize_after_terminal_close` directly to model
     that separate process, never through the hook, which never
-    materializes (§4.4).
+    materializes in the hook's stead (the hook's own creation is tested separately).
     """
 
     ATTEMPT = "att-a12-fixture"

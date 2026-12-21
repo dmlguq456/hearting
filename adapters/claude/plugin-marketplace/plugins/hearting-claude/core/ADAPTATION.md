@@ -850,8 +850,20 @@ of a compatibility root never grants registry-write authority. Its independent
 sidecar-recovery pass still visits every configured discovery root. Activation
 only requests the existing obligation runner; the runner's periodic pass is what
 invokes `reconcile_pending_delivery` for the canonical registry, and no hook
-callback runs the global actor itself. That actor retains sole authority for
-pending materialization, known-dead expiry, and terminal retention pruning.
+callback runs the global actor itself. That actor alone expires known-dead
+recipients and prunes terminal retention; it makes no completion record.
+A completion record is made by the terminal close's first call and, when that
+call did not make it (the owner closed itself while its process was still
+draining, or the result was not yet approved), by the one carrier that waits for
+that execution: the Claude rewake hook (its retained successor after the hook
+dies), the Codex completion observer, or the OpenCode turn carrier. All three
+call the same `dispatch_completion_join.ensure_completion_record`, which reaches
+the same idempotent `materialize_after_terminal_close`; its settlement and
+approval checks still decide whether the record may exist, so an unapproved
+result becomes no record, claim or body however often a carrier asks. The reason
+a record was not made is written once to the existing pending-delivery log and
+kept on the carrier's own duty or observation, and the carrier keeps waiting
+inside its existing deadline.
 Hooks read the runner-published recipient inbox and public run states instead of
 re-deriving global dispatch state. Missing or inaccessible PID evidence stays
 unknown; no prompt callback, Fleet reader, or exact-attempt request runs an

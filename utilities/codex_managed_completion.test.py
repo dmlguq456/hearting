@@ -1457,8 +1457,7 @@ class ObserverGenerationEndTest(unittest.TestCase):
     def test_immediate_pending_end_returns_to_the_runner_instead_of_a_successor(self):
         self.jobs.write_text("fixture\n", encoding="utf-8")
         duty_id = self._duty({"schema_version": 2, "state": "ready", "children": []})
-        for state, reason in (("unmaterialized", "cached-outcome-delivery-unmaterialized"),
-                              ("partial", "cached-outcome-delivery-partial"),
+        for state, reason in (("partial", "cached-outcome-delivery-partial"),
                               ("changed", "cached-outcome-identity-unavailable")):
             with self.subTest(state=state):
                 self._release_leases()
@@ -1804,13 +1803,13 @@ class ObserverGenerationEndTest(unittest.TestCase):
         with mock.patch.object(peer_obligations, "release_successor_binding",
                                return_value="/data/current") as binding, \
              mock.patch("dispatch_completion_join.cached_batch_delivery_state",
-                        return_value="unmaterialized"), \
+                        return_value="partial"), \
              mock.patch.object(self.module, "deliver_to_native_queue",
                                side_effect=AssertionError("never resent")), \
              mock.patch.object(self.batch, "handoff_observer") as handoff, \
              mock.patch.object(self.batch, "request_runner") as runner:
             result, code = self._resume(duty_id)
-        self.assertEqual((code, result["reason"]), (75, "cached-outcome-delivery-unmaterialized"))
+        self.assertEqual((code, result["reason"]), (75, "cached-outcome-delivery-partial"))
         binding.assert_not_called()
         handoff.assert_not_called()
         runner.assert_called_once_with(self.jobs)
@@ -2007,6 +2006,134 @@ class NativeQueueDeliveryTest(unittest.TestCase):
             send.assert_called_once()
             self.assertEqual(send.call_args.kwargs["thread_id"], SESSION)
             self.assertIn(attempt, send.call_args.kwargs["message"])
+
+    def _closed_without_record(self, tmp, attempt="att-observer-makes-record"):
+        import dispatch_contract as contract
+        jobs = Path(tmp) / "jobs.log"
+        jobs.write_text(
+            "t\topen\t/repo\t/wt\tobserver\t"
+            "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
+            "execution_surface=registered-headless,registered_worker=1,"
+            "fallback_hop=same-harness-headless,worker_type=stage,unit=qa/test,"
+            "launch_claimed=1,launch_outcome=never-launched,"
+            "parent_completion_delivery=codex-native-queue,"
+            f"attempt_id={attempt},parent_sid={SESSION},harness=codex\n")
+        self.assertTrue(contract.close_attempt_row(jobs, attempt, "dead-exact-pid"))
+        # The close's first call made nothing: take the receipt it would have made, then drop the file.
+        import dispatch_completion_join as join
+        made = join.materialize_after_terminal_close(jobs, attempt)
+        self.receipt = json.loads(made.read_text())["receipt"]
+        made.unlink()
+        args = SimpleNamespace(queue_socket=Path("/tmp/app-server.sock"), thread_id=SESSION,
+                               jobs=jobs, timeout=5.0, delivery_retry_interval=0.01)
+        return jobs, attempt, args
+
+    def test_the_observer_makes_the_record_the_close_did_not_make_and_delivers_once(self):
+        module = load_completion_module()
+        import dispatch_pending_delivery as pending
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs, attempt, args = self._closed_without_record(tmp)
+            root = jobs.resolve().parent
+            row = module.current_session_children(jobs, SESSION, {attempt}, "codex-native-queue")[0]
+            delivery_id = row.metadata["delivery_id"]
+            self.assertIsNone(pending.read(root, SESSION, delivery_id))
+            with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
+                    "thread": {"id": SESSION, "cwd": "/repo"}}), \
+                 mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                                   return_value={"status": "consumed", "turn_id": "turn-made",
+                                                 "turn_status": "completed"}) as send, \
+                 mock.patch("peer_obligations.retain_registered_completion", return_value=True):
+                result = module.deliver_to_native_queue(args, self.receipt, {attempt})
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(pending.read(root, SESSION, delivery_id)["state"], "acked")
+            self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
+            send.assert_called_once()
+
+    def test_an_unapproved_result_waits_with_its_reason_and_is_delivered_once_after_approval(self):
+        module = load_completion_module()
+        import dispatch_completion_join as join
+        import dispatch_pending_delivery as pending
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs, attempt, args = self._closed_without_record(tmp)
+            root = jobs.resolve().parent
+            asked = []
+            real = join.materialize_after_terminal_close
+
+            def approved_on_third_ask(jobs_path, attempt_id, **kwargs):
+                asked.append(attempt_id)
+                if len(asked) < 3:
+                    kwargs["on_reason"]("admission-pending")
+                    return None
+                return real(jobs_path, attempt_id, **kwargs)
+
+            args._obligation_id = "duty-fixture"
+            with mock.patch.object(join, "materialize_after_terminal_close",
+                                   side_effect=approved_on_third_ask), \
+                 mock.patch.object(module, "_update_duty") as update, \
+                 mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
+                     "thread": {"id": SESSION, "cwd": "/repo"}}) as rpc, \
+                 mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                                   return_value={"status": "consumed", "turn_id": "turn-late",
+                                                 "turn_status": "completed"}) as send, \
+                 mock.patch("peer_obligations.retain_registered_completion", return_value=True):
+                result = module.deliver_to_native_queue(args, self.receipt, {attempt})
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(len(asked), 3)
+            send.assert_called_once()
+            # The waiting reason is kept on the duty once, not once per retry.
+            reasons = [call.kwargs.get("reason") for call in update.call_args_list]
+            self.assertEqual(reasons, ["native-queue-record-waiting:admission-pending"])
+            self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
+
+    def test_the_record_is_made_before_the_socket_so_a_dead_socket_loses_nothing(self):
+        module = load_completion_module()
+        import dispatch_pending_delivery as pending
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs, attempt, args = self._closed_without_record(tmp)
+            root = jobs.resolve().parent
+            row = module.current_session_children(jobs, SESSION, {attempt}, "codex-native-queue")[0]
+            delivery_id = row.metadata["delivery_id"]
+            seen = []
+
+            def rpc(*_args, **_kwargs):
+                seen.append(pending.read(root, SESSION, delivery_id) is not None)
+                if len(seen) == 1:
+                    raise module.codex_queue_delivery.QueueDeliveryError("socket-closed")
+                return {"thread": {"id": SESSION, "cwd": "/repo"}}
+
+            with mock.patch.object(module.codex_queue_delivery, "_rpc", side_effect=rpc), \
+                 mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                                   return_value={"status": "consumed", "turn_id": "turn-back",
+                                                 "turn_status": "completed"}) as send, \
+                 mock.patch("peer_obligations.retain_registered_completion", return_value=True):
+                result = module.deliver_to_native_queue(args, self.receipt, {attempt})
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(seen[0], True, "the record exists when the socket first fails")
+            send.assert_called_once()
+            self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
+
+    def test_a_successor_observer_continues_the_same_record_and_sends_once(self):
+        # The first observer made the record and died before any send (its memo is gone);
+        # the successor the runner starts finds that record and delivers it once.
+        module = load_completion_module()
+        import dispatch_pending_delivery as pending
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs, attempt, args = self._closed_without_record(tmp)
+            root = jobs.resolve().parent
+            rows = module.current_session_children(jobs, SESSION, {attempt}, "codex-native-queue")
+            module._ensure_native_records(args, rows, {}, 0.01)
+            first = list((root / "pending-delivery").glob("*/*.json"))
+            self.assertEqual(len(first), 1)
+            with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
+                    "thread": {"id": SESSION, "cwd": "/repo"}}), \
+                 mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                                   return_value={"status": "consumed", "turn_id": "turn-successor",
+                                                 "turn_status": "completed"}) as send, \
+                 mock.patch("peer_obligations.retain_registered_completion", return_value=True):
+                result = module.deliver_to_native_queue(args, self.receipt, {attempt})
+            self.assertEqual(result["status"], "accepted")
+            self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), first)
+            send.assert_called_once()
 
     def test_strict_history_receipt_retries_ack_without_resending(self):
         # Real close, ledger and native history projection; only the thread

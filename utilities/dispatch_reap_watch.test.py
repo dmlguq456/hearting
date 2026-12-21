@@ -107,6 +107,9 @@ def unreadable_late_process(test):
     test.skipTest("this host reads a non-dumpable same-UID environment (root or CAP_SYS_PTRACE)")
 
 
+import dispatch_completion_join as JOIN_FOR_WATCH  # noqa: E402
+
+
 class DispatchReapWatchTest(unittest.TestCase):
     def setUp(self):
         self.fixture = tempfile.TemporaryDirectory(prefix="dispatch-reap-watch-")
@@ -983,10 +986,11 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertIn("failure_class=capacity", row)
             self.assertIn(f"capacity_log={server_log}", row)
 
-    def test_an_already_closed_owner_is_settled_after_the_group_drains(self):
+    def test_an_already_closed_owner_is_left_to_its_waiting_carrier_after_the_group_drains(self):
         # 2026-09-17: the supervisor closed its owner row (completed-supervisor)
         # while alive, so the in-process settlement deferred and no delivery
-        # record existed. After the drain this watcher must retry it.
+        # record existed. This watcher no longer retries it: the carrier that
+        # waits for that execution makes the record (`ensure_completion_record`).
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             jobs = base / "jobs.log"
@@ -1033,9 +1037,11 @@ class DispatchReapWatchTest(unittest.TestCase):
             )
             worker.wait(timeout=5)
             self.assertEqual(watcher.wait(timeout=10), 0)
-            made = list(records.rglob("*.json"))
-            self.assertEqual(len(made), 1)
-            record = json.loads(made[0].read_text(encoding="utf-8"))
+            self.assertFalse(any(records.rglob("*.json")) if records.exists() else False)
+            # The carrier's own call, once the process is gone, makes the one record.
+            made = JOIN_FOR_WATCH.ensure_completion_record(jobs, attempt, {}, now=0.0)
+            self.assertIsNotNone(made.path, made)
+            record = json.loads(made.path.read_text(encoding="utf-8"))
             self.assertEqual(record["route_id"], "rt-closed-owner")
             self.assertEqual(record["state"], "pending")
 

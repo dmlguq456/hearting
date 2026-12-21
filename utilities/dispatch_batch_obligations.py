@@ -1984,65 +1984,6 @@ class OwnerSettlementReadContext:
         if unquiet_uncached:
             self._metrics["owner_unquiet_uncached"] += 1
 
-    def registered_owner_redrive(self, jobs: Path, status: str, raw: str,
-                                 metadata: dict, related_rows, *, lease_held: bool,
-                                 materialize, refresh=None):
-        """Share one bounded terminal materialization across runner consumers."""
-        attempt_id = metadata.get("attempt_id", "")
-        if not attempt_id:
-            materialize()
-            return False
-        deferred = self.unsettled_current(
-            jobs, status, raw, metadata, related_rows,
-            lambda _jobs, _metadata: lease_held)
-        key = (self._jobs_key(jobs), attempt_id)
-        if deferred is not None:
-            return True
-        try:
-            paths = _owner_unsettled_dependency_paths(jobs, status, metadata)
-        except Exception:
-            paths = None
-        # Capture the pre-attempt generation with a fresh stat. The eventual
-        # retry entry records post-attempt generations, so our own writes do
-        # not spuriously wake this owner on every pass.
-        self.note_unsettled_owner(jobs, "unknown", status, raw, metadata,
-                                  related_rows, paths, fresh=True)
-        try:
-            materialize()
-            if refresh is not None:
-                current = refresh()
-                if (current is None or current[0] != status or current[1] != raw
-                        or current[2].get("attempt_id") != attempt_id
-                        or self._fingerprint_rows(current[3])
-                            != self._fingerprint_rows(related_rows)):
-                    self.forget_unsettled_owner(jobs, attempt_id)
-                    return False
-            from dispatch_terminal_commit import owner_completion_state
-            from dispatch_contract import quiescence_record_scope
-            unquiet = False
-            try:
-                with quiescence_record_scope() as quiescence:
-                    state = owner_completion_state(jobs, status, metadata).state
-                unquiet = quiescence.unquiet
-            except Exception:
-                # A failed read stays a retryable `unknown` (the classify path's rule).
-                state = "unknown"
-            # The same reuse rule as the classify path: a verdict that read a live or
-            # unverifiable process, or has no input signature, is proved again next pass.
-            reusable = _unsettled_verdict_is_reusable(state, paths, unquiet)
-            self.record_owner_proof(
-                unquiet_uncached=state in {"pending", "unknown"} and unquiet and not reusable)
-            if state in {"pending", "unknown"} and reusable:
-                self.commit_unsettled_owner(
-                    jobs, attempt_id, state=state, lease_held=False)
-            else:
-                self.forget_unsettled_owner(jobs, attempt_id)
-            return False
-        except Exception:
-            self.commit_unsettled_owner(
-                jobs, attempt_id, state="unknown", lease_held=False)
-            raise
-
     def needs_scan(self, jobs: Path, lease_is_held) -> bool:
         key = self._jobs_key(jobs)
         prior = self._seen.get(key)

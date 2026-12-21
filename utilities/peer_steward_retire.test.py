@@ -5835,7 +5835,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         path.unlink()
         attempts = 0
 
-        def recover_once(jobs, attempt_id):
+        def recover_once(jobs, attempt_id, **_kwargs):
             nonlocal attempts
             attempts += 1
             if attempts == 2:
@@ -5861,6 +5861,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=False):
             peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
             self.assertEqual(store.get(duty["id"])["state"], "unknown")
+            peer_steward._RETAINED_RECORD_MEMO.clear()  # the creator's backoff has elapsed
             peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
 
         self.assertEqual(materialize.call_count, 2)
@@ -5868,230 +5869,29 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         current = store.get(duty["id"])
         self.assertEqual((current["state"], current["delivery"]), ("complete", "acked"))
 
-    def test_registered_and_external_settlement_share_owner_retry(self):
-        import dispatch_batch_obligations as obligations
+    def test_a_missing_record_is_asked_for_with_backoff_and_the_duty_names_why(self):
         import dispatch_completion_join as join
         import dispatch_pending_delivery as pending
-        import dispatch_registry_cache
-        from dispatch_terminal_commit import CompletionState
-
         store, duty, aid, sid = self._duty()
         pending.record_path(self.tmp_root, sid, "delivery-native-crash").unlink()
-        text = self.jobs_path.read_text(encoding="utf-8").replace(
-            f"attempt_id={aid}",
-            f"attempt_id={aid},worker_type=owner,workflow_completion=runtime-v1")
-        self.jobs_path.write_text(text, encoding="utf-8")
-        dispatch_registry_cache.clear_cache()
-        duties = [duty]
-        for index in range(1, 4):
-            duties.append(store.create(
-                f"registered-shared-owner-{index}", "registered-batch",
-                dict(duty["intent"]["identity"]), {"carrier": "codex-native-queue"}))
-        context_type = getattr(obligations, "OwnerSettlementReadContext", None)
-        context = context_type() if context_type is not None else None
-        if context is not None:
-            context._clock = lambda: 1000.0
-            self.addCleanup(context.close)
-        inspect = __import__("inspect")
-        supports_settlement_context = "settlement_context" in inspect.signature(
-            peer_steward._resume_registered_obligation).parameters
-        supports_owner_context = "context" in inspect.signature(
-            obligations._resume_owner_settlements).parameters
+        peer_steward._RETAINED_RECORD_MEMO.clear()
+        asked = []
 
-        def resume_registered(member):
-            kwargs = ({"settlement_context": context}
-                      if supports_settlement_context else {})
-            peer_steward._resume_registered_obligation(
-                store.get(member["id"]), store, **kwargs)
+        def not_approved_yet(jobs, attempt_id, **kwargs):
+            asked.append(attempt_id)
+            kwargs["on_reason"]("admission-pending")
 
-        def resume_external():
-            kwargs = {"context": context} if supports_owner_context else {}
-            obligations._resume_owner_settlements(self.jobs_path, **kwargs)
-
-        with mock.patch.object(join, "materialize_after_terminal_close") as materialize, \
-             mock.patch("dispatch_terminal_commit.owner_completion_state",
-                        return_value=CompletionState("pending")), \
-             mock.patch("dispatch_contract.supervisor_lease_is_held", return_value=False), \
-             mock.patch.object(obligations, "_owner_unsettled_dependency_paths",
-                               return_value=(self.jobs_path,)), \
-             mock.patch.object(peer_steward.peer_obligations,
-                               "_registered_terminal_state", return_value=None), \
-             mock.patch("dispatch_seat_handover._effective", return_value=(sid, "codex")):
-            for _pass in range(3):
-                for member in duties:
-                    resume_registered(member)
-                resume_external()
-                self.assertEqual(materialize.call_count, 1,
-                                 "R1_THREE_PASSES_ONE_REGISTERED_REDRIVE")
-
-    def test_a_unit_leg_whose_close_stays_refused_backs_off_like_an_owner(self):
-        import dispatch_batch_obligations as obligations
-        import dispatch_completion_join as join
-        import dispatch_pending_delivery as pending
-        import dispatch_registry_cache
-        from dispatch_terminal_commit import CompletionState
-
-        for label, extra in (("owner", "worker_type=owner,workflow_completion=runtime-v1"),
-                             ("unit leg", "worker_type=review,workflow_completion=runtime-v1,dispatch_depth=1")):
-            with self.subTest(label), tempfile.TemporaryDirectory() as temporary:
-                self.tmp_root = Path(temporary)
-                self.jobs_path = self.tmp_root / "jobs.log"
-                self.jobs_path.touch()
-                with mock.patch.dict(os.environ, {
-                        "AGENT_DISPATCH_JOBS": str(self.jobs_path),
-                        "AGENT_PEER_LEDGER_ROOT": str(self.tmp_root)}):
-                    store, duty, aid, sid = self._duty()
-                    pending.record_path(self.tmp_root, sid, "delivery-native-crash").unlink()
-                    self.jobs_path.write_text(self.jobs_path.read_text(encoding="utf-8").replace(
-                        f"attempt_id={aid}", f"attempt_id={aid},{extra}"), encoding="utf-8")
-                    dispatch_registry_cache.clear_cache()
-                    context = obligations.OwnerSettlementReadContext()
-                    now = [1000.0]
-                    context._clock = lambda: now[0]
-                    self.addCleanup(context.close)
-
-                    def resume():
-                        peer_steward._resume_registered_obligation(
-                            store.get(duty["id"]), store, settlement_context=context)
-
-                    with mock.patch.object(join, "materialize_after_terminal_close") as materialize, \
-                         mock.patch("dispatch_terminal_commit.owner_completion_state",
-                                    return_value=CompletionState("unknown")), \
-                         mock.patch("dispatch_contract.supervisor_lease_is_held", return_value=False), \
-                         mock.patch.object(obligations, "_owner_unsettled_dependency_paths",
-                                           return_value=(self.jobs_path,)), \
-                         mock.patch.object(peer_steward.peer_obligations,
-                                           "_registered_terminal_state", return_value=None), \
-                         mock.patch("dispatch_seat_handover._effective", return_value=(sid, "codex")):
-                        resume()
-                        self.assertEqual(materialize.call_count, 1)
-                        waits = []
-                        for _ in range(4):
-                            before = materialize.call_count
-                            for step in range(1, 700):
-                                now[0] += 1.0
-                                resume()
-                                if materialize.call_count > before:
-                                    waits.append(step)
-                                    break
-                        # The same 60, 120, 240, 480 second backoff for either, not a 6 second loop.
-                        self.assertEqual(waits, [60, 120, 240, 480], label)
-
-    def test_shared_owner_retry_observes_new_pending_before_due(self):
-        import dispatch_batch_obligations as obligations
-        import dispatch_completion_join as join
-        import dispatch_pending_delivery as pending
-        import dispatch_registry_cache
-        from dispatch_terminal_commit import CompletionState
-
-        store, duty, aid, sid = self._duty()
-        exact = pending.read(self.tmp_root, sid, "delivery-native-crash")
-        pending.record_path(self.tmp_root, sid, "delivery-native-crash").unlink()
-        text = self.jobs_path.read_text(encoding="utf-8").replace(
-            f"attempt_id={aid}",
-            f"attempt_id={aid},worker_type=owner,workflow_completion=runtime-v1")
-        self.jobs_path.write_text(text, encoding="utf-8")
-        dispatch_registry_cache.clear_cache()
-        duties = [duty]
-        for index in range(1, 4):
-            duties.append(store.create(
-                f"registered-shared-owner-{index}", "registered-batch",
-                dict(duty["intent"]["identity"]), {"carrier": "codex-native-queue"}))
-        context_type = getattr(obligations, "OwnerSettlementReadContext", None)
-        context = context_type() if context_type is not None else None
-        if context is not None:
-            context._clock = lambda: 1000.0
-            self.addCleanup(context.close)
-        inspect = __import__("inspect")
-        supports_settlement_context = "settlement_context" in inspect.signature(
-            peer_steward._resume_registered_obligation).parameters
-        supports_owner_context = "context" in inspect.signature(
-            obligations._resume_owner_settlements).parameters
-
-        def resume_registered(member):
-            kwargs = ({"settlement_context": context}
-                      if supports_settlement_context else {})
-            peer_steward._resume_registered_obligation(
-                store.get(member["id"]), store, **kwargs)
-
-        def resume_external():
-            kwargs = {"context": context} if supports_owner_context else {}
-            obligations._resume_owner_settlements(self.jobs_path, **kwargs)
-
-        with mock.patch.object(join, "materialize_after_terminal_close") as materialize, \
-             mock.patch("dispatch_terminal_commit.owner_completion_state",
-                        return_value=CompletionState("pending")), \
-             mock.patch("dispatch_contract.supervisor_lease_is_held", return_value=False), \
-             mock.patch.object(peer_steward.peer_obligations,
-                               "_registered_terminal_state", return_value=None), \
-             mock.patch("dispatch_seat_handover._effective", return_value=(sid, "codex")):
-            for member in duties:
-                resume_registered(member)
-            resume_external()
-
-            restored = pending.create(
-                self.tmp_root, recipient_kind=exact["recipient_kind"], recipient_key=sid,
-                delivery_id=exact["delivery_id"],
-                session_generation=exact["session_generation"],
-                session_generation_supported=exact["session_generation_supported"],
-                attempt_ids=exact["attempt_ids"], parent_attempt_id=exact["parent_attempt_id"],
-                route_id=exact["route_id"], route_node=exact["route_node"],
-                receipt=exact["receipt"], receipt_digest=exact["receipt_digest"],
-                row_revisions=exact["row_revisions"], lineage=exact.get("lineage", []))
-            self.assertEqual(restored["recipient_kind"], "codex-native-queue")
-            self.assertEqual(restored["receipt_digest"], duty["observation"][
-                "native_receiving_turn"]["receipt_digest"])
-            self.assertEqual(restored["row_revisions"][aid], duty["observation"][
-                "native_receiving_turn"]["row_revision"])
-            self.assertTrue(pending.received_ack_identity(
-                restored, sid, restored["delivery_id"]))
-            pending.claim(self.tmp_root, sid, restored["delivery_id"],
-                           claim_owner="fixture", lease_seconds=30)
-            pending.ack(self.tmp_root, sid, restored["delivery_id"], acked_by="fixture")
-            with mock.patch.object(peer_steward, "_resume_native_receiving_turn",
-                                   return_value=False) as delivery_seam:
-                resume_registered(duty)
-            delivery_seam.assert_called_once()
-
-    def test_registered_redrive_waits_for_held_owner_lease(self):
-        import dispatch_batch_obligations as obligations
-        import dispatch_completion_join as join
-        import dispatch_pending_delivery as pending
-        import dispatch_registry_cache
-        from dispatch_terminal_commit import CompletionState
-
-        store, duty, aid, sid = self._duty()
-        pending.record_path(self.tmp_root, sid, "delivery-native-crash").unlink()
-        text = self.jobs_path.read_text(encoding="utf-8").replace(
-            f"attempt_id={aid}",
-            f"attempt_id={aid},worker_type=owner,workflow_completion=runtime-v1")
-        self.jobs_path.write_text(text, encoding="utf-8")
-        dispatch_registry_cache.clear_cache()
-        context = obligations.OwnerSettlementReadContext()
-        context._clock = lambda: 1000.0
-        self.addCleanup(context.close)
-
-        def resume():
-            peer_steward._resume_registered_obligation(
-                store.get(duty["id"]), store, settlement_context=context)
-
-        with mock.patch.object(join, "materialize_after_terminal_close") as materialize, \
-             mock.patch("dispatch_terminal_commit.owner_completion_state",
-                        return_value=CompletionState("pending")), \
-             mock.patch("dispatch_contract.supervisor_lease_is_held",
-                        return_value=True) as lease_is_held, \
-             mock.patch.object(peer_steward.peer_obligations,
-                               "_registered_terminal_state", return_value=None), \
-             mock.patch("dispatch_seat_handover._effective", return_value=(sid, "codex")):
-            resume()
-            resume()
-            materialize.assert_not_called()
-            self.assertEqual(store.get(duty["id"])["observation"]["reason"],
-                             "completion-delivery-record-unavailable")
-
-            lease_is_held.return_value = False
-            resume()
-            materialize.assert_called_once()
+        with mock.patch.object(join, "materialize_after_terminal_close",
+                               side_effect=not_approved_yet), \
+             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
+             mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=False):
+            for _ in range(3):
+                peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+        self.assertEqual(asked, [aid], "later passes inside the backoff do not ask again")
+        observation = store.get(duty["id"])["observation"]
+        self.assertEqual(observation["reason"], "completion-delivery-record-unavailable")
+        self.assertEqual(observation["waiting_for"], "admission-pending")
+        peer_steward._RETAINED_RECORD_MEMO.clear()
 
     def test_shared_owner_retry_rejects_wrong_digest_recipient_and_revision(self):
         import dispatch_completion_join as join
@@ -6110,6 +5910,8 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
                         "AGENT_PEER_LEDGER_ROOT": str(self.tmp_root)}):
                     store, duty, aid, sid = self._duty()
                     exact = pending.read(self.tmp_root, sid, "delivery-native-crash")
+                    pending.record_path(self.tmp_root, sid, "delivery-native-crash").unlink()
+                    peer_steward._RETAINED_RECORD_MEMO.clear()
                     invalid = dict(exact, state="pending")
                     if field == "row_revision":
                         invalid["row_revisions"] = {aid: value}
@@ -6121,7 +5923,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
                         nonlocal read_calls
                         read_calls += 1
                         return None if read_calls == 1 or not materialized else invalid
-                    def materialize_invalid_record(*_args):
+                    def materialize_invalid_record(*_args, **_kwargs):
                         nonlocal materialized
                         materialized = True
                     with mock.patch.object(join, "materialize_after_terminal_close",

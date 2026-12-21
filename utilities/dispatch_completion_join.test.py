@@ -5588,32 +5588,30 @@ class MaterializePendingDeliveryTest(unittest.TestCase):
             directory = first_path.parent
             self.assertEqual(len(list(directory.glob("*.json"))), 1)
 
-    def test_trigger_2_alone_recovers_from_a_skipped_trigger_1_crash(self):
-        # Model the crash window explicitly: the row closed (terminal intent
-        # committed) but the in-process trigger 1 call never happened (as if
-        # the launcher died right after releasing the lock). Trigger 2 -- the
-        # reconcile backstop, modeled here as the sole materialize call --
-        # must still produce the record on its own.
+    def test_a_waiting_carrier_makes_the_record_a_skipped_first_call_never_made(self):
+        # The close's first call did not run (the launcher died right after
+        # releasing the lock). The carrier waiting for that execution makes the
+        # record through `ensure_completion_record`.
         with tempfile.TemporaryDirectory() as td:
             jobs = Path(td) / "jobs.log"
             jobs.write_text(self._row() + "\n", encoding="utf-8")
-            fields = self._close_and_get_fields(jobs)
-            # Trigger 1 deliberately skipped here.
-            path = JOIN.materialize_pending_delivery(jobs, fields)
-            self.assertIsNotNone(path)
-            self.assertTrue(path.is_file())
+            self._close_and_get_fields(jobs)
+            root = jobs.resolve(strict=False).parent
+            self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), [])
+            made = JOIN.ensure_completion_record(jobs, "att-materialize-fixture", {}, now=0.0)
+            self.assertIsNotNone(made.path)
+            self.assertTrue(made.path.is_file())
+            self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
 
-    def test_zero_carrier_materialize_invariant_no_claim_no_emit(self):
-        # §4.4's core invariant, restated as a test: a pending record exists
-        # after the terminal transition even though no carrier ran. This test
-        # imports neither hooks/dispatch-owner-rewake.py nor
-        # dispatch_session_sweep -- there is no carrier import to call.
+    def test_a_record_a_carrier_made_is_unclaimed_and_unsent_until_a_carrier_claims_it(self):
+        # §4.4's invariant, kept: making the record claims, emits and acks nothing. This
+        # test imports neither hooks/dispatch-owner-rewake.py nor dispatch_session_sweep.
         with tempfile.TemporaryDirectory() as td:
             jobs = Path(td) / "jobs.log"
             jobs.write_text(self._row() + "\n", encoding="utf-8")
-            fields = self._close_and_get_fields(jobs)
-            path = JOIN.materialize_pending_delivery(jobs, fields)
-            record = json.loads(path.read_text(encoding="utf-8"))
+            self._close_and_get_fields(jobs)
+            made = JOIN.ensure_completion_record(jobs, "att-materialize-fixture", {}, now=0.0)
+            record = json.loads(made.path.read_text(encoding="utf-8"))
             self.assertEqual(record["state"], "pending")
             self.assertIsNone(record["claim_owner"])
             self.assertIsNone(record["claimed_at_ns"])
@@ -5977,9 +5975,9 @@ class TerminalReconcileWithMissingSealedTreeTest(unittest.TestCase):
 
 
 class ReconcilePendingDeliveryTest(unittest.TestCase):
-    """SD-111 P2 trigger 2 + expiry actor (§2-b-2/§2-c).
+    """The expiry actor and retention prune (§2-b-2/§2-c).
 
-    ``reconcile_pending_delivery`` is the bounded-cadence backstop wired into
+    ``reconcile_pending_delivery`` is the bounded-cadence sweep wired into
     `dispatch-registry.py reconcile --apply` -- it is exercised here directly
     against a synthetic ``jobs.log`` + pending-delivery tree, never through a
     live registry.
@@ -6083,15 +6081,21 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
                 self.assertEqual(JOIN.pending_delivery.read(
                     jobs.parent, sid, delivery)["state"], "pending")
 
-    def test_materializes_a_row_intent_stamped_but_not_yet_materialized(self):
+    def test_the_sweep_makes_no_record_for_a_row_whose_close_made_none(self):
+        # A missing record is made by the carrier waiting for that execution
+        # (`ensure_completion_record`); the periodic sweep only expires and prunes.
         with tempfile.TemporaryDirectory() as td:
             jobs = Path(td) / "jobs.log"
             jobs.write_text(self._row("att-reconcile-a") + "\n", encoding="utf-8")
             self.assertTrue(D.close_attempt_row(jobs, "att-reconcile-a", "completed-marker"))
-            # Trigger 1 deliberately skipped -- models the crash window.
-            result = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(result["materialized"], 1)
+            with mock.patch.object(JOIN, "materialize_after_terminal_close") as materialize:
+                result = JOIN.reconcile_pending_delivery(jobs)
+            materialize.assert_not_called()
+            self.assertNotIn("materialized", result)
             root = jobs.resolve(strict=False).parent
+            self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), [])
+            made = JOIN.ensure_completion_record(jobs, "att-reconcile-a", {}, now=0.0)
+            self.assertIsNotNone(made.path)
             self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
 
     def test_a_retired_recipient_kind_is_refused_once_not_every_sweep(self):
@@ -6115,21 +6119,21 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
             real = JOIN.materialize_after_terminal_close
             with mock.patch.object(JOIN, "materialize_after_terminal_close",
                                    side_effect=real) as materialize:
-                first = JOIN.reconcile_pending_delivery(jobs)
-                second = JOIN.reconcile_pending_delivery(jobs)
+                JOIN.reconcile_pending_delivery(jobs)
+                JOIN.reconcile_pending_delivery(jobs)
             materialize.assert_not_called()
-            self.assertEqual((first["materialized"], second["materialized"]), (0, 0))
-            self.assertGreaterEqual(first["skipped"], 1)
+            outcome = JOIN.ensure_completion_record(jobs, "att-reconcile-retired", {}, now=0.0)
+            self.assertEqual((outcome.path, outcome.reason, outcome.wait),
+                             (None, "recipient-kind-unknown", False))
 
     def test_second_pass_is_a_no_op(self):
         with tempfile.TemporaryDirectory() as td:
             jobs = Path(td) / "jobs.log"
             jobs.write_text(self._row("att-reconcile-b") + "\n", encoding="utf-8")
             self.assertTrue(D.close_attempt_row(jobs, "att-reconcile-b", "completed-marker"))
-            first = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(first["materialized"], 1)
-            second = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(second["materialized"], 0)
+            self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-reconcile-b"))
+            JOIN.reconcile_pending_delivery(jobs)
+            JOIN.reconcile_pending_delivery(jobs)
             root = jobs.resolve(strict=False).parent
             self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
 
@@ -6141,11 +6145,8 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
                 self._row("att-reconcile-c", ancestry=dead_ancestry) + "\n", encoding="utf-8"
             )
             self.assertTrue(D.close_attempt_row(jobs, "att-reconcile-c", "completed-marker"))
-            # Materialize and expire both happen in the same pass here --
-            # the freshly materialized record is already on disk by the time
-            # this call's own expiry sweep runs.
+            self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-reconcile-c"))
             first = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(first["materialized"], 1)
             self.assertEqual(first["expired"], 1)
             root = jobs.resolve(strict=False).parent
             record_file = next((root / "pending-delivery").glob("*/*.json"))
@@ -6196,6 +6197,7 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
                 self._row("att-reconcile-p", ancestry=dead_ancestry) + "\n", encoding="utf-8"
             )
             self.assertTrue(D.close_attempt_row(jobs, "att-reconcile-p", "completed-marker"))
+            self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-reconcile-p"))
             first = JOIN.reconcile_pending_delivery(jobs)
             self.assertEqual(first["expired"], 1)
             self.assertEqual(first["pruned_records"], 0, "fresh terminal records are kept")
@@ -6211,8 +6213,9 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
             self.assertTrue(JOIN.pending_delivery.tombstone_path(record_file).is_file())
             # Review round 1, B1: the append-only row must not resurrect the
             # delivered receipt as a fresh `pending` obligation.
-            third = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(third["materialized"], 0)
+            JOIN.reconcile_pending_delivery(jobs)
+            outcome = JOIN.ensure_completion_record(jobs, "att-reconcile-p", {}, now=0.0)
+            self.assertEqual((outcome.path, outcome.reason), (None, "record-retired"))
             self.assertFalse(record_file.exists(), "pruned record resurrected")
 
     def test_never_expires_a_record_whose_owning_process_is_alive(self):
@@ -6223,6 +6226,7 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
                 self._row("att-reconcile-d", ancestry=alive_ancestry) + "\n", encoding="utf-8"
             )
             self.assertTrue(D.close_attempt_row(jobs, "att-reconcile-d", "completed-marker"))
+            self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-reconcile-d"))
             JOIN.reconcile_pending_delivery(jobs)
             second = JOIN.reconcile_pending_delivery(jobs)
             self.assertEqual(second["expired"], 0)
@@ -6252,8 +6256,8 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
             with patch_split(
                 D, "_proc_observation", return_value=("inaccessible", "", "")
             ):
-                first = JOIN.reconcile_pending_delivery(jobs)
-                self.assertEqual(first["materialized"], 1)
+                self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-reconcile-f"))
+                JOIN.reconcile_pending_delivery(jobs)
                 second = JOIN.reconcile_pending_delivery(jobs)
             self.assertEqual(second["expired"], 0)
             root = jobs.resolve(strict=False).parent
@@ -6266,8 +6270,8 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
             jobs = Path(td) / "jobs.log"
             jobs.write_text(self._row("att-reconcile-e") + "\n", encoding="utf-8")
             self.assertTrue(D.close_attempt_row(jobs, "att-reconcile-e", "completed-marker"))
-            first = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(first["materialized"], 1)
+            self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-reconcile-e"))
+            JOIN.reconcile_pending_delivery(jobs)
             second = JOIN.reconcile_pending_delivery(jobs)
             self.assertEqual(second["expired"], 0)
             self.assertEqual(second["skipped"], 1)
@@ -6281,7 +6285,7 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
             jobs = Path(td) / "jobs.log"
             jobs.write_text("fixture\n", encoding="utf-8")
             result = JOIN.reconcile_pending_delivery(jobs)
-            self.assertEqual(result, {"materialized": 0, "expired": 0, "skipped": 0,
+            self.assertEqual(result, {"expired": 0, "skipped": 0,
                                   "pruned_records": 0, "pruned_locks": 0, "prune_skipped": 0})
 
 
@@ -6738,6 +6742,140 @@ class MaterializeAfterTerminalCloseHoldTest(unittest.TestCase):
                 Path("/nonexistent/jobs.log"), "att-held-owner")
         self.assertEqual(len(settled), 1)
         self.assertEqual(result, Path("/delivery"))
+
+
+class MaterializeReasonTest(unittest.TestCase):
+    """Every `None` from the creator names its reason, once, in the one existing refusal log."""
+
+    CURRENT_METADATA = MaterializePendingDeliveryTest.CURRENT_METADATA
+    ATTEMPT = "att-reason-fixture"
+
+    def _jobs(self, td, *, intent=True, runtime_v1=False):
+        jobs = Path(td) / "jobs.log"
+        extra = ",workflow_completion=runtime-v1,worker_type=owner" if runtime_v1 else ""
+        pipe = ",".join([
+            self.CURRENT_METADATA, f"attempt_id={self.ATTEMPT}",
+            "parent_attempt_id=att-reason-parent", "parent_completion_delivery=claude-parent-runtime",
+            "parent_sid=sess-reason-fixture", "route_id=rt-reason-fixture", "route_node=execute",
+            "harness=claude"]) + extra
+        jobs.write_text(f"2026-08-28T00:00:00Z\topen\t/r\t/w\texecute\t{pipe}\n", encoding="utf-8")
+        self.assertTrue(D.close_attempt_row(jobs, self.ATTEMPT, "completed-marker"))
+        if not intent:
+            text = jobs.read_text(encoding="utf-8").replace("delivery_intent=1", "delivery_intent=0")
+            jobs.write_text(text, encoding="utf-8")
+        return jobs
+
+    def _log(self, td):
+        path = Path(td) / "logs" / JOIN.PENDING_DELIVERY_LOG
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] \
+            if path.is_file() else []
+
+    def _ask(self, jobs, times, reasons, **kwargs):
+        previous = None
+        for _ in range(times):
+            heard = []
+            result = JOIN.materialize_after_terminal_close(
+                jobs, self.ATTEMPT, on_reason=heard.append, previous_reason=previous, **kwargs)
+            self.assertIsNone(result)
+            reasons.append(heard[-1])
+            previous = (self.ATTEMPT, heard[-1])
+
+    def test_a_missing_row_is_named_and_written_once_however_often_it_is_asked(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / "jobs.log"
+            jobs.write_text("", encoding="utf-8")
+            reasons = []
+            self._ask(jobs, 20, reasons)
+            self.assertEqual(set(reasons), {"row-missing"})
+            lines = self._log(td)
+            self.assertEqual([(l["attempt_id"], l["reason"]) for l in lines],
+                             [(self.ATTEMPT, "row-missing")])
+
+    def test_a_row_without_intent_is_named_but_never_written(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs = self._jobs(td, intent=False)
+            reasons = []
+            self._ask(jobs, 3, reasons)
+            self.assertEqual(set(reasons), {"no-intent"})
+            self.assertEqual(self._log(td), [])
+
+    def test_an_unadmitted_result_names_its_state_and_a_changed_state_adds_one_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs = self._jobs(td)
+            reasons = []
+            with mock.patch.object(JOIN, "owner_delivery_admission", return_value="pending"):
+                self._ask(jobs, 20, reasons)
+            self.assertEqual(set(reasons), {"admission-pending"})
+            self.assertEqual([l["reason"] for l in self._log(td)], ["admission-pending"])
+            reasons = []
+            with mock.patch.object(JOIN, "owner_delivery_admission", return_value="unknown"):
+                JOIN.materialize_after_terminal_close(
+                    jobs, self.ATTEMPT, on_reason=reasons.append,
+                    previous_reason=(self.ATTEMPT, "admission-pending"))
+            self.assertEqual(reasons, ["admission-unknown"])
+            self.assertEqual([l["reason"] for l in self._log(td)],
+                             ["admission-pending", "admission-unknown"])
+            self.assertTrue(all(l["event"] == "delivery-persistence-held" for l in self._log(td)))
+
+    def test_a_blocked_and_an_unsettled_owner_result_each_name_their_reason(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs = self._jobs(td, runtime_v1=True)
+            reasons = []
+            with mock.patch.object(
+                    TERMINAL, "owner_completion_state",
+                    return_value=TERMINAL.CompletionState("blocked", "producer-finalize-refused")):
+                self._ask(jobs, 3, reasons)
+            self.assertEqual(set(reasons), {"admission-blocked"})
+            reasons = []
+            with mock.patch.object(
+                    TERMINAL, "owner_completion_state",
+                    return_value=TERMINAL.CompletionState("pending", "route-closed")), \
+                 mock.patch.object(TERMINAL, "settle_owner_completion", return_value=TERMINAL.TerminalCommitResult(
+                     "recoverable", "child-not-quiescent", "")):
+                self._ask(jobs, 3, reasons)
+            self.assertEqual(set(reasons), {"settlement-recoverable:child-not-quiescent"})
+            self.assertEqual([l["reason"] for l in self._log(td)],
+                             ["admission-blocked", "settlement-recoverable:child-not-quiescent"])
+
+    def test_a_log_that_cannot_be_written_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs = self._jobs(td)
+            reasons = []
+            with mock.patch("dispatch_observation_log.append_record", side_effect=OSError("disk")), \
+                 mock.patch.object(JOIN, "owner_delivery_admission", return_value="pending"):
+                self._ask(jobs, 2, reasons)
+            self.assertEqual(set(reasons), {"admission-pending"})
+            path = jobs.read_text(encoding="utf-8")
+            self.assertIn("delivery_intent=1", path)
+
+    def test_a_carrier_asking_again_makes_exactly_one_record_once_admitted(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs = self._jobs(td)
+            memo = {}
+            with mock.patch.object(JOIN, "owner_delivery_admission", return_value="pending"):
+                for turn in range(5):
+                    outcome = JOIN.ensure_completion_record(jobs, self.ATTEMPT, memo, now=float(turn * 400))
+                self.assertIsNone(outcome.path)
+                self.assertEqual(outcome.reason, "admission-pending")
+            made = JOIN.ensure_completion_record(jobs, self.ATTEMPT, memo, now=10_000.0)
+            self.assertIsNotNone(made.path)
+            self.assertEqual(len(list((Path(td) / "pending-delivery").glob("*/*.json"))), 1)
+            again = JOIN.ensure_completion_record(jobs, self.ATTEMPT, {}, now=20_000.0)
+            self.assertEqual((again.reason, again.wait), ("record-present", False))
+            self.assertEqual(len(list((Path(td) / "pending-delivery").glob("*/*.json"))), 1)
+
+    def test_a_pruned_record_is_never_made_again(self):
+        import dispatch_pending_delivery as PD
+        with tempfile.TemporaryDirectory() as td:
+            jobs = self._jobs(td)
+            path = JOIN.materialize_after_terminal_close(jobs, self.ATTEMPT)
+            self.assertIsNotNone(path)
+            root = Path(td)
+            PD.tombstone_path(path).write_text("{}", encoding="utf-8")
+            path.unlink()
+            outcome = JOIN.ensure_completion_record(jobs, self.ATTEMPT, {}, now=0.0)
+            self.assertEqual((outcome.path, outcome.reason, outcome.wait), (None, "record-retired", False))
+            self.assertFalse(path.exists())
 
 
 class SettlementBackoffTest(unittest.TestCase):
@@ -8125,6 +8263,7 @@ class RegisteredDeliveryExpiryHelperTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertTrue(D.close_attempt_row(jobs, "att-helper-sweep", "completed-marker"))
+            self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, "att-helper-sweep"))
             with mock.patch.object(JOIN, "expire_pending_for_dead_recipient",
                                    wraps=helper) as shared_rule:
                 result = JOIN.reconcile_pending_delivery(jobs)
