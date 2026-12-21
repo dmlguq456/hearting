@@ -67,6 +67,7 @@ _PEER_TRAILER_RE = re.compile(
     r"\((?P<tag>peer|runtime)-from:\s*(?P<harness>[A-Za-z0-9_-]+)\s+"
     r"(?P<sid>[^\s)]+)(?:\s+(?P<name>[^)]*?))?\s*\)")
 _EXACT_RECEIVER_PROVENANCE = "validated-peer-ref-receiver-v1"
+_REQUEST_REPORT_READ = "request-report-read"
 _RUNTIME_PRODUCER_SCHEMA = "registered-runtime-completion-v1"
 _SESSION_NOTICE_PRODUCER_SCHEMA = "session-notice-runtime-v1"
 _RUNTIME_NOTICE_SCHEMA = "retained-runtime-notice-v1"
@@ -1389,7 +1390,7 @@ def _pending_dir():
 
 
 @contextlib.contextmanager
-def pending_lock(key="prepare"):
+def pending_lock(key="prepare", *, wait=False):
     if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9-]{1,80}", key):
         raise ValueError("peer-pending-lock-key-invalid")
     pending = _pending_dir()
@@ -1398,7 +1399,7 @@ def pending_lock(key="prepare"):
         with _pending_directory_lock(path):
             yield
         return
-    fd = _locked_pending_file(path)
+    fd = _locked_pending_file(path, wait=wait)
     try:
         yield
     finally:
@@ -1408,8 +1409,8 @@ def pending_lock(key="prepare"):
 _PENDING_LOCK_ATTEMPTS = 3
 
 
-def _flock_current(fd, path, info):
-    """Flock ``fd`` (exclusive, non-blocking) and confirm ``path`` still names it.
+def _flock_current(fd, path, info, *, wait=False):
+    """Lock ``fd`` exclusively and confirm ``path`` still names it.
 
     A flock belongs to the inode, not the name. A lock file unlinked after this
     process opened it (the history prune removes rowless ref locks while holding
@@ -1418,7 +1419,7 @@ def _flock_current(fd, path, info):
     name moved; the caller closes ``fd`` and retries or reports busy. A held
     lock raises BlockingIOError so the next normal callback can retry.
     """
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         current = os.lstat(path)
     except FileNotFoundError:
@@ -1426,7 +1427,7 @@ def _flock_current(fd, path, info):
     return (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
 
 
-def _locked_pending_file(path):
+def _locked_pending_file(path, *, wait=False):
     """Open or create the regular lock file ``path``; return its fd, flocked."""
     for _attempt in range(_PENDING_LOCK_ATTEMPTS):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -1434,7 +1435,7 @@ def _locked_pending_file(path):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise ValueError("peer-pending-lock-unsafe")
-            if _flock_current(fd, path, info):
+            if _flock_current(fd, path, info, wait=wait):
                 return fd
         except BaseException:
             os.close(fd)
@@ -4940,8 +4941,34 @@ def _acknowledge_watch_transport_locked(row):
         return False
 
 
+def _settle_report_read_duty(row):
+    from peer_obligations import ObligationStore, _message_intent_matches_transfer
+
+    ref = row["ref"]
+    duty_id = "message-" + ref
+    try:
+        store = ObligationStore()
+        duty = store.get(duty_id)
+        intent = (duty or {}).get("intent") or {}
+        if (not duty or intent.get("kind") != "message" or intent.get("handoff_acceptance")
+                or not _message_intent_matches_transfer(duty, row)):
+            return False
+        if duty.get("state") in {"complete", "cancelled"}:
+            return True
+        if duty.get("delivery") == "acknowledged":
+            return False
+        observation = dict(duty.get("observation") or {}, ref=ref, reason=_REQUEST_REPORT_READ)
+        updated = store.update_message_checkpoint(
+            duty_id, expected_revision=duty["revision"], state="complete",
+            delivery="not-required", cleanup="complete", observation=observation)
+        return updated.get("state") in {"complete", "cancelled"}
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        # A later courier pass can retry this checkpoint from the terminal row.
+        return False
+
+
 def acknowledge_message_obligations(received, *, pending_lock_held=False):
-    """Apply a verified body receipt or durable watch transport ACK to duties."""
+    """Apply a verified receipt or transport settlement to its duties."""
     if not isinstance(received, dict):
         return False
     ref = received.get("ref") if isinstance(received, dict) else None
@@ -4967,6 +4994,8 @@ def acknowledge_message_obligations(received, *, pending_lock_held=False):
                     return False
         if current.get("receipt") == "watch-receipt-displayed":
             return _acknowledge_watch_transport_locked(current)
+        if current.get("receipt") == _REQUEST_REPORT_READ:
+            return _settle_report_read_duty(current)
         proof = live_missing_proof or _validated_pending_receiver_proof(current)
         recipient = proof.get("effective_recipient") if isinstance(proof, dict) else None
         if not isinstance(proof, dict) or not isinstance(recipient, dict):
@@ -4998,6 +5027,51 @@ def acknowledge_message_obligations(received, *, pending_lock_held=False):
             return apply_current()
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return False
+
+
+def settle_request_report_read(ref, recipient, *, request_id, revision, number, descriptor):
+    """Close a Claude delivery after `show` has flushed this sealed report."""
+    if recipient.get("harness") != "claude":
+        return
+    from peer_request import ref_for
+
+    try:
+        # A reservation can finish while show waits. Once its writer begins I/O,
+        # it owns the row and can record the native receipt itself.
+        with pending_lock(ref, wait=True):
+            row = _read_pending(ref)
+            if (not row or row.get("state") != "pending" or row.get("body_ref") != descriptor
+                    or row.get("exact_receiver_receipt") is not None
+                    or _same_transfer_session(row["from"], recipient)):
+                return
+            seal = row.get("request") or {}
+            role = seal.get("role")
+            if (role not in {"report", "late-report"} or seal.get("id") != request_id
+                    or seal.get("revision") != revision
+                    or ref_for(request_id, revision, role) not in row["refs"]):
+                return
+            sequences = [item for item in row["refs"] if item.startswith("peer-request-seq:")]
+            if sequences and sequences != [f"peer-request-seq:{number}"]:
+                return
+            transfer = _read_transfer_record(ref)
+            proof = _exact_receiver_evidence(ref, transfer, row, recipient)
+            if proof is None or proof["recipient_binding"].get("watches"):
+                return
+            original = row["to"]
+            if (_received_notice_exists(ref, recipient)
+                    or (not _same_transfer_session(original, recipient)
+                        and _received_notice_exists(ref, original))):
+                return
+            # Reuse the terminal queue state and its history-retention timestamp.
+            # A ledger read has its own reason and carries no native receipt proof.
+            settled = dict(row, state="received", text=None, rpc_claim=None,
+                           receipt=_REQUEST_REPORT_READ, received_at=time.time(),
+                           report_read_by=dict(recipient))
+            _save_pending(settled)
+            acknowledge_message_obligations(settled, pending_lock_held=True)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        # Reading the sealed report still succeeded if local bookkeeping failed.
+        return
 
 
 def _received_delivery_text(row, original_text=None):
