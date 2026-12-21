@@ -977,7 +977,10 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
                 import shutil
                 shutil.rmtree(pending.record_directory(self.root, "parent-test"))
 
-    def test_failed_join_observer_preserves_work_and_hands_back_then_recovers(self):
+    def test_failed_join_observer_preserves_work_and_recovers_without_parent_notice(self):
+        # A failure this same loop retries in 30s is not a parent notice: the
+        # next round recovers, and no delivery record was ever written for the
+        # failed round (the 2026-12-20 case woke the parent three times this way).
         self._notice_rows()
         before = self.jobs.read_bytes()
         join = mock.Mock(side_effect=[ValueError("join-process-failed"), {"state": "ready"}])
@@ -986,8 +989,9 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         self.assertEqual(receipt["state"], "ready")
         self.assertEqual(self.jobs.read_bytes(), before)
         delay.assert_called_once_with(30.0)
-        records = list(pending.record_directory(self.root, "parent-test").glob("delivery-*.json"))
-        self.assertEqual(json.loads(records[0].read_text())["receipt"]["reason"], "join-observer-failed")
+        directory = pending.record_directory(self.root, "parent-test")
+        records = list(directory.glob("delivery-*.json")) if directory.exists() else []
+        self.assertEqual(records, [])
 
     def test_join_error_keeps_exact_typed_reason_but_rejects_foreign_or_raw_output(self):
         valid = dict(schema_version=2, state="contract-error", parent_attempt_id=ATT_OWNER,
@@ -1013,9 +1017,10 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
                 sys.modules[spec.name] = module
                 spec.loader.exec_module(module)
                 script = self.root / "failed-observer.py"
-                script.write_text('import json\nprint(json.dumps(dict(schema_version=2, '
+                script.write_text('import json, sys\nprint(json.dumps(dict(schema_version=2, '
                                   'state="contract-error", parent_attempt_id="' + ATT_OWNER + '", children=[], '
-                                  'reason="join-internal-error-PermissionError")))\nraise SystemExit(69)\n')
+                                  'reason="join-internal-error-PermissionError")))\n'
+                                  'print("fixture join stderr tail", file=sys.stderr)\nraise SystemExit(69)\n')
                 import shlex
                 args = SimpleNamespace(join_command=shlex.join([sys.executable, str(script)]),
                                        jobs=str(self.jobs), parent_attempt_id=ATT_OWNER,
@@ -1033,6 +1038,8 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
                         jobs=self.jobs, parent_attempt_id=ATT_OWNER, emit=events.append)
                 self.assertEqual(result["state"], "ready")
                 self.assertIn("exit=69:reason=join-internal-error-PermissionError", events[0]["observer_error"])
+                # The join process's own last stderr line is kept, not discarded.
+                self.assertIn("fixture join stderr tail", events[0]["observer_error"])
                 self.assertEqual(events[0]["responsible"], "supervision-controller")
                 self.assertEqual(self.jobs.read_bytes(), before)
 
@@ -1054,9 +1061,10 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         failure, result, events, stops = self._error_round_run(on_observer_error=seen.append)
         self.assertEqual(seen, [failure])  # not the timeout round, not the deferred round
         _same, plain_result, plain_events, plain_stops = self._error_round_run()
-        # every other caller passes no hook: an error round still skips stop_check
+        # every other caller passes no hook: stop_check is judged on the error
+        # round too (error + timeout + deferred), changing nothing else.
         self.assertEqual(stops, plain_stops)
-        self.assertEqual(plain_stops, 2)
+        self.assertEqual(plain_stops, 3)
         self.assertEqual((result, events), (plain_result, plain_events))
         self.assertEqual(plain_events[0]["observer_error"], "fixture join failure")
 
@@ -1161,18 +1169,55 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         records = list(pending.record_directory(self.root, "parent-test").glob("delivery-*.json"))
         self.assertEqual(json.loads(records[0].read_text())["receipt"]["reason"], "receiver-unavailable")
 
-    def test_wait_for_batch_stop_check_only_consulted_after_a_real_timeout(self):
-        # An observer exception must not be treated as a stop signal -- the
-        # existing join-observer-failed backoff still owns that path, and
-        # `stop_check` never runs on that tick.
+    def test_wait_for_batch_stop_check_judges_error_rounds_too(self):
+        # An observer exception is not itself a stop signal, but the stop
+        # judgement still runs on that round: an empty answer keeps the
+        # 30s retry backoff, a reason ends the wait under that reason.
         self._notice_rows()
         join = mock.Mock(side_effect=[ValueError("boom"), {"state": "ready"}])
         stop_check = mock.Mock(return_value="")
         with mock.patch.object(supervision.time, "sleep"):
             result = supervision.wait_for_batch(join=join, attempts={"att-child"}, jobs=self.jobs,
-                                                 stop_check=stop_check)
+                                                  stop_check=stop_check)
         self.assertEqual(result["state"], "ready")
-        self.assertEqual(stop_check.call_count, 0)
+        self.assertEqual(stop_check.call_count, 1)
+
+    def test_persistent_observer_error_stops_with_one_notice_carrying_the_error(self):
+        # Observation fails until the caller's own stop judgement ends the
+        # wait: exactly one parent record, under the stop reason, carrying
+        # the last observer error. No per-round notices precede it.
+        self._notice_rows()
+        join = mock.Mock(side_effect=ValueError("fixture join failure detail"))
+        with mock.patch.object(supervision.time, "sleep"):
+            result = supervision.wait_for_batch(
+                join=join, attempts={"att-child"}, jobs=self.jobs,
+                stop_check=lambda: "receiver-unavailable")
+        self.assertEqual(result["state"], "watch-expired")
+        self.assertEqual(result["reason"], "receiver-unavailable")
+        join.assert_called_once()
+        records = list(pending.record_directory(self.root, "parent-test").glob("delivery-*.json"))
+        self.assertEqual(len(records), 1)
+        receipt = json.loads(records[0].read_text())["receipt"]
+        self.assertEqual(receipt["reason"], "receiver-unavailable")
+        self.assertEqual(receipt["observer_error"], "fixture join failure detail")
+        self.assertEqual(supervision.validate(receipt)["observer_error"],
+                         "fixture join failure detail")
+
+    def test_persistent_observer_error_at_deadline_stops_with_one_notice(self):
+        self._notice_rows()
+        join = mock.Mock(side_effect=ValueError("fixture join failure detail"))
+        with mock.patch.object(supervision.time, "sleep"):
+            result = supervision.wait_for_batch(
+                join=join, attempts={"att-child"}, jobs=self.jobs,
+                deadline=supervision.time.monotonic() - 1.0)
+        self.assertEqual(result["state"], "watch-expired")
+        self.assertEqual(result["reason"], "watch-deadline")
+        join.assert_called_once()
+        records = list(pending.record_directory(self.root, "parent-test").glob("delivery-*.json"))
+        self.assertEqual(len(records), 1)
+        receipt = json.loads(records[0].read_text())["receipt"]
+        self.assertEqual(receipt["reason"], "watch-deadline")
+        self.assertEqual(receipt["observer_error"], "fixture join failure detail")
 
     def test_exact_materialization_uses_indexed_attempt_ancestry_on_large_history(self):
         from dispatch_registry_cache import RegistryRecord, clear_cache, metrics_snapshot, reset_metrics

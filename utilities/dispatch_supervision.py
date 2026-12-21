@@ -1570,8 +1570,13 @@ def _obligation_revision(rows: dict, attempts: list[str], reason: str, jobs=None
     return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
 
-def materialize(jobs: Path, attempts: set[str], *, reason: str) -> list[dict]:
-    """Idempotent handback per exact root/batch/reason, with no row mutation."""
+def materialize(jobs: Path, attempts: set[str], *, reason: str,
+                observer_error: str = "") -> list[dict]:
+    """Idempotent handback per exact root/batch/reason, with no row mutation.
+
+    `observer_error` is the last observation failure that ended the wait; it
+    rides only on the notice written when the wait stops, never per round.
+    """
     if reason not in REASONS:
         raise SupervisionError("supervision-reason-invalid")
     jobs = jobs.resolve()
@@ -1595,6 +1600,8 @@ def materialize(jobs: Path, attempts: set[str], *, reason: str) -> list[dict]:
             "obligation_revision": _obligation_revision(rows, monitored, reason, jobs),
             "responsible": "supervision-controller", "required_action": "inspect-recovery",
         }
+        if observer_error:
+            receipt["observer_error"] = " ".join(str(observer_error).split())[:500]
         key = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
         delivery = "delivery-" + key
         receipt["pending_delivery_id"] = delivery
@@ -1657,13 +1664,17 @@ def validate(receipt: dict, *, expected_thread: str | None = None,
     keys = {"schema_version", "kind", "state", "owner_attempt_id", "monitored_attempt_ids",
             "recipient_thread_id", "sealed_batch_id", "job_registry",
             "reason", "responsible", "required_action", "pending_delivery_id", "obligation_revision"}
-    if (not isinstance(receipt, dict) or set(receipt) != keys
+    # `observer_error` is present only on a notice that ends a wait whose last
+    # rounds failed to observe; older records carry neither key nor detail.
+    if (not isinstance(receipt, dict) or not keys <= set(receipt) <= keys | {"observer_error"}
             or receipt.get("kind") != KIND or receipt.get("schema_version") != 1
             or receipt.get("state") != "attention" or receipt.get("reason") not in REASONS
             or receipt.get("required_action") != "inspect-recovery"
             or receipt.get("responsible") != "supervision-controller"):
         raise SupervisionError("supervision-shape-invalid")
     text_keys = keys - {"schema_version", "monitored_attempt_ids"}
+    if "observer_error" in receipt:
+        text_keys = text_keys | {"observer_error"}
     if (any(not isinstance(receipt[key], str) for key in text_keys)
             or not Path(receipt["job_registry"]).is_absolute()
             or any(ord(char) < 32 for key in text_keys for char in receipt[key])):
@@ -2433,14 +2444,18 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
     ever fires mid-join -- only at the same checkpoint an ordinary
     `join-deadline` notice already used.
 
-    A round whose join or replacement checkpoint raised skips both `stop_check`
-    and the deadline.
+    A round whose join or replacement checkpoint raised is still judged by
+    `stop_check` and the deadline, so an endless observation failure ends the
+    wait with one notice carrying the last observer error instead of looping
+    silently forever. An observer error the wait itself will retry never
+    writes a parent notice on its own round.
     `on_observer_error`, also optional and `None` for every other caller, is
-    the one call such a round still makes: it receives the exception, may end
-    the wait by raising `StopWaiting`, and anything else it raises leaves the
-    round an ordinary observer-error round.
+    called on such a round before that judgement: it receives the exception,
+    may end the wait by raising `StopWaiting`, and anything else it raises
+    leaves the round an ordinary observer-error round.
     """
     ordinal = 0
+    last_observer_error = ""
     lineage_edges = []
     lineage = []
     roots = set(attempts)
@@ -2479,20 +2494,23 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                 raise
             except Exception:  # noqa: BLE001 -- the round stays an ordinary error round
                 pass
+        if observer_error:
+            last_observer_error = observer_error
         halt_reason = ""
-        if not observer_error:
-            if stop_check is not None:
-                try:
-                    halt_reason = stop_check() or ""
-                except StopWaiting:
-                    raise
-                except Exception as exc:
-                    observer_error = str(exc)
-            if not halt_reason and deadline is not None and time.monotonic() >= deadline:
-                halt_reason = "watch-deadline"
+        if stop_check is not None:
+            try:
+                halt_reason = stop_check() or ""
+            except StopWaiting:
+                raise
+            except Exception as exc:
+                observer_error = str(exc)
+                last_observer_error = observer_error
+        if not halt_reason and deadline is not None and time.monotonic() >= deadline:
+            halt_reason = "watch-deadline"
         if halt_reason:
             try:
-                records = materialize(jobs, attempts, reason=halt_reason)
+                records = materialize(jobs, attempts, reason=halt_reason,
+                                      observer_error=last_observer_error)
             except (OSError, ValueError, pending_delivery.PendingDeliveryError):
                 records = []
             result = {"state": "watch-expired", "reason": halt_reason, "delivery_records": records}
@@ -2504,9 +2522,11 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
             return result
         notice_error = ""
         try:
-            if observer_error or not _batch_waiting_on_confirmed_execution(jobs, attempts):
-                materialize(jobs, attempts,
-                            reason="join-observer-failed" if observer_error else "join-deadline")
+            # A retryable observer failure writes no parent notice here: this
+            # same loop retries it, and the one notice goes out only when the
+            # wait stops (above), carrying the last error as its detail.
+            if not observer_error and not _batch_waiting_on_confirmed_execution(jobs, attempts):
+                materialize(jobs, attempts, reason="join-deadline")
         except (OSError, ValueError, pending_delivery.PendingDeliveryError) as exc:
             notice_error = str(exc)
         if on_timeout:

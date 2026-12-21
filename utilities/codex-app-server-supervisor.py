@@ -459,6 +459,16 @@ def _typed_receipt(
     return receipt
 
 
+def _join_stderr_tail(stderr: Any) -> str:
+    """The join process's last stderr line, for the reparked observer_error."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    if not isinstance(stderr, str):
+        return ""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return lines[-1][:500] if lines else ""
+
+
 def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
     started_ns = time.monotonic_ns()
     command = shlex.split(args.join_command) if args.join_command else [
@@ -482,21 +492,26 @@ def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
             env=join_env,
             text=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=max(args.join_timeout + 60.0, 60.0),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SupervisorError("join-process-failed") from exc
+        tail = _join_stderr_tail(getattr(exc, "stderr", ""))
+        raise SupervisorError(f"join-process-failed:{tail}" if tail else "join-process-failed") from exc
+    tail = _join_stderr_tail(result.stderr)
     if len(result.stdout.encode("utf-8", "replace")) > 65536:
-        raise SupervisorError("join-receipt-oversized")
+        detail = f"join-receipt-oversized:{tail}" if tail else "join-receipt-oversized"
+        raise SupervisorError(detail)
     try:
         value = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
-        raise SupervisorError("join-receipt-json-invalid") from exc
+        detail = f"join-receipt-json-invalid:{tail}" if tail else "join-receipt-json-invalid"
+        raise SupervisorError(detail) from exc
     if result.returncode not in {0, 3}:
         from dispatch_supervision import join_process_error
-        raise SupervisorError(join_process_error(result.returncode, value, args.parent_attempt_id))
+        detail = join_process_error(result.returncode, value, args.parent_attempt_id)
+        raise SupervisorError(f"{detail}:{tail}" if tail else detail)
     receipt = _typed_receipt(value, args.parent_attempt_id, attempts)
     completed_ns = time.monotonic_ns()
     join_timing = validate_delivery_timing(receipt["delivery_timing"])
@@ -1510,7 +1525,7 @@ def main(argv: list[str] | None = None) -> int:
             if active_outbox is not None:
                 if active_outbox.receipt is None:
                     raise SupervisorError("supervisor-outbox-receipt-missing")
-                from dispatch_supervision import wait_for_batch
+                from dispatch_supervision import quiet_owner_stop, wait_for_batch
                 refreshed_state = []
                 def refresh_pending(selected):
                     rows = current_children(Path(args.jobs), args.parent_attempt_id, selected)
@@ -1519,8 +1534,13 @@ def main(argv: list[str] | None = None) -> int:
                         current_children(Path(args.jobs), args.parent_attempt_id, selected), jobs=Path(args.jobs))
                     refreshed_state[:] = [state]
                     return state.outbox.receipt
+                # No OwnerInput exists yet on this recovery path, so the quiet
+                # budget runs without the resource-holds probe quiet_stop adds.
+                stop = quiet_owner_stop(Path(args.jobs), args.parent_attempt_id,
+                                        float(args.join_timeout))
                 wait_for_batch(join=refresh_pending, attempts=set(active_outbox.attempt_ids),
-                    jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit)
+                    jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit,
+                    stop_check=stop, on_observer_error=stop)
                 active_outbox = refreshed_state[0].outbox
             if active_outbox is not None:
                 if active_outbox.receipt is None:
@@ -1865,10 +1885,12 @@ def main(argv: list[str] | None = None) -> int:
                     joined_rows = current_children(
                         Path(args.jobs), args.parent_attempt_id, new_attempts
                     )
+                stop = DECISIONS.quiet_stop(args, state_path, control)
                 receipt = wait_for_batch(
                     join=lambda selected: receipt_with_current_actions(receipt,
                         current_children(Path(args.jobs), args.parent_attempt_id, selected), jobs=Path(args.jobs)),
-                    attempts=set(new_attempts), jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit)
+                    attempts=set(new_attempts), jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit,
+                    stop_check=stop, on_observer_error=stop)
                 delivery_timing = validate_delivery_timing(
                     receipt["delivery_timing"]
                 )
