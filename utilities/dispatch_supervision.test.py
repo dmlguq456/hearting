@@ -1218,6 +1218,25 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         receipt = json.loads(records[0].read_text())["receipt"]
         self.assertEqual(receipt["reason"], "watch-deadline")
         self.assertEqual(receipt["observer_error"], "fixture join failure detail")
+    def test_recovered_observer_error_is_not_carried_into_a_later_halt_notice(self):
+        # A transient failure, then clean timeout rounds, then the caller's
+        # stop judgement ends the wait: the halt notice must not blame the
+        # long-recovered error as the reason the wait ended.
+        self._notice_rows()
+        join = mock.Mock(side_effect=[ValueError("fixture join failure detail"),
+                                      {"state": "timeout"}, {"state": "timeout"}])
+        stops = iter(["", "", "receiver-unavailable"])
+        with mock.patch.object(supervision.time, "sleep"):
+            result = supervision.wait_for_batch(
+                join=join, attempts={"att-child"}, jobs=self.jobs,
+                stop_check=lambda: next(stops))
+        self.assertEqual(result["state"], "watch-expired")
+        self.assertEqual(result["reason"], "receiver-unavailable")
+        records = [json.loads(path.read_text())["receipt"] for path in
+                   pending.record_directory(self.root, "parent-test").glob("delivery-*.json")]
+        halted = [r for r in records if r["reason"] == "receiver-unavailable"]
+        self.assertEqual(len(halted), 1)
+        self.assertNotIn("observer_error", halted[0])
 
     def test_exact_materialization_uses_indexed_attempt_ancestry_on_large_history(self):
         from dispatch_registry_cache import RegistryRecord, clear_cache, metrics_snapshot, reset_metrics

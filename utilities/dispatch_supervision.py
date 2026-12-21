@@ -2494,8 +2494,9 @@ def wait_for_batch(*, join: Callable[[set[str]], dict], attempts: set[str],
                 raise
             except Exception:  # noqa: BLE001 -- the round stays an ordinary error round
                 pass
-        if observer_error:
-            last_observer_error = observer_error
+        # A clean round clears the remembered error: a later halt must not
+        # blame an old transient failure as the reason the wait ended.
+        last_observer_error = observer_error
         halt_reason = ""
         if stop_check is not None:
             try:
