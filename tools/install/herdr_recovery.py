@@ -189,10 +189,15 @@ def read_stable(path: Path, max_bytes: int, retries: int = 3) -> tuple[bytes, os
 
 
 def _safe_unlink_tree(path: Path) -> None:
+    # Only crashed-run leftovers (`.stage-*`, `.trash-*`, `.cadence-*`) inside a locked namespace may be removed here.
+    if not path.name.startswith((".stage-", ".trash-", ".cadence-")):
+        raise RecoveryError("unsafe-cleanup", f"{path.name}: not a staging leftover")
     with contextlib.suppress(FileNotFoundError):
         if path.is_symlink() or not path.is_dir():
+            # destructive-ok: reason=drop a crashed run's leftover file or link, never its target; boundary=one `.stage-<hex>`/`.trash-<name>`/`.cadence-<hex>` entry of the backup namespace whose lock the caller holds
             path.unlink()
         else:
+            # destructive-ok: reason=drop a crashed run's leftover staging tree; boundary=one `.stage-<hex>`/`.trash-<name>` directory of the backup namespace whose lock the caller holds
             shutil.rmtree(path)
 
 
@@ -647,6 +652,7 @@ def _copy_validated(src: Path, dest: Path, runtime: str, native_id: str, retries
         return _copy_validated_once(src, dest, runtime, native_id, retries)
     except BaseException:
         with contextlib.suppress(OSError):
+            # destructive-ok: reason=remove this call's own partial payload copy after a failed capture; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively ("xb") by this call
             dest.unlink()
         raise
 
@@ -678,6 +684,7 @@ def _copy_validated_once(src: Path, dest: Path, runtime: str, native_id: str, re
         if size == before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns:
             validator.finish()
             return {"size": size, "sha256": digest.hexdigest()}
+        # destructive-ok: reason=discard this attempt's unstable partial copy before retrying; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively ("xb") by this call
         dest.unlink()
     raise RecoveryError("payload-unstable", "changed while copying")
 
@@ -930,7 +937,9 @@ def _prune(ns: Path, keep_recent, keep_daily) -> list[str]:
         if name not in keep:
             trash = ns / f".trash-{name}"
             with contextlib.suppress(OSError):
+                # destructive-ok: reason=retire one generation outside the keep policy; boundary=one complete generation directory `ns/<name>` renamed to `ns/.trash-<name>` inside the namespace lock
                 os.rename(ns / name, trash)
+                # destructive-ok: reason=delete the generation just renamed to trash; boundary=the single `ns/.trash-<name>` directory this call created inside the namespace lock
                 shutil.rmtree(trash, ignore_errors=True)
                 removed.append(name)
     return removed
@@ -1006,6 +1015,7 @@ def _cadence_load(ns: Path) -> dict:
 def _cadence_save(ns: Path, data: dict) -> None:
     tmp = ns / f".cadence-{secrets.token_hex(4)}"
     _write_private(tmp, canonical({**data, "schema": 1}) + b"\n")
+    # destructive-ok: reason=atomically publish the cadence state file; boundary=`ns/CADENCE_FILE` replaced by this call's own `.cadence-<hex>` temp file in the same namespace
     os.replace(tmp, ns / CADENCE_FILE)
 
 
@@ -1130,8 +1140,10 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
                                                     layout_only, previous)
             gen = doc["generation"]
             verify_bundle(stage, full=True)          # a generation is published only once every digest matches
+            # destructive-ok: reason=publish the verified staging directory as a new generation; boundary=this call's own `ns/.stage-<hex>` directory renamed to a fresh generation name inside the namespace lock
             os.rename(stage, ns / gen)
         except BaseException:
+            # destructive-ok: reason=discard this call's failed staging directory; boundary=the single `ns/.stage-<hex>` directory this call created inside the namespace lock
             shutil.rmtree(stage, ignore_errors=True)
             raise
         _fsync_dir(ns)
@@ -1257,6 +1269,7 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
         again, _ = read_stable(src_json, STATE_MAX_BYTES)
         if again == raw:
             break
+        # destructive-ok: reason=reset this call's own staging subtrees before re-capturing an unstable source; boundary=`herdr/` and `conversations/` below this call's own `.stage-<hex>` directory only
         shutil.rmtree(stage / "herdr"), shutil.rmtree(stage / "conversations")
     else:
         raise RecoveryError("source-unstable", "the saved Herdr state kept changing during the snapshot")
@@ -1289,9 +1302,11 @@ def _reuse_identical(previous, ns, stage, payload) -> None:
                 if _file_sha(old) != payload["sha256"]:
                     return
                 os.link(old, tmp)
+                # destructive-ok: reason=swap the hard-linked payload into place of this call's own copy; boundary=`new` under this call's own `.stage-<hex>` directory, replaced by the `.link` temp created just above
                 os.replace(tmp, new)
             except OSError:
                 with contextlib.suppress(OSError):
+                    # destructive-ok: reason=remove this call's own failed hard-link temp file; boundary=the single `<member>.link` file under this call's own `.stage-<hex>` directory
                     tmp.unlink()
             return
 
@@ -1795,9 +1810,11 @@ def _stage(into: Path, view, plan, env, enable, result) -> None:
                    "panes": plan["panes"], "findings": plan["findings"], "installed": installed,
                    "workflow_state": "workflow-state-not-transferred"}
         _write_private(work / "RESTORE.json", json.dumps(summary, indent=2).encode() + b"\n")
+        # destructive-ok: reason=publish the finished isolated restore directory; boundary=this call's own private `work` directory renamed to the new `into` path, which was checked not to exist beforehand
         os.rename(work, final)
         result["installed"] = installed
     except BaseException:
+        # destructive-ok: reason=discard this call's incomplete isolated restore directory; boundary=the single private `work` directory this call created beside `into`
         shutil.rmtree(work, ignore_errors=True)
         raise
 

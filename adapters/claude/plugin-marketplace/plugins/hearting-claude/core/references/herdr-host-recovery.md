@@ -1,6 +1,6 @@
 # Herdr host recovery (snapshot, check, list, restore)
 
-When a host stops (moving4 froze four times), memory sync and shared project files carry neither the Herdr
+When a host stops or freezes repeatedly, memory sync and shared project files carry neither the Herdr
 workspace layout nor the native conversations. `hearting session recovery` closes that gap with two stores
 that have different jobs, and never replays a command or transfers a live process.
 
@@ -71,7 +71,9 @@ sees a save; every output reports **measured ages** instead.
 
 * *Change-driven.* The digest of the normalized layout and native references is compared with the last published one.
   Unchanged means exit 0, status `unchanged`: no memory write, no new generation.
-* *Coalesced.* A changed state whose source file changed less than `coalesce` seconds ago is `deferred-burst`
+* *Coalesced (record tick only).* Coalescing applies to the record tick, `--publish-record --cadence`. Without
+  record publication, `--cadence` considers only the transcript interval, so layout changes reach the store no
+  sooner than the next full generation. A changed state whose source file changed less than `coalesce` seconds ago is `deferred-burst`
   (exit 0) so a burst of edits becomes one write. A burst never delays the write beyond `max-defer` seconds, counted
   from its first deferral. The write that follows is one record, pointing at the newest full generation.
 * *Periodic fallback.* The tick is idempotent and cheap when nothing changed (about a quarter of a second on the
@@ -81,8 +83,9 @@ sees a save; every output reports **measured ages** instead.
 **Transcript cadence (full generation).** A full generation carries Herdr's raw state and the original conversation
 files. It has its own interval (`transcript-interval-minutes`) and is taken only when that interval has passed and
 something changed since the last one: the layout, or the size and mtime of a mapped Claude or Codex conversation
-file. OpenCode conversations are exported through its CLI, so there is no cheap marker; with an OpenCode pane a due
-generation always captures (identical exports are hard-linked). Because this interval bounds how much of a
+file. OpenCode conversations are exported through its CLI, so there is no cheap marker; an active OpenCode pane
+therefore forces a full generation every transcript interval, even when nothing changed (identical exports are
+deduplicated by hard link, so the extra generations cost little disk but do cost one export per interval). Because this interval bounds how much of a
 conversation is recoverable, report and plan from `transcript_saved_age_minutes`, not from the record age. A
 record newer than its generation is valid: panes whose native ID the generation holds restore with their
 conversation (an older prefix of it), the others restore as layout with `conversation-unavailable`.

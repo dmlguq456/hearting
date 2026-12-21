@@ -29,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools" / "memory" / "tests"))
+import fixture_env  # noqa: E402
 import herdr_recovery as rec  # noqa: E402
 
 HARNESS = ROOT / "tools" / "install" / "harness.sh"
@@ -112,11 +113,12 @@ class Fixture(unittest.TestCase):
             self.script(base / "bin" / tool, FAKE_AGENT % {"name": tool, "ver": ver})
         self.script(base / "bin" / "herdr", FAKE_HERDR)
         self.script(base / "bin" / "opencode", FAKE_OPENCODE)
-        env = {"PATH": f"{base / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(base / "home"), "XDG_CONFIG_HOME": str(base / "xdg"),
-               "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex"),
-               "HEARTING_RECOVERY_IDENTITY": identity or f"host-{name}", "HEARTING_SENTINEL": str(self.sentinel),
-               "HEARTING_FAKE_OC_DIR": str(base / "oc"), "TMPDIR": str(base / "tmp"), "AGENT_HOME": str(ROOT),
-               "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
+        env = fixture_env.build_environment(base, ROOT, base={"PATH": f"{base / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin"})
+        env.update({"HOME": str(base / "home"), "XDG_CONFIG_HOME": str(base / "xdg"),
+                    "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex"),
+                    "HEARTING_RECOVERY_IDENTITY": identity or f"host-{name}", "HEARTING_SENTINEL": str(self.sentinel),
+                    "HEARTING_FAKE_OC_DIR": str(base / "oc"), "TMPDIR": str(base / "tmp"), "AGENT_HOME": str(ROOT),
+                    "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"})
         return {"base": base, "env": env}
 
     @staticmethod
@@ -363,10 +365,12 @@ class SnapshotRestoreTests(Fixture):
             self.assertEqual(self.snapshot(expect=1)["status"], code.strip(), code)
         (d / "session.json").write_text("x" * (rec.STATE_MAX_BYTES + 1))
         self.assertEqual(self.snapshot(expect=1)["status"], "file-oversize")
+        # destructive-ok: reason=remove the fixture's own saved-state file to simulate a missing source; boundary=`d/session.json` inside this test's temp root
         (d / "session.json").unlink()
         (d / "session.json").symlink_to(self.root / "elsewhere.json")
         (self.root / "elsewhere.json").write_text(good)
         self.assertIn(self.snapshot(expect=1)["status"], ("file-unreadable", "file-unsafe"))
+        # destructive-ok: reason=remove the fixture's own saved-state file to simulate a missing source; boundary=`d/session.json` inside this test's temp root
         (d / "session.json").unlink()
         self.assertEqual(self.snapshot(expect=3)["status"], "source-state-missing")
         self.assertEqual(self.gens(), [])
@@ -412,11 +416,13 @@ class SnapshotRestoreTests(Fixture):
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-id-mismatch")
         target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + '\n{"truncated": ')
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-incomplete")
+        # destructive-ok: reason=replace the fixture conversation with a symlink case; boundary=`target` conversation file inside this test's temp root
         target.unlink()
         target.symlink_to(self.root / "outside.jsonl")
         (self.root / "outside.jsonl").write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-unreadable")
         with mock.patch.object(rec, "PAYLOAD_MAX_BYTES", 10):
+            # destructive-ok: reason=replace the fixture conversation with an oversize case; boundary=`target` conversation file inside this test's temp root
             target.unlink()
             target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
             env = dict(self.host["env"])
@@ -430,8 +436,10 @@ class SnapshotRestoreTests(Fixture):
         self.install_conversations(self.host)
         snap = self.snapshot()
         other = self.make_host("b")
+        # destructive-ok: reason=simulate a destination lacking the project path; boundary=`self.cwd` directory inside this test's temp root
         shutil.rmtree(self.cwd)                                        # the destination lacks the project path and worktree
         for tool in ("codex", "opencode"):
+            # destructive-ok: reason=simulate a destination lacking a runtime launcher; boundary=one fake launcher under `other[base]/bin` inside this test's temp root
             (other["base"] / "bin" / tool).unlink()
         done = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(other["base"] / "r"), expect=0)
         codes = [f["code"] for f in done["findings"]]
@@ -459,8 +467,10 @@ class SnapshotRestoreTests(Fixture):
 
         def reset():
             for extra in [p for p in bundle.rglob("*") if p not in pristine and (p.is_symlink() or p.is_file())]:
+                # destructive-ok: reason=reset a tampered fixture bundle to its pristine file set; boundary=extra files and links under this test's own `bundle` directory
                 extra.unlink()
             for path, data in pristine.items():
+                # destructive-ok: reason=reset a tampered fixture bundle to its pristine file set; boundary=one pristine file path under this test's own `bundle` directory
                 path.unlink(missing_ok=True)
                 path.write_bytes(data)
                 path.chmod(0o600)
@@ -475,6 +485,7 @@ class SnapshotRestoreTests(Fixture):
         (bundle / "conversations" / "extra.jsonl").write_text("{}")
         check("bundle-inconsistent")
         reset()
+        # destructive-ok: reason=construct a symlinked bundle member; boundary=`member` file of this test's own `bundle` directory
         member.unlink()
         member.symlink_to(self.root / "elsewhere")
         check("bundle-unsafe")
@@ -779,7 +790,8 @@ class ExchangeFixture(Fixture):
         self.install_conversations(self.host)
 
     def mem_env(self, name, remote=False):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "CLAUDE", "FLEET_"))}
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "CLAUDE", "FLEET_"))}
+        env = fixture_env.build_environment(self.root, ROOT, base=inherited)   # scrubs/rebinds ZDOTDIR and the other host selectors
         env.update({"AGENT_HOME": str(ROOT), "GIT_CONFIG_GLOBAL": str(self.gitconfig), "HOME": str(self.root / "memhome"),
                     "MEM_DUMP_COMMIT": "0", "MEM_EXCHANGE_AUTO": "0", "MEM_PROJECTS": str(self.root / "runtime-projects"),
                     "MEM_STORE": str(self.root / f"store-{name}"), "XDG_CONFIG_HOME": str(self.root / "memcfg"),
@@ -879,6 +891,7 @@ class MemoryExchangeTests(ExchangeFixture):
         manifest.write_bytes(saved.replace(b"hearting", b"hearTing", 1))
         self.assertEqual(rec.discover(env_b)["sources"][0]["pointer"]["status"], "bundle-mismatch")
         manifest.write_bytes(saved)
+        # destructive-ok: reason=simulate a generation removed from the backup store; boundary=one `gen` directory inside this test's own backup root
         shutil.rmtree(gen)
         self.assertEqual(rec.discover(env_b)["sources"][0]["pointer"], {"status": "bundle-unavailable", "reason": "generation-not-found"})
         self.assertEqual(rec.discover(dict(env_b, HEARTING_RECOVERY_BACKUP_ROOT=str(self.root / "gone")))["sources"][0]["pointer"]["reason"],
