@@ -2785,6 +2785,65 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
         close.assert_called_once_with("w1:pOld")
         self.assert_authority()
 
+    def _cleanup_mocks(self, *, ended=False):
+        info = {"pane_id": "w1:pOld", "shell_pid": 101, "foreground_process_group_id": 101}
+        return (mock.patch.object(peer_steward, "_caller_pane", return_value="w9:pObserver"),
+                mock.patch.object(peer_steward, "_retire_pane_info", return_value=info),
+                mock.patch.object(peer_steward, "_retire_shell_returned", return_value=True),
+                patch_split(peer_steward, "_proc_start_ticks", return_value="700"),
+                mock.patch.object(peer_steward, "_close_pane", return_value=True),
+                mock.patch.object(peer_steward, "_session_ended", return_value=ended),
+                mock.patch("builtins.print"))
+
+    def _normal_exit_records(self, session_id):
+        return [row for row in self._all_records()
+                if row.get("delivery", {}).get("receipt") == "normal-exit"
+                and row.get("to", {}).get("session_id") == session_id]
+
+    def test_booked_retire_result_goes_to_the_requester_not_the_retiring_session(self):
+        # Case 4 (2026-12-18): the successor booked the retire and waited for
+        # its result, but the completion was recorded to the retiring session
+        # itself, so the requester received nothing and stalled.
+        store, duty = self.booking()
+        foreground = duty["intent"]["identity"]["foreground"]
+        with contextlib.ExitStack() as stack:
+            for patcher in self._cleanup_mocks():
+                stack.enter_context(patcher)
+            peer_steward._finish_retire_cleanup(store, duty, duty["intent"]["identity"], foreground)
+        self.assertEqual(len(self._normal_exit_records("new-sid")), 1)
+        self.assertEqual(self._normal_exit_records("new-sid")[0]["to"]["pane"], "w1:pNew")
+        self.assertEqual(self._normal_exit_records("old-sid"), [])
+
+    def test_booked_retire_result_announced_once_when_completion_reprocessed(self):
+        store, duty = self.booking()
+        foreground = duty["intent"]["identity"]["foreground"]
+        mocks = self._cleanup_mocks()
+        with mocks[0], mocks[1], mocks[2], mocks[3], mocks[4], mocks[5], mocks[6]:
+            peer_steward._finish_retire_cleanup(store, duty, duty["intent"]["identity"], foreground)
+            settled = store.get(duty["id"])
+            peer_steward._finish_retire_cleanup(store, settled, duty["intent"]["identity"], foreground)
+        self.assertEqual(len(self._normal_exit_records("new-sid")), 1)
+        self.assertEqual(self._normal_exit_records("old-sid"), [])
+
+    def test_retire_result_without_live_requester_stays_record_only(self):
+        for label, mutate, ended in (("no-requester", True, False),
+                                     ("requester-ended", False, True)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as root, \
+                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": root}):
+                store, duty = self.booking()
+                if mutate:
+                    duty["intent"]["requester"] = None
+                    peer_steward.peer_obligations._write_atomic(store._record_path(duty["id"]), duty)
+                foreground = duty["intent"]["identity"]["foreground"]
+                mocks = self._cleanup_mocks(ended=ended)
+                before_old = len(self._normal_exit_records("old-sid"))
+                before_new = len(self._normal_exit_records("new-sid"))
+                with mocks[0], mocks[1], mocks[2], mocks[3], mocks[4], mocks[5], mocks[6]:
+                    peer_steward._finish_retire_cleanup(store, duty, duty["intent"]["identity"], foreground)
+                self.assertEqual(len(self._normal_exit_records("old-sid")) - before_old, 1)
+                self.assertEqual(len(self._normal_exit_records("new-sid")) - before_new, 0)
+                store._record_path(duty["id"]).unlink()
+
     def test_completed_legacy_retire_repairs_via_the_same_command(self):
         store, duty = self.booking()
         completed = store.update(duty["id"], state="complete", result="normal-exit",

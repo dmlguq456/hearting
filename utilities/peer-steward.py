@@ -3047,6 +3047,42 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
     return store, duty
 
 
+def _session_ended(harness, session_id):
+    """True only when the Fleet census proves this exact session ended."""
+    try:
+        tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from fleet.collectors.steward import session_liveness
+        return session_liveness(harness, session_id, agents=()) == "ended"
+    except Exception:  # noqa: BLE001 -- doubt keeps the notification owed
+        return False
+
+
+def _retire_result_requester(duty, identity):
+    """The booked requester a retire completion belongs to, when it can receive it.
+
+    A reserved retire outlives the direct call: its result goes to the session
+    that asked for the seat change, not to the retiring session itself. No
+    requester, the retiring session itself, an unaddressable legacy pane, or a
+    requester already proven ended all return None (record-only, as before).
+    """
+    requester = _legacy_requester_projection(duty)
+    if not isinstance(requester, dict):
+        return None
+    sid, harness = requester.get("session_id"), requester.get("harness")
+    pane = requester.get("pane")
+    if (not isinstance(sid, str) or not sid or sid == "-"
+            or harness not in _PROMPT_HARNESSES
+            or not isinstance(pane, str) or not pane or pane == "-"):
+        return None
+    if (sid, harness) == (identity.get("session_id"), identity.get("harness")):
+        return None
+    if _session_ended(harness, sid):
+        return None
+    return requester
+
+
 def _finish_retire_cleanup(store, duty, ident, foreground):
     """Resume only shell-return/close work; never send an exit key from here."""
     pane = ident.get("pane", "")
@@ -3088,16 +3124,29 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
                                       "phase": "shell-returned", "reason": "pane-close-failed"},
                          cleanup="pending")
             return 1
+        current = store.get(duty["id"]) or duty
+        already_complete = (current.get("state") == "complete"
+                            and current.get("result") == "normal-exit")
         store.update(duty["id"], state="complete", result="normal-exit",
                      delivery="completed", cleanup="complete",
                      observation={"phase": "complete", "reason": "normal-exit"})
         _mark_completed_retire_followup(
             store, store.get(duty["id"]) or duty, {**ident, "server": server},
             "completed-retire", handover)
-        _record(to_harness=ident["harness"], to_name=ident["name"], kind="notice",
-                to_session_id=ident["session_id"], to_pane=pane,
-                summary_text=f"[retire] {ident['name']} normal-exit",
-                receipt="normal-exit", status="sent")
+        if already_complete:
+            # The same completion processed again (a second observer pass)
+            # must not announce twice; the first pass already recorded it.
+            pass
+        elif (requester := _retire_result_requester(current, ident)) is not None:
+            _record(to_harness=requester["harness"], to_name=None, kind="notice",
+                    to_session_id=requester["session_id"], to_pane=requester["pane"],
+                    summary_text=f"[retire] {ident['name']} normal-exit",
+                    receipt="normal-exit", status="sent")
+        else:
+            _record(to_harness=ident["harness"], to_name=ident["name"], kind="notice",
+                    to_session_id=ident["session_id"], to_pane=pane,
+                    summary_text=f"[retire] {ident['name']} normal-exit",
+                    receipt="normal-exit", status="sent")
         print(f"retired=true reason=normal-exit agent={ident['harness']} "
               f"name={ident['name']} pane={pane}"
               + (f" handover={handover}" if handover else ""))
