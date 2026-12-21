@@ -552,6 +552,16 @@ def _seal_owner_envelope(*, request: TerminalCommitRequest, route: Mapping[str, 
     return text
 
 
+def _leg_items(request, route, primary):
+    """What the items files beside the report and the current qa-stage evidence say about the leg's
+    `done_when` (route_plan.route_leg_items), or None; a read that fails only leaves it out."""
+    try:
+        import route_plan
+        return route_plan.route_leg_items(route, primary, jobs=request.jobs)
+    except Exception:  # noqa: BLE001 -- an unreadable items file leaves the summary as it was
+        return None
+
+
 def _seal_completion_summary(request, route, primary, slot, *, publication=None) -> None:
     """Write-once runtime close text beside the envelope (WORKFLOW §0.5); never fails the commit."""
     try:
@@ -598,7 +608,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
                                                   assessment=assessment, publication=publication, owner=owner,
                                                   tier_notes=_tier_notes(request, route),
-                                                  same_model=_same_model_reviews(request, route))
+                                                  same_model=_same_model_reviews(request, route),
+                                                  leg_items=_leg_items(request, route, primary))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was

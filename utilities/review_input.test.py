@@ -81,6 +81,22 @@ class ReviewInputTest(unittest.TestCase):
             fn(*args, **kwargs)
         self.assertEqual(error.exception.reason, reason, str(error.exception))
 
+    def test_an_unprovable_ancestor_refresh_refuses_both_plan_reviews_the_same_way(self):
+        # The refresh boundary cannot be computed: no plan review may fall through to the
+        # sealed-input path of an older plan. Both legs end in the one unproven refusal.
+        route_module = R._route_module()
+        for node_id in ('plan-check', 'plan-check-alternative'):
+            node = dict(self.node, id=node_id)
+            route = dict(self.route, nodes=[node], ancestor_plan_refresh={'version': 1})
+            with self.subTest(node=node_id), \
+                    mock.patch.object(route_module, 'ancestor_refresh_review_ids',
+                                      side_effect=ValueError('ancestor-revision-review-boundary-invalid')), \
+                    mock.patch.object(route_module, 'verified_ancestor_plan_refresh',
+                                      side_effect=ValueError('ancestor-revision-review-boundary-invalid')):
+                with self.assertRaises(DC.DispatchContractError) as refused:
+                    R.resolve_input(route, node, self.jobs)
+                self.assertEqual(refused.exception.reason, 'reviewed-evidence-ancestor-unproven')
+
     def test_producerless_requires_explicit_input_without_mutation(self):
         self.assert_reason('reviewed-evidence-required', R.resolve_input,
                            self.route, self.node, self.jobs)

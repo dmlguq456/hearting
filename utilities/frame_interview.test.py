@@ -929,6 +929,37 @@ class RouteScopeNoteTest(unittest.TestCase):
         self.assertEqual((chosen["state"], chosen["label"], chosen["execution_scope"]), ("selected", self.ROUTE, "report"))
         self.assertEqual(chosen["proposal"], before["route_proposals"]["by_option"][self.ROUTE])
 
+    def test_results_left_outside_the_plan_are_named_for_one_leg_or_several_and_change_no_answer(self):
+        outside = ["the provenance tally", "cleanup"]
+        for lang, sentence in (("en", "Left outside this route: the provenance tally; cleanup. No leg starts them; "
+                                      "they are reported as remaining."),
+                               ("ko", "이 경로 밖에 남기는 결과: the provenance tally; cleanup. 어느 leg도 시작하지 않고 "
+                                      "끝난 뒤 남은 일로 보고합니다.")):
+            for legs in (1, 2):
+                with self.subTest(lang=lang, legs=legs):
+                    interview = self.scoped(legs, "complete")
+                    interview["route_proposals"]["by_option"][self.ROUTE]["later"] = list(outside)
+                    self.assertEqual(FI.validate(interview, intensity="standard"), [])
+                    scope = "" if legs == 1 else self.TEXT[(lang, "complete")].format(n=legs) + " "
+                    self.assertEqual(self.note(interview, lang=lang), scope + sentence)
+                    answers = good_answers(interview)
+                    chosen = FI.route_choice(interview, answers)
+                    self.assertEqual((chosen["state"], chosen["label"]), ("selected", self.ROUTE))
+                    self.assertEqual(chosen["proposal"]["later"], outside)
+        plain = self.scoped(1, "complete")
+        plain["route_proposals"]["by_option"][self.ROUTE]["later"] = []
+        self.assertEqual(self.note(plain), "")                                           # an empty list says nothing
+
+    def test_the_intent_lists_the_results_outside_the_plan_only_when_there_are_some(self):
+        interview = self.scoped(2, "complete")
+        scope = {("full-run", 0): ["autopilot-lab:full-run"]}
+        plain = FI.render_intent(interview, good_answers(interview), now="2026-10-01", approval_scope=scope)
+        self.assertNotIn("Outside this plan", plain)
+        interview["route_proposals"]["by_option"][self.ROUTE]["later"] = ["the provenance tally", "cleanup"]
+        text = FI.render_intent(interview, good_answers(interview), now="2026-10-01", approval_scope=scope)
+        self.assertIn("Execution scope: complete\nOutside this plan (no leg starts these): the provenance tally; cleanup\n- Leg 0", text)
+        self.assertEqual([line for line in text.split("\n") if "Outside this plan" not in line], plain.split("\n"))
+
     def test_the_intent_says_how_each_later_leg_starts(self):
         for legs in (2, 3):
             for scope, tag in (("complete", "(starts when the leg before it ends, without asking again)"),

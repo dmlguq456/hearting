@@ -279,6 +279,11 @@ def revalidate_partial_peers(
     try:
         for sealed in realized:
             node_id = str(sealed["node_id"])
+            if ROUTE_MODULE._reused_pass_superseded(route, node_id):
+                # The sealed peer PASS was superseded after the seal: it no longer covers
+                # the current input, which is a peer proof that drifted.
+                raise BatchError(
+                    "partial-continuation-peer-proof-drift", f"node={node_id}")
             current, _last_turn = ROUTE_MODULE._continuation_reused_evidence(
                 route, by_id[node_id]
             )
@@ -650,7 +655,36 @@ def unfinished_batch_input(jobs, route, nodes, group, parent_attempt, prompt, ad
     return candidates[0] if candidates else None
 
 
-def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict], group: str):
+def _changed_input_peer_refusal(jobs: Path, route: dict, route_file, detail: str):
+    """The existing integrity refusal for a peer whose reviewed input changed without a revision.
+
+    `detail` is `continuation-source-node-unverified:<peer>:review-input-content-changed`. The
+    refusal and its `revise` guidance are the ones the ordinary dependency gate raises
+    (`dispatch_contract_gates._review_input_revision_action`); None when that guidance cannot
+    be built, so the caller keeps the ordinary round path.
+    """
+    peer = detail.split(":")[1] if detail.count(":") >= 2 else ""
+    node = next((row for row in route.get("nodes", []) if row.get("id") == peer), None)
+    if node is None:
+        return None
+    try:
+        import dispatch_contract_gates
+        marker_path = ROUTE_MODULE.completion_dir(route["route_id"], jobs=jobs) / f"{peer}.json"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        action = dispatch_contract_gates._review_input_revision_action(
+            route_file, node, marker, marker_path)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not action:
+        return None
+    error = BatchError("completion-marker-integrity-broken",
+                       f"{peer}:integrity-broken:review-input-content-changed")
+    error.next_action = action
+    return error
+
+
+def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict], group: str,
+                                     route_file=None):
     """Find one sealed group with exactly one member that ended without a result
     (`batch_gap_death`) and every other member PASS."""
     directory = jobs.resolve().parent / "automatic-replacements" / "batch-inputs"
@@ -734,6 +768,20 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
                 gap_leg_id=str(member["route_node"]))
         except ValueError as exc:
             detail = str(exc)
+            if detail.endswith(":review-input-content-changed"):
+                # The reviewed input changed after the peer's PASS and no revision recorded it:
+                # waiting for the same command never settles that. It ends in the existing
+                # integrity refusal with its `revise` guidance (a revision then opens both legs
+                # on the new input); without that guidance it takes the ordinary round path.
+                refusal = _changed_input_peer_refusal(jobs, route, route_file, detail)
+                if refusal is not None:
+                    raise refusal
+                continue
+            if detail.startswith("partial-continuation-peer-superseded"):
+                # A revision superseded the peer's PASS: it is finished, not a peer to reuse.
+                # This group is not a partial-continuation source, and the ordinary round path
+                # opens both legs on the current input.
+                continue
             if ("continuation-source-node-unverified" in detail
                     or "continuation-source-verdict-not-pass" in detail):
                 error = BatchError("partial-continuation-peer-unsettled", detail[:512])
@@ -3277,7 +3325,7 @@ def main(argv: list[str] | None = None) -> int:
         ).path
         if partial is None and args.action == "start":
             continuation_record, partial = discover_unstarted_partial_group(
-                jobs, route, nodes, args.parallel_group)
+                jobs, route, nodes, args.parallel_group, route_file=args.route)
         producer_admission = {"managed": False, "generation": None,
                               "pending": False, "current_attempt_ids": {}}
         if partial is None:

@@ -2708,6 +2708,9 @@ def plan_leg_prompt(route, node_id=None, primary_report=None) -> str:
         lines.append("Hands over to the next leg: " + "; ".join(leg["hands_over"]))
     for row in (plan or {}).get("handed_over") or []:
         lines.append(f"Handed over by leg {row['leg']}: " + "; ".join(row["items"]))
+    if (plan or {}).get("later"):
+        lines.append("Outside this plan (left for later in the approved plan; no leg starts them; "
+                     "report each as remaining, not done): " + "; ".join(plan["later"]))
     if leg.get("parallel"):
         lines.append("Approved slices: use these when assigning workers or permitted sub-sessions; "
                      "report slices without results as unfinished: " + "; ".join(leg["parallel"]))

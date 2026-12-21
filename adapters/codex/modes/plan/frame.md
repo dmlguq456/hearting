@@ -198,6 +198,7 @@ created: {YYYY-MM-DD}
          hands_over: [reports/latency.md]                   # optional: what the next leg reads
          parallel: [...]                                    # optional: slices the owner may use to assign workers or permitted sub-sessions; not compiled as nodes
          extra_stages: [{id, unit, after, verify}]          # optional: compiled as node plan-<id> after `after`, shaped on a catalogue check/measurement stage of that unit (never one that edits source)
+     later: ["one requested result this plan leaves out"]   # optional: requested Done results no leg here delivers; shown in the route question, never started, reported as remaining
      execution_scope: complete   # optional: complete (default: the legs run through to the end) | report (stop after each leg; the next leg starts only on the person's word)
    ```
 
@@ -208,6 +209,11 @@ created: {YYYY-MM-DD}
    When a later leg must wait for the person's approval of an earlier leg's
    result, write `execution_scope: report`. The `summary` sentence does not make
    the runtime wait; only this field does.
+
+   When the legs do not deliver all of the request's Done, list each result
+   they leave out in `later`, one per entry. The person sees them in the route
+   question, no leg starts them, and the last leg reports them as remaining.
+   Do not list what the person excluded (Not doing).
 
    `parallel` is an optional list of non-empty strings, each at most 200
    characters after trimming. Valid entries are kept in order with no separate

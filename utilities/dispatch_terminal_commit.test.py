@@ -3679,6 +3679,55 @@ class TerminalCommitCatalogVerdictTest(unittest.TestCase):
 
 
 
+class LegItemsInSealedSummaryTest(unittest.TestCase):
+    """The sealed completion summary reads the leg's `done_when` items files (WORKFLOW §0.5)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.slot = self.root / "slot"
+        self.slot.mkdir()
+        self.report = self.root / "final_report.md"
+        self.report.write_text("## 검증\n- 가상 확인\n\n## 남은 것\n- 없음\n", encoding="utf-8")
+        self.route = {"route_id": "rt-1111111111111111", "route_hash": "sha256:" + "1" * 64,
+                      "capability": "autopilot-code", "cwd": str(self.root), "artifact_root": str(self.root)}
+        self.request = SimpleNamespace(jobs=str(self.root / "jobs.log"), owner_attempt_id="att-owner",
+                                       route_file=str(self.root / "route.json"))
+        os.environ["FLEET_NOW_LANG"] = "Korean"
+        self.addCleanup(os.environ.pop, "FLEET_NOW_LANG", None)
+
+    def seal(self, items):
+        with mock.patch("route_plan.route_leg_items", return_value=items) as read:
+            T._seal_completion_summary(self.request, self.route, self.report, self.slot)
+        return read, (self.slot / "completion-summary.md").read_text(encoding="utf-8")
+
+    def test_an_unmet_item_is_named_and_the_report_saying_nothing_remains_does_not_hide_it(self):
+        read, text = self.seal({"ids": ["d1", "d2"], "unmet": ["d2"], "unconfirmed": [],
+                                "texts": {"d1": "첫째", "d2": "둘째를 집계한다"}})
+        read.assert_called_once_with(self.route, self.report, jobs=self.request.jobs)
+        self.assertIn("결과: 끝남 — 실패·못 한 것 있음(아래)", text)
+        self.assertIn("d2 미충족: 둘째를 집계한다", text)
+        self.assertNotIn("남은 것: 없음", text)
+
+    def test_without_a_reading_the_summary_is_what_it_was(self):
+        for reading in (None,):
+            with self.subTest(reading=reading):
+                self.slot = self.root / "plain"
+                self.slot.mkdir(exist_ok=True)
+                _, text = self.seal(reading)
+                self.assertIn("결과: 완료", text)
+                self.assertNotIn("미충족", text)
+
+    def test_an_unreadable_items_reading_leaves_the_summary_unchanged_and_never_fails_the_commit(self):
+        self.slot = self.root / "broken"
+        self.slot.mkdir()
+        with mock.patch("route_plan.route_leg_items", side_effect=OSError("unreadable")):
+            T._seal_completion_summary(self.request, self.route, self.report, self.slot)
+        self.assertIn("결과: 완료", (self.slot / "completion-summary.md").read_text(encoding="utf-8"))
+        self.assertIsNone(T._leg_items(self.request, {"route_id": None}, None))
+
+
 class SameModelReviewNoteTest(unittest.TestCase):
     """The completion summary names a review that judged with its producer's model, and why."""
 
