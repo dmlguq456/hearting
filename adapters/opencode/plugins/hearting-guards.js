@@ -2087,10 +2087,6 @@ const CARRIER_NEGATIVE_CACHE_MS = 1200
 // pending store (see rearmIdleOwed; the shared candidate cache keeps that scan to
 // directory-mtime changes only).
 const CARRIER_REARM_MS = 30000
-// A result that is closed but has no record yet: the full ask (the shared creator, settlement
-// included) backs off from the carrier interval, doubling to this cap; a probe each tick makes
-// a result the moment it is admitted.
-const CARRIER_CREATE_BACKOFF_MAX_MS = 300000
 // A record sent this many times in a row (prompt accepted, exact text never seen in the
 // native history) opens no further turn: it stays owed and rides the session's next
 // natural turn instead (a user prompt or a completed tool of a running turn).
@@ -2407,7 +2403,6 @@ function createCompletionCarrier(ctx) {
   let peerSweep = null
   let rearmTimer = null
   let rearming = false
-  let owedSessions = { generation: "", sessions: [] }
   let disposed = false
   const prompter = () => ctx.client?.session
   const available = () => !disposed && !isWorkerSession() && typeof prompter()?.promptAsync === "function"
@@ -2491,36 +2486,11 @@ function createCompletionCarrier(ctx) {
     } finally { clearTimeout(timeout); busy.delete(sid) }
   }
 
-  // sid -> {next, wait, reason}: when the next full ask for this session's missing records is due.
-  const createState = new Map()
-  function noteCreating(sid, creating, mode, now) {
-    const waiting = (Array.isArray(creating) ? creating : []).filter(item => item && item.wait && !item.created)
-    if (!waiting.length) { createState.delete(sid); return }
-    const previous = createState.get(sid)
-    const reason = [...new Set(waiting.map(item => String(item.reason || "")))].sort().join(",")
-    let wait = previous ? previous.wait : CARRIER_INTERVAL_MS
-    let next = previous ? previous.next : now
-    if (mode === "full") {
-      wait = previous ? Math.min(CARRIER_CREATE_BACKOFF_MAX_MS, previous.wait * 2) : CARRIER_INTERVAL_MS
-      next = now + wait
-    }
-    createState.set(sid, { next, wait, reason })
-    if (!previous || previous.reason !== reason) {
-      log("record-waiting", sid, reason, { attempts: waiting.map(item => item.attempt_id) })
-    }
-  }
-
   async function owed(sid) {
     await loadRoots(sid)
     if (!sid) return false
     const now = Date.now()
-    // The record of a closed result may not exist yet (the owner closed itself while its process
-    // was draining, or the result is not approved). This carrier waits for that execution, so it
-    // asks the shared creator for it, with the backoff kept here.
-    const createMode = !createState.has(sid) || now >= createState.get(sid).next ? "full" : "probe"
-    const current = await command("recipients", sid, { create: createMode })
-    if (current && Array.isArray(current.creating)) noteCreating(sid, current.creating, createMode, now)
-    else if (createMode === "full") createState.delete(sid)
+    const current = await command("recipients", sid)
     let cached = recipientCache.get(sid)
     if (current && typeof current.generation === "string" && Array.isArray(current.delivery_ids)) {
       // The helper names the exact owed delivery ids from the derived inbox.
@@ -2878,17 +2848,6 @@ function createCompletionCarrier(ctx) {
     // enumerate (completion) or are confirmed only by the helper on an armed pass
     // (lineage) - so those resting sessions are reached by natural arming alone
     // (created/idle/tool). One pass at a time; the scan itself is the shared cache.
-    // Sessions with a closed completion still owed: after a server restart no event arms a resting
-    // parent and a record's file names no session, so the helper names them from the registry rows.
-    // While the registry is unchanged the helper answers no list and the last one is used.
-    async completionCandidates() {
-      const answer = await command("owed-sessions", "", { generation: owedSessions.generation })
-      if (answer && typeof answer.generation === "string") {
-        if (answer.unchanged !== true) owedSessions = { generation: answer.generation,
-          sessions: Array.isArray(answer.sessions) ? answer.sessions.filter(value => typeof value === "string") : [] }
-      }
-      return owedSessions.sessions
-    },
     async rearmIdleOwed() {
       if (rearming || !rearmTimer || !available()) return
       const origin = carrierOrigin(ctx)
@@ -2908,7 +2867,7 @@ function createCompletionCarrier(ctx) {
       try {
         await loadRoots("")
         if (!roots?.length || !live()) return
-        for (const sid of [...peerRowCandidates(roots), ...(await this.completionCandidates())]) {
+        for (const sid of peerRowCandidates(roots)) {
           if (typeof sid !== "string" || !sid || sessions.has(sid) || busy.has(sid)
               || knownChildSession(sid) || v2ForeignSession(ctx, sid)
               || v2WorkerSessions.has(sid)) continue
@@ -2984,7 +2943,6 @@ function createCompletionCarrier(ctx) {
     forget(sid) {
       sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)])
       recipientCache.delete(sid)
-      createState.delete(sid)
       opened.delete(sid)
       skips.delete(sid)
     },

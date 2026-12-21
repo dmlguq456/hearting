@@ -477,7 +477,7 @@ console.log(JSON.stringify({writes, trace}))
 
     def test_completion_carrier_queries_shared_lineage_and_bounds_negative_cache(self):
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
-        self.assertIn('command("recipients", sid, { create: createMode })', source)
+        self.assertIn('command("recipients", sid)', source)
         self.assertIn('const recipientCache = new Map()', source)
         self.assertIn("cached.generation !== current.generation", source)
         self.assertIn("CARRIER_RECIPIENT_CACHE_MS", source)
@@ -587,126 +587,18 @@ try {
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_the_carrier_asks_for_a_missing_record_with_backoff_and_delivers_it_once_made(self):
-        # The close's first call made no record (the result was not approved yet). The
-        # carrier's timer asks the helper for it: a full ask backs off 5 s, 10 s ... to 300 s,
-        # a probe each tick in between, the reason is logged once, and once the record exists
-        # the ordinary claim sends it exactly one time.
-        node = shutil.which("node")
-        self.assertIsNotNone(node, "node is required for behavioral carrier checks")
-        with ExitStack() as stack:
-            root = Path(fixture_tempdir(stack))
-            script = root / "creating.mjs"
-            script.write_text(r"""
-import assert from 'node:assert/strict'
-import fs from 'node:fs'
-import path from 'node:path'
-import {createHash} from 'node:crypto'
-const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
-const extract = (start, end) => {
-  const a = source.indexOf(start), b = source.indexOf(end, a)
-  assert(a >= 0 && b > a, `missing actual source: ${start}`)
-  return source.slice(a, b)
-}
-let tick, writes = 0, made = false, acked = false, clock = 1_000_000
-Date.now = () => clock
-const asks = [], logs = []
-const record = {root: '/fixture', storage_key: 'B', delivery_id: 'delivery-fixture',
-  claim_owner: 'sweep-carrier', immutable_identity: {delivery_id: 'delivery-fixture'}}
-const body = 'Hearting runtime delivery\nHEARTING_RECEIPT_V1 delivery-fixture ' + '0'.repeat(64)
-const command = async (action, sid, data) => {
-  if (action === 'roots') return ['/fixture']
-  if (action === 'recipients') {
-    asks.push({at: clock, mode: data && data.create})
-    if (!made) return {generation: 'g0', digests: [], delivery_ids: [],
-      creating: [{attempt_id: 'att-x', reason: 'admission-pending', wait: true, created: false}]}
-    return {generation: 'g1', digests: [], delivery_ids: acked ? [] : [record.delivery_id]}
-  }
-  if (action === 'deliver') return acked ? {text: '', records: []} : {text: body, records: [record]}
-  if (action === 'settle') {
-    // The exact body is in the native history once it was written: the helper settles it received and ACKs.
-    if (writes) { acked = true; return {received_ids: [record.delivery_id], settled_count: 1, unknown_ids: [], text: '', records: []} }
-    return {received_ids: [], settled_count: 0, unknown_ids: [], text: data.text, records: data.records}
-  }
-  if (action === 'release') return {count: 1}
-  if (action === 'ack') { acked = true; return {count: 1} }
-  throw Error('unexpected ' + action)
-}
-const nativeResponse = data => ({data, response: {ok: true, status: 200}})
-const session = {
-  get: async () => nativeResponse({id: 'B', projectID: 'fixture', directory: process.cwd(),
-    slug: 'fixture', title: 'fixture', version: '1', time: {created: 1, updated: 1}}),
-  status: async () => nativeResponse({B: {type: 'idle'}}),
-  messages: async () => nativeResponse(writes ? [{info: {id: 'm1', role: 'user', sessionID: 'B', time: {created: 2}},
-    parts: [{type: 'text', text: body}]}] : []),
-  promptAsync: async () => { writes++; return {response: {ok: true, status: 204}} },
-}
-const ctx = {directory: process.cwd(), client: {session, app: {log: async row => logs.push(row.body.extra)}}}
-const sync = (action, sid, data) => ({received_ids: [], settled_count: 0, unknown_ids: [], text: data.text, records: data.records})
-const carrierCommand = (action, sid, data, observe, synchronous = false) =>
-  synchronous ? sync(action, sid, data) : command(action, sid, data)
-const realTimeout = setTimeout
-const setup = new Function('ctx', 'carrierCommand', 'path', 'readdirSync', 'readFileSync',
-  'realpathSync', 'createHash', 'setInterval', 'setTimeout', 'baseDir', 'isWorkerSession', 'pendingPeerDelivery',
-  `let paneNativeOrigin = {sid: 'B', directory: ctx.directory, state: 'pending'};
-   const paneContexts = new WeakMap([[ctx, {active: true, ownsOrigin: true}]]);
-   let paneOwningContext = ctx;
-   const pendingPeerStatus = new Map();
-   const sessionInfoById = new Map(), v2SessionInfo = new Map();
-   ${extract('function pendingPeerRoot(ctx, sid)', 'function nativeMessageTime')}
-   ${extract('function sdkResponseData(result)', 'function runCompactHook')}
-   ${extract('async function compactMessages(ctx, sid)', '// A declared sub-session')}
-   ${extract('const CARRIER_ENV =', '// One bounded sweep step')}
-   ${extract('function createCompletionCarrier(ctx)', '// Session card / tidy notice')}
-   return createCompletionCarrier(ctx);`)
-const fastTimeout = (fn, ms) => realTimeout(fn, ms === 500 ? 0 : ms)
-const carrier = setup(ctx, carrierCommand, path, fs.readdirSync, fs.readFileSync, fs.realpathSync,
-  createHash, fn => {tick = fn; return {unref(){}}}, fastTimeout, x => x.directory, () => false, async () => {})
-carrier.env('B')
-carrier.status('B', 'idle')
-const drain = async () => {for (let i = 0; i < 200; i++) await new Promise(resolve => realTimeout(resolve, 0))}
-try {
-  // Ticks every 5 s for 14 minutes while the result is not approved.
-  for (let step = 0; step < 170; step++) { tick(); await drain(); clock += 5000 }
-  const full = asks.filter(ask => ask.mode === 'full').map(ask => ask.at - 1_000_000)
-  assert.deepEqual(full.slice(0, 7), [0, 5000, 15000, 35000, 75000, 155000, 315000], JSON.stringify(full))
-  assert(full[7] - full[6] === 300000, JSON.stringify(full))
-  assert(asks.some(ask => ask.mode === 'probe'))
-  assert.equal(logs.filter(row => row.reason === 'admission-pending').length, 1)
-  assert.equal(writes, 0)
-  // Approved: the next full ask finds the record made, the ordinary claim sends it once.
-  made = true
-  for (let step = 0; step < 120 && !acked; step++) { tick(); await drain(); clock += 5000 }
-  assert.equal(writes, 1, JSON.stringify({writes, acked, logs: logs.slice(-12)}))
-  assert.equal(acked, true)
-  for (let step = 0; step < 10; step++) { tick(); await drain(); clock += 5000 }
-  assert.equal(writes, 1)
-  // The service restarts: a new plugin instance has no memory of the backoff, asks in full at
-  // once, finds the record settled and sends nothing more.
-  carrier.dispose(true)
-  const restarted = setup(ctx, carrierCommand, path, fs.readdirSync, fs.readFileSync, fs.realpathSync,
-    createHash, fn => {tick = fn; return {unref(){}}}, fastTimeout, x => x.directory, () => false, async () => {})
-  try {
-    restarted.env('B')
-    restarted.status('B', 'idle')
-    const before = asks.length
-    tick(); await drain()
-    assert.equal(asks[before].mode, 'full')
-    for (let step = 0; step < 5; step++) { clock += 5000; tick(); await drain() }
-    assert.equal(writes, 1)
-  } finally { restarted.dispose(true) }
-  console.log(JSON.stringify({full: full.slice(0, 9), writes}))
-} finally { carrier.dispose(true) }
-""")
-            result = subprocess.run([node, str(script)], cwd=ROOT, env=dict(BASE_ENV,
-                PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js")),
-                capture_output=True, text=True, timeout=120)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_the_rearm_pass_names_sessions_with_an_owed_completion_from_the_registry(self):
+    def test_the_carrier_tick_never_asks_the_helper_to_create_a_record(self):
+        # Record creation belongs to the retained runner duty, not to the
+        # plugin's per-session timer: the tick keeps its original shape, so a
+        # process still running the previous plugin version (which sends
+        # exactly this) and a restarted one behave alike, and neither pays a
+        # registry scan per tick.
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
-        self.assertIn('command("owed-sessions", "", { generation: owedSessions.generation })', source)
-        self.assertIn("...(await this.completionCandidates())", source)
+        self.assertIn('command("recipients", sid)', source)
+        self.assertNotIn("createState", source)
+        self.assertNotIn("CARRIER_CREATE_BACKOFF", source)
+        self.assertNotIn('command("owed-sessions"', source)
+        self.assertNotIn("completionCandidates", source)
 
     def test_a_quiet_supervisor_notice_opens_no_idle_turn_and_rides_the_next_natural_turn(self):
         # `dispatch_session_sweep deliver` marks a quiet notice to a supervising session

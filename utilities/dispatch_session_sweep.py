@@ -586,6 +586,43 @@ def activate(root: Path, recipient_kind: str, session_id: str, *,
                 retain_registered_completion(jobs, attempt, session_id, recipient_kind)
             except (OSError, ValueError):
                 continue
+    if recipient_kind == "opencode-turn":
+        # An OpenCode execution has no native hook to retain its runner duty at
+        # arm time, and one launched before this retention existed has none
+        # either. Activation is the moment this session next meets the runner,
+        # so retain the duty for every still-open or closed row a predecessor
+        # scope of this session owns; the runner then makes any missing record
+        # through the shared creator and follows the confirmed successor.
+        jobs = root / "jobs.log"
+        if jobs.is_file():
+            try:
+                from dispatch_contract import parse_registry_metadata
+                from dispatch_registry_cache import registry_view
+                from dispatch_seat_handover import storage_recipients
+                parent_sids = {session_id}
+                try:
+                    for storage_key, _allowed in storage_recipients(
+                            session_id, harness="opencode", deadline_ns=deadline_ns):
+                        if isinstance(storage_key, str) and storage_key:
+                            parent_sids.add(storage_key)
+                except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                    pass
+                latest: dict[str, tuple[int, dict]] = {}
+                view = registry_view(jobs)
+                for parent_sid in parent_sids:
+                    for record in view.completion_parent_records(parent_sid):
+                        metadata = parse_registry_metadata(record.fields[5])
+                        attempt_id = metadata.get("attempt_id")
+                        if attempt_id and metadata.get("parent_completion_delivery") == recipient_kind:
+                            if attempt_id not in latest or record.order > latest[attempt_id][0]:
+                                latest[attempt_id] = (record.order, metadata)
+                for attempt_id, (_order, _metadata) in latest.items():
+                    try:
+                        retain_registered_completion(jobs, attempt_id, session_id, recipient_kind)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                pass
     if request_recovery:
         _reconcile_canonical_dispatch_state(root)
     from dispatch_notice_state import NoticeReadContext, notice_is_current
@@ -2782,114 +2819,6 @@ def _recipients_view(roots: list[Path], session_id: str, recipient_kind: str) ->
             "delivery_ids": [delivery_id for _storage, delivery_id, _mtime in open_entries]}
 
 
-OPENCODE_COMPLETION_ROWS_LIMIT = 64
-OWED_SESSIONS_LIMIT = 40
-
-
-def _opencode_completion_rows(root: Path, session_id: str):
-    """The newest completion rows this OpenCode session is owed, as ``(attempt_id, metadata, order)``.
-
-    Read from the registry's parent index (no full walk): the latest row of each attempt
-    whose result is closed (`done`), carries a delivery intent for the OpenCode turn
-    carrier, and was not harvested elsewhere. Bounded to the newest few.
-    """
-    from dispatch_registry_cache import registry_view
-    from dispatch_contract import parse_registry_metadata
-    try:
-        view = registry_view(root / "jobs.log")
-    except OSError:
-        return []
-    latest: dict[str, tuple[int, str, dict]] = {}
-    for record in view.completion_parent_records(session_id):
-        metadata = parse_registry_metadata(record.fields[5])
-        attempt_id = metadata.get("attempt_id")
-        if attempt_id:
-            latest[attempt_id] = (record.order, record.fields[1], metadata)
-    newest = sorted(latest.items(), key=lambda item: item[1][0], reverse=True)
-    return [(attempt_id, metadata, order) for attempt_id, (order, status, metadata)
-            in newest[:OPENCODE_COMPLETION_ROWS_LIMIT]
-            if status == "done" and metadata.get("delivery_intent") == "1"
-            and metadata.get("parent_completion_delivery") == "opencode-turn"
-            and metadata.get("parent_completion_harvested") != "1"]
-
-
-def _create_session_records(root: Path, session_id: str, mode: str = "full") -> list[dict]:
-    """Make the records of this session's closed completions that have none yet.
-
-    The OpenCode carrier (the plugin's per-session timer) is the one waiting for these
-    executions, so it asks, through `recipients`, for the shared creator to run when it
-    finds a result with no record. The plugin keeps the backoff between full asks: a
-    ``full`` ask runs the creator (settlement included) for each such result; a ``probe``
-    only reads the admission and runs it for a result that is already admitted. Each
-    answer names the reason a record was not made, which the plugin logs.
-    """
-    import dispatch_completion_join as join
-    jobs = root / "jobs.log"
-    answers = []
-    for attempt_id, metadata, _order in _opencode_completion_rows(root, session_id):
-        if not join.materialize_backstop_due(root, metadata.get("parent_sid"),
-                                             metadata.get("delivery_id")):
-            continue
-        if mode != "full":
-            try:
-                admission = join.owner_delivery_admission(jobs, "done", metadata)
-            except (join.JoinContractError, OSError, ImportError, ValueError):
-                admission = "unknown"
-            if admission != "ready":
-                answers.append({"attempt_id": attempt_id, "reason": f"admission-{admission}",
-                                "wait": True, "created": False})
-                continue
-        made = join.ensure_completion_record(jobs, attempt_id, {}, interval=5.0)
-        answers.append({"attempt_id": attempt_id, "reason": made.reason,
-                        "wait": bool(made.wait), "created": made.path is not None})
-    return answers
-
-
-def _completion_sessions(root: Path, handed: dict) -> dict:
-    """Sessions with a closed OpenCode completion still owed, for the service's re-arm pass.
-
-    After a server restart no event arms a resting parent, and a record's file names no
-    session to find it by; the registry rows do. The answer is keyed by the registry's
-    size and mtime, and a caller that passes the generation it last saw gets no list back
-    while it is unchanged.
-    """
-    from dispatch_registry_cache import registry_view
-    from dispatch_contract import parse_registry_metadata
-    jobs = root / "jobs.log"
-    try:
-        info = jobs.stat()
-    except OSError:
-        return {"generation": "", "sessions": []}
-    generation = f"{info.st_size}:{info.st_mtime_ns}"
-    if handed.get("generation") == generation:
-        return {"generation": generation, "unchanged": True, "sessions": []}
-    try:
-        view = registry_view(jobs)
-    except OSError:
-        return {"generation": "", "sessions": []}
-    candidates = []
-    for parent in view.handover_parent_sessions():
-        sid, kind = parent[0], parent[3]
-        if sid and kind == "opencode-turn":
-            rows = _opencode_completion_rows(root, sid)
-            if rows:
-                candidates.append((max(order for _a, _m, order in rows), sid, rows))
-    owed = []
-    for _order, sid, rows in sorted(candidates, reverse=True)[:OWED_SESSIONS_LIMIT]:
-        for _attempt_id, metadata, _row_order in rows[:8]:
-            delivery_id = metadata.get("delivery_id", "")
-            try:
-                record = pending_delivery.read(root, sid, delivery_id)
-                retired = record is None and pending_delivery.tombstone_path(
-                    pending_delivery.record_path(root, sid, delivery_id)).is_file()
-            except pending_delivery.PendingDeliveryError:
-                continue
-            if not retired and (record is None or record.get("state") in pending_delivery.OPEN_STATES):
-                owed.append(sid)
-                break
-    return {"generation": generation, "sessions": sorted(set(owed))}
-
-
 def main(argv: list[str] | None = None) -> int:
     """A runtime carrier's steps for one session's records, as JSON on stdout.
 
@@ -2899,8 +2828,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     import argparse
     parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("action", choices=("roots", "recipients", "activate", "deliver", "ack", "release", "settle",
-                                           "owed-sessions"))
+    parser.add_argument("action", choices=("roots", "recipients", "activate", "deliver", "ack", "release", "settle"))
     parser.add_argument("--recipient-kind", default="")
     parser.add_argument("--session", default="")
     args = parser.parse_args(argv)
@@ -2908,17 +2836,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "roots":
         # Where this runtime's records live, so a carrier can look before it asks.
         print(json.dumps([str(root) for root in _state_roots()]))
-        return 0
-    if args.action == "owed-sessions":
-        if args.recipient_kind != "opencode-turn":
-            parser.error("owed-sessions is an internal OpenCode carrier action")
-        try:
-            handed = json.load(sys.stdin)
-        except (ValueError, TypeError):
-            handed = {}
-        roots = _state_roots()
-        print(json.dumps(_completion_sessions(roots[0], handed if isinstance(handed, dict) else {})
-                         if roots else {"generation": "", "sessions": []}))
         return 0
     if not args.session:
         parser.error("--session is required")
@@ -2929,18 +2846,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "recipients":
         if args.recipient_kind != "opencode-turn":
             parser.error("recipients is an internal OpenCode carrier action")
-        try:
-            handed = json.load(sys.stdin)
-        except (ValueError, TypeError):
-            handed = {}
-        roots = _state_roots()
-        mode = handed.get("create") if isinstance(handed, dict) else None
-        creating = (_create_session_records(roots[0], args.session, "probe" if mode == "probe" else "full")
-                    if mode and roots else [])
-        view = _recipients_view(roots, args.session, args.recipient_kind)
-        if creating:
-            view["creating"] = creating
-        print(json.dumps(view))
+        print(json.dumps(_recipients_view(_state_roots(), args.session, args.recipient_kind)))
         return 0
     if args.action == "settle":
         try:

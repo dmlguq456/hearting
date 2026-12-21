@@ -955,6 +955,20 @@ def validate_interactive_parent_launch(args: argparse.Namespace) -> None:
 
 
 def launch_parent_completion_sidecar(args: argparse.Namespace, jobs: Path) -> None:
+    if getattr(args, "parent_completion_delivery", None) == "opencode-turn":
+        # No native hook arms for an OpenCode parent execution, so leave the
+        # runner duty that makes a missing completion record here, before the
+        # spawn. The resident runner follows the confirmed successor, so the
+        # duty stays valid across a seat handover. Best-effort, like the
+        # sidecar launch it stands beside: a failure leaves the plugin carrier
+        # delivering records the close itself made.
+        try:
+            from peer_obligations import retain_registered_completion
+            retain_registered_completion(
+                jobs, args.attempt_id, args.parent_session_id or "", "opencode-turn")
+        except (OSError, ValueError, RuntimeError):
+            pass
+        return None
     return WRAPPER_COMMON.launch_parent_completion_sidecar(
         args, jobs, launch=launch_codex_queue_completion_sidecar,
         annotate=annotate_attempt_row,

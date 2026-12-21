@@ -856,12 +856,16 @@ A completion record is made by the terminal close's first call and, when that
 call did not make it (the owner closed itself while its process was still
 draining, or the result was not yet approved), by the one carrier that waits for
 that execution: the Claude rewake hook (its retained successor after the hook
-dies), the Codex completion observer, or the OpenCode turn carrier. All three
-call the same `dispatch_completion_join.ensure_completion_record`, which reaches
-the same idempotent `materialize_after_terminal_close`; its settlement and
-approval checks still decide whether the record may exist, so an unapproved
-result becomes no record, claim or body however often a carrier asks. The reason
-a record was not made is written once to the existing pending-delivery log and
+dies), the Codex completion observer, or, for OpenCode, the per-execution duty
+the resident runner already resumes, retained when the execution launches (and
+at the parent session's next activation for an execution launched before that
+retention existed); the OpenCode turn carrier itself only delivers records that
+already exist. The hook, the observer and the retained OpenCode duty call the
+same `dispatch_completion_join.ensure_completion_record`, which reaches the same
+idempotent `materialize_after_terminal_close`; its settlement and approval
+checks still decide whether the record may exist, so an unapproved result
+becomes no record, claim or body however often a carrier asks. The reason a
+record was not made is written once to the existing pending-delivery log and
 kept on the carrier's own duty or observation, and the carrier keeps waiting
 inside its existing deadline.
 Hooks read the runner-published recipient inbox and public run states instead of
