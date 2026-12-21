@@ -3083,6 +3083,42 @@ def _retire_result_requester(duty, identity):
     return requester
 
 
+def _retain_retire_result(requester, duty, retired_name, handover=""):
+    """Retain the one completion message the booked requester will actually receive.
+
+    A ledger row alone never enters a resting session's input, so the result
+    goes through the same retained peer-message path as a start failure: one
+    deferred pending row addressed to the requester, scheduled on the normal
+    message obligation whose runner delivers it into that session. The ref
+    key is the retire duty id, so reprocessing the same completion reuses the
+    pending row instead of announcing twice.
+    """
+    sid, harness = requester.get("session_id"), requester.get("harness")
+    if not peer_message.usable_session_id(sid) or harness not in _PROMPT_HARNESSES:
+        return
+    sender = {"harness": harness, "session_id": sid}
+    ref_key = "peer-retire:" + duty["id"]
+    for path in peer_message._pending_dir().glob("*.json"):
+        try:
+            row = peer_message._read_pending(path.stem)
+        except (OSError, ValueError):
+            continue
+        if (row and row.get("refs") == [ref_key]
+                and (row.get("to") or {}).get("session_id") == sid):
+            _schedule_message_obligation(row, "")
+            return
+    tail = f" handover={handover}" if handover else ""
+    body = (f"[retire] {retired_name} normal-exit{tail} — the retire you booked "
+            "has completed; continue with the successor seat.")
+    _text, ref = peer_message.prepare_peer_message(
+        body, sender, sender, defer=True, refs=[ref_key], receipt="retire-complete")
+    with peer_message.pending_lock(ref):
+        row = peer_message._read_pending(ref)
+        if row is None:
+            return
+    _schedule_message_obligation(row, "")
+
+
 def _finish_retire_cleanup(store, duty, ident, foreground):
     """Resume only shell-return/close work; never send an exit key from here."""
     pane = ident.get("pane", "")
@@ -3138,10 +3174,13 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             # must not announce twice; the first pass already recorded it.
             pass
         elif (requester := _retire_result_requester(current, ident)) is not None:
-            _record(to_harness=requester["harness"], to_name=None, kind="notice",
-                    to_session_id=requester["session_id"], to_pane=requester["pane"],
-                    summary_text=f"[retire] {ident['name']} normal-exit",
-                    receipt="normal-exit", status="sent")
+            # The result must reach the resting requester's input, not only
+            # the ledger: retain it on the normal message obligation (which
+            # records what it actually sends when it delivers).
+            try:
+                _retain_retire_result(requester, current, ident["name"], handover)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # The completed duty itself remains the record.
         else:
             _record(to_harness=ident["harness"], to_name=ident["name"], kind="notice",
                     to_session_id=ident["session_id"], to_pane=pane,

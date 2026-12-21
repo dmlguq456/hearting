@@ -1656,6 +1656,10 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                                    side_effect=lambda pid: "700" if pid == 101 else "800"), \
                  mock.patch.object(peer_steward.os, "stat", side_effect=stat), \
                  mock.patch.object(peer_steward, "_seat_handover", return_value=None), \
+                 mock.patch.object(peer_steward, "_resume_message_obligation",
+                                   side_effect=lambda duty, store, **kw: store.update(
+                                       duty["id"], state="complete", delivery="not-required",
+                                       cleanup="complete")), \
                  mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: next(clock)), \
                  mock.patch.object(peer_steward.time, "sleep",
                                    side_effect=InterruptedError("fixture runner stopped") if crash_phase else None), \
@@ -2275,7 +2279,7 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                          mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:pCaller"}):
                         self.retire(world)
                     store = peer_steward.peer_obligations.ObligationStore()
-                    duty = store.list()[0]
+                    duty = store.list(kinds={"retire"})[0]
                     if legacy:
                         duty["intent"]["requester"].pop("pane", None)
                         duty["intent"]["requester"].pop("server", None)
@@ -2800,29 +2804,65 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                 if row.get("delivery", {}).get("receipt") == "normal-exit"
                 and row.get("to", {}).get("session_id") == session_id]
 
-    def test_booked_retire_result_goes_to_the_requester_not_the_retiring_session(self):
-        # Case 4 (2026-12-18): the successor booked the retire and waited for
-        # its result, but the completion was recorded to the retiring session
-        # itself, so the requester received nothing and stalled.
-        store, duty = self.booking()
+    def _retire_pending_rows(self, duty_id):
+        rows = []
+        for path in peer_steward.peer_message._pending_dir().glob("*.json"):
+            try:
+                row = peer_steward.peer_message._read_pending(path.stem)
+            except (OSError, ValueError):
+                continue
+            if row and row.get("refs") == ["peer-retire:" + duty_id]:
+                rows.append(row)
+        return rows
+
+    def _deliver_retire_result(self, duty_id):
+        """Run the normal message obligation once; count texts reaching the input layer."""
+        import session_shell
+        rows = self._retire_pending_rows(duty_id)
+        self.assertEqual(len(rows), 1)
+        ref = rows[0]["ref"]
+        store = peer_steward.peer_obligations.ObligationStore()
+        duty = store.get("message-" + ref)
+        self.assertIsNotNone(duty)
+        delivered = []
+        def deliver(pending_ref, harness, sid, *args, **kwargs):
+            delivered.append((pending_ref, harness, sid))
+            return {"ok": True}
+        with mock.patch.object(peer_steward, "_current_shell_binding",
+                               return_value=({"native_pid": 4242}, "")), \
+             mock.patch.object(session_shell, "deliver_pending", side_effect=deliver), \
+             mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner", return_value=False):
+            peer_steward._resume_message_obligation(duty, store)
+        return delivered
+
+    def test_booked_retire_result_reaches_the_requester_input_once(self):
+        # Case 4 (2026-12-18): the successor booked the retire and waited
+        # resting for its result. A ledger row addressed to it never enters
+        # its input, so the completion is retained on the normal message
+        # obligation and delivered into the requester's input exactly once.
+        store, duty = self.booking(predecessor="opencode", successor="claude")
         foreground = duty["intent"]["identity"]["foreground"]
         with contextlib.ExitStack() as stack:
             for patcher in self._cleanup_mocks():
                 stack.enter_context(patcher)
             peer_steward._finish_retire_cleanup(store, duty, duty["intent"]["identity"], foreground)
-        self.assertEqual(len(self._normal_exit_records("new-sid")), 1)
-        self.assertEqual(self._normal_exit_records("new-sid")[0]["to"]["pane"], "w1:pNew")
         self.assertEqual(self._normal_exit_records("old-sid"), [])
+        delivered = self._deliver_retire_result(duty["id"])
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0][1:], ("claude", "new-sid"))
 
     def test_booked_retire_result_announced_once_when_completion_reprocessed(self):
-        store, duty = self.booking()
+        store, duty = self.booking(predecessor="opencode", successor="claude")
         foreground = duty["intent"]["identity"]["foreground"]
-        mocks = self._cleanup_mocks()
-        with mocks[0], mocks[1], mocks[2], mocks[3], mocks[4], mocks[5], mocks[6]:
+        with contextlib.ExitStack() as stack:
+            for patcher in self._cleanup_mocks():
+                stack.enter_context(patcher)
             peer_steward._finish_retire_cleanup(store, duty, duty["intent"]["identity"], foreground)
             settled = store.get(duty["id"])
             peer_steward._finish_retire_cleanup(store, settled, duty["intent"]["identity"], foreground)
-        self.assertEqual(len(self._normal_exit_records("new-sid")), 1)
+        self.assertEqual(len(self._retire_pending_rows(duty["id"])), 1)
+        delivered = self._deliver_retire_result(duty["id"])
+        self.assertEqual(len(delivered), 1)
         self.assertEqual(self._normal_exit_records("old-sid"), [])
 
     def test_retire_result_without_live_requester_stays_record_only(self):
