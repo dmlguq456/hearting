@@ -453,6 +453,21 @@ hearting run peer-steward retire <이름|창>
 - **`verify` 종료 코드**: `0` 전부 통과 · `1` 실행 실패 · `2` 검사 실패 ·
   `3` 차단됨(실행 중인 런타임이나, 덮으면 안 되는 실제 파일이 있음) ·
   `4` 어긋남 감지 · `64` 사용법 오류(`docs/INSTALL_LAYOUT.md`).
+- **서버가 멈춰서 Herdr 작업 공간을 다른 호스트에서 되살리고 싶음**:
+  `hearting session recovery list`로 동기화된 복구 기록을 보고,
+  `hearting session recovery restore --record <출처> --into <새 짧은 경로>`를
+  먼저 점검(기본은 드라이런)한 뒤 `--apply`로 새 격리 루트를 만든다. 레이아웃과
+  세션 ID 매핑은 기록만으로 복원되고, 대화 원본은 제한된 백업 경로에서만
+  온다. `list`와 `restore --record`는 먼저 `mem sync`로 원격의 최근 상태를
+  가져오고(`--no-fetch`로 끔), 실패하면 로컬 저장소를 쓴다고 표시한다.
+  평소에는 systemd 사용자 타이머(60초)로
+  `hearting session recovery snapshot --publish-record --cadence`를 돌려 둔다.
+  레이아웃·세션 ID 기록은 바뀐 때만 쓰고(변화 없음 → 쓰기 없음, 연속 변경은
+  기본 30초로 묶음), 대화 원본 전체 세대는 별도 주기(기본 30분)다. 출력은
+  `saved_age`(기록)·`transcript_saved_age`(대화)·`remote`(원격 확인 나이,
+  모르면 `remote-confirmation-unsupported`)를 따로 보여 주며 원격 지연 한도는
+  약속하지 않는다. 절차·되돌리기·한계는
+  `core/references/herdr-host-recovery.md`가 정본이다.
 - **체크섬이 맞지 않음**: 내려받기 중 손상이다. 설치를 다시 시도한다.
   검증은 전송 손상을 잡고, 진위는 GitHub Release와 HTTPS가 앵커다.
 

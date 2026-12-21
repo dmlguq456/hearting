@@ -1,0 +1,209 @@
+# Herdr host recovery (snapshot, check, list, restore)
+
+When a host stops or freezes repeatedly, memory sync and shared project files carry neither the Herdr
+workspace layout nor the native conversations. `hearting session recovery` closes that gap with two stores
+that have different jobs, and never replays a command or transfers a live process.
+
+| Store | Holds | Where | Moves by |
+|---|---|---|---|
+| **Portable record** (`hearting.herdr-recovery-record/v1`, at most 64 KiB) | workspace → tab → split layout, per-pane cwd, per-pane runtime → exact native resume ID → mapping status, per-pane conversation status, source facts, a content digest of that portable state, a pointer to the newest full generation (generation + manifest digest) and when that generation was saved | the private Hearting memory exchange, reserved type `herdr-recovery-record`, one record per `identity/endpoint`, replaced in place | `mem sync` (no new transport) |
+| **Generation bundle** | Herdr's saved `session.json` as captured, the original Claude/Codex conversation files, an OpenCode `export` per conversation, a manifest with size and SHA256 per member | the restricted backup root (`backup_path`) | the mounted private storage |
+
+The record is built from an explicit allowlist and rebuilds the layout and the native-ID mapping without reaching
+the source host or the restricted store. It never carries transcripts, terminal output or history, argv or
+commands, environment, credentials, or raw Herdr JSON, and an oversize record is refused, never truncated. It is
+published only after the generation is complete and verified, so background sync never advertises a partial
+backup, and an older record can never replace or outrank a newer one for the same source. Routine recall
+(`candidates`, `recall`, `inject`, `bootstrap-context`, tidy) never offers it; `mem recovery-records` is its only reader.
+
+Commands (all accept `--json`; `backup_path` is the restricted store, `runtime_path` the Herdr state, native homes
+and cwd):
+
+```text
+hearting session recovery snapshot [--session NAME] [--source-root P | --session-json P] [--backup-root P]
+                                   [--keep-recent N --keep-daily D] [--publish-record] [--layout-only]
+                                   [--cadence [--force] [--coalesce-seconds S] [--max-defer-seconds S]
+                                              [--transcript-interval-minutes M]]
+hearting session recovery check    (--bundle P | --latest [--session NAME] [--max-age-minutes N] [--require-complete])
+hearting session recovery list     [--max-age-minutes N] [--fetch | --no-fetch]
+hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no-fetch]) --into NEW_ROOT
+                                   [--apply [--enable-native-resume --source-fenced]]
+```
+
+* **Source path.** `--session-json` > `--source-root` (or `HEARTING_RECOVERY_SOURCE_ROOT`) > `herdr session list
+  --json` > the XDG default (`$XDG_CONFIG_HOME/herdr`, named sessions under `sessions/NAME`). `HERDR_CONFIG_PATH`
+  alone does not relocate Herdr's state. Reading is read-only: the live server's state is never moved, locked or
+  written, and Herdr 0.6.6 schema `version 3` is the only schema read; any other version is refused as
+  `unsupported-schema`.
+* **Backup root.** `--backup-root`, else `HEARTING_RECOVERY_BACKUP_ROOT`; nothing else is guessed. Unset is
+  `backup-root-unresolved`, a missing mount `backup-root-unavailable` (both exit 3), a repository or report tree, or
+  a root not owned by you or writable by others, `backup-root-insecure`. Each generation lives in
+  `<root>/<identity>/<endpoint>/gen-…`, where the identity is short hostname plus a machine-id digest derived at
+  run time, directories are 0700 and files 0600. A generation is renamed into place only after every digest
+  matches; a failed or partial run leaves the previous generation as the newest verified one.
+* **Retention.** `--keep-recent N` keeps the newest N verified generations and `--keep-daily D` also the newest of
+  each of the last D UTC days. Pruning runs only after a newer verified generation was published, inside the same
+  namespace lock and namespace, and never removes the newest verified one; unverifiable generations are neither
+  counted nor deleted.
+* **Native IDs.** Every pane's `agent_session` is kept exactly (runtime, `id`, source, value). A reference that
+  Herdr itself would drop (duplicate ID, non-ID kind, bad value) is recorded as `mapping-invalid` with its reason.
+  `mapping-only` means the ID is preserved but no conversation was captured (`payload-not-found`,
+  `payload-ambiguous`, `payload-incomplete`, `payload-id-mismatch`, `payload-oversize`, `payload-unstable`,
+  `payload-unreadable`, `payload-unsupported`, `payload-skipped`); `resume-eligible` means a verified payload is in
+  the bundle. Claude is read from `$CLAUDE_CONFIG_DIR` or `~/.claude`, Codex from `$CODEX_HOME` or `~/.codex`.
+* **Workflow state is not transferred.** Route registries, attempts, receipts and resource jobs are not part of a
+  recovery; every check reports `workflow-state-not-transferred`. Reconcile an original route through the normal
+  resume path after the conversation is reopened.
+
+
+## Save cadence (one shared policy, measured ages, no lag promise)
+
+Three phases stay separate in the code, the output and this page. Nothing here promises how soon another host
+sees a save; every output reports **measured ages** instead.
+
+| Phase | What it is | Reported as |
+|---|---|---|
+| **(a) local detection and capture** | A tick reads the saved Herdr state, compares its portable digest, and writes the record and/or a full generation to the restricted store | `saved_age_minutes` (age of the state the record carries), `transcript_saved_age_minutes` (age of the newest full generation), `last_tick_age_minutes` (when a tick last confirmed the save still covers the source) |
+| **(b) remote confirmation** | The record's write sits in the memory outbox until the existing exchange has pushed it and found it on the protected ref | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
+| **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command) to fetch and fold recent remote state, instead of waiting for lazy read sync | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
+
+**Portable record cadence (layout + pane → native ID).** `snapshot --publish-record --cadence` is a tick:
+
+* *Change-driven.* The digest of the normalized layout and native references is compared with the last published one.
+  Unchanged means exit 0, status `unchanged`: no memory write, no new generation.
+* *Coalesced (record tick only).* Coalescing applies to the record tick, `--publish-record --cadence`. Without
+  record publication, `--cadence` considers only the transcript interval, so layout changes reach the store no
+  sooner than the next full generation. A changed state whose source file changed less than `coalesce` seconds ago is `deferred-burst`
+  (exit 0) so a burst of edits becomes one write. A burst never delays the write beyond `max-defer` seconds, counted
+  from its first deferral. The write that follows is one record, pointing at the newest full generation.
+* *Periodic fallback.* The tick is idempotent and cheap when nothing changed (about a quarter of a second on the
+  reference host, which includes starting the tool), so the scheduler simply runs it every 60 seconds; see the unit
+  below. The interval is the timer's own property and not a command knob.
+
+**Transcript cadence (full generation).** A full generation carries Herdr's raw state and the original conversation
+files. It has its own interval (`transcript-interval-minutes`) and is taken only when that interval has passed and
+something changed since the last one: the layout, or the size and mtime of a mapped Claude or Codex conversation
+file. OpenCode conversations are exported through its CLI, so there is no cheap marker; an active OpenCode pane
+therefore forces a full generation every transcript interval, even when nothing changed (identical exports are
+deduplicated by hard link, so the extra generations cost little disk but do cost one export per interval). Because this interval bounds how much of a
+conversation is recoverable, report and plan from `transcript_saved_age_minutes`, not from the record age. A
+record newer than its generation is valid: panes whose native ID the generation holds restore with their
+conversation (an older prefix of it), the others restore as layout with `conversation-unavailable`.
+Retention (`--keep-recent`, `--keep-daily`) applies to full generations only.
+
+**Knobs** (flag, else the shared policy environment, else the default; all values of the one common policy, none per host):
+
+| Knob | Environment | Default |
+|---|---|---|
+| coalesce window | `HEARTING_RECOVERY_COALESCE_SECONDS` | 30 |
+| maximum deferral of a burst | `HEARTING_RECOVERY_MAX_DEFER_SECONDS` | 300 |
+| full generation interval | `HEARTING_RECOVERY_TRANSCRIPT_INTERVAL_MINUTES` | 30 |
+| retention | `HEARTING_RECOVERY_KEEP_RECENT`, `HEARTING_RECOVERY_KEEP_DAILY` | unset (keep all) |
+| backup root | `HEARTING_RECOVERY_BACKUP_ROOT` | none (required) |
+| tick interval | the timer's `OnUnitActiveSec` | 60 s |
+
+A bad value is refused as `policy-invalid` (exit 64), never guessed. Every tick result echoes the effective knobs.
+
+**A failed or partial capture never replaces the last good state.** A generation is published only after every digest
+matches; a record is written only after its generation verified; a failed publication leaves the last record and the
+last generation untouched and the next tick retries. A full generation whose record failed is published by the next
+tick as a record pointing at it.
+
+**Freshness.** `check --latest --max-age-minutes N` judges the last tick, not the age of the newest generation, so an
+idle host with nothing new to save is not stale and a host whose ticker stopped is. `age_minutes` is still the
+generation age. The check cannot detect a stopped ticker if it runs inside the ticker's own unit; run it from a
+separate unit (below).
+
+**Triggers.** Only the periodic fallback is wired. Herdr's own integration hook
+(`hooks/herdr-agent-state.sh`, Herdr-managed and overwritten on update) acts only at an agent's `SessionStart`: it
+never sees a split, a tab or a cwd change, and a per-session-start Python run is not cheap. Hearting's own hooks
+are not extended for this either. A systemd path unit on `session.json` would give a faster trigger, but its
+behavior against Herdr's write pattern has not been verified here, so it is not offered. No daemon was added.
+
+Operating steps (all reversible):
+
+1. **Every eligible host, one common policy.** Run the tick (`snapshot --publish-record --cadence`) from a systemd
+   user timer every 60 seconds, plus a separate watchdog unit for `check --latest`; a failed tick, a missing or
+   insecure backup root, or a stale save fails its unit and shows in Fleet's Scheduled view without new polling.
+   The backup root, retention and the three knobs above come from the common private agent-config policy as one
+   environment file (`~/.config/hearting/recovery.env`, the same content on every host); host name, versions and
+   paths are runtime metadata only. Snapshot by hand (no `--cadence`) before maintenance or moving hosts. Hosts
+   without a scheduler run the same command by hand. Backup success is not tied to GitHub sync success.
+2. **After an outage, on a reachable host:** `hearting session recovery list` already fetches recent remote state
+   first (`fetch:` line; `--no-fetch` to skip). `bundle-reachable` means the restricted store holds the full
+   generation the record points at, `bundle-unavailable` that only the layout and mapping are available,
+   `bundle-mismatch` that the pointer no longer matches. `saved_age` (the record), `transcript_saved_age` (the
+   conversations) and `remote` (phase b) are separate; `stale` marks a record older than the policy age.
+3. **Dry run (default):** `restore --record SOURCE --into /new/short/root` (or `--bundle`). It writes nothing,
+   starts no session, and reports missing runtimes, `cwd-missing`, `worktree-missing`, `conversation-conflict`,
+   `native-id-in-live-session`, `conversation-unavailable`, and the exact reopen command per pane.
+4. **Stage:** add `--apply`. It builds one new root that must not exist, never equals, sits inside or contains a
+   Herdr state root, and is short enough for a Unix socket: an isolated Herdr config directory holding the rebuilt
+   `session.json` (layout, focus, split geometry, cwd, native references), a minimal `config.toml` with
+   `resume_agents_on_restore = false`, the staged payloads under `native/`, `attach.sh`, and `RESTORE.json`. It
+   copies no credentials, source config, hooks, terminal history or environment. Other config entries stay visible
+   to panes through symlinks.
+5. **Open the recovered layout:** `NEW_ROOT/attach.sh` starts an isolated Herdr (it clears `HERDR_*` first); live
+   sessions and their state files are untouched, and two daemons never share one writable state file. Panes come
+   back as shells in their saved cwd; reopen a conversation with the printed exact-ID command.
+6. **Native resume (opt in):** only when the source session is stopped or fenced, add `--enable-native-resume
+   --source-fenced` (both together). That turns on Herdr's native resume in the isolated config, installs the
+   verified payloads into the normal native homes by exclusive create (an existing different file is a
+   `conversation-conflict` and stays as is; OpenCode payloads go through `opencode import`), and writes
+   references only for panes whose payload is present, so Herdr launches exactly those IDs and opens them idle.
+   Destination credentials are provisioned separately.
+7. **Rollback:** stop only the isolated endpoint (`NEW_ROOT/attach.sh server stop`), then remove `NEW_ROOT`.
+   Installed native payload files can be removed by their path; originals and bundles are never modified.
+
+Scheduler example (user systemd; identical on every eligible host, all policy values come from the shared
+environment file, not from this page). `hearting` is the installed command. The tick unit fails, and Fleet's
+Scheduled view shows it, when a capture or the record publication fails. The watchdog is a separate unit so it still
+runs when the ticker has stopped:
+
+```ini
+# ~/.config/systemd/user/hearting-herdr-recovery.service
+[Unit]
+Description=Hearting Herdr recovery tick (change-driven record, separate full generation)
+
+[Service]
+Type=oneshot
+# recovery.env: HEARTING_RECOVERY_BACKUP_ROOT=... and any knob above (one shared policy)
+EnvironmentFile=-%h/.config/hearting/recovery.env
+ExecStart=%h/.local/bin/hearting session recovery snapshot --publish-record --cadence
+
+# ~/.config/systemd/user/hearting-herdr-recovery.timer
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+
+# ~/.config/systemd/user/hearting-herdr-recovery-check.service
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/hearting/recovery.env
+ExecStart=%h/.local/bin/hearting session recovery check --latest --max-age-minutes 10
+
+# ~/.config/systemd/user/hearting-herdr-recovery-check.timer
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+These units pass `systemd-analyze --user verify`; they are an example, not installed by Hearting.
+Enable with `systemctl --user enable --now hearting-herdr-recovery.timer hearting-herdr-recovery-check.timer`,
+disable the same way with `disable --now`; deleting `cadence.json` in a namespace only makes the next tick write once.
+
+A host with no saved Herdr state reports `source-state-missing` (exit 3); enable the timer only where Herdr runs.
+Enable with `systemctl --user enable --now hearting-herdr-recovery.timer`, disable the same way with `disable --now`.
+
+Limits stated plainly: data never backed up cannot be recovered; the record is only as new as the last completed
+tick and Herdr's own save of `session.json`, and conversations only as new as the last full generation; no remote
+lag bound is stated because none was measured, so read `remote_confirmed_age` instead; OpenCode `export` can be taken while a session writes, so an
+unproven consistency window is reported as the payload it produced; sync of the record needs a reachable
+exchange remote.

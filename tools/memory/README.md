@@ -75,6 +75,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `restore <id>` | Restore one deleted record. A v2 merge stays in effect. Use `show <id> --include-superseded` to read the retired source. |
 | `history <id> [--show N \| --restore N]` | A `--source` write with a different body replaces the record's body in place (same ID); the replaced body, headline, tags and metadata are kept in the local, append-only `<STORE>/source-history.jsonl` (mode 0600, not part of the dump or the exchange; rotated past 1 MiB to `source-history.<timestamp>.jsonl`, never trimmed; generations are read in name order, and a rotation names its generation after the newest one already there, so it is read after every earlier generation whatever the clock or time zone said; a rotation by an older release takes its local time, so that generation's place follows its clock). `history <id>` lists them newest first in the store's write order (the write's replica counter; entries kept before that order existed keep their file order, and so do a replica's entries once one of its counters appears twice, as after the database was put back to an older copy; new counters after such a restore that meet none already kept are still put in counter order, which then is not proven; a damaged line costs only that line), `--show N` prints one, `--restore N` writes it back — that write keeps the body it displaces, so the change can be undone the same way. A repeated identical body keeps nothing. Only global records and the current project's own are visible. |
 | `profile` / `profile-append` | Retired: user profiles moved to durable preferences. Both print one guidance line and exit 2; find preferences with `recall` or receive them through `bootstrap-context`. |
+| `recovery-records` | Print the reserved `herdr-recovery-record` records (global scope) as JSON with, per record, where its newest operation stands in the exchange (`exchange`: local outbox state and the time the protected ref was confirmed, or the time this store folded a record that arrived from another host), whether a remote is configured (`remote_enabled`), and this store's newest folded operation time. Read-only; it is the only reader of that type; see "Herdr recovery record". |
 | `index [--rebuild]` | Rebuild the FTS5 tables embedded in `memory.db`. |
 | `export [--target dump]` | Export `dump.jsonl`. (`--target profile` is retired and prints guidance, exit 2.) |
 | `import <dump.jsonl>` | Compatibility import of the materialized v1 view. It cannot recreate v2 frontiers/conflicts/tombstones/quarantine or peer/outbox state, so normal and recovery imports both refuse once any v2 protocol state exists. |
@@ -109,6 +110,33 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
 | `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch. `--classification-only` removes only this project's classification rows of the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
+
+## Herdr recovery record
+
+`tools/install/herdr_recovery.py` publishes one small `herdr-recovery-record` per source (`mem add durable
+herdr-recovery-record <body> --scope global --source herdr-recovery:<identity>:<endpoint>`), so a saved Herdr
+layout and its native resume-ID mapping reach other servers through the ordinary exchange. The existing
+source-keyed replace-in-place gives one record per source and the existing retry guard keeps a replayed older
+body from returning; the module still picks the newest valid record by `captured_at` and generation and reports a
+conflict if several exist. The record is allowlisted machine data of at most 64 KiB (the smaller of that and
+`protocol_v2.MAX_STRING_BYTES`, 512 KiB, so it also fits one envelope): no transcript, terminal output, argv,
+environment or credential, and no raw Herdr JSON.
+
+Because it is not recall material, the type is fenced out of `candidates`, `recall` (all paths), the semantic
+neighbor scan, `inject` (global scope is not injected), `bootstrap-context` (already restricted to its own type
+list), and tidy (`FORBIDDEN_TYPES`, `NOT_CLASSIFIED_TYPES`). Only `mem recovery-records` reads it. The protocol-v2
+object format and the Git transport are unchanged. The restricted generation (raw Herdr state, original
+conversations) stays in the configured backup root and is never sent through the exchange.
+
+Save cadence rides this exchange without changing it. The recovery tick writes a record only when the digest of
+the portable layout and native references changed (an unchanged tick writes nothing and takes no generation), and
+coalesces bursts of changes into one write. Remote confirmation is read from `recovery-records` (`exchange`: the
+existing outbox state and `confirmation_fetched_at`); a store that holds a record folded from another host knows
+only when it folded it, so the recovery command reports `remote-confirmation-unsupported` there rather than
+guessing. At restore time `hearting session recovery list` and `restore --record` run `mem sync --json` (this
+command) first so recent remote records are folded now instead of at the next lazy read; its failure or an
+unconfigured remote is reported and the local store is used. Ordinary `mem sync` behavior is unchanged, and no
+remote lag bound is stated.
 
 ## Existing-store migration
 
