@@ -6415,7 +6415,8 @@ def _watch_publish_ready_receipt(target, native_state, arm, expected, server,
     return _WATCH_RECEIPT_PENDING if readiness_pending else False
 
 
-def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False):
+def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False,
+                                 delivery_ended=False):
     """Persist exact transport ownership without copying the sealed message body."""
     sender = row.get("from") or {}
     binding = peer_message.pending_delivery_binding(row)
@@ -6444,6 +6445,8 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
                      else recipient),
               "refs": list(row.get("refs") or []),
               "delay_notice_for": delay_notice_for or ""}
+    if delivery_ended:
+        intent["delivery_ended"] = True
     if row.get("producer_binding") is not None:
         intent["producer_binding"] = dict(row["producer_binding"])
     if handoff_acceptance:
@@ -6512,7 +6515,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                     if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
                         return None
                     import peer_request
-                    if peer_request.suppress_sender_delay_notice(current):
+                    if peer_request.suppress_sender_delay_notice(current, overdue=due_only):
                         return None
                     created = float(row.get("created") or time.time())
                     sent_at = datetime.datetime.fromtimestamp(
@@ -6526,7 +6529,9 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                         notice_id, "message", identity,
                         {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
                          "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                         "body": body, "from": recipient, "to": sender})
+                         "body": body, "from": recipient, "to": sender,
+                         # Without ``due_only`` the caller has just cancelled the delivery.
+                         **({} if due_only else {"delivery_ended": True})})
                     # Remember the courier's claim even after its terminal duty is pruned.
                     if current and current["ref"] == original_ref:
                         peer_message._save_pending(dict(current, sender_notice_at=time.time(),
@@ -6549,7 +6554,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
         if pending:
             _schedule_message_obligation(
                 pending, sender.get("name") or sender.get("session_id"),
-                delay_notice_for=original_ref)
+                delay_notice_for=original_ref, delivery_ended=not due_only)
         peer_obligations.ensure_normal_runner()
         return duty
     except (OSError, ValueError, OverflowError, peer_obligations.ObligationError):
@@ -6607,10 +6612,11 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     # notice ref as "ref"; reading it keeps one notice per overdue message.
     ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
     delay_for = intent.get("delay_notice_for") or ""
-    if delay_for:
-        # An additional notice follows its original duty: once that duty is
-        # settled (complete or cancelled) nothing more is owed. An open,
-        # unreadable, or missing original settles nothing.
+    if delay_for and not intent.get("delivery_ended"):
+        # A delay notice follows its original duty: once that duty is settled
+        # (complete or cancelled) nothing more is owed. An open, unreadable, or
+        # missing original settles nothing. The notice of a cancelled delivery
+        # reports that settlement, so it stays owed.
         original = store.get(_message_obligation_id(delay_for))
         if original and original.get("state") in {"complete", "cancelled"}:
             checkpoint(state="complete", delivery="not-required", cleanup="complete",
