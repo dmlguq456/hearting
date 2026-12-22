@@ -445,5 +445,84 @@ class ShellPeerOrderTest(fixture._TmpRootMixin, unittest.TestCase):
         self.assertEqual(self.injected(), [second])
 
 
+class RunnerPassNameTest(fixture._TmpRootMixin, unittest.TestCase):
+    """Names a message was sent to are looked up in the pass's one session table."""
+
+    def setUp(self):
+        super().setUp()
+        import peer_address
+        from peer_read_context import PeerReadContext
+
+        self.peer = peer_steward.peer_message
+        self.store = peer_steward.peer_obligations.ObligationStore()
+        self.context = PeerReadContext(registry_append_only=True)
+        self.live = []
+        self.names = {}
+        for name, replacement in (
+            ("native_sessions", lambda: list(self.live)),
+            ("_registry_name", lambda harness, sid: self.names.get((harness, sid))),
+        ):
+            patch = mock.patch.object(peer_address, name, side_effect=replacement)
+            setattr(self, name.strip("_"), patch.start())
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(peer_steward, "_current_shell_binding", return_value=(None, "attachment-missing"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def seat(self, sid, name):
+        self.names[("claude", sid)] = name
+        return {"harness": "claude", "sid": sid, "pid": 0, "env": {}, "binding": None}
+
+    def send_to_name(self, name):
+        _text, ref = self.peer.prepare_peer_message(
+            "work for " + name, {"harness": "claude", "session_id": "name-sender"},
+            {"harness": None, "session_id": None, "name": name}, defer=True)
+        peer_steward._schedule_message_obligation(self.peer._read_pending(ref), name)
+        return ref
+
+    def run_pass(self, context):
+        peer_steward._reconcile_obligations(
+            self.store, self.store.list(kinds={"message"}), read_context=context)
+
+    def reason(self, ref):
+        return self.store.get("message-" + ref)["observation"]["reason"]
+
+    def test_names_nobody_holds_share_one_session_reading(self):
+        refs = [self.send_to_name("nobody-%d" % index) for index in range(4)]
+        self.run_pass(self.context)
+        self.assertEqual(self.native_sessions.call_count, 1)
+        self.assertEqual([self.reason(ref) for ref in refs], ["target-name-not-found"] * 4)
+        self.assertTrue(all(self.peer._read_pending(ref).get("bound_to") is None for ref in refs))
+
+    def test_a_name_from_the_table_is_read_again_before_it_is_bound(self):
+        self.live = [self.seat("sid-ended", "reviewer"), self.seat("sid-stays", "builder")]
+        peer_steward._pass_native_sessions(self.context)
+        self.live = self.live[1:]  # the reviewer ends after the pass read its table
+        ended, stays = self.send_to_name("reviewer"), self.send_to_name("builder")
+        self.run_pass(self.context)
+        self.assertIsNone(self.peer._read_pending(ended).get("bound_to"))
+        self.assertEqual(self.reason(ended), "target-name-not-found")
+        self.assertEqual(self.peer._read_pending(stays)["bound_to"]["session_id"], "sid-stays")
+
+    def test_a_name_that_moved_since_the_table_binds_to_its_present_session(self):
+        self.live = [self.seat("sid-before", "reviewer")]
+        peer_steward._pass_native_sessions(self.context)
+        self.live = [self.seat("sid-now", "reviewer")]
+        ref = self.send_to_name("reviewer")
+        self.run_pass(self.context)
+        self.assertEqual(self.peer._read_pending(ref)["bound_to"]["session_id"], "sid-now")
+
+    def test_a_name_that_appears_during_a_pass_is_bound_on_the_next_one(self):
+        from peer_read_context import PeerReadContext
+
+        peer_steward._pass_native_sessions(self.context)
+        self.live = [self.seat("sid-new", "newcomer")]
+        ref = self.send_to_name("newcomer")
+        self.run_pass(self.context)
+        self.assertIsNone(self.peer._read_pending(ref).get("bound_to"))
+        self.run_pass(PeerReadContext(registry_append_only=True))
+        self.assertEqual(self.peer._read_pending(ref)["bound_to"]["session_id"], "sid-new")
+
+
 if __name__ == "__main__":
     unittest.main()

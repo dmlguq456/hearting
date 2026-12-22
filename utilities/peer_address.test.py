@@ -89,6 +89,20 @@ class PeerAddressTest(unittest.TestCase):
         self.names[("claude", "sid-a")] = "reviewer"
         self.assertEqual(peer_address.resolve("reviewer"), (None, "target-name-ambiguous"))
 
+    def test_a_name_is_looked_up_in_the_table_its_caller_already_read(self):
+        self.names.update({("claude", "sid-a"): "reviewer", ("codex", "thread-b"): "builder"})
+        table = [_row("claude", "sid-a")]
+        self.sessions = [_row("codex", "thread-b")]
+        self.assertEqual(peer_address.resolve("reviewer", sessions=table)[0],
+                         {"harness": "claude", "session_id": "sid-a"})
+        self.assertEqual(peer_address.resolve("builder", sessions=table), (None, "target-name-not-found"))
+        # An empty table is a reading too: nobody is there, and nothing is read again.
+        self.assertEqual(peer_address.resolve("reviewer", sessions=[]), (None, "target-name-not-found"))
+        peer_address.native_sessions.assert_not_called()
+        self.assertEqual(peer_address.resolve("builder")[0], {"harness": "codex", "session_id": "thread-b"})
+        self.assertEqual(peer_address.resolve("reviewer"), (None, "target-name-not-found"))
+        self.assertEqual(peer_address.native_sessions.call_count, 2)
+
     def test_window_address_uses_the_sessions_own_pane_value_on_the_same_server_only(self):
         self.sessions = [_row("claude", "sid-default", "wB:pB3"),
                          _row("codex", "thread-other", "wB:pB3", server="other")]

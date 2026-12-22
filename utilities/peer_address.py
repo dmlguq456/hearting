@@ -419,9 +419,9 @@ def _started_window(target, started, endpoint, sessions, unselected):
     return _resolve_pane(pane, endpoint, unselected=unselected)
 
 
-def _resolve_name(target, *, started=None, endpoint=None, unselected=False):
+def _resolve_name(target, *, started=None, endpoint=None, unselected=False, sessions=None):
     try:
-        sessions = native_sessions()
+        sessions = native_sessions() if sessions is None else sessions
     except Exception:
         return None, "target-observation-unavailable"
     seats = set()
@@ -452,7 +452,8 @@ def is_herdr_pane_address(target):
     return is_pane_address(target) and _TMUX_PANE.fullmatch(target) is None
 
 
-def resolve(target, *, server=None, environ=None, namespace=None, unselected=False, started=None):
+def resolve(target, *, server=None, environ=None, namespace=None, unselected=False, started=None,
+            sessions=None):
     """``(identity, reason)``: identity is ``{harness, session_id[, pane]}`` or None.
 
     ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``).
@@ -460,7 +461,9 @@ def resolve(target, *, server=None, environ=None, namespace=None, unselected=Fal
     ``{harness, session_id: None, pane, seat: [native_pid, native_start]}`` (a first input
     makes its session); without it that window stays ``target-session-unresolved``.
     ``started`` is the caller's own steward entries: a name found nowhere else may name the
-    window the caller started under it (``_started_window``)."""
+    window the caller started under it (``_started_window``).
+    ``sessions`` is one already-read ``native_sessions()`` table a name is looked up in; a
+    caller that acts on a found name resolves it again without the table."""
     if not isinstance(target, str) or not target:
         return None, "target-not-found"
     if ":" in target and target.split(":", 1)[0] in HARNESSES:
@@ -475,7 +478,7 @@ def resolve(target, *, server=None, environ=None, namespace=None, unselected=Fal
         return _resolve_pane(target, caller_endpoint(environ, server=server, namespace=namespace),
                              unselected=unselected)
     found, reason = _resolve_name(
-        target, started=started, unselected=unselected,
+        target, started=started, unselected=unselected, sessions=sessions,
         endpoint=caller_endpoint(environ, server=server, namespace=namespace) if started else None)
     if found is None and reason == "target-name-not-found" and _BARE_TAG.fullmatch(target):
         return _resolve_tag(target)

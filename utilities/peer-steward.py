@@ -6688,8 +6688,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": "target-namespace-unrecorded"})
             return
+        # This pass's one table answers a name nobody holds; a found one is read again now.
+        shared = _pass_native_sessions(read_context)
         current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
-                                              namespace=namespace)
+                                              namespace=namespace, sessions=shared)
+        if current and shared is not None:
+            current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
+                                                  namespace=namespace)
         if not current or not peer_message.usable_session_id(current.get("session_id")):
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": error or "target-identity-unverified"})
@@ -7941,7 +7946,7 @@ def _runner_duties(store, duties=None):
 
 
 def _reconcile_external_obligations(store, *, service_current=None, snapshot=None,
-                                    settlement_context=None):
+                                    settlement_context=None, handled=frozenset()):
     """Reconnect independent recovery owners from the existing lifecycle callback."""
     watches = None if snapshot is None else snapshot.get("watches")
     try:
@@ -7962,6 +7967,8 @@ def _reconcile_external_obligations(store, *, service_current=None, snapshot=Non
             pass
     for duty in store.list(states={"complete"}, kinds={"retire"},
                            cached_terminal=True):
+        if duty.get("id") in handled:
+            continue  # this pass's duty loop already ran it
         try:
             _resume_retire_obligation(duty, store)
         except Exception:
@@ -9397,7 +9404,8 @@ def cmd_obligation_runner(args):
         with _shared_revision_pass():
             _reconcile_external_obligations(
                 store, service_current=service_current, snapshot=external_snapshot,
-                settlement_context=settlement_context)
+                settlement_context=settlement_context,
+                handled=frozenset(duty["id"] for duty in duties))
         _release_freed_memory(min_interval=0.0)
         with contextlib.suppress(Exception):
             settlement_context.checkpoint_settled_proofs(min_interval=0.0)
