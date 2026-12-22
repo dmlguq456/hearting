@@ -1198,19 +1198,16 @@ def _truncate_utf8(text, limit):
     return ""
 
 
-_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"  # unsealed guidance only
-# The command inside a sealed card is part of the row every installed release re-checks, and a
-# release reading a form it does not know quarantines the waiting card. Readers take both forms;
-# the writer keeps the old one until the releases that only know it are gone.
-_HANDOFF_ACCEPT_SEALED = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept'
-_HANDOFF_ACCEPT_READ = (_HANDOFF_ACCEPT_SEALED, _HANDOFF_ACCEPT)
+_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"
+# The command inside a sealed card is part of the row every release re-checks, and a card sealed
+# with the earlier long form may still be waiting. Readers take both; new cards seal the one above.
+_HANDOFF_ACCEPT_READ = (_HANDOFF_ACCEPT, 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept')
 _HANDOFF_INTRO = "\n\nRead the complete card and referenced documents, then accept with:\n"
 
 
 def handoff_accept_command(ref):
     """The command as a new card seals it."""
-    return _HANDOFF_ACCEPT_SEALED + " " + ref
-
+    return _HANDOFF_ACCEPT + " " + ref
 
 
 def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, command="", prepared_trailer=None):
