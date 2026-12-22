@@ -858,6 +858,10 @@
    "en": "No sign-in was confirmed, so these are connected for now and get work once signed in: {names}",
    "ko": "로그인이 확인된 것이 없어 우선 모두 연결해 두었습니다. 로그인하면 일을 맡습니다: {names}"
   },
+  "connect.head.autostart": {
+   "en": "autostart",
+   "ko": "자동 시작"
+  },
   "connect.head.connected": {
    "en": "connected to Hearting",
    "ko": "하팅에 연결"
@@ -873,6 +877,70 @@
   "connect.head.signed_in": {
    "en": "signed in",
    "ko": "로그인"
+  },
+  "connect.head.windows": {
+   "en": "windows",
+   "ko": "창 관리"
+  },
+  "connect.herdr.absent": {
+   "en": "Core work runs without herdr. After the computer restarts, Hearting brings the windows back only with herdr.",
+   "ko": "herdr 없이도 핵심 작업은 됩니다. 컴퓨터를 다시 켰을 때 하팅이 창을 되살려 주는 것은 herdr를 쓸 때뿐입니다."
+  },
+  "connect.herdr.blocked": {
+   "en": "command not found. Install it, then run: hearting connect herdr",
+   "ko": "명령이 없습니다. 설치한 뒤 hearting connect herdr"
+  },
+  "connect.herdr.boot_failed": {
+   "en": "Autostart was not set: {reason}",
+   "ko": "자동 시작을 걸지 못했습니다: {reason}"
+  },
+  "connect.herdr.boot_off": {
+   "en": "herdr does not start by itself at boot: hearting connect herdr",
+   "ko": "herdr는 부팅 때 저절로 뜨지 않습니다: hearting connect herdr"
+  },
+  "connect.herdr.boot_taken": {
+   "en": "Autostart was not set: this file is not Hearting's, so it was left as it is: {path}",
+   "ko": "자동 시작을 걸지 못했습니다. 하팅이 만든 파일이 아니어서 그대로 두었습니다: {path}"
+  },
+  "connect.herdr.done": {
+   "en": "The next time the computer starts, Herdr starts by itself and brings the windows and conversations back.",
+   "ko": "다음에 컴퓨터가 켜지면 Herdr가 저절로 떠서 창과 대화를 되살립니다."
+  },
+  "connect.herdr.install": {
+   "en": "Install: {command}",
+   "ko": "설치: {command}"
+  },
+  "connect.herdr.key": {
+   "en": "previous-conversation key",
+   "ko": "이전 대화 키"
+  },
+  "connect.herdr.key_failed": {
+   "en": "The previous-conversation key was not set ({reason}). Look at Herdr's settings: {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다({reason}). Herdr 설정을 확인해 주세요: {path}"
+  },
+  "connect.herdr.key_launcher": {
+   "en": "The previous-conversation key was not set: the hearting command it runs is missing or not Hearting's: {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다. 키가 부를 hearting 명령이 없거나 하팅의 것이 아닙니다: {path}"
+  },
+  "connect.herdr.key_taken": {
+   "en": "The previous-conversation key was not set: prefix+shift+h already does something else in {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다. prefix+shift+h가 이미 다른 데 쓰입니다: {path}"
+  },
+  "connect.herdr.linger": {
+   "en": "Until your first login it waits; to remove that wait: loginctl enable-linger",
+   "ko": "다만 첫 로그인까지는 기다립니다. 기다리지 않게 하려면: loginctl enable-linger"
+  },
+  "connect.herdr.no_boot": {
+   "en": "Autostart cannot be set on this computer yet (no systemd user manager). After it starts, run herdr once and the windows come back.",
+   "ko": "이 컴퓨터에서는 자동 시작을 아직 걸 수 없습니다(systemd 사용자 관리자 없음). 컴퓨터를 켠 뒤 herdr를 한 번 실행하면 창이 되살아납니다."
+  },
+  "connect.herdr.now": {
+   "en": "Open windows stay as they are. Previous conversations: prefix+shift+h",
+   "ko": "지금 떠 있는 창은 그대로입니다. 이전 대화 열기: prefix+shift+h"
+  },
+  "connect.herdr.then": {
+   "en": "Then: hearting connect herdr",
+   "ko": "그다음: hearting connect herdr"
   },
   "connect.hint.absent": {
    "en": "{name} is connected, but its command was not found, so it gets no work. Install it, or: hearting disconnect {name}",
@@ -1357,6 +1425,38 @@
   "disconnect.done": {
    "en": "disconnected. Work it already took runs to its end. To connect it again: hearting connect {name}",
    "ko": "끊김. 이미 받아들인 작업은 끝까지 갑니다. 다시 잇기: hearting connect {name}"
+  },
+  "disconnect.herdr.boot_left": {
+   "en": "Autostart was not taken back: {reason}",
+   "ko": "자동 시작을 거두지 못했습니다: {reason}"
+  },
+  "disconnect.herdr.done": {
+   "en": "disconnected. {took} To connect it again: hearting connect herdr",
+   "ko": "끊김. {took} 다시 잇기: hearting connect herdr"
+  },
+  "disconnect.herdr.file_stays": {
+   "en": "Herdr runs from that autostart now, so its file stays, switched off. To remove the file too, after the next boot: hearting disconnect herdr",
+   "ko": "지금 Herdr가 그 자동 시작으로 떠 있어, 꺼 둔 서비스 파일은 다음 부팅까지 남습니다. 파일까지 지우려면 부팅 뒤 한 번 더: hearting disconnect herdr"
+  },
+  "disconnect.herdr.kept": {
+   "en": "Herdr and its open windows stay as they are.",
+   "ko": "Herdr와 떠 있는 창은 그대로입니다."
+  },
+  "disconnect.herdr.key_left": {
+   "en": "The previous-conversation key was not taken back ({reason}). Look at Herdr's settings: {path}",
+   "ko": "이전 대화 키를 거두지 못했습니다({reason}). Herdr 설정을 확인해 주세요: {path}"
+  },
+  "disconnect.herdr.took_autostart": {
+   "en": "Autostart was taken back.",
+   "ko": "자동 시작을 거뒀습니다."
+  },
+  "disconnect.herdr.took_both": {
+   "en": "Autostart and the previous-conversation key were taken back.",
+   "ko": "자동 시작과 이전 대화 키를 거뒀습니다."
+  },
+  "disconnect.herdr.took_key": {
+   "en": "The previous-conversation key was taken back.",
+   "ko": "이전 대화 키를 거뒀습니다."
   },
   "disconnect.last": {
    "en": "is the last one connected and stays. Connect another first: hearting connect",
