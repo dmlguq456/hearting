@@ -3994,8 +3994,12 @@ number and transfer ref are fixed in it before the message is sealed, and when a
 stops after the seal, the next list, `show`, `report` or runner pass completes the record
 from that seal; a message with no seal stays listed as not confirmed on both sides.
 
-When the person asks two existing sessions to discuss a point, the requesting model
-opens `request <address> --discussion`. The receiver can `report <rq-id> --rev 1`
+The requesting model opens a discussion, `request <address> --discussion`, when the
+person asks two existing sessions to discuss a point, and on its own when a design or
+direction question is still open, the other session shares the context, and what is needed
+is a conclusion with the remaining disagreement rather than one side's verdict. Checking
+work already made against its source material or criteria is a plain `request`.
+The receiver can `report <rq-id> --rev 1`
 with a final answer, or use `--partial` once. After the partial answer has an exact
 receipt, `show` gives the requester its one `request <rq-id>` follow-up. The receiver
 can then give the final answer after receiving it. The final body includes a conclusion,
