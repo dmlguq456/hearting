@@ -21,6 +21,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
 import io
 import json
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -202,6 +203,44 @@ class TheCommand(Case):
             self.assertEqual(self.text().count('"%s"' % said), 1)
         self.assertEqual((self.items()["decided"], self.items()["dissent"], self.items()["open"]), (["level은 뒤에", "보드도 둔다"], [], []))
         self.assertEqual(self.items()["changed"], ["보드는 목록으로 → 보드도 둔다"])
+
+    def test_1_what_is_left_for_later_is_one_backlog_command(self):
+        listed = self.project / ".agent_reports/backlog.md"
+
+        def later(title, **job):
+            """The backlog command the end of a discussion ``title`` prints, with ``job`` (its state) already on the list."""
+            if job:
+                self.backlog("add", title, "--state", job["state"], "--campaign", "2026-12-01_v4")
+            self.discuss("start", title, "--said", "it's 어디로 가지?")
+            ended = self.discuss("end", "--roadmap", "여섯 단계", "--roadmap", "로컬 전환")
+            return re.search(r"이으세요: hearting run backlog (.*) \(논의를", ended[-1])
+
+        def run(found):
+            self.backlog(*shlex.split(found[1]))
+            text = listed.read_text(encoding="utf-8")
+            self.assertNotIn("backlog", self.discuss()[-1], "its job names the record: nothing is left to do")
+            return text
+        text = run(found := later("케언의 방향"))
+        self.assertTrue(found[1].startswith("add '케언의 방향' --source "), found[1])
+        self.assertIn("source: it's 어디로 가지?", text)
+        self.assertRegex(text, r"note: 토의 기록 research/\S+_케언의-방향/DISCUSSION.md · 여섯 단계 · 로컬 전환")
+        self.assertEqual(text.count("\n- "), 1, "one job, however many roadmap lines")
+        text = run(found := later("기다리던 토의", state="discuss"))
+        self.assertTrue(found[1].startswith("state '기다리던 토의' ready --note "), found[1])
+        self.assertNotIn("state: discuss", text)
+        text = run(found := later("하던 일", state="ready"))
+        self.assertTrue(found[1].startswith("note '하던 일' "), found[1])
+        self.assertEqual((text.count("\n- "), text.count("DISCUSSION.md")), (3, 3))
+        listed.write_text(text + "\n- 둘인 일\n  kind: task\n- 둘인 일\n  kind: task\n", encoding="utf-8")
+        self.assertIsNone(later("둘인 일"))
+        self.discuss("start", "남은 것만")
+        self.discuss("add", "open", "level 체계")
+        self.assertNotIn("backlog", self.discuss("end")[-1])
+
+    def backlog(self, *args):
+        done = subprocess.run([sys.executable, "-B", str(ROOT / "utilities/backlog.py"), *args], cwd=self.project, env=self.environ(),
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_3_a_full_record_takes_no_more_and_can_still_be_ended(self):
         from fleet import discussion_record

@@ -31,6 +31,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -123,11 +125,40 @@ def _other(request):
     return " --with ".join(map(address, (peer_request.discussion_parent(record) and peer_request.discussion_records(record)) or [record]))
 
 
+def _to_backlog(found):
+    """The one backlog command that keeps an ended discussion's roadmap for later, or "" (no roadmap, or a job names this record already).
+
+    It is printed, never run (12-23, the first discussion held here): a job for each roadmap line would only cut the list finer, and which
+    job is meant is read here, not guessed by the agent. The open job under this very title takes the record's place as a note, and is
+    ready where it waited for this talk; without one the whole discussion is one new job. (`backlog add` under an open title would make a
+    second job in most places.) Two jobs of that title leave it to the person."""
+    import backlog
+    if not found["items"]["roadmap"]:
+        return ""
+    title, root = found["title"], _root()
+    try:
+        raw = backlog._read(Path(root) / backlog.NAME)[0] or b""
+    except (OSError, SystemExit):
+        return ""
+    lines = raw.decode("utf-8", "surrogateescape").splitlines(keepends=True)
+    same = ["".join(lines[start:end]) for start, end in backlog._job_blocks(lines) if lines[start][2:].strip() == title]
+    place = os.path.relpath(found["path"], root)
+    if len(same) > 1 or any(place in block for block in same):
+        return ""
+    note = shlex.quote(t("discuss.backlog_note", path=place, roadmap=" · ".join(found["items"]["roadmap"])))
+    if same:
+        waits = re.search(r"(?m)^  state:\s*discuss\s*$", same[0])
+        return "hearting run backlog " + ("state %s ready --note %s" if waits else "note %s %s") % (shlex.quote(title), note)
+    said = next((line.strip()[1:-1] for line in R.parse(found["text"])["head"] if re.fullmatch(r'"[^\n]+"', line.strip())), "")
+    return "hearting run backlog add %s%s --note %s" % (shlex.quote(title), " --source " + shlex.quote(said) if said else "", note)
+
+
 def _next(found, unsaid="", caller=None):
     items = found["items"]
     waiting = [*items["dissent"], *items["open"]]
     if found["state"] == "ended":
-        return t("discuss.next.ended", path=found["path"])
+        command = _to_backlog(found)
+        return t("discuss.next.ended_later" if command else "discuss.next.ended", path=found["path"], command=command)
     if unsaid:
         return t("discuss.next.unsaid", line=unsaid)
     if found["rounds"]:
