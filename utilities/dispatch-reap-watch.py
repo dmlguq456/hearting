@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import gc
 from pathlib import Path
 import sys
 import time
@@ -44,7 +45,7 @@ from dispatch_completion_join import (
     materialize_after_terminal_close,
 )
 from dispatch_degradation import record_degradation
-from dispatch_registry_cache import registry_view
+from dispatch_registry_cache import clear_cache, registry_view
 from dispatch_supervisor_terminal import missing_result_terminal
 from dispatch_contract import launched_attempt_identity
 
@@ -213,6 +214,13 @@ def watch(args: argparse.Namespace) -> int:
         journal = (WorkflowLedger(metadata["route_id"], metadata.get("route_hash", ""), jobs=args.jobs).journal_path
                    if metadata.get("route_id") else None)
         observer = RegistryObservation(args.jobs, args.attempt_id, read_attempt, watched=journal)
+    else:
+        # This wait looks only at the process, so the registry view the first read built
+        # goes back to the system; the reads after the worker ends build a current one.
+        from peer_obligations import release_freed_memory
+        clear_cache()
+        gc.collect()
+        release_freed_memory(min_interval=0.0)
     closing = False
     recheck = args.parent_recheck_interval
     while True:
