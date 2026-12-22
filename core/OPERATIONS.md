@@ -3488,6 +3488,8 @@ For retirement, registered work held by the session blocks exit while a process
 is live, the current attempt on an open route can still await an answer or
 execution, or a result for the session is still in delivery. An open route with
 a BLOCKED owner can still await an answer after its result is acknowledged.
+A stage is the work of the session that holds its owner now, so a handed-over
+owner takes its running stages along.
 Retire waits if it cannot verify the process, route or current delivery records.
 If both attempts failed before launch and the workflow ended, the carrier
 can use the route's explicit close to settle the original failure notice.
