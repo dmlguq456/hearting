@@ -31,6 +31,7 @@ import paths
 
 
 KINDS = ("differs", "missing", "optional")
+FIRST = ("missing", "differs", None, "optional")  # shown in this order (None: any other line), so a cut hides the least
 EXAMPLE = '{"command": ["python3", "~/my-check.py"]}'
 SECONDS = 30
 LINES = 20
@@ -117,6 +118,7 @@ def check() -> dict:
         if script and not os.path.exists(script) and not any(counts.values()):
             found["what"], status = script, "not-here"
             said = [line for line in said if script not in line]
+    said.sort(key=lambda line: FIRST.index(kind if (kind := line.split()[0]) in KINDS else None))
     return {**found, "status": status, "exit_code": code, "command": shlex.join(argv), "counts": counts,
             "lines": [line if len(line) <= WIDTH else line[:WIDTH - 1] + "…" for line in said[:LINES]],
             "more": max(0, len(said) - LINES)}

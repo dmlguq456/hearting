@@ -85,8 +85,8 @@ class PersonalSetupTest(unittest.TestCase):
         self.assertEqual(self.runs_so_far(), 1)
         self.assertEqual(lines[-5:], ["sync exit: 0",
                                       "개인 설정 점검: 다름 1 · 빠짐 1 · 선택 1",
-                                      "  differs ~/.example/rules.md",
                                       "  missing plugin example-guard",
+                                      "  differs ~/.example/rules.md",
                                       "  optional tool example-viewer"])
 
     def test_join_on_a_new_device_says_there_is_no_check_and_where_to_name_one(self):
@@ -213,11 +213,24 @@ class PersonalSetupTest(unittest.TestCase):
         lines = self.join()[1]
         at = lines.index("개인 설정 점검: 다름 0 · 빠짐 2 · 선택 40")
         shown = lines[at + 1:]
-        self.assertEqual(shown[:2], ["  missing plugin red", "  unheard-of kind stays"])
-        self.assertEqual((len(shown[2]), shown[2][-1]), (162, "…"))
+        self.assertEqual((shown[0], shown[2]), ("  missing plugin red", "  unheard-of kind stays"))
+        self.assertEqual((len(shown[1]), shown[1][-1]), (162, "…"))
         self.assertEqual(len(shown), 21)
         self.assertTrue(shown[-1].startswith("  외 23줄"), shown[-1])
         self.assertFalse([ch for line in lines for ch in line if ord(ch) < 32])
+
+    def test_what_is_missing_is_shown_before_a_long_list_of_files(self):
+        self.set_check("""\
+            for n in range(25):
+                print("differs file", n)
+            print("optional tool viewer")
+            print("missing login example")
+            raise SystemExit(1)
+        """)
+        shown = self.join()[1]
+        shown = shown[shown.index("개인 설정 점검: 다름 25 · 빠짐 1 · 선택 1") + 1:]
+        self.assertEqual(shown[:3], ["  missing login example", "  differs file 0", "  differs file 1"])
+        self.assertTrue(shown[-1].startswith("  외 7줄"), shown[-1])
 
     def test_a_dry_run_starts_nothing(self):
         self.set_check(FINDINGS)
