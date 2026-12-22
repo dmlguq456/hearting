@@ -1248,18 +1248,20 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     return False
 
 
-def suppress_sender_delay_notice(row):
+def suppress_sender_delay_notice(row, *, overdue=False):
     """Whether this row needs no new "still pending delivery" warning.
 
-    The recipient's native I/O already took it (``queued`` with ``handed_over_at``; an
-    ``unverified`` write is not known to have arrived, and a Codex queue held behind an
-    interrupted turn still waits), or the request it carries got an answer, or its requester
-    withdrew it. Reads the request once, without settling it under the caller's pending lock.
-    Suppress only a new warning: none of these is a receipt.
+    The request it carries as the original got an answer (a report on the original does not
+    answer a follow-up), or its requester withdrew it. For the ``overdue`` one-hour warning
+    only, also a row the recipient's native I/O already took (``queued`` with
+    ``handed_over_at``; an ``unverified`` write is not known to have arrived, and a Codex queue
+    held behind an interrupted turn still waits): a cancelled delivery still warns about it.
+    Reads the request once, without settling it under the caller's pending lock. Suppress only
+    a new warning: none of these is a receipt.
     """
     if not row or row.get("state") not in ("pending", "queued", "unverified"):
         return False
-    if (row["state"] == "queued" and type(row.get("handed_over_at")) in (int, float)
+    if (overdue and row["state"] == "queued" and type(row.get("handed_over_at")) in (int, float)
             and not codex_queue_hold(row)):
         return True
     seal = row.get("request")
@@ -1282,8 +1284,8 @@ def suppress_sender_delay_notice(row):
             followups = revision.get("followups")
             if not isinstance(followups, list) or row["ref"] not in followups:
                 return False
-        if any(report.get("revision") == number and report["at"] >= row["created"]
-               for report in record["reports"]):
+        if role == "request" and any(report.get("revision") == number and report["at"] >= row["created"]
+                                     for report in record["reports"]):
             return True  # Answered: the recipient has it.
         if row["state"] != "pending" or record["state"] != "cancelled" or revision.get("state") != "cancelled":
             return False

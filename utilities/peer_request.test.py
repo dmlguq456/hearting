@@ -267,10 +267,12 @@ class RecordAndFlowTest(Fixture):
         self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
         # "queued" was handed to the recipient's native I/O; the answered ones were replied to
         # while their row still read pending. Neither is "still pending delivery".
-        silent = ("queued", "final", "partial", "late", "followup", "codex", "received")
+        # A follow-up that never arrived is not answered by a report on the original.
+        silent = ("queued", "final", "partial", "late", "codex", "received")
 
         for hook in (False, True):
-            for case in silent + ("unreported", "reserved", "unreadable", "answered-before-followup"):
+            for case in silent + ("unreported", "reserved", "unreadable", "followup",
+                                  "answered-before-followup"):
                 with self.subTest(hook=hook, case=case):
                     who = B if case == "codex" else D
                     dest = "bee" if who == B else "dee"
