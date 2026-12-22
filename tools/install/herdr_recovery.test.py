@@ -375,6 +375,23 @@ class SnapshotRestoreTests(Fixture):
         self.assertEqual(self.snapshot(expect=3)["status"], "source-state-missing")
         self.assertEqual(self.gens(), [])
 
+    def test_snapshot_uses_default_sidebar_preferences_when_herdr_saves_nulls(self):
+        state = copy.deepcopy(self.state)
+        state["sidebar_width"] = None
+        state["sidebar_section_split"] = None
+        self.install_state(self.host, state)
+        result = self.snapshot()
+        bundle = self.manifest(result["backup_path"])
+        bundle_state = bundle["state"]
+        expected_state, expected_mapping, _ = rec.normalize_state(self.state)
+        for key in ("sidebar_width", "sidebar_section_split"):
+            expected_state.pop(key)
+            with self.subTest(key=key), self.assertRaisesRegex(rec.RecoveryError, key):
+                rec.normalize_state({**bundle_state, key: None}, strict=True)
+        self.assertEqual(bundle_state, expected_state)
+        self.assertEqual([entry["native_id"] for entry in bundle["mapping"]],
+                         [entry["native_id"] for entry in expected_mapping])
+
     def test_unmatched_duplicate_unknown_and_unreadable_references(self):
         self.install_conversations(self.host)
         state = copy.deepcopy(self.state)
