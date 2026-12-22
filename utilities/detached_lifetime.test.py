@@ -14,6 +14,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -324,6 +325,59 @@ class DetachedLifetimeTest(unittest.TestCase):
         self.remember(self.run_fake_test(name="second.test.py"))
         self.wait_until(lambda: self.gone(abandoned),
                         f"the next reaper did not finish the abandoned helper {abandoned[0]}")
+
+    # --- a test's folder ---
+
+    def start_writer(self, folder: Path, *, by: str) -> tuple[int, str]:
+        """A recorded detached helper that keeps creating files under ``folder``."""
+        ready = self.root / (folder.name + ".ready")
+        code = ("import os, sys, time\n"
+                "folder = os.environ.get('DL_FOLDER') or sys.argv[1]\n"
+                "n = 0\n"
+                "while True:\n"
+                "    n += 1\n"
+                "    os.makedirs(os.path.join(folder, 'state', str(n % 50)), exist_ok=True)\n"
+                "    open(os.path.join(folder, 'state', str(n % 50), 'f%d' % n), 'w').close()\n"
+                "    if n == 1: open(sys.argv[2], 'w').close()\n")
+        env = {key: value for key, value in os.environ.items() if key != "DL_FOLDER"}
+        if by == "environment":
+            env["DL_FOLDER"] = str(folder)
+        named = str(folder) if by == "argument" else "-"
+        child = lifetime.bind(subprocess.Popen(
+            [sys.executable, "-c", code, named, str(ready)], env=env, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.wait_until(ready.exists, "the helper did not start writing")
+        process = identity(child.pid)
+        self.assertIsNotNone(process)
+        return process
+
+    def test_a_helper_ends_with_the_folder_it_works_in_and_no_other_does(self):
+        kept_folder = self.root / "work-kept"  # the removed folder's name is not a prefix match
+        kept_folder.mkdir()
+        kept = self.start_writer(kept_folder, by="argument")
+        for by in ("argument", "environment"):
+            with self.subTest(named_by=by):
+                folder = self.root / "work"
+                folder.mkdir()
+                helper = self.start_writer(folder, by=by)
+                lifetime.end_with_folder(folder)
+                self.assertTrue(self.gone(helper), "the helper was still running when the call returned")
+                shutil.rmtree(folder)  # nothing writes there any more
+                self.assertFalse(folder.exists())
+        self.assertFalse(self.gone(kept), "a helper of another folder must keep running")
+
+    def test_only_the_test_process_ends_helpers_with_a_folder(self):
+        folder = self.root / "work"
+        folder.mkdir()
+        helper = self.start_writer(folder, by="argument")
+        done = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+             "import detached_lifetime as d; assert d.test_anchor(); d.end_with_folder(sys.argv[2])",
+             str(UTILITIES), str(folder)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.gone(helper), "a command the test runs is not the test")
 
     # --- production lifetimes do not change ---
 

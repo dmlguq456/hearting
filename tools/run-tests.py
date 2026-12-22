@@ -318,7 +318,14 @@ _EXPLICIT_UNSET_KEYS = (
 # the runner writes it beside a failing suite's own output. It patches
 # `subprocess` only when that module is first imported and never changes what
 # the caller receives. A process started with `python -I` or `-s`, or under
-# another HOME, skips it; nothing else depends on it.
+# another HOME, skips it.
+#
+# The same file also makes a suite's own `tempfile.TemporaryDirectory` end the
+# detached helpers that work in the folder before removing it
+# (utilities/detached_lifetime.py). A command a test ran leaves such a helper
+# behind by design, and what it wrote during the removal (peer state, or the
+# byte-code a launcher keeps under a reduced environment's state root) failed the
+# test with `Directory not empty` until the retry passed (2026-12-17..23).
 CHILD_STDERR_ENV = "HEARTING_TEST_CHILD_STDERR_DIR"
 _CHILD_STDERR_LIMIT = 256 * 1024
 _CHILD_STDERR_HOOK = """\
@@ -353,7 +360,30 @@ def _keep(proc, err):
             record[1], os.getpid(), record[0], record[2]))
 
 
-def _patch(module):
+def _end_helpers(folder):
+    global _LIFETIME
+    if isinstance(_LIFETIME, str):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_hearting_detached_lifetime", _LIFETIME)
+        _LIFETIME = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_LIFETIME)
+    _LIFETIME.end_with_folder(folder)
+
+
+def _patch_tempfile(module):
+    cleanup = module.TemporaryDirectory.cleanup
+
+    def ending_cleanup(self):
+        try:
+            _end_helpers(self.name)
+        except Exception:
+            pass
+        return cleanup(self)
+
+    module.TemporaryDirectory.cleanup = ending_cleanup
+
+
+def _patch_subprocess(module):
     communicate = module.Popen.communicate
 
     def keeping_communicate(self, *args, **kwargs):
@@ -367,11 +397,16 @@ def _patch(module):
     module.Popen.communicate = keeping_communicate
 
 
-class _OnSubprocessImport:
+_PATCHES = {"subprocess": _patch_subprocess, "tempfile": _patch_tempfile}
+
+
+class _OnImport:
     def find_spec(self, name, path=None, target=None):
-        if name != "subprocess":
+        patch = _PATCHES.pop(name, None)
+        if patch is None:
             return None
-        sys.meta_path.remove(self)
+        if not _PATCHES:
+            sys.meta_path.remove(self)
         from importlib.machinery import PathFinder
         spec = PathFinder.find_spec(name, path)
         loader = getattr(spec, "loader", None)
@@ -382,7 +417,7 @@ class _OnSubprocessImport:
         def exec_and_patch(module):
             exec_module(module)
             try:
-                _patch(module)
+                patch(module)
             except Exception:
                 pass
 
@@ -392,10 +427,10 @@ class _OnSubprocessImport:
 
 if _DIR and os.path.isdir(_DIR):
     try:
-        if "subprocess" in sys.modules:
-            _patch(sys.modules["subprocess"])
-        else:
-            sys.meta_path.insert(0, _OnSubprocessImport())
+        for _name in [name for name in _PATCHES if name in sys.modules]:
+            _PATCHES.pop(_name)(sys.modules[_name])
+        if _PATCHES:
+            sys.meta_path.insert(0, _OnImport())
     except Exception:
         pass
 """
@@ -467,7 +502,8 @@ def _install_child_stderr_hook(home: Path, directory: Path, pycache: Path) -> No
     site_packages = _child_user_site(home)
     site_packages.mkdir(parents=True, exist_ok=True)
     hook = site_packages / "usercustomize.py"
-    hook.write_text(_CHILD_STDERR_HOOK, encoding="utf-8")
+    lifetime = ROOT / "utilities" / "detached_lifetime.py"
+    hook.write_text(f"_LIFETIME = {str(lifetime)!r}\n{_CHILD_STDERR_HOOK}", encoding="utf-8")
     # Compile once here: a suite that sets PYTHONDONTWRITEBYTECODE would
     # otherwise compile it in every Python process it starts. The cache path is
     # the suite's own prefix, not this runner's PYTHONPYCACHEPREFIX.
