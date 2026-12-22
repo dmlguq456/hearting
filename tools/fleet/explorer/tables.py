@@ -456,7 +456,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 mark_x = title_end + _seg_width(tail) + _seg_width(flags_drawn)
                 title_limit = x + c["title"] + c["title_w"]
                 if links and c["now"] is None:        # LINK takes only the room this title left
-                    link_x = _put_link(grid, y, links, x + link_at, mark_x + LINK_GAP, link_stop)
+                    link_x = _put_link(grid, y, links, max(x + link_at, mark_x + LINK_GAP), link_stop)
                     title_limit = min(title_limit, link_x - 1)
                 if mark and mark_x + _seg_width(mark) <= title_limit:
                     grid.put(mark_x, y, mark, "dim", limit=x + c["title"] + c["title_w"])
@@ -466,7 +466,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 now_start = x + c["now"]
                 now_end = x + use - AGE_W - GAP
                 if links:                             # only a row with a link gives NOW cells to it
-                    link_x = _put_link(grid, y, links, x + link_at, x + link_at, link_stop)
+                    link_x = _put_link(grid, y, links, x + link_at, link_stop)
                     now_end = link_x - LINK_GAP
                 from ..token_budget import compaction_imminent
                 pressure = (session.get("context_detail") or {}).get("pressure")
@@ -723,16 +723,14 @@ def _link_forms(links):
     return forms + [[glyph, (" ", None), *name]]
 
 
-def _put_link(grid, y, links, column, room_x, end):
-    """Draw the most pressing link in ``[room_x, end)``, at ``column`` where it fits from there.
+def _put_link(grid, y, links, start, end):
+    """Draw the most pressing link in ``[start, end)``: the longest form that fits.
 
-    The longest form that fits is drawn; with no room at all the bare direction mark stands in
-    the blank before AGE, so a row whose title fills its cell never reads as one without a link.
-    Returns the first column drawn."""
+    With no room at all the bare direction mark stands in the blank before AGE, so a row whose
+    title fills its cell never reads as one without a link. Returns the first column drawn."""
     for form in _link_forms(links):
-        width = sum(_seg_width(text) for text, _key in form)
-        if room_x + width <= end:
-            start = cursor = max(room_x, column) if max(room_x, column) + width <= end else end - width
+        if start + sum(_seg_width(text) for text, _key in form) <= end:
+            cursor = start
             for text, key in form:
                 cursor = grid.put(cursor, y, text, key, limit=end)
             return start

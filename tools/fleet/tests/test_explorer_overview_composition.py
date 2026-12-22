@@ -202,7 +202,7 @@ class LinkCell(unittest.TestCase):
             "aa": [request("bb")], "bb": [request("aa", "in", harness="claude")],
             "cc": [request("dd", state="partial", age="2m", harness="claude")],
             "dd": [request("cc", "in", discussion="rq-000009", age="4m", harness="opencode")]})
-        for cols in (143, 176, 200):
+        for cols in (176, 200):
             with self.subTest(cols=cols):
                 self.assertIn("→ [bb] 요청 15m", row_of(vm, "aa", cols))
                 self.assertIn("← [aa] 요청 15m", row_of(vm, "bb", cols))
@@ -308,6 +308,14 @@ class Widths(unittest.TestCase):
                 keep = lambda rows: [row[LEFT:] for row in rows[5:-4] if "[dd]" not in row]
                 self.assertEqual(keep(before), keep(after))
 
+    def test_every_link_that_fits_starts_in_the_same_column(self):
+        requests = {"aa": [request("bb", state="partial", age="2m")], "bb": [request("aa", "in", state="partial")],
+                    "cc": [request("aa")]}
+        vm = model([session("aa"), session("bb"), session("cc"), session("dd", steward=True)], {"dd": ["zz"]}, requests)
+        for cols in range(136, 200):
+            starts = {row_of(vm, tag, cols).index(way) for tag, way in (("aa", "→"), ("bb", "←"), ("cc", "→"), ("dd", "⚑ [zz]"))}
+            self.assertEqual(starts, {screen(vm, cols).text_rows()[4][LEFT + 2:].index("LINK")}, cols)
+
     def test_a_row_whose_title_fills_its_cell_still_shows_there_is_a_link(self):
         _plain, linked = self.pair()
         for cols in range(140, 144):
@@ -318,7 +326,7 @@ class Widths(unittest.TestCase):
     def test_the_cell_drops_the_time_then_the_state_and_now_keeps_its_share(self):
         vm = model([session("aa"), session("bb", harness="codex")], requests={"aa": [request("bb", state="partial", age="2m")]})
         said = {cols: re.search(r"→.*?(?=  | 1h 12m)", row_of(vm, "aa", cols)).group() for cols in (140, 145, 160, 180)}
-        self.assertEqual(said[140], "→ [bb] 일부 답 2m")
+        self.assertEqual(said[140], "→ [bb] 일부 답")
         self.assertEqual(said[160], "→ [bb] 일부 답")
         self.assertEqual(said[180], "→ [bb] 일부 답 2m")
         self.assertIn(said[145], ("→ [bb]", "→ [bb] 2m"))
