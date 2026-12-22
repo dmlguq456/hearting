@@ -114,9 +114,10 @@ class FindTest(dispatch.MacTest):
                 code, line, error = self.run_in(alpha, "peer-steward.py", "prompt", target, f"hello by {target}")
                 self.assertEqual((code, line.split()[0]), (0, "prompted=queued"), line + error)
                 ref = re.search(r"\bref=([0-9a-f]{32})", line)[1]
-                code, told, error = self.run_in(beta, "peer-message.py", "context", "--to-harness", "claude",
-                                                "--to-session-id", BETA)
-                self.assertIn(f"hello by {target}", told, error)
+                # A receiving tool stops claiming 1 s after its start; on a busy machine the next one takes it.
+                told = dispatch.wait_for(lambda: self.run_in(beta, "peer-message.py", "context", "--to-harness", "claude",
+                                                             "--to-session-id", BETA)[1], 60)
+                self.assertIn(f"hello by {target}", told)
                 self.assertIn(f"alpha ; ref={ref})", told)
 
     def test_a_reopened_window_finds_its_session_while_its_process_lives(self):
