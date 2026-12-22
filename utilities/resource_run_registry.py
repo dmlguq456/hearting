@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import process_row  # noqa: E402
 from dispatch_contract import resolve_agent_home as _resolve_agent_home  # noqa: E402
 from dispatch_contract import resolve_dispatch_state_root as _resolve_dispatch_state_root  # noqa: E402
 
@@ -209,6 +210,8 @@ def kernel_boot_id() -> str | None:
 
 def _read_kernel_boot_id() -> str | None:
     try:
+        if sys.platform == 'darwin':
+            return str(uuid.UUID(process_row.boot_session() or ''))
         return str(uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
     except (OSError, ValueError):
         return None
@@ -224,6 +227,10 @@ def _read_boot_identity() -> dict:
         boot = kernel_boot_id()
         if not boot:
             return {}
+        if sys.platform == 'darwin':
+            # A Mac's host name follows the network it is on; its hardware identifier does not.
+            machine = process_row.machine_id()
+            return {'boot_id': boot, 'boot_host': machine + ':macos'} if machine else {}
         machine = Path('/etc/machine-id').read_text().strip()
         host = Path('/proc/sys/kernel/hostname').read_text().strip()
         if len(machine) != 32 or not all(c in '0123456789abcdef' for c in machine) or not host:
@@ -503,6 +510,8 @@ def _detached_wrapper_exited(run, pid):
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except FileNotFoundError:
+        if sys.platform == "darwin":  # no /proc: the file says nothing about the process
+            return None if process_row.observed(pid)[0] == "missing" else False
         return None
     except (OSError, ValueError):
         return False

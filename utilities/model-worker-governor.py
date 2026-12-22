@@ -16,6 +16,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import frame_repository
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from typing import Any, Callable, NamedTuple
 from replica_batch_contract import (
     ReplicaBatchContractError, verify_manifest, verify_peer_proof,
 )
+import process_row
 from governor_identity import capture_local_identity, create_witness, close_witness, observe_witness, prove_witness_unheld, IdentityCaptureError, retained_witness_is_held
 
 
@@ -269,6 +271,9 @@ def default_root() -> Path:
 def process_observation(pid: int) -> tuple[str, str, str]:
     """Return visibility, starttime and state without merging denial with exit."""
 
+    if sys.platform == "darwin":
+        visibility, found = process_row.observed(pid)
+        return (visibility, "", "") if found is None else (visibility, found["start"], found["state"])
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -304,6 +309,12 @@ class ProcessGroupObservation(NamedTuple):
 def process_group_observation(pgid: int) -> ProcessGroupObservation:
     if pgid <= 0:
         return ProcessGroupObservation("unverifiable", reason="invalid-pgid")
+    if sys.platform == "darwin":
+        groups = process_row.process_groups()
+        if groups is None:
+            return ProcessGroupObservation("unverifiable", reason="process-list-unreadable")
+        found = tuple(sorted((pid, state) for pid, _start, state in groups.get(pgid, ())))
+        return ProcessGroupObservation("populated" if found else "empty", found)
     members: list[tuple[int, str]] = []
     incomplete = ""
     try:
@@ -759,14 +770,23 @@ def _process_invokes_exact_python_script(pid: int, expected: Path) -> bool:
     """
 
     try:
-        executable = Path(f"/proc/{pid}/exe").resolve(strict=True)
-        current_interpreter = Path(sys.executable).resolve(strict=True)
-        argv = [
-            os.fsdecode(raw)
-            for raw in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-            if raw
-        ]
-        cwd = Path(f"/proc/{pid}/cwd").resolve(strict=True)
+        if sys.platform == "darwin":
+            # A framework Python runs from inside its application bundle, not from sys.executable,
+            # so this process's own running file is the one to compare.
+            executable, current_interpreter = process_row.executable(pid), process_row.executable(os.getpid())
+            words, directory = process_row.argv(pid), process_row.cwd(pid)
+            if None in (executable, current_interpreter, words, directory):
+                return False
+            argv, cwd = [os.fsdecode(raw) for raw in words if raw], Path(directory)
+        else:
+            executable = Path(f"/proc/{pid}/exe").resolve(strict=True)
+            current_interpreter = Path(sys.executable).resolve(strict=True)
+            argv = [
+                os.fsdecode(raw)
+                for raw in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                if raw
+            ]
+            cwd = Path(f"/proc/{pid}/cwd").resolve(strict=True)
     except (OSError, ValueError):
         return False
     if executable != current_interpreter or len(argv) < 2:
@@ -1937,6 +1957,28 @@ def _become_subreaper() -> bool:
         return False
 
 
+PARENT_LIFETIME_ENV = "HEARTING_LAUNCH_PARENT_LIFETIME"  # set by launch-fence.py on macOS
+PARENT_LOOK_SECONDS = 0.5
+
+
+def _end_with_parent(bound: str) -> None:
+    """macOS keeps no parent-death signal: look for the launching parent, and end this group with it.
+
+    ``bound`` is ``<parent pid>:<signal>`` from the launch fence this process was a moment ago.
+    Only the group this governor leads is signalled.
+    """
+    parent, _, signum = bound.partition(":")
+    if not (parent.isdigit() and signum.isdigit()) or os.getpgrp() != os.getpid():
+        return
+
+    def look() -> None:
+        while os.getppid() == int(parent):
+            time.sleep(PARENT_LOOK_SECONDS)
+        os.killpg(os.getpid(), int(signum))
+
+    threading.Thread(target=look, name="launch-parent", daemon=True).start()
+
+
 def _reap_adopted(runtime: int) -> None:
     """Collect exited adopted orphans, never awaiting a live one; the runtime's status stays for its wait."""
     with contextlib.suppress(ChildProcessError):
@@ -2163,6 +2205,9 @@ def main() -> int:
             token = acquire(args.root, args.worker_class, label=label)
         child_env = dict(os.environ)
         child_env.pop(RESERVATION_ENV, None)
+        parent_lifetime = child_env.pop(PARENT_LIFETIME_ENV, "")
+        if parent_lifetime:
+            _end_with_parent(parent_lifetime)
         returned = None
         jobs, attempt = os.environ.get("AGENT_DISPATCH_JOBS"), os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")
         lineage = args.worker_class == "dispatch" and bool(jobs and attempt) and _become_subreaper()

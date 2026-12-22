@@ -23,6 +23,8 @@ except ImportError:  # a partial tree without it (e.g. a fixture release): no re
     def end_with_test(child):
         return child
 
+from process_row import argv as process_argv, descriptor_path, holds_exclusive_lock
+
 _ID_RE = re.compile(r"batch-[0-9a-f]{32}\Z")
 _MAX_BYTES = 128 * 1024
 _PENDING = {"observing", "delivery-pending", "unknown"}
@@ -300,13 +302,15 @@ def _fd_holds_lease(fd: int, lock_path: str | Path) -> bool:
         if path.is_symlink():
             return False
         expected = path.resolve(strict=True)
-        target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")))
+        target = Path(os.path.realpath(descriptor_path(fd) or ""))
         descriptor = os.fstat(fd)
         current = os.stat(expected, follow_symlinks=False)
         if (target != expected or not stat.S_ISREG(descriptor.st_mode)
                 or (descriptor.st_dev, descriptor.st_ino)
                 != (current.st_dev, current.st_ino)):
             return False
+        if sys.platform == "darwin":
+            return holds_exclusive_lock(fd)
         device = f"{os.major(current.st_dev):02x}:{os.minor(current.st_dev):02x}"
         inode = str(current.st_ino)
         fdinfo = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii")
@@ -396,7 +400,7 @@ def _fd_references_path(fd: int, expected_path: str | Path) -> bool:
         if path.is_symlink():
             return False
         expected = path.resolve(strict=True)
-        target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")))
+        target = Path(os.path.realpath(descriptor_path(fd) or ""))
         descriptor = os.fstat(fd)
         current = os.stat(expected, follow_symlinks=False)
         return (target == expected and stat.S_ISREG(descriptor.st_mode)
@@ -482,6 +486,15 @@ def _read_only_records(jobs: str | Path) -> tuple[tuple[Path, dict | None, Excep
 
 def _proc_lifetime(pid):
     """Return (state, start) without treating unreadable /proc as process death."""
+    if sys.platform == "darwin":
+        from dispatch_contract import process_observation
+        try:
+            visibility, start, state = process_observation(int(pid))
+        except (ValueError, TypeError):
+            return "unknown", None
+        if visibility == "missing" or state == "Z":
+            return "gone", None
+        return ("live", start) if visibility == "present" else ("unknown", None)
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
     except FileNotFoundError:
@@ -595,7 +608,10 @@ def _observer_argument_variants(pid, record: dict) -> tuple:
     parent never matches.
     """
     try:
-        argv = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        if sys.platform == "darwin":
+            argv = [word.decode() for word in process_argv(int(pid)) or ()]
+        else:
+            argv = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
         if len(argv) < 3 or Path(argv[1]).name != "codex-managed-completion.py":
             return ()
         options: dict[str, list[str]] = {}
