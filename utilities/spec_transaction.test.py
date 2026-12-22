@@ -118,6 +118,65 @@ class SpecTransactionTest(unittest.TestCase):
    self.assertEqual(result.returncode,65,result.stdout+result.stderr)
    self.assertIn("route-node-scope-mismatch",result.stdout)
 
+ # -- the source-line judgement is the worker route guard's, not a second one --
+
+ def lineage_fixture(self, root: Path):
+  def git(*args): return subprocess.run(["git","-C",str(root),*args],check=True,capture_output=True,text=True).stdout.strip()
+  artifact,spec,_=self.fixture(root)
+  git("checkout","-qb","base"); git("commit","-qm","sealed","--allow-empty")
+  gate={"spec_read":{"satisfied":True,"source":"fixture"},"drift_verdict":"within-spec","workflow_mode":"tracked","artifact_guard":{"satisfied":True,"source":"fixture"}}
+  route=R.compile_route("autopilot-code","dev","standard",root,artifact,predicates=[],transport="headless",tracking="tracked",tracked_gate_evidence=gate,dispatch_evidence=dispatch(root))
+  path=root/"code-route.json"; path.write_text(json.dumps(route))
+  (spec/"prd.md").write_text("before\n")
+  return artifact,spec,path,git
+
+ def judged(self, root, artifact, route, node="execute"):
+  """The guard's answer and the transaction's answer for the same route, node and tree."""
+  sealed=next(n for n in json.loads(route.read_text())["nodes"] if n["id"]==node)
+  binding=[item for flag,key in (("--model-role","model_role"),("--model-profile","model_profile"),("--unit","unit"))
+           if sealed.get(key) for item in (flag,sealed[key])]
+  guard=subprocess.run([sys.executable,str(ROOT/"utilities/worker-route-guard.py"),"validate","--route",str(route),"--node",node,"--cwd",str(root),"--artifact-root",str(artifact),*binding],text=True,capture_output=True,env=HERMETIC_ENV)
+  code="import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('after\\n')"
+  tx=subprocess.run([sys.executable,str(ROOT/"utilities/spec-transaction.py"),"run","--artifact-root",str(artifact),"--worktree",str(root),"--route",str(route),"--node",node,"--",sys.executable,"-c",code],text=True,capture_output=True,env=HERMETIC_ENV)
+  return guard,tx
+
+ def test_source_line_the_guard_accepts_runs_the_transaction(self):
+  def descendant(git): git("commit","-qm","work","--allow-empty")
+  def realigned(git): git("checkout","-qb","aligned","HEAD~1"); git("commit","-qm","approved start","--allow-empty")
+  for name,move,drift in (("descendant",descendant,False),("diverged",realigned,True)):
+   with self.subTest(name), tempfile.TemporaryDirectory() as td:
+    root=Path(td); artifact,spec,route,git=self.lineage_fixture(root); move(git)
+    guard,tx=self.judged(root,artifact,route)
+    self.assertEqual(guard.returncode,0,guard.stderr)
+    self.assertEqual(tx.returncode,0,tx.stdout+tx.stderr)
+    self.assertEqual((spec/"prd.md").read_text(),"after\n")
+    for result in (guard,tx):
+     self.assertEqual("gate-off route-source-commit-mismatch" in result.stderr,drift,result.stderr)
+
+ def test_source_tree_the_guard_refuses_is_refused_for_the_same_reason(self):
+  def detached(git): git("checkout","-q","--detach")
+  def merging(git):
+   git("checkout","-qb","side"); git("commit","-qm","side","--allow-empty"); git("checkout","-q","base")
+   git("merge","-q","--no-ff","--no-commit","side")
+  for name,move in (("detached",detached),("merge",merging)):
+   with self.subTest(name), tempfile.TemporaryDirectory() as td:
+    root=Path(td); artifact,spec,route,git=self.lineage_fixture(root); move(git)
+    guard,tx=self.judged(root,artifact,route)
+    self.assertEqual((guard.returncode,tx.returncode),(65,65),guard.stderr+tx.stdout+tx.stderr)
+    self.assertEqual(json.loads(tx.stdout)["reason"],json.loads(guard.stderr)["reason"])
+    self.assertEqual((spec/"prd.md").read_text(),"before\n")
+
+ def test_scope_refusal_on_a_realigned_line_names_the_node_that_may_write(self):
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td); artifact,spec,route,git=self.lineage_fixture(root)
+   git("checkout","-qb","aligned","HEAD~1"); git("commit","-qm","approved start","--allow-empty")
+   guard,tx=self.judged(root,artifact,route,node="report")
+   self.assertEqual((guard.returncode,tx.returncode),(0,65),guard.stderr+tx.stdout)
+   refusal=json.loads(tx.stdout)
+   self.assertEqual((refusal["reason"],refusal["node_id"]),("route-node-scope-mismatch","report"))
+   self.assertIn("--node execute",refusal["detail"])
+   self.assertEqual((spec/"prd.md").read_text(),"before\n")
+
   # -- the v{N} chain is canonical, not per-tree ------------------------------
 
  def test_next_version_continues_the_chain_across_legacy_and_shared(self):
