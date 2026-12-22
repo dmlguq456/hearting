@@ -47,7 +47,7 @@ FORMAT=hook-json
 if [ "$#" -eq 0 ]; then
   fields=()
   while IFS= read -r -d '' field; do fields+=("$field"); done < <(
-    HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" python3 -c '
+    HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" -c '
 import json, os, sys
 try:
     value = json.load(sys.stdin)
@@ -139,7 +139,7 @@ fi
 # prompt is searched as it is. The helper only reads; a failure keeps the earlier
 # behavior (a runtime notice is not searched).
 QUERY=$PROMPT
-DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" python3 \
+DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
   "$AGENT_HOME/utilities/prompt_recall_query.py" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
   || DECISION=
 NL='
@@ -158,5 +158,5 @@ args=(candidates "$QUERY" --runtime "$RUNTIME" --session-id "${SID:-memory-promp
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
 
-(cd "$CWD" 2>/dev/null && python3 "$MEM_PY" "${args[@]}") 2>/dev/null || true
+(cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true
 exit 0

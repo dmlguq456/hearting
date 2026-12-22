@@ -82,7 +82,8 @@ const maskText=s=>{let r=s.replace(/›/g,'─');
   if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
   r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
   return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
-const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
+// (12-22: a request row's press names its request, `popup:MESSAGES:request:<id>`; the renderers before had the section alone.)
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:{...h,action:h.action.replace(/^(popup:MESSAGES):request:.*/,'$1')};
 const out=(Array.isArray(given)?given:given.cases).map(c=>{
   const args={width:c.width??36,height:c.height??50,side:c.side??true,fill:true,harness:'codex',model:c.model?models[c.model]:model(c),state:'working',frame:1,brief:briefOf(c),
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
@@ -419,7 +420,9 @@ def without_the_button_row(rows):
 
 
 def norm_button_hits(hits):
-    return [{**h, "left": 0, "right": 0} if h["action"] in ("popup:STATUS", "popup:BACKLOG") else h for h in hits]
+    # (12-22: a request row's press names its request; the renderers before had the section alone.)
+    return [{**h, "left": 0, "right": 0} if h["action"] in ("popup:STATUS", "popup:BACKLOG")
+            else {**h, "action": re.sub(r"^(popup:MESSAGES):request:.*", r"\1", h["action"])} for h in hits]
 
 
 def without_request_rows(rows):
@@ -530,10 +533,10 @@ class LowWindow(unittest.TestCase):
                                 or any(len(words(middle(new[i + k]["rows"]))) > len(words(middle(old[i + k]["rows"]))) for k in (1, 2)), where)
             else:
                 # where they do not go, the requests and records tabs are the tabs' before, byte for byte (rows and presses);
-                # the requests tab but its request rows (12-01: the head names the harness alone, the one intended difference)
+                # the requests tab but its request rows (12-01: the head names the harness alone; 12-22: a press on one names its request)
                 self.assertEqual(without_doc_buttons(without_request_rows(new[i + 1]["rows"])),
                                  without_doc_buttons(without_request_rows(old[i + 1]["rows"])), where)
-                self.assertEqual(new[i + 1]["hits"], old[i + 1]["hits"], where)
+                self.assertEqual(norm_button_hits(new[i + 1]["hits"]), norm_button_hits(old[i + 1]["hits"]), where)
                 self.assertEqual(new[i + 2]["digest"], old[i + 2]["digest"], where)
             # and no tab's middle shows fewer rows than before (the work tab's route rows: its request rows are gone on purpose)
             self.assertGreaterEqual(route_lines(middle(new[i]["rows"])), route_lines(middle(old[i]["rows"])), where)

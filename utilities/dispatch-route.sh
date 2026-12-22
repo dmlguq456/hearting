@@ -35,10 +35,10 @@ repo_root=$(CDPATH= cd -- "$self_dir/.." && pwd)
 # already decides this call; resolution honors DISPATCH_DEFAULTS_CONFIG for
 # fixtures via utilities/dispatch-defaults.py.
 defaults_script="$self_dir/dispatch-defaults.py"
-python3 "$defaults_script" validate >/dev/null || { echo 'dispatch-route: invalid dispatch-defaults config' >&2; exit 64; }
-config_affinity=$(python3 "$defaults_script" affinity --capability "$capability" --stage "$stage")
+"${HEARTING_PYTHON:-python3}" "$defaults_script" validate >/dev/null || { echo 'dispatch-route: invalid dispatch-defaults config' >&2; exit 64; }
+config_affinity=$("${HEARTING_PYTHON:-python3}" "$defaults_script" affinity --capability "$capability" --stage "$stage")
 # This selector is read-only: the read below never starts the policy text's translation.
-allocation_info=$(AGENT_ALLOCATION_POLICY_CALL=0 python3 "$defaults_script" allocation)
+allocation_info=$(AGENT_ALLOCATION_POLICY_CALL=0 "${HEARTING_PYTHON:-python3}" "$defaults_script" allocation)
 allocation_strategy=$(printf '%s\n' "$allocation_info" | awk -F= '$1=="strategy" {print $2}')
 allocation_window=$(printf '%s\n' "$allocation_info" | awk -F= '$1=="window" {print $2}')
 allocation_order=$(printf '%s\n' "$allocation_info" | awk -F= '$1=="harness_order" {print $2}')
@@ -66,7 +66,7 @@ if [ -z "$allocation_jobs" ]; then
   allocation_jobs="$allocation_root/jobs.log"
 fi
 allocation_rank() {
-  python3 "$self_dir/dispatch_allocation.py" rank --jobs "$allocation_jobs" \
+  "${HEARTING_PYTHON:-python3}" "$self_dir/dispatch_allocation.py" rank --jobs "$allocation_jobs" \
     --window "$allocation_window" --candidates "$1" --declared-order "$allocation_order"
 }
 
