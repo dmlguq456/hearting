@@ -237,6 +237,41 @@ class TheCommand(Case):
         self.discuss("add", "open", "level 체계")
         self.assertNotIn("backlog", self.discuss("end")[-1])
 
+    def test_1_the_job_a_talk_came_from_is_ready_only_when_nothing_is_left(self):
+        listed = self.project / ".agent_reports/backlog.md"
+        record = lambda title: next(self.project.glob(".agent_reports/research/*_%s/DISCUSSION.md" % title.replace(" ", "-")))
+        ends = lambda: (re.search(r"이으세요: hearting run backlog (.*) \(논의를", self.discuss("end", "--roadmap", "여섯 단계")[-1]) or [None, ""])[1]
+        # Something disputed or open: the job takes the record's place, and goes on waiting.
+        for kind in ("dissent", "open"):
+            self.backlog("add", kind, "--state", "discuss", "--campaign", "2026-12-01_v4")
+            self.discuss("start", kind)
+            self.discuss("add", kind, "level 체계")
+            self.assertTrue(ends().startswith("note %s " % kind))
+        # A round that came to no conclusion, or left a dispute, is something left too.
+        from fleet import discussion_record
+        for title, facts, begins in (("못 끝낸 회차", {"result": "", "unsettled": "기한이 지남"}, "note"),
+                                     ("이견 남은 회차", {"result": "목록으로", "dissent": "보드"}, "note"),
+                                     ("끝난 회차", {"result": "목록으로"}, "state")):
+            self.backlog("add", title, "--state", "discuss", "--campaign", "2026-12-01_v4")
+            self.discuss("start", title)
+            path = record(title)
+            lines = ["- 때: 2026-12-23 03:11 ~ 03:20", "- 참여: [83] · [cf]"]
+            lines += ["- %s: %s" % (discussion_record.ui_text("discuss.round." + what), value) for what, value in facts.items() if value]
+            path.write_text(path.read_text(encoding="utf-8") + "\n## 1차 · rq-84996f\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+            self.assertEqual(discussion_record.load(path)["rounds"][-1]["result"], facts["result"])
+            self.assertTrue(ends().startswith("%s '%s' " % (begins, title)), title)
+        # A job that names the record is the one meant, whatever the talk is called: no second job under the talk's own title. It may name
+        # a record it did not wait for, so it takes the roadmap and its state stays.
+        self.backlog("add", "토의 라우팅", "--state", "discuss", "--campaign", "2026-12-01_v4")
+        self.discuss("start", "백로그로 어떻게 이을까")
+        self.backlog("note", "토의 라우팅", "써 봄: 기록 %s" % record("백로그로 어떻게 이을까").relative_to(self.project / ".agent_reports"))
+        self.assertTrue((found := ends()).startswith("note '토의 라우팅' "), found)
+        self.backlog(*shlex.split(found))
+        self.assertNotIn("backlog", self.discuss()[-1], "written once")
+        text = listed.read_text(encoding="utf-8")
+        self.assertNotIn("\n- 백로그로 어떻게 이을까", text)
+        self.assertRegex(text, r"- 토의 라우팅\n(?:  .*\n)*?  state: discuss\n")
+
     def backlog(self, *args):
         done = subprocess.run([sys.executable, "-B", str(ROOT / "utilities/backlog.py"), *args], cwd=self.project, env=self.environ(),
                               capture_output=True, text=True, timeout=60)
