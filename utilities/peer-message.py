@@ -7300,6 +7300,61 @@ def open_roles_of(harness, session_id):
             if me in (row.get("origin"), row.get("holder"))]
 
 
+def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None):
+    """Carry the roles this session holds into its same-seat successor's own marker.
+
+    The predecessor closes, so its place moves: this is no new grant and asks the repository census
+    for none. Targets keep their evidence and times; the two sessions of the seat are no targets of
+    it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
+    in between loses none and a rerun finishes it. False when there is no role to carry; a role that
+    cannot be read raises, it is not "none"."""
+    import dispatch_seat_handover as handover
+    import session_tidy as tidy
+    with contextlib.ExitStack() as locks:
+        if seat is not None:  # the order every role writer takes: seat, then grant
+            locks.enter_context(tidy.seat_lock(seat.key, wait=10.0))
+        locks.enter_context(_steward_grant_lock())
+        held = handover.resolved_steward_relations(harness, session_id, strict=True)
+        if not held:
+            return False
+        if not _check_on(successor_harness, successor_id):
+            raise OSError("steward-check-registration-failed")
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        path = steward_marker_path(successor_harness, successor_id)
+        marker = tidy.read_json(path)
+        if not isinstance(marker, dict):
+            marker = {"harness": successor_harness, "session_id": successor_id, "since": now,
+                      "generation": os.urandom(16).hex()}
+        targets = dict(marker.get("targets") or {})
+        ends = {(harness, session_id), (successor_harness, successor_id)}
+        for entry in (entry for role in held for entry in role.get("targets") or ()):
+            if (entry.get("harness"), entry.get("session_id")) not in ends:
+                targets.setdefault(entry.get("session_id") or entry.get("name") or "-", dict(entry))
+        marker.update(targets=targets, updated=now)
+        if not is_steward_marker(marker):
+            targets["-"] = {"harness": "unknown", "session_id": None, "name": "-",
+                            "kind": "explicit", "ts": now, "source": "explicit"}
+        marker["schema_version"] = 2 if all(entry.get("source") for entry in targets.values()) else 1
+        if seat is not None:
+            marker["seat_key"] = seat.key
+        for role in held:  # the census reads the repository of the role it came from
+            origin = role.get("origin") or {}
+            origin = tidy.read_json(steward_marker_path(origin.get("harness"), origin.get("sid")))
+            if isinstance(origin, dict) and origin.get("repository"):
+                marker.setdefault("repository", origin["repository"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
+        # destructive-ok: reason=atomic publish of the successor's steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+        os.replace(tmp, path)
+        if not all(role.get("seat_key") for role in held):
+            # A role on a marker without a seat has no ledger to record its release: the marker is all of it.
+            # destructive-ok: reason=role carried to the successor's marker just above; boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+            steward_marker_path(harness, session_id).unlink(missing_ok=True)
+    observe_steward_resume(successor_harness, successor_id)
+    return True
+
+
 def steward_successor(harness, session_id):
     """``harness:sid`` holding a role this session handed over, while it holds no open role itself.
 

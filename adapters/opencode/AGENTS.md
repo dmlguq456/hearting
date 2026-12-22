@@ -124,8 +124,10 @@ record pointer; keep requested output.
 
 A main prompt may carry memory candidates (headline and ID): ignore unrelated
 ones; read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact or handoff,
-and after a large task. Context pressure never lowers intensity,
+Run the `session-tidy` Skill when context is filling, before compact, and after
+a large task. Asked for a handoff (「인계」) with no receiver, run
+`hearting run session_tidy handoff` once; never ask about closing the old
+window. Context pressure never lowers intensity,
 dispatch depth, model role, tests, safety, or validation.
 
 ## Where to look

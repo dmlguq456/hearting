@@ -3034,7 +3034,8 @@ The default remains off; Codex keeps native queue delivery.
 Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
-the existing seat ledger. The ledger preserves the original explicit/watch/start evidence,
+the existing seat ledger; a handoff to a new session moves it into that successor's own
+marker and arms its open watches again. The ledger preserves the original explicit/watch/start evidence,
 its generation and exact target, and any unresolved watch identity while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original
@@ -3339,7 +3340,11 @@ behind it is one `pane layout` read per such tab at most every 30 s, in the
 background. This periodic observation only reads; an explicit Open pane action
 may focus an exact verified existing target and reports a short result.
 
-Same-seat succession uses `peer-steward.py start <name> --kind <harness>`,
+Same-seat succession is one command, `session_tidy handoff`
+(`capabilities/session-tidy.md`). It splits the predecessor's own cell, so the
+close gives the tab back as it was and neither step arranges it; the
+successor takes the predecessor's name when that close frees it. Another session
+uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
 Git) unless `--cwd` names another. `--beside` fixes the reference tab and
@@ -3349,8 +3354,7 @@ the calling pane keeps the fewer-than-four rule above; it does not select
 the split direction; `--pane` retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
-Names longer than Herdr's 32-character limit are explained before any placement
-or launch action, so a refused name leaves no extra pane.
+A name over Herdr's 32 characters is refused before any pane opens.
 A start that opened its pane by splitting a pane of the reference tab then
 arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
@@ -3367,15 +3371,13 @@ the claim the first remaining pane a fresh read still places in that tab, in
 reading order, is the reference, so only a `⚑` pane moves. A pane then read in
 another workspace or tab ends the tidy before any other claim is taken, and a
 tmux pane is read on the server its own address names. The new pane's
-split-cwd and launcher preparation finish under one fixed
-five-minute monotonic deadline, including a stable foreground-shell snapshot after bootstrap,
-before its single start request; caller-provided panes keep their existing path.
+split-cwd and launcher preparation finish under one five-minute deadline,
+including a stable foreground-shell snapshot after bootstrap, before its single start request; caller-provided panes keep their existing path.
 An initializing shell may keep running its prompt children within that bound;
 the same shell lifetime, empty input and stable prompt are checked before launch.
 Uncertain readiness leaves the new pane retained with its reuse command in the receipt.
-The predecessor hands over its card and documents, receives the successor's ACK,
-leaves its last result and becomes idle; the successor then uses `retire <predecessor>` to send
-one normal exit action (Claude `/exit` + Enter; Codex/OpenCode Ctrl+D) and close
+Once the successor accepts and the predecessor is idle, the booked `retire` sends
+one normal exit action (Claude `/exit` + Enter; Codex/OpenCode Ctrl+D) and closes
 that pane only after its original shell returns and the recorded agent PID/start
 identity is gone. Prompt helpers in that shell's foreground group do not count
 as a live agent; unreadable identity remains unconfirmed. A refused start closes
