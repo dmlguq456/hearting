@@ -1732,7 +1732,10 @@ non-terminal stage with no registered continuation. Before the turn ends,
 either the continuation is registered (supervisor armed, next stage dispatched,
 human gate recorded, or monitor armed) or the same turn states plainly that
 automatic follow-up is impossible and names the checked fallback the user can
-run. A promise to act "when it finishes" is not a continuation. Status claims
+run. A promise to act "when it finishes" is not a continuation, and a promise
+not to repeat a mistake is not a fix: a correction that outlives the turn goes
+into one backlog job with its `verify:` line and linked work, where the next
+session can look at the result (`ARTIFACT_META.md` `backlog.md`). Status claims
 cross-check PID identity, sentinel/exit evidence, log modification time, and
 declared artifacts; a registry status word alone is not state. Reaching a
 terminal condition never widens authority: stop only for a human gate or a

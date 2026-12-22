@@ -40,8 +40,10 @@ border names the session the way Fleet's row does: the state glyph, the
 session number (`[4f]`), the runtime, and `⚑` for a steward. The frame shows
 that state the moment the native screen changes: while the session runs it
 stands lit and a light passes over the rule that parts the repository from this session, while
-an answer waits the whole frame breathes red, and idle stays neutral (another
-motion, or none, under [Settings](#settings)). From the top:
+an answer waits the whole frame breathes red (another motion, or none, under
+[Settings](#settings)). An idle session's frame keeps its agent's color, darkened
+(paler on a light terminal); it is gray where the state is not known, and in
+mono, eight colors, or `NO_COLOR`. From the top:
 
 | Rows | What they say |
 |---|---|

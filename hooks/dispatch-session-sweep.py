@@ -110,13 +110,18 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
                         if _event_name(payload) == "UserPromptSubmit" else None)
     from dispatch_notice_state import NoticeReadContext
     notice_context = NoticeReadContext()
+    observed = receipt_observer(None, None, None) if receipt_observer else None
+    # Claude Code runs this hook for every prompt and notification it takes from its queue
+    # at a tool boundary, before the transcript shows any of them. Such a prompt follows the
+    # tool boundary's rule: the asyncRewake sends a completion, and this turn's Stop carries
+    # one it did not deliver. Carrying it here showed the queued wake's completion twice.
+    turn_running = bool((observed or {}).get("turn_running"))
     if _event_name(payload) == "UserPromptSubmit":
         # The previous turn's Stop blocks: ACK what the transcript holds, owe
         # the rest again (Claude Code may have overridden a block at its cap).
         try:
-            settle_stop_sends(session_id, roots, RECIPIENT_KIND,
-                              receipt_observer(None, None, None) if receipt_observer else None,
-                              new_prompt=True, deadline_ns=deadline_ns)
+            settle_stop_sends(session_id, roots, RECIPIENT_KIND, observed,
+                              new_prompt=not turn_running, deadline_ns=deadline_ns)
         except Exception:  # noqa: BLE001 -- they wait for their lease
             pass
     for root in roots:
@@ -139,6 +144,7 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
                 records, _entries = sweep_deliver(
                     root, RECIPIENT_KIND, session_id,
                     notice_context=notice_context, deadline_ns=deadline_ns, received_out=received,
+                    defer_completions=turn_running,
                     **({"receipt_observer": receipt_observer} if receipt_observer else {}))
         except Exception:  # noqa: BLE001 -- fail-open (§13.33.1-(3))
             continue
