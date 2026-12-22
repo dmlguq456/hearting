@@ -230,6 +230,30 @@ class RecipientReceiptTest(unittest.TestCase):
             observed = receipt.claude_feedback_evidence([invalid], self.session)
             self.assertFalse(observed["bindings"])
 
+    def test_only_a_transcript_ending_on_a_tool_shows_a_running_claude_turn(self):
+        def said(kind, *blocks, **extra):
+            return {"type": kind, "sessionId": self.session, "message": {"content": list(blocks)}, **extra}
+        call, result = {"type": "tool_use", "id": "t1"}, {"type": "tool_result", "tool_use_id": "t1"}
+        words = {"type": "text", "text": "done"}
+        opened = said("user", words)
+        cases = (
+            ("a tool is running", [opened, said("assistant", call)], True),
+            ("a tool returned", [said("assistant", call), said("user", result)], True),
+            ("attachments and queue rows follow the result",
+             [said("user", result), {"type": "attachment", "sessionId": self.session, "attachment": {}},
+              {"type": "queue-operation", "sessionId": self.session, "operation": "enqueue"}], True),
+            ("the turn ended", [said("user", result), said("assistant", words)], False),
+            ("Esc cut the turn", [said("user", result), said("user", words)], False),
+            ("an API error ended it", [said("user", result), said("assistant", words, isApiErrorMessage=True)], False),
+            ("only a subagent is at work", [said("assistant", words), said("assistant", call, isSidechain=True)], False),
+            ("another session's row", [said("assistant", words), {**said("assistant", call), "sessionId": "other"}], False),
+            ("a typed prompt", [{"type": "user", "sessionId": self.session, "message": {"content": "hi"}}], False),
+            ("nothing yet", [], False),
+        )
+        for name, events, running in cases:
+            with self.subTest(name):
+                self.assertIs(receipt.claude_feedback_evidence(events, self.session)["turn_running"], running)
+
     def test_exact_receipt_settles_delivery_only(self):
         self._mark_sent_ambiguous()
         marker = receipt.receipt_marker(self.record, self.storage)
