@@ -1666,10 +1666,11 @@ class Native:
                 "input": [{"type": "text", "text": peer_message.pasted_text(row, strict=True)}]})
         return result
 
-    def runner_sends(self, meta):
+    def runner_sends(self, meta, **window):
         """One runner pass over this completion's duties with its own send real, down to the sealed message. The
-        sessions the duties are of."""
-        store, rest = peer_obligations.ObligationStore(self.jobs.parent), {"ok": True, "state": "idle", "empty": True}
+        sessions the duties are of. ``window``: what a Claude window's shell says of it, at rest unless told."""
+        store = peer_obligations.ObligationStore(self.jobs.parent)
+        rest = {"ok": True, "state": "idle", "empty": True, **window}
         duties = [duty for duty in store.list(kinds={"registered-batch"})
                   if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]]
         with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
@@ -1682,6 +1683,31 @@ class Native:
                 with contextlib.suppress(pending.PendingDeliveryError):
                     peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
         return {duty["intent"]["identity"]["session_id"] for duty in duties}
+
+    def asks_person(self, meta, round_=1):
+        """The owner of this running route asks the person (`workflow-supervisor.py gate --block`); what that prints."""
+        import frame_interview
+        question = self.root / "artifacts" / "shards" / ("%s-%d.json" % (meta["attempt_id"], round_))
+        question.parent.mkdir(parents=True, exist_ok=True)
+        question.write_text(json.dumps({
+            "schema": frame_interview.SCHEMA, "route_id": meta["route_id"], "round": round_, "summary": "frame-summary.json",
+            "understanding": "You want the sign-in error fixed and to choose how much of the page changes with it.",
+            "brief": {"problem": "Signing in fails with an error.", "outcome": "Signing in works again.",
+                      "affected": "Everyone who signs in.", "constraints": "Nothing else changes.", "open": ""},
+            "questions": [{"id": "q-scope", "topic": "How much to change", "kind": "choice", "recommended": 0,
+                           "question": "Should the fix cover only the error, or the whole page?",
+                           "options": [{"label": "The error only", "means": "The page stays as it is."},
+                                       {"label": "The whole page", "means": "The page is written again."}],
+                           "why": "Only you can say how much of the page may change."}]}))
+        return self.supervise("gate", "--block", "--gate", "frame-review", "--route", meta["owner_route_file"],
+                              "--artifact", question, "--jobs", self.jobs)
+
+    def supervise(self, *argv):
+        """`workflow-supervisor.py <argv>`: its JSON line."""
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["workflow-supervisor.py", *map(str, argv)]), contextlib.redirect_stdout(out):
+            self.assertEqual(supervisor.main(), 0, out.getvalue())
+        return json.loads(out.getvalue().splitlines()[-1])
 
     def runner(self, meta):
         """One runner pass over this completion's duties: the sessions it prompts, their transfer then read."""
@@ -2033,7 +2059,6 @@ class CodexPair(Received, Cases, unittest.TestCase):
         Codex holder's notices to the open courier, so that courier's own watch puts the question into the holder's
         queue: the launching thread's while it holds the route, the receiver's after a hand-off, once."""
         import dispatch_batch_obligations as couriers
-        import frame_interview
         for holder in (A, B):
             with self.subTest(holder=holder):
                 self.queue.clear()
@@ -2046,22 +2071,7 @@ class CodexPair(Received, Cases, unittest.TestCase):
                 peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
                 if holder != A:
                     self.assertEqual(self.hand(holder, "rt-" + name)[0], 0)
-                question = self.root / "artifacts" / "shards" / (name + ".json")
-                question.parent.mkdir(parents=True, exist_ok=True)
-                question.write_text(json.dumps({
-                    "schema": frame_interview.SCHEMA, "route_id": meta["route_id"], "round": 1, "summary": "frame-summary.json",
-                    "understanding": "You want the sign-in error fixed and to choose how much of the page changes with it.",
-                    "brief": {"problem": "Signing in fails with an error.", "outcome": "Signing in works again.",
-                              "affected": "Everyone who signs in.", "constraints": "Nothing else changes.", "open": ""},
-                    "questions": [{"id": "q-scope", "topic": "How much to change", "kind": "choice", "recommended": 0,
-                                   "question": "Should the fix cover only the error, or the whole page?",
-                                   "options": [{"label": "The error only", "means": "The page stays as it is."},
-                                               {"label": "The whole page", "means": "The page is written again."}],
-                                   "why": "Only you can say how much of the page may change."}]}))
-                with mock.patch.object(sys, "argv", ["workflow-supervisor.py", "gate", "--block", "--gate", "frame-review", "--route",
-                                                     meta["owner_route_file"], "--artifact", str(question), "--jobs", str(self.jobs)]), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(supervisor.main(), 0)
+                self.asks_person(meta)
                 self.assertEqual(self._runner_wakes(meta), [])
                 watch = codex_completion.NoticeWatcher(argparse.Namespace(
                     **vars(args), interval=0.05, queue_socket=self.socket, control_socket=None), {meta["attempt_id"]}, {"epoch": 1})

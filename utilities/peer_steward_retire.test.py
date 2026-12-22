@@ -2632,6 +2632,34 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                     self.assertEqual(store.get(duty["id"])["intent"], original_intent)
                     self.assertNotEqual(store.get(duty["id"])["state"], "complete")
 
+    def test_a_retire_reads_the_work_its_own_cutover_just_moved(self):
+        # The pass answers from one lineage observation, made before this cutover wrote its row.
+        # Read back from it, the seat would still hold the work and the retire would wait a pass.
+        from peer_read_context import PeerReadContext
+
+        store, duty = self.booking("claude", "codex")
+        context = PeerReadContext(registry_append_only=True)
+        candidate = {"pane": "w1:pNew", "harness": "codex", "session_id": "new-sid"}
+        holders = []
+
+        def readiness(*_args, read_context, **_kwargs):
+            holders.append(self.handover.effective_parent(
+                self.meta, self.jobs_path, read_context=read_context))
+            return SimpleNamespace(state="pending", reason="agent-working")
+
+        with context.pinned_lineage(), \
+             patch_split(peer_steward, "_retire_subject_state", return_value="same"), \
+             mock.patch.object(peer_steward, "_prompt_current_candidate", return_value=(candidate, None)), \
+             mock.patch.object(peer_steward, "_retire_target",
+                               return_value=("working", dict(duty["intent"]["identity"]), 0, None)), \
+             mock.patch.object(peer_steward, "_pane_readiness", side_effect=readiness), \
+             mock.patch.object(peer_steward.subprocess, "run"):
+            self.assertEqual(self.handover.effective_parent(
+                self.meta, self.jobs_path, read_context=context), "old-sid")
+            peer_steward._resume_retire_obligation(duty, store, read_context=context)
+        self.assertEqual(holders, ["new-sid"])
+        self.assert_authority()
+
     def test_waiting_normal_retire_does_not_trust_an_unproven_successor(self):
         for changed in ("missing", "late", "replaced", "unverified"):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as root, \
@@ -3457,6 +3485,36 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
             advanced.clear()
             peer_steward._reconcile_external_obligations(store)
             self.assertEqual(sorted(advanced), [(duty_id, False) for duty_id in ids])
+
+    def test_a_retire_the_duty_loop_left_is_still_run_by_the_recovery_step(self):
+        # An older runner holds `runner.lock` for its whole life: the duty loop may not run a retire
+        # beside it, and the recovery step has to go on retrying what the retire still owes.
+        class PassDone(Exception):
+            pass
+
+        store, duty, _identity = self.completed_duty()
+        advanced = []
+
+        def resume(row, _store, **options):
+            advanced.append((row["id"], bool(options.get("persist_followup"))))
+
+        lock_path = store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME
+        with lock_path.open("w") as lock, (store.root / "runner.lock").open("w") as older, \
+             mock.patch.object(peer_steward, "_resume_retire_obligation", side_effect=resume), \
+             mock.patch.object(peer_steward, "_runner_readiness_loop"), \
+             patch_split(peer_steward, "_external_obligation_snapshot", return_value={}), \
+             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
+             mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
+             mock.patch.object(peer_steward, "_runner_maintenance_pass", side_effect=PassDone):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for held, expected in ((True, [(duty["id"], False)]), (False, [(duty["id"], True)])):
+                with self.subTest(older_runner_holds_the_lock=held):
+                    fcntl.flock(older, fcntl.LOCK_EX if held else fcntl.LOCK_UN)
+                    advanced.clear()
+                    with self.assertRaises(PassDone):
+                        peer_steward.cmd_obligation_runner(SimpleNamespace(
+                            state_root=self.tmp_root, lock_fd=lock.fileno()))
+                    self.assertEqual(advanced, expected)
 
 
 class AcceptedHandoffRunnerSelectionTest(_TmpRootMixin, unittest.TestCase):
@@ -5339,6 +5397,124 @@ class ClosedParentNativeHandoverTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(len(producer["dispatch_notices"]), 24)
         self.assertLessEqual(len(peer_steward.peer_message._read_pending(ref)["text"].encode("utf-8")), 65536)
         print(f"batch24 emissions={len(sends)} wakes={len(sends)} chars={len(body)}")
+
+    def _codex_duty(self, name, *, status):
+        """One registered duty for the session `codex-first`: a finished result to send, or a running job."""
+        carrier = "codex-native-queue"
+        meta = {"attempt_schema_version": "2", "dispatch_depth": "1", "registered_worker": "1",
+                "worker_type": "owner", "attempt_id": "att-pass-" + name, "parent_sid": "codex-first",
+                "parent_harness": "codex", "parent_completion_delivery": carrier,
+                "parent_attempt_id": "att-parent"}
+        if status == "done":
+            meta.update(delivery_intent="1", delivery_id="delivery-pass-" + name,
+                        delivery_row_revision="revision-" + name)
+            self._completion_record(meta, carrier=carrier, storage="codex-first",
+                                    route={"route_id": "rt-pass-" + name, "parent_cycle_id": "cycle-pass",
+                                           "nodes": [{"id": "execute"}]})
+        else:
+            meta.update(route_id="rt-pass-" + name, route_hash="sha256:" + name, route_node="execute")
+        self.rows.append((status, meta))
+        self.write_jobs()
+        identity = {"jobs": str(self.jobs_path.resolve()), "attempt_id": meta["attempt_id"],
+                    "session_id": "codex-first", "harness": "codex", "server": "default"}
+        self.store.create(peer_steward.peer_obligations.stable_duty_id("registered-batch", identity),
+                          "registered-batch", identity, {"carrier": carrier})
+        return meta
+
+    def _runner_pass(self):
+        class PassDone(Exception):
+            pass
+
+        store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+        lock_path = store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME
+        with lock_path.open("w") as lock, \
+             mock.patch.object(peer_steward, "_runner_readiness_loop"), \
+             patch_split(peer_steward, "_external_obligation_snapshot", return_value={}), \
+             mock.patch.object(peer_steward, "_reconcile_external_obligations"), \
+             mock.patch.object(peer_steward, "_runner_maintenance_pass", side_effect=PassDone):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(PassDone):
+                peer_steward.cmd_obligation_runner(SimpleNamespace(
+                    state_root=self.tmp_root, lock_fd=lock.fileno()))
+
+    def test_a_seat_handed_over_during_a_pass_gets_nothing_at_its_old_session(self):
+        import dispatch_pending_delivery as pending
+        import peer_address
+
+        self.store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+        for moment in ("before-the-send-is-prepared", "after-the-claim"):
+            with self.subTest(handed_over=moment):
+                self.rows = []
+                metas = [self._codex_duty(moment, status="done")]
+                sent, moved = [], []
+
+                def hand_over():
+                    if not moved:
+                        moved.append(True)
+                        self.tidy._append_ledger_entry(self.seat, {
+                            "event": "handover", "source": "retire", "harness": "codex",
+                            "sid": "codex-next-" + moment, "ts": 1,
+                            "from": {"harness": "codex", "sid": "codex-first"},
+                            "bindings": [self.handover.binding_of(self.jobs_path, meta) for meta in metas]})
+
+                def presence(*_args, **_kwargs):
+                    if moment == "before-the-send-is-prepared":
+                        hand_over()
+                    return "present"
+
+                claim_ready_batch = pending.claim_ready_batch
+
+                def claim(*args, **kwargs):
+                    claimed = claim_ready_batch(*args, **kwargs)
+                    if moment == "after-the-claim":
+                        hand_over()
+                    return claimed
+
+                def courier(_args, expected_recipient, **_kwargs):
+                    sent.append(expected_recipient)
+                    return 1
+
+                with mock.patch.object(peer_address, "presence", side_effect=presence), \
+                     mock.patch.object(pending, "claim_ready_batch", side_effect=claim), \
+                     mock.patch.object(peer_steward, "cmd_prompt", side_effect=courier):
+                    self._runner_pass()
+                    self.assertTrue(moved)
+                    self.assertNotIn(("codex", "codex-first"), sent)
+                    sent.clear()
+                    self._runner_pass()
+                self.assertTrue(sent, "the next pass goes on with the session that holds the work")
+                self.assertEqual(set(sent), {("codex", "codex-next-" + moment)})
+
+    def test_a_pass_observes_the_seat_ledgers_as_often_for_nine_duties_as_for_three(self):
+        import peer_address
+
+        self.store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+        self.rows = []
+        self.tidy._append_ledger_entry(self.seat, {"event": "start", "harness": "codex",
+                                                   "sid": "codex-first", "ts": 1})
+        observe = self.handover._lineage_signature
+        observed, resolved = [], []
+        effective = self.handover._effective
+
+        def resolve(*args, **kwargs):
+            resolved.append(1)
+            return effective(*args, **kwargs)
+
+        with mock.patch.object(peer_address, "presence", return_value="present"), \
+             mock.patch.object(self.handover, "_lineage_signature",
+                               side_effect=lambda *args: observed.append(1) or observe(*args)), \
+             mock.patch.object(self.handover, "_effective", side_effect=resolve):
+            counts = []
+            for total in (3, 9):
+                for index in range(len(self.rows), total):
+                    self._codex_duty("running-" + str(index), status="running")
+                self._runner_pass()                     # settles the caches a first pass fills
+                observed.clear(), resolved.clear()
+                self._runner_pass()
+                self.assertEqual(len(resolved), total)
+                counts.append(len(observed))
+        self.assertGreater(counts[0], 0)
+        self.assertEqual(counts[0], counts[1])
 
     def test_unrelated_closed_missing_sidecar_does_not_become_a_global_requirement(self):
         unrelated = {**self.meta, "attempt_id": "att-unrelated", "parent_sid": "ses_unrelated",

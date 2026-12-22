@@ -6,7 +6,8 @@ without a word give way where any tab's middle stands larger with them, and to k
    draw and the same screen drawn again on another beat alike; the forms without tabs too;
 2. the same screen drawn again with only the beat changed asks no other tab: one draw (before: the first draw's three);
 3. a change of anything that sets the rows asks again and stands as a first draw of it: a request more, a record going from one row to two,
-   a row lower, another tab, a question coming; at sizes where the other tabs' answer flips with the change.
+   a row lower, another tab, a question coming; at sizes where the other tabs' answer flips with the change;
+4. (12-23) one draw counts the rows of each state once: it had laid every section out again at each step that asked, 5 to 14 ms a draw.
 """
 import os
 import sys
@@ -119,6 +120,8 @@ const draw=a=>{globalThis.__calls=0;const v=pv.render({...a,tabGap:false});retur
 // The other tabs' answer, as the tab drawn asks it.
 const others=a=>TABS.some(t=>t!==a.tab&&pv.render({...a,tab:t},true));const TABS=['work','requests','records'];
 const out=given.cases.map(c=>{
+  if(given.mode==='widths'){let asked=0;const cellWidth=s=>{asked++;return [...s].reduce((n,ch)=>n+(ch.codePointAt(0)>0x2e7f?2:1),0);};
+    pv.render({...args(c),cellWidth});return asked;}
   if(given.mode==='draw')return given.frames.map(frame=>draw({...args(c),frame}));
   const a=args(c),b=changed(c,c.kind);
   if(c.probe)return {flips:others(a)!==others(b)};
@@ -134,6 +137,11 @@ def run(mode, cases, renderer=RENDERER, frames=(2,)):
     """A node run over ``cases``: ``draw`` draws each case at each of ``frames`` in turn and gives each draw's digest and its render()
     calls; ``change`` draws a case, then its change (``kind``), then something else and the change again (a first draw of it)."""
     return {"renderer": str(renderer), "mode": mode, "frames": list(frames), "cases": cases}
+
+
+def widths_asked(cases):
+    """How many times the first draw of each case asks a text's width: what a draw costs, on any machine (each case a screen of its own)."""
+    return answers(run("widths", cases))[0]
 
 
 def answers(*runs):
@@ -250,6 +258,12 @@ class YieldMadeLight(unittest.TestCase):
             self.assertEqual(answer["again"], answer["first"], where)
         # (and there the change asked the other tabs again)
         self.assertTrue(all(answer["again"]["calls"] > 1 for answer in drawn[-len(probes):]))
+
+    def test_4_a_draw_counts_each_state_once(self):
+        cases = [{**DATA[d], "width": 36, "height": h, "tab": t} for d in ("req7Q1", "allTwoRow") for h in (24, 30, 40, 60) for t in TABS]
+        # (before: 77,000 to 225,000 a draw, short of rows or not; now 3,000 to 19,000)
+        for case, asked in zip(cases, widths_asked(cases)):
+            self.assertLess(asked, 40000, {k: case[k] for k in ("height", "tab", "msgs")})
 
 
 if __name__ == "__main__":
