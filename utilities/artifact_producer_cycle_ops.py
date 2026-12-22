@@ -1216,7 +1216,8 @@ def _scan_layout(root: Path) -> _LayoutScan:
     `scan.blockers` names each entry that did so, with its path from the root and the reason.
 
     The campaigns are listed one after another, then every folder listed is looked at, several at a time
-    (`_read_many`), and judged in the order listed. A folder carried away in between is `unreadable`."""
+    (`_read_many`), and judged in the order listed. A folder carried away before it is looked at is `unreadable`,
+    and so is a request's folder carried away before `members` has read its executions."""
     scan = _LayoutScan({}, {}, {}, set(), True)
     unknown: List[Tuple[int, str, str, Path]] = []  # the folders with no ID, settled once the folders are all read
     # Each campaign folder in order: what is in its way ("" for nothing), its ID and the folders listed in it.
@@ -1297,6 +1298,10 @@ def _scan_layout(root: Path) -> _LayoutScan:
                     continue
                 scan.cycles[member_id] = member
                 scan.folder_campaign[member_id] = campaign_id
+            try:
+                os.lstat(str(path))
+            except OSError:  # carried away since it was looked at: `members` finds nothing there and does not say so
+                scan.block(root, path, "unreadable")
     if unknown:
         _settle_unknown_folders(root, scan, unknown)
     return scan
