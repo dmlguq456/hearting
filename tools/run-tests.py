@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,6 +159,28 @@ def collect_suites(root: Path) -> list[Path]:
                 suites.append(p)
     suites.sort()
     return suites
+
+
+def suites_named_by(root: Path, patterns: list[str]) -> list[Path] | None:
+    """The suites when every --select pattern is one suite file's own path, else None.
+
+    Workers run one suite at a time, and walking the tree to find a file they
+    already named was half of that run's requests on a NAS checkout. Anything
+    the walk would judge differently (a glob, a folder, a missing or linked
+    file, a pruned folder) returns None and takes the walk.
+    """
+    suites: set[Path] = set()
+    for pattern in patterns:
+        rel = PurePosixPath(pattern)
+        if (rel.is_absolute() or rel.as_posix() != pattern or not is_suite_name(rel.name)
+                or any(char in pattern for char in "*?[")
+                or any(part == ".." or part in PRUNE_DIRS for part in rel.parts[:-1])):
+            return None
+        suite = root / rel
+        if not suite.is_file() or any((root / part).is_symlink() for part in (rel, *rel.parents[:-1])):
+            return None
+        suites.add(suite)
+    return sorted(suites) or None
 
 
 def suite_relpath(root: Path, suite: Path) -> str:
@@ -440,18 +462,19 @@ def _install_user_yaml(private_site: Path) -> None:
         return
 
 
-def _install_child_stderr_hook(home: Path, directory: Path) -> None:
+def _install_child_stderr_hook(home: Path, directory: Path, pycache: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     site_packages = _child_user_site(home)
     site_packages.mkdir(parents=True, exist_ok=True)
     hook = site_packages / "usercustomize.py"
     hook.write_text(_CHILD_STDERR_HOOK, encoding="utf-8")
-    # Suites run with PYTHONDONTWRITEBYTECODE, so compile once here rather
-    # than in every Python process the suite starts. The cache path is the
-    # suite's own, not this runner's PYTHONPYCACHEPREFIX.
+    # Compile once here: a suite that sets PYTHONDONTWRITEBYTECODE would
+    # otherwise compile it in every Python process it starts. The cache path is
+    # the suite's own prefix, not this runner's PYTHONPYCACHEPREFIX.
     py_compile.compile(
         str(hook),
-        cfile=str(site_packages / "__pycache__" / f"usercustomize.{sys.implementation.cache_tag}.pyc"),
+        cfile=str(pycache.joinpath(*site_packages.absolute().parts[1:],
+                                   f"usercustomize.{sys.implementation.cache_tag}.pyc")),
         doraise=False,
     )
 
@@ -511,7 +534,11 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     for key in _PASSTHROUGH_ENV_KEYS:
         if key in os.environ:
             env[key] = os.environ[key]
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Bytecode goes to this run's own root and is removed with it: nothing is
+    # written beside the sources, and a module is read from a checkout on a NAS
+    # once per suite instead of once per process.
+    pycache = tmpdir / "pycache"
+    env["PYTHONPYCACHEPREFIX"] = str(pycache)
     # A suite runs as `python3 <suite>`, so sys.path[0] is the suite's own
     # directory; suites that import `tools.fleet...` need the checkout root
     # (seven of them failed on import in every CI run until 2026-10-02).
@@ -560,7 +587,7 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     # next `git add` (2026-10-21, rt-0c8fb880abc841b7).
     env["GIT_OPTIONAL_LOCKS"] = "0"
     child_stderr = tmpdir / "child-stderr"
-    _install_child_stderr_hook(home, child_stderr)
+    _install_child_stderr_hook(home, child_stderr, pycache)
     # PyYAML is the sole dependency exposed from an enabled user site. The
     # parent site itself, its .pth files, and customization modules stay private.
     _install_user_yaml(_child_user_site(home))
@@ -2870,7 +2897,10 @@ def _run_main(argv: list[str]) -> int:
             "not a supported local pre-CI gate.",
             file=sys.stderr,
         )
-    suites = collect_suites(root)
+    # --changed pairs names against the whole corpus, so it always walks.
+    suites = suites_named_by(root, args.select) if args.changed is None else None
+    if suites is None:
+        suites = collect_suites(root)
 
     relpaths = [suite_relpath(root, s) for s in suites]
     selected = suites
@@ -2950,7 +2980,8 @@ def _run_main(argv: list[str]) -> int:
     # suite from an otherwise-full run does not make other baseline rows
     # stale. --select is different: it expresses "only look at this narrow
     # subset", so a baseline row outside every --select glob is simply out of
-    # scope for this invocation, not evidence of staleness.
+    # scope for this invocation, not evidence of staleness. (When --select named
+    # existing files, `suites` holds just those, and no other row is in scope.)
     full_corpus_relpaths = {suite_relpath(root, s) for s in suites}
     stale_rows: list[dict[str, str]] = []
     for (suite_path, test_id) in baseline:

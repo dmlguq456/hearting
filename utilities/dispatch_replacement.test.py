@@ -165,7 +165,8 @@ class ReplacementTest(unittest.TestCase):
     def parent_env(self, parent, harness):
         from harness_capabilities import CARRIER_ENV, parent_completion
         variable={'claude':'CLAUDE_SESSION_ID','codex':'CODEX_THREAD_ID','opencode':'OPENCODE_SESSION_ID'}[harness]
-        return {variable:parent,'AGENT_DISPATCH_CALLER_HARNESS':harness,
+        # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+        return {'PYTHONPYCACHEPREFIX':sys.pycache_prefix or '',variable:parent,'AGENT_DISPATCH_CALLER_HARNESS':harness,
                 CARRIER_ENV:f"{parent_completion(harness)['carrier']}:{parent}"}
 
     def handover(self, successor='successor', harness='claude', **binding_changes):
