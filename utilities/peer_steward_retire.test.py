@@ -2904,6 +2904,44 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(len(self._normal_exit_records("new-sid")) - before_new, 0)
                 store._record_path(duty["id"]).unlink()
 
+    def test_a_waiting_retire_records_its_last_wait_only_when_it_changes(self):
+        store, duty = self.booking()
+        old = dict(duty["intent"]["identity"])
+
+        def runner_pass(reason):
+            with patch_split(peer_steward, "_retire_subject_state", return_value="same"), \
+                 mock.patch.object(peer_steward, "_retire_cutover"), \
+                 mock.patch.object(peer_steward, "_retire_target", return_value=("working", old, 0, None)), \
+                 mock.patch.object(peer_steward, "_pane_readiness",
+                                   return_value=SimpleNamespace(state="pending", reason=reason)):
+                peer_steward._resume_retire_obligation(store.get(duty["id"]), store)
+            return store.get(duty["id"])
+
+        first = runner_pass("agent-working")
+        self.assertEqual(first["observation"]["reason"], "agent-working")
+        self.assertEqual(runner_pass("agent-working")["revision"], first["revision"])
+        changed = runner_pass("registered-delivery-unread")
+        self.assertEqual(changed["observation"]["reason"], "registered-delivery-unread")
+        self.assertGreater(changed["revision"], first["revision"])
+
+    def test_booked_retire_of_a_gone_target_reaches_the_requester_once(self):
+        store, duty = self.booking(predecessor="codex", successor="claude")
+        duty = store.update(duty["id"], state="pending", observation={
+            "phase": "waiting", "reason": "handoff-context-new-input"})
+        with contextlib.ExitStack() as stack:
+            for patcher in self._cleanup_mocks():
+                stack.enter_context(patcher)
+            self.assertTrue(peer_steward._complete_gone_retire(store, duty))
+            self.assertTrue(peer_steward._complete_gone_retire(store, duty))  # A second observer.
+        settled = store.get(duty["id"])
+        self.assertEqual((settled["result"], settled["observation"]["waited_on"]),
+                         ("target-already-gone", "handoff-context-new-input"))
+        row, = self._retire_pending_rows(duty["id"])
+        self.assertEqual(row["to"]["session_id"], "new-sid")
+        delivered = self._deliver_retire_result(duty["id"])
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0][1:], ("claude", "new-sid"))
+
     def test_completed_legacy_retire_repairs_via_the_same_command(self):
         store, duty = self.booking()
         completed = store.update(duty["id"], state="complete", result="normal-exit",

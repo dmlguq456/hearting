@@ -69,7 +69,6 @@ _UTILITIES_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_UTILITIES_DIR))
 from dispatch_contract import (pidfd_open, process_start_ticks, resolve_agent_home,
                                resolve_dispatch_state_root)  # noqa: E402
-import notice_text  # noqa: E402
 from parent_next_directive import steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
 import shared_readiness  # noqa: E402
@@ -2782,9 +2781,15 @@ def _retire_request_identity(ident, foreground):
 def _complete_gone_retire(store, duty):
     handover = _retire_handover(duty)
     phase = (duty.get("observation") or {}).get("phase", "waiting")
+    before = store.get(duty["id"]) or duty
+    observation = {"phase": "complete", "reason": "target-already-gone"}
+    # Closing replaces the observation; the last thing it waited on stays on the record.
+    waited = (before.get("observation") or {}).get("reason")
+    if waited and waited != "target-already-gone":
+        observation["waited_on"] = waited
     settled = store.update(duty["id"], state="complete", result="target-already-gone",
                            delivery="completed", cleanup="complete", expected_phases={phase},
-                           observation={"phase": "complete", "reason": "target-already-gone"})
+                           observation=observation)
     if settled.get("state") == "complete":
         ident = (duty.get("intent") or {}).get("identity") or {}
         if settled.get("result") == "normal-exit":
@@ -2797,6 +2802,13 @@ def _complete_gone_retire(store, duty):
         _mark_completed_retire_followup(store, settled, ident,
                                         "target-already-gone", handover,
                                         defer_if_missing=True)
+        if (before.get("state") != "complete"
+                and (requester := _retire_result_requester(settled, ident)) is not None):
+            try:
+                _retain_retire_result(requester, settled, ident.get("name"), handover,
+                                      outcome="target-already-gone", waited=waited)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # The completed duty itself remains the record.
         print(f"retired=true reason=target-already-gone agent={ident.get('harness', '-')} "
               f"name={ident.get('name', '-')} pane={ident.get('pane', '-')}"
               + (f" handover={handover}" if handover else ""))
@@ -3084,21 +3096,25 @@ def _retire_result_requester(duty, identity):
     return requester
 
 
-def _retain_retire_result(requester, duty, retired_name, handover=""):
-    """Retain the one completion message the booked requester will actually receive.
+def _retain_retire_result(requester, duty, retired_name, handover="", *,
+                          outcome="normal-exit", waited=None):
+    """Retain the one result message the booked requester will actually receive.
 
     A ledger row alone never enters a resting session's input, so the result
     goes through the same retained peer-message path as a start failure: one
     deferred pending row addressed to the requester, scheduled on the normal
     message obligation whose runner delivers it into that session. The ref
     key is the retire duty id, so reprocessing the same completion reuses the
-    pending row instead of announcing twice.
+    pending row instead of announcing twice. ``outcome="held"`` reports a booking
+    that stays open on a stale card; it is keyed by that card.
     """
     sid, harness = requester.get("session_id"), requester.get("harness")
     if not peer_message.usable_session_id(sid) or harness not in _PROMPT_HARNESSES:
-        return
+        return False
     sender = {"harness": harness, "session_id": sid}
     ref_key = "peer-retire:" + duty["id"]
+    if outcome == "held":
+        ref_key = f"peer-retire-held:{duty['id']}:{(duty.get('intent') or {}).get('handoff_ref')}"
     for path in peer_message._pending_dir().glob("*.json"):
         try:
             row = peer_message._read_pending(path.stem)
@@ -3107,19 +3123,64 @@ def _retain_retire_result(requester, duty, retired_name, handover=""):
         if (row and row.get("refs") == [ref_key]
                 and (row.get("to") or {}).get("session_id") == sid):
             _schedule_message_obligation(row, "")
-            return
+            return True
     tail = f" handover={handover}" if handover else ""
-    body = notice_text.text(
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    # A window with no name is told by its pane address, never "-".
+    named = retired_name if retired_name not in (None, "", "-") else identity.get("pane")
+    body = _retire_text(
         "notice.retire.result",
         "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
-        "continue with the successor seat.", name=retired_name, tail=tail)
+        "continue with the successor seat.", name=named, tail=tail)
+    receipt = "retire-complete"
+    if outcome != "normal-exit":
+        if outcome == "held":
+            receipt = "retire-held"
+            body = _retire_text(
+                "retire.result.held",
+                "[retire] {name} is still open: it got input after its handoff card "
+                "({waited}), so the retire you booked will not run on that card. Ask it "
+                "for a new handoff, or close its window by hand after reading what it added.",
+                name=named, waited=waited)
+        else:
+            body = _retire_text(
+                "retire.result.gone",
+                "[retire] {name} target-already-gone{tail} — the retire you booked is "
+                "closed: that session had already ended (last wait: {waited}).",
+                name=named, tail=tail, waited=waited or "-")
     _text, ref = peer_message.prepare_peer_message(
-        body, sender, sender, defer=True, refs=[ref_key], receipt="retire-complete")
+        body, sender, sender, defer=True, refs=[ref_key], receipt=receipt)
     with peer_message.pending_lock(ref):
         row = peer_message._read_pending(ref)
         if row is None:
-            return
+            return False
     _schedule_message_obligation(row, "")
+    return True
+
+
+def _report_held_retire(store, duty_id, identity):
+    """Tell the booked requester, once per card, that its booking cannot run on it.
+
+    The retire condition is unchanged: the duty stays open and a new accepted
+    handoff rebinds it (`_bind_existing_handoff_retire`)."""
+    duty = store.get(duty_id) or {}
+    observation = duty.get("observation") or {}
+    reason = observation.get("reason")
+    card = (duty.get("intent") or {}).get("handoff_ref")
+    if (duty.get("state") not in peer_obligations._PENDING_STATES
+            or reason not in _CARD_STALE_WAITS or observation.get("retire_held_told") == card):
+        return
+    requester = _retire_result_requester(duty, identity)
+    # Ask the card again: a new handoff may have rebound the duty since the reason was written.
+    if requester is None or _handoff_retire_deferral(duty) not in _CARD_STALE_WAITS:
+        return
+    try:
+        if _retain_retire_result(requester, duty, identity.get("name"),
+                                 outcome="held", waited=reason):
+            store.update(duty_id, expected_phases={"waiting"},
+                         observation={**observation, "retire_held_told": card})
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # The duty keeps the reason; a later pass tries again.
 
 
 def _finish_retire_cleanup(store, duty, ident, foreground):
@@ -3145,7 +3206,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             observation = {**(current.get("observation") or {}),
                            "phase": "shell-returned", "reason": "shell-return-unverified"}
             store.update(duty["id"], state="cleanup-pending", observation=observation,
-                         cleanup="pending")
+                         cleanup="pending", skip_unchanged=True)
             return 1
         plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
         final_info = _retire_pane_info(pane)
@@ -3181,9 +3242,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             # the ledger: retain it on the normal message obligation (which
             # records what it actually sends when it delivers).
             try:
-                # A window with no name is told by its pane address, never "-".
-                named = ident.get("name")
-                _retain_retire_result(requester, current, named if named not in (None, "", "-") else pane, handover)
+                _retain_retire_result(requester, current, ident["name"], handover)
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # The completed duty itself remains the record.
         else:
@@ -3310,7 +3369,7 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                     requester.get("session_id"), requester.get("harness"), duty=duty, store=store)
             else:
                 store.update(duty["id"], state="pending",
-                             expected_phases={"exit-requested"},
+                             expected_phases={"exit-requested"}, skip_unchanged=True,
                              observation={**observation, "reason": "exit-result-unobserved"})
         finally:
             _HERDR_SESSION = old_server
@@ -3326,7 +3385,8 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
             return
         if subject == "unknown":
             store.update(duty["id"], state="unknown", expected_phases={"waiting"},
-                         observation={"phase": "waiting", "reason": "foreground-unverified"})
+                         observation={"phase": "waiting", "reason": "foreground-unverified"},
+                         skip_unchanged=True)
             return
         state, observed, _code, reason = _retire_target(target)
         if (reason or observed.get("harness") != ident.get("harness")
@@ -3334,7 +3394,7 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                     and observed.get("session_id") != ident.get("session_id"))
                 or observed.get("pane") != ident.get("pane")):
             store.update(duty["id"], state="unknown",
-                         expected_phases={"waiting"},
+                         expected_phases={"waiting"}, skip_unchanged=True,
                          observation={"phase": "waiting", "reason": reason or "target-identity-changed"})
             return
         # The same booked pane and seat as the command reads (see cmd_retire).
@@ -3346,15 +3406,20 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                                     unselected_seat=_retire_booked_foreground(duty))
         if readiness.state != "ready":
             store.update(duty["id"], state="unknown" if readiness.state == "unknown" else "pending",
-                         expected_phases={"waiting"},
+                         expected_phases={"waiting"}, skip_unchanged=True,
                          observation={"phase": "waiting", "reason": readiness.reason,
                                       "state": readiness.state})
             return
         cmd_retire(argparse.Namespace(target=target, _resume_request_id=duty["id"],
                                      _runner_lock_held=runner_lock_held))
+        _report_held_retire(store, duty["id"], ident)
     finally:
         _HERDR_SESSION = old_server
 
+
+# Waits only a new handoff from the retiring session can end: its input frontier and
+# card only move forward from the accepted ones, so no later look clears them.
+_CARD_STALE_WAITS = ("handoff-context-new-input", "handoff-context-new-card")
 
 # What releases a pending retire, by the family of its reason (`retire.wait.*`).
 _RETIRE_WAITS = {
@@ -3371,7 +3436,21 @@ _RETIRE_WAITS = {
     "registered-process-live": "process-live", "registered-process-unknown": "process-unknown",
     "registered-route-open": "route-open", "registered-route-unknown": "route-unknown",
     "registered-delivery-unread": "delivery-unread", "registered-delivery-unknown": "delivery-unknown",
+    **{reason: "card" for reason in _CARD_STALE_WAITS},
 }
+
+
+def _retire_text(key, fallback, **fields):
+    """A catalog line in the declared language; a missing catalog keeps ``fallback``."""
+    try:
+        catalog = str(Path(__file__).resolve().parent.parent / "tools" / "i18n")
+        if catalog not in sys.path:
+            sys.path.insert(0, catalog)
+        import ui_text
+        line = ui_text.translator()(key, **fields)
+    except Exception:  # noqa: BLE001 - a missing catalog keeps the line itself
+        line = fallback.format(**fields)
+    return " ".join(line.split())
 
 
 def _retire_wait_detail(reason):
@@ -3385,15 +3464,7 @@ def _retire_wait_detail(reason):
                else "tmux" if reason.startswith("pane-") and reason.endswith("-wait")
                else "work" if reason.startswith(("bound-registered-work", "registered-"))
                else "other")
-    try:
-        catalog = str(Path(__file__).resolve().parent.parent / "tools" / "i18n")
-        if catalog not in sys.path:
-            sys.path.insert(0, catalog)
-        import ui_text
-        line = ui_text.translator()("retire.wait." + key, reason=reason)
-    except Exception:  # noqa: BLE001 - a missing catalog keeps the result line itself
-        line = f"waiting on {reason}"
-    return " ".join(line.split())
+    return _retire_text("retire.wait." + key, "waiting on {reason}", reason=reason)
 
 
 def _finish_retire(store, duty, target, ident, reason, retired=False, handover=None,
@@ -3426,7 +3497,7 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
         elif pending:
             store.update(duty["id"], state="unknown" if reason.endswith("unknown") else "pending",
                          expected_phases={observation.get("phase", "waiting")},
-                         observation={**observation, "reason": reason})
+                         observation={**observation, "reason": reason}, skip_unchanged=True)
     if retired and duty:
         _mark_completed_retire_followup(
             store, store.get(duty["id"]) or duty,
