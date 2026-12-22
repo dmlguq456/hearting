@@ -1037,7 +1037,7 @@ def test_failure_kind(result: SuiteResult, test_id: str) -> str:
 
 LIVE_STATE_ROOT = Path(os.path.expanduser("~")) / ".local" / "state" / "hearting"
 _LIVE_SAMPLER_INTERVAL = 0.2
-_LIVE_SAMPLER_MAX_SAMPLES = 3000  # bounded: interval * cap is well past any --timeout in practice
+_LIVE_SAMPLER_MAX_SAMPLES = 6000  # bounded: interval * cap (1200 s) is well past any --timeout in practice
 
 # Per-suite live-state paths a sampler positively attributed to that suite's
 # own process-group lineage, keyed by suite relpath. Populated only with
