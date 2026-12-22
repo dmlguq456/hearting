@@ -128,14 +128,33 @@ def _resolve_attempt_cleanup(jobs: Path, attempt_id: str, *, apply: bool = False
 def reap_watcher_state(metadata: Mapping[str, str]) -> str:
     """A detached attempt's recorded post-exit watcher before its drain receipt: "" when the row
     records none or holds the receipt, else "live", "unverifiable" or "lost" (gone or a zombie)."""
+    return "" if _detached_group_drain_receipt(metadata) else _reap_watcher_process(metadata)
+
+
+def _reap_watcher_process(metadata: Mapping[str, str]) -> str:
+    """The recorded post-exit watcher itself, receipt or not; "" when the row records none."""
     if not (metadata.get("registered_worker") == "1" and metadata.get("launch_lifecycle") == "detached"
             and metadata.get("reap_watch") == "post-exit"
-            and str(metadata.get("reap_watch_pid", "")).isdecimal() and int(metadata["reap_watch_pid"]) > 0
-            and not _detached_group_drain_receipt(metadata)):
+            and str(metadata.get("reap_watch_pid", "")).isdecimal() and int(metadata["reap_watch_pid"]) > 0):
         return ""
     visibility, _start, state = process_observation(int(metadata["reap_watch_pid"]))
     return ("unverifiable" if visibility == "inaccessible"
             else "live" if visibility == "present" and state != "Z" else "lost")
+
+
+def unwatched_end_proven(metadata: Mapping[str, str]) -> bool:
+    """Whether the attempt's process is proven gone and nobody is left to close its row.
+
+    A detached attempt is closed by its post-exit watcher and a foreground one by its
+    wrapper; while either may still do it, the row is theirs. A reboot ended both, whatever
+    process holds the watcher's recorded PID now.
+    """
+    proof = attempt_process_quiescence(dict(metadata))
+    if proof.state != "quiescent":
+        return False
+    return proof.reason == "host-reboot" or (
+        metadata.get("launch_lifecycle") == "detached"
+        and _reap_watcher_process(metadata) in {"", "lost"})
 
 
 def resolve_residue_drain(jobs: Path, attempt_id: str, *, apply: bool = False) -> dict[str, object]:

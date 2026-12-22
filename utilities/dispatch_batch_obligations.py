@@ -899,14 +899,6 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
     script, child_env, binding = peer_obligations.service_script(
         "utilities/codex-managed-completion.py", service_current)
     jobs_paths = _jobs_paths(jobs)
-    # Open attempts without a batch sidecar still use this existing bounded
-    # lifecycle pass for observation and exact parent notice retention.
-    if jobs_paths:
-        try:
-            import dispatch_supervision
-            dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
-        except (OSError, ValueError, RuntimeError):
-            pass
     settlement_signatures = []
     # Discovery returns the canonical writer first, followed by compatibility
     # roots that are read-only under dispatch_state_roots(). Owner settlement
@@ -921,6 +913,16 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
             # Keep this root's sidecar scan and later independent roots reachable.
             settlement_signatures.append((str(jobs_path), "owner-settlement-unavailable"))
             continue
+    # Open attempts without a batch sidecar still use this existing bounded
+    # lifecycle pass for observation and exact parent notice retention. It runs after
+    # the settlement, so an execution just closed as dead gets its completion notice
+    # alone and not a stall notice as well.
+    if jobs_paths:
+        try:
+            import dispatch_supervision
+            dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
+        except (OSError, ValueError, RuntimeError):
+            pass
     if observer_snapshot is not None and settlement_signatures:
         observer_snapshot["signature"] = tuple(sorted(
             (*observer_snapshot.get("signature", ()), *settlement_signatures)))
@@ -2204,7 +2206,11 @@ def _owner_unsettled_dependency_paths(jobs: Path, status: str, metadata: dict, *
 
 
 def _pending_owner_settlements(jobs: Path, *, context=None):
-    """Return exact owner rows whose existing terminal path still owes work."""
+    """Return the owner rows, and the open depth-1 legs, whose terminal path still owes work.
+
+    The last item of each is whether the execution is still held: an owner by its supervisor
+    lease, a leg by a process not proven gone.
+    """
     try:
         from dispatch_registry_cache import registry_read_scope, registry_view
         view = registry_view(jobs, append_only=True)
@@ -2297,8 +2303,9 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                                resume_proven=-1, reselected=()):
     from dispatch_contract import (
         SUPERVISOR_LEASE_KIND, parse_registry_metadata, quiescence_record_scope,
-        supervisor_lease_is_held,
+        supervisor_lease_is_held, unwatched_end_proven,
     )
+    from dispatch_registry_cache import open_parent_leg
     from dispatch_terminal_commit import owner_completion_state
 
     import peer_obligations
@@ -2323,6 +2330,17 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                     jobs, candidate.completion_metadata()["attempt_id"])
             continue
         meta = candidate.completion_metadata()
+        if meta.get("attempt_id") and open_parent_leg(fields[1], meta):
+            # A leg holds no supervisor lease: it is held until its end is proven and
+            # nobody else is left to close it.
+            if context is not None:
+                context.remember_active_owner(jobs, candidate)
+            try:
+                held = not unwatched_end_proven(meta)
+            except (OSError, ValueError, RuntimeError):
+                held = True
+            pending.append((order, fields[1], raw, meta, held))
+            continue
         if (meta.get("worker_type") != "owner" or meta.get("launch_started") != "1"
                 or meta.get("supervisor_lease") != SUPERVISOR_LEASE_KIND
                 or not meta.get("supervisor_lease_file") or not meta.get("log_file")
@@ -2586,6 +2604,7 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
     from dispatch_contract import supervisor_lease_is_held
     from dispatch_completion_join import (
         ChildRow, materialize_after_terminal_close, settle_finished_attempt,
+        settle_unwatched_attempt,
     )
     lease_is_held = supervisor_lease_is_held
     if context is not None and not context.needs_scan(jobs, lease_is_held):
@@ -2642,7 +2661,9 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
                 elif context is not None:
                     context.forget_unsettled_owner(jobs, attempt_id)
             else:
-                result = settle_finished_attempt(
+                settle = (settle_finished_attempt if meta.get("worker_type") == "owner"
+                          else settle_unwatched_attempt)
+                result = settle(
                     jobs, ChildRow(order, status, raw.split("\t")[4],
                                    meta["attempt_id"], raw, meta))
                 if not isinstance(result, dict) or not result.get("closed"):
