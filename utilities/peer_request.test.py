@@ -661,29 +661,6 @@ class RevisionAndCancelTest(Fixture):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["to"]["session_id"], B[1])
 
-    def test_handed_cancel_whose_successor_read_fails_queues_the_notice_despite_the_ended_original(self):
-        # The `_notify_handed_cancel` call site: with the successor read confirmed
-        # absent and B ended the notice is skipped; the retry while the read
-        # fails queues it instead, and stamping the ref clears the earlier skip.
-        import peer_request_cmd as pc
-        self.hold = True
-        request_id, _ = self.new_request(title="t")
-        pr.cancel(request_id, reason="not needed")
-        me = {"harness": A[0], "session_id": A[1]}
-        with self._lifetime({B}):
-            pc._notify_handed_cancel(peer_steward, me, pr.load(request_id))
-        record = pr.load(request_id)
-        self.assertEqual(record["cancel"]["notice_skipped"], "no-receiver")
-        self.assertEqual(self._cancel_rows(request_id), [])
-        with self._lifetime({B}), self._patch_successor_unreadable_for_b():
-            pc._notify_handed_cancel(peer_steward, me, pr.load(request_id))
-        record = pr.load(request_id)
-        self.assertIsNotNone(record["cancel"]["notice_ref"])
-        self.assertNotIn("notice_skipped", record["cancel"])
-        rows = self._cancel_rows(request_id)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["to"]["session_id"], B[1])
-
     def test_cancel_is_the_requesters_alone_and_closed_requests_refuse(self):
         request_id, _ = self.new_request(title="t")
         rc, out = self.request(B, request_id, cancel=True)

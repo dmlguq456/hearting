@@ -1555,7 +1555,7 @@ reports its own obligation.
 file to inspect) targets only a registered dispatch-depth-1 owner attempt (else
 `correction-target-not-owner`). A route id or route file in its place names that
 route's newest registered owner; with none, `correct` uses this session's open route. Any session can send it; `correction_source_session`
-records the sender without checking it. The runtime supervisor delivers it; only
+records the sender without checking it. Only a route handed on with `request --route` takes it from its current holder alone (§5.14). The runtime supervisor delivers it; only
 restoring an unavailable consumer requires the route's effective parent (below).
 The exact attempt binds one durable input receipt; repeating
 a request ID returns that receipt. Every registered dispatch-depth-1 owner —
@@ -3039,10 +3039,10 @@ The default remains off; Codex keeps native queue delivery.
 | Who talks with the user? | any dispatch depth 0 session: main, peer or steward (elsewhere also "supervisor"). |
 | Who runs the route? | its dispatch depth 1 `owner`, which coordinates dispatch depth 2 stages. |
 | Who keeps the owner alive and carries its input and results? | the runtime supervisor, a process rather than a session (§5.10a, §5.12). |
-| Who receives the result now? | the single `effective_parent`: the registered parent, or the last confirmed same-seat successor after a handover, or the session a `request --route` handed that resting route to (its next turns register there). |
+| Who receives the result now? | the single `effective_parent`: the registered parent, or the last confirmed same-seat successor after a handover, or the session a `request --route` handed that route to (its next turns register there). |
 | Who only observes? | a `watch` holder (Fleet ⚑ shows the steward relation); observation settles no stage result (S3). |
 | Who approves? | the person; the session that received the answer writes the release/approval record (S5). |
-| Who may perform parent-only route actions? | `route_authority.owns`: only the current `effective_parent` (the registered parent before handover); sending `correct` is not parent-only (§5.10a). |
+| Who may perform parent-only route actions? | `route_authority.owns`: only the current `effective_parent` (the registered parent before handover); sending `correct` is not parent-only unless the route was handed on (§5.10a). |
 
 Six invariants govern the role:
 
@@ -3977,16 +3977,25 @@ findable — there is no separate handover state or flag. Its answer is
 Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
 `PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
-the sender holds to that session: their completions, attention notices and
-`start`/`correct`/`close` move to the receiver, the sender keeps its questions, requests,
-steward flag and every other route, and the runtime appends each handed route's recorded
-facts to the body. A route is handed over after a round has ended and its result was read:
-only a one-step route its holder could `correct` now moves (closed on a PASS, nothing
-running, waiting to start or still being delivered), and only to a session proven live on the
-same harness that has not held it. A running route that meets the other requirements returns
-`delivery=reserved`. The handover runs after the round ends on PASS and the old session
-acknowledges the settled result. Use `request <rq-id> --cancel` to withdraw the reservation.
-Refusals end with `hint=` when there is advice to show. When the route moved but the request
+the sender holds to that session: their completions, attention notices, the answer the route
+itself waits for (a blocked owner, a human gate) and `start`/`correct`/`close` move to the
+receiver, the sender keeps its own questions, requests, steward flag and every other route,
+and the runtime appends each handed route's recorded facts to the body. A route of any shape
+moves at once and whole, its owner and its frame legs together, whether a step is running,
+the owner rests between steps, or it passed, failed or was blocked; running work is not
+interrupted, stage workers stay with their owner, and a replacement of the owner reports to
+the receiver. From then on anyone else's `start`, `correct` or `close` changes nothing and names
+the holder, whatever became of the owner; what the runtime starts later on its own (a usage-limit
+resume, a lost owner's continuation) starts and reports as the holder at that time, and the end
+of the session that handed it on no longer closes it. It moves only to a session proven live on the same harness that has not held
+it. Completions that arrive together (one parent cycle, a frame pair) do so per session:
+each session receives together what it holds of them now, and waits only for that. A
+completion the sender already received is not delivered to the receiver again: the sender still
+settles it from its own native record, and an item its Codex queue holds unread moves to the
+receiver's. A route that was
+stopped, closed without its proof, closed automatically or cannot be read stays where it is.
+With several routes, either all move or none does, and each one that cannot prints its own
+refusal line. Refusals end with `hint=` when there is advice to show. When the route moved but the request
 could not be sent, the line ends
 `note=undelivered` (send the text again with a plain `request`) or `note=queued ref=<ref>`
 (the request is still on its way).

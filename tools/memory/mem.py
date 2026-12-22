@@ -85,10 +85,12 @@ from mem_base import (  # noqa: F401
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
-    _emit_reattribute_result, _ENTITY_PATTERNS, _env_int, _event_cwd, _exchange_clean_reason,
+    _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
+    _event_cwd, _exchange_clean_reason,
     _exchange_main_session, _exchange_mode, _exchange_num, _exchange_read_due,
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
-    _extract_entities, _first_line, _fts_available, _git_rc, _git_run, _github_repository,
+    _extract_entities, _first_line, _folder_label, _folder_label_above, _fts_available, _git_rc,
+    _git_run, _github_repository,
     _graveyard_prepare, _has_cjk, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
     _KO_PARTICLES, _lineage_access_times, _logical_project_namespace, _merge_entities,
     _meta_to_params, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
@@ -100,10 +102,12 @@ from mem_base import (  # noqa: F401
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
     _repository_operation_is_ancestor, _repository_prior_state,
     _repository_reapply_descends_undo, _repository_rekey_batches, _REPOSITORY_REKEY_EVIDENCE,
-    _REPOSITORY_REKEY_FORMAT, _repository_rekey_ids_digest, _repository_rekey_manifest_id,
+    _REPOSITORY_REKEY_FORMAT, _rekey_evidence_holds, _repository_rekey_ids_digest,
+    _repository_rekey_manifest_id,
     _repository_rekey_metadata, _repository_rekey_objects, _repository_rekey_reason,
     _repository_rekey_status, _repository_rename_evidence, _repository_rename_evidence_status,
-    _repository_state_is_rekey, _repository_undo_refusal, _resolved_blocked_map, _row_to_meta,
+    _repository_settled_state, _repository_state_is_rekey, _repository_undo_refusal,
+    _resolved_blocked_map, _row_to_meta,
     _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
@@ -121,7 +125,8 @@ from mem_base import (  # noqa: F401
     CAPSULE_LIST_FIELDS, DELIVERY_STATES, DOCTOR_DURABLE_SOFT_CEILING,
     DOCTOR_WORKING_BLOAT_CEILING, enc_cwd, EXCHANGE_MAX_RUNS, EXCHANGE_NOTICE_REPEAT_SECONDS,
     EXCHANGE_READ_INTERVAL_SECONDS, EXCHANGE_RECEIVE_RETRY_SECONDS, EXCHANGE_RUN_LOCK,
-    EXCHANGE_SCHEDULE_LOCK, EXCHANGE_SPAWN_GRACE_SECONDS, EXCHANGE_STALE_DAYS,
+    EXCHANGE_SCHEDULE_LOCK, EXCHANGE_SCOPE_START_SECONDS, EXCHANGE_SPAWN_GRACE_SECONDS,
+    EXCHANGE_STALE_DAYS,
     EXCHANGE_STATE_FILE,
     EXCHANGE_WINDOW_SECONDS, find_by_source, FM_ORDER, INJECT_DEFAULT_CLEANUP_LINES,
     INJECT_DEFAULT_MAX_BULLETS, INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_MAX_DURABLE,
@@ -591,8 +596,8 @@ def _bounded_project_key(cwd, deadline):
 def project_key(cwd=None, seed=False):
     """Return a stable project key for cwd without raising.
 
-    Prefer normalized origin, canonical common root, a local repository marker,
-    and finally the legacy encoded-cwd fallback.
+    Prefer normalized origin, the label on the canonical common root, outside
+    git the closest label at or above cwd, and finally the encoded path.
     """
     cwd = Path(cwd) if cwd else Path.cwd()
     # ① remote
@@ -600,32 +605,27 @@ def project_key(cwd=None, seed=False):
     nk = _norm_remote(remote) if remote else ""
     if nk:
         return "git:" + nk
-    # ② git-common-dir → canonical root (worktree → main)
-    common = _git_out(["rev-parse", "--git-common-dir"], cwd)
-    root = None
-    if common:
-        cp = Path(common)
-        if not cp.is_absolute():
-            cp = (cwd / cp).resolve()
-        # common dir == '<root>/.git' → parent is root; else (bare/custom) use cwd
-        root = cp.parent if cp.name == ".git" else cwd
-    # ③ marker on root (no-remote git case)
+    # ② label on the repository root (no-remote git case)
+    root = _git_root(cwd)
     if root is not None:
-        marker = root / ".claude-project-id"
-        if marker.exists():
-            try:
-                val = marker.read_text(encoding="utf-8").strip()
-                if val:
-                    return "id:" + val
-            except Exception:
-                pass
-        if seed:
-            val = _seed_marker(marker)
-            if val:
-                return "id:" + val
-        return "root:" + enc_cwd(root)
-    # Legacy non-git fallback: bare encoded cwd with no prefix.
-    return enc_cwd(cwd)
+        val = _folder_label(root) or (seed and _seed_marker(root / ".claude-project-id"))
+        return "id:" + val if val else "root:" + enc_cwd(root)
+    # ③ outside git: a label a person put on this folder or one above it; never
+    # seeded here. Without one, the bare encoded cwd with no prefix.
+    val = _folder_label_above(cwd)
+    return "id:" + val if val else enc_cwd(cwd)
+
+
+def _git_root(cwd):
+    """The canonical repository root of ``cwd`` (worktree → main), or None outside git."""
+    common = _git_out(["rev-parse", "--git-common-dir"], cwd)
+    if not common:
+        return None
+    cp = Path(common)
+    if not cp.is_absolute():
+        cp = (cwd / cp).resolve()
+    # common dir == '<root>/.git' → parent is root; else (bare/custom) use cwd
+    return cp.parent if cp.name == ".git" else cwd
 
 
 def _canonical_cwd_key(raw, cache=None):
@@ -1062,7 +1062,8 @@ def get_con():
 def _capture_v2_operation(con, kind, *, post_ids=(), tombstones=None,
                           edges=None, target_ops=None, reason=None,
                           prior_states=None, project_namespace=None,
-                          source_namespace=None, lineage_access=None):
+                          source_namespace=None, lineage_access=None,
+                          logical_project=None):
     """Capture one semantic command in the caller's open transaction.
 
     Semantic rows/derived mirrors must already hold their final state. The
@@ -1116,6 +1117,7 @@ def _capture_v2_operation(con, kind, *, post_ids=(), tombstones=None,
         )
     namespace = next(iter(namespaces))
     logical_namespace, identities = _logical_project_namespace(con, source_namespace or namespace)
+    logical_namespace = logical_project or logical_namespace
     frontier_projects = sync_v2.project_aliases(con, source_namespace or namespace)
     placeholders = ','.join('?' for _ in frontier_projects)
     frontiers = []
@@ -6053,8 +6055,13 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
             {"state": "refused", "reason": "provide-one-record-or-migration-id"},
             json_output)
     if undo_migration:
-        return _emit_reattribute_result(
-            _undo_repository_rekey(undo_migration), json_output)
+        backup, done = None, True
+        for migration_id in ([undo_migration] if isinstance(undo_migration, str) else undo_migration):
+            result = _undo_repository_rekey(migration_id, backup)
+            if result["state"] == "undone":
+                backup = result["backup"]
+            done = _emit_reattribute_result(result, json_output) and done
+        return done
     con = get_con()
     try:
         row = con.execute("SELECT scope,type,cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
@@ -6203,8 +6210,87 @@ def _repository_find_backup(digest_value):
     return {"path": None, "sha256": digest_value, "integrity": "not-found"}
 
 
-def _rekey_project(old, current, evidence, *, return_result=False, automatic=False):
-    """Preserve a renamed project's records in one bounded v2 transaction."""
+def _folder_move_sources(con, current, label, asked):
+    """``({old name: record count}, {asked name: why not}, [overlapping names])``.
+
+    Every stored path name is computed again here, so a subfolder that now
+    answers to the label is included. A name that also fits a folder of another
+    project may hold that project's records, so it moves only when ``asked``.
+    ``asked`` also adds names whose folder is not on this device; one that is
+    only another project here stays where it is.
+    """
+    counts = dict(con.execute(
+        "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
+        "GROUP BY cwd_origin").fetchall())
+    if current.startswith("git:"):
+        old = "id:" + label
+        return ({old: counts[old]} if old in counts else {},
+                {name: "folder-has-a-git-address" for name in asked}, [])
+    moves, refused, overlaps = {}, {}, []
+    for name in sorted({*counts, *asked}):
+        if name.startswith(("git:", "id:")) or name == "global":
+            if name in asked:
+                refused[name] = "not-a-path-name"
+            continue
+        path = name.removeprefix("root:")
+        folders = ([Path(path)] if path.startswith("/") and Path(path).is_dir()
+                   else list(_enc_cwd_folders(path)))
+        projects = {project_key(folder) for folder in folders}
+        if name in asked and name not in counts:
+            refused[name] = "no-records"
+        elif projects == {current} or (name in asked and (current in projects or not projects)):
+            moves[name] = counts[name]
+        elif name in asked:
+            refused[name] = "another-project-on-this-device"
+        elif current in projects:
+            overlaps.append({"from": name, "record_count": counts[name],
+                             "folders": [str(folder) for folder in folders]})
+    return moves, refused, overlaps
+
+
+def move_folder_memories(asked=(), *, apply=False, json_output=False):
+    """Show, or with ``apply`` move, the records this folder's label should hold.
+
+    Old names are its path names (and those of its subfolders), or the label
+    itself once the folder has a git address.
+    """
+    cwd = Path.cwd()
+    current = project_key(cwd)
+    root = None if current.startswith("id:") else _git_root(cwd)
+    label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    evidence = "folder-label:" + label
+    result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
+    if not _rekey_evidence_holds("id:" + label, "", evidence):
+        result["reason"] = "no-one-line-folder-label"
+        return _emit_folder_move(result, json_output)
+    con = get_con()
+    try:
+        moves, refused, overlaps = _folder_move_sources(con, current, label, set(asked))
+    finally:
+        con.close()
+    if refused:
+        result.update(reason="names-not-movable", refused=refused)
+        return _emit_folder_move(result, json_output)
+    result["overlaps"] = overlaps
+    backup = None
+    for old, count in moves.items():
+        item = {"state": "planned", "from": old, "record_count": count}
+        if apply:
+            item = _rekey_project(old, current, evidence, return_result=True, backup=backup)
+            backup = item.get("backup") or backup
+        result["migrations"].append(
+            {key: item[key] for key in ("state", "reason", "from", "record_count", "migration_id", "backup")
+             if key in item})
+    states = {item["state"] for item in result["migrations"]}
+    result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
+    return _emit_folder_move(result, json_output)
+
+
+def _rekey_project(old, current, evidence, *, return_result=False, automatic=False, backup=None):
+    """Preserve a renamed project's records in one bounded v2 transaction.
+
+    ``backup`` reuses the copy an earlier move of the same command took.
+    """
     con = get_con()
     try:
         if automatic and _repository_auto_rekey_suppressed(con, old, current, evidence):
@@ -6219,7 +6305,7 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
                       "operation_ids": []}
             return result if return_result else 0
         try:
-            backup = _repository_rekey_backup(con)
+            backup = backup or _repository_rekey_backup(con)
         except (OSError, sqlite3.Error, sync_v2.SyncError):
             result = {"state": "deferred", "reason": "backup-failed",
                       "from": old, "to": current, "evidence": evidence,
@@ -6237,10 +6323,14 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
             return result if return_result else 0
         if any(row[1] == "profile" for row in rows):
             raise sync_v2.SyncInvariantError("repository rekey cannot move profiles")
-        frontiers = {}
+        frontiers, head_states = {}, {}
         for rid in ids:
-            heads = con.execute("SELECT project_key,op_id FROM sync_frontier WHERE record_id=?", (rid,)).fetchall()
-            if len(heads) != 1 or any(key != old for key, _ in heads) \
+            heads = con.execute("SELECT project_key,op_id FROM sync_frontier WHERE record_id=? ORDER BY op_id",
+                                (rid,)).fetchall()
+            # Equal heads (the same change made on two devices) are settled too.
+            if not heads or any(key != old for key, _ in heads) \
+                    or (len(heads) > 1 and _repository_settled_state(
+                        con, rid, [head for _, head in heads], head_states) is None) \
                     or con.execute("SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL", (rid,)).fetchone():
                 # Let ordinary sync reconcile or expose these variants first.
                 # A rename must never prevent the sync needed to settle them.
@@ -6250,7 +6340,7 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
                           "record_count": 0, "record_ids": [], "operation_ids": [],
                           "backup": backup}
                 return result if return_result else 0
-            frontiers[rid] = [heads[0][1]]
+            frontiers[rid] = [head for _, head in heads]
         prior = {rid: _record_state(con, rid) for rid in ids}
         batches = _repository_rekey_batches(ids, prior, frontiers)
         manifest_records = [(rid, frontiers[rid]) for rid in ids]
@@ -6278,7 +6368,8 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
                   "record_count": len(ids), "record_ids": ids,
                   "record_ids_digest": _repository_rekey_ids_digest(ids),
                   "operation_ids": operation_ids, "backup": backup}
-        sys.stderr.write(f"[rekey] {len(ids)} records {old}→{current}; backup={backup['path']}\n")
+        sys.stderr.write(f"[rekey] {len(ids)} records {old}→{current}; migration={migration_id}; "
+                         f"backup={backup['path']}\n")
         return result if return_result else len(ids)
     finally:
         con.close()
@@ -6332,7 +6423,7 @@ def _follow_repository_rename(current_project=None, *, detailed=False):
                if item.get("state") == "applied")
 
 
-def _undo_repository_rekey(migration_id):
+def _undo_repository_rekey(migration_id, backup=None):
     if not isinstance(migration_id, str) or not re.fullmatch(r"[0-9a-f]{64}", migration_id):
         return _repository_undo_refusal(str(migration_id or ""), "invalid-migration-id")
     con = get_con()
@@ -6352,7 +6443,7 @@ def _undo_repository_rekey(migration_id):
             return _repository_undo_refusal(
                 migration_id, "incomplete-or-invalid-undo", apply_group)
         try:
-            backup = _repository_rekey_backup(con)
+            backup = backup or _repository_rekey_backup(con)
         except (OSError, sqlite3.Error, sync_v2.SyncError):
             return _repository_undo_refusal(migration_id, "backup-failed", apply_group)
         con.execute("BEGIN IMMEDIATE")
@@ -6372,9 +6463,9 @@ def _undo_repository_rekey(migration_id):
             return _repository_undo_refusal(
                 migration_id, "incomplete-or-invalid-undo", apply_group)
         if any((row := con.execute(
-                "SELECT result FROM sync_applied WHERE op_id=?", (batch["op_id"],)
+                "SELECT result FROM sync_applied WHERE op_id=?", (op_id,)
         ).fetchone()) is None or row[0] not in ("local", "folded")
-                for batch in apply_group["batches"]):
+                for batch in apply_group["batches"] for op_id in batch["op_ids"]):
             con.rollback()
             return _repository_undo_refusal(migration_id, "migration-changed", None)
         for batch in apply_group["batches"]:
@@ -6391,14 +6482,13 @@ def _undo_repository_rekey(migration_id):
                     "SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL",
                     (rid,),
                 ).fetchone()
-                if (heads != [(apply_group["current"], batch["op_id"])]
+                if (heads != [(apply_group["current"], op_id) for op_id in batch["op_ids"]]
                         or conflict or live != expected):
                     con.rollback()
                     return _repository_undo_refusal(
                         migration_id, "affected-record-changed", apply_group)
         inverse_operation_ids = []
         for index, batch in enumerate(apply_group["batches"]):
-            target = batch["op_id"]
             con.executemany(
                 "UPDATE records SET cwd_origin=? WHERE id=?",
                 ((apply_group["old"], rid) for rid in batch["record_ids"]))
@@ -6407,13 +6497,14 @@ def _undo_repository_rekey(migration_id):
                         "current": apply_group["current"],
                         "evidence": apply_group["evidence"],
                         "batch_index": index, "batch_count": len(apply_group["batches"]),
-                        "apply_op_ids": [target],
+                        "apply_op_ids": batch["op_ids"],
                         "backup_sha256": backup["sha256"]}
             _capture_v2_operation(
                 con, "rekey", post_ids=batch["record_ids"],
                 prior_states=batch["post_states"],
                 project_namespace=apply_group["old"],
                 source_namespace=apply_group["current"],
+                logical_project=apply_group["project_key"],
                 reason=_repository_rekey_reason(metadata),
                 lineage_access={rid: batch["post_states"][rid].get("last_accessed")
                                 for rid in batch["record_ids"]})
@@ -7706,10 +7797,11 @@ def log(limit=20, action=None, tier=None, actor=None, json_output=False):
 def recovery_records():
     """Print the reserved Herdr recovery records as JSON (``mem recovery-records``).
 
-    The one reader of this type: routine recall never shows it. Read only; the
-    caller (tools/install/herdr_recovery.py) validates each body against its own
+    The one reader of this type: routine recall never shows it. No record is changed;
+    the caller (tools/install/herdr_recovery.py) validates each body against its own
     allowlisted schema. ``last_sync_applied_at`` is this store's newest folded
-    operation, so a record that just arrived is not read as freshly captured."""
+    operation, so a record that just arrived is not read as freshly captured.
+    A record of this store still waiting for the remote asks for the read trigger."""
     rows, applied, exchange, remote = [], None, {}, None
     if DB.exists():
         con = get_con()
@@ -7734,6 +7826,8 @@ def recovery_records():
                      "exchange": exchange.get(r[0])} for r in rows],
         "remote_enabled": remote,
         "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
+    if any((state or {}).get("outbox_state") not in (None, "confirmed") for state in exchange.values()):
+        _exchange_read_trigger()
 
 
 def _recovery_exchange_state(con, record_id):
@@ -9544,6 +9638,26 @@ def _exchange_note_receive():
         pass
 
 
+def _exchange_spawn_in_scope(command, env):
+    """Start the worker in a systemd scope of its own; False without a user manager.
+
+    When a oneshot unit's main process ends, systemd stops everything left in the
+    unit's control group, and a new session does not leave that group. The shell
+    returns once the worker runs in the scope, so the unit may end right after.
+    """
+    try:
+        return subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+             "--description=Hearting memory exchange", "--",
+             "sh", "-c", '"$@" &', "sh", *command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            cwd=str(STORE), env=env, timeout=EXCHANGE_SCOPE_START_SECONDS,
+        ).returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def _exchange_spawn(window):
     """Start the detached worker; never wait for it, never raise."""
     if _exchange_mode() == "inline":
@@ -9552,9 +9666,13 @@ def _exchange_spawn(window):
     try:
         env = dict(os.environ)
         env["MEM_EXCHANGE_WORKER"] = "1"
+        command = [sys.executable, str(Path(__file__).resolve()),
+                   "_exchange-worker", "--window", repr(float(window))]
+        # Only a caller that a scheduler may run asks for this (herdr_recovery).
+        if env.get("MEM_EXCHANGE_SCOPE") == "1" and _exchange_spawn_in_scope(command, env):
+            return
         end_with_test(subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()),
-             "_exchange-worker", "--window", repr(float(window))],
+            command,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, close_fds=True,
             start_new_session=True, cwd=str(STORE), env=env,
@@ -9596,7 +9714,8 @@ def _schedule_exchange(kind):
             if not _exchange_read_due(state, now):
                 return
             state["last_receive_attempt"] = now
-        if caller_project is not None:
+        # Only a GitHub address can have been renamed (_follow_repository_rename).
+        if caller_project is not None and caller_project.startswith("git:github.com/"):
             generation = int(_exchange_num(state, "repair_gen")) + 1
             state["repair_gen"] = generation
             intents[caller_project] = generation
@@ -11930,9 +12049,16 @@ def _cli_main():
     gr.add_argument("id")
     gr.add_argument("--to", choices=["durable"], default="durable")
 
-    ra = sub.add_parser("reattribute", help="Reattribute a record or undo one repository migration")
+    ra = sub.add_parser("reattribute", help="Reattribute a record, move a folder's memories to its "
+                                            ".claude-project-id name, or undo such moves")
     ra.add_argument("id", nargs="?")
-    ra.add_argument("--undo", dest="undo_migration", metavar="MIGRATION_ID")
+    ra.add_argument("--undo", dest="undo_migration", metavar="MIGRATION_ID", nargs="+")
+    ra.add_argument("--folder", action="store_true",
+                    help="list the memories the current folder's label should hold (read-only without --apply)")
+    ra.add_argument("--from", dest="from_names", metavar="NAME", action="append", default=[],
+                    help="with --folder: also this old path name, whose folder is not on this device "
+                         "(see `orphans`) or which the list shows as an overlap")
+    ra.add_argument("--apply", action="store_true", help="with --folder: move them")
     ra.add_argument("--json", dest="json_output", action="store_true")
 
     sub.add_parser("curate-snapshot",
@@ -12034,15 +12160,22 @@ def _cli_main():
                     help="Execute the squash and gc, or the consumed-record drain "
                          "(default: dry-run report)")
 
-    args = ap.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ["reattribute"]:  # a stored path name starts with '-', which argparse takes for an option
+        for at in range(len(argv) - 2, 0, -1):
+            if argv[at] == "--from":
+                argv[at:at + 2] = ["--from=" + argv[at + 1]]
+    args = ap.parse_args(argv)
 
     # A failed background exchange is reported once, by the next command a
     # person or agent runs. Hook-driven reads (candidates, inject, recall-gate)
     # and the runtime's worker-start read (bootstrap-context) stay silent:
-    # nobody sees their stderr, so they must not use the notice up.
+    # nobody sees their stderr, so they must not use the notice up. The same
+    # holds for every command the recovery tool runs (MEM_EXCHANGE_SCOPE).
     no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
-    if not no_touch_read and args.cmd not in (
-            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates"):
+    if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
+            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
+            "recovery-records"):
         _exchange_consume_notice()
     probe_deadline = None
     if args.cmd == "candidates":
@@ -12190,10 +12323,14 @@ def _cli_main():
     elif args.cmd == "graduate":
         sys.exit(0 if graduate(args.id, to=args.to) else 1)
     elif args.cmd == "reattribute":
-        if bool(args.id) == bool(args.undo_migration):
-            print("[reattribute] provide exactly one record ID or --undo MIGRATION_ID",
+        if [bool(args.id), bool(args.undo_migration), args.folder].count(True) != 1 \
+                or (not args.folder and (args.from_names or args.apply)):
+            print("[reattribute] provide exactly one record ID, --undo MIGRATION_ID or --folder",
                   file=sys.stderr)
             sys.exit(2)
+        if args.folder:
+            sys.exit(0 if move_folder_memories(args.from_names, apply=args.apply,
+                                               json_output=args.json_output) else 1)
         sys.exit(0 if reattribute(args.id, undo_migration=args.undo_migration,
                                   json_output=args.json_output) else 1)
     elif args.cmd == "tidy-apply":

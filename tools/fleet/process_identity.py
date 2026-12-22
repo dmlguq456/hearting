@@ -91,8 +91,11 @@ def resolve_session_claims(claims, successors=None, *, current_source=None):
     return sid, evidence
 
 
-def pane_process_claims(sessions, panes, bindings, *, complete=True):
-    """Consume the existing foreground pane observation; never issue another probe."""
+def pane_process_claims(sessions, panes, bindings, *, complete=True, unsupported=None):
+    """Consume the existing foreground pane observation; never issue another probe.
+
+    ``unsupported`` names a server version that has no observation to read. Its panes stay
+    ``unobserved``, and the claim says that no later read will tell more."""
     from .collectors import procscan
     out = {}
     for s in sessions:
@@ -105,7 +108,8 @@ def pane_process_claims(sessions, panes, bindings, *, complete=True):
                           and p.get("cwd") and s.cwd
                           and os.path.realpath(p["cwd"]) == os.path.realpath(s.cwd)]
             if not complete and (candidates or panes is None and s.herdr_attached is True):
-                out[s.pid] = {"verdict": "unobserved", "proc_start": s.proc_start}
+                out[s.pid] = {"verdict": "unobserved", "proc_start": s.proc_start,
+                              **({"unsupported": unsupported} if unsupported else {})}
             continue
         pane_id = next(iter(pane_ids))
         values = set()

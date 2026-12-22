@@ -139,10 +139,12 @@ def _protocol22_subscription_valid(subscription):
 
 class _HerdrApiFixture:
     def __init__(self, path, *, panes=None, protocol=22, interleave=None,
-                 repeat_interleave=False):
+                 repeat_interleave=False, version=None, only=None):
         self.path = str(path)
         self.panes = list(panes or [{"pane_id": "w1:p9", "agent": "codex"}])
         self.protocol = protocol
+        self.version = version   # None: the server never answers ``ping``
+        self.only = only         # the only methods this server knows; None: all of them
         self.interleave = interleave
         self.repeat_interleave = repeat_interleave
         self.methods = []
@@ -162,6 +164,20 @@ class _HerdrApiFixture:
             method = request.get("method")
             with self.lock:
                 self.methods.append(method)
+            if self.only is not None and method not in self.only:
+                # Older servers answer an unknown method without the request id.
+                client.feed((json.dumps({"id": "", "error": {
+                    "code": "invalid_request", "message": "unknown variant"}}) + "\n").encode())
+                return
+            if method == "ping" and self.version:
+                client.feed((json.dumps({"id": request["id"], "result": {
+                    "type": "pong", "version": self.version,
+                    "protocol": self.protocol}}) + "\n").encode())
+                return
+            if method == "pane.list":
+                client.feed((json.dumps({"id": request["id"], "result": {
+                    "type": "pane_list", "panes": self.panes}}) + "\n").encode())
+                return
             if method == "events.subscribe":
                 params = request.get("params")
                 subscriptions = (params.get("subscriptions")
@@ -544,6 +560,40 @@ class ObservationTransportTest(unittest.TestCase):
         _server, transport = self.start(protocol=21)
         self.assertIsNone(transport.observe())
         self.assertFalse(transport._state.complete)
+
+    def test_a_server_of_another_protocol_is_named_unsupported_not_unknown(self):
+        for version, protocol, only in (
+                ("0.8.2", 20, None), ("0.6.6", 12, {"ping", "pane.list"})):
+            with self.subTest(version):
+                server, transport = self.start(protocol=protocol, version=version, only=only)
+                self.assertIsNone(transport.observe())
+                self.assertEqual(transport.unsupported, f"Herdr {version} (API protocol {protocol})")
+                self.assertIn(transport.unsupported, transport.last_failure)
+                # One round settles it: the same server is not asked the same thing twice.
+                self.assertEqual(server.methods.count("events.subscribe"), 1)
+                panes = observation.server_panes(self.socket_path, connector=server.connect)
+                self.assertEqual([pane["pane_id"] for pane in panes], ["w1:p9"])
+
+    def test_a_failed_read_of_the_readable_protocol_is_never_unsupported(self):
+        server, transport = self.start(version="0.9.5", only={"ping", "events.subscribe"})
+        self.assertIsNone(transport.observe())
+        self.assertIsNone(transport.unsupported)
+        server.only = None
+        self.assertIsNotNone(transport.observe())
+        self.assertNotIn("ping", server.methods[-3:])
+
+    def test_a_server_that_does_not_say_its_version_stays_unknown(self):
+        _server, transport = self.start(protocol=20)
+        self.assertIsNone(transport.observe())
+        self.assertIsNone(transport.unsupported)
+
+    def test_an_upgraded_server_is_observed_again(self):
+        server, transport = self.start(protocol=20, version="0.8.2")
+        self.assertIsNone(transport.observe())
+        self.assertTrue(transport.unsupported)
+        server.protocol, server.version = 22, "0.9.5"
+        self.assertIsNotNone(transport.observe())
+        self.assertIsNone(transport.unsupported)
 
     def test_missing_socket_is_a_bounded_unknown_observation(self):
         transport = observation.ObservationTransport("isolated", None, timeout=0.05)

@@ -1141,14 +1141,18 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                             watched.discard(route_key)
                         for wait in waits:
                             if meta is None:
-                                meta = row.completion_metadata()
-                            parent_sid = meta.get("parent_sid")
-                            parent_harness = meta.get("parent_harness")
+                                meta = asked = row.completion_metadata()
+                                if meta.get("dispatch_depth") == "2":
+                                    # A stage's row has no session of its own: whoever holds its owner is asked.
+                                    owner_row, _error = view.completion_attempt(meta.get("parent_attempt_id"))
+                                    asked = owner_row.completion_metadata() if owner_row else meta
+                            parent_sid = asked.get("parent_sid")
+                            parent_harness = asked.get("parent_harness")
                             lineage_read = effective_parent is not None
                             if lineage_read:
                                 try:
-                                    parent_sid = effective_parent(meta, path, read_context=read_context)
-                                    parent_harness = effective_parent_harness(meta, path,
+                                    parent_sid = effective_parent(asked, path, read_context=read_context)
+                                    parent_harness = effective_parent_harness(asked, path,
                                                                               read_context=read_context)
                                 except Exception:
                                     lineage_read = False
@@ -1166,7 +1170,7 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
                                  "gate_id": wait["gate_id"], "since": since,
                                  "owner": {"harness": parent_harness or None,
                                            "session_id": parent_sid or None},
-                                 "registered_owner": _registered_owner(meta, parent_harness, parent_sid),
+                                 "registered_owner": _registered_owner(asked, parent_harness, parent_sid),
                                  "cwd": route_record.get("cwd"),
                                  **({} if lineage_read else {"owner_state": "unknown"}),
                                  "attribution": "lineage" if parent_sid and parent_harness else "unattributed"})

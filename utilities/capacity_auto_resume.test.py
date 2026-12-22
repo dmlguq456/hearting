@@ -586,7 +586,7 @@ class RunTest(unittest.TestCase):
                     clock[0] += seconds
                 with mock.patch.object(Q, "attempt_model", return_value="gpt-x"), \
                      mock.patch.object(Q, "usage_states", return_value={"codex": "ok" if ok else "limited(later)"}), \
-                     mock.patch.object(C, "_notify", side_effect=lambda rec, rcp, capped=False: notices.append((rec, capped))):
+                     mock.patch.object(C, "_notify", side_effect=lambda rec, rcp, capped=False, env=None: notices.append((rec, capped))):
                     C.run(path, sleep=sleep, now=lambda: clock[0], cleared=C._cleared,
                           call=lambda argv, **kw: starts.append(clock[0]) or done)
                 self.assertEqual(len(starts), 1)
