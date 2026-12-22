@@ -14,9 +14,12 @@ import json
 import os
 import secrets
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import process_row
 
 
 def _starttime(pid: int) -> str:
@@ -34,11 +37,20 @@ def _ns_inode(name: str) -> int | None:
 
 def capture_local_identity() -> dict[str, Any]:
     """Capture self twice; incomplete coordinates are never a local boundary."""
-    def sample() -> dict[str, Any]:
-        pid = os.getpid()
+    def coordinates(pid: int) -> tuple[str, int, list[str], list[str]]:
+        if sys.platform == "darwin":  # one process table: a process has its one number there
+            found = process_row.row(pid)
+            if found is None:
+                raise ValueError("own process unread")
+            return (found["start"], process_row.MACOS_PID_NAMESPACE_NUMBER, [str(pid)], [str(found["pgid"])])
         status = Path("/proc/self/status").read_text(encoding="utf-8")
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-        nspid, nspgid = fields["NSpid"].split(), fields["NSpgid"].split()
+        return (_starttime(pid), os.stat("/proc/self/ns/pid").st_ino,
+                fields["NSpid"].split(), fields["NSpgid"].split())
+
+    def sample() -> dict[str, Any]:
+        pid = os.getpid()
+        starttime, namespace, nspid, nspgid = coordinates(pid)
         if (not nspid or not nspgid or
                 not all(x.isdecimal() for x in nspid + nspgid) or
                 int(nspid[-1]) != pid or int(nspgid[-1]) != os.getpgrp()):
@@ -48,8 +60,8 @@ def capture_local_identity() -> dict[str, Any]:
         if not boot:
             raise ValueError("missing boot id")
         host = boot_identity()
-        return {"pid": pid, "starttime": _starttime(pid), "boot_id": boot,
-                "pid_namespace": os.stat("/proc/self/ns/pid").st_ino,
+        return {"pid": pid, "starttime": starttime, "boot_id": boot,
+                "pid_namespace": namespace,
                 "NSpid": nspid, "NSpgid": nspgid,
                 **({'boot_host': host['boot_host']} if host.get('boot_id') == boot else {})}
     try:
@@ -62,6 +74,8 @@ def capture_local_identity() -> dict[str, Any]:
 
 
 def _pid1_name() -> str | None:
+    if sys.platform == "darwin":
+        return "launchd"
     try:
         raw = Path("/proc/1/stat").read_text(encoding="utf-8")
         return raw[raw.find("(") + 1 : raw.rfind(")")]
@@ -171,6 +185,8 @@ def retained_witness_is_held(handle: WitnessHandle) -> bool:
         st = os.fstat(handle.fd)
         if (st.st_dev, st.st_ino) != (handle.device, handle.inode):
             return False
+        if sys.platform == "darwin":
+            return process_row.holds_exclusive_lock(handle.fd)
         for line in Path(f"/proc/self/fdinfo/{handle.fd}").read_text().splitlines():
             parts = line.split()
             if (len(parts) >= 7 and parts[0] == "lock:" and

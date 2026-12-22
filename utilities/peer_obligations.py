@@ -29,6 +29,7 @@ try:  # ends a detached child with the test that started it; no-op outside tests
 except ImportError:  # a partial tree without it (e.g. a fixture release): no record
     def end_with_test(child):
         return child
+import process_row
 from dispatch_attempt_policy import (
     PaneObservation,
     RegisteredWorkObservation,
@@ -445,6 +446,12 @@ def service_script(relative_script: str | Path, service_current: str | Path | No
 
 
 def _proc_start_identity(pid: int):
+    if sys.platform == "darwin":
+        try:
+            found = process_row.observed(int(pid))[1]
+        except (ValueError, TypeError):
+            return None
+        return None if found is None or found["state"] == "Z" else found["start"]
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(")") + 2:].split()
@@ -1098,14 +1105,7 @@ def _safe_id(value: str) -> str:
 
 
 def _proc_start_for_store(pid: int):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-        fields = raw[raw.rfind(")") + 2:].split()
-        if not fields or fields[0] in {"Z", "X"}:
-            return None
-        return fields[19]
-    except (OSError, ValueError, TypeError, IndexError):
-        return None
+    return _proc_start_identity(pid)
 
 
 def _pending_name_writer_gone(name: str) -> bool:

@@ -446,3 +446,189 @@ def _darwin_open_files(pid):
         return found
     except (OSError, AttributeError, TypeError, ValueError):
         return None
+
+
+# What dispatch asks on macOS to say that a worker started, still runs, or left nothing behind.
+# Layouts and rules read from XNU (<sys/proc_info.h>, bsd/kern/proc_info.c, kern_sysctl.c).
+# PROC_PIDUNIQIDENTIFIERINFO: 56 bytes, this process's unique id at 16 and at 24 the unique id
+# of the process that started it, which stays when launchd adopts an orphan.
+# PROC_PIDCOALITIONINFO: 40 bytes, the resource coalition first. launchd gives each job and
+# application its own coalition, and every descendant stays in it.
+_UNIQUEINFO, _UNIQUEINFO_SIZE = 17, 56
+_COALITIONINFO, _COALITIONINFO_SIZE = 20, 40
+_LAUNCHD = 1
+_ANCESTOR_LIMIT = 64
+# macOS has one process table and no PID namespaces. The Linux link's own form, so a recorded
+# value is compared and checked exactly as a Linux one is.
+MACOS_PID_NAMESPACE_NUMBER = 0
+MACOS_PID_NAMESPACE = f"pid:[{MACOS_PID_NAMESPACE_NUMBER}]"
+
+
+def observed(pid: int) -> tuple[str, dict | None]:
+    """macOS: ``(visibility, row)``: ``present`` with its row (a zombie's too), ``missing``, or
+    ``inaccessible`` for a process that is there and shows nothing (another user's).
+
+    ``missing`` is the kernel's own answer that no such process exists, never a failed read.
+    """
+    if not _pid(pid):
+        return "missing", None
+    try:
+        import ctypes
+        buffer = ctypes.create_string_buffer(_BSDINFO_SIZE)
+        # The third argument asks for a zombie too.
+        got = _library("proc").proc_pidinfo(pid, _BSDINFO, 1, buffer, _BSDINFO_SIZE)
+        found = bsdinfo_row(pid, buffer.raw[:got]) if got == _BSDINFO_SIZE else None
+    except (OSError, AttributeError, TypeError, ValueError):
+        found = None
+    if found is not None:
+        return "present", found
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "missing", None
+    except OSError:
+        pass
+    return "inaccessible", None
+
+
+def started_by(pid: int) -> tuple[int, int] | None:
+    """macOS: ``(its unique id, the unique id of the process that started it)``; None when unread."""
+    raw = _darwin_info(pid, _UNIQUEINFO, _UNIQUEINFO_SIZE)
+    return None if raw is None else struct.unpack_from("=QQ", raw, 16)
+
+
+def coalition(pid: int) -> int | None:
+    """macOS: the coalition of the launchd job or application the process belongs to; None when unread."""
+    raw = _darwin_info(pid, _COALITIONINFO, _COALITIONINFO_SIZE)
+    number = 0 if raw is None else struct.unpack_from("=Q", raw, 0)[0]
+    return number or None
+
+
+def lineage_environ(pid: int) -> list[bytes]:
+    """macOS: the environment entries the process started with, as far as its lineage shows them.
+
+    The kernel shows no environment of Apple's own programs (``/bin/sh``, ``/bin/sleep``). A
+    process starts with its parent's, so the nearest live ancestor that shows one answers for
+    it. A lineage that begins at launchd or at another user's process carries none of ours:
+    empty. FileNotFoundError when the process is gone; PermissionError when it cannot be told,
+    which is an Apple program whose own parent has ended.
+    """
+    visibility, process = observed(pid)
+    if visibility == "missing" or process is not None and process["state"] == "Z":
+        raise FileNotFoundError(pid)
+    for _step in range(_ANCESTOR_LIMIT):
+        if process is None:
+            break
+        entries = environ(process["pid"])
+        if entries:
+            return entries
+        if process["parent"] <= _LAUNCHD:
+            launchd, own = started_by(_LAUNCHD), started_by(process["pid"])
+            if launchd is not None and own is not None and own[1] == launchd[0]:
+                return []
+            break
+        try:
+            os.kill(process["parent"], 0)
+        except PermissionError:
+            return []
+        except OSError:
+            break
+        above = observed(process["parent"])[1]
+        # A younger "parent" is another process that took the number of one that ended.
+        if above is None or above["state"] == "Z" or int(above["start"]) > int(process["start"]):
+            break
+        process = above
+    raise PermissionError(pid)
+
+
+def process_groups() -> dict[int, list[tuple[int, str, str]]] | None:
+    """macOS: every process as ``(pid, start, state)`` by process group; None when unread.
+
+    A zombie is there with its state, as in Linux ``/proc``. Another user's process (a ``sudo``
+    child) shows only its group: no start, state ``?``.
+    """
+    listed = pids()
+    if listed is None:
+        return None
+    groups = {}
+    for pid in listed:
+        visibility, process = observed(pid)
+        if process is not None:
+            groups.setdefault(process["pgid"], []).append((pid, process["start"], process["state"]))
+        elif visibility == "inaccessible":
+            try:
+                groups.setdefault(os.getpgid(pid), []).append((pid, "", "?"))
+            except OSError:
+                continue  # it ended
+    return groups
+
+
+def boot_session() -> str | None:
+    """macOS: the kernel's identifier of this boot (``kern.bootsessionuuid``); None when unread."""
+    try:
+        import ctypes
+        library = _library("c")
+        library.sysctlbyname.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                         ctypes.c_void_p, ctypes.c_size_t)
+        library.sysctlbyname.restype = ctypes.c_int
+        buffer, size = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+        if library.sysctlbyname(b"kern.bootsessionuuid", buffer, ctypes.byref(size), None, 0) != 0:
+            return None
+        return buffer.value.decode("ascii") or None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def machine_id() -> str | None:
+    """macOS: this Mac's hardware identifier as 32 hex digits; None when unread."""
+    try:
+        import ctypes
+        library = _library("c")
+        library.gethostuuid.argtypes, library.gethostuuid.restype = (ctypes.c_void_p, ctypes.c_void_p), ctypes.c_int
+        buffer, wait = ctypes.create_string_buffer(16), (ctypes.c_long * 2)(1, 0)
+        return buffer.raw.hex() if library.gethostuuid(buffer, wait) == 0 and any(buffer.raw) else None
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def descriptor_path(descriptor: int) -> str | None:
+    """The path of the file this process holds open at ``descriptor``; None when unread."""
+    try:
+        if sys.platform != "darwin":
+            return os.readlink(f"/proc/self/fd/{descriptor}")
+        import fcntl
+        path = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(_PATH_SIZE)).split(b"\0", 1)[0]
+        return os.fsdecode(path) or None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def holds_exclusive_lock(descriptor: int) -> bool:
+    """macOS: whether ``descriptor`` itself holds the exclusive ``flock`` of its file.
+
+    Linux reads that from ``fdinfo``. Here the file is opened once more: a shared request on that
+    second description is refused only while somebody holds the exclusive lock, and then the same
+    exclusive request on ``descriptor``, which changes nothing for its holder, is refused when
+    the holder is somebody else.
+    """
+    import fcntl
+    path = descriptor_path(descriptor)
+    if path is None:
+        return False
+    try:
+        other = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if not os.path.sameopenfile(descriptor, other):
+            return False
+        try:
+            fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+    except OSError:
+        return False
+    finally:
+        os.close(other)

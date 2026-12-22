@@ -68,6 +68,7 @@ from hearting_gates import note_same_work_drift
 from session_identity import session_label
 from route_identity import registered_node_identity
 from governor_identity import close_witness, create_witness
+from process_row import descriptor_path, holds_exclusive_lock
 from dispatch_attempt_policy import (decide_attempt, SUBSESSION_NOTE, SUCCESS_NOTES, committed_outcome,
                                      deferred_completion, verdict_pass, success_note,
                                      DEFERRED_COMPLETION_NOTE, DEFERRED_COMPLETION_SOURCE,
@@ -173,6 +174,7 @@ from dispatch_contract_process import (  # noqa: F401
     process_cgroup_namespace_identity, process_group_members, process_group_observation,
     process_identity_disposition, process_identity_is_live, process_launch_cgroup,
     process_launch_identity, process_namespace_identity, process_namespace_pids,
+    orphan_unobservable, process_environ,
     process_observation, process_start_ticks, process_state, process_table_scan_scope,
     process_unified_cgroup, ProcessTableScan, prove_attempt_quiescence,
     quiescence_record_scope,
@@ -299,7 +301,10 @@ def _terminal_claim_lock_owned(lock_fd: object, jobs: str | Path | None = None) 
         if not stat.S_ISREG(info.st_mode):
             return False
         try:
-            target = os.path.realpath(os.readlink(f"/proc/self/fd/{lock_fd}"))
+            opened = descriptor_path(lock_fd)
+            if opened is None:
+                return False
+            target = os.path.realpath(opened)
             if jobs is not None:
                 expected_path = str(Path(jobs).resolve()) + ".lock"
                 if target != expected_path:
@@ -307,9 +312,12 @@ def _terminal_claim_lock_owned(lock_fd: object, jobs: str | Path | None = None) 
             elif not target.endswith("jobs.log.lock"):
                 return False
             expected = os.stat(target)
-            held = Path(f"/proc/self/fdinfo/{lock_fd}").read_text()
-            owns_write_lock = any("FLOCK" in line.split() and "WRITE" in line.split()
-                                  for line in held.splitlines() if line.startswith("lock:"))
+            if sys.platform == "darwin":
+                owns_write_lock = holds_exclusive_lock(lock_fd)
+            else:
+                held = Path(f"/proc/self/fdinfo/{lock_fd}").read_text()
+                owns_write_lock = any("FLOCK" in line.split() and "WRITE" in line.split()
+                                      for line in held.splitlines() if line.startswith("lock:"))
             return owns_write_lock and (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
         except (OSError, ValueError):
             return False

@@ -18,6 +18,9 @@ from dispatch_launch_evidence import save_fence_failure
 
 
 PR_SET_PDEATHSIG = 1
+# macOS keeps no parent-death signal. Until release the gate itself ends with its writer; after
+# it the governor this fence becomes watches the parent (`model-worker-governor.py run`).
+PARENT_LIFETIME_ENV = "HEARTING_LAUNCH_PARENT_LIFETIME"
 ROOT = Path(__file__).resolve().parents[1]
 _ROUTE_SPEC = importlib.util.spec_from_file_location(
     "launch_fence_capability_route", ROOT / "utilities" / "capability-route.py"
@@ -29,6 +32,8 @@ FAILURE_RECORD_MAX_BYTES = 4096
 
 
 def set_parent_death_signal(signum: int) -> None:
+    if sys.platform == "darwin":
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_PDEATHSIG, signum, 0, 0, 0) != 0:
         errno = ctypes.get_errno()
@@ -105,6 +110,8 @@ def _main(argv: list[str] | None = None) -> int:
     # the detached fence remains the exact governed process and can still exec.
     # Foreground fences deliberately retain coupling, so parent loss is a
     # terminal launch failure rather than permission to replay the assignment.
+    if sys.platform == "darwin" and post_release_signal:
+        os.environ[PARENT_LIFETIME_ENV] = f"{args.parent_pid}:{int(post_release_signal)}"
     if args.jobs:
         mark_attempt_launch_started(Path(args.jobs), args.attempt_id, os.getpid())
     os.execvpe(command[0], command, os.environ)
