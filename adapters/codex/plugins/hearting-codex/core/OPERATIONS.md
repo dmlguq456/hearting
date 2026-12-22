@@ -3969,7 +3969,9 @@ interrupted, stage workers stay with their owner, and a replacement of the owner
 the receiver. It moves only to a session proven live on the same harness that has not held
 it. Completions that arrive together (one parent cycle, a frame pair) do so per session:
 each session receives together what it holds of them now, and waits only for that. A
-completion the sender already took is not delivered to the receiver again. A route that was
+completion the sender already received is not delivered to the receiver again: the sender still
+settles it from its own native record, and an item its Codex queue holds unread moves to the
+receiver's. A route that was
 stopped, closed without its proof, closed automatically or cannot be read stays where it is.
 With several routes, either all move or none does, and each one that cannot prints its own
 refusal line. Refusals end with `hint=` when there is advice to show. When the route moved but the request

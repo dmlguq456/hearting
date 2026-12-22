@@ -212,9 +212,6 @@ class Cases:
         return {"delivery_intent": "1", "delivery_id": "delivery-" + attempt, "delivery_row_revision": "original",
                 "delivery_receipt_digest": pending._canonical_receipt_digest(self.receipt(attempt, success))}
 
-    def acked_by(self, sid):
-        return ("codex-native-prompt:" if self.harness == "codex" else "fixture-render:") + sid
-
     def holder(self, meta):
         return handover.effective_parent(meta, self.jobs)
 
@@ -292,10 +289,85 @@ class Cases:
                         Exception, "parent-close-owner-not-owned"):
                     route_parent_close._require_stopper(rows, meta["attempt_id"], self.jobs)
 
-    def sweep(self, sid):
+    def sweep(self, sid, *, later=0, observer=None):
+        """One delivery pass of ``sid``, ``later`` seconds from now: what it is given."""
         with mock.patch("dispatch_notice_state.keep_claim", return_value=True):
-            claimed, _count = sweep_module.sweep_deliver(self.jobs.parent, parent_completion(self.harness)["carrier"], sid)
+            claimed, _count = sweep_module.sweep_deliver(
+                self.jobs.parent, parent_completion(self.harness)["carrier"], sid, receipt_observer=observer,
+                now_ns=time.monotonic_ns() + int(later * 1e9))
         return sorted(a for record in claimed for a in record["attempt_ids"])
+
+    def opencode(self, sid, messages):
+        """The plugin's own ``deliver`` command, with the session's native messages on stdin."""
+        out = io.StringIO()
+        with mock.patch("dispatch_notice_state.keep_claim", return_value=True), contextlib.redirect_stdout(out), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"messages": messages}))):
+            sweep_module.main(["deliver", "--recipient-kind", "opencode-turn", "--session", sid])
+        return json.loads(out.getvalue())
+
+    def transcript(self, sid):
+        from claude_project_dir import encode_project_dir
+        return Path(os.environ["HOME"]) / ".claude" / "projects" / encode_project_dir(str(self.root)) / (sid + ".jsonl")
+
+    def wake(self, *metas, shown=True):
+        """A's carrier takes these completions and sends them; their ACK is owed to A's native record, which holds
+        them only when ``shown``. Nothing here acknowledges."""
+        import dispatch_recipient_receipt as receipts
+        self.native, root = [], self.jobs.parent
+        ids = sorted("delivery-" + meta["attempt_id"] for meta in metas)
+        if self.harness == "opencode":
+            sent = self.opencode(A, [])
+            self.assertEqual(sorted(record["delivery_id"] for record in sent["records"]), ids)
+            if shown:
+                self.native = [{"info": {"sessionID": A, "role": "user"}, "parts": [{"type": "text", "text": sent["text"]}]}]
+            return
+        taken = pending.claim_ready_batch(root, A, ids[0], claim_owner="carrier", lease_seconds=30.0, jobs=self.jobs)
+        self.assertEqual(sorted(record["delivery_id"] for record in taken), ids)
+        for record in taken:
+            pending.mark_sent_ambiguous(root, A, record["delivery_id"], claim_owner="carrier")
+        if not shown:
+            return
+        if self.harness == "claude":
+            self.shown_to(A, *taken)
+        else:
+            self.native = [(record["delivery_id"], receipts.binding_digest(record, A)) for record in taken]
+
+    def shown_to(self, sid, *records):
+        """The Claude transcript event a wake leaves in ``sid``'s conversation (the records are stored under A)."""
+        from dispatch_recipient_receipt import receipt_marker
+        event = {"type": "user", "sessionId": sid, "promptSource": "system", "turnOrigin": "task_notification",
+                 "origin": {"kind": "task-notification", "producer": "session-task"},
+                 "message": {"content": "<task-notification><summary>Stop hook feedback</summary>%s</task-notification>"
+                             % "\n".join(receipt_marker(record, A) for record in records)}}
+        self.transcript(sid).parent.mkdir(parents=True, exist_ok=True)
+        self.transcript(sid).write_text(json.dumps(event) + "\n")
+
+    def boundary(self, sid, *, later=0):
+        """``sid``'s next hook or idle call, reading its own native record as that harness does."""
+        if self.harness == "opencode" and sid == A:
+            return sorted(record["delivery_id"].removeprefix("delivery-") for record in self.opencode(A, self.native)["records"])
+        observer = None
+        if self.harness == "claude":
+            observer = sweep_module.claude_receipt_observer({"transcript_path": str(self.transcript(sid))}, sid)
+        elif self.harness == "codex" and sid == A:
+            observer = lambda *_a: {"harness": "codex", "session_id": A, "source": "codex-native-queue",  # noqa: E731
+                                    "bindings": self.native}
+        return self.sweep(sid, later=later, observer=observer)
+
+    def state(self, meta):
+        return pending.read(self.jobs.parent, A, "delivery-" + meta["attempt_id"])["state"]
+
+    def carried(self, name, shape, **extra):
+        """A finished solo or team route whose completion is published for A."""
+        extra["parent_cwd"] = str(self.root / "worktree")     # not the folder the session started in
+        if shape == "team":
+            meta = self.team(name, **extra)
+            self.ends(meta)
+        else:
+            attempt = "att-" + name
+            meta = self.resting(name, registered_worker="1", **self.intent(attempt, True), **extra)
+            self.completion(meta, success=True)
+        return meta
 
     def running(self, name, **row):
         doc, _path = self.route(name, closed=False)
@@ -615,25 +687,35 @@ class Cases:
                       "[의도] 로그인 오류 고치기\n사용자 원문: \"로그인이 안 돼요\"\n마지막 완료 요약: 없음\n"
                       "이제 [bb]가 받음: 완료 · 주의 알림 · start/correct/close", self.body_of(request_id))
 
-    def test_a_completion_the_sender_already_took_is_not_received_again(self):
-        for acked_first in (False, True):
-            with self.subTest(acked_first=acked_first):
-                name = "acked" if acked_first else "claimed"
-                attempt = "att-" + name
-                self.completion(self.resting(name, **self.intent(attempt)))
-                self.assertEqual(self.sweep(A), [attempt])       # claimed by the sender
+    def test_a_completion_the_sender_received_is_not_received_again(self):
+        """The wake reached the sender and its next tool call is the hand-off, before anything acknowledged it. The
+        sender's native record still settles it; without that proof the receiver gets it once after the lease."""
+        for shape in ("solo", "team"):
+            for shown in (True, False):
+                with self.subTest(shape=shape, shown=shown):
+                    name = "%s-%s" % (shape, shown)
+                    meta = self.carried(name, shape)
+                    self.wake(meta, shown=shown)
+                    self.assertEqual((self.state(meta), self.hand(B, "rt-" + name)[0]), (
+                        "claimed" if self.harness == "opencode" else "sent-ambiguous", 0))
+                    self.assertEqual(self.boundary(A), [], "it settles what it received and takes nothing")
+                    self.assertEqual(self.state(meta) == "acked", shown)
+                    once = [] if shown else [meta["attempt_id"]]
+                    self.assertEqual((self.boundary(B, later=3600), self.boundary(B), self.boundary(A)), (once, [], []))
+                    pending.ack_received(self.jobs.parent, A, "delivery-" + meta["attempt_id"], acked_by="fixture",
+                                         expected_identity=pending.received_ack_identity(pending.read(
+                                             self.jobs.parent, A, "delivery-" + meta["attempt_id"]), A,
+                                             "delivery-" + meta["attempt_id"]))
 
-                def ack():
-                    return sweep_module.ack_delivered(self.jobs.parent, A, [
-                        pending.read(self.jobs.parent, A, "delivery-" + attempt)], acked_by=self.acked_by(A))
-                if acked_first:
-                    ack()
-                self.assertEqual(self.hand(B, "rt-" + name)[0], 0)
-                self.assertEqual((self.sweep(B), self.sweep(A)), ([], []))
-                if not acked_first:
-                    ack()                                        # the sender's late acknowledgement still settles it
-                self.assertEqual(pending.read(self.jobs.parent, A, "delivery-" + attempt)["state"], "acked")
-                self.assertEqual((self.sweep(B), self.sweep(A)), ([], []), "a received completion goes to nobody again")
+    def test_a_batch_the_sender_received_stays_received_when_one_of_it_moves(self):
+        cycle = "cyc_" + "4" * 32
+        kept, moved = (self.team(name, cycle=cycle, parent_cwd=str(self.root / "worktree")) for name in ("kept", "moved"))
+        self.ends(kept), self.ends(moved)
+        self.wake(kept, moved)
+        self.assertEqual(self.hand(B, "rt-moved")[0], 0)
+        self.assertEqual(self.boundary(A), [])
+        self.assertEqual((self.state(kept), self.state(moved)), ("acked", "acked"))
+        self.assertEqual((self.boundary(B, later=3600), self.sweep(A, later=3600)), ([], []))
 
     def test_a_route_correct_cannot_read_is_refused_and_a_legacy_one_moves(self):
         newer, _ = self.route("newer", basis=100)          # a basis_version newer than this reader
@@ -947,6 +1029,30 @@ class Cases:
 
 class ClaudePair(Cases, unittest.TestCase):
     harness = "claude"
+
+    def test_a_second_sender_settles_what_it_received(self):
+        """A -> B -> C: the record stays stored under A, and what B received is B's to settle after it hands on."""
+        meta = self.carried("chain", "team")
+        self.assertEqual(self.hand(B, "rt-chain")[0], 0)
+        record = pending.claim(self.jobs.parent, A, "delivery-att-chain", claim_owner="carrier", lease_seconds=30.0)
+        pending.mark_sent_ambiguous(self.jobs.parent, A, record["delivery_id"], claim_owner="carrier")
+        self.assertEqual(self.boundary(B), [])                       # B's inbox names where the record is stored
+        self.shown_to(B, record)
+        self.assertEqual(self.hand(C, "rt-chain", who=B)[0], 0)
+        self.assertEqual((self.boundary(B), self.state(meta), self.boundary(C, later=3600)), ([], "acked", []))
+
+    def test_a_receiver_that_looks_first_finds_the_senders_receipt(self):
+        """A busy sender reads its wake long after the carrier's lease ended, so the receiver's own pass can come
+        before the sender's next one. Claude's receipt is in the sender's transcript, which the runner already reads
+        before it sends a moved result again; the receiver's hook asks the same."""
+        for shown in (True, False):
+            with self.subTest(shown=shown):
+                meta = self.carried("late-%s" % shown, "team")
+                self.wake(meta, shown=shown)
+                self.assertEqual(self.hand(B, "rt-late-%s" % shown)[0], 0)
+                self.assertEqual(self.boundary(B, later=3600), [] if shown else [meta["attempt_id"]])
+                self.assertEqual(self.state(meta) == "acked", shown)
+                self.transcript(A).unlink(missing_ok=True)
 
 
 class CodexPair(Cases, unittest.TestCase):
