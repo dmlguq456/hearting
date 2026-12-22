@@ -215,6 +215,7 @@ def _human_language_text(text):
             or "(peer-from:" in text or _display_form_text(text)
             or text.lstrip().startswith(("[notice]",
                                         "Hearting notice about work you started",
+                                        "Hearting notice.",
                                         "Hearting human gate awaiting your decision",
                                         "Hearting supervision needs attention.",
                                         "Hearting runtime delivery", "<system-reminder>",
