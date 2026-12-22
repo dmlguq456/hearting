@@ -1072,9 +1072,13 @@ has started. A row closed by an owner's ruling is not changed.
 
 An explicit FAIL or BLOCKED in bound completion evidence cannot publish a
 normal success marker, and neither can a registered reviewer's report whose verdict
-cannot be read. The runtime reads one heading line near the top of the report,
+cannot be read. The runtime reads one heading line of the report,
 `## Verdict: PASS` or `## Verdict: FAIL` (`평결` for `Verdict`), or a structured
 `verdict`; without one, only the attempt's own PASS handoff completes the review.
+Where a report keeps earlier rounds, the verdict is the one in this attempt's section
+(its attempt id in the heading or an `Attempt:` line), else in the latest numbered
+round (`Round N`), written below or above the others; when that order cannot be told,
+or the latest round has no such heading, the verdict is unread and no FAIL is guessed.
 Structured verdict evidence and a review report's declared
 result share this rule; an evidence-bound owner closure keeps its separate,
 reduced-independence meaning. A legacy marker that committed BLOCKED evidence

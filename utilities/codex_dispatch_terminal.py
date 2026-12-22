@@ -1084,7 +1084,8 @@ def inspect_terminal_value(parsed, *, worktree, artifact_root_metadata,
         and parsed.get("artifact_shape") == "file"
         and "assessment_verdict" not in parsed   # a finished review's negative judgment is no PASS envelope
     ):
-        declared = artifact_declared_verdict(artifact_path)
+        declared = artifact_declared_verdict(
+            artifact_path, str((artifact_binding or {}).get("attempt_id") or ""))
         parsed["review_artifact_verdict"] = declared
         conflict = review_artifact_conflict(str(parsed.get("verdict")), declared)
         if conflict:
@@ -1319,9 +1320,10 @@ def _completed_negative_audit_report(path):
 # so this reads ONE defined field and only ever *names* the contradiction.
 # Deliberately narrow:
 #   * review workers only, and only an artifact that is a single file;
-#   * only the opening heading, inside the first 4KB, matched by an anchored
-#     pattern -- this is a declared field, not a scan of review prose
-#     (prose scanning is how the Bash-text hook kept losing);
+#   * only a heading, matched by an anchored pattern -- this is a declared
+#     field, not a scan of review prose (prose scanning is how the Bash-text
+#     hook kept losing); where a report keeps several rounds, the heading of
+#     the round this attempt wrote;
 #   * an artifact that declares nothing reports `unstated` and changes
 #     nothing, so reviews that never adopted the heading are unaffected;
 #   * only the harmful direction is a conflict (a PASS envelope over a
@@ -1333,16 +1335,107 @@ _ARTIFACT_VERDICT_RE = re.compile(
 _ARTIFACT_VERDICT_HEAD_BYTES = 4096
 
 
-def artifact_declared_verdict(path: Path) -> str:
-    """The verdict declared by structured evidence or a report opening heading.
+# One report often keeps every round of a review: a round that failed, then the round that checked the
+# correction, below it or above it. The verdict read is this attempt's, never the first one in the file.
+_REPORT_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
+_REPORT_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]*([^\n]*)", re.MULTILINE)
+_ROUND_LABEL_RE = re.compile(r"\bround[ _-]*(\d+)|라운드[ ]*(\d+)|(\d+)[ ]*(?:회차|라운드|차(?![가-힣]))", re.IGNORECASE)
+_REVIEW_TITLE_RE = re.compile(r"review|검토|리뷰|\U0001F4CB", re.IGNORECASE)
+_ATTEMPT_LINE_RE = re.compile(r"^[\s*_>-]*(?:attempt|시도)\b[^\n]*", re.IGNORECASE | re.MULTILINE)
+# Every way a report states a verdict. Only `_ARTIFACT_VERDICT_RE` is read as one; the others tell
+# that a round exists, so an older heading is not taken for its verdict.
+_VERDICT_STATEMENT_RE = re.compile(
+    r"^[ \t]{0,3}(?:#{1,6}[ \t]*)?[-*_`>| \t]*(?:\d+[.)][ \t]*)?(?:(?:final|review|최종|검토)[ \t]*)?"
+    r"(?:verdict|평결|판정)[ \t]*(?:\([^)\n]*\))?[\s*_`:\uff1a|(\u2014\u2013-]*"
+    r"(?:(?P<fail>🔴(?![\s*]*0)|❌|FAIL|BLOCKED|불합격|수정 후 병합|changes requested|보류|hold\b)"
+    r"|(?P<ok>✅|🟢|🟡|🔴|PASS|통과|no issues|병합|merge\b))",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _round_label(heading: str) -> int:
+    """The highest round a heading names (`Round 2`, `2회차`, `R9` in a review's title), or 0."""
+    found = [int(number) for match in _ROUND_LABEL_RE.findall(heading) for number in match if number]
+    if _REVIEW_TITLE_RE.search(heading):
+        found += [int(number) for number in re.findall(r"\bR(\d+)\b", heading)]
+    return max(found, default=0)
+
+
+def _names_attempt(text: str, attempt_id: str) -> bool:
+    return attempt_id in text or any(attempt_id.startswith(short) for short in re.findall(r"att-[0-9a-f]{8,}", text))
+
+
+def _current_round_verdict(text: str, attempt_id: str = "") -> str:
+    """The verdict heading of this attempt's section, else of the latest numbered round.
+
+    `unstated` when the order cannot be told, or when that round states its verdict in another form.
+    """
+    text = _REPORT_FENCE_RE.sub(lambda block: re.sub(r"[^\n]", " ", block.group()), text)
+    headings = [(match.start(), len(match.group(1)), match.group(2)) for match in _REPORT_HEADING_RE.finditer(text)]
+    statements: list[dict] = []
+    stated = set()
+    previous = -1
+    for match in _VERDICT_STATEMENT_RE.finditer(text):
+        at = match.start()
+        stated.add(at)
+        line = text[at:].split("\n", 1)[0]
+        declared = _ARTIFACT_VERDICT_RE.match(text, at)
+        named = [(level, _round_label(title)) for start, level, title in headings
+                 if previous < start < at and _round_label(title)]
+        label = max([_round_label(line), *(n for level, n in named if level == min(named)[0])])
+        entry = {"at": {at}, "ok": bool(match["ok"]), "round": label,
+                 "verdict": declared.group(1).upper() if declared else ""}
+        previous = at
+        if statements and not named and statements[-1]["ok"] == entry["ok"]:
+            statements[-1]["at"].add(at)   # the same round says it again (a token line beside the heading)
+            statements[-1]["verdict"] = entry["verdict"] or statements[-1]["verdict"]
+        else:
+            statements.append(entry)
+    if not statements:
+        return "unstated"
+
+    own = []
+    for index, (start, level, title) in enumerate(headings if attempt_id else ()):
+        end = headings[index + 1][0] if index + 1 < len(headings) else len(text)
+        if not (_names_attempt(title, attempt_id) or any(
+                _names_attempt(line, attempt_id) for line in _ATTEMPT_LINE_RE.findall(text[start:end]))):
+            continue
+        at = min((at for entry in statements for at in entry["at"] if at >= start), default=None)
+        if at is not None and not any(start < other < at and depth <= level and (
+                _round_label(name) or "att-" in name or "\U0001F4CB" in name) for other, depth, name in headings):
+            own.append(next(entry for entry in statements if at in entry["at"]))
+    if own and len({entry["ok"] for entry in own}) == 1:
+        return own[-1]["verdict"] or "unstated"
+
+    rounds = [entry["round"] for entry in statements]
+    depth = next((level for start, level, _title in reversed(headings) if start <= previous), 6)
+    if any(start > previous and level <= depth and _round_label(title) > max(rounds + [1])
+           for start, level, title in headings):
+        return "unstated"   # a later round is there and says no verdict that can be read
+    if len({entry["ok"] for entry in statements}) == 1:
+        return next((entry["verdict"] for entry in reversed(statements) if entry["verdict"]), "unstated")
+    numbered = [number for number in rounds if number]
+    if numbered and rounds[-1] > 1 and numbered == sorted(set(numbered)) and 0 not in rounds[rounds.index(numbered[0]):]:
+        return statements[-1]["verdict"] or "unstated"   # each round written below the one before
+    if len(numbered) > 1 and numbered == sorted(set(numbered), reverse=True) and 0 not in rounds[:len(numbered)]:
+        return statements[0]["verdict"] or "unstated"    # the latest round written on top
+    return "unstated"
+
+
+def artifact_declared_verdict(path: Path, attempt_id: str = "") -> str:
+    """The verdict declared by structured evidence or by a report's heading for the current round.
 
     Returns `PASS`/`FAIL`/`BLOCKED`, `unstated` when the artifact declares no
-    such heading, or `unreadable` when the head cannot be read.
+    such heading (or which round it belongs to cannot be told), or `unreadable`
+    when the file cannot be read. Without `attempt_id` a file counts as declaring
+    a verdict only when a heading opens it, inside the first 4KB. With it, the
+    file is that review attempt's own report and its later rounds are read too.
     """
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             head = handle.read(_ARTIFACT_VERDICT_HEAD_BYTES)
+            if path.suffix.lower() != ".json" and (attempt_id or _ARTIFACT_VERDICT_RE.search(head)):
+                return _current_round_verdict(head + handle.read(), attempt_id)
     except OSError:
         return "unreadable"
     if path.suffix.lower() == ".json":

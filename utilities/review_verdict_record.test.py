@@ -17,7 +17,7 @@ import dispatch_completion_join as J
 import dispatch_contract as D
 import dispatch_supervision as SUP
 import review_round_cap as ROUND
-from codex_dispatch_terminal import artifact_declared_verdict
+from codex_dispatch_terminal import artifact_declared_verdict, inspect_terminal_attempt
 
 spec = importlib.util.spec_from_file_location("verdict_record_fixture", ROOT / "utilities/dispatch_completion_marker.test.py")
 fixture = importlib.util.module_from_spec(spec)
@@ -40,6 +40,44 @@ FAILING_REPORTS = {
     "numbered heading": "## 1. 평결: FAIL\n",
     "heading past the first 4096 characters": "가" * 4100 + "\n## 평결: FAIL\n",
 }
+
+OTHER = "att-10b87ef4a034afe017f5540d7f77244a681162540e0741d0"
+LONG = "### 🟢 What is already solid\n\n" + "- checked line by line\n" * 250
+# How real reports keep an earlier round beside this one; {old} is that round's verdict, {new} this one's.
+STACKED_REPORTS = {
+    "the next round written below": (
+        "## 📋 Code Review Results\n\n## Verdict: {old}\n\n**Verdict** {old_token}\n\n### 🔴 Must-fix issues\n\n" + LONG +
+        "\n## Round 2 — closure review after correction 1 (commit `6db1a545a`)\n\n### Round 1 🔴 확인\n\n"
+        "- closed\n\n## Verdict: {new}\n\n**Verdict** {new_token} — round 1의 🔴 1건\n"),
+    "every round numbered, verdicts at the end of a long round": (
+        "## 📋 Plan Review Results (round 1)\n\n" + LONG + "\n### Round 2 대비 (참고)\n\n### Verdict: {old}\n\n"
+        "## 📋 Plan Review Results — 2회차\n\n" + LONG + "\n## round 1 🔴 상태\n\n### Verdict: {new}\n"),
+    "the latest round written on top": (
+        "## 📋 Code Review Results — R9 scoped continuation\n\n### Prior 🔴 finding disposition\n\n## Verdict: {new}\n\n"
+        "## Historical R8 review — original {old} preserved\n\n## 📋 Code Review Results\n\n## Verdict: {old}\n"),
+    "the section says which attempt wrote it": (
+        "## 📋 Code Review Results\n\n**Attempt**: `" + OTHER + "`\n\n" + LONG + "\n### Verdict: {old}\n\n"
+        "## Independent review: corrected source `5e5109ac3`\n\n**Attempt**: `{aid}`\n\n### 🔴 Must-fix issues\n\n"
+        "### Verdict: {new}\n"),
+    "the section heading names the attempt, latest on top": (
+        "## {aid}\n\n## Verdict: {new}\n\n## " + OTHER + "\n\n## Verdict: {old}\n"),
+}
+# Reports of a passing round whose place among the rounds, or whose verdict, the runtime cannot read.
+UNREAD_ROUNDS = {
+    "sections without a round or an attempt": (
+        "## 📋 Code Review Results\n\n## Verdict: FAIL\n\n# Independent implementation review — source ca01bdf4\n\n## Verdict: PASS\n"),
+    "the latest round has no heading the runtime reads": (
+        "## 📋 Code Review Results\n\n## Verdict: FAIL\n\n## Round 2\n\n**Verdict** ✅ No issues\n"),
+    "the latest round points at another file": (
+        "## 📋 Code Review Results (round 1)\n\n## Verdict: FAIL\n\n## Round 2 (closure check)\n\n"
+        "See round_2.md — prior 🔴 closed. Verdict: ✅ No issues\n"),
+}
+
+
+def stacked(text, old, new, aid):
+    token = {"FAIL": "🔴 1 issue (1 major)", "PASS": "✅ No issues"}
+    return (text.replace("{old_token}", token[old]).replace("{new_token}", token[new])
+            .replace("{old}", old).replace("{new}", new).replace("{aid}", aid))
 
 
 class ReviewVerdictRecordTest(unittest.TestCase):
@@ -131,7 +169,7 @@ class ReviewVerdictRecordTest(unittest.TestCase):
                     self.complete(aid)
                 self.assertEqual(self.f.jobs.read_bytes(), before)
                 self.assertFalse((self.dir / "plan-check.json").exists())
-                if artifact_declared_verdict(self.report) == "unstated":
+                if artifact_declared_verdict(self.report, aid) == "unstated":
                     self.assertIn("`## Verdict: PASS` or `## Verdict: FAIL`", str(refused.exception))
 
     def test_the_refusal_is_typed_for_the_join_and_its_heading_is_one_the_runtime_reads(self):
@@ -158,6 +196,79 @@ class ReviewVerdictRecordTest(unittest.TestCase):
             self.complete()
         log.write_text(handoff)  # the same review completes once its own PASS is there
         self.assertEqual(self.complete()["attempt_id"], AID)
+
+    def handoff(self, aid):
+        return inspect_terminal_attempt(self.meta(aid)["log_file"], worktree=self.f.repo,
+                                        artifact_root_metadata=self.f.artifact, worker_type="review",
+                                        artifact_binding=self.meta(aid))
+
+    def test_the_verdict_of_a_report_that_keeps_earlier_rounds_is_this_rounds(self):
+        for index, (name, text) in enumerate(STACKED_REPORTS.items()):
+            with self.subTest(name, latest="PASS"):
+                aid = f"att-kept-pass-{index}"
+                self.report = self.f.artifact / f"reviews/kept-pass-{index}.md"
+                self.report.write_text(stacked(text, "FAIL", "PASS", aid))
+                self.row(aid, "PASS")
+                self.assertEqual(artifact_declared_verdict(self.report, aid), "PASS")
+                self.assertNotIn("review_verdict_conflict", self.handoff(aid))
+                log = self.f.base / f"{aid}.jsonl"
+                ended = log.read_text()
+                log.write_text(json.dumps({"type": "turn.started"}) + "\n")   # its own call, before its handoff
+                self.complete(aid)
+                log.write_text(ended)
+                marker, ready = self.gate()
+                self.assertEqual((marker["attempt_id"], ready.state), (aid, "ready"), ready)
+                self.assertEqual(D.gate_currency(self.route, self.node, self.dir / "plan-check.json",
+                                                 jobs=self.f.jobs).state, "current")
+        accepted = (self.dir / "plan-check.json").read_bytes()
+        for index, (name, text) in enumerate(STACKED_REPORTS.items()):
+            with self.subTest(name, latest="FAIL"):
+                aid = f"att-kept-fail-{index}"
+                self.report = self.f.artifact / f"reviews/kept-fail-{index}.md"
+                self.report.write_text(stacked(text, "PASS", "FAIL", aid))
+                self.row(aid, "PASS")   # even a PASS handoff does not pass over the round's own FAIL
+                self.assertEqual(artifact_declared_verdict(self.report, aid), "FAIL")
+                self.assertEqual(self.handoff(aid)["review_verdict_conflict"], "artifact-fail-envelope-pass")
+                with self.assertRaisesRegex(ValueError, "^" + REFUSED + "$"):
+                    self.complete(aid)
+                self.assertEqual((self.dir / "plan-check.json").read_bytes(), accepted)
+
+    def test_a_round_that_cannot_be_told_is_unread_and_its_handoff_decides(self):
+        for index, (name, text) in enumerate(UNREAD_ROUNDS.items()):
+            with self.subTest(name):
+                self.report = self.f.artifact / f"reviews/unread-{index}.md"
+                self.report.write_text(text)
+                self.row(f"att-unread-fail-{index}", "FAIL")
+                self.assertEqual(artifact_declared_verdict(self.report, f"att-unread-fail-{index}"), "unstated")
+                self.assertEqual(artifact_declared_verdict(self.report), "unstated")   # the gate reads the same
+                with self.assertRaisesRegex(ValueError, "under this round's own `## Round N` heading"):
+                    self.complete(f"att-unread-fail-{index}")
+                row = J.exact_attempt_row(self.f.jobs, f"att-unread-fail-{index}")
+                self.assertTrue(J.settle_finished_attempt(self.f.jobs, row)["closed"])
+                self.row(f"att-unread-pass-{index}", "PASS")
+                self.complete(f"att-unread-pass-{index}")
+                marker, ready = self.gate()
+                self.assertEqual((marker["attempt_id"], ready.state), (f"att-unread-pass-{index}", "ready"), ready)
+
+    def test_the_order_of_rounds_is_read_only_where_the_report_tells_it(self):
+        for name, text, attempt, expected in (
+            ("an unnumbered section after round 2", "## Round 2\n## Verdict: FAIL\n## 📋 Code Review Results\n## Verdict: PASS\n", "", "unstated"),
+            ("one round stated twice, differently", "## Round 2\n## Verdict: FAIL\n## Round 2\n## Verdict: PASS\n", "", "unstated"),
+            ("this attempt's verdict in another form", f"## Round 2 — {OTHER}\n**Verdict** ✅ No issues\n## Round 1\n## Verdict: FAIL\n", OTHER, "unstated"),
+            ("this attempt named by its short id", "## att-10b87ef4\n## Verdict: PASS\n## att-99999999\n## Verdict: FAIL\n", OTHER, "PASS"),
+            ("a finding id is no round", "## Results\n### R7 finding\n## Verdict: FAIL\n## Round 2\n## Verdict: PASS\n", "", "PASS"),
+            ("a note about the next round", "## Results (round 1)\n## Verdict: FAIL\n### Round 2 대비\n", "", "FAIL"),
+            ("the state of the prior round", "## Results (round 2)\n## Verdict: PASS\n## round 1 🔴 상태\n", "", "PASS"),
+        ):
+            with self.subTest(name):
+                self.report.write_text(text)
+                self.assertEqual(artifact_declared_verdict(self.report, attempt), expected)
+
+    def test_a_quoted_heading_is_not_the_reports_verdict(self):
+        self.report.write_text("## 📋 Code Review Results\n\n## Verdict: PASS\n\n### Reproduction\n\n"
+                               "```markdown\n## Round 2\n\n## Verdict: FAIL\n```\n")
+        self.assertEqual(artifact_declared_verdict(self.report, AID), "PASS")
+        self.assertEqual(artifact_declared_verdict(self.report), "PASS")
 
     def test_a_review_the_owner_completed_itself_keeps_its_own_rules(self):
         self.report.write_text("**Verdict** ✅ No issues\n")
