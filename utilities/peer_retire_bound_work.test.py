@@ -810,6 +810,47 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assertEqual(self.ready(retiring=True, session_id=successor).blockers, expected)
         self.assertEqual(self.ready(retiring=True).state, "ready")
 
+    def test_a_stage_goes_with_its_owner_only_when_that_owner_reads_as_handed_on(self):
+        owner = self.row("moved-owner", worker_type="owner", dispatch_depth="1", workflow_completion="runtime-v1")
+        stage = self.row("moved-stage", worker_type="stage", dispatch_depth="2",
+                         parent_attempt_id=owner["attempt_id"])
+        leg = self.row("own-leg", route=False, worker_type="stage", dispatch_depth="1")
+        self.scan = processes.ProcessTableScan(
+            {row["attempt_id"]: ((424243, "30", "S"),) for row in (owner, stage, leg)}, {})
+
+        def held(session_id=None):
+            ready = self.ready(retiring=True, session_id=session_id)
+            return ready.state, {attempt for attempt, _route, _reason in ready.blockers}
+
+        def rows(*entries):
+            self.write_rows(*(("open", entry) for entry in entries))
+        team, successor = {owner["attempt_id"], stage["attempt_id"]}, "sid-took-over"
+        rows(owner, stage)
+        self.assertEqual(held(), ("pending", team), "not handed on")
+        ledger = session_tidy.state_root() / "sessions" / "fixture-handover.jsonl"
+        ledger.parent.mkdir(parents=True)
+
+        def handed(*targets):
+            ledger.write_text("".join(json.dumps({
+                "ts": 2, "harness": "codex", "sid": target, "event": "handover", "source": "clear",
+                "from": {"harness": "codex", "sid": self.identity["session_id"]},
+                "bindings": [handover.binding_of(self.jobs, owner)]}) + "\n" for target in targets))
+        handed(successor)
+        self.assertEqual((held(), held(successor)), (("ready", set()), ("pending", team)))
+        rows(owner, stage, leg)
+        self.assertEqual(held(), ("pending", {leg["attempt_id"]}), "a leg without an owner is still its own session's")
+        for name, entries in (("missing", (stage,)), ("two different rows", (owner, {**owner, "note": "other"}, stage)),
+                              ("of another session", ({**owner, "parent_sid": "sid-other"}, stage))):
+            with self.subTest(owner=name):
+                rows(*entries)
+                self.assertEqual(held(), ("pending", {stage["attempt_id"]}))
+        rows(owner, stage)
+        handed(successor, "sid-also-took-over")
+        self.assertEqual(held()[0], "unknown", "two takers: nobody's yet, so the window stays")
+        ledger.unlink()
+        ledger.mkdir()
+        self.assertEqual(held()[0], "unknown", "the hand-off record cannot be read")
+
     def test_closed_pass_with_pruned_parent_delivery_is_ready(self):
         row = self.row("closed-pass")
         self.stamp_delivery(row)
