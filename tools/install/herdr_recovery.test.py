@@ -782,36 +782,32 @@ class SnapshotRestoreTests(Fixture):
         self.assertEqual(self.launches(), [])
 
     def test_a_reopened_codex_window_that_moved_on_is_saved_without_the_number_it_left(self):
-        # Herdr holds the number a window was reopened with from before its first turn, and hears of a
-        # /new, /fork or /resume only at the next turn. A wrong conversation is worse than none.
+        # Herdr holds the number a window was reopened with from before its first turn. A wrong
+        # conversation is worse than none; what counts as a move is codex_reopened_window_1223.test.py.
         self.install_conversations(self.host)
+        self.state["workspaces"][0]["public_pane_numbers"] = {"1": 1, "2": 436, "3": 3}
+        self.install_state(self.host, self.state)
         sys.path.insert(0, str(ROOT / "utilities"))
         import session_shell
-        asked = []
+        gone = {"sid": CODEX_ID, "pane": "w-alpha:pDM", "socket_path": str(self.source_dir(self.host) / "herdr.sock")}
 
-        def save(left, **options):
-            with mock.patch.object(session_shell, "codex_reopened_left",
-                                   side_effect=lambda sids: asked.append(set(sids)) or left & sids):
-                return rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]), **options)
-
-        def codex(result):
-            return next(e for e in self.manifest(result["backup_path"])["mapping"] if e["runtime"] == "codex")
-        kept = save(set())
-        self.assertEqual((codex(kept)["native_id"], codex(kept)["status"]), (CODEX_ID, "resume-eligible"))
-        self.assertEqual(asked[0], {CODEX_ID})
-        left = save({CODEX_ID, CLAUDE_ID})
-        self.assertEqual((codex(left)["native_id"], codex(left)["reason"]), (None, "conversation-changed"))
-        self.assertIn({"pane": "2", "reason": "conversation-changed"}, left["omissions"])
-        self.assertEqual({e["native_id"] for e in self.manifest(left["backup_path"])["mapping"] if e["runtime"] == "claude"},
-                         {CLAUDE_ID, LOST_ID})
-        rec.verify_bundle(Path(left["backup_path"]))
-        # Another place's saved state is not about this host's windows, and no reader means no early number.
+        def codex(left, **options):
+            with mock.patch.object(session_shell, "codex_windows_left", side_effect=left):
+                result = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]), **options)
+            rec.verify_bundle(Path(result["backup_path"]))
+            entry = next(e for e in self.manifest(result["backup_path"])["mapping"] if e["runtime"] == "codex")
+            return entry["native_id"], entry.get("reason", entry["status"]), result["omissions"]
+        self.assertEqual(codex([[]])[:2], (CODEX_ID, "resume-eligible"))
+        native, reason, omissions = codex([[gone]])
+        self.assertEqual((native, reason), (None, "conversation-changed"))
+        self.assertIn({"pane": "2", "reason": "conversation-changed"}, omissions)
+        # Another pane, another number or another place's saved state is not that window; no reader, no early number.
         elsewhere = self.root / "elsewhere"
         shutil.copytree(self.source_dir(self.host), elsewhere)
-        self.assertEqual(codex(save({CODEX_ID}, source_root=str(elsewhere)))["native_id"], CODEX_ID)
-        with mock.patch.object(session_shell, "codex_reopened_left", side_effect=OSError("unread")):
-            unread = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
-        self.assertEqual(codex(unread)["native_id"], CODEX_ID)
+        for left, options in (([[{**gone, "pane": "w-alpha:p3"}]], {}), ([[{**gone, "sid": LOST_ID}]], {}),
+                              ([[gone]], {"source_root": str(elsewhere)}), (OSError("unread"), {})):
+            with self.subTest(left=left, options=options):
+                self.assertEqual(codex(left, **options)[0], CODEX_ID)
 
     def test_concurrent_snapshots_and_partial_failure_keep_the_last_good_generation(self):
         self.install_conversations(self.host)

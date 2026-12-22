@@ -55,8 +55,9 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   counted nor deleted.
 * **Native IDs.** Every pane's `agent_session` is kept exactly (runtime, `id`, source, value). A reference that
   Herdr itself would drop (duplicate ID, non-ID kind, bad value) is recorded as `mapping-invalid` with its reason.
-  So is the ID of a reopened Codex window that moved to another conversation before its first turn
-  (`conversation-changed`).
+  So is the ID of a reopened Codex window once Codex names another conversation for that window before its first
+  turn (`conversation-changed`). An app-server that does not answer, or a footer a draft or menu hides, is no
+  such evidence: the ID stays. Only that pane loses it, not another pane holding the same conversation.
   `mapping-only` means the ID is preserved but no conversation was captured (`payload-not-found`,
   `payload-ambiguous`, `payload-incomplete`, `payload-id-mismatch`, `payload-unstable`, `payload-unreadable`,
   `payload-unsupported`, `payload-skipped`); `resume-eligible` means a verified payload is in

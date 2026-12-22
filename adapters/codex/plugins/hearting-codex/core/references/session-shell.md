@@ -185,8 +185,11 @@ the next prompt; the others show in the panel and Fleet. Resume aliases are a
 display join and are not read. The same detached `run` has Herdr told which
 conversation a reopened Codex window shows, once, because its hook runs only at
 the first turn: the command's ID is reported when Codex itself confirms that the
-window shows it, and the hook's later report always wins. A window that moved on
-before its first turn, and one whose command names no ID, stays unknown. An automatic display switch keeps the native
+window shows it, and the hook's later report wins. A window that moved on before
+its first turn, and one whose command names no ID, stays unknown. After a
+`/fork` before the first turn no hook report follows, so Herdr keeps showing the
+original ID even once the fork has had a turn; the handoff, the retire and the
+recovery save read such a window as unknown. An automatic display switch keeps the native
 process and needs none of this.
 During an admitted paste, its delayed Enter and held human bytes belong to the
 retained PTY owner. The display publishes a held count only after those bytes

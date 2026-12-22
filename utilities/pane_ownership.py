@@ -730,8 +730,10 @@ def _loader_verified_pane(pane, session_id, owner_pid, owner_start, *,
 
 
 def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
-                               codex_observation=None):
-    """Return exact live Codex TUI PID/start bindings for one native thread."""
+                               codex_observation=None, pids=None):
+    """Return exact live Codex TUI PID/start bindings for one native thread.
+
+    ``pids`` limits the look to those processes; each other window costs its own pane read."""
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
     from fleet.collectors import procscan
@@ -741,7 +743,7 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
     tmux_found = shutil.which("tmux")
     if not executable and not tmux_found:
         return []
-    process_ids = process_row.pids()
+    process_ids = process_row.pids() if pids is None else pids
     if process_ids is None:
         return []
     candidates = {}
@@ -791,11 +793,11 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
 
 
 def codex_tui_pane_endpoint(session_id, *, pane_hint=None, executable=None,
-                            codex_observation=None):
+                            codex_observation=None, pids=None):
     """Return the unique proven ``(pane, socket_path)`` for a current Codex thread."""
     bindings = codex_tui_process_bindings(
         session_id, pane_hint=pane_hint, executable=executable,
-        codex_observation=codex_observation)
+        codex_observation=codex_observation, pids=pids)
     endpoints = {(item["pane"], item["socket_path"]) for item in bindings}
     return next(iter(endpoints)) if len(endpoints) == 1 else None
 

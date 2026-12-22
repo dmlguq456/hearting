@@ -1336,6 +1336,19 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
     return waiting or result
 
 
+def _codex_native_frame(binding):
+    """One well-formed reading of the native footer rows of this window, else None."""
+    first = control(binding, "native-selection")
+    frame = first.get("native_frame") if first.get("ok") else None
+    if (not isinstance(frame, dict) or type(frame.get("revision")) is not int
+            or frame["revision"] < 0 or type(frame.get("epoch")) is not int or frame["epoch"] < 0
+            or not isinstance(frame.get("lines"), list)
+            or len(frame["lines"]) > 8 or any(not isinstance(s, str) for s in frame["lines"])
+            or sum(len(s) for s in frame["lines"]) > 16384):
+        return None
+    return frame
+
+
 def _codex_selected_root(binding):
     """Join stable raw native footer selection to this TUI's fresh root ownership."""
     from pane_ownership import _codex_current_footer, _process, _registered_worker, _runtime
@@ -1350,13 +1363,8 @@ def _codex_selected_root(binding):
     if (binding.get("harness") != "codex" or not valid_binding(binding)
             or read_binding(binding_path("codex", binding["host_pid"])) != binding):
         return {"selected_sid": None}
-    first = control(binding, "native-selection")
-    frame = first.get("native_frame") if first.get("ok") else None
-    if (not isinstance(frame, dict) or type(frame.get("revision")) is not int
-            or frame["revision"] < 0 or type(frame.get("epoch")) is not int or frame["epoch"] < 0
-            or not isinstance(frame.get("lines"), list)
-            or len(frame["lines"]) > 8 or any(not isinstance(s, str) for s in frame["lines"])
-            or sum(len(s) for s in frame["lines"]) > 16384):
+    frame = _codex_native_frame(binding)
+    if frame is None:
         return None
     if not same_owner():
         return {"selected_sid": None}
@@ -1477,14 +1485,39 @@ def codex_reopened_shown(binding, sid) -> bool:
     return read_binding(binding_path("codex", binding["host_pid"])) == binding
 
 
-def codex_reopened_left(sids) -> set[str]:
-    """Those of ``sids`` an unspoken window was reopened with and no window shows any more."""
-    seats = [(row, sid) for row in bindings(harness="codex", sid="-")
-             if (sid := codex_reopened_thread(row)) in sids]
-    # One more look: a repaint or a busy app-server is not a move.
-    shown = {sid for row, sid in seats
-             if codex_reopened_shown(row, sid) or codex_reopened_shown(row, sid)}
-    return {sid for _row, sid in seats if sid not in shown and not bindings(harness="codex", sid=sid)}
+def codex_reopened_moved(binding, sid, origins) -> bool:
+    """Whether Codex itself names another thread for the window reopened with ``sid``.
+
+    ``origins`` is one reading of its app-server, None when that did not answer. Only evidence of a move counts: the app-server or the footer naming another thread, alone or
+    beside ``sid``. An app-server that does not answer, and a footer hidden by a draft or a menu,
+    say nothing, so a number once confirmed is not lost while the server is busy."""
+    from fleet.collectors import codex
+    from pane_ownership import _codex_current_footer
+    if codex.threads_of_process(binding["native_pid"], origins) - {sid}:
+        return True
+    state, named = _codex_current_footer((_codex_native_frame(binding) or {}).get("lines"))
+    return state == "current" and named != sid
+
+
+def codex_windows_left() -> list[dict]:
+    """The unspoken windows that moved on from the thread they were reopened with, by pane.
+
+    The windows of one app-server share one reading of it, so a save does not wait for a
+    server that does not answer once per window."""
+    from fleet.collectors import codex, procscan
+    left, answers = [], {}
+    for row in bindings(harness="codex", sid="-"):
+        sid = codex_reopened_thread(row)
+        if not sid:
+            continue
+        env = procscan.read_environ(row["native_pid"])
+        home = env.get("CODEX_HOME") or env.get("HOME")
+        if home not in answers:
+            answers[home] = codex._daemon_thread_origins(env, fresh=True)
+        if codex_reopened_moved(row, sid, answers[home]):
+            left.append({"sid": sid, "pane": env.get("HERDR_PANE_ID") or "",
+                         "socket_path": env.get("HERDR_SOCKET_PATH") or ""})
+    return left
 
 
 def answer_attachment_shape(value):

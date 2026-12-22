@@ -575,22 +575,20 @@ def _defer_until_proven(session_id: str, report_session: bool, *,
     TUI on this session and reports to the pane herdr gave that TUI.
 
     ``reopened``: the session shell just reopened this session (`codex resume <id>`). Its
-    start hook waits for the first turn, so the same helper reports it once meanwhile.
+    start hook waits for the first turn, so `_await_reopened` reports it once meanwhile.
     """
     if not _THREAD_ID.fullmatch(session_id or ""):
         return
     if _codex_status_line_feasibility() == "incapable":
         return
     command = [sys.executable, str(Path(__file__).resolve()), "--harness", "codex",
-               "--session-id", session_id, "--await-codex-tui"]
+               "--session-id", session_id, "--reopened" if reopened else "--await-codex-tui"]
     if not report_session:
         command.append("--no-report-session")
     if session_seq is not None:
         command += ["--seq", str(session_seq)]
     if session_start_source is not None:
         command += ["--session-start-source", session_start_source]
-    if reopened:
-        command.append("--reopened")
     try:
         _end_with_test(subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True))
@@ -615,7 +613,7 @@ def _herdr_endpoint(socket_path):
             os.environ["HERDR_SOCKET_PATH"] = inherited
 
 
-def _codex_tui_endpoint(session_id: str):
+def _codex_tui_endpoint(session_id: str, **only):
     """The unique pane/socket pair whose live foreground Codex TUI proves ``session_id``."""
     try:
         # The deferred reporter runs this module as a script, without the
@@ -624,7 +622,7 @@ def _codex_tui_endpoint(session_id: str):
         if utilities not in sys.path:
             sys.path.insert(0, utilities)
         from pane_ownership import codex_tui_pane_endpoint
-        return codex_tui_pane_endpoint(session_id)
+        return codex_tui_pane_endpoint(session_id, **only)
     except Exception:
         return None
 
@@ -644,22 +642,54 @@ def _codex_tui_pane(session_id: str, *, transport=None):
     return pane
 
 
-def _reopened_seat(session_id: str):
-    """The unspoken session-shell window reopened with ``session_id``, or None.
+def _reopened_seats(session_id: str) -> list:
+    """The unspoken session-shell windows reopened with ``session_id``.
 
-    None once its own start hook has reported, and for a window outside the shell: nothing
-    there could tell later that it moved on to another conversation before its first turn.
+    None once the start hook has reported, and for a window outside the shell: nothing there
+    could tell later that it moved on to another conversation before its first turn.
     """
     try:
+        utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+        if utilities not in sys.path:
+            sys.path.insert(0, utilities)
         import session_shell
-        return next((row for row in session_shell.bindings(harness="codex", sid="-")
-                     if session_shell.codex_reopened_thread(row) == session_id), None)
+        return [row for row in session_shell.bindings(harness="codex", sid="-")
+                if session_shell.codex_reopened_thread(row) == session_id]
     except Exception:
-        return None
+        return []
+
+
+def _await_reopened(session_id: str) -> None:
+    """Report a reopened window once, when Codex confirms it still shows ``session_id``.
+
+    Many windows reopen together after a reboot, each with its own reporter, so this one reads
+    the shell's records first and then only its own window.
+    """
+    deadline, seen = time.monotonic() + _PROOF_WAIT_S, False
+    while time.monotonic() < deadline:
+        seats = _reopened_seats(session_id)
+        if seen and not seats:
+            return  # its first turn ran, or it closed
+        seen = bool(seats)
+        only = {"pids": [row["native_pid"] for row in seats]}
+        endpoint = _codex_tui_endpoint(session_id, **only) if seats else None
+        if endpoint:
+            from fleet.collectors import procscan
+            from fleet.process_identity import native_resume_wire_argv
+            pane, socket_path = endpoint
+            argv = next((procscan._read_argv(pid) for pid in only["pids"]
+                         if procscan.read_environ(pid).get("HERDR_PANE_ID") == pane), None)
+            with _herdr_endpoint(socket_path):
+                _report("codex", session_id, pane, True, reopened=True, display_relations=True,
+                        resume_argv=native_resume_wire_argv(argv, "codex", session_id),
+                        _proof=lambda: (_reopened_seats(session_id) == seats
+                                        and _codex_tui_endpoint(session_id, **only) == endpoint))
+            return
+        time.sleep(2)
 
 
 def _await_tui_and_project(session_id: str, report_session: bool, *,
-                           session_seq=None, session_start_source=None, reopened=False) -> None:
+                           session_seq=None, session_start_source=None) -> None:
     import fcntl
     import tempfile
     deadline = time.monotonic() + _PROOF_WAIT_S
@@ -683,15 +713,7 @@ def _await_tui_and_project(session_id: str, report_session: bool, *,
             if endpoint:
                 pane, socket_path = endpoint
                 resume_argv = None
-                if reopened:
-                    seat = _reopened_seat(session_id)
-                    if seat is None:
-                        return
-                    from fleet.collectors import procscan
-                    from fleet.process_identity import native_resume_wire_argv
-                    resume_argv = native_resume_wire_argv(
-                        procscan._read_argv(seat["native_pid"]), "codex", session_id)
-                elif report_session and session_seq is None and session_start_source is None:
+                if report_session and session_seq is None and session_start_source is None:
                     # The prompt callback has no lifecycle: reuse the start this exact proven
                     # pane seat recorded for this session, never a new one.
                     try:
@@ -706,9 +728,8 @@ def _await_tui_and_project(session_id: str, report_session: bool, *,
                 with _herdr_endpoint(socket_path):
                     _report("codex", session_id, pane, report_session,
                             session_seq=session_seq, session_start_source=session_start_source,
-                            resume_argv=resume_argv, reopened=reopened,
-                            _proof=lambda: (_codex_tui_endpoint(session_id) == endpoint
-                                            and (not reopened or _reopened_seat(session_id) is not None)),
+                            resume_argv=resume_argv,
+                            _proof=lambda: _codex_tui_endpoint(session_id) == endpoint,
                             display_relations=True)
                 return
             time.sleep(2)
@@ -1252,15 +1273,17 @@ def main(argv=None) -> int:
     parser.add_argument("--await-codex-tui", action="store_true",
                         help="wait until a live Codex TUI is proven on --session-id, then report")
     parser.add_argument("--reopened", action="store_true",
-                        help="with --await-codex-tui: the session shell reopened this session and no turn ran yet")
+                        help="the session shell reopened this Codex session: report it once ahead of its first turn")
     parser.add_argument("--may-report", action="store_true",
                         help="exit 0 when this process may report the session, else 1")
     args = parser.parse_args(argv)
+    if args.reopened:
+        _await_reopened(args.session_id)
+        return 0
     if args.await_codex_tui:
         _await_tui_and_project(args.session_id, not args.no_report_session,
                                session_seq=args.seq,
-                               session_start_source=args.session_start_source,
-                               reopened=args.reopened)
+                               session_start_source=args.session_start_source)
         return 0
     if args.may_report:
         return 0 if may_report(args.harness, args.session_id) else 1
