@@ -6,8 +6,8 @@ Real processes on this machine, seen as a Mac shows them (``fixtures/macos_host.
 environment of Apple's own programs. The three things this has to show:
 
 1. the launch identity is complete, so the worker is released (``UnitRouteTest``);
-2. when the work ends the cleanup watch ends and nothing of it is left (``UnitRouteTest``,
-   ``AdapterStartTest``, ``ReapWatchTest``, ``ForegroundParentTest``, ``VerificationLeaseTest``);
+2. when the work ends, or is told to, the cleanup watch ends and nothing of it is left (``UnitRouteTest``,
+   ``AdapterStartTest``, ``ReapWatchTest``, ``StopTest``, ``ForegroundParentTest``, ``VerificationLeaseTest``);
 3. no live work is called dead only because there is no ``/proc`` (``LivenessTest``).
 """
 import os, sys  # noqa: E401
@@ -381,6 +381,86 @@ print(json.dumps([R.row(pid)["parent"], told, R.coalition(pid) == 7000]))
         _meta, watcher = self.leave("", finished=False)
         self.assertEqual(watcher.wait(30), 0)
         self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
+
+
+class StopTest(MacTest):
+    """(2) A worker told to stop stops, whatever Apple program its own process group holds."""
+
+    LEAVE = "import subprocess, sys, time\nsubprocess.run(['/bin/sh', '-c', '/bin/sleep %d & exit 0'])\n"
+    ASK = '''
+import json, sys
+import route_parent_close as P
+jobs, attempt, resources = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+P._known_resources = lambda *_: resources
+agents, observed, _kept = P._classify_agent_processes(P._rows(P.jobs_path(jobs))[attempt][1], resources)
+answer = P.stop_attempt(attempt, jobs=jobs)
+print(json.dumps([sorted(pid for pid, _start in agents), observed,
+                  [answer[key] for key in ("state", "status", "stopped_attempts", "pending_attempts")]]))
+'''
+
+    def left(self, seconds):
+        """The one ``/bin/sleep <seconds>`` its parent left behind."""
+        (pid,) = wait_for(lambda: [pid for pid, line in self.own().items() if line.startswith(f"/bin/sleep {seconds} ")], 20)
+        return pid
+
+    def worker(self, code):
+        """An open worker that runs ``code`` in a session of its own, in a private registry."""
+        self.attempt, self.jobs = unique_attempt_id("att-stop"), self.root / "jobs.log"
+        worker = self.start(sys.executable, "-c", code, env={TAG: self.attempt}, start_new_session=True,
+                            stdin=subprocess.PIPE, text=True)
+        self.addCleanup(worker.stdin.close)
+        rows = (("owner", ROW.replace("depth=2", "depth=1").replace("type=stage", "type=owner") + ",attempt_id=att-owner"),
+                ("worker", ",".join((ROW, f"attempt_id={self.attempt},parent_attempt_id=att-owner,launch_lifecycle=detached",
+                                     *(f"{key}={value}" for key, value in self.identity(worker.pid).items())))))
+        self.jobs.write_text("".join(f"2026-12-23T00:00:00Z\topen\t/repo\t/wt\t{slug}\t{words}\n" for slug, words in rows))
+        return worker
+
+    def stop(self, resources=()):
+        return self.ask(self.ASK, self.jobs, self.attempt, json.dumps(resources),
+                        env={"HARNESS_STATE_ROOT": str(self.root / "state"), TAG: "att-owner"})
+
+    STOPPED = property(lambda self: ["cancelled", "done", [self.attempt], []])
+
+    def test_a_stop_ends_the_worker_and_the_apple_orphan_in_its_group(self):
+        worker = self.worker(self.LEAVE % 300 + "time.sleep(300)\n")
+        orphan = self.left(300)
+        self.assertEqual(os.getpgid(orphan), worker.pid)
+        self.assertEqual(self.stop(), [sorted((worker.pid, orphan)), True, self.STOPPED])
+        worker.wait(10)
+        self.assertEqual(self.own(), {})
+
+    def test_an_orphan_that_outlived_its_worker_is_ended_too(self):
+        worker = self.worker(self.LEAVE % 300 + "sys.stdin.readline()\n")
+        orphan = self.left(300)
+        worker.communicate("go\n", timeout=30)
+        self.assertEqual(self.stop(), [[orphan], True, self.STOPPED])
+        self.assertEqual(self.own(), {})
+
+    def test_a_compute_run_and_the_orphan_it_left_keep_running(self):
+        # A registered run starts in a session of its own, so nothing of it is ever in the worker's group.
+        payload = ("import os; os.environ['HEARTING_COMPUTE_RUN_ID'] = 'run-1'; subprocess.Popen([sys.executable, '-c', "
+                   + repr(self.LEAVE % 301 + "time.sleep(300)\n") + "], start_new_session=True)\n")
+        worker = self.worker(self.LEAVE % 300 + payload + "time.sleep(300)\n")
+        orphan, kept = self.left(300), self.left(301)
+        run = os.getpgid(kept)
+        self.assertNotEqual(run, worker.pid)
+        agents, observed, _answer = self.stop([{"kind": "compute", "run_id": "run-1", "state": "running", "record": "-"}])
+        self.assertEqual((agents, observed), (sorted((worker.pid, orphan)), True))
+        worker.wait(10)
+        self.assertEqual(set(self.own()), {run, kept})
+
+    def test_another_users_process_in_the_group_still_leaves_the_stop_unknown(self):
+        # Without the fixture's mark it reads as a `sudo` child does: its group, and nothing else.
+        worker = self.worker("import subprocess, time\nsubprocess.run(['/bin/sleep', '302'], env={})\n")
+
+        def foreign():
+            return [int(name) for name in filter(str.isdigit, os.listdir("/proc")) if int(name) != worker.pid
+                    and process_row.row(int(name)) and process_row.row(int(name))["pgid"] == worker.pid]
+
+        (other,) = wait_for(foreign, 20)
+        self.addCleanup(lambda: other in foreign() and os.kill(other, signal.SIGKILL))
+        self.assertEqual(self.stop()[1:], [False, ["termination-pending", "open", [], [self.attempt]]])
+        self.assertIsNone(worker.poll())
 
 
 class OrphanWatchTest(MacTest):

@@ -207,6 +207,11 @@ def native_sessions():
     return found
 
 
+def _not_found(sessions, reason):
+    """``(None, reason)`` when every session was read; an incomplete table cannot say it is not there."""
+    return None, "target-observation-unavailable" if getattr(sessions, "unread", ()) else reason
+
+
 def _registry_name(harness, sid):
     try:
         from peer_steward_base import _from_name
@@ -342,12 +347,15 @@ def window_seat(target, endpoint, sessions=None):
     ``sid`` is ``""`` while that session's id is not seen; ``sessions`` is one already-read
     ``native_sessions()`` table."""
     try:
+        sessions = native_sessions() if sessions is None else sessions
         matches = pane_sessions(target, endpoint, sessions)
     except Exception:
         return None, "target-observation-unavailable"
     seats = {(row["harness"], row["sid"]) for row in matches}
-    if len(seats) != 1:
-        return None, "target-pane-ambiguous" if seats else "target-pane-unresolved"
+    if not seats:
+        return _not_found(sessions, "target-pane-unresolved")
+    if len(seats) > 1:
+        return None, "target-pane-ambiguous"
     return (*next(iter(seats)), matches), None
 
 
@@ -414,7 +422,7 @@ def _started_window(target, started, endpoint, sessions, unselected):
         if [row["pid"], str(birth or "")] == [process[0], str(process[1])]:
             found[pane] = seat
     if len(found) != 1:
-        return (None, "target-name-ambiguous") if found else (None, "target-name-not-found")
+        return (None, "target-name-ambiguous") if found else _not_found(sessions, "target-name-not-found")
     pane = next(iter(found))
     return _resolve_pane(pane, endpoint, unselected=unselected)
 
@@ -436,7 +444,7 @@ def _resolve_name(target, *, started=None, endpoint=None, unselected=False):
                 return _started_window(target, started, endpoint, sessions, unselected)
             except Exception:
                 return None, "target-observation-unavailable"
-        return None, "target-name-not-found"
+        return _not_found(sessions, "target-name-not-found")
     return _follow_parked(_identity(*next(iter(seats)))), None
 
 
