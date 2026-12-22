@@ -1597,7 +1597,7 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
             predecessor_sid=context["predecessor"]["session_id"],
             predecessor_harness=context["predecessor"]["harness"],
             successor_sid=successor["session_id"], successor_harness=successor["harness"],
-            env=os.environ, successor_seat=successor_seat)
+            env=os.environ, successor_seat=successor_seat, after=context.get("after"))
     except handover.RegistryUnreadable as exc:
         # The acceptance itself is already durable. Its binding handover is
         # unknown, not empty, so leave the continuation unsettled: the existing
@@ -1606,11 +1606,16 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
 
     if relation is None:
         raise ValueError("handoff-source-not-holder")
-    if context.get("same_seat"):
+    if context.get("same_seat") and not acceptance.get("supervision_moved"):
+        # Once per acceptance: what a predecessor that goes on working takes up later is its own.
+        sources = [(context["predecessor"]["harness"], context["predecessor"]["session_id"]),
+                   st._handover_origin(relation)]  # a successor that ended held the seat until this one
         try:
-            steward.hand_over_role(context["predecessor"], successor, successor_seat)
+            for harness, sid in dict.fromkeys(source for source in sources if source):
+                steward.hand_over_role({"harness": harness, "session_id": sid}, successor, successor_seat)
         except (OSError, ValueError, RuntimeError, st.StateError) as exc:
             raise ValueError("handoff-role-unsettled") from exc  # replayed like an unread registry
+        acceptance["supervision_moved"] = True
     acceptance["reply_ref"] = peer.schedule_acceptance_reply(ref, peer.pending_delivery_recipient(row), row["from"])
     row["acceptance"] = acceptance
     peer._save_pending(row)
@@ -1750,7 +1755,7 @@ def handoff(seat: "st.Seat", target: str, *, caller=None) -> tuple[str, int]:
 
 def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                   relayed_by=None, steward=None, successor_candidate=None,
-                  same_seat=False) -> tuple[str, int, str]:
+                  same_seat=False, after=None) -> tuple[str, int, str]:
     """Deliver one typed handoff and report whether the ledger row exists yet.
 
     ``sender`` is the observed predecessor identity for a supervisor-issued
@@ -1786,7 +1791,7 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             try:
                 relation = handover.record_retire_handover(
                     sender_sid, sender_harness, successor_candidate["session_id"],
-                    successor_candidate["harness"], env=os.environ,
+                    successor_candidate["harness"], env=os.environ, after=after,
                     successor_seat=st._pane_seat_of(successor_candidate["pane"],
                         endpoint=st._endpoint_scope(os.environ)) if successor_candidate.get("pane") else
                         st.session_seat(st.seat_for_project(successor_candidate["harness"], ""),
@@ -1839,6 +1844,8 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                     "session_id": relayed_by[0] or None}
             if same_seat:
                 context["same_seat"] = True
+            if after:
+                context["after"] = after
             def prepared(ref):
                 peer = steward.peer_message
                 with peer.pending_lock(ref):
@@ -1960,7 +1967,9 @@ def own_seat_handoff(caller, *, kind=None, name=None) -> tuple[str, int]:
     source = steward._caller_pane() or steward._proven_pane(harness, sid) or f"{harness}:{sid}"
     line, code = supervised_handoff(source, kind=kind or harness, name=name, own=True)
     t, started = st._ui_translator(), line.startswith("started=") and not line.startswith("started=false")
-    sent = code == 0 or "prompted=queued" in line or "prompted=unverified" in line
+    # No lineage at all means it stopped before any card was made for the new session.
+    sent = "lineage=none" not in line and (
+        code == 0 or "prompted=queued" in line or "prompted=unverified" in line)
     reason = (re.search(r"\breason=(\S+)", line) or [None, "unknown"])[1]
     # Hearting types nothing into a Claude window outside the session shell: its first input brings the card.
     waits = reason == "awaiting-native-callback" and "to_harness=claude" in line
@@ -2015,11 +2024,17 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
     started = "existing"
     successor = None
     start_sid = None
-    same_seat = kind is not None
+    same_seat, after = kind is not None, None
     if same_seat:
         import dispatch_seat_handover as handover
         heir = handover.resolve_recipient("seat-successor", session=p_sid, harness=p_harness)
-        if heir.state == "confirmed":
+        if heir.state == "confirmed" and steward._session_ended(heir.harness, heir.session_id):
+            # That handoff was taken back by closing its window: this one starts over from there. Asked
+            # once: the runtime starting below can leave the same question unanswered for a moment.
+            after = [heir.harness, heir.session_id]
+            steward.end_heirless_retires({"server": steward._HERDR_SESSION or "default", "pane": p_pane,
+                                          "harness": p_harness, "session_id": p_sid})
+        elif heir.state == "confirmed":
             kind, target = None, steward._proven_pane(heir.harness, heir.session_id)
             if target is None:  # handed on already, to a session with no window now: open no second one
                 return _supervised_line(source=source_label, source_state=state, card=card_status,
@@ -2102,7 +2117,7 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
         p_seat, successor["pane"], caller=(p_seat, p_harness, p_sid),
         sender={"harness": p_harness, "session_id": p_sid, "pane": p_pane, "cwd": cwd},
         relayed_by=None if own else relayed_by, steward=steward, successor_candidate=successor,
-        same_seat=same_seat)
+        same_seat=same_seat, after=after)
     verdict = line if " exit=" in line else f"{line} exit={code}"
     return _supervised_line(
         started=started, pane=successor["pane"],

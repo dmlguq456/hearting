@@ -3061,8 +3061,39 @@ def _same_retire_source(left, right):
     return all(left.get(k) == right.get(k) for k in ("server", "pane", "harness", "session_id"))
 
 
+_HEIR_ENDED = "handoff-successor-ended"  # confirmed: the handoff was taken back, so its retire is over
+
+
+def _heir_ended(heir):
+    """Whether the session now in ``heir``'s place (itself, or its own confirmed successor) is over.
+
+    The census has no answer while some other runtime is starting; the window process sealed with
+    the handoff still tells then that ``heir``'s window is gone."""
+    import dispatch_seat_handover as handover
+    held = handover.resolve_recipient("seat-successor", session=heir["session_id"], harness=heir["harness"])
+    if held.state == "unreadable":
+        return False
+    window = heir.get("foreground") or {}
+    return _session_ended(held.harness, held.session_id) or (
+        held.state == "no-handover" and _handoff_lifetime_valid(window)
+        and not _pid_identity_ok(window["pid"], window["start"]))
+
+
+def _end_heirless_retire(store, duty):
+    return store.update(duty["id"], state="cancelled", cleanup="complete", expected_phases={"waiting"},
+                        observation={"phase": "cancelled", "reason": _HEIR_ENDED})
+
+
+def end_heirless_retires(source):
+    """Drop what a handoff booked for ``source``'s window; the caller confirmed its successor ended."""
+    store = peer_obligations.ObligationStore()
+    for duty in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}):
+        if duty["intent"].get("handoff_ref") and _same_retire_source(duty["intent"].get("identity") or {}, source):
+            _end_heirless_retire(store, duty)
+
+
 def _handoff_retire_deferral(duty):
-    """Recheck the accepted source card at the existing first-exit boundary."""
+    """Recheck the accepted source card, and that its successor has not ended, at the first-exit boundary."""
     intent = duty["intent"]
     ref = intent.get("handoff_ref")
     if not ref:
@@ -3070,12 +3101,14 @@ def _handoff_retire_deferral(duty):
     import session_tidy_runner as runner
     try:
         row = peer_message._read_pending(ref)
-        context, predecessor, _successor, requester, _target = runner._handoff_context(row, peer=peer_message)
+        context, predecessor, successor, requester, _target = runner._handoff_context(row, peer=peer_message)
         if ((row.get("acceptance") or {}).get("read_and_accepted") is not True
                 or not _same_retire_source(predecessor, intent["identity"])
                 or predecessor.get("foreground") != intent["identity"].get("foreground")
                 or not _retire_requester_matches(duty, requester)):
             return "handoff-context-unreadable"
+        if _heir_ended(successor):
+            return _HEIR_ENDED
         return (runner._handoff_context_deferral(row, context)
                 or ("" if row["acceptance"].get("retire_id") == duty["id"] else "handoff-acceptance-unsettled"))
     except (OSError, ValueError, TypeError, KeyError):
@@ -3559,6 +3592,7 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
                    detail=None, pending=False, *, duty_id=None, blockers=()):
     """Record the same retire result from the command or its retained continuation."""
     duty_id = duty["id"] if duty else duty_id
+    pending = pending and reason != _HEIR_ENDED
     tail = f" handover={handover}" if handover else ""
     summary = f"[retire] {target} {reason}{tail}"
     receipt = reason
@@ -3578,6 +3612,8 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
         elif reason == "self-target":
             store.update(duty["id"], state="cancelled", cleanup="complete",
                          observation={"phase": "cancelled", "reason": reason})
+        elif reason == _HEIR_ENDED:
+            _end_heirless_retire(store, duty)
         elif reason == "pane-close-failed" and observation.get("foreground"):
             store.update(duty["id"], state="cleanup-pending",
                          observation={**observation, "phase": "shell-returned",
@@ -4201,41 +4237,76 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
             or rows() is None or not holds(recheck=False)):  # the screen is read before the grant lock
         return
     wake = ("none", "auto") if arm.get("wake") == "hook" else (arm.get("wake") or "none", arm.get("wake_requested"))
-    return _arm_again(watch_id, arm, f"{harness}:{successor}", holder, seat, wake, holds, again=again, told=told)
-
-
-def _arm_again(watch_id, arm, target, holder, seat, wake, admit, *, again=None, told=None):
-    """One watch goes on as a new one for ``holder``, with the same until, refs and time."""
     with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
         return cmd_watch(SimpleNamespace(
-            target=target, until=list(arm.get("until") or []), timeout=arm.get("timeout"),
+            target=f"{harness}:{successor}", until=list(arm.get("until") or []), timeout=arm.get("timeout"),
             ref=list(arm.get("refs") or []), wake=wake[0], wake_requested=wake[1], rearmed_from=None, rearm_count=0,
-            followed_from=watch_id, steward_identity=(holder["sid"], holder["harness"],
-                                                      (arm.get("steward") or {}).get("project")),
-            steward_seat=seat, steward_server=arm.get("steward_server"), admit=admit, again=again, told=told))
+            followed_from=watch_id, steward_identity=(holder["sid"], holder["harness"], steward.get("project")),
+            steward_seat=seat, steward_server=arm.get("steward_server"), admit=holds, again=again, told=told))
+
+
+def _arm_again(watch_id, arm, heir, seat):
+    """``heir``'s own watch in place of this one: same target, baseline, until and deadline. Its id.
+
+    Written from the arm itself, with no look at the target: one that cannot be read right now loses
+    nothing, and a turn or a target that ended meanwhile is told to the heir by the ordinary checks
+    against the baseline carried here. A wake belongs to the harness and process it was armed in, so
+    the courier brings this one's. A rerun, or a heir that watches the target already, adds none."""
+    root, server = _watch_root(), arm.get("server") or "default"
+    agent, until, steward = arm.get("agent") or {}, list(arm.get("until") or []), arm.get("steward") or {}
+    new_id = _new_watch_id(heir["sid"], arm.get("target"), arm.get("armed_ts"), watch_id)
+    paths = _watch_paths(new_id, root)
+    if paths.arm.exists():
+        return new_id
+    for other_id, other in _watch_entries(root):
+        if (_watch_arm_matches(other, server, heir["sid"], until, agent)
+                and not _watch_ending(_watch_paths(other_id, root))):
+            return other_id
+    quiet = arm.get("wake") == arm.get("wake_requested") == "none"
+    kept = {key: value for key, value in arm.items()
+            if key not in {"origin", "rearmed_from", "notice_transfer_ref", "notice_lines"}}
+    _write_json_atomic(paths.arm, {
+        **kept, "watch_id": new_id, "followed_from": watch_id, "steward_seat": seat,
+        "steward": {**steward, "harness": heir["harness"], "session_id": heir["sid"]},
+        "claim_key": _logical_watch_claim_key(heir["sid"], agent, until, server),
+        "wake": "none", "wake_requested": "none" if quiet else "auto",
+        "watcher": {}, "observer_generation": 1, "rearm_count": 0})
+    _record(to_harness=agent.get("harness") or "unknown", to_name=arm.get("target"), kind="watch",
+            ref=arm.get("refs") or (), receipt=new_id,
+            from_identity=(heir["sid"], heir["harness"], steward.get("project")))
+    return new_id
 
 
 def hand_over_role(predecessor, successor, seat):
-    """A same-seat handoff carries the predecessor's supervision: its role, then its open watches.
+    """A same-seat handoff carries the predecessor's supervision: its role, and its open watches
+    whether or not it holds one.
 
-    A watch wakes through the harness and process it was armed in, so each goes on as a new one the
-    courier wakes, and the predecessor's own ends with its role. Safe to run again."""
+    Each watch ends here only once the successor's own stands, so it is always on one side; a failure
+    raises and the acceptance runs this again. A result the predecessor has not read yet goes to the
+    successor too, once: its own copy is acknowledged unread."""
     import dispatch_seat_handover as handover
     old = (predecessor["harness"], predecessor["session_id"])
     heir = {"harness": successor["harness"], "sid": successor["session_id"]}
-    if not peer_message.hand_over_steward(*old, heir["harness"], heir["sid"], seat=seat):
-        return
+    peer_message.hand_over_steward(*old, heir["harness"], heir["sid"], seat=seat)
     for reference in handover.resolved_watch_references(*old, strict=True):
-        paths, agent = _watch_paths(reference["watch_id"]), reference.get("agent") or {}
+        watch_id, agent = reference["watch_id"], reference.get("agent") or {}
+        paths = _watch_paths(watch_id)
         arm = _read_json(paths.arm)
-        target = (agent.get("harness"), agent.get("session_id"))
-        if (not isinstance(arm, dict) or _watch_ending(paths) or not peer_message.usable_session_id(target[1])
-                or target == (heir["harness"], heir["sid"])):
-            continue
-        quiet = arm.get("wake") == arm.get("wake_requested") == "none"
-        _arm_again(reference["watch_id"], arm, ":".join(target), heir, seat.as_dict(),
-                   ("none", "none" if quiet else "auto"), lambda key=target[1]: [key], again=arm.get("again"))
-    # Ended as this steward's own act: no notice wakes a session that is about to close.
+        if not isinstance(arm, dict):
+            continue  # under another state root, which this seat's close leaves alone too
+        carried = None
+        if ((agent.get("harness"), agent.get("session_id")) != (heir["harness"], heir["sid"])
+                and not any(_watch_ending(paths, reason) for reason in (_TARGET_RELEASED, "steward-replaced"))):
+            carried = _arm_again(watch_id, arm, heir, seat.as_dict())
+        # Ended as this steward's own act: no notice wakes a session that is about to close.
+        if not settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED):
+            raise OSError("watch-not-settled")
+        if (_read_json(paths.receipt) or {}).get("reason") != _TARGET_RELEASED and paths.receipt.exists():
+            if handover.acknowledge_watch(watch_id, *old, "steward-release", wait=1.0) not in ("created", "already"):
+                raise OSError("watch-not-acknowledged")
+            peer_message.settle_watch_transfers(watch_id, *old)
+        if carried:  # one not attached now is attached by the runner's next pass
+            _spawn_watch_observer(carried, _read_json(_watch_paths(carried).arm))
     peer_message.release_closed_session(*old, reason="handed-over", settle_watch=functools.partial(
         settle_steward_exited_watch, reason=_TARGET_RELEASED))
 

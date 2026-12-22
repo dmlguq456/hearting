@@ -3145,7 +3145,7 @@ def _record_locked(seat, harness: str, sid: str, event: str, source: str, now: f
 
 def record_retire_handover(predecessor_sid: str, predecessor_harness: str, successor_sid: str,
                            successor_harness: str, *, env=None, jobs=None,
-                           now: Optional[float] = None, successor_seat=None) -> Optional[dict]:
+                           now: Optional[float] = None, successor_seat=None, after=None) -> Optional[dict]:
     """Record the current holder's transfer to its exact seat successor.
 
     A validated typed acceptance may call this before reply delivery or physical
@@ -3161,7 +3161,9 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
     :class:`RegistryUnreadable` instead of returning None; callers keep their
     existing continuation pending and observe again. Deferred retire uses the
     seat proved by its immutable requester and original successor mark; its
-    observer need not own that physical pane.
+    observer need not own that physical pane. ``after`` is the ``(harness, sid)``
+    of the predecessor's last successor once that is confirmed over: the transfer
+    goes on from it, so what it had taken over is not left with it.
     """
     if not predecessor_sid or not successor_sid or predecessor_sid == successor_sid:
         return None
@@ -3177,6 +3179,10 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
                                    key=st._native_session_key(successor_harness, successor_sid))
     jobs = jobs or _default_jobs()
     now = st.now_epoch() if now is None else now
+    if after is not None:
+        held = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
+        if (held.state, held.harness, held.session_id) == ("confirmed", *after):
+            predecessor_harness, predecessor_sid = after
     # Never acquire another physical seat after the common mutation lock.
     # Lock order: destination seat -> lineage write -> source -> sorted bindings.
     with st.seat_lock(seat.key), st.seat_lock(LINEAGE_WRITE_KEY), \
@@ -3200,6 +3206,9 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
                       or isinstance(r.get("from"), str) and r["from"] == predecessor_sid
                       and r.get("source") == "retire")]
         if prior:
+            if (source.session_id, source.harness) == (successor_sid, successor_harness):
+                # Already this one's, directly or through a successor that ended in between.
+                prior = [r for values in seats.values() for r in values if r.get("source") == "retire"]
             return next((r for r in prior if (r["sid"], r["harness"]) ==
                          (successor_sid, successor_harness)), None)
         if source.session_id != predecessor_sid:

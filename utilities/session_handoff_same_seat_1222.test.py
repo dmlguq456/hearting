@@ -8,7 +8,9 @@ CLIs in a private Herdr are the task's own end-to-end run.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import time
@@ -76,12 +78,17 @@ class OwnSeatBase(without_its_tests(base.SupervisedHandoffTest)):
         kind = [] if new == old else ["--kind", new]
         return self._run(["handoff", *kind, "--text", "원래 목표: 인계\n진행 중: 카드", *extra])
 
-    def accept(self, new="claude", *, waits=""):
-        row, = self._pending_handoffs()
-        with mock.patch.object(self.steward, "retire_waits_on", return_value=waits):
-            line, code = self.runner.accept_handoff(row["ref"], (self.tidy._pane_seat_of("w1:p2"), new, "successor"))
-        self.assertEqual(code, 0, line)
-        return line, peer_message._read_pending(row["ref"])
+    def accept(self, new="claude", *, waits="", sid="successor", pane="w1:p2"):
+        """The successor's own ``handoff accept <ref>``, as its card tells it to run."""
+        row = max((r for r in self._pending_handoffs() if r["to"].get("session_id") in (sid, None)),
+                  key=lambda r: r["created"])
+        seat = self.tidy.session_seat(self.tidy._pane_seat_of(pane), new, sid)
+        with mock.patch.object(self.steward, "retire_waits_on", return_value=waits), \
+             mock.patch.object(self.tidy, "resolve_caller", return_value=(seat, new, sid)):
+            code, lines, err = self._run(["handoff", "accept", row["ref"]])
+        if code:
+            raise ValueError(err.strip() or lines)
+        return "\n".join(lines), peer_message._read_pending(row["ref"])
 
     def finish(self, row):
         """The booked retire's own close and follow-up, over a predecessor whose shell came back."""
@@ -165,6 +172,14 @@ class OneCommandTest(OwnSeatBase):
             code, lines, _err = self.hand_off()
         self.assertEqual((code, lines[-1]), (0, "say=이 자리에 새 세션을 열었습니다. 새 창에 한마디 입력하시면 "
                                                 "카드를 이어받고, 이 창은 저절로 닫힙니다."))
+
+    def test_a_card_that_was_never_made_is_not_called_sent(self):
+        self.jobs_path.write_text("not a registry row\n")
+        code, lines, _err = self.hand_off()
+        self.assertEqual(code, 5, lines)
+        self.assertIn("reason=handoff-registry-unreadable", lines[-2])
+        self.assertEqual((self.bodies, lines[-1]), ([], "say=새 세션에 카드를 넘기지 못했습니다. "
+                                                       "이 창은 닫히지 않습니다(handoff-registry-unreadable)."))
 
     def test_the_line_says_why_the_old_window_is_still_open(self):
         self.assertEqual(self.hand_off()[0], 0)
@@ -258,46 +273,277 @@ class OneCommandTest(OwnSeatBase):
         role.assert_not_called()
 
 
-class SupervisorRoleTest(OwnSeatBase):
+class WatchBase(OwnSeatBase):
+    """The real ``watch``, ``handoff`` and ``handoff accept``; only the look at the watched window and
+    the detached observer process are stand-ins."""
+
+    def setUp(self):
+        super().setUp()
+        s, self.child = self.steward, {"status": "working", "mark": "t1", "seen": True, "ended": False}
+        real_popen, real_ended = s.subprocess.Popen, s._session_ended
+        self.over = set()
+
+        def resolve(target, **_kwargs):
+            return ({"harness": "codex", "session_id": "child", "pane": "%9"}, None) if self.child["seen"] else (
+                None, "target-observation-unavailable")
+
+        def agent(harness, sid, **_kwargs):
+            return {"result": {"agent": {
+                "agent": harness, "agent_session": {"value": sid}, "pane_id": "%9", "name": "child",
+                "agent_status": self.child["status"], "turn_mark": self.child["mark"], "pid": 999999,
+                "pid_start": "1", "pid_namespace": "pid:[1]", "cwd": str(self.tmp_root)}}} if self.child["seen"] else None
+
+        def popen(argv, *args, **kwargs):
+            return (SimpleNamespace(pid=os.getpid()) if "__watch-run" in argv else real_popen(argv, *args, **kwargs))
+
+        def lifetime(harness, sid, **_kwargs):
+            return "ended" if self.child["ended"] and sid == "child" else "live"
+        check = mock.patch.object(peer_message, "_steward_check")
+        self.check = check.start(); self.addCleanup(check.stop)
+        import peer_steward_native
+        for patch in (mock.patch.object(s, "_resolve_address_name", resolve), mock.patch.object(s, "native_agent", agent),
+                      mock.patch.object(s.subprocess, "Popen", popen), mock.patch.object(s, "end_with_test", lambda p: None),
+                      mock.patch.object(peer_steward_native, "native_lifetime", lifetime),
+                      base.patch_split(s, "_pid_identity_ok", side_effect=lambda pid, start: isinstance(pid, int)),
+                      mock.patch.object(s, "_wake_watch_observer", return_value=True),  # it would signal this process
+                      mock.patch.object(s, "_session_ended", lambda h, sid: sid in self.over or real_ended(h, sid)),
+                      mock.patch.object(peer_message, "_check_on", return_value=True)):
+            patch.start(); self.addCleanup(patch.stop)
+
+    def watch(self, *argv, role=True):
+        seat = self.tidy._pane_seat_of("w1:p1").as_dict()
+        full = mock.patch.object(peer_message, "grant_steward", return_value={
+            "status": "limited", "written": False, "repository": "r", "holders": [], "limit": 1, "reason": None})
+        with mock.patch.object(self.steward, "_steward_seat", return_value=seat), contextlib.ExitStack() as stack:
+            if not role:  # every supervisor place of the repository is taken: the watch stands without one
+                stack.enter_context(full)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(self.steward.main(["watch", *argv]), 0, out.getvalue())
+
+    def arms(self):
+        root = self.steward._watch_root()
+        return [json.loads(path.read_text()) for path in sorted(root.glob("*.json"))
+                if not path.name.startswith(".") and path.name.count(".") == 1]
+
+    def watches(self):
+        rows = []
+        for arm in self.arms():
+            receipt = self.steward._watch_paths(arm["watch_id"]).receipt
+            rows.append((arm["steward"]["session_id"], json.loads(receipt.read_text())["state"] if receipt.exists() else "-",
+                         arm.get("initial_state"), arm.get("initial_turn")))
+        return sorted(rows)
+
+    def told(self):
+        """Who a watch notice still goes to, one entry each."""
+        rows = [peer_message._read_pending(path.stem) for path in peer_message._pending_dir().glob("*.json")]
+        found = [peer_message.pending_delivery_recipient(row) for row in rows
+                 if any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ()) and row["state"] != "received"]
+        return sorted(who["session_id"] for who in found if who)
+
+    def runner_pass(self):
+        """The runner's look at every armed target: which watches get a result to tell."""
+        root = self.steward._watch_root()
+        entries = [(arm["watch_id"], arm) for arm in self.arms()]
+        self.steward._publish_watch_readiness(self.store, {"watch_root": root, "watches": entries},
+                                              read_context=None, incarnation="test")
+        found = []
+        for watch_id, arm in entries:
+            seen = self.steward._read_json(self.steward._watch_paths(watch_id).observation) or {}
+            if (seen.get("native_wait") or {}).get("state") == "result":
+                found.append((arm["steward"]["session_id"], seen["native_wait"]["agent_state"]))
+        return found
+
+
+class WatchGoesOnTest(WatchBase):
+
+    def test_a_target_that_cannot_be_seen_at_the_acceptance_loses_no_watch(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle")
+        self.assertEqual(self.hand_off()[0], 0)
+        self.child["seen"] = False
+        self.accept()
+        self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
+
+    def test_a_watch_that_cannot_be_written_stays_with_the_predecessor_until_a_replay(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle")
+        self.assertEqual(self.hand_off()[0], 0)
+        write = self.steward._write_json_atomic
+
+        def full(path, value):
+            if (value.get("steward") or {}).get("session_id") == "successor":
+                raise OSError("no space")
+            return write(path, value)
+        with mock.patch.object(self.steward, "_write_json_atomic", side_effect=full), \
+             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
+            self.accept()
+        self.assertEqual(self.watches(), [("predecessor", "-", "working", "t1")])
+        row, = self._pending_handoffs()
+        for _ in range(2):
+            self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+            self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
+
+    def test_a_watch_of_a_session_without_a_role_goes_on_too(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle", role=False)
+        self.assertEqual(self.hand_off()[0], 0)
+        self.accept()
+        self.assertEqual([row[:2] for row in self.watches()], [("predecessor", "released"), ("successor", "-")])
+        self.assertEqual(self.handover.resolved_steward_relations("claude", "successor"), [])
+
+    def test_a_target_confirmed_over_is_told_to_the_successor_once(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle")
+        self.assertEqual(self.hand_off()[0], 0)
+        self.child.update(seen=False, ended=True)
+        _line, row = self.accept()
+        self.assertEqual([r[:2] for r in self.watches()], [("predecessor", "released"), ("successor", "session-ended")])
+        self.assertEqual(self.told(), ["successor"])
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual((len(self.watches()), self.told()), (2, ["successor"]))
+
+    def test_a_turn_that_ended_just_before_the_acceptance_is_still_told(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child")
+        self.assertEqual(self.hand_off()[0], 0)
+        self.child.update(status="idle", mark="t2")  # the runner has not looked yet
+        self.accept()
+        self.assertEqual(self.runner_pass(), [("successor", "idle")])
+
+    def test_a_result_the_predecessor_has_not_read_goes_to_the_successor_alone(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle")
+        self.assertEqual(self.hand_off()[0], 0)
+        self.child.update(status="idle", mark="t2")
+        arm, = self.arms()
+        receipt = {"watch_id": arm["watch_id"], "state": "idle", "agent": arm["agent"], "steward": arm["steward"]}
+        self.steward._write_json_atomic(self.steward._watch_paths(arm["watch_id"]).receipt, receipt)
+        self.steward._prepare_watch_notice(arm["watch_id"], arm, receipt)
+        self.assertEqual(self.told(), ["predecessor"])
+        self.accept()
+        self.assertEqual((self.told(), self.runner_pass()), ([], [("successor", "idle")]))
+
+    def test_what_a_predecessor_takes_up_after_the_acceptance_stays_its_own(self):
+        self.assertEqual(self.hand_off()[0], 0)
+        self._advance(1)
+        line, row = self.accept()
+        self.assertIn("reason=handoff-context-new-input", line)
+        self.watch("codex:child", "--until", "idle")
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual([r[:2] for r in self.watches()], [("predecessor", "-")])
+
+
+class TakenBackTest(WatchBase):
+    """The person closes the new window: the old one stays usable, and a later handoff starts over."""
+
+    def retire_pass(self, duty):
+        sent, s = [], self.steward
+        foreground = duty["intent"]["identity"]["foreground"]
+        with mock.patch.object(s, "_retire_subject_state", return_value="live"), \
+             mock.patch.object(s, "_pane_readiness", return_value=SimpleNamespace(state="ready", reason="", blockers=())), \
+             mock.patch.object(s, "_retire_seat", return_value=None), \
+             mock.patch.object(s, "_read_screen", return_value=["an empty box"]), \
+             mock.patch.object(s, "_native_trust_reason", return_value=None), \
+             mock.patch.object(s, "_screen_ready", return_value=None), \
+             mock.patch.object(s, "_tmux_input_refusal", return_value=None), \
+             mock.patch.object(s, "_retire_input_arrived", return_value=""), \
+             mock.patch.object(s, "_retire_foreground", return_value=foreground), \
+             mock.patch.object(s, "_send_retire_keys",
+                               side_effect=lambda *args: (sent.append(args[2]) or (1, "stopped-by-the-test", False))), \
+             contextlib.redirect_stdout(io.StringIO()):
+            s._resume_retire_obligation(duty, self.store)
+        return sent, self.store.get(duty["id"])
+
+    def after_accepting(self, *, over, window_gone=False):
+        self.assertEqual(self.hand_off()[0], 0)
+        _line, row = self.accept(waits="draft")
+        self.over = set(over)
+        with base.patch_split(self.steward, "_pid_identity_ok", side_effect=lambda pid, start: not (window_gone and pid == 22)):
+            return self.retire_pass(self.store.get(row["acceptance"]["retire_id"]))
+
+    def test_an_ended_successor_keeps_the_old_window_and_ends_its_retire(self):
+        sent, duty = self.after_accepting(over=["successor"])
+        self.assertEqual((sent, duty["state"], duty["observation"]["reason"]), ([], "cancelled", "handoff-successor-ended"))
+
+    def test_a_closed_window_counts_while_the_census_has_no_answer(self):
+        sent, duty = self.after_accepting(over=[], window_gone=True)
+        self.assertEqual((sent, duty["state"]), ([], "cancelled"))
+
+    def test_a_successor_not_confirmed_over_changes_nothing(self):
+        self.assertEqual(self.after_accepting(over=[])[0], ["w1:p1"])
+
+    def test_a_successor_that_handed_on_itself_has_not_ended(self):
+        self.assertEqual(self.hand_off()[0], 0)
+        _line, row = self.accept(waits="draft")
+        self.handover.record_retire_handover("successor", "claude", "third", "claude", jobs=self.jobs_path,
+                                             successor_seat=self.tidy._pane_seat_of("w1:p3"))
+        self.over = {"successor"}
+        self.assertEqual(self.retire_pass(self.store.get(row["acceptance"]["retire_id"]))[0], ["w1:p1"])
+
+    def test_a_new_handoff_after_an_accepted_one_was_closed_starts_over(self):
+        self.start_over(accepted=True)
+
+    def test_a_new_handoff_after_one_closed_before_accepting_starts_over(self):
+        self.start_over(accepted=False)
+
+    def start_over(self, accepted):
+        meta = self._register_job()
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle")
+        self.assertEqual(self.hand_off()[0], 0)
+        first = self.accept()[1]["acceptance"]["retire_id"] if accepted else None
+        self.over = {"successor"}
+        self.identities["w1:p3"] = dict(self.identities["w1:p2"], session_id="second", pane="w1:p3",
+                                        foreground={"pid": 33, "start": "303"})
+        self.successor_sid, self.successor_pane = "second", "w1:p3"
+        self._advance(1)
+        start = self.steward._start_request.side_effect
+
+        def starting(args):  # a runtime just starting leaves the census without an answer
+            self.over = set()
+            return start(args)
+        self.steward._start_request.side_effect = starting
+        with mock.patch.object(self.steward, "_proven_pane", return_value=None):
+            code, lines, err = self._run(["handoff", "--text", "진행 중: 다시 넘기는 카드"])
+        self.assertEqual((code, len(self.start_calls)), (0, 2), (lines, err))
+        line, row = self.accept(sid="second", pane="w1:p3")
+        self.assertIn("retire=reserved", line)
+        self.assertEqual(self.handover.effective_parent(meta, self.jobs_path), "second")
+        self.assertEqual((len(self.handover.resolved_steward_relations("claude", "second")),
+                          self.handover.resolved_steward_relations("claude", "predecessor")
+                          + self.handover.resolved_steward_relations("claude", "successor")), (1, []))
+        self.assertEqual([r[:2] for r in self.watches() if r[1] == "-"], [("second", "-")])
+        if first:
+            self.assertEqual(self.store.get(first)["state"], "cancelled")
+        self.assertEqual(self.store.get(row["acceptance"]["retire_id"])["intent"]["requester"]["session_id"], "second")
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual(self.handover.effective_parent(meta, self.jobs_path), "second")
+        self.assertEqual([argv[-3:] for argv in self.finish(row)[0]], [["rename", "w1:p3", "backlog"]])
+
+
+class SupervisorRoleTest(WatchBase):
 
     def role(self, harness, sid):
         return [{(t.get("harness"), t.get("session_id"), t.get("ts")) for t in row["targets"]}
                 for row in self.handover.resolved_steward_relations(harness, sid)]
 
-    def role_goes_on(self, old, new, seated=True):
-        seat = self.tidy._pane_seat_of("w1:p1").as_dict() if seated else None
-        with mock.patch.object(peer_message, "_check_on", return_value=True), \
-             mock.patch.object(peer_message, "_steward_check") as check, \
-             mock.patch.object(self.steward, "cmd_watch", return_value=0) as armed:
-            for to in ({"harness": "codex", "session_id": "child"}, {"harness": new, "session_id": "successor"}):
-                self.assertTrue(peer_message.grant_steward(old, "predecessor", to, "watch", TS, source="watch",
-                                                           steward_seat=seat)["written"])
-            root = self.steward._watch_root(); root.mkdir(parents=True, exist_ok=True)
-            for watch_id, sid in (("a" * 16, "child"), ("b" * 16, "successor")):
-                self.steward._watch_paths(watch_id, root).arm.write_text(json.dumps({
-                    "schema_version": 1, "watch_id": watch_id, "target": sid, "server": "default", "armed_ts": TS,
-                    "refs": ["r1"], "until": ["idle"], "timeout": 60, "wake": "hook", "wake_requested": "auto",
-                    "steward": {"harness": old, "session_id": "predecessor", "project": "p"},
-                    "agent": {"harness": "codex" if sid == "child" else new, "session_id": sid, "name": sid, "pane": "%9"}}))
-            self.assertEqual(self.hand_off(old, new)[0], 0)
-            self.assertEqual(len(self.role(old, "predecessor")), 1, "the role stays until the successor accepts")
-            _line, row = self.accept(new)
-            # The successor is no target of its own; the child keeps the time it was chosen.
-            self.assertEqual(self.role(new, "successor"), [{("codex", "child", TS)}])
-            self.assertEqual(self.role(old, "predecessor"), [])
-            self.assertFalse(peer_message.steward_marker_path(old, "predecessor").exists())
-            if seated:  # a seatless role's own check ends at its next due look instead
-                self.assertIn(mock.call("settle_session", old, "predecessor", reason="handed-over"), check.call_args_list)
-            follow, = [call.args[0] for call in armed.call_args_list]
-            self.assertEqual((follow.target, follow.until, follow.ref, follow.wake, follow.wake_requested, follow.steward_identity),
-                             ("codex:child", ["idle"], ["r1"], "none", "auto", ("successor", new, "p")))
-            self.assertEqual(follow.steward_seat["key"], self.tidy._pane_seat_of("w1:p2").key)
-            for watch_id in ("a" * 16, "b" * 16):
-                paths = self.steward._watch_paths(watch_id, root)
-                self.assertEqual(json.loads(paths.receipt.read_text())["state"], "released")
-            # A replayed acceptance finds nothing left to carry and arms no second watch.
-            self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-            self.assertEqual((armed.call_count, self.role(new, "successor")), (1, [{("codex", "child", TS)}]))
+    def role_goes_on(self, old, new):
+        self.seat(old, new)
+        self.watch("codex:child", "--until", "idle", "--ref", "r1")
+        chosen, = self.role(old, "predecessor")
+        self.assertEqual(self.hand_off(old, new)[0], 0)
+        self.assertEqual(self.role(old, "predecessor"), [chosen], "the role stays until the successor accepts")
+        _line, row = self.accept(new)
+        self.assertEqual((self.role(new, "successor"), self.role(old, "predecessor")), ([chosen], []))
+        self.assertFalse(peer_message.steward_marker_path(old, "predecessor").exists())
+        self.assertIn(mock.call("settle_session", old, "predecessor", reason="handed-over"), self.check.call_args_list)
+        self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
+        mine, = [arm for arm in self.arms() if arm["steward"]["session_id"] == "successor"]
+        self.assertEqual((mine["until"], mine["refs"], mine["wake"], mine["wake_requested"], mine["steward"]["harness"]),
+                         (["idle"], ["r1"], "none", "auto", new))
+        self.assertEqual(mine["steward_seat"]["key"], self.tidy._pane_seat_of("w1:p2").key)
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)  # a replay adds nothing
+        self.assertEqual((len(self.watches()), self.role(new, "successor")), (2, [chosen]))
 
     def test_a_role_that_cannot_be_read_keeps_the_acceptance_pending(self):
         self.assertEqual(self.hand_off()[0], 0)
@@ -334,9 +580,9 @@ class RunningRoute(without_its_tests(routes.Cases)):
 for _old, _new in PAIRS:  # one case each: every one needs its own state root
     setattr(OneCommandTest, f"test_{_old}_hands_its_own_seat_to_{_new}_with_one_command",
             lambda self, old=_old, new=_new: self.one_command(old, new))
-for _old, _new, _seated in (("claude", "claude", True), ("codex", "claude", True), ("claude", "opencode", False)):
+for _old, _new in PAIRS:
     setattr(SupervisorRoleTest, f"test_the_role_and_watches_of_{_old}_go_on_in_{_new}",
-            lambda self, old=_old, new=_new, seated=_seated: self.role_goes_on(old, new, seated))
+            lambda self, old=_old, new=_new: self.role_goes_on(old, new))
 for _harness in ("claude", "codex", "opencode"):
     _name = f"RunningRoute{_harness.title()}Test"
     globals()[_name] = type(_name, (RunningRoute, unittest.TestCase), {"harness": _harness})
