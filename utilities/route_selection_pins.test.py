@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -688,6 +689,30 @@ class CliComposeTest(IsolatedCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("warning=dispatch-defaults:profiles.deep.primary includes opencode", result.stderr)
         self.assertIsNotNone(route)
+
+    def test_a_pin_on_a_tier_turned_off_is_said_at_compose(self):
+        self.config(ALL_ENABLED)
+        runtime = self.home / "opencode-runtime"
+        path = runtime / "agent-config" / "models.conf"
+        path.parent.mkdir(parents=True)
+        shipped = (ROOT / "adapters/opencode/config/models.conf").read_text(encoding="utf-8")
+        path.write_text(re.sub(r"^(CFG_MODEL_PROFILE_(?:TOP|DEEP|BALANCED_DEEP))=.*$", r"\1=off",
+                               shipped, flags=re.MULTILINE), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HEARTING_MODEL_CONFIG_HOME": str(runtime)}):
+            os.environ.pop("HEARTING_WORKER_HOME", None)
+            result, route = self.run_cli("--intensity", "strong", "--pin", "owner=opencode")
+            other, _ = self.run_cli("--intensity", "strong", "--pin", "owner=claude")
+            worker, _ = self.run_cli("--intensity", "strong", "--pin", "worker=opencode")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(route)   # said, not refused: the launcher still decides
+        self.assertIn(route["owner_model_profile"], {"deep", "balanced-deep"})
+        self.assertEqual(
+            [line for line in result.stderr.splitlines() if line.startswith("warning=pin-tier-off:")],
+            [f"warning=pin-tier-off:owner: opencode profile '{route['owner_model_profile']}' has no model set "
+             "(that tier is off in its models.conf); a start with this pin is refused -- turn the tier on, "
+             "or move the pin with `start --pin owner=<harness>`"])
+        self.assertNotIn("pin-tier-off", other.stderr)
+        self.assertIn("warning=pin-tier-off:worker: opencode profile", worker.stderr)
 
     def test_a_top_model_pin_on_the_owner_warns_and_keeps_the_tool(self):
         self.config(ALL_ENABLED)

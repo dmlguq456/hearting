@@ -1223,9 +1223,34 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason'],result['required_action'],result['parent_next']),
                          ('waiting-capacity','owner-launch-not-started','wait-for-auto-resume','end-turn'),result)
         self.assertEqual((result['launch_reason'],result['retry_at']),('admission-busy','2026-10-07T12:01:00Z'))
-        self.assertIn('did not start and nothing ran',result['next_step'])
+        self.assertIn('did not start (admission-busy) and nothing ran',result['next_step'])
         self.assertNotIn('retry_when',result)
         self.assertEqual(len(self.calls),launches)
+
+    def test_a_refused_owner_replacement_says_why_instead_of_retry_later(self):
+        self.start();self.ready=self.released=True;self.start()
+        owner=W.attempt_id(self.route,'owner')
+        row=next(line for line in self.jobs.read_text().splitlines() if 'attempt_id='+owner+',' in line)
+        self.jobs.write_text(self.jobs.read_text().replace(row,row.replace('\topen\t','\tdone\t')+',note=dead-exact-pid'))
+        pending={'state':'needs-attention','reason':'replacement-launch-pending','attempt_id':'att-owner-replacement',
+                 'source_attempt_id':owner,'node':'__owner__','launcher_exit':73,
+                 'launcher_diagnostic':'check=failed\nreason=replacement-input-tuple-mismatch\n'
+                     'detail=axis=adapter-permission field=opencode_permission.rules predecessor=[' + 'x'*8000 + ']'}
+        with mock.patch('dispatch_replacement.advance',return_value=pending):
+            result=self.start()
+        self.assertEqual((result['reason'],result['launch_reason']),
+                         ('replacement-launch-pending','replacement-input-tuple-mismatch'),result)
+        for text in ('replacement-input-tuple-mismatch','axis=adapter-permission field=opencode_permission.rules',
+                     'refused again'):
+            self.assertIn(text,result['next_step'])
+        self.assertNotIn('Retry resume_command after the exact launch settles',result['next_step'])
+        self.assertLess(len(result['next_step']),600)
+        self.assertNotIn('retry_when',result)
+        self.assertNotIn('next_action',result)
+        # A launcher that named no refusal is still waiting to settle.
+        with mock.patch('dispatch_replacement.advance',return_value={**pending,'launcher_diagnostic':''}):
+            result=self.start()
+        self.assertEqual(result['next_step'],'Retry resume_command after the exact launch settles.')
 
     def test_replacement_wait_line_says_the_reason_and_counts_uncommitted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1303,7 +1328,7 @@ class WorkStartTest(unittest.TestCase):
         self.assertIn("capability-route.py", result["recovery_command"])
         self.assertIn("start", result["recovery_command"])
         self.assertNotIn("harvest", result["recovery_command"])
-        self.assertIn("did not start and nothing ran", result["next_step"])
+        self.assertIn("did not start (admission-busy) and nothing ran", result["next_step"])
         self.assertEqual(len(self.calls), 1)   # one launch per start, however it ended
 
     def test_owner_preparation_busy_with_no_row_is_started_again_by_the_runtime(self):
@@ -1339,6 +1364,60 @@ class WorkStartTest(unittest.TestCase):
                               subprocess.CompletedProcess(command, 65, "check=failed\nreason=x\n", ""))
         self.assertEqual((result["state"], result["reason"]), ("needs-attention", "owner-launch-not-admitted"))
         self.assertNotEqual(result.get("required_action"), "resume-later")
+
+    def _refused(self, *fields, exit_code=65):
+        self.route["nodes"] = []
+        output = "\n".join(("check=failed", *fields, "child_spawned=0")) + "\n"
+        return W.start_work(self.route, self.path, self.jobs, run=lambda command, **kwargs:
+                            subprocess.CompletedProcess(command, exit_code, output, ""))
+
+    def test_owner_launch_refused_for_an_off_tier_names_the_harness_and_tier(self):
+        import start_receipt
+        result = self._refused("reason=profile-not-set:opencode profile 'deep' has no model set "
+                               "(that tier is off in its models.conf)")
+        self.assertEqual((result["state"], result["reason"]), ("needs-attention", "owner-launch-not-admitted"))
+        self.assertTrue(result["launch_reason"].startswith("profile-not-set:"), result)
+        line = start_receipt.next_line(result)
+        for text in ("opencode profile 'deep'", "off in its models.conf", "expected to be refused again"):
+            self.assertIn(text, result["next_step"])
+            self.assertIn(text, line)
+        self.assertNotIn("temporary", line)
+        self.assertNotEqual(result.get("required_action"), "resume-later")
+
+    def test_owner_launch_refusal_carries_the_launcher_detail_and_hint(self):
+        result = self._refused("reason=opencode-model-unavailable",
+                               "detail=provider=opencode-go reason=credential-expired", exit_code=64)
+        self.assertEqual(result["launch_reason"], "opencode-model-unavailable")
+        self.assertIn("opencode-model-unavailable (provider=opencode-go reason=credential-expired)",
+                      result["next_step"])
+        result = self._refused("reason=explicit-adapter-outside-route-evidence", "hint=drop --adapter")
+        self.assertIn("explicit-adapter-outside-route-evidence; drop --adapter", result["next_step"])
+
+    def test_a_temporary_owner_refusal_reads_differently_from_a_permanent_one(self):
+        temporary = self._refused("reason=opencode-runtime-version-unavailable", exit_code=69)["next_step"]
+        permanent = self._refused("reason=opencode-model-unavailable", exit_code=64)["next_step"]
+        self.assertIn("opencode-runtime-version-unavailable", temporary)
+        self.assertIn("temporary", temporary)
+        self.assertNotIn("refused again", temporary)
+        self.assertIn("refused again", permanent)
+        self.assertNotIn("temporary", permanent)
+        self.assertNotIn("in about a minute", permanent)
+
+    def test_a_never_started_owner_with_a_permanent_cause_is_not_restarted_by_the_runtime(self):
+        import capacity_auto_resume as CAP
+        self.route["nodes"] = []
+        def arm(result, route_file, jobs, **kwargs):   # the real wake condition, without a detached process
+            pause = CAP._pause(result, lambda: 0.0)
+            return pause and {"record": "/x.json", "resume_at": "2026-10-07T12:01:00Z", "state": "armed",
+                              "cause": pause[1]}
+        with mock.patch("capacity_auto_resume.arm", side_effect=arm):
+            result = W.start_work(self.route, self.path, self.jobs,
+                                  run=self._unstarted_run("worker-route-binding-invalid"))
+        self.assertEqual((result["state"], result["reason"], result["required_action"]),
+                         ("needs-attention", "owner-launch-not-started", "inspect-preparation"), result)
+        self.assertNotIn("auto_resume", result)
+        self.assertIn("worker-route-binding-invalid (admission lock busy)", result["next_step"])
+        self.assertIn("refused again", result["next_step"])
 
     def test_outcome_of_a_never_started_owner_points_at_start(self):
         aid = W.attempt_id(self.route, "owner")

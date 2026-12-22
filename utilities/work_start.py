@@ -983,15 +983,76 @@ def _never_started(status, meta):
     return never_started(status, meta)
 
 
-def _launch_failure_reason(launch):
-    """The `reason=` of the launcher receipt's last `check=failed` block, or `-`."""
-    lines = (launch.get("receipt") or "").splitlines()
+def _failed_check(text):
+    """The first value of each field in the launcher output's last `check=failed` block."""
+    lines = (text or "").splitlines()
     starts = [index for index, line in enumerate(lines) if line == "check=failed"]
+    fields = {}
     for line in lines[starts[-1] + 1:] if starts else []:
         key, sep, value = line.partition("=")
-        if sep and key == "reason":
-            return value
-    return "-"
+        if sep and key in {"reason", "detail", "hint", "retryable"}:
+            fields.setdefault(key, value)
+    return fields
+
+
+def _launch_failure_reason(launch):
+    """The `reason=` of the launcher receipt's last `check=failed` block, or `-`."""
+    return _failed_check(launch.get("receipt")).get("reason", "-")
+
+
+# Refusals the same start can get past by itself. Every other named cause has to be cleared first.
+_TEMPORARY_REFUSALS = frozenset({
+    "admission-busy", "handover-unreadable", "model-worker-governor-denied",
+    "opencode-runtime-version-unavailable",   # the version probe also times out on a loaded machine
+})
+_CAUSE_LIMIT = 240   # a permission comparison runs to thousands of characters; its head names the field
+
+
+def _launch_refusal(text, exit_code=None):
+    """What the launcher said when it refused, as `{reason, cause, temporary}`; None when it named nothing."""
+    fields = _failed_check(text)
+    reason = fields.get("reason")
+    if not reason or reason == "-":
+        return None
+
+    def clipped(value):
+        value = " ".join(value.split())
+        return value if len(value) <= _CAUSE_LIMIT else value[:_CAUSE_LIMIT] + "…"
+
+    cause = clipped(reason)
+    detail, hint = fields.get("detail"), fields.get("hint")
+    if detail and detail not in reason:
+        cause += f" ({clipped(detail)})"
+    if hint and hint != detail:
+        cause += f"; {clipped(hint)}"
+    return {"reason": reason, "cause": cause,
+            "temporary": (reason.partition(":")[0] in _TEMPORARY_REFUSALS or fields.get("retryable") == "1"
+                          or exit_code == 75)}
+
+
+def _refusal_step(refusal, what="The owner"):
+    """The one line a refused start leaves: the cause, and whether running it again can help."""
+    opening = f"{what} did not start: {refusal['cause']}. Nothing ran. "
+    if refusal["temporary"]:
+        return opening + ("This refusal is temporary: run resume_command again in about a minute; "
+                          "if the same reason comes back, inspect it.")
+    return opening + ("The same start with the same inputs is expected to be refused again: "
+                      "clear what the reason names, then run resume_command.")
+
+
+def _with_replacement_refusal(attention, replacement):
+    """A replacement left pending by a refusing launcher says why instead of "retry later"."""
+    if replacement.get("reason") != "replacement-launch-pending":
+        return attention
+    refusal = _launch_refusal(replacement.get("launcher_diagnostic"), replacement.get("launcher_exit"))
+    if refusal is None:
+        return attention
+    attention = {**attention, "launch_reason": refusal["reason"],
+                 "next_step": _refusal_step(refusal, "The replacement")}
+    if not refusal["temporary"]:
+        attention.pop("next_action", None)
+        attention.pop("retry_when", None)
+    return attention
 
 
 def _wait_fields(attempts, rows, resume):
@@ -3058,37 +3119,42 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     if aid not in rows:
         if refusal:
             return _capacity_wait(result, aid, "owner", refusal, resume, clock)
-        launch_reason = _launch_failure_reason(result["launches"][-1]) if result["launches"] else "-"
+        launch = result["launches"][-1] if result["launches"] else {}
+        launch_reason = _launch_failure_reason(launch)
+        refusal = _launch_refusal(launch.get("receipt"), launch.get("exit_code"))
+        explained = {"launch_reason": launch_reason, "next_step": _refusal_step(refusal)} if refusal else {}
         if launch_reason.startswith("execution-access-"):
-            return {**result, "state": "needs-attention", "reason": launch_reason,
-                    "launch_reason": launch_reason}
-        if result["launches"] and _launch_failure_reason(result["launches"][-1]).partition(":")[0] == "admission-busy":
+            return {**result, "state": "needs-attention", "reason": launch_reason, **explained}
+        if launch_reason.partition(":")[0] == "admission-busy":
             # The launcher's preparation timed out on a held admission lock before any row existed.
             return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
                     "required_action": "resume-later", "launch_reason": "admission-busy",
                     "recovery_command": resume,
                     "next_step": "The owner did not start: the artifact admission lock stayed busy. Nothing ran; "
                         "run resume_command again later (after about a minute) and it starts the owner again."}
-        if result["launches"]:
-            launch = result["launches"][-1]
-            receipt_text = launch.get("receipt") or ""
-            if ("reason=non-git-route-invalid" in receipt_text
-                    and "detail=source-mutating route" in receipt_text):
-                return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
-                        "required_action": "inspect-preparation",
-                        "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "
-                                      "git init 후 다시 시작하거나, 이 세션에서 --shape direct로 진행")}
-        return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted"}
+        receipt_text = launch.get("receipt") or ""
+        if ("reason=non-git-route-invalid" in receipt_text
+                and "detail=source-mutating route" in receipt_text):
+            return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
+                    "required_action": "inspect-preparation", "launch_reason": launch_reason,
+                    "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "
+                                  "git init 후 다시 시작하거나, 이 세션에서 --shape direct로 진행")}
+        return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted", **explained}
     status, metadata = rows[aid]
     if launched_now and _never_started(status, metadata):
         # One launch per start: the next start launches this same work again, so no wait is armed here.
-        reason = _launch_failure_reason(result["launches"][-1])
-        return {**result, "state": "needs-attention", "reason": "owner-launch-not-started",
-                "required_action": "resume-later", "owner_attempt_id": aid, "launch_reason": reason,
-                "recovery_command": resume,
-                "next_step": f"The owner did not start ({reason}); nothing ran and nothing failed. "
-                    "Run resume_command again later (for a busy admission lock, after about a minute); "
-                    "it starts the owner again."}
+        launch = result["launches"][-1]
+        reason = _launch_failure_reason(launch)
+        refusal = _launch_refusal(launch.get("receipt"), launch.get("exit_code"))
+        stopped = {**result, "state": "needs-attention", "reason": "owner-launch-not-started",
+                   "owner_attempt_id": aid, "launch_reason": reason, "recovery_command": resume}
+        if refusal and not refusal["temporary"]:
+            # Not resume-later: the runtime would start the same inputs again and be refused again.
+            return {**stopped, "required_action": "inspect-preparation", "next_step": _refusal_step(refusal)}
+        return {**stopped, "required_action": "resume-later",
+                "next_step": f"The owner did not start ({refusal['cause'] if refusal else reason}); nothing ran "
+                    "and nothing failed. Run resume_command again later (for a busy admission lock, after about "
+                    "a minute); it starts the owner again."}
     result.update(owner_attempt_id=aid, owner_started=metadata.get("launch_started") == "1",
                   # A later turn's number and session, or the session of an owner that took over from another.
                   **(_turn_fields(metadata, jobs) or ({"session": metadata["session"]} if metadata.get("session") else {})))
@@ -3130,7 +3196,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     wait_line = _replacement_wait_line(replacement, path)
                     if wait_line is not None:
                         attention["next_step"] = wait_line
-                    return attention
+                    return _with_replacement_refusal(attention, replacement)
             # The owner input path takes no text for a PASS row, so no correction is offered here.
             return {**{key: value for key, value in result.items() if key != "correction_command"},
                     "state": "needs-attention", "reason": "workflow-executor-exited",
@@ -3268,7 +3334,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             attention.pop("retry_when", None)
         if replacement["reason"] == "replacement-workflow-not-open":
             attention["close_command"] = _close_command(path, jobs)   # the way its next_step names
-        return attention
+        return _with_replacement_refusal(attention, replacement)
     if not owner_choice.allowed and owner_choice.state != "settle":
         attention = {**result, "state": "needs-attention", "reason": owner_choice.reason,
                 "next_action": owner_choice.next_action, "retry_when": owner_choice.retry_when,
@@ -4111,7 +4177,9 @@ def _arm_capacity_resume(result, path, jobs):
                     f"{', '.join(result['live_pids'])} is still alive, so no replacement started. " if result.get("live_pids") else
                     "The answer is kept; the owner's exit cleanup is still being confirmed, so no replacement started. "
                     if result.get("reason") == "replacement-process-unverifiable" else
-                    "Nothing failed: the owner did not start and nothing ran. ")
+                    "Nothing failed: the owner did not start"
+                    + (f" ({result['launch_reason']})" if result.get("launch_reason") else "")
+                    + " and nothing ran. ")
                     + f"The runtime runs resume_command itself at {armed['resume_at']} and then leaves this session one "
                     "notice of the result; there is nothing to run now. resume_command stays valid to try earlier."}
     if armed.get("cause") == "launch-capacity":
