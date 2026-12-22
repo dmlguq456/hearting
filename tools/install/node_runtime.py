@@ -17,6 +17,7 @@ at the expose path is reported, never touched.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -230,6 +231,21 @@ def _reuse_managed(dry_run: bool) -> dict | None:
     return _result("ok", "reusing managed node v%d.%d.%d" % version + f" at {current}")
 
 
+def _reuse_installed() -> dict | None:
+    """Any other Node the panel can use that the caller's PATH misses.
+
+    A shell like ``ssh host 'hearting update'`` sees neither ``~/.local/bin``
+    nor a version manager; that host needs no second Node.
+    """
+    try:
+        import session_shell_install
+
+        node = session_shell_install.installed_node()
+    except Exception:  # an unreadable panel source leaves the download path as it was
+        return None
+    return None if node is None else _result("ok", f"reusing node at {node}")
+
+
 def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
     """Reuse a compatible node, else install a verified LTS. Never raises.
 
@@ -246,9 +262,9 @@ def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
             return _result(
                 "ok", "reusing node v%d.%d.%d from PATH" % found
             )
-        managed = _reuse_managed(dry_run)
-        if managed is not None:
-            return managed
+        present = _reuse_managed(dry_run) or _reuse_installed()
+        if present is not None:
+            return present
         arch = _ARCHES.get(platform.machine())
         if platform.system() != "Linux" or arch is None:
             return _result(
@@ -319,5 +335,7 @@ def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
         return _result(
             "warning", f"node install failed: {stderr[0] if stderr else exc}"
         )
-    except (OSError, urllib.error.URLError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError,
+            subprocess.TimeoutExpired) as exc:
+        # HTTPException: a response cut off in transit is a failed fetch like any other.
         return _result("warning", f"node install failed: {exc}")
