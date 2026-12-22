@@ -105,10 +105,11 @@ not know which those are. Name a command of yours that does in
 your home directory, for at most 30 seconds. It prints one finding a line —
 `differs <path>`, `missing <what> <name>`, or `optional <what> <name>`; any
 other line is shown as it is — and exits 1 when something differs or is
-missing, else 0. It must not print secret values. Hearting only shows the
-answer: it changes no setting, and the result and exit code of the join and of
-`verify` stay the same whatever the check does. On a device where no check is
-named, the join says so in one line and `verify` says nothing.
+missing, else 0. Keep secret values out of both the command and what it
+prints. Hearting only shows the answer: it changes no setting, and the result
+and exit code of the join and of `verify` stay the same whatever the check
+does. On a device where no check is named, the join says so in one line and
+`verify` says nothing.
 
 ## User model configuration
 

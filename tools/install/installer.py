@@ -486,8 +486,8 @@ def _personal_setup(*, verify=False):
     try:
         result = personal_setup.check()
         return result, personal_setup.lines(result, verify=verify)
-    except Exception as exc:
-        return {"status": "failed", "detail": str(exc)}, [f"personal setup check: not shown ({exc})"]
+    except (Exception, KeyboardInterrupt) as exc:
+        return {"status": "failed", "detail": repr(exc)}, [f"personal setup check: not shown ({exc!r})"]
 
 
 def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeout=None):

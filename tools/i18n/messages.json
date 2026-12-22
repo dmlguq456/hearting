@@ -6002,6 +6002,10 @@
    "en": "stopped, not finished within {seconds} s",
    "ko": "{seconds}초 안에 끝나지 않아 멈췄습니다"
   },
+  "personal_setup.too_much": {
+   "en": "it printed too much, so only the first part was read",
+   "ko": "출력이 너무 많아 앞부분만 읽었습니다"
+  },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."

@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture_env  # noqa: E402
 import installer  # noqa: E402
+import personal_setup  # noqa: E402
 
 JOINED = '{"status": "ok", "migration_state": "active", "reason": "joined", "sync_exit_code": 0}'
 REFUSED = '{"status": "hard-failure", "migration_state": "legacy", "reason": "store-not-empty"}'
@@ -130,43 +131,63 @@ class PersonalSetupTest(unittest.TestCase):
             subprocess.run([sys.executable, "-c", held])
         """)
 
-        def read(want, deadline=time.monotonic() + 45):
-            while time.monotonic() < deadline:
-                with contextlib.suppress(BlockingIOError):
-                    if os.read(reader, 8) == want:
-                        return True
-                time.sleep(0.02)
+        def read(want):
+            with contextlib.suppress(BlockingIOError):
+                return os.read(reader, 8) == want
             return False
 
-        real, limits = subprocess.Popen.wait, []
+        # The limit passes once the check's child is up, however slow this host is.
+        clock = [0.0]
 
-        def wait(process, timeout=None):
-            if timeout is not None and not limits:
-                limits.append(timeout)
-                self.assertTrue(read(b"up"), "the check's child never started")
-                timeout = 0.05  # the limit has passed; the check is still running
-            return real(process, timeout)
+        def now():
+            if read(b"up"):
+                clock[0] = personal_setup.SECONDS
+            return clock[0]
 
-        with mock.patch.object(subprocess.Popen, "wait", wait):
+        with mock.patch.object(personal_setup, "time", mock.Mock(monotonic=now)):
             code, lines = self.join()
-        self.assertEqual((code, limits), (0, [30]))
+        self.assertEqual(code, 0)
         self.assertEqual(lines[-3:], ["sync exit: 0",
                                       "개인 설정 점검: 30초 안에 끝나지 않아 멈췄습니다 · 다름 0 · 빠짐 1 · 선택 0",
                                       "  missing plugin example-guard"])
-        self.assertTrue(read(b""), "a child of the stopped check went on")
+        deadline = time.monotonic() + 45
+        while not (gone := read(b"")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(gone, "a child of the stopped check went on")
+
+    def test_a_check_that_prints_without_end_is_stopped_early(self):
+        self.set_check("""\
+            while True:
+                print("differs file " + "x" * 80)
+        """)
+        with mock.patch.object(personal_setup, "SECONDS", 600):
+            code, lines = self.join()
+        at = lines.index("sync exit: 0") + 1
+        self.assertEqual((code, len(lines[at:])), (0, 22))
+        self.assertTrue(lines[at].startswith("개인 설정 점검: 출력이 너무 많아 앞부분만 읽었습니다 · 다름 "), lines[at])
+
+    def test_a_child_left_behind_neither_holds_the_check_nor_changes_its_answer(self):
+        # The child keeps the check's output open, silent, until this pipe closes.
+        hold, let_go = os.pipe()
+        self.addCleanup(os.close, let_go)
+        os.set_inheritable(hold, True)
+        self.set_check(f"""\
+            for n in range(3000):
+                print("differs file", n)
+            subprocess.Popen([sys.executable, "-c", "import os; os.read({hold}, 1)"], close_fds=False)
+            raise SystemExit(1)
+        """)
+        real = subprocess.Popen
+        with mock.patch.object(personal_setup.subprocess, "Popen",
+                               lambda *a, **k: real(*a, **{**k, "pass_fds": (hold,)} if "start_new_session" in k else k)):
+            code, lines = self.join()
+        os.close(hold)
+        self.assertEqual(code, 0)
+        self.assertIn("개인 설정 점검: 다름 3000 · 빠짐 0 · 선택 0", lines)
 
     def test_ctrl_c_ends_the_check_and_keeps_the_join_result(self):
         self.set_check("raise SystemExit(0)")
-        real = subprocess.Popen.wait
-        calls = []
-
-        def wait(process, timeout=None):
-            if timeout is not None and not calls:
-                calls.append(process)
-                raise KeyboardInterrupt
-            return real(process, timeout)
-
-        with mock.patch.object(subprocess.Popen, "wait", wait):
+        with mock.patch.object(personal_setup.select, "select", side_effect=KeyboardInterrupt):
             code, lines = self.join()
         self.assertEqual((code, lines[-2]), (0, "sync exit: 0"))
         self.assertIn("끝나기 전에 멈췄습니다", lines[-1])
@@ -200,6 +221,27 @@ class PersonalSetupTest(unittest.TestCase):
                 self.assertEqual((code, lines[:-1]), (0, plain))
                 self.assertIn("설정을 읽지 못했습니다", lines[-1])
                 self.assertEqual(self.run_command("config", "status")[0], installer.EXIT_VERIFY_FAIL)
+
+    def test_an_error_about_a_file_it_was_given_is_not_a_missing_check(self):
+        script = self.home / "my-check"
+        script.write_text('#!/bin/sh\necho "error: cannot write $2"\nexit 2\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.set_command("~/my-check", "--report", "~/gone/report.txt")
+        shown = self.join()[1][-2:]
+        self.assertIn("종료 코드 2로 끝나", shown[0])
+        self.assertEqual(shown[1], f"  error: cannot write {self.home}/gone/report.txt")
+
+    def test_the_command_is_shown_without_url_credentials_and_always_prints(self):
+        self.set_check("print('missing tool x')\nraise SystemExit(1)")
+        self.set_command(sys.executable, "~/my check.py", "https://user:hidden@example.invalid/x", "\udcff")
+        for argv in (("memory", "join", "--remote-url", "git@example.invalid:owner/repo.git", "--json"),
+                     ("config", "status", "--json")):
+            with self.subTest(argv=argv):
+                code, lines = self.run_command(*argv)
+                text = "\n".join(lines)
+                text.encode("utf-8")
+                self.assertIn("example.invalid/x", text)
+                self.assertNotIn("hidden", text)
 
     def test_long_output_is_cut_and_terminal_controls_are_taken_out(self):
         self.set_check("""\
@@ -267,6 +309,7 @@ class PersonalSetupTest(unittest.TestCase):
             plain = self.run_command("verify", "--runtime", "claude")[1]
             for body, said in ((FINDINGS, "! personal-setup.check 다름 1 · 빠짐 1 · 선택 1"),
                                ("raise SystemExit(0)", "✓ personal-setup.check 빠진 것 없음"),
+                               ("print('missing tool x')", "! personal-setup.check 다름 0 · 빠짐 1 · 선택 0"),
                                ("raise SystemExit(7)", "! personal-setup.check 종료 코드 7로 끝나 다 보지 못했을 수 있습니다")):
                 with self.subTest(body=body):
                     self.set_check(body)
