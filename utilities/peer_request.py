@@ -862,6 +862,43 @@ def discussion_summary(result, remaining, evidence):
     return "결론: %s\n남은 이견: %s\n근거: %s" % (result or "-", remaining or "-", evidence or "-")
 
 
+# A summary nobody wrote is stored as who and which step, never as a sentence: each reader words it in its own language.
+# (An older record's `summary` is the sentence itself and is read as it stands.)
+_SUMMARY_PARTS = ("result", "remaining", "evidence")
+
+
+def _unanswered(endpoint, reason=None):
+    """A session without a final answer: what it said instead (a refusal), else the step it did not take."""
+    return {"who": _name(endpoint), **({"stage": "final"} if reason is None else {"text": reason})}
+
+
+def _automatic_summary(result, remaining, evidence):
+    return {key: [item for item in items if item] for key, items in zip(_SUMMARY_PARTS, (result, remaining, evidence))}
+
+
+def discussion_summary_parts(summary, text=None):
+    """``{"result", "remaining", "evidence"}`` of an automatic summary in the reader's language; ``"-"``: none."""
+    text = text or _ui_text
+
+    def word(item):
+        if not isinstance(item, dict):
+            return str(item)
+        if "who" in item:
+            said = item["text"] if "text" in item else text("fleet.session_panel.request_state_" + item["stage"])
+            return "[%s] %s" % (item["who"], said)
+        return text("fleet.session_panel.discussion_evidence_report", id=item["id"], revision=1, n=item["n"])
+    return {key: " · ".join(word(item) for item in summary.get(key) or ()) or "-" for key in _SUMMARY_PARTS}
+
+
+def discussion_summary_text(summary, text=None):
+    """A stored summary as lines: a written one (or an older record's) as it stands, an automatic one worded here."""
+    if not isinstance(summary, dict):
+        return summary
+    text = text or _ui_text
+    parts = discussion_summary_parts(summary, text)
+    return "\n".join("%s %s" % (text("fleet.session_panel.discussion_" + key), parts[key]) for key in _SUMMARY_PARTS)
+
+
 def discussion_parent(record):
     anchor = record.get("discussion_parent") or (record["id"] if record.get("discussion_pair") else None)
     return anchor if isinstance(anchor, str) and _ID.fullmatch(anchor) else None
@@ -904,13 +941,12 @@ def _pair_summary(records):
         last = replies[-1] if replies else {}
         result.append(answer.get("result"))
         if last.get("kind") != "final":
-            missing = last["result"] if last.get("kind") == "reject" else "최종 답"
-            remaining.append("[%s] %s" % (_name(record["recipient"]), missing))
+            remaining.append(_unanswered(record["recipient"], last["result"] if last.get("kind") == "reject" else None))
         remaining.append(answer.get("remaining"))
-        evidence.extend("%s 판 1 답 %d" % (record["id"], r["n"]) for r in replies)
+        evidence.extend({"id": record["id"], "n": r["n"]} for r in replies)
     if len(records) == 1:
-        remaining.append("[%s] 최종 답" % _name(records[0]["discussion_pair"]["recipient"]))
-    return discussion_summary(*(" · ".join(filter(None, items)) for items in (result, remaining, evidence)))
+        remaining.append(_unanswered(records[0]["discussion_pair"]["recipient"]))
+    return _automatic_summary(result, remaining, evidence)
 
 
 def settle_discussion(record, *, now=None, summary=None, stop=False):
@@ -1071,9 +1107,9 @@ def _cancel_locked(record, reason, now, *, deadline=False):
         cancellation["deadline"] = True
     if discussion_revision(record, target["n"] if target else 1):
         partial = discussion_partial(record) or {}
-        evidence = "%s 판 1 답 %d" % (record["id"], partial["n"]) if partial else ""
-        cancellation["summary"] = discussion_summary(
-            partial.get("result"), partial.get("remaining") or "[%s] 최종 답" % _name(record["recipient"]), evidence)
+        cancellation["summary"] = _automatic_summary(
+            [partial.get("result")], [partial.get("remaining") or _unanswered(record["recipient"])],
+            [{"id": record["id"], "n": partial["n"]}] if partial else [])
     for revision in record["revisions"]:
         if revision.get("state") == "current":
             revision["state"] = "cancelled"
@@ -1676,12 +1712,12 @@ def codex_queue_hold(row):
     return ""
 
 
-def _ui_text(key):
+def _ui_text(key, /, **fields):
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from fleet.config import ui_text
-    return ui_text(key)
+    return ui_text(key, **fields)
 
 
 def hold_words(row, text=None):
@@ -1733,7 +1769,7 @@ def describe(record, *, rows=None, now=None):
         lines.append("cancelled reason=%s%s" % (record["cancel"].get("reason", ""),
                                                  " notice=no-receiver" if record["cancel"].get("notice_skipped") else ""))
         if record["cancel"].get("summary"):
-            lines.extend(record["cancel"]["summary"].splitlines())
+            lines.extend(discussion_summary_text(record["cancel"]["summary"]).splitlines())
     for entry in _sending(record):
         # Reserved, and its sealed message is not there: not confirmed, never dropped.
         what = {"revision": "revision=%d" % entry["n"],

@@ -35,6 +35,7 @@ EXPECTED = Counter({
     "test_a_plan_review_gap_with_nothing_changed_resumes_only_the_gap": 1,
     "test_a_plan_changed_without_a_revision_ends_in_the_integrity_refusal_then_revise_opens_both": 1,
     "test_a_plan_revision_while_a_gap_waits_opens_both_legs_on_the_new_plan": 1,
+    "test_both_plan_reviews_passed_then_unrevised_plan_change_names_revise": 1,
     "test_current_owner_closure_peer_precedes_round_admission": 1,
     "test_replacement_owner_starts_only_primary_and_preserves_original_fail_peer": 1,
     "test_a_dead_primary_beside_a_current_owner_closure_keeps_the_design_binding_refusal": 1,
