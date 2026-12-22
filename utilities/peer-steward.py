@@ -3068,15 +3068,15 @@ _HEIR_ENDED = "handoff-successor-ended"  # confirmed: the handoff was taken back
 def _heir_ended(heir):
     """Whether the session now in ``heir``'s place (itself, or its own confirmed successor) is over.
 
-    The census has no answer while some other runtime is starting; only then does the window process
-    sealed with the handoff tell that ``heir``'s window is gone. A resumed session has another one."""
+    The census has no answer while some other runtime is starting; the window process sealed with
+    the handoff still tells then that ``heir``'s window is gone."""
     import dispatch_seat_handover as handover
     held = handover.resolve_recipient("seat-successor", session=heir["session_id"], harness=heir["harness"])
     if held.state == "unreadable":
         return False
-    window, seen = heir.get("foreground") or {}, _session_liveness(held.harness, held.session_id)
-    return seen == "ended" or (
-        seen == "unknown" and held.state == "no-handover" and _handoff_lifetime_valid(window)
+    window = heir.get("foreground") or {}
+    return _session_ended(held.harness, held.session_id) or (
+        held.state == "no-handover" and _handoff_lifetime_valid(window)
         and not _pid_identity_ok(window["pid"], window["start"]))
 
 
@@ -3188,21 +3188,16 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
     return store, duty
 
 
-def _session_liveness(harness, session_id):
-    """``live``, ``ended`` or ``unknown``: what the Fleet census proves of this exact session."""
+def _session_ended(harness, session_id):
+    """True only when the Fleet census proves this exact session ended."""
     try:
         tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
         from fleet.collectors.steward import session_liveness
-        return session_liveness(harness, session_id, agents=())
+        return session_liveness(harness, session_id, agents=()) == "ended"
     except Exception:  # noqa: BLE001 -- doubt keeps the notification owed
-        return "unknown"
-
-
-def _session_ended(harness, session_id):
-    """True only when the Fleet census proves this exact session ended."""
-    return _session_liveness(harness, session_id) == "ended"
+        return False
 
 
 def _retire_result_requester(duty, identity):
