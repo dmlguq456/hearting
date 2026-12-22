@@ -495,7 +495,7 @@ application.
   accepted without an item identifier; ambiguous sends may be repeated. Before
   every send/retry it checks exact consumed history and `thread/queue/list`.
   Pending or consumed items suppress resend. The durable Hearting ledger remains
-  open until exact consumption or explicit parent harvest is proven; queue
+  open until exact consumption or the parent's own read is proven; queue
   acceptance alone never means the parent processed a result.
 - After a prompt fallback has rendered and durably ACKed its exact records, the
   ACK carrier may best-effort delete the matching pending Hearting queue item.

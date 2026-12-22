@@ -2410,28 +2410,38 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
                 acknowledged.append({**updated, STORAGE_KEY: storage})
         except (pending_delivery.PendingDeliveryError, KeyError, OSError):
             continue
-    # ACK locks are all released before any queue RPC. The caller's exact
-    # session_id is the thread whose prompt rendered this batch.
     if acknowledged and len(acknowledged) == len(records):
-        try:
-            import codex_queue_delivery
-            from codex_queue_dispatch import resolve_queue_socket
-            endpoint = resolve_queue_socket()
-            deadline = time.monotonic() + 1.5
-            with codex_queue_delivery.DeliverySession(
-                    endpoint, timeout=1.0, deadline=deadline) as session:
-                by_storage: dict[str, list[dict]] = {}
-                for seed in acknowledged:
-                    storage = seed.get(STORAGE_KEY) or session_id
-                    by_storage.setdefault(storage, []).append(seed)
-                for storage, seeds in by_storage.items():
-                    codex_queue_delivery.retire_acked_completion(
-                        root, endpoint, session_id, seeds, storage,
-                        timeout=1.0, deadline=deadline, session=session,
-                    )
-        except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
-            pass
+        retire_queue_copies(root, session_id, [
+            (record.get(STORAGE_KEY) or session_id, record) for record in acknowledged])
     return acked
+
+
+def retire_queue_copies(root: Path, session_id: str, acknowledged: list[tuple[str, dict]]) -> None:
+    """Remove the Codex queue's waiting copies of records this session was just acked for.
+
+    ``acknowledged`` holds ``(storage key, acked record)``. Call it with every ACK lock
+    released: it makes queue RPCs. ``session_id`` is the exact thread that received the
+    results; other harnesses' records have no queue copy. Best effort, bounded, silent."""
+    by_storage: dict[str, list[dict]] = {}
+    for storage, record in acknowledged:
+        if record.get("recipient_kind") == "codex-native-queue":
+            by_storage.setdefault(storage, []).append(record)
+    if not by_storage:
+        return
+    try:
+        import codex_queue_delivery
+        from codex_queue_dispatch import resolve_queue_socket
+        endpoint = resolve_queue_socket()
+        deadline = time.monotonic() + 1.5
+        with codex_queue_delivery.DeliverySession(
+                endpoint, timeout=1.0, deadline=deadline) as session:
+            for storage, seeds in by_storage.items():
+                codex_queue_delivery.retire_acked_completion(
+                    root, endpoint, session_id, seeds, storage,
+                    timeout=1.0, deadline=deadline, session=session,
+                )
+    except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
+        pass
 
 
 # A plain `/clear` starts another session in the same runtime and pane. The completion record of

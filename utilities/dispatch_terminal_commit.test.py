@@ -3861,7 +3861,8 @@ class CarrierRecordApprovalTest(unittest.TestCase):
             meta.update(execution_surface="registered-headless", transport="headless",
                         fallback_hop="same-harness-headless", failure_class="pass",
                         note="completed-supervisor", launch_outcome="reaped-before-publish",
-                        parent_sid="fixture-parent", parent_completion_delivery=kind)
+                        launch_claimed="1", parent_sid="fixture-parent",
+                        parent_completion_delivery=kind)
             fields[5] = ",".join(f"{k}={v}" for k, v in meta.items())
             lines[index] = "\t".join(fields)
         jobs.write_text("\n".join(lines) + "\n")

@@ -33,6 +33,7 @@ from dispatch_contract import (  # noqa: E402
 )
 from codex_dispatch_terminal import inspect_terminal_attempt  # noqa: E402
 from dispatch_completion_join import (  # noqa: E402
+    acknowledge_parent_read,
     consume_parent_session_attempt,
     JoinContractError,
     materialize_after_terminal_close,
@@ -397,6 +398,10 @@ def main(argv: list[str], surface: Surface = SHARED) -> int:
             print("reason=native-stop-receipt-not-delivered")
             return 70
         print("parent_completion_receipt=consumed")
+    if args.attempt_id and rows:
+        # The parent that harvests one exact result has it; no carrier brings it again.
+        sys.stdout.flush()
+        acknowledge_parent_read(jobs, {args.attempt_id})
     return 0
 
 
