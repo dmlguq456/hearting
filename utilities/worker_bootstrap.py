@@ -1983,16 +1983,33 @@ def spec_transaction_command(route, route_file, node_id: str, worktree) -> str:
             + " -- <apply command>")
 
 
-def _owner_spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
+def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
     command = spec_transaction_command(route, route_file, node_id, worktree)
-    if route.get("capability") == "autopilot-code" and node_id == "one-shot":
+    if route.get("capability") == "autopilot-code":
         return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
                 f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
-                "that edits the affected PRD under $AGENT_SPEC_ROOT.")
+                "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
+                "`--spec-root <component folder>` before the `--`.")
     return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
             "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
             "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
             "AGENT_SPEC_NEXT_VERSION for it).")
+
+
+def stage_spec_transaction_prompt(args, route) -> str:
+    """The PRD transaction of a code stage sealed to author it (a team route's `execute`), printed where that
+    stage judges spec significance. A sub-session holds no stage authority, so it is given none."""
+    from route_authority import subsession_launch
+    node = next((n for n in route.get("nodes") or [] if n.get("id") == getattr(args, "route_node", None)), None)
+    worktree = getattr(args, "worktree", None) or route.get("cwd")
+    if (getattr(args, "worker_type", None) != "stage" or route.get("capability") != "autopilot-code" or not node
+            or not {"spec", "spec/**"} & set(node.get("write_scope") or ())
+            or not route.get("artifact_root") or not worktree
+            or subsession_launch(getattr(args, "subsession_id", None), getattr(args, "stage_authority", 1))):
+        return ""
+    return ("Updating the affected PRD is this stage's own step, not its owner's; do not repeat an update an earlier "
+            "run of this stage already made. "
+            + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
 
 
 def owner_route_steps_prompt(args, environ) -> str:
@@ -2016,7 +2033,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         if one_shot_review_route(route):
             review = one_shot_review_prompt(route, route_file)
             if "one-shot" in transactions:
-                return _owner_spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review
+                return _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review
             return review
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
@@ -2076,7 +2093,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         if step:
             lines.append(f"   {step}")
         if node["id"] in transactions:
-            lines.append("   " + _owner_spec_transaction_prompt(route, route_file, node["id"], worktree, after=bool(after)))
+            lines.append("   " + _spec_transaction_prompt(route, route_file, node["id"], worktree, after=bool(after)))
         if _dispatchable_stage(node):
             if node["id"] != first:
                 lines.append(f"   Start: `{route_start_command(route_file, node['id'])}`")
@@ -2912,7 +2929,8 @@ def assignment_prompt(args, task: str, environ) -> str:
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
-                f"{input_sources_prompt(route, getattr(args, 'route_node', None))}\n"
+                f"{input_sources_prompt(route, getattr(args, 'route_node', None))}"
+                f"{stage_spec_transaction_prompt(args, route)}\n"
                 f"{automatic_consumer_prompt(route, getattr(args, 'route_node', None))}"
                 f"{steps}{owner_gate_prompt(args)}{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
     outputs = []
@@ -2996,9 +3014,26 @@ def worker_ending_prompt(*, supervised_owner: bool = False) -> str:
     )
 
 
-def supervised_owner_prompt() -> str:
+def _makes_the_work_before_its_review(args) -> bool:
+    """True for the owner `one_shot_review_prompt` addresses: its only children review work it has yet to make."""
+    route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
+    if not route_file:
+        return False
+    try:
+        return one_shot_review_route(json.loads(Path(route_file).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def supervised_owner_prompt(args=None) -> str:
+    first = (
+        "make, check and commit the work yourself first, and only then start its independent review with the "
+        "command your task gives; until that start there is no child to wait for. "
+        if _makes_the_work_before_its_review(args) else
+        "launch the current batch through its checked dispatch surface. "
+    )
     return (
-        "Runtime-owned completion join: launch the current batch through its checked dispatch surface. "
+        "Runtime-owned completion join: " + first +
         "A start receipt proves launch with registered=1, started=1, child_spawned=1. "
         "Yield exactly `runtime_wait: registered-children` as your entire message — no receipt, "
         "summary, or other text before or after it. Never write a completion receipt; the runtime "
