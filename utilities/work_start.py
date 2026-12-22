@@ -3660,9 +3660,90 @@ def follow_up_owner_route(route) -> bool:
                 and "parent_cycle_id" not in route and len(nodes) == 1 and one_shot_owner(route))
 
 
+CORRECTION_NODE = "execute"   # the stage that makes the work; a correction of a closed team route starts here
+
+
+def _correction_source(route):
+    """The route a correction of this closed team route continues: itself, or the nearest route it continued
+    that has the making stage. None when no stage makes the work, or a plan leg's plan fixes what follows."""
+    if route.get("route_plan") is not None:
+        return None
+    from route_lineage import verified_route_lineage
+    lineage = verified_route_lineage(route) if route.get("continuation_contract_version") == 1 else [route]
+    return next((row for row in lineage if any(
+        node.get("id") == CORRECTION_NODE and node.get("dispatch_depth") == 2 for node in row.get("nodes") or [])), None)
+
+
+def _corrections_of(route) -> list:
+    """The routes `correct` made from this closed team route; one that closed before anything ran is not counted."""
+    from artifact_producer_routes import _closed_unexecuted_continuation, _indexed_route_children
+    from route_lineage import begins_own_cycle
+    source, root = _correction_source(route), Path(route["artifact_root"])
+    return [] if source is None else [
+        row for row in _indexed_route_children(root, source["route_id"], source["route_hash"])
+        if begins_own_cycle(row) and str(row.get("reason")).startswith(_correction_reason(route, ""))
+        and not _closed_unexecuted_continuation(root, row)]
+
+
+def _correction_reason(route, request_id) -> str:
+    return f"correct:{route['route_id']}:{request_id}"
+
+
+def corrected_as(route, text, request_id=None):
+    """The route this text is for: the newest route the corrections of a closed team route made, so one line of
+    work never forks. A text an earlier route already took stays with that route."""
+    while text and (made := _corrections_of(route)):
+        reason = _correction_reason(route, request_id or UC.request_id_for(route["route_id"], text))
+        if any(row["reason"] == reason for row in made):
+            break
+        route = made[-1]
+    return route
+
+
+def _correct_team_route(route, jobs, source, entry):
+    """The route that takes `entry`: the closed route's suffix from the making stage, in its own cycle.
+
+    The plan and its review are reused as they are; review, test and report run again on the correction. The
+    earlier route, its markers and its report are only read. The same text finds the route it already made."""
+    import artifact_producer
+    import workflow_state as WS
+    module, root = _route_module(), Path(route["artifact_root"])
+    reason = _correction_reason(route, entry["id"])
+    with WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs).lock():
+        made = _corrections_of(route)
+        same = next((row for row in made if row["reason"] == reason), None)
+        if same is not None:
+            return same, module.canonical_route_path(root, same["route_id"])
+        if made:   # another text got here first; the same command now follows it to its route (`corrected_as`)
+            raise UC.ContinueError("correct-route-corrected-meanwhile")
+        if not Path(route["cwd"]).is_dir():
+            raise UC.ContinueError(f"worktree-missing:{route['cwd']}")
+        cycle = artifact_producer.route_cycle_for(root, route)
+        results = (f"Its results are in {artifact_producer.cycle_dir(root, cycle['campaign_id'], cycle['cycle_id'], cycle)}"
+                   "/artifacts (read only; plan.md and checklist.md are there unless an earlier correction above "
+                   "names their folder). " if cycle else "")
+        request = continuation_work_request(route, jobs)
+        text = (f"{request['text'].rstrip()}\n\n## Correction after route {route['route_id']} ended PASS\n\n"
+                f"The work above is finished and its plan and plan review stand. {results}Do only the correction "
+                f"below; the review, test and report of this route cover it.\n\n{entry['text']}")
+        evidence = route_authority.route_in_force(source).get("dispatch_evidence")
+        successor = module.build_continuation_route(
+            source, resume_from_node=CORRECTION_NODE, requested_boundary=CORRECTION_NODE, reason=reason,
+            artifact_root=root, dispatch_evidence=evidence if evidence != source.get("dispatch_evidence") else None,
+            correction={"work_request": {**request, "text": text}, "parent_cycle_id": cycle and cycle["cycle_id"]})
+        if successor.get("first_runnable_blocker"):
+            raise UC.ContinueError(successor["first_runnable_blocker"])
+        target = module.canonical_route_path(root, successor["route_id"])
+        module.verify_route(successor)
+        module.publish_continuation_route(successor, source, target)
+        module._record_route_chain(successor, str(target), "continuation")
+        return successor, target
+
+
 def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs):
-    """`correct` with a message on a closed route whose one-shot owner ended PASS: keep `text` for the route's
-    next owner turn and start it, through the store, chain and reopening a unit route's next turn uses.
+    """`correct` with a message on a closed route its owner ended PASS. A one-shot owner's route keeps `text` for
+    its next owner turn and starts it, through the store, chain and reopening a unit route's next turn uses; a
+    team route continues as a new route from its making stage (`_correct_team_route`).
 
     Returns `(exit_code, receipt)`, or None when the route is not closed that way (its owner is still running,
     settling or waiting for an answer): the owner input path then answers as before."""
@@ -3688,12 +3769,13 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
         # Not a PASS this route was closed on (an owner waiting for its answer, a stopped or unused route): the
         # owner input path answers as before, so a BLOCKED owner's answer keeps its own continuation.
         return None
-    if not follow_up_owner_route(route):
+    source = None if follow_up_owner_route(route) else _correction_source(route)
+    if source is None and not follow_up_owner_route(route):
         return 69, {"state": "not-admitted", "reason": "owner-continue-route-shape", "route_id": route["route_id"],
-                    "next_step": "Only a one-shot route its owner makes alone (no review, frame or resource node, "
-                                 "not a leg of an approved plan) takes a later request on its closed route. Earlier "
-                                 "review records stay as they are; compose the new request as a new route with the "
-                                 "review it needs."}
+                    "next_step": "Only a one-shot route its owner makes alone (no review, frame or resource node) or "
+                                 "a team route with an execute stage takes a later request once closed, and not as "
+                                 "a leg of an approved plan. Earlier review records stay as they are; compose the "
+                                 "new request as a new route with the review it needs."}
     try:
         require_route_parent(last_meta, jobs, last_id)
         kept = UC.submit(jobs, route["route_id"], text, request_id,
@@ -3708,6 +3790,16 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
     except UC.ContinueError as exc:
         return 69, {"state": "not-admitted", "reason": str(exc)}
     entry = kept["entry"]
+    if source is not None:
+        try:
+            successor, target = _correct_team_route(route, jobs, source, entry)
+        except (OSError, ValueError) as exc:
+            return 69, {"state": "not-admitted", "reason": str(exc), "route_id": route["route_id"],
+                        "request_id": entry["id"],
+                        "next_step": "Nothing started and the closed route is unchanged. Clear the reason and send "
+                                     "the same command again; the text is one request however often it is sent."}
+        return 0, {**start_work(successor, target, jobs, **start_kwargs), "request_id": entry["id"],
+                   "duplicate": kept["duplicate"], "continues_route_id": route["route_id"]}
     new_id = UC.attempt_id_for(route["route_id"], UC.OWNER, entry["id"])
     if kept["duplicate"] and new_id in rows:
         return 0, {"state": "already-asked", "route_id": route["route_id"], "request_id": entry["id"],
