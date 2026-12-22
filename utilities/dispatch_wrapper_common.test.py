@@ -1555,6 +1555,65 @@ class ParentCompletionTest(unittest.TestCase):
                     wrapper.launch_parent_completion_sidecar(args, Path("/tmp/jobs"))
                     self.assertIs(sidecar.call_args.kwargs["launch"], launch)
                     self.assertIs(sidecar.call_args.kwargs["annotate"], annotate)
+
+    def test_every_wrapper_retains_the_runner_duty_for_an_opencode_parent(self):
+        # The delivery kind is the parent's: an OpenCode parent's execution
+        # launched through the Claude, Codex or OpenCode worker wrapper must
+        # leave the runner duty at this shared pre-spawn point. A parent of
+        # any other kind leaves none.
+        import dispatch_registry_cache
+        import peer_obligations
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = root / "jobs.log"
+            rows = []
+            for harness in ("claude", "codex", "opencode"):
+                rows.append(
+                    "t\topen\t/repo\t/wt\tchild\t"
+                    "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
+                    "execution_surface=registered-headless,registered_worker=1,"
+                    "fallback_hop=same-harness-headless,worker_type=stage,unit=qa/test,"
+                    "launch_claimed=1,launch_outcome=never-launched,"
+                    "parent_completion_delivery=opencode-turn,"
+                    f"attempt_id=att-parent-duty-{harness},"
+                    f"parent_sid=ses-parent-duty-{harness},harness=opencode\n")
+            jobs.write_text("".join(rows), encoding="utf-8")
+            dispatch_registry_cache.clear_cache()
+            self.addCleanup(dispatch_registry_cache.clear_cache)
+            store = peer_obligations.ObligationStore(root)
+
+            def duties_for(attempt):
+                return [duty for duty in store.list()
+                        if (duty.get("intent") or {}).get("kind") == "registered-batch"
+                        and (duty.get("intent") or {}).get("identity", {}).get("attempt_id") == attempt]
+
+            for harness in ("claude", "codex", "opencode"):
+                wrapper = load(harness)
+                with self.subTest(harness=harness):
+                    args = argparse.Namespace(
+                        attempt_id=f"att-parent-duty-{harness}",
+                        parent_session_id=f"ses-parent-duty-{harness}",
+                        parent_completion_delivery="opencode-turn")
+                    wrapper.launch_parent_completion_sidecar(args, jobs)
+                    retained = duties_for(args.attempt_id)
+                    self.assertEqual(len(retained), 1)
+                    self.assertEqual(retained[0]["intent"]["carrier"], "opencode-turn")
+                    # The shared delegation still ran: the sidecar state the
+                    # common launcher sets is not skipped for this kind.
+                    self.assertEqual(args.managed_sidecar_state, "not-selected")
+
+            other = argparse.Namespace(
+                attempt_id="att-parent-duty-claude",
+                parent_session_id="ses-parent-duty-claude",
+                parent_completion_delivery="poll-fallback")
+            before = len(duties_for(other.attempt_id))
+            wrapper = load("claude")
+            with mock.patch.object(wrapper, "launch_codex_queue_completion_sidecar") as launch, \
+                    mock.patch.object(wrapper, "annotate_attempt_row"):
+                wrapper.launch_parent_completion_sidecar(other, jobs)
+            launch.assert_not_called()
+            self.assertEqual(other.managed_sidecar_state, "not-selected")
+            self.assertEqual(len(duties_for(other.attempt_id)), before)
 class ReviewLeaseTest(unittest.TestCase):
     def args(self, lifecycle):
         return argparse.Namespace(
