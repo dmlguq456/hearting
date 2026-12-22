@@ -1360,6 +1360,153 @@ class CadenceTests(ExchangeFixture):
         self.assertEqual(done.returncode, 64, done.stdout + done.stderr)
 
 
+class ScheduledUnitTests(ExchangeFixture):
+    """The scheduled tick runs as a systemd ``Type=oneshot`` unit: when its main process ends, systemd stops everything
+    left in the unit's control group, a process in a session of its own included. The record must reach the remote anyway."""
+
+    # Stands in for the user manager: notes the process it moves to a control group of its own, then runs it.
+    FAKE_SYSTEMD_RUN = """#!/bin/sh
+echo "$$ $*" >> "%(log)s"
+[ -e "%(down)s" ] && exit 1
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.scopes, self.no_manager = self.root / "scopes.log", self.root / "no-user-manager"
+        self.script(self.host["base"] / "bin" / "systemd-run",
+                    self.FAKE_SYSTEMD_RUN % {"log": self.scopes, "down": self.no_manager})
+        self.addCleanup(lambda: self.kill(self.processes()))
+
+    def unit_env(self, **extra):
+        env = self.with_store(self.host, "a", remote=True)
+        env.update({"MEM_EXCHANGE_AUTO": "on", "MEM_EXCHANGE_WINDOW_SECONDS": "1", **extra})
+        return env
+
+    def scope_starts(self):
+        return self.scopes.read_text().splitlines() if self.scopes.exists() else []
+
+    def processes(self):
+        """Live processes working on this test's stores."""
+        needle, found = f"MEM_STORE={self.root}/".encode(), []
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit() and int(entry.name) != os.getpid():
+                try:
+                    if needle in (entry / "environ").read_bytes():
+                        found.append(int(entry.name))
+                except OSError:
+                    continue
+        return found
+
+    @staticmethod
+    def kill(pids):
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def run_unit(self, env, control_group=True):
+        """The tick as its unit runs it; ``control_group=False`` is a scheduler that leaves other sessions alone."""
+        done = subprocess.run([str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup),
+                               "--publish-record", "--cadence", "--json"], env=env, text=True, capture_output=True,
+                              timeout=180, stdin=subprocess.DEVNULL)
+        if control_group:
+            moved = {int(line.split()[0]) for line in self.scope_starts()}
+            for pid in self.processes():
+                try:
+                    if os.getsid(pid) not in moved:
+                        self.kill([pid])
+                except ProcessLookupError:
+                    continue
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def remote_status(self):
+        env = self.with_store(self.host, "a", remote=True)             # MEM_EXCHANGE_AUTO=0: looking starts nothing
+        return rec.check_latest(backup_root=str(self.backup), env=env)["remote"]["status"]
+
+    def wait_idle(self, seconds=90):
+        deadline = time.monotonic() + seconds
+        while self.processes() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.processes(), [], "an exchange worker did not finish")
+
+    def settle(self):
+        """One saved layout, last changed long enough ago not to be a burst."""
+        self.state["workspaces"][1]["tabs"][0]["panes"]["1"].pop("agent_session")      # OpenCode has no cheap change marker
+        self.install_state(self.host, self.state)
+        long_ago = time.time() - 600
+        os.utime(self.source_dir(self.host) / "session.json", (long_ago, long_ago))
+
+    def test_a_record_reaches_the_remote_although_its_unit_ends_at_once(self):
+        self.settle()
+        result = self.run_unit(self.unit_env())
+        self.assertEqual(result["record"]["status"], "published")
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+        self.sync("b")
+        env_b = self.with_store(self.host_b, "b")
+        self.assertEqual([s["source"] for s in rec.discover(env_b)["sources"]], ["host-a/default"])
+        self.assertEqual(len(self.scope_starts()), 1)
+        self.assertIn("--user --scope ", self.scope_starts()[0])
+        # The private directories the memory command runs in are no project to look after.
+        state = json.loads((self.root / "store-a" / ".exchange-state.json").read_text())
+        self.assertEqual((state.get("repair_intents", {}), state.get("repair_gen", 0)), ({}, 0))
+
+    def test_a_tick_with_nothing_new_uploads_the_record_left_waiting(self):
+        self.settle()
+        self.run_unit(self.unit_env(MEM_EXCHANGE_AUTO="0"))
+        self.assertEqual((self.remote_status(), self.scope_starts()), ("pending", []))
+        idle = self.run_unit(self.unit_env())
+        self.assertEqual((idle["status"], idle["record"]), ("unchanged", None))
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+        # Nothing waits any more: the next tick starts no exchange.
+        self.assertEqual(self.run_unit(self.unit_env(MEM_SYNC_READ_INTERVAL_SECONDS="0"))["status"], "unchanged")
+        self.assertEqual(len(self.scope_starts()), 1)
+
+    def test_an_unreachable_remote_never_holds_or_fails_the_tick(self):
+        import socket
+        self.settle()
+        silent = socket.create_server(("127.0.0.1", 0))                 # accepts a connection and never answers
+        self.addCleanup(silent.close)
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}/memory.git"
+        done = self.run_unit(self.unit_env(MEM_SYNC_REMOTE_URL=url, MEM_EXCHANGE_WINDOW_SECONDS="0"))
+        self.assertTrue(self.processes(), "the exchange should still be waiting for the remote when the tick has ended")
+        self.assertEqual((done["exit"], done["record"]["status"], done["record"]["remote"]["status"]), (0, "published", "pending"))
+        self.assertEqual(len(self.gens()), 1)
+        rec.verify_bundle(self.gens()[0], full=True)
+
+    def test_without_a_user_manager_the_exchange_still_starts_in_its_own_session(self):
+        self.settle()
+        self.no_manager.touch()
+        self.assertEqual(self.run_unit(self.unit_env(), control_group=False)["record"]["status"], "published")
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+
+    def test_a_real_oneshot_unit_uploads_its_record(self):
+        """The same tick under the installed user manager; opt in with HEARTING_REQUIRE_NATIVE_RECOVERY=1."""
+        if os.environ.get("HEARTING_REQUIRE_NATIVE_RECOVERY") != "1":
+            self.skipTest("set HEARTING_REQUIRE_NATIVE_RECOVERY=1 to run a transient unit under the user manager")
+        runtime = f"/run/user/{os.getuid()}"
+        manager = {"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+        self.settle()
+        (self.host["base"] / "bin" / "systemd-run").unlink()
+        env = {**self.unit_env(), **manager}
+        done = subprocess.run(["systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", "--property=Type=oneshot",
+                               "--property=TimeoutStartSec=120", *(f"--setenv={k}={v}" for k, v in env.items()),
+                               str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup),
+                               "--publish-record", "--cadence", "--json"], env={"PATH": "/usr/bin:/bin", **manager}, text=True,
+                              capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout)["record"]["remote"]["status"], "pending")
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+
+
 class NativeRecoveryTests(Fixture):
     """Installed Herdr in a disposable XDG root; opt in with HEARTING_REQUIRE_NATIVE_RECOVERY=1."""
 

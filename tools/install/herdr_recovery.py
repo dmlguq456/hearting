@@ -1129,6 +1129,9 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         if plan["mode"] in ("unchanged", "deferred-burst"):
             cs = {**cs, "checked_at": _iso(when), **plan.get("cs", {})}
             _cadence_save(ns, cs)
+            if publish_record:
+                with contextlib.suppress(RecoveryError):
+                    read_records(env, mem_cli)     # an earlier record still waiting for the remote is sent now
             return {**base, "status": plan["mode"], "exit": 0, "mode": plan["mode"], "detail": plan["detail"],
                     "ages": _ages(cs, previous, when), "record": None}
         if plan["mode"] == "record":
@@ -1400,8 +1403,10 @@ def _mem(args, env, mem_cli, timeout=120):
     # An empty private working directory: the memory command treats its cwd as a project root, and a shared temp
     # directory could contain the exchange checkout (which it refuses to sit inside a project tree).
     with tempfile.TemporaryDirectory(prefix="hrec-cwd-") as cwd:
+        # MEM_EXCHANGE_SCOPE: a scheduler unit takes its processes down when this command ends, so the exchange
+        # that uploads the record starts outside the unit. It takes minutes on a large store; nothing waits for it.
         return subprocess.run([*_mem_cli(mem_cli), *args], capture_output=True, text=True, timeout=timeout,
-                              env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL)
+                              env={**env, "MEM_EXCHANGE_SCOPE": "1"}, cwd=cwd, stdin=subprocess.DEVNULL)
 
 
 def publish_record_for(doc, digest, pointer, env, mem_cli=None, now=None) -> dict:

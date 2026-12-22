@@ -65,7 +65,7 @@ sees a save; every output reports **measured ages** instead.
 | Phase | What it is | Reported as |
 |---|---|---|
 | **(a) local detection and capture** | A tick reads the saved Herdr state, compares its portable digest, and writes the record and/or a full generation to the restricted store | `saved_age_minutes` (age of the state the record carries), `transcript_saved_age_minutes` (age of the newest full generation), `last_tick_age_minutes` (when a tick last confirmed the save still covers the source) |
-| **(b) remote confirmation** | The record's write sits in the memory outbox until the existing exchange has pushed it and found it on the protected ref | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
+| **(b) remote confirmation** | The record's write sits in the memory outbox until the existing exchange has pushed it and found it on the protected ref. The tick starts that exchange and ends without waiting for it; a tick with nothing new starts it again while the last record still waits | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
 | **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command) to fetch and fold recent remote state, instead of waiting for lazy read sync | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
 
 **Portable record cadence (layout + pane → native ID).** `snapshot --publish-record --cadence` is a tick:
@@ -77,7 +77,7 @@ sees a save; every output reports **measured ages** instead.
   sooner than the next full generation. A changed state whose source file changed less than `coalesce` seconds ago is `deferred-burst`
   (exit 0) so a burst of edits becomes one write. A burst never delays the write beyond `max-defer` seconds, counted
   from its first deferral. The write that follows is one record, pointing at the newest full generation.
-* *Periodic fallback.* The tick is idempotent and cheap when nothing changed (about a quarter of a second on the
+* *Periodic fallback.* The tick is idempotent and cheap when nothing changed (about half a second on the
   reference host, which includes starting the tool), so the scheduler simply runs it every 60 seconds; see the unit
   below. The interval is the timer's own property and not a command knob.
 
@@ -195,6 +195,12 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 ```
+
+The upload outlives the tick: it can take minutes on a large store, and systemd stops everything left in a oneshot
+unit's control group when its main process ends. The recovery commands therefore start the exchange in a transient
+scope of its own (`systemd-run --user --scope`), and the unit needs no `KillMode` setting. Without a user manager
+(launchd, cron, a system unit) the exchange starts in its own session, as after any memory write; only a systemd
+system unit would still stop it there, so give such a unit `KillMode=process`.
 
 These units pass `systemd-analyze --user verify`; they are an example, not installed by Hearting.
 Enable with `systemctl --user enable --now hearting-herdr-recovery.timer hearting-herdr-recovery-check.timer`,

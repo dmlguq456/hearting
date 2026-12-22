@@ -2027,6 +2027,7 @@ EXCHANGE_WINDOW_SECONDS = 20.0        # writes that arrive inside it share one r
 EXCHANGE_READ_INTERVAL_SECONDS = 600.0
 EXCHANGE_RECEIVE_RETRY_SECONDS = 120.0  # a dead remote is not retried per prompt
 EXCHANGE_SPAWN_GRACE_SECONDS = 5.0    # a just-spawned worker has not taken its lock yet
+EXCHANGE_SCOPE_START_SECONDS = 10.0   # then the plain detached start is used instead
 EXCHANGE_MAX_RUNS = 2                 # one run, plus at most one follow-up
 EXCHANGE_NOTICE_REPEAT_SECONDS = 6 * 60 * 60  # the same failure reason speaks once per this
 EXCHANGE_STALE_DAYS = 3               # unpushed this long with a backlog: show one line
