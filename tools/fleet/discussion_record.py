@@ -15,7 +15,8 @@ A discussion between sessions that its opener names as this topic's (``hearting 
 of its own above the others, the newest first (``## 2차 · rq-…``), with the person's words put into it, its conclusion, what stays
 disputed, its grounds and what was said (:func:`write_round`, from the request record: ``utilities/discussion_rounds.py``). Words said
 while no round runs wait in the part of the next one (``## 3차 · 아직 열지 않음``), whose opening message carries them
-(:func:`opening`). The document alone tells every ended round, so it reads the same on another server.
+(:func:`opening`). The document alone tells every ended round, so it reads the same on another server. A round may be between three
+(12-22, the picked picture 3), one of them or both a temporary member that is no session (``[codex 임시]``).
 
 A session finds its record by a small pointer in the state folder (``hearting/discussions/<harness>-<session>.json``: the path
 alone), and the record's own ``session:`` line has the last word: a record that another session took over is no longer this
@@ -715,14 +716,29 @@ def _came_to(one, key="dim", text="loc_repo"):
     return [[name + " ", key], [why, text]]
 
 
-def _pair(one, faces=None):
-    """The two sessions of a round as parts, ``[83] ─ [c2]``, each number in its harness's color where this window knows it."""
+def _pair(one, faces=None, opener=True):
+    """Those in a round as parts, ``[83] ─ [c2]`` (between three ``[83] ─ [c2] [e5]``), each number in its harness's color where this
+    window knows it. ``opener``: the first is who opened it; without, they are some of the round's members."""
     ends = faces or [{"tag": name, "key": "dim"} for name in one["who"]]
     out = []
     for at, end in enumerate(ends):
-        out += [[" ─ ", "dim"]] if at else []
+        out += [[" ─ " if opener and at == 1 else " ", "dim"]] if at else []
         out += [["[", "dim"], [end["tag"], end["key"]], ["]", "dim"]]
     return out
+
+
+def _members(opened):
+    """The newest round's number row: who was in an earlier round first, then ``새로 들어옴`` after one that is in its first."""
+    last, before = opened[-1], {name for one in opened[:-1] for name in one["who"][1:]}
+    faces = last.get("faces") or [{"tag": name, "key": "dim", "name": name} for name in last["who"]]
+    new = [end for end in faces[1:] if end.get("name") not in before] if before else []
+    return [*_pair(last, [faces[0], *(end for end in faces[1:] if end not in new), *new]),
+            *([["  " + _talk("joined"), "dim"]] if new else [])]
+
+
+def _turn(one):
+    """What the next step is: an answer, or (between three, once everybody answered) the opener's synthesis."""
+    return _talk("synthesis" if one.get("turn") == "synthesis" else "turn")
 
 
 def _round_rows(found, opened, waiting, now):
@@ -734,19 +750,23 @@ def _round_rows(found, opened, waiting, now):
     said = lambda word: row("line", [_talk("said") + " ", "lvl_y"], [_talk("quote", text=one_line(word["text"])), "loc_repo"])  # noqa: E731
     under = " " * (_cells(_talk("said")) + 1)
     if running(last, now):
-        row("numbers", *_pair(last, last.get("faces")))
+        row("numbers", *_members(opened))
         if len(opened) > 1:
             row("evidence", *_came_to(opened[-2]))
         if last["said"]:
             word = last["said"][-1]
             heard = (last.get("heard") or {}).get(word_key(word["at"], word["text"]))
             said(word)
+            three = len(last["who"]) > 2
             row("member", [under + _talk("put", n=last["n"]), "dim"], *(
-                [[" · ", "dim"], [_talk("both"), "lvl_g"]] if heard is True else [[" · %s" % heard, "dim"]] if heard else []))
+                [[" · ", "dim"], [_talk("all" if three else "both"), "lvl_g"]] if heard is True
+                else [[" · %s" % heard, "dim"]] if heard and not three else []))
+            if three and heard and heard is not True:        # (who has not, on a row of its own: two names are as wide as the box)
+                row("member", [under + heard, "dim"])
         for end, words in last.get("late") or ():
             row("delivery", *_pair(last, [end]), [" " + words, "lvl_y"])
         if last.get("next"):
-            row("next", [_talk("next") + " ", "lvl_y"], *_pair(last, last["next"]), [" " + _talk("turn"), "lvl_y"])
+            row("next", [_talk("next") + " ", "lvl_y"], *_pair(last, last["next"], opener=False), [" " + _turn(last), "lvl_y"])
         return _talk("running", n=last["n"]), rows
     for one in opened[-3:-1]:
         row("evidence", *_came_to(one, "dim", "dim"))
@@ -916,8 +936,8 @@ def _topic_rows(found, rounds, waiting, width, unfolded, whole):
             for end, words in one.get("late") or ():
                 rows.append([("  ", ""), *(tuple(part) for part in _pair(one, [end])), (" " + words, "lvl_y")])
             if one.get("next"):
-                rows.append([("  %s " % _talk("next"), "lvl_y"), *(tuple(part) for part in _pair(one, one["next"])),
-                             (" " + _talk("turn"), "lvl_y")])
+                rows.append([("  %s " % _talk("next"), "lvl_y"), *(tuple(part) for part in _pair(one, one["next"], opener=False)),
+                             (" " + _turn(one), "lvl_y")])
             continue
         times = "%s ~ %s" % (_short(one["at"], now), _short(one["until"], one["at"])) if one["at"] and one["until"] else (
             _short(one["at"], now) if one["at"] else "")

@@ -196,7 +196,7 @@ def watch(args: argparse.Namespace) -> int:
     selected_log_file = metadata.get("log_file", "")
 
     from route_parent_close import (
-        CLOSE_INTENT_BACKSTOP_SECONDS, RegistryObservation, recover_attempt, stop_called_workers,
+        CLOSE_INTENT_BACKSTOP_SECONDS, RegistryObservation, recover_attempt, stop_called_workers, stop_past_end,
     )
 
     def read_attempt(jobs, attempt_id):
@@ -240,6 +240,12 @@ def watch(args: argparse.Namespace) -> int:
                 continue
         if ended:
             break
+        if 0 < getattr(args, "run_until", 0) <= time.time():
+            # Opened to answer by a time: past it the worker is stopped as a cancel stops it, and looked at again until it is gone.
+            stop_past_end(args.jobs, args.attempt_id)
+            time.sleep(recheck)
+            recheck = min(recheck * 2, max(args.parent_recheck_interval, CLOSE_INTENT_BACKSTOP_SECONDS))
+            continue
         time.sleep(args.interval)
 
     # The worker has ended: a unit worker it started that still runs would report to no one.
@@ -517,6 +523,7 @@ def main(argv=None) -> int:
     parser.add_argument("--pid-start", required=True)
     parser.add_argument("--pgid", type=int, required=True)
     parser.add_argument("--interval", type=float, default=0.2)
+    parser.add_argument("--run-until", type=float, default=0, help="the time (epoch seconds) this worker is stopped at; 0: none")
     parser.add_argument("--parent-recheck-interval", type=float, default=1.0)
     parser.add_argument(
         "--drain-interval-max",

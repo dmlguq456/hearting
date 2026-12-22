@@ -968,7 +968,9 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
             harness = endpoint.get("harness") if endpoint.get("harness") in ("claude", "codex", "opencode") else "other"
             tag = tag_of(endpoint.get("harness"), endpoint.get("session_id"))
             name = str(tag).strip("[]") if tag else sanitize_title(str(endpoint.get("name") or ""))[:16] or "?"
-            return {"tag": name, "key": "hb_" + harness if tag else "dim", **({"me": True} if me else {})}
+            # (12-22: a temporary member, `discussion_guest`, has no number: its harness's name and 「임시」, in that harness's color)
+            guest = str(endpoint.get("session_id") or "").startswith("temporary-")
+            return {"tag": name, "key": "hb_" + harness if tag or guest else "dim", **({"me": True} if me else {})}
         opener = entry(opener_end)
         # The sessions in it, the root's first: each with its own record (a second record not opened yet has none).
         members = [(record.get("recipient") or {}, record) for record in records]
@@ -1028,7 +1030,9 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
                 waiting_final.append(entry(endpoint))
         next_turn = None
         if not done:
-            stuck = any(closed(record) and not any(r.get("kind") == "partial" for r in _discussion_answers(record))
+            # (12-22: a temporary member that could not answer is out, and the discussion goes on with who is left)
+            stuck = any(closed(record) and not (record.get("guest") and record["state"] == "rejected")
+                        and not any(r.get("kind") == "partial" for r in _discussion_answers(record))
                         for _endpoint, record in members if record)
             if three and (all(record is not None and closed(record) for _e, record in members) or stuck):
                 next_turn = ([opener], word("discussion_synthesis"))
@@ -1153,7 +1157,8 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
         rows.append((done, not mine_next, opened, {
             "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note, **ended,
             "opener": opener, "members": turns,
-            "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1]} if next_turn else None),
+            "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1], **(
+                {"key": "synthesis"} if next_turn[1] == word("discussion_synthesis") else {})} if next_turn else None),
             "lines": lines,
             "popup": {"head": head + ("" if done else " · " + note), "timeline": timeline, "body": body_lines[:_REQUEST_BODY_LINES],
                       "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening"),

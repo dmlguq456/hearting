@@ -489,8 +489,8 @@ def _find_predecessors(harness, sid, read_context):
 
 def _reservation(record, what, role, revision, number, **fields):
     record["seq"] = int(record.get("seq") or 0) + 1
-    entry = dict(fields, seq=record["seq"], what=what, role=role, revision=int(revision),
-                 n=int(number), ref=secrets.token_hex(16), at=time.time())
+    entry = {"at": time.time(), **fields, "seq": record["seq"], "what": what, "role": role, "revision": int(revision),
+             "n": int(number), "ref": secrets.token_hex(16)}
     record.setdefault("sending", []).append(entry)
     return entry
 
@@ -646,7 +646,7 @@ def settle(request_id, *, now=None):
     """Finish interrupted confirmations, then apply the discussion deadline.
 
     A window request whose first revision has been received takes its receiving session here."""
-    record = load(request_id)
+    record = _guest_settled(load(request_id))
     if record is None or not _needs_settlement(record, time.time() if now is None else now):
         return _round_noted(record)
     try:
@@ -660,6 +660,20 @@ def settle(request_id, *, now=None):
     return _round_noted(record)
 
 
+def _guest_open(record):
+    return bool(record and record.get("guest")) and not record["guest"].get("over")
+
+
+def _guest_settled(record):
+    """``record``, once the ended turn of a discussion's temporary member (``guest``, 12-22) is in it as that member's answer
+    (``discussion_guest.settle``; no lock is held). What cannot be read now is read by the next settlement."""
+    if _guest_open(record):
+        with contextlib.suppress(Exception):
+            import discussion_guest
+            return discussion_guest.settle(record)
+    return record
+
+
 def _round_noted(record):
     """``record``. A discussion that is a round of a topic (``topic``, 12-22) is written into that topic's document here, where its
     settlement already is, whenever the document does not hold it as it stands (``discussion_rounds.note``; no lock of the request is
@@ -671,11 +685,12 @@ def _round_noted(record):
     return record
 
 
-def mark_topic(request_id, **fields):
-    """Set fields of a discussion's ``topic`` (its document, its round, what of it is written). No activity: its times stay."""
+def mark_topic(request_id, *, field="topic", **fields):
+    """Set fields of a discussion's ``topic`` (its document, its round, what of it is written), or of its ``guest``. No activity: its
+    times stay."""
     with request_lock(request_id):
         record = _load_for_update(request_id)
-        record["topic"] = {**(record.get("topic") or {}), **fields}
+        record[field] = {**(record.get(field) or {}), **fields}
         _atomic_write(_record_path(request_id), record)
         return record
 
@@ -736,7 +751,7 @@ def abort(request_id, reserved_ref):
 # --- creation and revisions -------------------------------------------------
 
 def open_request(requester, recipient, *, title, address="", label="", discussion=False, deadline=None,
-                 pair=None, parent=None, topic=None):
+                 pair=None, parent=None, topic=None, guest=None):
     """Write a new request with revision 1 reserved: ``(record, reservation)``.
 
     It is listed for both sessions at once (as not confirmed until its seal exists)."""
@@ -753,6 +768,8 @@ def open_request(requester, recipient, *, title, address="", label="", discussio
                   "revisions": [], "reports": [], "cancel": None, "events": [], "sending": []}
         if topic:
             record["topic"] = topic      # the document this discussion is a round of, as its opener said (12-22)
+        if guest:
+            record["guest"] = guest      # its other side is a temporary member, a read-only unit route (12-22, `discussion_guest`)
         if discussion:
             record["discussion_deadline"] = now + DISCUSSION_SECONDS
             if deadline is not None:
@@ -954,10 +971,15 @@ def discussion_records(record, *, known=None):
     return [root] if record["id"] == root["id"] else []
 
 
+def guest_out(record):
+    """Whether a discussion's temporary member (12-22) could not answer: it is out, and the discussion goes on with who is left."""
+    return bool(record and record.get("guest")) and record["state"] == "rejected"
+
+
 def discussion_cross_ready(record, received):
     records = discussion_records(record)
     return (len(records) == 2 and "summary" not in records[0]["discussion_pair"]
-            and all(item["state"] != "cancelled"
+            and all(guest_out(item) or item["state"] != "cancelled"
                     and not any(e["n"] > 1 for e in _sending(item, "revision") + item["revisions"])
                     and (partial := discussion_partial(item)) and received(partial["transfer_ref"])
                     for item in records))
@@ -995,15 +1017,15 @@ def settle_discussion(record, *, now=None, summary=None, stop=False):
     if summary is not None:
         with request_lock(root["id"]):
             root = _load_for_update(root["id"])
-            root["discussion_pair"]["summary"] = summary
+            root["discussion_pair"].update(summary=summary, summary_at=now)
             _store(root)
-            records[0] = root
+        records[0] = _round_noted(root)
     return records
 
 
-def _settled_for_update(request_id):
+def _settled_for_update(request_id, *, now=None):
     record = _load_for_update(request_id)
-    changed, _ = _settle_locked(record)
+    changed, _ = _settle_locked(record, now=now)
     if changed:
         _store(record)
     return record
@@ -1056,8 +1078,9 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
         return record, entry
 
 
-def reserve_said(request_id, words, *, digest):
-    """Reserve the person's words for an open discussion (12-22): ``(record, reservation)``.
+def reserve_said(request_id, words, *, digest, at=None):
+    """Reserve the person's words for an open discussion (12-22): ``(record, reservation)``. ``at``: when they were said, the same in
+    each record of a discussion between three.
 
     They take no turn: no slot of the answers or the follow-up is used, the state and the deadline stay. The same words with nothing
     said between are the same saying (its ref comes back, ``reused``)."""
@@ -1073,7 +1096,7 @@ def reserve_said(request_id, words, *, digest):
                 "transfer_ref" not in said[-1] or (record["events"] or [{}])[-1].get("event") == "said"):
             return record, dict(said[-1], reused=True, ref=said[-1].get("transfer_ref") or said[-1]["ref"])
         entry = _reservation(record, "said", _SAID_SEAL, 1, max([item["n"] for item in said] + [0]) + 1,
-                             text=clean(words, 200), digest=digest)
+                             text=clean(words, 200), digest=digest, **({"at": at} if at else {}))
         _store(record)
         return record, entry
 
@@ -1095,8 +1118,9 @@ class ReportRecipientChanged(ValueError):
 
 
 def reserve_report(request_id, *, kind, revision, result="", remaining="", artifact="",
-                   reporter=None, digest=None, received=None):
-    """Reserve one report: ``(record, reservation)``; its number is fixed here.
+                   reporter=None, digest=None, received=None, at=None):
+    """Reserve one report: ``(record, reservation)``; its number is fixed here. ``at``: when the answer was given, where it was
+    not now (a temporary member's, read after its turn ended).
 
     The report belongs to the revision it answers. A report for a revision that is
     no longer current, or for a request already closed, is `late`: once applied it
@@ -1107,7 +1131,7 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
     if kind not in ("partial", "final", "reject"):
         raise ValueError("report-kind-invalid")
     with request_lock(request_id):
-        record = _settled_for_update(request_id)
+        record = _settled_for_update(request_id, now=at)
         if record["state"] == "preparing":
             raise ValueError("request-incomplete")
         target = revision_of(record, revision)
@@ -1141,7 +1165,7 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
                              kind=kind, result=clean(result, _RESULT_LIMIT),
                              remaining=clean(remaining, 400), artifact=clean(artifact, 300),
                              reporter=_identity(reporter) if reporter is not None else None,
-                             late=late)
+                             late=late, **({"at": at} if at else {}))
         if discussion:
             entry["discussion_digest"] = digest
         _store(record)
@@ -1246,7 +1270,7 @@ def _session_requests(harness, sid, read_context, only=None):
         if requester_key not in keys and recipient_key not in keys or only is not None and request_id not in only:
             continue
         record = load(request_id)
-        if record is not None and _needs_settlement(record, time.time()):
+        if record is not None and (_guest_open(record) or _needs_settlement(record, time.time())):
             record = load_settled(request_id)
         if record is None:
             continue
@@ -1630,7 +1654,7 @@ def maintain(now=None):
     expired = 0
     for request_id in sorted(_record_ids()):
         record = load(request_id)
-        if record is not None and _needs_settlement(record, now):
+        if record is not None and (_guest_open(record) or _needs_settlement(record, now)):
             after = settle(request_id, now=now)
             if after is not None and (len(_sending(after)) < len(_sending(record))
                                       or after["state"] != record["state"]):
