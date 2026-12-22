@@ -811,6 +811,30 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertTrue(files["a/prd.md"].endswith(b"winner\n"))
   self.assertEqual(files["b/prd.md"],b"# B\nbefore\n")
 
+ def test_code_execute_stage_printed_command_updates_the_component_as_printed(self):
+  # The worker of a team route's `execute` judges spec significance, so the command in its own assignment
+  # must run from that worker's environment with only the component and the edit filled in.
+  import shlex, types, worker_bootstrap as W
+  self._shared_components()
+  gate={**self.PT.gate_evidence(),"drift_verdict":"pending"}
+  route=R.compile_route("autopilot-code","dev","standard",self.repo,self.artifact,predicates=[],transport="headless",
+                        tracking="tracked",tracked_gate_evidence=gate,dispatch_evidence=dispatch(self.repo),slug="execute-spec")
+  route_file=Path(self.L.admit_runtime_route(self.artifact,route).route_file)
+  begun=self.P.begin(self.artifact,route_file=route_file,capability="autopilot-code",intensity="standard")
+  stage=types.SimpleNamespace(worker_type="stage",route_file=str(route_file),route_node="execute",worktree=str(self.repo))
+  printed=[part for part in W.stage_spec_transaction_prompt(stage,route).split("`") if "spec-transaction.py run" in part]
+  self.assertEqual(len(printed),1)
+  command=shlex.split(printed[0].removesuffix(" -- <apply command>"))
+  code=("import os; from pathlib import Path; "
+        "Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('# A\\n\\n## Rule\\nafter\\n')")
+  env={**HERMETIC_ENV,**begun["env"],"AGENT_ROUTE_FILE":str(route_file),"AGENT_ROUTE_ID":route["route_id"],
+       "AGENT_ROUTE_NODE":"execute"}
+  result=subprocess.run([*command,"--spec-root","a","--",sys.executable,"-c",code],cwd=self.repo,env=env,text=True,capture_output=True)
+  self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+  spec=Path(begun["cycle_dir"])/"artifacts/spec"
+  self.assertEqual((spec/"a/prd.md").read_text(),"# A\n\n## Rule\nafter\n")
+  self.assertIn("# A\n\n## Rule\nbefore\n",[p.read_text() for p in (spec/"a/_internal/versions").glob("v*/prd.md")])
+
  def test_code_one_shot_route_id_and_absolute_path_work_from_a_shell(self):
   base=self._shared_components()
   for variant in ("route-id","absolute-path"):
