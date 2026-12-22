@@ -326,8 +326,7 @@ class ModelContextLaunchTest(unittest.TestCase):
 
                     argv = opencode_runtime.run_argv(
                         binary=executable, cwd=str(root), agent="build",
-                        model="local/custom", title="hearting-worker-native-fixture",
-                        standalone=launch["execution_mode"] == "standalone", version=parsed,
+                        model="local/custom", title="hearting-worker-native-fixture", version=parsed,
                     ) + ["Reply with the exact word cap-consumed."]
                     process = subprocess.Popen(
                         argv, cwd=root, env={**launch_env,

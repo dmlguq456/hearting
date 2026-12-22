@@ -224,8 +224,8 @@ class ModelProfileError(ValueError):
 
 class ProfileNotSet(ModelProfileError):
     def __init__(self, adapter: str, profile: str):
-        super().__init__(f"{adapter} profile {profile!r} has no model set",
-                         "profile-not-set")
+        super().__init__(f"{adapter} profile {profile!r} has no model set "
+                         "(that tier is off in its models.conf)", "profile-not-set")
 
 
 def _digest(value: object) -> str:

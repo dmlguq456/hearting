@@ -74,6 +74,11 @@ def _ensure_herdr_history_key(launcher_results, *, dry_run=False):
         return {"status": "skipped-launcher", "changed": False}
     return herdr_integration.ensure_history_key(str(target), dry_run=dry_run)
 
+
+def _autostart_text(result):
+    return result["status"] + (f" ({result['detail']})" if result["detail"] else "")
+
+
 # Exit codes map one-to-one to the PRD CLI table.
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -211,6 +216,11 @@ def build_parser():
     p_shell.add_argument("action", choices=("enable", "disable", "status"))
     p_shell.add_argument("--dry-run", action="store_true")
     p_shell.add_argument("--json", action="store_true")
+    p_autostart = session_sub.add_parser(
+        "autostart", help="Start the Herdr server at boot with one systemd user service (default off)")
+    p_autostart.add_argument("action", choices=("enable", "disable", "status"))
+    p_autostart.add_argument("--dry-run", action="store_true")
+    p_autostart.add_argument("--json", action="store_true")
     herdr_recovery.add_parsers(session_sub, _UsageExitParser)
     p_session_name = session_sub.add_parser(
         "name", help="Register a display name for a session (F-99c)")
@@ -1313,6 +1323,8 @@ def cmd_uninstall(args):
     if full and args.scope == "global":
         history_restore = herdr_integration.restore_history_key(dry_run=args.dry_run)
         lines.append("uninstall: herdr history key — " + history_restore["status"])
+        autostart = herdr_integration.set_autostart(False, dry_run=args.dry_run)
+        lines.append("uninstall: herdr autostart — " + _autostart_text(autostart))
         fleet_launchers = bootstrap.uninstall_fleet_launchers(dry_run=args.dry_run)
         for fleet_launcher in fleet_launchers:
             status = fleet_launcher["status"]
@@ -1919,6 +1931,12 @@ def cmd_session(args):
         except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
             return {"operation": operation, "checks": [], "drift": [], "exit": EXIT_FAIL,
                     "lines": ["session shell: " + str(exc)]}
+    if args.session_command == "autostart":
+        result = (herdr_integration.autostart_status() if args.action == "status"
+                  else herdr_integration.set_autostart(args.action == "enable", dry_run=args.dry_run))
+        return {"operation": operation, "session_autostart": result, "checks": [], "drift": [],
+                "exit": EXIT_FAIL if result["status"] in ("failed", "preserved-foreign") else EXIT_OK,
+                "lines": ["session autostart: " + _autostart_text(result)]}
     if args.session_command == "recovery":
         return herdr_recovery.run(args)
     harness, session_id, err = _resolve_session_identity(args)

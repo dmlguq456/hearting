@@ -426,8 +426,7 @@ _loop_run_opencode() {
   local governor runtime_rc parse_rc
   governor=$(_loop_governor_path) || return $?
   command -v "$bin" >/dev/null 2>&1 || bin="$HOME/.opencode/bin/opencode"
-  local model_arg=(); [ -n "${OPENCODE_LOOP_MODEL:-}" ] && model_arg=(-m "$OPENCODE_LOOP_MODEL")
-  ( cd "$repo" && AGENT_HOME="$agent_home" AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" "$bin" run --dir "$repo" --format json "${model_arg[@]}" "$(cat "$pf")" ) \
+  ( cd "$repo" && AGENT_HOME="$agent_home" AGENT_SESSION_ROLE=worker python3 "$governor" run --class loop -- timeout "$to" python3 "${governor%/*}/opencode_runtime.py" run --binary "$bin" --format json --model "${OPENCODE_LOOP_MODEL:-}" < "$pf" ) \
       > "$j" 2>"${j%.json}.stderr.txt"
   runtime_rc=$?
   python3 - "$j" "$t" <<'PY'

@@ -23,9 +23,9 @@ import installer
 import routing_config
 
 ALL = ("claude", "codex", "opencode")
-VERSION = {"claude": "2.1.80 (Claude Code)", "codex": "codex-cli 0.48.0", "opencode": "opencode v2.0.32"}
+VERSION = {"claude": "2.1.80 (Claude Code)", "codex": "codex-cli 0.48.0", "opencode": "1.4.2"}
 SIGNED = {"claude": """echo '{"loggedIn": true}'""", "codex": "echo 'Logged in using ChatGPT'",
-          "opencode": "printf 'go  api  stored\\n'"}
+          "opencode": "echo '\u25cf  go api'"}   # (OpenCode 1; for 2 the check reads its login table and calls nothing)
 OUT = {"claude": """echo '{"loggedIn": false}'; exit 1""", "codex": "echo 'Not logged in'; exit 1",
        "opencode": "echo 'No credentials'"}
 
@@ -40,6 +40,7 @@ class ConnectTest(unittest.TestCase):
         self.bin.mkdir()
         env.update(PATH=f"{self.bin}:/usr/bin:/bin", FLEET_NOW_LANG="ko")
         env.pop("DISPATCH_DEFAULTS_CONFIG", None)
+        env.pop("OPENCODE_RUNTIME_VERSION", None)
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
@@ -265,18 +266,19 @@ class ConnectTest(unittest.TestCase):
         harness_connect.first(["claude"], ALL)
         self.assertEqual(self.enabled(), ["claude"])
 
+    def unconfirmed(self, present, expected):
+        for name in present:
+            self.cli(name, signed=False)
+        routing_config.ensure(ALL)
+        before = self.path.read_bytes()
+        self.assertIn("로그인이 확인된 것이 없어", harness_connect.first(ALL, ALL)["lines"][-2])
+        self.assertEqual((self.path.read_bytes(), self.enabled()), (before, expected))
+
     def test_with_no_sign_in_confirmed_the_file_stays_and_the_install_says_so(self):
-        for present, expected in ((("claude", "codex"), ["claude", "codex"]), ((), list(ALL))):
-            with self.subTest(present=present):
-                self.path.unlink(missing_ok=True)
-                for name in ALL:
-                    (self.bin / name).unlink(missing_ok=True)
-                for name in present:
-                    self.cli(name, signed=False)
-                routing_config.ensure(ALL)
-                before = self.path.read_bytes()
-                self.assertIn("로그인이 확인된 것이 없어", harness_connect.first(ALL, ALL)["lines"][-2])
-                self.assertEqual((self.path.read_bytes(), self.enabled()), (before, expected))
+        self.unconfirmed(("claude", "codex"), ["claude", "codex"])
+
+    def test_with_no_cli_here_the_file_stays_and_the_install_says_so(self):
+        self.unconfirmed((), list(ALL))
 
     def test_the_release_installer_connects_only_for_a_file_it_just_made(self):
         self.cli("codex")
