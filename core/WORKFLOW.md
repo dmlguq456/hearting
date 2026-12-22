@@ -389,6 +389,14 @@ to remember. It is no route and adds no gate, approval or question: looking some
 the way is an ordinary unit, and work that follows from it opens as any other work does. The
 panel's work tab shows the record's counts, and a press opens it (`core/references/session-shell.md`).
 
+One topic goes on through several discussions with another session, each a **round** of the
+record: `hearting run discuss round <session> "<what to ask>"` opens the next one with the
+earlier conclusions, what is disputed and open and the person's words along by itself, and its
+end is written into the record by itself. What the person says about the topic in the window
+goes in as said, with `hearting run discuss say "<their words>"`: into the round that runs,
+else into the next. No round opens by itself, and the person has nothing to press or type in
+the panel (`core/OPERATIONS.md §5.14`).
+
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,
 which `--shape` still accepts) means an owner and separate stages. Shape omission starts a
