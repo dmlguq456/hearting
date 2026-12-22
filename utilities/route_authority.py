@@ -2141,6 +2141,14 @@ def _work_options(argv, *, harness=None, ignore=()):
     return sorted(values, key=lambda value: value[0])
 
 
+def _same_sealed_value(key, history, candidate) -> bool:
+    """One identity value of two sealed inputs; a restored registry's inputs still name the source's registry."""
+    if key == "jobs" and history.get(key) != candidate.get(key) and candidate.get(key):
+        from dispatch_contract_roots import same_registry
+        return same_registry(history.get(key), candidate[key])
+    return history.get(key) == candidate.get(key)
+
+
 def require_recovery_work(candidate, history, *, route=None, worker_type=None,
                           transition=None, access=None, parent_values=None):
     """Bind the candidate to stored work and grants, while selection follows current authority.
@@ -2155,7 +2163,7 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
     unit = bool(route and route.get("capability") == "unit")
     keys = ("jobs", "worktree") if owner or pinned or frame_peer or unit else REPLACEMENT_FIXED_KEYS
     for key in keys:
-        if candidate.get(key) != history.get(key):
+        if not _same_sealed_value(key, history, candidate):
             raise _contract_error("replacement-input-tuple-mismatch", key)
     if pinned and candidate.get("harness") != pinned:
         raise _contract_error("pin-ignored-for-replacement", pinned)
@@ -3131,7 +3139,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
                     current, previous, route=route, access=access)
             except DispatchContractError:
                 return False
-    work = (all(previous.get(key) == current.get(key) for key in RESEAL_STABLE_KEYS
+    work = (all(_same_sealed_value(key, previous, current) for key in RESEAL_STABLE_KEYS
                 if key not in {"argv", "retry_brief"})
             and _work_options(previous.get("argv", []), harness=previous.get("harness"))
             == _work_options(current.get("argv", []), harness=current.get("harness")))
@@ -3140,7 +3148,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
         return exact
     record, source, history, route = recovery
     if (source.get("worker_type") != "owner"
-            or any(previous.get(key) != current.get(key) for key in RESEAL_STABLE_KEYS
+            or any(not _same_sealed_value(key, previous, current) for key in RESEAL_STABLE_KEYS
                    if key not in {"harness", "argv", "retry_brief"})
             or current.get("task") != recovery_task(record, source, history)):
         return False

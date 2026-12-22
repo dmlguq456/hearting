@@ -51,6 +51,11 @@ def entries(jobs, route_id) -> list:
     return correction_receipt(_store_path(jobs, route_id)).get("requests", [])
 
 
+def request_id_for(route_id, text) -> str:
+    """The id a text has on a route when its sender names none: sending it twice is one request."""
+    return "input-" + _digest([route_id, _digest(text)])[:32]
+
+
 def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None) -> dict:
     """Keep `text` for the route's next turn: `{"entry": …, "duplicate": bool}`.
 
@@ -62,7 +67,7 @@ def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=N
     if not isinstance(text, str) or not text.strip() or len(text.encode()) > TEXT_BYTES:
         raise ContinueError("correction-text-empty-or-oversized")
     digest = _digest(text)
-    request_id = request_id or "input-" + _digest([route_id, digest])[:32]
+    request_id = request_id or request_id_for(route_id, text)
     if not REQUEST_ID.fullmatch(request_id):
         raise ContinueError("correction-id-invalid")
     path = _store_path(jobs, route_id)
