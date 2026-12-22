@@ -230,7 +230,7 @@ def _runner_incarnation_current(root, producer):
                 and marker.get("incarnation") == producer.get("incarnation"))
 
 
-def _runner_wake_path(root):
+def _runner_wake_path(root, *, create=False):
     directory = Path(root)
     try:
         info = os.stat(directory, follow_symlinks=False)
@@ -244,6 +244,8 @@ def _runner_wake_path(root):
         try:
             os.stat(RUNNER_WAKE_NAME, dir_fd=root_fd, follow_symlinks=False)
         except FileNotFoundError:
+            if not create:
+                raise
             try:
                 os.mkfifo(RUNNER_WAKE_NAME, 0o600, dir_fd=root_fd)
             except FileExistsError:
@@ -258,13 +260,16 @@ def _runner_wake_path(root):
 
 def open_runner_wake(root):
     """Open the existing runner's nonblocking event input under its state root."""
-    path = _runner_wake_path(root)
+    path = _runner_wake_path(root, create=True)
     return os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
                    | getattr(os, "O_NOFOLLOW", 0))
 
 
 def wake_runner(root):
-    """Wake a live existing runner after publishing a read demand or watch result."""
+    """Wake a live existing runner after publishing a new duty, a read demand or a watch result.
+
+    Only the runner makes the pipe: without one there is nobody to wake, and a
+    producer leaves nothing behind and never waits."""
     try:
         path = _runner_wake_path(root)
         fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
