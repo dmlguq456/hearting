@@ -3638,8 +3638,8 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
         self.assertNotIn("handoff accept", text)
 
     def test_a_waiting_card_sealed_with_either_command_is_read_and_reused(self):
-        # A release that reads a command it does not know quarantines the waiting card, so a
-        # new card keeps the command every installed release knows and readers take both.
+        # A card sealed with the long form may still be waiting when the writer changes; reading
+        # it as unknown would quarantine it.
         sender = {"harness": "claude", "session_id": "old"}
         recipient = {"harness": "codex", "session_id": "new"}
         context = {"card_id": "card", "predecessor": sender, "successor": recipient}
@@ -3659,7 +3659,8 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
                     body, sender, recipient, defer=True, handoff=context), sealed)
         text, ref = peer_message.prepare_peer_message(
             "[handoff] new card", sender, recipient, defer=True, handoff=context)
-        self.assertIn(old + ref, text)
+        self.assertIn("\n" + launcher + ref + "\n", text)
+        self.assertNotIn("session_tidy.py", text)
 
     def test_unresolved_original_is_retained_and_bound_only_once_before_send(self):
         sender = {"harness": "claude", "session_id": "old"}
@@ -3818,6 +3819,45 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         import dispatch_seat_handover as handover
         self.assertEqual(len([r for rows in handover._lineage_seats().values() for r in rows]), 1)
         self.assertEqual(len([d for d in self.store.list() if d["intent"]["kind"] == "retire"]), 1)
+
+    def test_the_command_a_card_carries_runs_as_written_and_accepts(self):
+        # The receiver's shell runs the card's line unchanged: `hearting` on PATH for a new card,
+        # AGENT_HOME for a card sealed with the earlier long form.
+        import session_tidy_runner as runner
+        root = Path(__file__).resolve().parents[1]
+        bin_dir = self.tmp_root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "hearting").symlink_to(root / "tools/install/harness.sh")
+        (bin_dir / "python3").symlink_to(sys.executable)
+        old = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept '
+        cases = {"new": (peer_message.handoff_accept_command, "hearting run session_tidy handoff accept ", {}),
+                 "old": (lambda ref: old + ref, old, {"AGENT_HOME": str(root)})}
+        for name, (writer, prefix, extra) in cases.items():
+            with self.subTest(card=name):
+                sender = {"harness": "claude", "session_id": "predecessor-" + name}
+                recipient = {"harness": "codex", "session_id": "successor-" + name}
+                context = {"card_id": "card-" + name, "target": "w1:p1",
+                           "predecessor": dict(sender, pane="w1:p1", server="default"),
+                           "successor": dict(recipient), "requester": dict(recipient)}
+                with mock.patch.object(peer_message, "handoff_accept_command", writer):
+                    text, ref = peer_message.prepare_peer_message(
+                        "[handoff] card " + name, sender, recipient, defer=True, handoff=context)
+                command = text.split(peer_message._HANDOFF_INTRO, 1)[1].split("\n", 1)[0]
+                self.assertEqual(command, prefix + ref)
+                row = peer_message._read_pending(ref)
+                row["state"] = "queued"  # handed to the successor's input
+                peer_message._save_pending(row)
+                env = runner.clean_env()
+                env.pop("TMUX", None)
+                env.update(extra, PATH=os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+                           AGENT_DISPATCH_JOBS=str(self.jobs_path),
+                           AGENT_ARTIFACT_ROOT=str(self.tmp_root / "artifacts"),
+                           CODEX_THREAD_ID=recipient["session_id"])
+                done = subprocess.run(["sh", "-c", command], cwd=self.tmp_root, env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("accepted=true", done.stdout)
+                self.assertTrue(peer_message._read_pending(ref)["acceptance"]["read_and_accepted"])
 
     def legacy_reference(self, body, sender, recipient):
         evidence = {"schema": "legacy-reference-fixture", "recipient": dict(recipient)}
