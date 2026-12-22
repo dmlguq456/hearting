@@ -75,7 +75,7 @@ def _wake_source(text: str) -> str:
     """Which carrier put the receipt in front of the model (diagnostics only)."""
     if NATIVE_WAKE in text or "Stop hook feedback" in text:
         return "claude-async-rewake"
-    if "(peer-from:" in text or "Hearting runtime" in text:
+    if "(peer-from:" in text or "Hearting runtime" in text or "Hearting 런타임" in text:
         return "runtime-message-or-sweep"
     return "other"
 

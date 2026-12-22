@@ -3126,12 +3126,15 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
             _schedule_message_obligation(row, "")
             return True
     tail = f" handover={handover}" if handover else ""
-    body = (f"[retire] {retired_name} normal-exit{tail} — the retire you booked "
-            "has completed; continue with the successor seat.")
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    # A window with no name is told by its pane address; "-" only when no pane is known either.
+    named = retired_name if retired_name not in (None, "", "-") else identity.get("pane") or "-"
+    body = _retire_text(
+        "notice.retire.result",
+        "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
+        "continue with the successor seat.", name=named, tail=tail)
     receipt = "retire-complete"
     if outcome != "normal-exit":
-        identity = (duty.get("intent") or {}).get("identity") or {}
-        named = retired_name if retired_name not in (None, "", "-") else identity.get("pane")
         if outcome == "held":
             receipt = "retire-held"
             body = _retire_text(

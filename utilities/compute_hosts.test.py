@@ -4897,7 +4897,7 @@ class CatalogNameTest(unittest.TestCase):
         self.assertEqual({keys[id(item)][:2] for item in mixed}, {(1, 2)})  # whatever their names
         # Within the line the order is by name: 잔향 줄임 twice, then 잡음 줄임.
         self.assertEqual(sorted(mixed, key=lambda item: keys[id(item)]), [mixed[0], mixed[2], mixed[1]])
-        line = sweep._notice_layout([("/r", item) for item in mixed])["routine_line"]
+        line = sweep._notice_layout([("/r", item) for item in mixed], "en")["routine_line"]
         self.assertEqual(line, "Routine, nothing to do (3 runs): 3 ended normally -- 잔향 줄임, 잡음 줄임")
 
 
