@@ -269,7 +269,7 @@ class CompletionMarkerTest(unittest.TestCase):
         return subprocess.run(command, text=True, capture_output=True, env=self.base_env())
 
     def revise(self, route_path, node_id, evidence_path, *, basis, answers=None, direction=None,
-               reason=None, jobs=None, author_attempt_id="att-revise-fixture"):
+               reason=None, jobs=None, author_attempt_id="att-revise-fixture", in_process=False):
         command = [sys.executable, str(ROOT / "utilities/capability-route.py"), "revise",
                    "--route", str(route_path), "--node", node_id, "--evidence", str(evidence_path),
                    "--basis", basis, "--author-attempt-id", author_attempt_id]
@@ -277,6 +277,16 @@ class CompletionMarkerTest(unittest.TestCase):
         if direction: command += ["--direction", direction]
         if reason: command += ["--reason", reason]
         if jobs is not None: command += ["--jobs", str(jobs)]
+        if in_process:
+            # The same command line without a new interpreter; main() exits non-zero on a refusal.
+            out, code = io.StringIO(), 0
+            with mock.patch.dict(os.environ, self.base_env(), clear=True), \
+                    mock.patch.object(sys, "argv", command[1:]), contextlib.redirect_stdout(out):
+                try:
+                    ROUTE.main()
+                except SystemExit as exc:
+                    code = exc.code or 0
+            return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr="")
         return subprocess.run(command, text=True, capture_output=True, env=self.base_env())
 
     def registered_axes(self):
@@ -510,6 +520,8 @@ class CompletionMarkerTest(unittest.TestCase):
             result = self.revise(
                 route_path, "plan", evidence, basis="user-direction",
                 direction=f"long-chain-{sequence}",
+                # The chain's length is the subject: only its ends start their own process.
+                in_process=2 < sequence < 130,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         canonical_dir = self.stable_dispatch / "completion" / route["route_id"]
