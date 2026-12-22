@@ -1245,7 +1245,7 @@ def _registered_terminal_source(root, storage, delivery_id, attempt_id, metadata
         root, storage, delivery_id, attempt_id, metadata, carrier) is not None
 
 
-def retain_registered_completion(jobs, attempt_id, session_id, carrier, *, holder=None,
+def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, holder=None,
                                  delivery_record=None, receiving_turn=None,
                                  request_context=None):
     """Retain an exact completion and, when supplied, its native receiving turn."""
@@ -1256,6 +1256,7 @@ def retain_registered_completion(jobs, attempt_id, session_id, carrier, *, holde
         row = current_attempt_row(Path(jobs), attempt_id)
     except JoinContractError:
         return
+    carrier = carrier or (row.metadata.get("parent_completion_delivery") if row is not None else None)
     harness = next((h for h in HARNESSES if parent_completion(h)["carrier"] == carrier), None)
     recipient_sid = (effective_parent(row.metadata, Path(jobs)) if row is not None else "")
     if (not harness or row is None or row.status not in {"open", "running", "done"}

@@ -706,19 +706,24 @@ def _binding_conflicts(graph):
     transfers take priority over implicit succession, including cross-harness
     retire. Multiple targets are safe only if their exact transfers and normal
     suffixes converge; a timestamp cannot choose between different fork arms.
+    A route hand-off (``source=assign``) settles every transfer before it: the
+    job's one holder wrote it under the lineage lock. So a route may come back.
     """
     transfers = {}
-    for rows in graph.ledger_rows.values():
-        for row in rows:
-            origin = _st()._handover_origin(row)
-            target = (row.get("harness"), row.get("sid"))
-            for binding in row.get("bindings") or ():
-                if not isinstance(binding, dict):
-                    continue
-                key = tuple(binding.get(field) for field in ("jobs", "route", "hash", "node"))
-                if all(isinstance(value, str) for value in key) and key in graph.binding_rows:
-                    legacy = isinstance(row.get("from"), str) and _st().tidy_lineage_edge(row) is None
-                    transfers.setdefault(key, set()).add((origin, target, legacy))
+    for _ts, _index, _ledger, row in sorted(
+            ((float(row.get("ts", 0) or 0), index, ledger, row) for ledger, rows in graph.ledger_rows.items()
+             for index, row in enumerate(rows) if row.get("bindings")), key=lambda item: item[:3]):
+        origin = _st()._handover_origin(row)
+        target = (row.get("harness"), row.get("sid"))
+        for binding in row["bindings"]:
+            if not isinstance(binding, dict):
+                continue
+            key = tuple(binding.get(field) for field in ("jobs", "route", "hash", "node"))
+            if all(isinstance(value, str) for value in key) and key in graph.binding_rows:
+                legacy = isinstance(row.get("from"), str) and _st().tidy_lineage_edge(row) is None
+                if row.get("source") == "assign":
+                    origin, transfers[key] = None, set()
+                transfers.setdefault(key, set()).add((origin, target, legacy))
     implicit = {(h, origin): (h, target) for h, origin, target in graph.edges
                 if (h, origin) not in graph.unresolved}
     vertices_by_sid = {}
@@ -3345,6 +3350,19 @@ def holder_environment(meta, jobs, environ=None) -> dict:
     return child_env(holder.harness, holder.session_id, env)
 
 
+def job_sessions(meta: dict, jobs) -> set:
+    """Every ``(harness, session)`` this job's results may have reached: the registered parent, each session a row
+    moved it from or to, and what a ``/clear`` made of them."""
+    graph, key = _pass_lineage_graph(), (_jobs_key(jobs), *route_identity(meta))
+    held = {(_registered_parent_harness(meta), str(meta.get("parent_sid") or ""))}
+    for row in (row for rows in graph.ledger_rows.values() for row in rows):
+        if key in map(_lineage_identity_key, row.get("bindings") or ()):
+            held |= {(row.get("harness"), row.get("sid")), _st()._handover_origin(row) or ("", "")}
+    while grown := {(h, target) for h, origin, target in graph.edges if (h, origin) in held} - held:
+        held |= grown
+    return held
+
+
 def route_document(meta: dict):
     """The route file a row names, only when it is that exact route (id and real hash), else None."""
     from route_identity import route_hash
@@ -3368,20 +3386,19 @@ def _settled_lineage_graph(context) -> LineageGraph:
                 raise
 
 
-def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, graph, jobs, context):
+def _route_jobs(route: str, sender: tuple, latest: dict, graph, jobs, context):
     """``(bindings, last_ts)``: every depth-1 job of ``route`` (its owner, its frame or unit legs), when the
     sender holds all of them and the route can still go on; else :class:`RouteAssignmentRefused`."""
     import route_parent_close
     from capability_route_verify import verify_route
     from dispatch_attempt_policy import committed_outcome
     from dispatch_notice_state import closed_outcome
-    tips, before = {}, set()          # each job's latest attempt; everyone who held the route
+    tips = {}                         # each job's latest attempt
     for status, meta in latest.values():
         if route_identity(meta)[0] == route and eligible_row(meta):
             if _effective(meta, jobs, read_context=context) != sender:
                 raise RouteAssignmentRefused(("route-not-held", route))
             tips[route_identity(meta)] = status, meta
-            before.add(meta["parent_sid"])
     if not tips:
         raise RouteAssignmentRefused(("route-not-held", route))
     ends = [tip for tip in tips.values() if tip[1]["worker_type"] == "owner"] or list(tips.values())
@@ -3396,40 +3413,31 @@ def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, grap
             or all(committed_outcome(status, end) == "cancelled" or route_parent_close.row_requested(end, jobs)
                    for status, end in ends)):
         raise RouteAssignmentRefused(("route-closed", route))
-    logical, last = {(_jobs_key(jobs), *job) for job in tips}, 0.0
-    for ledger in graph.ledger_rows.values():
-        for row in ledger:
-            if any(_lineage_identity_key(b) in logical for b in row.get("bindings") or ()):
-                before.update((row.get("sid"), (_st()._handover_origin(row) or ("", ""))[1]))
-                last = max(last, float(row.get("ts") or 0))
-    while grown := {target for _h, origin, target in graph.edges if origin in before} - before:
-        before |= grown  # a /clear successor of anyone who held it held it too
-    if receiver_sid in before:
-        raise RouteAssignmentRefused(("route-held-before", route))
+    logical = {(_jobs_key(jobs), *job) for job in tips}
+    last = max((float(row.get("ts") or 0) for ledger in graph.ledger_rows.values() for row in ledger
+                if any(_lineage_identity_key(b) in logical for b in row.get("bindings") or ())), default=0.0)
     return [binding_of(jobs, meta) for _status, meta in tips.values()], last
 
 
 def check_route_assignment(sender_harness: str, sender_sid: str, receiver_harness: str,
                            receiver_sid: str, routes, jobs):
     """``(bindings, last_ts)`` when every route can move now, else :class:`RouteAssignmentRefused` naming each
-    one that cannot. Read-only. A route its exact holder holds moves whole, whatever its shape and whether a step
-    runs, its owner rests, or it passed or failed, to a live same-harness session that has not held it; one
-    stopped, closed unproven or unreadable has no later turn. Stage workers answer to the owner and stay with it."""
+    one that cannot. Read-only. A route its exact holder holds moves whole, whatever its shape and state, to any
+    live session; one stopped, closed unproven or unreadable has no later turn. Stage workers stay with the owner."""
     import steward_check
     from dispatch_registry_cache import registry_view
     from peer_read_context import PeerReadContext
-    if sender_harness != receiver_harness:
-        raise RouteAssignmentRefused(("harness-mismatch", ""))  # first slice: same harness only
     if _assignment_seat(receiver_harness, receiver_sid) is None or receiver_sid == sender_sid:
         raise RouteAssignmentRefused(("receiver-not-live", ""))
     context, latest = PeerReadContext(), registry_view(Path(jobs)).handover_latest()
     held, last, refused = [], 0.0, []
     with context.pinned_lineage():  # one observation judges every route: a ledger written meanwhile changes no answer
         graph = _settled_lineage_graph(context)
+        if _chain_end(graph, receiver_harness, receiver_sid)[1] != "self":
+            raise RouteAssignmentRefused(("receiver-not-live", ""))  # its window went on as another session
         for route in dict.fromkeys(routes):
             try:
-                bindings, bound = _route_jobs(route, (sender_sid, sender_harness), receiver_sid, latest, graph,
-                                              jobs, context)
+                bindings, bound = _route_jobs(route, (sender_sid, sender_harness), latest, graph, jobs, context)
             except RouteAssignmentRefused as exc:
                 refused.extend(exc.args)
                 continue
@@ -3467,6 +3475,12 @@ def record_route_assignment(sender_harness: str, sender_sid: str, receiver_harne
                    "bindings": bindings, "request": request}
             _append_transition_row(seat, row)
     _bump_dispatch_edge_generation(jobs)
+    from peer_obligations import retain_registered_completion
+    from peer_steward_native import settle_received
+    for binding in bindings:  # what the sender was given stays its own; the runner wakes the receiver with the rest
+        for act in (settle_received, lambda jobs, attempt: retain_registered_completion(jobs, attempt, receiver_sid)):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                act(jobs, binding["attempt"])
     return row
 
 
