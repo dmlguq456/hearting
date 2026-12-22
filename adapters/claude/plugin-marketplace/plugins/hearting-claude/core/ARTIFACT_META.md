@@ -509,6 +509,22 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   holds a decision waiting on the person. No new state, field or check carries this.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
+- **A correction the person asked for** (12-22, artifact-path-contract U11a). When a fix or a recurrence
+  prevention outlives the conversation, its job can carry what counts as done and the registered work that
+  carries it, so a later session looks at the result, not at the promise:
+  - `verify: <criterion>` and `route: <route id> · linked <UTC time>`, newest last — by
+    `hearting run backlog add … --verify '<criterion>' --route <id>`, or later by
+    `hearting run backlog link '<title prefix>' <route id> [--verify '<criterion>']`. Work that takes over links its own route.
+  - `correction: <words> · at <UTC time>`, the person saying it again — by
+    `hearting run backlog note '<title prefix>' '<words>' --correction`, or by `add` with the same exact title: where
+    that correction is open once, in any campaign or topic, its `--note`, criterion and route join that job.
+  - `hearting run backlog evidence '<title prefix>'` prints these lines and the result: `confirmed` when the
+    route linked last itself completed (its own `cycle.completed` or `route.terminal.recorded` in a sealed, completed
+    producer cycle) after it was linked and after the last `correction:`, else `not confirmed` with the reason. A
+    promise, a memory written, an answer received or an earlier completion is no confirmation.
+
+  None of this holds a job back: `close` closes it as any other and writes that result after the decision on the
+  `closed:` line. A job without `verify:` is as before, and nothing reads free text, complaints or apologies to open one.
 - **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop
   work, and 3 to the rest, without lowering a priority the person set. Order is by positive whole
   number, 1 first (`priority: 1`), then by newest `date:` (no date
@@ -585,7 +601,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
   (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>']`
   (the block moves to `backlog-closed.md` with its `closed:` line), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
-  and `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line). All share `add`'s lock,
+  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), and `link` and `evidence` for a correction (above). All share `add`'s lock,
   `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document

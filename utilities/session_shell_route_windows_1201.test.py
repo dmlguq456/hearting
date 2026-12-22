@@ -32,7 +32,8 @@ const worker=(h,m,o={})=>({kind:'working',role:'worker',stage:'execute',elapsed:
 const route=(i,o={})=>({id:'rt-'+String(i).padStart(16,'0'),title:'Route '+i,kind:'idle',state:'working',elapsed:'9m',shape:'one-shot-owner',
   stages:[{name:'one-shot',current:true,mark:'●'}],kind_word:'code',kind_field:'code',intensity:'quick',role:'owner',
   paint:{glyph:P('●'),harness:P('claude'),model_text:P('Opus 5.5'),effort:P('xhigh')},workers_live:[],...o});
-const draw=(width,height,side,model)=>view.render({width,height,side,fill:side,harness:'claude',frame:0,state:'working',configuration:{},
+// (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
+const draw=(width,height,side,model)=>view.render({width,height,side,fill:side,tabGap:false,harness:'claude',frame:0,state:'working',configuration:{},
   model:{messages:[],styles:{},...model}}).rows.map(r=>r.map(p=>p.text).join(''));
 """
 

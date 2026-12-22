@@ -82,19 +82,20 @@ class PanelListsTest(unittest.TestCase):
 const v=draw({status:status(),backlog:backlog(),routes:1,messages:3,mem:2,height:40,tab:'records'}),ls=lines(v);
 assert.equal(ls[1],'│  REPO   hearting (branch ✓)  wt 12                      │');
 assert.equal(ls[2],'│  PEERS  [e9] ⚑  ─ [d4]                                  │');
+assert(/^│ +│$/.test(ls[7])&&/^│  작업/.test(ls[8]),ls.join('\n'));   // (12-22: one empty row over the tab row)
 const want=[
 '│  STATUS 5                                               │',
 '│  BACKLOG +14                                            │',
 '│   · Ready   TASK 11-26    Panel    시험용 나중 일 하나  │',
 '│   · Discuss FIX  11-20    —        시험용 나중 일 둘    │',
 '│   · —       NOTE 25-12-01 —        시험용 나중 일 셋    │'];
-assert.deepEqual(ls.slice(9,14),want,ls.join('\n'));
+assert.deepEqual(ls.slice(10,15),want,ls.join('\n'));
 assert(ls.every(l=>cells(l)===59));
 assert(!v.hits.some(h=>/^popup:STATUS:/.test(h.action)),'no STATUS item and no press on one');
 // The counts in the MESSAGES head's colour (`loc_repo`); the states the caution yellow, bold (Discuss, Waiting), Ready dim; the kinds the colour table's.
-{const st=v.rows[9].find(p=>p.role==='button'),bk=v.rows[10].find(p=>p.role==='button');assert(st&&st.foreground===253&&bk&&bk.foreground===253,JSON.stringify([v.rows[9],v.rows[10]]));}
-{const ready=v.rows[11].find(p=>/^Ready/.test(p.text)),talk=v.rows[12].find(p=>/^Discuss/.test(p.text)),task=v.rows[11].find(p=>p.text==='TASK'),fix=v.rows[12].find(p=>p.text==='FIX ');
- assert(ready.dim===true&&talk.foreground===186&&talk.bold===true&&task.foreground===150&&fix.foreground===186,JSON.stringify([v.rows[11],v.rows[12]]));}
+{const st=v.rows[10].find(p=>p.role==='button'),bk=v.rows[11].find(p=>p.role==='button');assert(st&&st.foreground===253&&bk&&bk.foreground===253,JSON.stringify([v.rows[10],v.rows[11]]));}
+{const ready=v.rows[12].find(p=>/^Ready/.test(p.text)),talk=v.rows[13].find(p=>/^Discuss/.test(p.text)),task=v.rows[12].find(p=>p.text==='TASK'),fix=v.rows[13].find(p=>p.text==='FIX ');
+ assert(ready.dim===true&&talk.foreground===186&&talk.bold===true&&task.foreground===150&&fix.foreground===186,JSON.stringify([v.rows[12],v.rows[13]]));}
 // No `+N` where every item shows (the total is the two), and STATUS's count is the whole one.
 {const a=inside(draw({status:status(3,3),backlog:backlog(2,2),height:40,tab:'records'}));
  assert(a.some(l=>/^\s*STATUS 3 *$/.test(l))&&a.some(l=>/^\s*BACKLOG \+2 *$/.test(l))&&a.filter(l=>/^  [!·] /.test(l)).length===2,a.join('\n'));}
