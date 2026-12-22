@@ -1123,7 +1123,7 @@ def model_reference(model: str | None, variant: str | None) -> str | None:
 def run_argv(*, binary: str = "opencode", cwd: str | None = None,
              agent: str | None = None, model: str | None = None,
              variant: str | None = None, session: str | None = None,
-             title: str | None = None, pure: bool = False,
+             title: str | None = None, pure: bool = False, output: str = "json",
              version: tuple[int, int, int] | None = None) -> list[str]:
     """Build a run command while preserving the V1 spelling and V2 cwd contract.
 
@@ -1140,7 +1140,7 @@ def run_argv(*, binary: str = "opencode", cwd: str | None = None,
         result.append("--pure")
     if not modern and cwd:
         result += ["--dir", cwd]
-    result += ["--format", "json"]
+    result += ["--format", output]
     if agent:
         result += ["--agent", agent]
     if session:
@@ -1942,8 +1942,11 @@ def release_restart_claim(session_id: str, *, db_path: str | Path | None = None,
             connection.close()
 
 
-def _plugin_command() -> int:
-    """Private plugin bridge; a provider response is one bounded value on stdin, never printed."""
+def _command() -> int:
+    """Private bridge for the plugin and the loop runners.
+
+    ``run`` becomes the OpenCode run itself, with the prompt on stdin; a provider response is one
+    bounded value on stdin, never printed."""
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -1952,7 +1955,14 @@ def _plugin_command() -> int:
     record.add_argument("--status", required=True, type=int)
     release = actions.add_parser("release-restart-claim", add_help=False)
     release.add_argument("--session", required=True)
+    run = actions.add_parser("run", add_help=False)
+    run.add_argument("--binary", default="opencode")
+    run.add_argument("--model")
+    run.add_argument("--format", choices=("default", "json"), default="default")
     args = parser.parse_args()
+    if args.action == "run":
+        argv = run_argv(binary=args.binary, cwd=os.getcwd(), model=args.model or None, output=args.format)
+        os.execvp(argv[0], argv)
     try:
         if args.action == "release-restart-claim":
             result = release_restart_claim(args.session)
@@ -1970,7 +1980,7 @@ def _plugin_command() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_plugin_command())
+    raise SystemExit(_command())
 
 
 def _table_columns(connection, table):

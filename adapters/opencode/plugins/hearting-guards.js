@@ -1246,12 +1246,15 @@ function registeredWorkerProcess() {
 // Every start of the shared service resumes the sessions still marked as working, so a worker that
 // died, was cancelled, or is still running here would run again outside Hearting. A child process
 // clears the mark: a synchronous write here could wait on a transaction this event loop holds.
+// A mark that stayed (a locked database, a slow host) is tried again at the next model request.
 function releaseRestartClaim(sessionID) {
+  restartClaimsReleased.add(sessionID)
   return new Promise((resolve) => {
     let output = "", timer
     const finish = (problem) => {
       clearTimeout(timer)
       if (problem) {
+        restartClaimsReleased.delete(sessionID)
         v2DiagnosticLog({ body: { service: "hearting", level: "warn",
           message: "worker-restart-claim-kept", extra: { sessionID, problem } } })
       }
@@ -1529,7 +1532,6 @@ async function setupOpenCodeV2(ctx) {
     // The first turn starts before this plugin loads; the event stream below covers later ones.
     const releasing = registeredWorkerProcess() && !restartClaimsReleased.has(sid)
       ? releaseRestartClaim(sid) : null
-    if (releasing) restartClaimsReleased.add(sid)
     const selections = v2ContextSelections(sid)
     const observation = { sessionID: sid,
       model: { providerID: event.model?.providerID, id: event.model?.id },
@@ -1668,10 +1670,7 @@ async function setupOpenCodeV2(ctx) {
           || seq > observation.eventSeq)
         const stepStart = native.type === "session.step.started"
         const executionStart = native.type === "session.execution.started"
-        if (executionStart && registeredWorkerProcess()) {
-          restartClaimsReleased.add(sessionID)
-          void releaseRestartClaim(sessionID)
-        }
+        if (executionStart && registeredWorkerProcess()) void releaseRestartClaim(sessionID)
         if (observation?.sessionID && !observation.worker
             && ((advancing && !contiguous)
               || ((advancing || seq === null) && (stepStart || executionStart)

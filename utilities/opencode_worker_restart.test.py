@@ -47,6 +47,94 @@ class ClaimTest(unittest.TestCase):
                 self.assertEqual(dict(con.execute("SELECT id, time_suspended FROM session_v2")),
                                  {"ses_worker": None, "ses_main": 7})
 
+    def test_a_failed_release_is_tried_again_at_the_next_model_request(self):
+        if not shutil.which("node"):
+            self.skipTest("node is unavailable for the plugin module")
+        script = """
+import { createInterface } from "node:readline"
+const plugin = (await import(process.env.PLUGIN)).default
+const hooks = new Map()
+const hook = (area) => ({ hook: async (name, fn) => hooks.set(area + "." + name, fn) })
+const cleanup = await plugin.setup({
+  location: { directory: process.cwd(), project: { id: "fixture" } },
+  session: { ...hook("session"), context: async () => ({ data: [] }),
+    get: async ({ sessionID }) => ({ data: { id: sessionID, title: "hearting-worker-att-fixture", parentID: null } }) },
+  tool: hook("tool"), shell: hook("shell"), permission: hook("permission"),
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
+  } },
+})
+for await (const _line of createInterface({ input: process.stdin })) {
+  await hooks.get("session.context")({ sessionID: "ses_worker", model: {}, system: [] })
+  console.log("requested")
+}
+await cleanup()
+"""
+        with tempfile.TemporaryDirectory() as raw:
+            root, db = Path(raw), Path(raw) / "data" / "opencode" / "opencode.db"
+            db.parent.mkdir(parents=True)
+            lock = sqlite3.connect(db, isolation_level=None)
+            self.addCleanup(lock.close)
+            lock.execute("CREATE TABLE session_v2 (id TEXT, time_suspended INTEGER)")
+            lock.execute("INSERT INTO session_v2 VALUES ('ses_worker', 7)")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": raw, "AGENT_HOME": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+                   "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"),
+                   "AGENT_DISPATCH_REGISTERED_WORKER": "1",
+                   "PLUGIN": (ROOT / "adapters/opencode/plugins/hearting-guards.js").as_uri()}
+            node = subprocess.Popen(["node", "--input-type=module", "-e", script], cwd=raw, env=env, text=True,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(fixture_processes.reap, raw)
+
+            def model_request():
+                node.stdin.write("\n")
+                node.stdin.flush()
+                self.assertEqual(node.stdout.readline(), "requested\n")
+                return lock.execute("SELECT time_suspended FROM session_v2").fetchone()[0]
+
+            lock.execute("BEGIN IMMEDIATE")                       # the write waits two seconds and fails
+            self.assertEqual(model_request(), 7)
+            lock.execute("COMMIT")
+            self.assertIsNone(model_request())
+            node.stdin.close()
+            node.stdout.close()
+            self.assertEqual(node.wait(20), 0)
+
+
+class LoopRunnerTest(unittest.TestCase):
+    """Both loop runners build their OpenCode run where every other Hearting run is built."""
+
+    def test_a_loop_run_is_private_on_v2_and_keeps_the_v1_form(self):
+        for version, private in (("2.0.32", True), ("1.19.0", False)):
+            with self.subTest(version), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                (root / "repo").mkdir()
+                (root / "prompt.md").write_text("LOOP-PROMPT")
+                fake = root / "opencode"
+                fake.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && {{ echo opencode v{version}; exit 0; }}\n"
+                                f"{{ echo \"$PWD\"; echo \"$@\"; cat; echo; }} >> {root}/calls\n")
+                fake.chmod(0o755)
+                self.assertEqual(run_loops(root, fake, {"OPENCODE_LOOP_MODEL": "fixture/model"}), (0, 0))
+                calls = (root / "calls").read_text().splitlines()
+                here = str((root / "repo").resolve())
+                form = "run --standalone" if private else f"run --dir {here}"
+                self.assertEqual(calls, [here, f"{form} --format default", "LOOP-PROMPT",
+                                         here, f"{form} --format json --model fixture/model", "LOOP-PROMPT"])
+
+
+def run_loops(root, binary, extra):
+    """The scheduled-loop and the drill runner, each once from the case folder; their exit codes."""
+    script = """
+cd "$1/repo"; export LOOP_ADAPTER=opencode
+( . "$2/loops/lib.sh"; run_claude_retry 40 "$1/prompt.md" ) > "$1/loop.out" 2>&1; first=$?
+( . "$2/loops/lib-runner.sh"; _loop_run_opencode "$1/prompt.md" "$1/repo" 40 "" "$1/drill.json" "$1/drill.txt" ) > "$1/drill.out" 2>&1
+echo "$first $?"
+"""
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(root), "AGENT_HOME": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+           "XDG_STATE_HOME": str(root / "state"), "OPENCODE_BIN": str(binary), **extra}
+    done = subprocess.run(["bash", "-c", script, "_", str(root), str(ROOT)], env=env, text=True, capture_output=True,
+                          stdin=subprocess.DEVNULL, timeout=120)
+    return tuple(map(int, done.stdout.split()))
+
 
 class RestartTest(unittest.TestCase):
     def setUp(self):
@@ -61,6 +149,8 @@ class RestartTest(unittest.TestCase):
             directory.mkdir(parents=True)
         self.env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root), "AGENT_HOME": str(ROOT),
                     "TMPDIR": str(self.root / "tmp"), "PYTHONDONTWRITEBYTECODE": "1",
+                    # OpenCode hangs at start when the account's inotify instances are all in use.
+                    "OPENCODE_DISABLE_FILEWATCHER": "1",
                     **{f"XDG_{name}_HOME": str(self.root / name.lower())
                        for name in ("CONFIG", "DATA", "STATE", "CACHE")}}
         version = subprocess.run([self.binary, "--version"], cwd=self.project, env=self.env, text=True,
@@ -245,6 +335,10 @@ print(json.dumps([text, eligibility.auth_check("opencode", ".")[1], unit_continu
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout.splitlines()[-1]), ["title", "auth-unavailable", False])
         self.assertEqual(self.count("TITLE"), 1)
+        (self.root / "repo").mkdir()
+        (self.root / "prompt.md").write_text("JOB-TITLE")
+        self.assertEqual(run_loops(self.root, self.binary, {**self.env, "OPENCODE_LOOP_MODEL": "local/custom"}), (0, 0))
+        self.assertEqual([(self.root / name).read_text().strip() for name in ("loop.out", "drill.txt")], ["title", "title"])
         self.assertFalse(registration.exists())
 
         self.go.touch()
