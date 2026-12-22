@@ -3658,8 +3658,11 @@ def _input_readiness(binding, request):
     if lines is None:
         return {"ok": False, "reason": why}
     codex_startup = (binding["harness"], binding["sid"]) == ("codex", "-")
-    reason = _screen_ready(binding["harness"], lines, first_input=codex_startup,
-                           touched=request.get("composerTouched") is True)
+    caret, doubt = request.get("caret"), request.get("caretDoubt")
+    if not (isinstance(caret, list) and len(caret) == 2 and all(type(n) is int for n in caret)):
+        caret = None
+    reason = _screen_ready(binding["harness"], lines, touched=request.get("composerTouched") is True, caret=caret,
+                           doubt=doubt if isinstance(doubt, str) else "")
     idle = request.get("state") == "idle" or codex_startup and request.get("state") == "unknown"
     if binding["harness"] == "claude":
         from fleet import session_registry

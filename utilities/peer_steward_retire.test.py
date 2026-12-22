@@ -9502,7 +9502,7 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
         import session_shell as shell
 
         self.server = self._AppServer()
-        self.codex_screen = [[["›", False]], []]
+        self.codex_screen = [[["› ", False], ["Ask Codex to do anything", True]], []]
         self.shell_events = []
         sid = "codex-thread"
         native = {"pid": os.getpid(), "start": "1"}

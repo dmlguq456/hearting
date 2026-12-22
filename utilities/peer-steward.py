@@ -151,7 +151,7 @@ from peer_steward_duties import (  # noqa: F401
     _external_obligation_signature, _external_obligation_snapshot,
     _external_obligation_snapshot_unchanged, _herdr_lags, _lineage_components,
     _live_recipients, _marker_remainder, _native_trust_reason, _obligation_retry_fingerprint,
-    _open_run_ids, _opencode_left_text, _peer_history_order,
+    _open_run_ids, _peer_history_order,
     _prefill_live_inboxes, _prefill_recipient_inbox, _prompt_carrier_note, _proven_session,
     _prune_received_peer_history, _publish_lineage_rows_duty, _publish_peer_indexes,
     _publish_run_states, _publish_steward_relations, _purge_retired_archives, _REF_LOCK_NAME,
@@ -9801,7 +9801,7 @@ def _codex_submission(sid, binding, pane, native_owner=None):
         if not in_pane or not session_shell._codex_current_root(pid, birth, sid):
             raise QueueDeliveryError("target-native-process-changed")
         # The seat's own native cells, never the framed pane with the shell's panel around them.
-        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or [], first_input=True):
+        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or []):
             raise QueueDeliveryError(reason)
         if _retire_pane_info(pane, timeout=0.25) != info or _proc_start_ticks(pid) != birth:
             raise QueueDeliveryError("target-native-process-changed")

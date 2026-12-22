@@ -6120,7 +6120,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(draft("claude", lines(CLAUDE_EMPTY)), "empty")
         self.assertEqual(draft("claude", lines(RULE + "\n❯ typed\n")), "nonempty")   # no closing rule: still a draft
         self.assertEqual(draft("claude", lines(RULE + "\n❯\n")), "unknown")           # box never closes: unknown
-        self.assertEqual(draft("codex", lines("›\n")), "empty")
+        self.assertEqual(draft("codex", lines("›\n")), "unknown")                     # no placeholder: not all of an empty box
         self.assertEqual(draft("opencode", lines("  ┃  just text\n")), "unknown")      # a single bar line is no box
         self.assertEqual(draft("unheard-of", lines(CLAUDE_EMPTY)), "unknown")
         # A named session carries its name in the box's upper border (an invented name); only the

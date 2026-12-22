@@ -100,7 +100,7 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
         time.sleep(0.5)
         self.assertEqual(sum("HOME-FIRST-INPUT" in row["prompt"] for row in rig.prompts()), 1)
 
-    def test_new_leaves_the_home_composer_readable_and_a_click_still_waits(self):
+    def test_new_leaves_the_home_composer_readable_and_so_does_a_click_that_leaves_it_the_caret(self):
         rig = self.home()
         rig.type("first\r")  # the person's own first prompt makes the session
         rig.wait(lambda: session_shell.exact_binding("opencode", HOME_SID)[0], "the seat never took its session")
@@ -113,10 +113,12 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
         # Any other reader of the seat (a retire, the host's own hand-over) still reads no input there.
         self.assertEqual(self.home_status(courier=False).get("empty"), False)
         rig.type(CLICK)
+        self.assertEqual((lambda status: (status.get("empty"), status.get("hold")))(self.home_status()), (False, "unsettled"))
+        rig.wait(lambda: self.home_status().get("empty") is True, "the clicked home composer never read empty", timeout=12)
+        rig.type("draft")
         time.sleep(QUIET + 1.0)
         status = self.home_status()
-        self.assertEqual((status.get("empty"), status.get("hold")), (False, "unsettled"))
-
+        self.assertEqual((status.get("empty"), status.get("hold")), (False, "draft"))
 
     def test_the_host_names_each_home_round_and_an_earlier_rounds_row_never_enters(self):
         rig = self.home()
