@@ -371,13 +371,19 @@ class NoticeWatcher:
         self._scan_cursor = (start + len(selected)) % len(eligible)
         return selected
 
-    def _native_notice_text(self, record, storage_key):
+    def _native_notice_text(self, record, storage_key, lang=None):
         from dispatch_recipient_receipt import receipt_marker
         try:
-            text = notice_receipt.native_text(record["receipt"])
+            text = notice_receipt.native_text(record["receipt"], lang)
         except notice_receipt.NativeTextError as exc:
             raise CompletionError(str(exc)) from None
         return text + "\n" + receipt_marker(record, storage_key), text
+
+    def _native_notice_wordings(self, record, storage_key):
+        """``(marked, bare)`` in every language it may have been sent in, the declared one first."""
+        import notice_text
+        return list(dict.fromkeys(self._native_notice_text(record, storage_key, lang)
+                                  for lang in notice_text.languages()))
 
     def _historical_notice_receipt(self, record, storage_key):
         """Observe the original queue before current recipient/claim admission."""
@@ -390,18 +396,25 @@ class NoticeWatcher:
             self._record_error("native-queue-notice-identity-changed")
             return True  # Keep the original fence; a replacement is not its message.
         target = fence["target_thread_id"] if fence else storage_key
-        marked, legacy = self._native_notice_text(record, storage_key)
         # Marker-free old wording is usable only with an original full identity
         # already captured by its submission fence, never from replacement bytes.
-        bodies = (marked, legacy) if fence and fence.get("record_identity") == identity else (marked,)
-        for body in bodies:
-            turn = codex_queue_delivery._known_consumed(
-                self.args.queue_socket, target, delivery_id, timeout=5.0,
-                strict_history=True, expected_message=body)
-            if turn is not None:
-                pending_delivery.ack_received(self.root, storage_key, delivery_id,
-                    expected_identity=identity, acked_by=self.owner)
-                return True
+        bare_usable = bool(fence and fence.get("record_identity") == identity)
+        mismatch = None
+        for marked, bare in self._native_notice_wordings(record, storage_key):
+            for body in (marked, bare) if bare_usable else (marked,):
+                try:
+                    turn = codex_queue_delivery._known_consumed(
+                        self.args.queue_socket, target, delivery_id, timeout=5.0,
+                        strict_history=True, expected_message=body)
+                except codex_queue_delivery.QueueDeliveryError as exc:
+                    mismatch = mismatch or exc
+                    continue
+                if turn is not None:
+                    pending_delivery.ack_received(self.root, storage_key, delivery_id,
+                        expected_identity=identity, acked_by=self.owner)
+                    return True
+        if mismatch is not None:
+            raise mismatch
         return False
 
     def _one(self, path: Path, *, storage_key: str | None = None) -> None:
@@ -544,14 +557,33 @@ class NoticeWatcher:
                     prepared_attempt = prepared["attempt"]
                     sent = True
 
-                # Claim and ack stay with the registered recipient; the queue is the successor's after a /clear.
-                try:
-                    queue_result = codex_queue_delivery.send_at_least_once(
+                def send(message, add):
+                    return codex_queue_delivery.send_at_least_once(
                         queue_socket, thread_id=target,
-                        client_message_id=claimed["delivery_id"], message=body,
-                        timeout=5.0, allow_add=allow_add, retry_ambiguous=False,
+                        client_message_id=claimed["delivery_id"], message=message,
+                        timeout=5.0, allow_add=add, retry_ambiguous=False,
                         require_message_match=True, before_add=before_add,
                     )
+
+                # Claim and ack stay with the registered recipient; the queue is the successor's after a /clear.
+                try:
+                    try:
+                        queue_result = send(body, allow_add)
+                    except codex_queue_delivery.QueueDeliveryError as exc:
+                        if str(exc) not in _LEGACY_HISTORY_MISMATCH:
+                            raise
+                        # The same id may hold another language's wording: observe it, never add it.
+                        for other, _bare in self._native_notice_wordings(claimed, storage_key):
+                            if other == body:
+                                continue
+                            try:
+                                queue_result = send(other, False)
+                            except codex_queue_delivery.QueueDeliveryError:
+                                continue
+                            body = other
+                            break
+                        else:
+                            raise exc
                 except codex_queue_delivery.QueueDeliveryError as exc:
                     if (prepared_attempt is not None and not exc.ambiguous
                             and exc.reason.startswith("queue-rpc-refused:thread/queue/add:")):
@@ -1203,9 +1235,14 @@ def _batch_units(root: Path, thread_id: str, members: list[dict]) -> list[tuple[
     """Render a claimed sibling batch as one shared-header body, halving it only when it
     cannot fit one queue message. The attempts counter is pinned so every sibling sidecar
     and every pass renders the same bytes for the same members."""
+    import notice_text
     members = sorted(members, key=lambda record: record["delivery_id"])
     bodies = codex_queue_delivery.native_batch_unit_bodies(root, thread_id, members)
-    if len(bodies[0].encode("utf-8")) <= QUEUE_BODY_LIMIT or len(members) == 1:
+    # The parts' client ids identify the batch across passes, so the split must not follow the
+    # declared language: the English size decides, and every other wording must still be sendable.
+    size = {lang: len(codex_queue_delivery.native_batch_unit_body(
+        root, thread_id, members, lang=lang).encode("utf-8")) for lang in notice_text.LANGUAGES}
+    if len(members) == 1 or (size["en"] <= QUEUE_BODY_LIMIT and max(size.values()) <= 16 * 1024):
         return [(members, bodies)]
     middle = len(members) // 2
     return (_batch_units(root, thread_id, members[:middle])

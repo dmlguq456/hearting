@@ -29,6 +29,7 @@ from dispatch_receipt_identity import receipt_digest
 from dispatch_registry_cache import registry_view
 from foreground_activity import BLOCKING_COMMAND_MAX_SECONDS
 import dispatch_pending_delivery as pending_delivery
+import notice_text
 from capacity_auto_resume import UNIT_CAPACITY_PAUSE
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -2266,7 +2267,8 @@ def _settling_text(receipt: dict, settled: list[tuple[str, str]]) -> str:
             + commands + residue)
 
 
-def render_text(receipt: dict, *, continued: dict | None = None, notice_context=None) -> str:
+def render_text(receipt: dict, *, continued: dict | None = None, notice_context=None,
+                lang: str | None = None) -> str:
     receipt = validate(receipt)
     completed = _cleanup_only_result(receipt)
     if completed is not None:
@@ -2437,7 +2439,7 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
         "does not require a user decision. Ask about cancellation only when actual unfinished work "
         "requires that decision under its existing authority; "
     )
-    return (NEEDS_ATTENTION_HEAD
+    return (notice_text.text("notice.header.supervision_attention", NEEDS_ATTENTION_HEAD, lang)
             + f"reason={receipt['reason']} owner={receipt['owner_attempt_id']}. "
             + (f"The wait is on a process whose environment cannot be read: {', '.join(blockers)} (possibly another task's process; look only, do not signal it). " if blockers else "")
             + "The controller retains waiting/recovery responsibility. Explain the blockage to the user "
@@ -2447,10 +2449,11 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
             + _residue_text(receipt))
 
 
-def context(receipt: dict, delivery_id: str) -> dict:
+def context(receipt: dict, delivery_id: str, lang: str | None = None) -> dict:
     return {"threadId": receipt["recipient_thread_id"], "input": [],
             "clientUserMessageId": delivery_id,
-            "additionalContext": {"hearting-supervision": {"kind": "application", "value": render_text(receipt)}}}
+            "additionalContext": {"hearting-supervision": {
+                "kind": "application", "value": render_text(receipt, lang=lang)}}}
 
 
 def _project_replacement_lineage(edges: list[dict], roots: set[str]) -> list[dict]:

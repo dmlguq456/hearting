@@ -197,7 +197,7 @@ class PeerGuidanceOnceTest(unittest.TestCase):
                 recipient = {"harness": harness, "session_id": "peer-" + harness}
                 first = peer.receiver_guidance_once("hello", recipient)
                 second = peer.receiver_guidance_once("hello", recipient)
-                self.assertIn("Peer request", first)
+                self.assertIn(peer._ordinary_receiver_guidance(), first)
                 if harness in REPEATS_IN_OPENCODE:
                     self.assertEqual(second, first)
                     continue
@@ -250,7 +250,7 @@ class PeerGuidanceOnlyFixedTextIsWithheldTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as raw, mock.patch.dict(os.environ, {"XDG_STATE_HOME": raw}):
                 seen = []
                 first = peer.receiver_guidance_once("hello", recipient, deferred=seen)
-                self.assertIn("Peer request", first)
+                self.assertIn(peer._ordinary_receiver_guidance(), first)
                 # the hook died before it printed: nothing was recorded, so the next turn carries it
                 again = []
                 self.assertEqual(peer.receiver_guidance_once("hello", recipient, deferred=again), first)

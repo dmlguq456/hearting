@@ -48,6 +48,7 @@ shared-utility-deferred	dispatch_capacity_evidence.py
 shared-utility-deferred	dispatch_delivery_batch_fixture.py
 shared-utility-deferred	dispatch_notice_receipt.py
 shared-utility-deferred	dispatch_notice_state.py
+shared-utility-deferred	notice_text.py
 shared-utility-deferred	dispatch_owner_input.py
 shared-utility-deferred	dispatch_parent_completion.py
 shared-utility-deferred	dispatch_receipt_identity.py
