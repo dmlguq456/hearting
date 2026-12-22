@@ -18,7 +18,7 @@
 # injected model. `inherit` and config-declared main-session-only aliases are
 # typed denials. Malformed non-actionable input remains silent; a valid Agent
 # request fails closed when its model policy cannot be loaded.
-''''exec python3 "$0" "$@" # '''
+''''exec "${HEARTING_PYTHON:-python3}" "$0" "$@" # '''
 import glob
 import json
 import os

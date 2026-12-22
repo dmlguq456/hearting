@@ -828,7 +828,8 @@ const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SC
 const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
-const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD';
+// (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
+const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD'||kind==='MESSAGES';
 const headed=kind=>kind==='STATUS'||kind==='BOARD';
 // 11-18: the width kind of a table popup: the routes popup stands wider (`panelView.popupWidth`), the others as a table; the question popup is `question`.
 const tableKind=name=>name==='ROUTE'?'route':'table';
@@ -1048,7 +1049,7 @@ function staleWords(stale){
 function tableRows(inner){
   const t=table;
   if(t.kind==='RESULTS')return resultsRows(t,inner);
-  if(t.kind==='MESSAGES')return [...panelView.messagesBody({model:panelModel,columns:inner,cellWidth}),...actionLines];
+  if(t.kind==='MESSAGES'){t.listing=messagesListing(t,inner);return [...listRows(t,t.listing,inner),...actionLines];}
   if(t.kind==='MEM')return panelView.memoryBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SHELL')return panelView.shellBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SCHEDULED')return panelView.scheduledBody({model:panelModel,columns:inner,cellWidth});
@@ -1066,11 +1067,9 @@ function tableRows(inner){
     // (12-09: the memo board's list stands under its summary lines, not a line to choose; 12-10: its input line in its place while one
     // stands, `boardLined`, and what its last edit came to on the popup's top row, `popupNow`)
     const entries=t.kind==='BOARD'?[...(Array.isArray(t.head)&&t.head.length?[{rows:t.head}]:[]),...(t.line?boardLined(t,inner):t.listing)]:t.listing;
-    const view=statusList.layout(entries,t,{width:inner,measure:cellWidth});
-    if(view.fellBack&&t.sel!==view.sel){t.sel=view.sel;t.scroll=0;}
-    t.listView=view;t.hits=statusList.hits(view);
-    if(t.line)t.lineAt=view.rows.findIndex(row=>row.some(part=>part.boardLine));
-    return view.rows;
+    const shown=listRows(t,entries,inner);
+    if(t.line)t.lineAt=shown.findIndex(row=>row.some(part=>part.boardLine));
+    return shown;
   }
   // The document read whole of a page that has a list screen: its own answer (`part: 'doc'`), Fleet's lines above it.
   // (12-10: with no board, `a`'s input line under the board's rows)
@@ -1080,6 +1079,29 @@ function tableRows(inner){
     return [...(t.head||[]),...t.doc];
   }
   return t.rows;
+}
+// A list screen's rows for the popup's own state, its view and presses kept beside them.
+function listRows(t,entries,inner){
+  const view=statusList.layout(entries,t,{width:inner,measure:cellWidth});
+  if(view.fellBack&&t.sel!==view.sel){t.sel=view.sel;t.scroll=0;}
+  t.listView=view;t.hits=statusList.hits(view);
+  return view.rows;
+}
+// 12-22: the messages popup's list as the panel's values are now, the opened ones with their rows.
+function messagesListing(t,inner=Math.max(1,t.width-4)){return panelView.messagesEntries({model:panelModel,columns:inner,cellWidth,open:t.items,configuration:displayConfiguration});}
+// Where the messages popup opens: a request pressed (`request:<id>`) stands chosen and open, a discussion (12-16, `discussion:<id>`) chosen at the
+// top; else the first request, its group's name on the first row, the discussions' long texts above it (none: the top).
+function messagesOpen(t,open){
+  t.screen='list';t.listing=messagesListing(t);
+  const has=key=>t.listing.some(e=>e.key===key),asked=open.startsWith('request:')?'i:'+open.slice(8):open?'h:'+open:'';
+  if(has(asked)){
+    t.sel=asked;
+    if(asked.startsWith('i:'))t.items.add(asked);else t.scroll=statusList.layout(t.listing,t).at;
+    return;
+  }
+  const first=t.listing.find(e=>/^i:(?!m:)/.test(e.key||''));
+  t.sel=(first||t.listing.find(e=>e.key)||{}).key||'';
+  if(first)t.scroll=Math.max(0,statusList.layout(t.listing,t).at-1);
 }
 // The status popup is on its list screen (a generated campaign page; the document read whole is `full document`).
 function statusListing(t){return !!t&&listed(t.kind)&&!!t.listing&&t.screen==='list';}
@@ -1672,10 +1694,7 @@ function openPopup(name,open='',page=false){
   if(block.focused)block.leave();
   if(name==='MESSAGES'){
     blockAction('r');
-    // 12-16: the popup reads the discussions first; it opens on the requests after them where there are any (a request to answer is
-    // never read after their long texts), and a press on a discussion's box opens it on that discussion (`popup:MESSAGES:discussion:<id>`).
-    const at=(panelView.messagesBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||{})[open||'requests'];
-    if(Number.isInteger(at)&&at>0)table.scroll=at;
+    messagesOpen(table,open);
   }
   else if(name==='SHELL'||name==='SCHEDULED'){}
   else if(name==='MEM'){
@@ -1726,8 +1745,9 @@ function moveRow(delta){
   // 11-21: on the status popup's list screen the keys move the chosen line (the document read whole scrolls as before).
   if(statusListing(t)){
     const to=statusList.neighbour(statusList.layout(t.listing,t),delta);
-    if(to&&to!==t.sel){t.sel=to;t.reveal=true;queueDisplay();}
-    return;
+    // (12-22: at an end of the list the key reads on over the rows past the last line to choose, as the delivery reading under the messages)
+    if(to&&to!==t.sel){t.sel=to;t.reveal=true;}else t.scroll=Math.max(0,t.scroll+delta);
+    queueDisplay();return;
   }
   if(t.kind==='NOW'&&!t.page){moveSel(delta);return;}
   if(t.kind==='RESULTS'){resultsMove(t,delta);return;}
@@ -1795,9 +1815,13 @@ function askDetail(t,key){
   });
 }
 // PgUp/PgDn on the list screen move the chosen line a screen on (the window follows it), so the line Enter opens is the one in view.
+// (12-22: a chosen line longer than the screen, a long request opened, is read to its end first; at an end of the list the window goes on alone)
 function moveLines(t,delta){
-  const to=statusList.jump(statusList.layout(t.listing,t),delta);
-  if(to&&to!==t.sel){t.sel=to;t.reveal=true;queueDisplay();}
+  const v=t.listView,rest=v&&v.sel===t.sel&&v.span>t.space?delta>0?v.at+v.span-t.scroll-t.space:t.scroll-v.at:0;
+  const to=rest>0?'':statusList.jump(statusList.layout(t.listing,t),delta);
+  if(to&&to!==t.sel){t.sel=to;t.reveal=true;}
+  else t.scroll=Math.max(0,t.scroll+(rest>0?Math.sign(delta)*Math.min(rest,Math.abs(delta)):delta));
+  queueDisplay();
 }
 // The document read whole: its own answer, unless the one the popup has is of this page and width (asked for when the popup was here
 // before, and kept), then Fleet's lines, unless those are the page's and width's too.

@@ -395,7 +395,7 @@ def _replace_record(path, value):
 def launch_input(jobs, aid, meta):
     value = _read(_directory(jobs)/'inputs'/(_id(aid)+'.json'))
     if (value is None or value.get('schema') != SCHEMA or value.get('attempt_id') != aid
-            or value.get('jobs') != str(Path(jobs).resolve())
+            or not DC.same_registry(value.get('jobs'), jobs)
             or _digest(value) != meta.get('replacement_input_digest')):
         raise DC.DispatchContractError('replacement-input-unproven', aid)
     return value

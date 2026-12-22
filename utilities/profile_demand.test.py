@@ -135,11 +135,11 @@ class DemandSchema(unittest.TestCase):
         for value in (None, {}):
             config["profiles"]["balanced"]=value
             self.assertTrue(D.validate(config,capmap))
-        # A band naming a disabled harness is a recommendation finding now, not a
-        # structural error: it validates, warns, and the disabled entry is ignored.
+        # A band naming a disconnected harness is a kept row, not an error or a finding:
+        # it validates, says nothing, and the entry is skipped.
         config["profiles"]["balanced"]={**config["profiles"]["light"], "primary":["claude"]}
         self.assertEqual(D.validate(config,capmap),[])
-        self.assertTrue(any("names disabled harness 'claude'" in w for w in D.policy_warnings(config)))
+        self.assertFalse(any("claude" in w for w in D.policy_warnings(config)))
         self.assertEqual(D.normalize_policy(config)["profiles"]["balanced"]["primary"],[])
 
     def test_batch_selection_pair_seal_and_legacy_digest(self):

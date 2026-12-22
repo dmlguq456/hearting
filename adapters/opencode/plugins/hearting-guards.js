@@ -2,6 +2,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { spawnSync, spawn } from "node:child_process"
+import { execFileSync } from "node:child_process" // selectPython only; the line above is what tests stub
 import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 
@@ -14,13 +15,13 @@ if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(pluginDir, "../../..")
-const python3 = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3"
 const envRoot = process.env.AGENT_HOME ? path.resolve(process.env.AGENT_HOME) : ""
 const isHarnessRoot = (candidate) =>
   candidate &&
   existsSync(path.join(candidate, "core", "CORE.md")) &&
   existsSync(path.join(candidate, "adapters", "opencode", "bin", "preflight.sh"))
 const root = isHarnessRoot(envRoot) ? envRoot : pluginRoot
+selectPython()
 const preflight = path.join(root, "adapters", "opencode", "bin", "preflight.sh")
 const summaryTrigger = path.join(root, "utilities", "session_summary_trigger.py")
 const checkpointTrigger = path.join(root, "utilities", "artifact_checkpoint_trigger.py")
@@ -29,6 +30,22 @@ const sessionTidy = path.join(root, "utilities", "session_tidy.py")
 const sessionTidyIdle = path.join(root, "utilities", "session_tidy_idle.py")
 const fleetInteractionState = path.join(root, "hooks", "fleet-interaction-state.py")
 const interactionWrites = new Map()
+
+// The one choice of Python (3.11 or newer) for every helper below and the harness shell scripts
+// they start: HEARTING_PYTHON is unset while PATH's own python3 is new enough, else a full path.
+function selectPython() {
+  delete process.env.HEARTING_PYTHON
+  try {
+    const selected = execFileSync("sh", ["-c",
+      '[ -f "$1" ] || exit 0; . "$1"; printf "%s\\n%s" "$HEARTING_PYTHON" "$HEARTING_PYTHON_ERROR"',
+      "sh", path.join(root, "utilities", "select-python.sh")],
+    { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] })
+    const [chosen, reason] = selected.split("\n")
+    // Without a new enough Python the session goes on; only the helpers that need it do not run.
+    if (reason) process.stderr.write(`hearting: ${reason}\n`)
+    if (chosen && chosen !== "python3") process.env.HEARTING_PYTHON = chosen
+  } catch { /* PATH's python3 stays the choice. */ }
+}
 
 function publishInteraction(action, sessionID, refs = {}, kind = null) {
   // Observation stays off the native event consumer. Serialize the existing
@@ -44,7 +61,7 @@ function publishInteraction(action, sessionID, refs = {}, kind = null) {
       if (!refs) { done(); return }
       const args = [fleetInteractionState, action, "--harness", "opencode"]
       if (kind) args.push("--kind", kind)
-      const child = spawn("python3", args, { stdio: ["pipe", "ignore", "ignore"], detached: true })
+      const child = spawn(process.env.HEARTING_PYTHON || "python3", args, { stdio: ["pipe", "ignore", "ignore"], detached: true })
       child.on("error", done)
       child.on("close", done)
       child.stdin?.on?.("error", () => {})
@@ -200,7 +217,7 @@ function workerTerminalContract() {
   // Render the short canonical kernel section once, never the full kernel or
   // main lifecycle context on every model request. A failed render is retried
   // later instead of disabling the contract for a long-lived shared service.
-  const result = spawnSync(python3, ["-B", "-c",
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", ["-B", "-c",
     "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.argv[1]) / 'utilities')); from worker_bootstrap import worker_terminal_contract; print(worker_terminal_contract(Path(sys.argv[1])))", root],
   { cwd: root, encoding: "utf8", timeout: 4000 })
   terminalContract = result.status === 0 ? (result.stdout || "").trim() : ""
@@ -280,7 +297,7 @@ async function latestAssistantUsage(ctx, sid) {
 
 function contextAlert(sid, latest) {
   if (!latest?.tokens) return ""
-  const result = spawnSync(python3, [path.join(root, "utilities", "context_alert.py")], {
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "context_alert.py")], {
     input: JSON.stringify({ session_id: sid, tokens: latest.tokens }) + "\n",
     encoding: "utf8", timeout: 1000,
   })
@@ -308,7 +325,7 @@ function tokenBudget(sid, latest) {
   const seen = latest && modelWindowBySession.get(sid)
   const window = seen && seen.providerID === latest.providerID && seen.modelID === latest.modelID
     ? seen.context : null
-  const result = spawnSync(python3, [path.join(root, "utilities", "token-budget.py"),
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "token-budget.py"),
     "--adapter", "opencode", "--session-id", sid, "--format", "hook",
     "--message-stdin", "--record-accounting"], {
     cwd: root, env: { ...process.env, AGENT_HOME: root }, encoding: "utf8", timeout: 1000,
@@ -507,7 +524,7 @@ function runPreflight(command, args) {
 
 function runWorkerState(action, payload = {}) {
   const helper = path.join(root, "utilities", "worker-state-hook.py")
-  const result = spawnSync("python3", [helper, action], {
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [helper, action], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
     input: JSON.stringify(payload),
@@ -523,7 +540,7 @@ function runWorkerState(action, payload = {}) {
 function spawnSummary(sid, phase) {
   if (!sid || isWorkerSession()) return
   try {
-    const child = spawn("python3", [summaryTrigger, "--harness", "opencode",
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", [summaryTrigger, "--harness", "opencode",
       "--sid", sid, "--phase", phase, "--wait", phase === "initial" ? "5" : "1"], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root, AGENT_SESSION_ROLE: "worker" },
@@ -544,7 +561,7 @@ function spawnSummary(sid, phase) {
 function spawnCheckpoint(sid) {
   if (/^(off|0|false|no|disabled)$/i.test((process.env.AGENT_ARTIFACT_CHECKPOINT || "").trim())) return
   try {
-    const child = spawn("python3", [checkpointTrigger, "turn-end", "--harness", "opencode"], {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", [checkpointTrigger, "turn-end", "--harness", "opencode"], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       detached: true,
@@ -656,7 +673,7 @@ function spawnTurnChangeRecord(phase, sid, cwd, at = (Date.now() / 1000).toFixed
   try {
     const args = [turnChangeRecord, phase, "--harness", "opencode", "--session", sid,
       "--cwd", cwd || root, ...(at ? ["--at", at] : [])]
-    const child = spawn("python3", args, {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", args, {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       detached: true,
@@ -675,7 +692,7 @@ function spawnTurnChangeRecord(phase, sid, cwd, at = (Date.now() / 1000).toFixed
 function spawnIdleObserver(sid, cwd) {
   if (!sid || isWorkerSession()) return
   try {
-    const child = spawn("python3", [sessionTidyIdle, "--harness", "opencode", "--detach"], {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", [sessionTidyIdle, "--harness", "opencode", "--detach"], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       detached: true,
@@ -710,7 +727,7 @@ function paneHint() {
 
 function runCompactHook(action, payload = {}) {
   try {
-    const result = spawnSync("python3", [path.join(root, "utilities", "worker-state-hook.py"),
+    const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "worker-state-hook.py"),
       action, "--harness", "opencode"], {
       cwd: root, env: { ...process.env, AGENT_HOME: root }, input: JSON.stringify(payload),
       encoding: "utf8", timeout: action === "runtime-status" ? 750 : 4000, killSignal: "SIGKILL",
@@ -749,7 +766,7 @@ function recordNativeTurnStatus(ctx, sid, status) {
     : ["active", "busy", "pending", "retry", "running", "streaming", "working"].includes(lower) ? "working"
       : lower === "blocked" ? "blocked" : "unknown"
   try {
-    spawnSync("python3", [path.join(root, "utilities", "herdr_observation.py"), "record-native-turn"], {
+    spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "herdr_observation.py"), "record-native-turn"], {
       cwd: root, env: { ...process.env, AGENT_HOME: root },
       input: JSON.stringify({ endpoint, pane, harness: "opencode", session_id: sid,
         pid: identity.pid, pid_start: String(identity.start), status: normalized,
@@ -1261,7 +1278,7 @@ function releaseRestartClaim(sessionID) {
       resolve()
     }
     try {
-      const child = spawn("python3", [path.join(root, "utilities", "opencode_runtime.py"),
+      const child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "opencode_runtime.py"),
         "release-restart-claim", "--session", sessionID],
       { cwd: root, env: { ...process.env, AGENT_HOME: root }, stdio: ["ignore", "pipe", "ignore"] })
       timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 5000)
@@ -1640,7 +1657,7 @@ async function setupOpenCodeV2(ctx) {
       const body = status >= 200 && status < 300
         ? new Uint8Array() : await responsePrefix(event.response)
       try {
-        const child = spawn("python3", [path.join(root, "utilities", "opencode_runtime.py"),
+        const child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "opencode_runtime.py"),
           "record-provider-response", "--model", `${model.providerID}/${model.id}`,
           "--status", String(status)], {
           cwd: root, env: { ...process.env, AGENT_HOME: root },
@@ -1962,7 +1979,7 @@ async function projectPane(sid, ctx, retry = false) {
       try {
         // Same executable, argv and environment. The synchronous child is
         // bounded and owns this slot.
-        const result = spawnSync("python3", args, { ...options, encoding: "utf8",
+        const result = spawnSync(process.env.HEARTING_PYTHON || "python3", args, { ...options, encoding: "utf8",
           timeout: 10000, killSignal: "SIGKILL", maxBuffer: 1024 })
         if (result.error) {
           peerIdentityLog(ctx, "publisher", "publisher-sync-fallback-error", {
@@ -1989,7 +2006,7 @@ async function projectPane(sid, ctx, retry = false) {
     }
     let child
     try {
-      child = spawn("python3", args, options)
+      child = spawn(process.env.HEARTING_PYTHON || "python3", args, options)
     } catch (error) {
       peerIdentityLog(ctx, "publisher", "publisher-spawn-error", { sessionID: sid, ...publisherErrorFields(error) })
       fallback()
@@ -2058,7 +2075,7 @@ function collectPreflight(command, args) {
 function forgetShownCandidates(sessionID) {
   if (!sessionID || isWorkerSession()) return
   try {
-    spawnSync("python3", [path.join(root, "tools", "memory", "mem.py"),
+    spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "tools", "memory", "mem.py"),
       "_seen-reset", "--session-id", sessionID], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
@@ -2101,7 +2118,7 @@ function collectCandidates(args) {
 function commitDeferred(helper, command, pending) {
   if (!pending || isWorkerSession()) return
   try {
-    spawnSync("python3", [helper, command], {
+    spawnSync(process.env.HEARTING_PYTHON || "python3", [helper, command], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       input: JSON.stringify(pending),
@@ -2183,7 +2200,7 @@ function stewardCommand(args, sid, timeoutMs = 8000) {
     const timer = setTimeout(() => { try { child?.kill("SIGKILL") } catch {} finish(null) }, timeoutMs)
     if (!existsSync(target.helper)) { finish(null); return }
     try {
-      child = spawn("python3", [target.helper, ...args], {
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [target.helper, ...args], {
         cwd: target.root, stdio: ["ignore", "pipe", "ignore"],
         env: { ...process.env, AGENT_HOME: target.root, OPENCODE_SESSION_ID: sid,
           AGENT_DISPATCH_CALLER_HARNESS: "opencode" },
@@ -2381,7 +2398,7 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
     // settle operation synchronously, then call promptAsync without an await.
     const target = resolveRuntimeTarget(sweepRel)
     try {
-      const result = spawnSync("python3", [target.helper, action, "--recipient-kind", CARRIER_KIND,
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [target.helper, action, "--recipient-kind", CARRIER_KIND,
         "--session", sid || ""], { cwd: target.root,
         env: { ...process.env, AGENT_HOME: target.root }, input: JSON.stringify(handed || {}),
         encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: Infinity })
@@ -2409,7 +2426,7 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
     if (!existsSync(target.helper)) { finish(null, "helper-missing"); return }
     if (target.root !== root) observe("root-fallback", detail)
     try {
-      child = spawn("python3", [target.helper, action, "--recipient-kind", CARRIER_KIND, "--session", sid || ""], {
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [target.helper, action, "--recipient-kind", CARRIER_KIND, "--session", sid || ""], {
         cwd: target.root, env: { ...process.env, AGENT_HOME: target.root }, stdio: ["pipe", "pipe", "ignore"],
       })
     } catch (error) { finish(null, "spawn-error", { code: error?.code || "" }); return }
@@ -3006,7 +3023,7 @@ function createCompletionCarrier(ctx) {
 // what this session is due, once. Every failure is empty (no card, no throw).
 function collectCard(event, sid, cwd, prompt = "", promptMeta = null) {
   if (!sid || isWorkerSession()) return { text: "", pending: null }
-  const result = spawnSync("python3", [sessionTidy, "hook", "--harness", "opencode",
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [sessionTidy, "hook", "--harness", "opencode",
     "--event", event, "--session-id", sid, "--cwd", cwd, "--format", "json"], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
@@ -3027,7 +3044,7 @@ function collectCard(event, sid, cwd, prompt = "", promptMeta = null) {
 
 function collectCardPayload(event, sid, cwd, prompt = "") {
   if (!sid || isWorkerSession()) return { additionalContext: "", humanNotice: "" }
-  const result = spawnSync("python3", [sessionTidy, "hook", "--harness", "opencode",
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [sessionTidy, "hook", "--harness", "opencode",
     "--event", event, "--session-id", sid, "--cwd", cwd, "--format", "json", "--human-only"], {
     cwd: root, env: { ...process.env, AGENT_HOME: root }, input: JSON.stringify({ prompt }),
     encoding: "utf8", timeout: 4000, killSignal: "SIGKILL",
@@ -3064,7 +3081,7 @@ function appendContext(output, text) {
 // `null` when the reader failed, so a caller keeps what it already holds.
 function peerGuidanceFor(sid, prompt, cwd) {
   const guidance = spawnSync(
-    "python3",
+    process.env.HEARTING_PYTHON || "python3",
     ["-c", "import importlib.util, json, sys; s=importlib.util.spec_from_file_location('peer', 'utilities/peer-message.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); d=json.load(sys.stdin); print(json.dumps(m.receiver_guidance_parts(d.get('prompt', ''), d.get('recipient'), cwd=d.get('cwd'))))"],
     { cwd: root, env: { ...process.env, AGENT_HOME: root }, encoding: "utf8", timeout: 4000,
       input: JSON.stringify({ prompt, recipient: { harness: "opencode", session_id: sid }, cwd }) })
@@ -3096,7 +3113,7 @@ function spawnPeerNotice(sid, prompt, cwd) {
     "--to-harness", "opencode",
     "--to-session-id", sid]
   try {
-    const child = spawn("python3", args, {
+    const child = spawn(process.env.HEARTING_PYTHON || "python3", args, {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       stdio: ["pipe", "ignore", "ignore"],
@@ -3129,7 +3146,7 @@ function looksLikePeerPrompt(prompt) {
 // only persisted exact text followed by a completed assistant turn acknowledges.
 function pendingPeerCommand(sid, options = []) {
   if (!sid) return null
-  const result = spawnSync("python3", [path.join(root, "utilities", "peer-message.py"),
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
     "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
     cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, encoding: "utf8", timeout: 1500,
   })
@@ -3139,7 +3156,7 @@ function pendingPeerCommand(sid, options = []) {
 
 function pendingPeerTransition(sid, options) {
   if (!sid) return false
-  const result = spawnSync("python3", [path.join(root, "utilities", "peer-message.py"),
+  const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
     "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
     cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, encoding: "utf8", timeout: 1500,
   })
@@ -3159,7 +3176,7 @@ function pendingPeerSpawn(sid, options, timeoutMs) {
     const finish = (code) => { if (finished) return; finished = true; clearTimeout(timer); resolve({ code, out }) }
     const timer = setTimeout(() => { try { child?.kill("SIGKILL") } catch {} finish(null) }, timeoutMs)
     try {
-      child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
         "pending", "--to-harness", "opencode", "--to-session-id", sid, ...options], {
         cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
       })
@@ -3216,7 +3233,7 @@ function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
       drain = setTimeout(finish, drainMs)
     }, timeoutMs)
     try {
-      child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
+      child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-message.py"),
         "context", "--to-harness", "opencode", "--to-session-id", sid,
         "--event", "PostToolUse", "--native-delivery"], {
         cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
@@ -3240,7 +3257,7 @@ function pendingPeerProcessIdentity() {
 function reconnectPeerObligations() {
   let lifecycleRoot = pluginRoot
   try { lifecycleRoot = realpathSync(pluginRoot) } catch {}
-  const child = spawn("python3", [path.join(root, "utilities", "peer-steward.py"),
+  const child = spawn(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "peer-steward.py"),
     "__ensure-obligations", "--lifecycle-root", lifecycleRoot], {
     cwd: root, env: { ...process.env, AGENT_HOME: root },
     stdio: "ignore", detached: true,
@@ -3386,9 +3403,25 @@ function nativeMessageTime(info) {
 // text, else the sealed text itself. History matching uses this same text, so a
 // late row's send and its receipt compare equal. The sealed text stays `row.text`
 // for the reserve byte check and for guidance parsing.
+// A row the shell window typed is listed with the text it typed (`window_text`).
 function peerSendText(row) {
+  if (row?.window_text) return row.window_text
   return row && typeof row.delay_header === "string" && row.delay_header
     && typeof row.text === "string" ? row.delay_header + row.text : row?.text
+}
+
+// The earliest native message (ms) that can be this row's. A one-line text can repeat in a
+// conversation, so a row the window typed counts only from its hand-over.
+function peerSentSince(row) {
+  return Number(row.window_text ? row.handed_over_at : row.created) * 1000 - 2000
+}
+
+// A row the shell window typed is received by the prompt callback of that message. When the
+// session ran without this plugin then, no callback came (12-21: an answer stayed `queued` and its
+// question open): the message found in the conversation goes to the same receive now.
+function receiveWindowTyped(ctx, sid, row, message) {
+  spawnPeerNotice(sid, promptText(message), baseDir(ctx))
+  pendingPeerTrace(ctx, sid, "receipt", "window-typed-receive", { refs: [row.ref] })
 }
 
 async function pendingPeerDelivery(ctx, sid) {
@@ -3548,13 +3581,13 @@ async function pendingPeerDelivery(ctx, sid) {
         })
         continue
       }
-      const created = Number(row.created) * 1000
       const matches = messages.filter((m) => m?.info?.sessionID === sid && m.info.role === "user"
         && promptText(m) === peerSendText(row)
-        && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-          && nativeMessageTime(m.info) >= created - 2000)))
+        && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+          && nativeMessageTime(m.info) >= peerSentSince(row))))
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (!mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         const consumed = messages.some((m) => m?.info?.sessionID === sid && m.info.role === "assistant"
@@ -3752,8 +3785,8 @@ async function pendingPeerDeliveryV2(ctx, sid) {
   }
   const exact = (messages, row) => messages.filter((m) => m?.info?.sessionID === sid
     && m.info.role === "user" && promptText(m) === peerSendText(row)
-    && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-      && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
+    && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+      && nativeMessageTime(m.info) >= peerSentSince(row))))
   try {
     // The in-process native read comes first: only this directory's root session
     // reaches the helper. A definite other-directory or child answer is kept.
@@ -3833,6 +3866,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (typeof mid !== "string" || !mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         if (row.state === "queued") {
@@ -4132,7 +4166,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       contextPolicyRuntimeVersion = detectContextPolicyRuntimeVersion()
     }
     resolvedRuntimeConfig = config
-    const child = spawnSync(python3, [contextWindowHelper], {
+    const child = spawnSync(process.env.HEARTING_PYTHON || "python3", [contextWindowHelper], {
       cwd: root,
       env: { ...process.env, AGENT_HOME: root },
       input: JSON.stringify({ config }) + "\n",
@@ -4484,22 +4518,23 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
   },
   // The two kept write gates (hooks/core-write-guard.py): installed release copies
   // and the shared checkout seen from a linked worktree. Anything else is allowed.
+  // A refusal is exit 1 with its reason; a check that died (exit 1, no reason) refuses nothing.
   "tool.execute.before": async (input, output) => {
     for (const file of targetFiles(ctx, input.tool || {}, output.args || {})) {
-      const result = spawnSync("python3", [coreWriteGuard, "--check", file, "--cwd", baseDir(ctx)], {
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [coreWriteGuard, "--check", file, "--cwd", baseDir(ctx)], {
         encoding: "utf8",
       })
-      if (result.status === 1) throw new Error((result.stdout || "").trim())
+      if (result.status === 1 && result.stdout?.trim()) throw new Error(result.stdout.trim())
     }
     // The route presence gate (utilities/route_presence_gate.py): a session's first source
     // edit, commit or long run in a folder needs a route there. Anything else passes.
     const toolName = typeof input.tool === "string" ? input.tool : input.tool?.name || ""
     if (routeGateTools.has(toolName)) {
-      const result = spawnSync("python3", [routePresenceGate, "--opencode"], {
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [routePresenceGate, "--opencode"], {
         input: JSON.stringify({ tool: toolName, args: output.args || {}, sessionID: input.sessionID || "", cwd: baseDir(ctx) }),
         encoding: "utf8",
       })
-      if (result.status === 1) throw new Error((result.stdout || "").trim())
+      if (result.status === 1 && result.stdout?.trim()) throw new Error(result.stdout.trim())
     }
     // A native question becomes this session's Hearting question (utilities/native_question_redirect.py),
     // with its three outcomes: exit 1 + a line refuses the call (registered, unknown); exit 0 lets it
@@ -4509,7 +4544,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // A child (task) session's question is its own: it is not the person's session, so it stays native.
     if (toolName === "question" && !knownChildSession(input.sessionID)
         && (await rootSessionId(ctx, input.sessionID || "")) === (input.sessionID || "")) {
-      const result = spawnSync("python3", [nativeQuestionRedirect, "--opencode"], {
+      const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [nativeQuestionRedirect, "--opencode"], {
         input: JSON.stringify({ tool: toolName, args: output.args || {}, sessionID: input.sessionID || "", cwd: baseDir(ctx) }),
         encoding: "utf8",
         timeout: 8000,
@@ -4554,7 +4589,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
         cwd,
         tool_response: { exit: nativeExit, output: output.output },
       }
-      const diagnosis = spawnSync("python3", [path.join(root, "utilities", "git_index_lock.py"),
+      const diagnosis = spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "utilities", "git_index_lock.py"),
         "--harness", "opencode"], {
         cwd: root, env: { ...process.env, AGENT_HOME: root },
         input: JSON.stringify(payload), encoding: "utf8", timeout: 2200,
@@ -4566,7 +4601,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       } catch { /* Preserve the completed shell result if diagnosis is unavailable. */ }
     }
     if (input.sessionID && typeof output?.output === "string") {
-      const receipt = spawnSync("python3", [startReceipt, "--harness", "opencode", "--session-id", input.sessionID],
+      const receipt = spawnSync(process.env.HEARTING_PYTHON || "python3", [startReceipt, "--harness", "opencode", "--session-id", input.sessionID],
         { encoding: "utf8", timeout: 1000 })
       if (receipt.status === 0 && receipt.stdout?.trim()) output.output += "\n" + receipt.stdout.trim()
     }

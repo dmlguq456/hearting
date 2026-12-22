@@ -763,7 +763,7 @@ def _state_namespace(state):
     return "global" if state.get("scope") == "global" else state.get("cwd_origin")
 
 
-def _lineage_access_times(con, record_ids):
+def _lineage_access_times(con, record_ids, live_ids=()):
     """Return the ``last_accessed`` each record's own v2 lineage already states.
 
     Reading a record touches its local access date but authors no operation, so
@@ -773,29 +773,52 @@ def _lineage_access_times(con, record_ids):
     made its prior-state evidence unmatchable the moment anyone had read the
     record. Carrying the lineage's own value forward keeps the evidence exact
     while leaving access recency server-local.
+
+    A tombstone head states no record. When the record is still live (its id is
+    in ``live_ids``) that tombstone never took effect, so the walk follows the
+    heads it names back to the operations that do state one: replicas that
+    expired the same record apart leave several such heads over one state. A
+    record added again after a real deletion inherits nothing. Heads that state
+    different dates stay unresolved, for the ordinary conflict path.
     """
+    payloads = {}
+
+    def payload_of(op_id):
+        if op_id not in payloads:
+            row = con.execute(
+                "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
+            ).fetchone()
+            try:
+                payloads[op_id] = protocol_v2.canonical_loads(bytes(row[0])) if row else {}
+            except (ValueError, TypeError):
+                payloads[op_id] = {}
+        return payloads[op_id]
+
     resolved = {}
     for rid in set(record_ids):
-        heads = [str(row[0]) for row in con.execute(
+        pending = [str(row[0]) for row in con.execute(
             "SELECT op_id FROM sync_frontier WHERE record_id=?", (rid,))]
-        # Concurrent heads have no single prior state to inherit from; leave
-        # those to the ordinary conflict path rather than picking a winner.
-        if len(heads) != 1:
-            continue
-        row = con.execute(
-            "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (heads[0],)
-        ).fetchone()
-        if row is None:
-            continue
-        try:
-            payload = protocol_v2.canonical_loads(bytes(row[0]))
-        except (ValueError, TypeError):
-            continue
-        for mutation in payload.get("mutations", ()):
-            state = mutation.get("post_state")
-            if str(mutation.get("record_id")) == rid and isinstance(state, dict) \
-                    and state.get("last_accessed") is not None:
-                resolved[rid] = state["last_accessed"]
+        seen = set()
+        stated = set()
+        while pending:
+            op_id = pending.pop()
+            if op_id in seen:
+                continue
+            seen.add(op_id)
+            payload = payload_of(op_id)
+            state = next((
+                mutation.get("post_state") for mutation in payload.get("mutations", ())
+                if str(mutation.get("record_id")) == rid), None)
+            if isinstance(state, dict):
+                stated.add(state.get("last_accessed"))
+                continue
+            if rid not in live_ids:
+                continue
+            for frontier in payload.get("frontiers", ()):
+                if str(frontier.get("record_id")) == rid:
+                    pending.extend(str(head) for head in frontier.get("heads", ()))
+        if len(stated) == 1 and None not in stated:
+            resolved[rid] = stated.pop()
     return resolved
 
 

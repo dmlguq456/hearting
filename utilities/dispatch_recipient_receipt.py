@@ -250,6 +250,24 @@ def _stop_feedback_bindings(text: str) -> list[tuple[str, str]]:
     return [(match.group(1), match.group(2)) for match in MARKER_RE.finditer(_stop_feedback_head(text))]
 
 
+def _claude_turn_running(events: list, session_id: str) -> bool:
+    """Whether the main conversation's last message is a tool call or its result.
+
+    A turn that ended, was cut (Esc) or failed on an API error ends on text instead.
+    """
+    for event in reversed(events):
+        if (not isinstance(event, dict) or event.get("type") not in {"user", "assistant"}
+                or event.get("isSidechain") is True
+                or event.get("sessionId", event.get("session_id")) != session_id):
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return isinstance(content, list) and any(
+            isinstance(item, dict) and item.get("type") in {"tool_use", "tool_result"}
+            for item in content)
+    return False
+
+
 def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | None:
     """Accept only this session's native user feedback transcript events.
 
@@ -296,7 +314,8 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
             continue
         if text:
             texts.append(text)
-    return _evidence("claude", session_id, "claude-transcript", texts)
+    return {**_evidence("claude", session_id, "claude-transcript", texts),
+            "turn_running": _claude_turn_running(events, session_id)}
 
 
 def claude_prompt_bindings(prompt: Any) -> list[tuple[str, str]]:

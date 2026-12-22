@@ -700,6 +700,25 @@ def _flush():
             }, sort_keys=True) + "\n")
     except OSError:
         pass
+
+
+# A child the hook forks (the rewake scan) leaves through `os._exit`, past atexit: it
+# starts its own counts at the fork and writes them on the way out, like any other child.
+_real_os_exit = os._exit
+
+
+def _os_exit(status):
+    _flush()
+    _real_os_exit(status)
+
+
+def _forked():
+    _STATE.update(opens=[], bytes=0, stats=0, listings={}, kinds={}, detached=0)
+
+
+if _LOG:
+    os._exit = _os_exit
+    os.register_at_fork(after_in_child=_forked)
 '''
 
 _HERDR = """#!/bin/sh
@@ -1209,6 +1228,27 @@ subprocess.Popen([sys.executable, "-c", "open(sys.argv[1], 'w')", str(root / "de
             self.assertEqual(summary["listings_by_path"][str(sessions)], 4)
             self.assertEqual(summary["detached"], 1)
             self.assertFalse((base / "detached").exists(), "a detached child really ran")
+
+    def test_a_forked_child_that_skips_atexit_is_counted_once(self):
+        with tempfile.TemporaryDirectory(prefix="hook-shim-") as tmp:
+            base = Path(tmp)
+            (base / "shim").mkdir()
+            (base / "shim" / "sitecustomize.py").write_text(_SHIM, encoding="utf-8")
+            jobs = base / "jobs.log"
+            jobs.write_text("x" * 100, encoding="utf-8")
+            log = base / "audit.jsonl"
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith("HOOK_PERF_")}
+            env.update({"PYTHONPATH": str(base / "shim"), "HOOK_PERF_AUDIT_LOG": str(log)})
+            subprocess.run([sys.executable, "-c",
+                            "import os, sys\nopen(sys.argv[1]).read()\npid = os.fork()\n"
+                            "if pid == 0:\n    open(sys.argv[1]).read()\n    os._exit(0)\n"
+                            "os.waitpid(pid, 0)", str(jobs)], env=env, check=True, timeout=60)
+            rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            summaries = [row for row in rows if row.get("event") == "summary"]
+            self.assertEqual([row["kinds"]["jobs.log"]["opens"] for row in summaries], [1, 1])
+            self.assertEqual([row["kinds"]["jobs.log"]["bytes"] for row in summaries], [100, 100])
+            self.assertEqual(len({row["pid"] for row in summaries}), 2)
 
 
 class AuditShimLiftTest(unittest.TestCase):

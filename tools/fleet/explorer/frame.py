@@ -43,6 +43,7 @@ class CellFrame:
     tree_scroll: tuple = ()
     # 11-26: ``(question id, text width)`` of each written answer drawn, so ↑↓ move between its rows as drawn.
     answer_layout: tuple = ()
+    now_layout: tuple = ()        # ``(body width, rows)`` of the open ``now_view`` window, for its keys
 
     def text_rows(self):
         return tuple("".join(cell[0] for cell in row) for row in self.cells)
@@ -411,7 +412,11 @@ def draw(view_model, nav_state=None, cols=140, rows=45, beat=1):
         from .owner_note import draw_popup
         draw_popup(grid, state.owner_note)
         grid.hits.clear()
+    now_layout = ()
+    if state.now_view is not None:
+        from .now_view import draw_popup
+        now_layout = draw_popup(grid, vm, state.now_view, pane_x, content_top, body_end)
     return CellFrame(grid.snapshot(), tuple(grid.hits), int(cols), int(rows),
                      _scope_title(vm, state), state.status, pane_layout, tree_layout,
-                     tuple(getattr(page, "answer_layout", ()) or ()))
+                     tuple(getattr(page, "answer_layout", ()) or ()), now_layout)
 

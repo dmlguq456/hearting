@@ -137,6 +137,7 @@ from dispatch_contract_roots import (  # noqa: F401
     launch_mismatch_annotation, LAUNCH_MISMATCH_VALUE_MAX,
     MIGRATION_ALIAS_DIGEST_PATTERN,
     MIGRATION_ALIAS_RECORD_VERSION, MIGRATION_JOURNAL_FILENAME, read_migration_journal,
+    names_restored_path, recovered_sources, RECOVERED_FILENAME, same_registry,
     resolve_completed_alias, resolve_dangling_registry, resolve_dispatch_state_root,
     resolve_global_registry, stable_state_root, state_root, validate_dispatch_log_dir,
     validate_nested_eligibility,
