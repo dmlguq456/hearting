@@ -328,6 +328,10 @@ class HerdrTest(Home):
     def flag(self, name, on=True):
         (self.state / name).write_text("on" if on else "")
 
+    # destructive-ok: reason=take one stand-in command away; boundary=a file this case made in its own temporary home
+    def gone(self, path):
+        path.unlink()
+
     def run_cli(self, *args):
         """The command itself: `(exit, lines, the --json answer)`; nothing here starts or stops a Herdr."""
         said = io.StringIO()
@@ -362,7 +366,7 @@ class HerdrTest(Home):
         herdr_integration.restore_history_key()
         row, hints, _values = self.shown()
         self.assertEqual((row[-2:], hints), (["○", "끊김"], ["  herdr는 연결할 수 있습니다: hearting connect herdr"]))
-        (self.bin / "herdr").unlink()
+        self.gone(self.bin / "herdr")
         row, hints, values = self.shown()
         self.assertEqual((row, values), (["herdr", "—", "없음", "—", "—"],
                                          {"installed": False, "autostart": None, "connected": False}))
@@ -399,7 +403,7 @@ class HerdrTest(Home):
         self.assertIn("loginctl enable-linger", self.run_cli("connect", "herdr")[1][-1])
 
     def test_connect_without_herdr_names_the_install_and_installs_nothing(self):
-        (self.bin / "herdr").unlink()
+        self.gone(self.bin / "herdr")
         code, lines, answer = self.run_cli("connect", "herdr")
         self.assertEqual((code, answer["reason"], len(lines)), (3, "not-installed", 2))
         self.assertIn(harness_connect.HERDR_INSTALL, lines[1])
@@ -419,7 +423,7 @@ class HerdrTest(Home):
         self.flag("fail-check")
         self.assertIn("rolled-back-check-failed", self.run_cli("connect", "herdr")[1][1])
         self.flag("fail-check", False)
-        (Path.home() / ".local/bin/hearting").unlink()
+        self.gone(Path.home() / ".local/bin/hearting")
         self.assertIn("hearting 명령이 없거나", self.run_cli("connect", "herdr")[1][1])
 
     def test_someone_elses_service_file_stays_and_the_key_is_still_set(self):
@@ -516,7 +520,7 @@ class HerdrTest(Home):
         self.assertEqual(self.enabled(), ["claude"])                 # Herdr is no harness
 
     def test_a_first_install_without_herdr_shows_the_row_and_moves_on(self):
-        (self.bin / "herdr").unlink()
+        self.gone(self.bin / "herdr")
         lines, _herdr = self.first()
         self.assertEqual(lines[lines.index("") + 2].split(), ["herdr", "—", "없음", "—", "—"])
         self.assertEqual(lines[-2], "  설치와 로그인이 확인된 것을 연결했습니다: claude")
