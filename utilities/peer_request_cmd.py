@@ -118,7 +118,7 @@ def _rows(steward, record):
     for revision in record["revisions"]:
         refs.append(revision["transfer_ref"])
         refs.extend(revision.get("followups") or ())
-    refs.extend(report.get("transfer_ref") for report in record["reports"])
+    refs.extend(report.get("transfer_ref") for report in [*record["reports"], *(record.get("said") or ())])
     return {ref: _row(steward, ref) for ref in refs if ref}
 
 
@@ -303,12 +303,23 @@ def request(args, steward):
     record, reserved = pr.open_request(_endpoint(steward, me),
                                        {**recipient, "name": args.target} if window else _endpoint(steward, recipient),
                                        title=title, address=args.target, label=label,
-                                       discussion=discussion, deadline=deadline, pair=pair)
+                                       discussion=discussion, deadline=deadline, pair=pair, topic=getattr(args, "topic", None))
     if pair:
         return _paired_request(args, steward, me, record, body=body)
     pane = identity.get("pane") if recipient["harness"] == "codex" or window else None
-    return _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
+    code = _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
                                 discussion=discussion, window=window)
+    if discussion and not record.get("topic") and pr.load(record["id"]):
+        _topic_next(record, me)
+    return code
+
+
+def _topic_next(record, me):
+    """The next step of a discussion that is, or may be, a round of the topic this session keeps a record of (12-22); display only."""
+    with contextlib.suppress(Exception):
+        import discussion_rounds
+        if line := discussion_rounds.next_line(record, (me["harness"], me["session_id"])):
+            print(line)
 
 
 def _open_pair(steward, me, records, body):
@@ -764,6 +775,8 @@ def _revise(args, steward, me):
     if "n" not in state:
         pr.abort(request_id, reserved["ref"])
         return _refuse(head, why or "seal-failed", rc or 5)
+    if new_revision and record.get("topic"):
+        pr.load_settled(request_id)      # (a new revision ends the round this discussion was: its document says so)
     extra = (" revision=%d supersedes=%d" % (number, number - 1) if new_revision
              else " followup=%d" % reserved["n"])
     if pr.discussion_revision(record, number):
@@ -775,6 +788,36 @@ def _revise(args, steward, me):
         recipient["harness"], via or "-", why or "-", _next_hint(via, why),
         (" " + load_token) if load_token else ""))
     return 0 if outcome in ("true", "queued") else rc
+
+
+def say(steward, me, request_id, words):
+    """The person's words, sent into an open discussion between its turns (12-22): ``(their ref or "", why not)``.
+
+    One sealed message to the other session, by the same carrier; ``show`` prints it by time in both. It takes no turn and moves no
+    deadline (:func:`peer_request.reserve_said`), and whether it was received is its own row's to say."""
+    record = pr.load_settled(request_id)
+    if record is None or not pr._same(pr.current_requester(record), me):
+        return "", "request-unknown" if record is None else "not-the-requester"
+    try:
+        record, reserved = pr.reserve_said(request_id, words, digest=hashlib.sha256(words.encode()).hexdigest())
+    except (OSError, ValueError) as exc:
+        return "", "request-incomplete" if isinstance(exc, OSError) else str(exc)
+    if reserved.get("reused"):
+        return reserved["ref"], ""
+    recipient, sent = pr.current_recipient(record), []
+
+    def commit(ref):
+        pr.confirm(request_id, reserved["ref"], ref)
+        sent.append(ref)
+
+    _rc, _outcome, _ref, _via, why = _send(
+        steward, _label(steward, recipient), words, recipient, pr.request_seal(request_id, 1, "said"),
+        pr.render_line(record, "said", words=words),
+        [pr.ref_for(request_id, 1, "said"), "peer-request-seq:%d" % reserved["n"]], commit, ref=reserved["ref"])
+    if not sent:
+        pr.abort(request_id, reserved["ref"])
+        return "", why or "seal-failed"
+    return sent[0], ""
 
 
 def _cancel(args, steward, me):
@@ -949,7 +992,7 @@ def report(args, steward):
     if "report" not in state:
         pr.abort(request_id, reserved["ref"])
         return _refuse(head, why or "seal-failed", rc or 5)
-    after = pr.load(request_id)
+    after = pr.load_settled(request_id)
     applied = state["report"] or {}
     print("%s kind=%s revision=%d late=%s state=%s delivery=%s via=%s reason=%s next=%s number=%d%s" % (
         head, kind, revision, str(bool(applied.get("late", late))).lower(), after["state"],
@@ -979,7 +1022,18 @@ def _revision_parts(record, revision):
     replies = [report for report in record["reports"] if report["revision"] == number]
     partial = [("report %d" % r["n"], r["transfer_ref"]) for r in replies if r["kind"] == "partial"]
     final = [("report %d" % r["n"], r["transfer_ref"]) for r in replies if r["kind"] != "partial"]
-    return opening + partial + followups + final
+    if not record.get("said"):
+        return opening + partial + followups + final
+    # 12-22: with the person's words among them all of it stands by time (a follow-up's is its event's, else its answer's before it).
+    asked = [event["at"] for event in record.get("events") or () if event.get("event") == "followup" and event.get("revision") == number]
+    at = {ref: when for (_name, ref), when in zip(followups, asked)}
+    at.update({r["transfer_ref"]: r["at"] for r in replies})
+    before = max([r["at"] for r in replies if r["kind"] == "partial"], default=revision["created"])
+    said = [("said %d · the person's words, as said · %s" % (word["n"], time.strftime("%m-%d %H:%M", time.localtime(word["at"]))),
+             word["transfer_ref"]) for word in record["said"]]
+    at.update({word["transfer_ref"]: word["at"] for word in record["said"]})
+    turns = opening + partial + followups + final + said
+    return opening + sorted(turns[1:], key=lambda part: at.get(part[1], before))
 
 
 def _show_discussion_next(steward, record, revision, me, *, report=None):
@@ -1102,4 +1156,6 @@ def show(args, steward):
             _show_pair(steward, record, me, allow_next=status == 0)
     elif discussion and status == 0:
         _show_discussion_next(steward, record, revision, me, report=report)
+    if record.get("topic") and pr._same(pr.current_requester(record), me):
+        _topic_next(record, me)
     return status

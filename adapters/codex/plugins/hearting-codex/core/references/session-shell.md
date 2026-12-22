@@ -606,6 +606,19 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   when the record changes). Every word is the record's own (`fleet.discussion_record`, read only): the session finds its record by a pointer
   in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. Short of
   rows `열린 것` goes first, then `이견`, then the boxes from the last.
+  **A topic with rounds** (12-22, the person: "토론을 계속 하나로 이어가는 기능을 만들자", then 「대화창에서만」 on the pictures): the same box
+  says where the newest discussion between sessions of that topic stands. While it runs: `2차 · 도는 중` on the top line, `[83] ─ [c2]`, the
+  round before it (`1차 결론 …`), the person's last words (`내 말씀 「…」`) with where they are (`→ 2차에 넣음 · 둘 다 받음 ✓`, only by the
+  exact receipt; before it the delivery's own word, `전달됨`), a session its opening has not reached, and `다음 [c2] 답할 차례`. Between
+  rounds: `2차 결론`, the last three rounds' conclusions, `이견 N · …`, and `말씀하시면 3차로 이어집니다` or the words that wait (`→ 3차를 열
+  때 함께 전함`). A round that ended without a conclusion says so and why (`결론 없이 끝남 · 마감이 지남`). Short of rows the earlier
+  conclusions and `말씀하시면 …` go first, then where the words are, then the numbers and `이견`, then `다음`; the title, the person's words and
+  the last conclusion stay with the box. The topic's discussions stand nowhere else in this window's tabs (`topic` on their request rows; the
+  bottom layout keeps the row, which opens the topic); the other session's window draws its box in `소통` as below. A press opens the rounds,
+  the newest first: the words and what was said by time while one runs, then each one's conclusion and dissent with `▸ 오간 말 N` folded (a
+  press on it, or Enter for all), `지금까지` (what is decided, disputed and open) and the record as written. It takes no words. Rows come from
+  the record and, for this session's own rounds, their request records (`utilities/discussion_rounds.py`); where those are not there
+  (another server) the record alone tells the ended ones, and no receipt is claimed. A record without rounds is drawn as above.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
   독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
   in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):

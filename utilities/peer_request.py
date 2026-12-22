@@ -65,7 +65,7 @@ _OPEN_STATES = ("open", "partial")
 _CLOSED_STATES = ("final", "rejected", "cancelled")
 _STATES = ("preparing",) + _OPEN_STATES + _CLOSED_STATES
 _REVISION_STATES = ("current", "superseded", "cancelled")
-_ROLES = ("request", "followup", "report", "late-report", "cancel")
+_ROLES = ("request", "followup", "report", "late-report", "cancel", "said")
 _EVENT_LIMIT = 32
 _MAX_RECORD_BYTES = 256 * 1024
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
@@ -114,11 +114,13 @@ _ROLE_KIND = {
     "report": ("report", True),
     "late-report": ("report", True),
     "cancel": ("notice", True),
+    "said": ("notice", True),        # the person's words put into a discussion: read, never owed an answer of their own
 }
-# Longest prefix first: `[요청 답` and `[요청 취소` begin with `[요청 `.
+# Longest prefix first: `[요청 답`, `[요청 취소` and `[요청 말씀` begin with `[요청 `.
 _PREFIX_KIND = (
     ("[요청 답 ", ("report", True)),
     ("[요청 취소 ", ("notice", True)),
+    ("[요청 말씀 ", ("notice", True)),
     ("[요청 ", ("request", False)),
     ("[steer]", ("steer", False)),
     ("[handoff]", ("handoff", False)),
@@ -579,6 +581,10 @@ def _apply(record, entry, transfer_ref=None):
         if not late:
             record["state"] = {"partial": "partial", "final": "final", "reject": "rejected"}[entry["kind"]]
         _event(record, "report", report=entry["n"], report_kind=entry["kind"], late=late)
+    elif what == "said":
+        applied = {"n": entry["n"], "transfer_ref": ref, "at": entry["at"], "text": entry.get("text", ""), "digest": entry.get("digest")}
+        record.setdefault("said", []).append(applied)
+        _event(record, "said", said=entry["n"])
     else:
         return None
     record["sending"] = [other for other in _sending(record) if other.get("ref") != entry["ref"]]
@@ -592,7 +598,7 @@ def _applied(record, entry_ref, transfer_ref):
             return revision
         if transfer_ref in revision.get("followups", ()) or entry_ref in revision.get("followups", ()):
             return revision
-    for report in record["reports"]:
+    for report in [*record["reports"], *(record.get("said") or ())]:
         if report.get("transfer_ref") in (entry_ref, transfer_ref):
             return report
     return None
@@ -649,16 +655,36 @@ def settle(request_id, *, now=None):
     A window request whose first revision has been received takes its receiving session here."""
     record = load(request_id)
     if record is None or not _needs_settlement(record, time.time() if now is None else now):
-        return record
+        return _round_noted(record)
     try:
         with request_lock(request_id):
             record = _load_for_update(request_id)
             changed, _result = _settle_locked(record, now=now)
             if changed:
                 _store(record)
-            return record
     except (OSError, ValueError):
-        return load(request_id)
+        record = load(request_id)
+    return _round_noted(record)
+
+
+def _round_noted(record):
+    """``record``. A discussion that is a round of a topic (``topic``, 12-22) is written into that topic's document here, where its
+    settlement already is, whenever the document does not hold it as it stands (``discussion_rounds.note``; no lock of the request is
+    held). A document that cannot be written changes nothing of the request: the next settlement, `show` or runner pass writes it."""
+    if record and record.get("topic"):
+        with contextlib.suppress(Exception):
+            import discussion_rounds
+            return discussion_rounds.note(record)
+    return record
+
+
+def mark_topic(request_id, **fields):
+    """Set fields of a discussion's ``topic`` (its document, its round, what of it is written). No activity: its times stay."""
+    with request_lock(request_id):
+        record = _load_for_update(request_id)
+        record["topic"] = {**(record.get("topic") or {}), **fields}
+        _atomic_write(_record_path(request_id), record)
+        return record
 
 
 def load_settled(request_id):
@@ -717,7 +743,7 @@ def abort(request_id, reserved_ref):
 # --- creation and revisions -------------------------------------------------
 
 def open_request(requester, recipient, *, title, address="", label="", discussion=False, deadline=None,
-                 pair=None, parent=None):
+                 pair=None, parent=None, topic=None):
     """Write a new request with revision 1 reserved: ``(record, reservation)``.
 
     It is listed for both sessions at once (as not confirmed until its seal exists)."""
@@ -732,6 +758,8 @@ def open_request(requester, recipient, *, title, address="", label="", discussio
                   "requester": _identity(requester), "recipient": _identity(recipient),
                   "address": clean(address, 200), "state": "preparing",
                   "revisions": [], "reports": [], "cancel": None, "events": [], "sending": []}
+        if topic:
+            record["topic"] = topic      # the document this discussion is a round of, as its opener said (12-22)
         if discussion:
             record["discussion_deadline"] = now + DISCUSSION_SECONDS
             if deadline is not None:
@@ -1035,6 +1063,25 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
         return record, entry
 
 
+def reserve_said(request_id, words, *, digest):
+    """Reserve the person's words for an open discussion (12-22): ``(record, reservation)``.
+
+    They take no turn: no slot of the answers or the follow-up is used, the state and the deadline stay. The same words with nothing
+    said between are the same saying (its ref comes back, ``reused``)."""
+    with request_lock(request_id):
+        record = _settled_for_update(request_id)
+        if (record["state"] not in _OPEN_STATES or not discussion_revision(record, 1) or _latest_revision(record)[0] != 1):
+            raise ValueError("request-closed")
+        said = [*(record.get("said") or ()), *_sending(record, "said")]
+        if said and said[-1].get("digest") == digest and (
+                "transfer_ref" not in said[-1] or (record["events"] or [{}])[-1].get("event") == "said"):
+            return record, dict(said[-1], reused=True, ref=said[-1].get("transfer_ref") or said[-1]["ref"])
+        entry = _reservation(record, "said", "said", 1, max([item["n"] for item in said] + [0]) + 1,
+                             text=clean(words, 200), digest=digest)
+        _store(record)
+        return record, entry
+
+
 class ReportRecipientChanged(ValueError):
     """The reporting session lost the request before a new report was reserved."""
 
@@ -1106,7 +1153,7 @@ def cancel(request_id, *, reason=""):
             raise ValueError("request-closed")
         _cancel_locked(record, reason, time.time())
         _store(record)
-        return record
+    return _round_noted(record)
 
 
 def _cancel_locked(record, reason, now, *, deadline=False):
@@ -1160,7 +1207,8 @@ def message_refs(record):
     for revision in record["revisions"]:
         refs.append(revision.get("transfer_ref"))
         refs.extend(revision.get("followups") or ())
-    refs.extend(e.get("ref") for e in _sending(record) if e.get("what") in ("revision", "followup"))
+    refs.extend(word.get("transfer_ref") for word in record.get("said") or ())
+    refs.extend(e.get("ref") for e in _sending(record) if e.get("what") in ("revision", "followup", "said"))
     return [ref for ref in refs if isinstance(ref, str) and ref]
 
 
@@ -1225,12 +1273,13 @@ def withdrawn(row):
         return False
     for ref in row.get("refs") or ():
         parsed = parse_ref(ref)
-        if parsed is None or parsed["role"] not in ("request", "followup"):
+        if parsed is None or parsed["role"] not in ("request", "followup", "said"):
             continue
         record = load(parsed["id"])
         if record is None:
             continue
-        if _revision_withdrawn(record, parsed):
+        # (12-22: words a discussion ended before they arrived are not sent after it; its topic's next round carries them)
+        if _revision_withdrawn(record, parsed) or (parsed["role"] == "said" and record["state"] in _CLOSED_STATES):
             return True
     return False
 
@@ -1583,6 +1632,8 @@ def maintain(now=None):
                                       or after["state"] != record["state"]):
                 settled += 1
             record = after or record
+        else:
+            record = _round_noted(record)
         if (pair := (record or {}).get("discussion_pair")) and "summary" not in pair:
             with contextlib.suppress(OSError, ValueError), discussion_lock(record):
                 records = settle_discussion(record, now=now)
@@ -1654,7 +1705,7 @@ def _name(endpoint):
     return endpoint.get("name") or endpoint["session_id"][:8]
 
 
-def render_line(record, role, *, revision=None, label="", report=None, body_lines=0):
+def render_line(record, role, *, revision=None, label="", report=None, body_lines=0, words=""):
     """The one line a conversation window gets. The sealed body is not in it."""
     request_id = record["id"]
     title = clean(record.get("title"), _TITLE_LIMIT)
@@ -1689,6 +1740,9 @@ def render_line(record, role, *, revision=None, label="", report=None, body_line
             parts.append(elapsed_text(report.get("elapsed") or 0))
             parts.append("본문: %s %s --report %d" % (SHOW_COMMAND, request_id, report["n"]))
         return " │ ".join(part for part in parts if part)
+    if role == "said":
+        return " │ ".join(["[요청 말씀 %s] [%s] → [%s]" % (request_id, requester, recipient), title,
+                          "사용자 말씀 「%s」" % clean(words, 200), "열기: %s %s" % (SHOW_COMMAND, request_id)])
     if role == "cancel":
         parts = ["[요청 취소 %s] [%s]" % (request_id, requester), title]
         reason = (record.get("cancel") or {}).get("reason")
@@ -1779,6 +1833,9 @@ def describe(record, *, rows=None, now=None):
         lines.append("report=%d kind=%s revision=%d late=%s elapsed=%s result=%s remaining=%s" % (
             report["n"], report["kind"], report["revision"], str(report["late"]).lower(),
             elapsed_text(report.get("elapsed") or 0), report.get("result", ""), report.get("remaining", "")))
+    for word in record.get("said") or ():
+        lines.append("said=%d at=%s delivery=%s" % (word["n"], time.strftime("%H:%M", time.localtime(word["at"])),
+                                                    delivery_word(rows.get(word["transfer_ref"])) or "-"))
     if record.get("cancel"):
         lines.append("cancelled reason=%s%s" % (record["cancel"].get("reason", ""),
                                                  " notice=no-receiver" if record["cancel"].get("notice_skipped") else ""))
@@ -1787,7 +1844,7 @@ def describe(record, *, rows=None, now=None):
     for entry in _sending(record):
         # Reserved, and its sealed message is not there: not confirmed, never dropped.
         what = {"revision": "revision=%d" % entry["n"],
-                "followup": "followup revision=%d" % entry["revision"],
+                "followup": "followup revision=%d" % entry["revision"], "said": "said=%d" % entry["n"],
                 "report": "report=%d kind=%s revision=%d" % (entry["n"], entry.get("kind"),
                                                             entry["revision"])}.get(entry.get("what"))
         if what:

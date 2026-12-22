@@ -1097,6 +1097,10 @@ def discussion_rows(views, now, tag_of, own=None):
                     said.append(word("discussion_remaining") + " " + tagged(report["remaining"]))
                 steps.append((float(report.get("at") or 0), {"who": entry(endpoint), "text": " · ".join(said),
                                                              "key": "lvl_r" if kind == "reject" else "loc_repo"}))
+            # 12-22: the person's words the opener put into it (`peer_request_cmd.say`), between the turns.
+            for item in record.get("said") or ():
+                steps.append((float(item.get("at") or 0), {"who": opener, "text": "%s 「%s」" % (word("discussion_said"), item.get("text") or ""),
+                                                           "key": "loc_repo", "to": [entry(endpoint)]}))
             # (A cancel after a new revision cancelled that ordinary request, not the discussion.)
             cancel = record.get("cancel") if isinstance(record.get("cancel"), dict) and record["id"] not in revised else None
             if cancel:
@@ -1938,7 +1942,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # A route's work basis, opened from its page.
         "popup_basis", "popup_basis_open",
         # 11-17: the NOW popup's keys.
-        "popup_now", "popup_now_page",
+        "popup_now", "popup_now_page", "popup_discussion",
         # 11-21: the status popup's keys on its list screen (the document read whole has the keys every popup has).
         "popup_status",
         # 11-26: the BACKLOG board's keys (scheme A: k/a/d group, t state, / find, Home/End); 11-29 adds o (topic).

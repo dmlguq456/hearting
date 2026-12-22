@@ -4030,11 +4030,25 @@ section shows no line there, and the whole text opens with a press. Cancelling e
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
 
+A discussion between two sessions can be a round of a topic (12-22): `hearting run
+discuss round <address> "<question>"` opens it as this section says, with `topic` on its
+request record (the topic's document, the round's number), and `discuss round <rq-id>` or
+`discuss start "<title>" --round <rq-id>` names one its opener already has, running or
+ended. Only what the opener named is a round. The person's words go into the one that runs
+with `discuss say`: one sealed message (role `said`) that uses no turn, keeps the state and
+the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
+receipt's word. Where a discussion is settled its conclusion, remaining disagreement,
+evidence and gist go into the document. One that closed without a final answer is written
+so, and words that had not arrived wait for the next round. A document that cannot be
+written leaves the settlement as it is and is written by a later settlement, `show`,
+`discuss` command or runner pass.
+
 People see a discussion apart from ordinary requests (display only): the shell
 panel's `소통` (`Talk`) tab draws one `DISCUSSION` box for it (a three-session one's
 two records together) with each session's turns, whose turn is next and, once it
 ended, the conclusion, remaining disagreement and evidence; the receiving window's
-notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`.
+notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`. In its opener's
+window a round of a topic stands in the work tab's box of that topic alone.
 
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting
