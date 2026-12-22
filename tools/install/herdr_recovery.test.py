@@ -19,9 +19,11 @@ import json
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import tracemalloc
 import unittest
@@ -708,6 +710,76 @@ class SnapshotRestoreTests(Fixture):
             snap = self.snapshot(None, *args)
             self.assertEqual(snap["summary"]["panes"], 6, args)
             self.assertEqual(tree_state(self.source_dir(self.host).parent), before)
+
+    def live_herdr(self, version, protocol, panes):
+        """This host's own Herdr server, answering ``ping`` and ``pane.list`` on its private socket."""
+        short = tempfile.TemporaryDirectory(prefix="hrec-", dir="/tmp")     # a Unix socket path has a length limit
+        self.addCleanup(short.cleanup)
+        sock = short.name + "/s"
+        listing = self.root / "sessions.json"
+        listing.write_text(json.dumps({"sessions": [{"name": "default", "running": True, "socket_path": sock,
+                                                     "session_dir": str(self.source_dir(self.host))}]}))
+        self.host["env"]["HEARTING_FAKE_HERDR_LIST"] = str(listing)
+        answers = {"ping": {"type": "pong", "version": version, "protocol": protocol},
+                   "pane.list": {"type": "pane_list", "panes": panes}}
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(sock)
+        listener.listen(8)
+
+        def serve():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                with client, client.makefile("rwb") as stream:
+                    request = json.loads(stream.readline())
+                    stream.write(json.dumps({"id": request["id"], "result": answers[request["method"]]}).encode() + b"\n")
+        threading.Thread(target=serve, daemon=True).start()
+
+        def close():
+            with contextlib.suppress(OSError):
+                listener.shutdown(socket.SHUT_RDWR)
+            listener.close()
+        self.addCleanup(close)
+
+    def test_running_agents_without_a_conversation_id_are_said_in_one_line(self):
+        registered = {"pane_id": "w1:p1", "agent": "claude",
+                      "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_ID}}
+        without = [{"pane_id": "w1:p2", "agent": "claude"}, {"pane_id": "w1:p3", "agent": "codex"}]
+        shell = {"pane_id": "w1:p4"}
+
+        def said(result):
+            return [line for line in result["lines"] if line.startswith(("  layout only: ", "  창 배치만 저장됨: "))]
+
+        def both():
+            return self.snapshot(), self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
+
+        for version, protocol, language, share, reason in (
+                ("0.8.2", 20, "en", "2 of 3 ", "starts or reopens"), ("0.6.6", 12, "en", "2 of 3 ", "cannot register one"),
+                ("0.8.2", 20, "ko", "3개 중 2개", "다시 열 때"), ("0.6.6", 12, "ko", "3개 중 2개", "이 판에서는 번호를 등록할 수 없습니다")):
+            self.host["env"]["FLEET_NOW_LANG"] = language
+            self.live_herdr(version, protocol, [registered, *without, shell])
+            for result in both():
+                with self.subTest(version=version, language=language, operation=result["operation"]):
+                    self.assertEqual(len(said(result)), 1, result["lines"])
+                    for part in (f"Herdr {version}", share, "w1:p2 claude, w1:p3 codex", reason):
+                        self.assertIn(part, said(result)[0])
+                    self.assertEqual(result["layout_only_agents"]["panes"], ["w1:p2 claude", "w1:p3 codex"])
+        self.live_herdr("0.9.5", 22, [registered, shell])
+        for result in both():
+            self.assertEqual((said(result), result["layout_only_agents"]), ([], None))
+        # Another place's saved state says nothing about this host's running agents.
+        self.live_herdr("0.8.2", 20, without)
+        elsewhere = self.root / "elsewhere"
+        shutil.copytree(self.source_dir(self.host), elsewhere)
+        self.assertEqual(said(self.snapshot(None, "--source-root", str(elsewhere))), [])
+        self.assertEqual(len(said(self.snapshot(None, "--source-root", str(self.source_dir(self.host))))), 1)
+        # The notice cannot fail a check that passed: this setting names no usable place to ask.
+        self.host["env"]["HEARTING_RECOVERY_SOURCE_ROOT"] = "relative/place"
+        checked = self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
+        self.assertEqual((checked["layout_only_agents"], said(checked)), (None, []))
+        self.assertEqual(self.launches(), [])
 
     def test_concurrent_snapshots_and_partial_failure_keep_the_last_good_generation(self):
         self.install_conversations(self.host)

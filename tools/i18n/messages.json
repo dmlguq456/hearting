@@ -5210,6 +5210,22 @@
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
   },
+  "recovery.layout_only": {
+   "en": "layout only: {count} of {total} running agent panes ({panes}) have no conversation id in Herdr {version}, so only their place is saved. {why}",
+   "ko": "창 배치만 저장됨: 떠 있는 에이전트 창 {total}개 중 {count}개({panes})는 대화를 이을 번호가 Herdr {version}에 없습니다. {why}"
+  },
+  "recovery.layout_only.more": {
+   "en": " and {count} more",
+   "ko": " 외 {count}개"
+  },
+  "recovery.layout_only.registers_later": {
+   "en": "The id is registered when the conversation starts or reopens (also on clear or compact)",
+   "ko": "번호는 그 대화를 시작하거나 다시 열 때(clear·compact 포함) 등록됩니다"
+  },
+  "recovery.layout_only.unsupported": {
+   "en": "This Herdr cannot register one (Herdr 0.7.0 and later can)",
+   "ko": "이 판에서는 번호를 등록할 수 없습니다(Herdr 0.7.0부터 됩니다)"
+  },
   "reply.summary_line": {
    "en": "Write the summary in {language}; keep code and identifiers as written.",
    "ko": "요약을 {language}로 써 주세요. 코드와 식별자는 그대로 둡니다."
