@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """A reopened session takes over the routes it left running, with no hand command.
 
-The reopening itself calls `reopened`: the SessionStart hook (`session_tidy.run_hook`,
-`start` with source `resume`), or OpenCode's selected-TUI resume report
-(`session_resume.record_opencode_resume`); the steward's periodic pass does not. A
-detached `run` then does what a person did by hand for each route this session
-launched whose work is still running: `capability-route.py start --route <file>`.
-A route that was only composed, or whose owner already ended, stays for a person's
-own `start`. Every existing gate (verify, route-chain record, start receipt,
-human-gate) runs unchanged; nothing here decides ownership. Failures are recorded
-for diagnosis; a start the route itself refused (its result state is
-`needs-attention`, exit code still 0) also reaches the resumed session once through
-the existing notice flow, so a blocked takeover is never recorded as started.
+The one caller is the session-shell entry (`utilities/session-shell/entry.py`):
+every harness's window passes through its `main`, and a reopening command there
+detaches this module's `run`. The lookup of this session's still-running routes
+and the once-per-opening mark live in `run`, so no hook timeout (the
+SessionStart hook's 5 seconds) and no harness's first-turn start can lose the
+takeover, and two openings of the same session cannot start a route twice.
+`run` then does what a person did by hand for each such route:
+`capability-route.py start --route <file>`. A route that was only composed, or
+whose owner already ended, stays for a person's own `start`. Every existing
+gate (verify, route-chain record, start receipt, human-gate) runs unchanged;
+nothing here decides ownership. Failures are recorded for diagnosis; a start
+the route itself refused (its result state is `needs-attention`, exit code
+still 0) also reaches the resumed session once through the existing notice
+flow, so a blocked takeover is never recorded as started.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import types
 
 try:  # ends a detached child with the test that started it; no-op outside tests
@@ -33,6 +37,13 @@ except ImportError:  # a partial tree without it: no record
 HARNESSES = ("claude", "codex", "opencode")
 EVENT = "route-resume"
 START_TIMEOUT = 120
+# For a sidless reopening command the detached `run` waits for the native
+# process to prove its session id; that wait runs in the detached child, never
+# in the window's entry. Nothing waits for the hook's ledger row: this opening
+# is identified by the entry process itself (see `_launch_key`).
+SID_WAIT_S = 180.0
+_POLL_S = 0.25
+SPAWN_MARKER = "HEARTING_ROUTE_RESUME_SPAWNED"
 # Markers that make a child look like a dispatched worker or another harness's session.
 _WORKER_ENV = ("AGENT_DISPATCH_DEPTH", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_CURRENT_HARNESS",
                "AGENT_SESSION_ROLE")
@@ -130,52 +141,251 @@ def child_env(harness, sid, env=None):
     return child
 
 
-def reopened(harness, sid, *, env=None):
-    """The reopening's one call (SessionStart resume, or OpenCode's resume report). Never raises.
+_CLAUDE_VALUE_OPTIONS = frozenset(
+    "--model -m --effort --permission-mode --settings --setting-sources --mcp-config "
+    "--agent --add-dir --system-prompt --append-system-prompt --allowedTools "
+    "--disallowedTools --session-id --remote-auth-token-env --profile --config "
+    "--tools --input-format --output-format".split())
+_CODEX_VALUE_OPTIONS = frozenset(
+    "-c --config --model --sandbox --ask-for-approval --color --cd -C --profile "
+    "--add-dir -a -s --remote --enable --disable".split())
+_OPENCODE_VALUE_OPTIONS = frozenset(
+    "--model -m --agent --variant --format --dir -D --file -f --prompt "
+    "--hostname --port --log-level --cors".split())
+# OpenCode words that open no session of their own here (the entry's own list):
+# a headless `run -s <sid>` executes in the session, it does not reopen a window.
+_OPENCODE_UTILITY = frozenset(
+    "run serve web auth models mcp upgrade uninstall stats export import db debug github acp agent".split())
 
-    `env` is the hook's marker environment: a dispatched worker takes over nothing.
+
+def resume_command(harness, args):
+    """(is_reopening, sid) for a native argv; sid is None for a sidless reopening.
+
+    A sidless form (`--continue`, `--last`, a bare `codex resume`) reopens the
+    most recent conversation but names no id at entry time; the detached `run`
+    resolves it from the native process instead. A fork (a new conversation
+    copied from an old one) and a fresh start are not reopenings.
+    """
+    args = [str(a) for a in args]
+    if harness == "claude":
+        resume, sid, i = False, None, 0
+        while i < len(args):
+            token = args[i]
+            if token == "--":
+                break
+            if token == "--fork-session" or token in {"-h", "--help", "-V", "--version"}:
+                return False, None
+            if token in {"--resume", "-r", "--session", "--resume-session"}:
+                resume = True
+                if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    sid, i = args[i + 1], i + 2
+                else:
+                    i += 1
+                continue
+            if token.startswith(("--resume=", "--session=", "--resume-session=")):
+                resume, sid = True, token.split("=", 1)[1] or None
+            elif token in {"--continue", "-c"}:
+                resume = True
+            elif token in _CLAUDE_VALUE_OPTIONS and "=" not in token:
+                i += 1
+            i += 1
+        return resume, sid if resume else None
+    if harness == "codex":
+        command, rest, i = None, [], 0
+        while i < len(args):
+            token = args[i]
+            if token == "--":
+                if i + 1 < len(args):
+                    command, rest = args[i + 1], args[i + 2:]
+                break
+            if token.startswith("-"):
+                i += 2 if token in _CODEX_VALUE_OPTIONS and "=" not in token else 1
+                continue
+            command, rest = token, args[i + 1:]
+            break
+        if command != "resume" or "--fork" in rest:
+            return False, None
+        sid, j = None, 0
+        while j < len(rest):
+            token = rest[j]
+            if token == "--":
+                if j + 1 < len(rest):
+                    sid = rest[j + 1]
+                break
+            if token == "--last":
+                return True, None
+            if not token.startswith("-"):
+                sid = token
+                break
+            j += 2 if token in _CODEX_VALUE_OPTIONS and "=" not in token else 1
+        return True, sid
+    if harness == "opencode":
+        resume, sid, i = False, None, 0
+        while i < len(args):
+            token = args[i]
+            if token == "--":
+                break
+            if token in {"--fork", "--fork=true", "-h", "--help", "-V", "--version"}:
+                return False, None
+            if token in {"--session", "-s"}:
+                resume = True
+                if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    sid, i = args[i + 1], i + 2
+                else:
+                    i += 1
+                continue
+            if token.startswith(("--session=", "-s=")):
+                resume, sid = True, token.split("=", 1)[1] or None
+            elif token in {"--continue", "--last", "-c"}:
+                resume = True
+            elif token in _OPENCODE_VALUE_OPTIONS and "=" not in token:
+                i += 1
+            elif not token.startswith("-") and token in _OPENCODE_UTILITY and not resume:
+                return False, None
+            i += 1
+        return resume, sid if resume else None
+    return False, None
+
+
+def spawn_from_entry(harness, native_args, *, env=None, parent_pid=None):
+    """Detach `run` for a reopening command entering through the session shell.
+
+    The entry point of every harness window; it never waits for the takeover
+    and never raises, so a failure here still opens the session normally.
+    `parent_pid` is the entry process: after the entry execs the native CLI it
+    is that process, and through the PTY owner it is the native CLI's parent,
+    which is how a sidless reopening resolves its session id in `run`.
     """
     try:
+        if harness not in HARNESSES:
+            return False
+        resume, sid = resume_command(harness, native_args)
+        if not resume:
+            return False
+        env = os.environ if env is None else env
+        if env.get(SPAWN_MARKER):
+            return False
         import session_tidy as tidy
-        import session_resume
-        if tidy.is_worker(env) or harness not in HARNESSES or not isinstance(sid, str) or not sid:
+        if tidy.is_worker(env):
             return False
-        resume = session_resume._resume(harness, sid)
-        if resume is None:
+        command = [sys.executable, str(Path(__file__).resolve()), "run", "--harness", harness]
+        if sid:
+            command += ["--sid", sid]
+        if isinstance(parent_pid, int) and parent_pid > 1:
+            command += ["--parent-pid", str(parent_pid)]
+        elif not sid:
             return False
-        return request(harness, sid, resume=resume, env=env)
+        end_with_test(subprocess.Popen(
+            command, env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True))
+        return True
     except Exception:
         return False
 
 
-def request(harness, sid, *, resume, env=None):
-    """Spawn the detached takeover once per resume generation. Never raises.
+def _launch_key(pid):
+    """This opening's identity: the entry process's pid and birth tick.
 
-    `env` is the caller's marker environment, already checked by `reopened`
-    (`tidy.is_worker`); the child starts from this process's own environment.
+    The entry already has both before anything else runs, so deduping on them
+    needs no ledger row from a later hook (which may run seconds late, at the
+    first turn, or never when cancelled): a re-exec of the same entry process
+    keeps pid and birth, so it is automatically the same opening, and every
+    other opening — even one whose hook was cancelled twice — is a new one.
+    """
+    start = None
+    try:
+        start = (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19].decode()
+    except (OSError, ValueError, IndexError):
+        pass
+    return {"pid": pid, "start": start}
+
+
+def _claim_once(harness, sid, launch):
+    """Record this opening's takeover under the seat lock; False if already recorded.
+
+    Only the same opening (same entry process) is refused. Whether a later,
+    different opening may start the same route again is `start`'s own judgment
+    (a second `start` on a live owner is a no-op there), so no time window or
+    extra mark is added here to refuse it.
     """
     try:
-        if harness not in HARNESSES or not isinstance(sid, str) or not sid:
-            return False
-        if not open_routes(harness, sid):
-            return False
         import session_tidy as tidy
         import session_resume
         seat = session_resume._seat(harness, sid)
         with tidy.session_state_lock(seat):
             _seat_key, _raw, rows = session_resume._ledger(harness, sid)
             if any(r.get("event") == EVENT and (r.get("harness"), r.get("sid")) == (harness, sid)
-                   and r.get("session_seq") == resume.get("session_seq") for r in rows):
+                   and r.get("launch_process") == launch for r in rows):
                 return False
             tidy._append_ledger_entry(seat, {"event": EVENT, "harness": harness, "sid": sid,
-                                             "ts": resume.get("ts"), "session_seq": resume.get("session_seq")})
-            end_with_test(subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "run", "--harness", harness, "--sid", sid],
-                env=child_env(harness, sid), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True))
+                                             "ts": time.time(), "launch_process": launch})
         return True
     except Exception:
         return False
+
+
+def _direct_children(pid):
+    children = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return children
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+            if int(fields[1]) == pid:
+                children.append(int(entry.name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return children
+
+
+def _looks_like(harness, pid):
+    try:
+        argv0 = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")[0]
+        if argv0 and Path(argv0.decode("utf-8", "replace")).name == harness:
+            return True
+        return (Path("/proc") / str(pid) / "comm").read_text().strip() == harness
+    except OSError:
+        return False
+
+
+def _proven_sid(harness, pid):
+    try:
+        _tools()
+        from fleet.process_identity import process_identity
+        record = process_identity(pid, harness)
+        if record.session_id and record.confidence == "proven":
+            return record.session_id
+    except Exception:
+        pass
+    return None
+
+
+def _wait_sid(harness, parent_pid, timeout=None):
+    """The session id a sidless reopening proves for the entry's native process.
+
+    Candidates are the entry process itself (it execs the native CLI on the
+    plain path) and its direct children (the PTY-owned native CLI). Nothing is
+    guessed from timestamps or the newest session: only a proven identity of
+    one of those exact processes counts, and expiry (the window closed first)
+    simply takes over nothing.
+    """
+    deadline = time.monotonic() + max(0.0, SID_WAIT_S if timeout is None else timeout)
+    while True:
+        candidates = [parent_pid, *_direct_children(parent_pid)]
+        for pid in candidates:
+            if _looks_like(harness, pid):
+                sid = _proven_sid(harness, pid)
+                if sid:
+                    return sid
+        if not Path("/proc", str(parent_pid)).exists() and not _direct_children(parent_pid):
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_POLL_S)
 
 
 def _result_path(harness, sid):
@@ -211,12 +421,12 @@ def _start_result(stdout):
     return None
 
 
-def _start_one(route_file):
+def _start_one(route_file, env=None):
     command = [sys.executable, str(_utilities() / "capability-route.py"), "start", "--route", route_file]
     entry = {"route_file": route_file}
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=START_TIMEOUT)
+                              timeout=START_TIMEOUT, env=env)
         entry["returncode"] = done.returncode
         result = _start_result(done.stdout)
         if done.returncode != 0:
@@ -250,27 +460,46 @@ def _notify_blocked(harness, sid, entry):
     """
     try:
         import session_notice
+        import session_tidy as tidy
         route_id = entry.get("route_id") or "route-free"
         reason = entry.get("reason") or entry.get("state")
+        translate = tidy._ui_translator()
         session_notice.notify(
             harness, sid, key=f"route-resume-blocked:{route_id}",
-            subject="route resume blocked",
-            text=(f"Resuming route {route_id} when this session reopened was blocked "
-                  f"({reason}). Run its resume_command once the cause clears."),
+            subject=translate("route-resume.blocked.subject"),
+            text=translate("route-resume.blocked.text", route_id=route_id, reason=reason),
             required_action=entry.get("required_action") or "read-notice",
             route_id=route_id)
     except Exception:
         pass
 
 
-def run(harness, sid):
-    """Start each running route, oldest first, so the newest receipt is saved last."""
+def run(harness, sid=None, *, parent_pid=None):
+    """Take over this session's running routes, once per opening.
+
+    The lookup and the once-mark are here, in the detached child the entry
+    spawns: no running route means no mark and no start; this same opening
+    (the entry process, re-exec included) starts nothing twice, while a later
+    different opening proceeds and leaves the repeat question to `start`
+    itself. Each start runs anchored on exactly this session, oldest first,
+    so the newest receipt is saved last.
+    """
+    if harness not in HARNESSES:
+        return []
+    if not sid and isinstance(parent_pid, int) and parent_pid > 1:
+        sid = _wait_sid(harness, parent_pid)
+    if not isinstance(sid, str) or not sid:
+        return []
     routes = open_routes(harness, sid)
     if not routes:
         return []
+    launch_pid = parent_pid if isinstance(parent_pid, int) and parent_pid > 1 else os.getpid()
+    if not _claim_once(harness, sid, _launch_key(launch_pid)):
+        return []
+    env = child_env(harness, sid)
     results = []
     for route_file in routes:
-        entry = _start_one(route_file)
+        entry = _start_one(route_file, env=env)
         try:
             entry["route_id"] = json.loads(Path(route_file).read_text()).get("route_id")
         except (OSError, ValueError, AttributeError):
@@ -290,10 +519,13 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     runner = sub.add_parser("run")
     runner.add_argument("--harness", required=True, choices=HARNESSES)
-    runner.add_argument("--sid", required=True)
+    runner.add_argument("--sid")
+    runner.add_argument("--parent-pid", type=int)
     args = parser.parse_args(argv)
+    if not args.sid and not args.parent_pid:
+        parser.error("run requires --sid or --parent-pid")
     try:
-        run(args.harness, args.sid)
+        run(args.harness, args.sid, parent_pid=args.parent_pid)
     except Exception:
         pass
     return 0

@@ -422,6 +422,10 @@
    "en": "close: {command}",
    "ko": "닫기: {command}"
   },
+  "backlog.notice.linked": {
+   "en": "backlog: \"{title}\" — linked to {ref} · ",
+   "ko": "backlog: \"{title}\" — {ref} 맡은 작업으로 이어 둠 · "
+  },
   "backlog.notice.named": {
    "en": "backlog: \"{title}\" — last memo mentions {ref} · ",
    "ko": "backlog: \"{title}\" — 마지막 메모가 {ref} 적음 · "
@@ -5213,6 +5217,14 @@
   "retire.wait.work": {
    "en": "work registered on that window is still open; run the same retire again after it settles",
    "ko": "그 창에 맡긴 일이 아직 열려 있습니다. 그 일이 끝난 뒤 같은 retire를 다시 부르세요"
+  },
+  "route-resume.blocked.subject": {
+   "en": "Route resume blocked",
+   "ko": "이 route의 이어 시작이 막혔습니다"
+  },
+  "route-resume.blocked.text": {
+   "en": "Resuming route {route_id} when this session reopened was blocked ({reason}). Run its resume_command once the cause clears.",
+   "ko": "이 세션이 다시 열릴 때 route {route_id}의 이어 시작이 막혔습니다({reason}). 원인이 풀리면 그 route의 resume_command를 한 번 실행하세요."
   },
   "route.a.depends_on_work": {
    "en": "unconfirmed (depends on the work)",

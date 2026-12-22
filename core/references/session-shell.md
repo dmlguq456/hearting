@@ -57,8 +57,9 @@ answer. A window started on v4.18.5–v4.18.8 runs a host whose `focused` stays
 false with the Fleet explorer open, so there a tidy or continue key can go in
 while the explorer is open; restarting the window brings a host that refuses
 it. A host without the `screen` answer gets no typed key, the same skip, card
-kept, as before. A refused tidy is not retried by a new wait: a manual one
-ends `skipped` with its card kept; an automatic one is judged again only while
+kept, as before. A manual tidy's `/compact` waits for an open shell screen to
+close inside its booking's expiry; its other refusals are not retried by a new
+wait and end `skipped` with its card kept. An automatic one is judged again only while
 its card request is still pending, and a refusal after the card was accepted
 ends `unverified`/`compact-pending` for that work span (the next idle is
 `not-rearmed`, the card stays). Keyboard bytes remain ordered behind the admitted paste and its
@@ -147,17 +148,23 @@ rather than a signal from the installer, so no install path has to find live
 windows; where the link's directory cannot be watched, only the idle check
 remains.
 A session reopened under the same native session ID (Claude `--resume`, Codex
-`resume`, OpenCode `-s`) takes back the routes it left running. The reopening itself
-(the SessionStart hook with source `resume`, or OpenCode's selected-TUI resume report;
-never the steward's periodic resume pass) starts, once per resume, a detached
-`utilities/session_route_resume.py` that runs `capability-route.py start --route`
-for every route this session's route-chain ledger names whose file exists, has no
-outcome, and has work this session launched still open in the dispatch registry:
-the latest owner attempt is `open`/`running` (a route without an owner: any of its
-attempts). Oldest first, this is the start a person used to run by hand, so a live
-owner is reused, a dead one is replaced, and the existing gates still refuse. A
-route that was only composed, or whose owner ended (`done`, `killed`, `cancelled`),
-waits for a person's own `start`. Each result is kept under the
+`resume`, OpenCode `-s`; a sidless `--continue`/`--last` resolves its ID from the
+native process the entry launched) takes back the routes it left running. The
+one caller is this shell's entry (`utilities/session-shell/entry.py`): every
+harness's window passes through it when the window opens, and a reopening
+command there detaches `utilities/session_route_resume.py run` without waiting
+for it — never the SessionStart hook's tail (its 5-second limit cancelled the
+takeover whenever many windows reopened together, and Codex's hook runs only at
+the first turn), the steward's periodic resume pass, or a harness-specific
+resume report. The detached `run` does the lookup and the once-per-resume mark
+itself, then runs `capability-route.py start --route` for every route this
+session's route-chain ledger names whose file exists, has no outcome, and has
+work this session launched still open in the dispatch registry: the latest
+owner attempt is `open`/`running` (a route without an owner: any of its
+attempts). Oldest first, this is the start a person used to run by hand, so a
+live owner is reused, a dead one is replaced, and the existing gates still
+refuse. A route that was only composed, or whose owner ended (`done`, `killed`,
+`cancelled`), waits for a person's own `start`. Each result is kept under the
 session state's `route-resume/`. Only the last started route's receipt reaches
 the next prompt; the others show in the panel and Fleet. Resume aliases are a
 display join and are not read. An automatic display switch keeps the native
@@ -180,7 +187,7 @@ the worker's environment, and the person's window keeps them. The same rule
 (`utilities/environment_inheritance.py`) holds for the model an attempt's
 summary owner runs, for the Claude capacity probe, and for the models of the
 work-start prior-art scan and the sealed-cycle review and campaign title. It also
-holds for the two OpenCode lookups (`auth list` and `session export`).
+holds for the OpenCode 1 login lookup (`auth list`).
 For a shared Codex daemon callback, reuse the native MCP origin's live TUI
 PID/thread proof and its current unique selection. Read the attachment only
 from that TUI's own initial environment; never inherit the daemon's first
@@ -333,8 +340,12 @@ included (a rejected one resumes nothing); a turn stopped by the person (Esc) is
 idle, a failed one keeps its wait. An Enter alone never claims a turn. Before any reading or event after
 start, resume, `/clear` or a session switch the state is left blank. The whole
 outer frame takes the state's color in the same paint: running and waiting
-Fleet's session keys, idle and an unknown state the neutral frame gray (the
-terminal's dim on an unknown face), no hue in `mono`; it stands still that way
+Fleet's session keys, idle its harness's running color one step back (12-21, the person: "완전한 회색이아니라 원래
+컬러를 어둡게"; of three drawn steps, the second: `FACES.*.rest` and `restRGB`, on a dark or unknown face
+#9e543b, #646491, #566a7e for Claude, Codex, OpenCode, in 256 colors 130, 61, 24; on a light face, where a
+darker line would read stronger than a running one, the paler #c3806a, #7591c9, #6897ae, 137, 104, 67), an
+unknown state or harness the neutral frame gray (the
+terminal's dim on an unknown face), no hue in `mono` (idle is the neutral line there, under `NO_COLOR` and in eight colors); it stands still that way
 with `rule motion` off, in `mono`, under `NO_COLOR`, in eight colors and on the
 settings screen. Otherwise this session's own state (not a route's) moves the open panel, beside the
 native area and under it alike (the folded strip has no frame: only its state glyph turns, and its wait blinks), as the
@@ -539,7 +550,9 @@ shape at the panel's bottom (they read under SESSION; they belong to neither gro
 the repository and the session together (and the two buttons), then GIT, PEERS, then the title and NOW row and the route box.
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
-native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
+native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in, one empty row over it, 12-22, the
+person: "NOW와 작업|소통|기록 쪽에 한칸 간격 두고": the panel is the one a row lower with that row added, alike in every tab, and where the tab
+row would lose its rule for it, or a low window has no row for it, or no title and no NOW stand over it, it does not stand; the row under the tab row then parts it from
 QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 소통 N ⇄N• │ 기록` (the screen language's names; English
 `Work N │ Talk N ⇄N• │ Records`; 12-16, the person: "요청 탭의 이름도 고치는게 좋겠어", then 「탭 이름 「소통」 (권장)」: `요청`/`Requests`
 before), the shown tab bright and bold, the others in the same

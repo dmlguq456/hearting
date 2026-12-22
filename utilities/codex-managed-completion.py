@@ -1693,6 +1693,30 @@ def _courier_retry_wait(exc) -> float | None:
         return None
 
 
+def _ensure_native_records(args, rows, memos, interval):
+    """Make the exact record of a row whose record is missing, before any socket call.
+
+    The close's first call may have made nothing (the owner closed itself while its process
+    was draining, or the result was not yet approved). This observer is the carrier that
+    waits for the execution, so it makes the record through the shared creator, which keeps
+    an unapproved result from becoming one. A record that cannot be made yet raises the
+    reason it names, so the retry loop and the duty show why this delivery waits.
+    """
+    from dispatch_completion_join import ensure_completion_record
+    root = args.jobs.resolve(strict=False).parent
+    for row in rows:
+        delivery_id = row.metadata.get("delivery_id", "")
+        if (not delivery_id.startswith("delivery-")
+                or row.metadata.get("delivery_recipient_kind") != "codex-native-queue"):
+            continue
+        if pending_delivery.read(root, args.thread_id, delivery_id) is not None:
+            continue
+        made = ensure_completion_record(
+            args.jobs, row.attempt_id, memos.setdefault(row.attempt_id, {}), interval=interval)
+        if made.path is None and made.wait:
+            raise CompletionError(f"native-queue-record-waiting:{made.reason}")
+
+
 def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
     from peer_read_context import PeerReadContext
     deadline = time.monotonic() + max(0.0, args.timeout)
@@ -1701,6 +1725,8 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
     base_delay = min(max(args.delivery_retry_interval, 0.05), 15.0)
     delay = base_delay
     last_observation = None
+    record_memos: dict = {}
+    waiting_reason = None
     while time.monotonic() < deadline:
         if stop_check is not None:
             stopped = stop_check() or ""
@@ -1720,6 +1746,7 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
                     retain_registered_completion(args.jobs, row.attempt_id, args.thread_id,
                                                  CODEX_QUEUE_PARENT_DELIVERY)
                 return {"schema_version": 1, "status": "retryable", "reason": "native-queue-recipient-unavailable"}
+            _ensure_native_records(args, rows, record_memos, base_delay)
             session = codex_queue_delivery.DeliverySession(path, timeout=5.0)
             result = _native_queue_delivery_once(
                 args, receipt, attempts, allow_enqueue=not submitted,
@@ -1736,6 +1763,15 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
             result = {"schema_version": 1, "status": "retryable", "reason": str(exc),
                       "thread_id": args.thread_id}
             courier_wait = _courier_retry_wait(exc)
+            duty_id = getattr(args, "_obligation_id", None)
+            if (duty_id and str(exc).startswith("native-queue-record-waiting:")
+                    and str(exc) != waiting_reason):
+                # The last reason this delivery waits is kept on the existing duty, once per change.
+                try:
+                    _update_duty(args, duty_id, reason=str(exc))
+                    waiting_reason = str(exc)
+                except (OSError, ValueError):
+                    pass
         finally:
             if session is not None:
                 session.close()
@@ -1981,10 +2017,10 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                          delivery="resolved", effective_attempts=sorted(effective))
             return {"schema_version": 1, "status": "accepted",
                     "reason": "delivery-resolved"}, 0
-        if cached_state != "current":
-            reason = {"unmaterialized": "cached-outcome-delivery-unmaterialized",
-                      "partial": "cached-outcome-delivery-partial"}.get(
-                          cached_state, "cached-outcome-identity-unavailable")
+        if cached_state not in {"current", "unmaterialized"}:
+            # `unmaterialized` goes on to the delivery loop below, which makes the missing record.
+            reason = {"partial": "cached-outcome-delivery-partial"}.get(
+                cached_state, "cached-outcome-identity-unavailable")
             _update_duty(args, duty_id, state="unknown", reason=reason,
                          delivery="pending", effective_attempts=sorted(effective))
             return {"schema_version": 1, "status": "retryable", "reason": reason}, 75

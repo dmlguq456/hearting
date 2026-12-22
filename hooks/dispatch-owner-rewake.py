@@ -37,6 +37,7 @@ from dispatch_completion_join import (  # noqa: E402
     unit_leg_report_line,
     delivery_classification,
     delivery_required_action,
+    ensure_completion_record,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 from dispatch_receipt_identity import TERMINAL_CLASSIFICATIONS  # noqa: E402
@@ -51,10 +52,11 @@ from dispatch_session_sweep import (  # noqa: E402
     _bounded_receipt_text,
     is_human_gate_record,
 )
-# SD-111 P3 §4.4: carrier 1 must never create a pending-delivery record --
-# it only claims one trigger 1/2 already produced. The materializer function
-# from dispatch_completion_join is deliberately absent from this import
-# block; DispatchOwnerRewakeMaterializeAbsenceTest statically asserts that.
+# The record this carrier claims is created by the close's first call or, when
+# that did not make it (the owner closed itself while its process was still
+# draining), by this carrier through `ensure_completion_record`, the one shared
+# creator whose settlement and admission checks keep an unapproved result from
+# becoming a record.
 
 
 ATTEMPT = re.compile(r"att-[A-Za-z0-9._-]{1,240}\Z")
@@ -77,13 +79,6 @@ REGISTRY_DEPTH1_START = {
 SUCCESS_NOTIFICATION = "\x1b]9;Hearting dispatch completed\x07"
 CLAIM_LEASE_SECONDS = 30.0
 HOLD_MAX_SECONDS = 60.0  # longest wait between checks while a sibling batch is incomplete
-# How long a terminal, delivery-owing row may wait for its pending-delivery
-# record to materialize before this carrier gives up silently. Trigger 1 can
-# lag the row close: an owner's supervisor closes its row while still alive,
-# and the settlement that writes the record runs only after the process group
-# drains (dispatch-reap-watch). Exiting at the first missing record made that
-# ordinary lag a permanently lost wake for an idle session (2026-09-17).
-DEFAULT_RECORD_GRACE_SECONDS = 900
 
 
 def _row_is_depth1_waited(metadata: dict) -> bool:
@@ -1121,6 +1116,7 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
     except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
         return "bridge-error", "readiness-runner-unavailable"
 
+    record_memo: dict = {}
     try:
         while True:
             try:
@@ -1136,6 +1132,12 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                     return "attention", "terminal-failure-or-unclosed"
                 if state == "contract-error":
                     return "bridge-error", "readiness-contract-error"
+                if any(child.get("status") == "done" for child in result.get("children") or ()):
+                    # The run is closed but not settled. The runner only observes, and the
+                    # settlement `ready` needs is made by the call that makes the record, so
+                    # this carrier calls it here: after `ready` would wait for itself.
+                    ensure_completion_record(launch.jobs, launch.attempt_id, record_memo,
+                                             interval=float(interval))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return "timeout", f"owner-not-quiescent-after-{maximum}s"
@@ -1653,8 +1655,8 @@ def _delivery_owing_row(launch: Launch) -> dict[str, str] | None:
 
 
 def _carrier_one_claim(launch: Launch, metadata: dict[str, str], *, arm=None) -> ClaimWin | ClaimHeld | ClaimDeferred | None:
-    """P3 claim gate. Never creates a record (§4.4 -- carrier 1 only claims
-    what trigger 1/2 already materialized); returns the winning claim, a
+    """P3 claim gate. Never creates a record itself (the wait loop in
+    `_run_carrier_once` makes it through `ensure_completion_record` first); returns the winning claim, a
     ``ClaimHeld`` while the record's sibling success batch is incomplete, a
     ``ClaimDeferred`` when an accepted replacement claim defers the delivery,
     or ``None`` on any other refusal -- claim lost, record already acked/claimed,
@@ -2312,12 +2314,37 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         return _emit_with_gates(launch, claim, state, message, block=False, owner_closed=wait_state == "ready")
     win = _carrier_one_claim(launch, owing, arm=claim)
     hold_wait = 0.0
-    while isinstance(win, ClaimHeld):
-        # The sibling batch is incomplete: keep the arm and the record, wait
-        # with a growing interval inside the overall cap, and keep the gate
-        # probe alive. A hold never claims, acks, or expires anything.
+    record_memo: dict = {}
+    record_step = float(_bounded_number(
+        "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300))
+    while win is None or isinstance(win, ClaimHeld):
+        if isinstance(win, ClaimHeld):
+            # The sibling batch is incomplete: keep the arm and the record, wait
+            # with a growing interval inside the overall cap, and keep the gate
+            # probe alive. A hold never claims, acks, or expires anything.
+            timeout_reason = "batch-hold-timeout"
+            hold_wait = min(HOLD_MAX_SECONDS, max(hold_wait * 2, record_step))
+            pause = hold_wait
+        else:
+            if not _record_missing(launch, owing):
+                break
+            # No record yet: the close's first call did not make one (the owner
+            # closed itself while its process was still draining, or the result
+            # is not yet approved). This carrier makes it, through the shared
+            # creator that keeps an unapproved result from becoming a record, and
+            # waits for the reason it names inside the same overall cap.
+            made = ensure_completion_record(
+                launch.jobs, launch.attempt_id, record_memo, interval=record_step)
+            if made.path is not None:
+                win = _carrier_one_claim(launch, owing, arm=claim)
+                continue
+            observation["reason"] = f"record-waiting:{made.reason}"
+            if not made.wait:
+                break
+            timeout_reason = f"record-wait-timeout:{made.reason}"
+            pause = record_step
         if time.monotonic() >= deadline:
-            observation["reason"] = "batch-hold-timeout"
+            observation["reason"] = timeout_reason
             settle_arm(claim, "lapsed")
             return 0
         if not _holds_arm(claim) or _handed_away(launch):
@@ -2327,21 +2354,8 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
             code = _announce_gate(launch, claim, observation)
             if code is not None:
                 return code
-        hold_wait = min(HOLD_MAX_SECONDS, max(hold_wait * 2, float(_bounded_number(
-            "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300))))
-        time.sleep(min(hold_wait, max(0.0, deadline - time.monotonic())))
+        time.sleep(min(pause, max(0.0, deadline - time.monotonic())))
         win = _carrier_one_claim(launch, owing, arm=claim)
-    if win is None and _record_missing(launch, owing):
-        grace = _bounded_number(
-            "AGENT_CLAUDE_REWAKE_RECORD_GRACE_SECONDS", DEFAULT_RECORD_GRACE_SECONDS, 0, 3_600
-        )
-        step = _bounded_number(
-            "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300
-        )
-        until = time.monotonic() + grace
-        while win is None and time.monotonic() < until and _record_missing(launch, owing):
-            time.sleep(max(0.0, min(step, until - time.monotonic())))
-            win = _carrier_one_claim(launch, owing, arm=claim)
     if isinstance(win, ClaimDeferred):
         # The accepted claim defers this delivery, and this carrier is the only
         # bound wake the owner has. A reserved successor that never launched must

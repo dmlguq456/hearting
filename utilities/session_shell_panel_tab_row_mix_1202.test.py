@@ -71,6 +71,7 @@ const out=given.cases.map(c=>{
     brief:briefOf(d),background:'dark',configuration,folded:c.folded??false};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
+  args.tabGap=false;   // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
   const v=pv.render(args),rows=v.rows.map(r=>r.map(p=>p.text).join(''));
   if(c.digest)return {digest:crypto.createHash('sha256').update(JSON.stringify({rows:v.rows,hits:v.hits})).digest('hex')};
   if(c.lean)return {rows,hits:v.hits};
@@ -270,7 +271,9 @@ class Looks(Scratch):
                 self.assertFalse(any(p.get("dim") for p in heavy), case)
                 border = under[0]   # the frame's own `│`
                 self.assertEqual(border["text"], "│")
-                self.assertEqual({(p.get("foreground"), bool(p.get("dim"))) for p in light}, {(border.get("foreground"), bool(border.get("dim")))}, case)
+                # 12-22: an idle session's frame takes its harness's color; the rule under the tabs keeps the neutral frame gray, as it does while it runs.
+                line = {"terminal": (244, False), "light": (243, False)}.get(case["theme"]) if case["colors"] == 256 else None
+                self.assertEqual({(p.get("foreground"), bool(p.get("dim"))) for p in light}, {line or (border.get("foreground"), bool(border.get("dim")))}, case)
                 count = next(p for p in parts["requests"] if p["text"] == "2")
                 q = next(j for j, row in enumerate(view["rows"]) if "QUESTIONS" in row)
                 question = next(p for p in view["parts"][q] if p.get("role") == "accent" and p["text"] == "1")

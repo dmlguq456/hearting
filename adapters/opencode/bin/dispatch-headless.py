@@ -880,7 +880,6 @@ def initialize_supervised_owner_input(args: argparse.Namespace, jobs: Path) -> N
 def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -> str:
     prompt_path, log_path = Path(frame_repository.native_path(prompt_path)), Path(frame_repository.native_path(log_path))
     settings = args.resolved_model_settings
-    standalone = settings.get("context_window_execution_mode") == "standalone"
     if _supervised_owner(args):
         lease = (supervisor_lease_path(args.jobs_path, args.attempt_id) if args.attempt_id
                  else dispatch_state_root(args.jobs_path) / "supervisor-state" / "preview-only.lease")
@@ -895,8 +894,6 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         if route:
             cmd += ["--route-file", route[0], "--route-id", route[1], "--route-hash", route[2]]
         cmd += ["--opencode-agent", args.agent]
-        if standalone:
-            cmd.append("--opencode-standalone")
         if args.resolved_model_settings["source"] != "inherit":
             cmd += ["--model", args.resolved_model_settings["model"],
                     "--variant", args.resolved_model_settings["variant"]]
@@ -909,7 +906,6 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         model=(settings["model"] if settings["source"] != "inherit" else None),
         variant=(settings["variant"] if settings["source"] != "inherit" else None),
         title=title,
-        standalone=standalone,
         session=(getattr(args, "session_plan", None).session_id
                  if getattr(args, "session_plan", None) is not None
                  and args.session_plan.kind == "resumed" else None),

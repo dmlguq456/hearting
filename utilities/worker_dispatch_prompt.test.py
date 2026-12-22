@@ -506,6 +506,112 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                                     self.assertLess(prompt.index(command), prompt.index(start))
                         self.assertEqual(len(commands), 1)
 
+    def rendered(self, harness, route, route_file, worktree, artifact, *, worker_type="owner", node=None, **attrs):
+        """The real first instruction `harness` gives a supervised owner of `route`, or the worker of its `node`."""
+        wrapper, model, _ = ADAPTERS[harness]
+        spec = importlib.util.spec_from_file_location(f"rendered_prompt_{harness}", wrapper)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        args = module.parser().parse_args([
+            "--worktree", str(worktree), "--slug", "rendered", "--capability", "autopilot-code",
+            "--capability-mode", "dev", "--intensity", route["effective_intensity"],
+            "--dispatch-depth", "1" if worker_type == "owner" else "2", "--worker-type", worker_type,
+            "--unit", "_kernel/owner" if node is None else node["unit"], "--prompt-text", "TASK",
+            "--jobs", str(artifact / "jobs.log"), *model])
+        args.artifact_root = str(artifact)
+        args.agent_home = module.resolve_agent_home()
+        if node is None:
+            args.owner_route_binding = SimpleNamespace(route_file=str(route_file), route_id=route["route_id"],
+                                                       route_hash=route["route_hash"])
+            args.resolved_completion_delivery = (
+                "app-server-supervised" if harness == "codex" else "session-resume-supervised")
+        else:
+            args.route_file, args.route_id, args.route_node = str(route_file), route["route_id"], node["id"]
+            args.completion_gate = node["completion_gate"]
+        for name, value in attrs.items():
+            setattr(args, name, value)
+        render = module.prompt if harness == "opencode" else module.dispatch_prompt
+        # A stage reads its cycle from its owner's binding, which this fixture leaves unbound.
+        cycle = {"AGENT_ARTIFACT_OUTPUT_DIR": str(artifact / "artifacts")} if node is None else {}
+        with mock.patch.dict(os.environ, cycle):
+            return render(args)[0]
+
+    def code_route(self, base, *, shape, intensity):
+        worktree, artifact = base / "work tree", base / "artifact root"
+        worktree.mkdir(exist_ok=True)
+        artifact.mkdir(exist_ok=True)
+        route = FORM.R.compose_route(
+            capability="autopilot-code", capability_mode="dev", shape=shape, graph=None, intensity=intensity,
+            slug="rendered", cwd=worktree, artifact_root=artifact, spec_read="fixture", unassigned=True,
+            registered_headless_evidence=FORM.T.registered_headless(),
+            dispatch_evidence={"tuples": [dict(FORM.T.nested("claude", "codex"), checked_worktree=str(worktree))]},
+            work_request={"text": "Change one player behavior", "owner_harness": None})
+        route_file = artifact / ".runtime" / "routes" / (route["route_id"] + ".json")
+        route_file.parent.mkdir(parents=True, exist_ok=True)
+        route_file.write_text(json.dumps(route), encoding="utf-8")
+        return route, route_file, worktree, artifact
+
+    BATCH_FIRST = "Runtime-owned completion join: launch the current batch through its checked dispatch surface. "
+    WORK_FIRST = "Runtime-owned completion join: make, check and commit the work yourself first, and only then start "
+
+    def test_a_solo_owner_is_told_to_work_before_its_review_and_a_team_owner_to_start_its_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for intensity in ("standard", "strong"):
+                solo = self.code_route(Path(tmp), shape="solo", intensity=intensity)
+                team = self.code_route(Path(tmp), shape="team", intensity=intensity)
+                for harness in ADAPTERS:
+                    with self.subTest(harness=harness, intensity=intensity):
+                        prompt = self.rendered(harness, *solo)
+                        # the review is held until the commit, so nothing may ask for a batch before it
+                        self.assertRegex(prompt, r"Do not start the reviews? before your work is committed\.")
+                        self.assertNotIn("launch the current batch", prompt)
+                        team_prompt = self.rendered(harness, *team)
+                        self.assertNotIn("before your work is committed", team_prompt)
+                        self.assertNotIn("make, check and commit the work yourself first", team_prompt)
+                        if harness == "opencode":  # its owner has never had this opening paragraph
+                            self.assertNotIn("Runtime-owned completion join:", prompt + team_prompt)
+                            continue
+                        self.assertTrue(prompt.startswith(self.WORK_FIRST), prompt[:200])
+                        self.assertTrue(team_prompt.startswith(self.BATCH_FIRST), team_prompt[:200])
+                        # past that first sentence the two owners read the same join rules
+                        rules = [text[:text.index("\n\n")].partition("A start receipt proves")[2]
+                                 for text in (prompt, team_prompt)]
+                        self.assertTrue(rules[0])
+                        self.assertEqual(rules[0], rules[1])
+
+    def test_the_execute_stage_gets_its_own_complete_spec_command_and_no_other_worker_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            route, route_file, worktree, artifact = self.code_route(Path(tmp), shape="team", intensity="standard")
+            nodes = {node["id"]: node for node in route["nodes"]}
+            printed_by = {}
+            for harness in ADAPTERS:
+                def commands(**kw):
+                    prompt = self.rendered(harness, route, route_file, worktree, artifact, **kw)
+                    return prompt, re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                with self.subTest(harness=harness):
+                    prompt, printed = commands(worker_type="stage", node=nodes["execute"])
+                    self.assertEqual(len(printed), 1, "expected one transaction command in the execute assignment")
+                    printed_by[harness] = printed[0]
+                    argv = shlex.split(printed[0].removesuffix(" <apply command>"))
+                    self.assertTrue(Path(argv[1]).is_file())
+                    self.assertEqual(argv[2:], ["run", "--artifact-root", str(artifact), "--worktree", str(worktree),
+                                                "--route", str(route_file), "--node", "execute", "--"])
+                    line = next(row for row in prompt.splitlines() if printed[0] in row)
+                    for phrase in ("this stage's own step", "within-spec work or an explicit user deferral",
+                                   "before implementation", "--spec-root <component folder>"):
+                        self.assertIn(phrase, line)
+                    # a slice holds no stage authority, and no other stage is sealed to write the spec
+                    for authority in ({"subsession_id": "slice-1"}, {"stage_authority": 0}):
+                        self.assertEqual(WB.stage_spec_transaction_prompt(SimpleNamespace(
+                            worker_type="stage", route_file=str(route_file), route_node="execute",
+                            worktree=str(worktree), **authority), route), "")
+                    for name in ("plan", "test", "report"):
+                        self.assertEqual(commands(worker_type="stage", node=nodes[name])[1], [], name)
+                    self.assertEqual(commands(worker_type="review", node=nodes["impl-review"])[1], [])
+                    # the team owner's own instruction is unchanged: the stage has the command
+                    self.assertEqual(commands()[1], [])
+            self.assertEqual(len(set(printed_by.values())), 1)
+
     def test_compose_leaves_an_unsupplied_drift_judgment_to_owner_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
             for verdict in (None, "within-spec", "spec-significant: reviewer judgment"):

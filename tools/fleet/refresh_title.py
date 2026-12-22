@@ -1584,6 +1584,7 @@ def _provider_order_cache(profile, home, jobs):
     evidence = _opencode_model_evidence(profile, home)
     key = "\0".join((str(profile), str(home), str(jobs),
                      os.environ.get("DISPATCH_DEFAULTS_CONFIG", ""),
+                     os.environ.get("HEARTING_USER_DISPATCH_DEFAULTS", ""),
                      os.environ.get("HARNESS_CAPACITY_SCORES", ""),
                      json.dumps(evidence, sort_keys=True, separators=(",", ":"))))
     return Path(base) / "agent-fleet" / "provider-order" / (

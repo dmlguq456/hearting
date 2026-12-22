@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 
+import dispatch_settings
 import paths
 
 _OWNER_ROUTE_BINDING_SCAN_LIMIT = 50
@@ -88,7 +89,13 @@ RUNTIMES = ("claude", "codex", "opencode")
 
 
 def config_path() -> Path:
-    return paths.hearting_config_dir() / "dispatch-defaults.yaml"
+    return dispatch_settings.worker_safe(paths.hearting_config_dir() / "dispatch-defaults.yaml")
+
+
+def _present_path() -> Path:
+    """The file already there: a worker that saved none of its own reads the person's."""
+    own = config_path()
+    return own if own.exists() else paths.hearting_config_dir() / "dispatch-defaults.yaml"
 
 
 def available_runtimes(targets) -> list[str]:
@@ -152,10 +159,10 @@ def render(enabled) -> str:
 
 
 def ensure(targets, *, dry_run=False) -> dict:
-    path = config_path()
     enabled = available_runtimes(targets)
-    if path.exists():
-        return {"status": "preserved", "path": str(path), "enabled": enabled}
+    if _present_path().exists():
+        return {"status": "preserved", "path": str(_present_path()), "enabled": enabled}
+    path = config_path()
     if dry_run:
         return {"status": "would-create", "path": str(path), "enabled": enabled}
     if not enabled:
@@ -174,7 +181,7 @@ def ensure(targets, *, dry_run=False) -> dict:
 
 
 def validate() -> dict:
-    path = config_path()
+    path = _present_path()
     if not path.is_file():
         return {"status": "missing", "ok": False, "path": str(path), "detail": "not initialized"}
     result = subprocess.run(

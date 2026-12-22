@@ -6,10 +6,11 @@ One JSON record per ``(recipient_digest, delivery_id)`` under
 module is a pure state machine: it never reads ``jobs.log``, never inspects a
 live process, and never decides *whether* a delivery is owed. P2's terminal
 writer computes the intent (``dispatch_contract._delivery_intent_values``);
-the carrier-independent materializer
-(``dispatch_completion_join.materialize_pending_delivery``) is the sole
-caller of :func:`create`. Carriers (P3/P4) only call :func:`claim` and the
-emit/ack helpers on a record that already exists.
+the shared materializer
+(``dispatch_completion_join.materialize_pending_delivery``) is the only
+caller of :func:`create`; the terminal close and the carrier waiting for that
+execution (``ensure_completion_record``) both reach it. Carriers (P3/P4) call
+:func:`claim` and the emit/ack helpers on a record that exists.
 
 Base claim/emission state machine (SD-111 §13.33.1-(4)):
 
@@ -103,7 +104,7 @@ EXPIRY_ACTOR = "dispatch-reconcile"
 # Open-state records are never pruned whatever their age. Ages are file mtimes:
 # the terminal transition is the record's last write. A pruned record leaves a
 # binding-bearing tombstone (`<record>.json.pruned`, never deleted) so the
-# materialize backstop cannot resurrect it from the append-only jobs.log row
+# later materialize call cannot resurrect it from the append-only jobs.log row
 # (review round 1, B1).
 TERMINAL_STATES = frozenset({"acked", "expired", "rejected"})
 TERMINAL_RETENTION_SECONDS = 7 * 86400

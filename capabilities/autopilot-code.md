@@ -251,7 +251,7 @@ Adapters must preserve the portable invariants relevant to this capability:
 Additional code-entry gates:
 
 - before any code edit, classify the request against existing `spec/prd.md` when present and emit a one-line `spec-significance` verdict;
-- for `spec-significant` changes, the plan or code owner updates the affected component PRD through the route's existing `spec-transaction` before implementation: run `spec-transaction --node execute` inside `code-execute` for a `team` route, use the one-shot transaction for a `solo` route, and apply it inline for direct. Only an explicit user deferral skips it;
+- for `spec-significant` changes, the plan or code owner updates the affected component PRD through the route's existing `spec-transaction` before implementation: for a `team` route the `code-execute` worker runs the complete `spec-transaction --node execute` command its assignment prints, use the one-shot transaction for a `solo` route, and apply it inline for direct. Only an explicit user deferral skips it;
 - detect whether `spec/pipeline_state.yaml` has changed since the last relevant plan and re-read newer spec/design artifacts before editing;
 - for app mode, treat design tokens and handoff artifacts as source contracts, not suggestions;
 - for destructive DB/schema/migration work, explain the command and risk, but do not auto-run destructive operations without explicit user approval;

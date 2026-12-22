@@ -928,15 +928,13 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 if monitoring[0] and phase[0] == "runner":
                     counts["message_cpu_seconds"] += time.process_time() - cpu_started
 
-        def checked_resume_registered(duty, store, *, read_context=None,
-                                      settlement_context=None):
+        def checked_resume_registered(duty, store, *, read_context=None):
             if monitoring[0] and phase[0] == "runner":
                 counts["registered_resumes"] += 1
             cpu_started = time.process_time()
             try:
                 return original_resume_registered(
-                    duty, store, read_context=read_context,
-                    settlement_context=settlement_context)
+                    duty, store, read_context=read_context)
             finally:
                 if monitoring[0] and phase[0] == "runner":
                     counts["registered_cpu_seconds"] += time.process_time() - cpu_started
