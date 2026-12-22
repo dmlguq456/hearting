@@ -59,6 +59,7 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   (NUL bytes) is kept as it is and does not drop the conversation. `payload-incomplete` is left for a file without
   one complete conversation line. A changed conversation is stored whole again, so a very large one costs its full
   size in every kept generation; size the backup root and the retention for that.
+  OpenCode v2 is asked through `opencode session export` and `session import`, v1 through `export` and `import`.
 * **Dispatch state.** A generation holds `dispatch/` (the attempt registry `jobs.log`, launch inputs, completion
   markers, claims, deliveries) and `human-waits/` of the Hearting state root. Left out: worker homes and runtimes
   (they hold logins, and an owner that ended with its host is replaced by a new conversation), worker logs, lock
@@ -166,7 +167,7 @@ Operating steps (all reversible):
 6. **Native resume (opt in):** only when the source session is stopped or fenced, add `--enable-native-resume
    --source-fenced` (both together). That turns on Herdr's native resume in the isolated config, installs the
    verified payloads into the normal native homes by exclusive create (an existing different file is a
-   `conversation-conflict` and stays as is; OpenCode payloads go through `opencode import`), and writes
+   `conversation-conflict` and stays as is; OpenCode payloads go through OpenCode's own import), and writes
    references only for panes whose payload is present, so Herdr launches exactly those IDs and opens them idle.
    Destination credentials are provisioned separately.
 7. **Continue the routes:** sessions opened through `NEW_ROOT/attach.sh` use the restored registry

@@ -709,23 +709,48 @@ def _copy_validated_once(src: Path, dest: Path, runtime: str, native_id: str, re
     raise RecoveryError("payload-unstable", "the conversation shrank while copying")
 
 
+def _opencode_command(binary: str, env, verb: str, *options) -> list[str]:
+    """``export`` or ``import``. OpenCode v2 has them below ``session``, answered by its shared service; when that
+    service is not running a private server answers, so a scheduled capture never starts the person's service."""
+    version = _tool_version("opencode", env)
+    if not version or int(version.split(".")[0]) < 2:
+        return [binary, verb]
+    try:
+        status = subprocess.run([binary, "service", "status"], capture_output=True, text=True, timeout=20, env=dict(env),
+                                stdin=subprocess.DEVNULL, cwd=tempfile.gettempdir()).stdout
+    except (OSError, subprocess.SubprocessError):
+        status = ""
+    return [binary, "session", verb, *([] if status.startswith("http") else ["--standalone"]), *options]
+
+
 def _capture_opencode(binary: str, native_id: str, dest: Path, env) -> dict:
+    fd = os.open(dest, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        done = subprocess.run([binary, "export", native_id], capture_output=True, timeout=120,
-                              env=dict(env), stdin=subprocess.DEVNULL, cwd=tempfile.gettempdir())
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RecoveryError("payload-unreadable", "opencode export did not run") from exc
-    if done.returncode != 0 or not done.stdout:
-        raise RecoveryError("payload-not-found", "opencode export returned nothing")
-    try:
-        doc = json.loads(done.stdout)
-    except ValueError as exc:
-        raise RecoveryError("payload-incomplete", "export is not JSON") from exc
-    info = doc.get("info") if isinstance(doc, dict) else None
-    if not isinstance(info, dict) or info.get("id") != native_id:
-        raise RecoveryError("payload-id-mismatch", "export names another ID")
-    _write_private(dest, done.stdout)
-    return {"size": len(done.stdout), "sha256": _sha(done.stdout)}
+        with os.fdopen(fd, "w+b") as out:           # a file: OpenCode cuts its output short on a pipe
+            try:
+                done = subprocess.run([*_opencode_command(binary, env, "export"), native_id], stdout=out,
+                                      stderr=subprocess.DEVNULL, timeout=120, env=dict(env), stdin=subprocess.DEVNULL,
+                                      cwd=tempfile.gettempdir())
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RecoveryError("payload-unreadable", "opencode export did not run") from exc
+            out.seek(0)
+            data = out.read()
+            os.fsync(out.fileno())
+        if done.returncode != 0 or not data:
+            raise RecoveryError("payload-not-found", "opencode export returned nothing")
+        try:
+            doc = json.loads(data)
+        except ValueError as exc:
+            raise RecoveryError("payload-incomplete", "export is not JSON") from exc
+        info = doc.get("info") if isinstance(doc, dict) else None
+        if not isinstance(info, dict) or info.get("id") != native_id:
+            raise RecoveryError("payload-id-mismatch", "export names another ID")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            # destructive-ok: reason=remove this call's own unusable export; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively by this call
+            dest.unlink()
+        raise
+    return {"size": len(data), "sha256": _sha(data)}
 
 
 def capture_payload(entry: dict, index: int, stage: Path, env) -> dict:
@@ -2055,7 +2080,7 @@ def _stage(into: Path, view, plan, env, enable, result) -> None:
                 if _file_sha(dest) != p["sha256"]:
                     raise RecoveryError("restore-self-check-failed", "staged payload digest differs")
                 staged.append({"entry": e, "path": dest})
-        installed = _install(staged, plan, env, work, enable) if enable else []
+        installed = _install(staged, view["state"], env) if enable else []
         # Self-check: the staged file reads back as the same layout and mapping.
         back = json.loads((herd / "session.json").read_text())
         state2, map2, _ = normalize_state(back)
@@ -2118,9 +2143,11 @@ def _link_entries(real: Path, into: Path, skip: set) -> None:
                 os.symlink(entry.path, into / entry.name)
 
 
-def _install(staged, plan, env, work, enable) -> list[dict]:
+def _install(staged, state, env) -> list[dict]:
     """Exclusive-create staged payloads in the normal native homes; never overwrite."""
     roots, out = native_roots(env), []
+    cwds = {(ws["id"], ti, key): pane["cwd"] for ws in state["workspaces"] for ti, tab in enumerate(ws["tabs"])
+            for key, pane in tab["panes"].items()}
     for item in staged:
         e, path = item["entry"], item["path"]
         where = f"{e['workspace']}/{e['tab']}/{e['pane']}"
@@ -2129,7 +2156,9 @@ def _install(staged, plan, env, work, enable) -> list[dict]:
             if not binary:
                 out.append({"pane": where, "status": "runtime-missing"})
                 continue
-            done = subprocess.run([binary, "import", str(path)], capture_output=True, timeout=120, env=dict(env),
+            cwd = cwds[(e["workspace"], e["tab"], e["pane"])]      # v2 binds the imported session to a directory
+            command = _opencode_command(binary, env, "import", *(["--directory", cwd] if os.path.isdir(cwd) else []))
+            done = subprocess.run([*command, str(path)], capture_output=True, timeout=120, env=dict(env),
                                   stdin=subprocess.DEVNULL, cwd=tempfile.gettempdir())
             out.append({"pane": where, "status": "imported" if done.returncode == 0 else "import-failed"})
             continue

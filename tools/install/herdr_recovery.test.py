@@ -63,6 +63,18 @@ case "$1" in
 esac
 echo "LAUNCHED opencode $*" >> "$HEARTING_SENTINEL"; exit 0
 """
+FAKE_OPENCODE_V2 = r"""#!/bin/sh
+# v2: `export` and `import` exist only below `session`; an unknown word is a directory and prints the help.
+case "$1 $2" in
+  "--version ") echo "opencode v2.0.32"; exit 0;;
+  "service status") cat "$HEARTING_FAKE_OC_DIR/service"; exit 0;;
+  "session export") echo "EXPORT $*" >> "$HEARTING_SENTINEL"; for id in "$@"; do :; done; cat "$HEARTING_FAKE_OC_DIR/$id.json"; exit 0;;
+  "session import") echo "IMPORT $*" >> "$HEARTING_SENTINEL"; exit 0;;
+esac
+echo "DESCRIPTION"; exit 0
+"""
+
+
 def tree_state(root: Path) -> list:
     """Bytes-level picture of a tree (files by digest, links by target), for no-change assertions."""
     out = []
@@ -440,6 +452,24 @@ class SnapshotRestoreTests(Fixture):
         (Path(self.host["env"]["HEARTING_FAKE_OC_DIR"]) / f"{OPENCODE_ID}.json").write_text(json.dumps({"info": {"id": "ses_other"}}))
         omitted = {(o["pane"], o["reason"]) for o in self.snapshot()["omissions"]}
         self.assertIn(("1", "payload-id-mismatch"), omitted)          # the opencode pane (also pane "1")
+
+    def test_opencode_v2_conversations_are_exported_and_imported_below_session(self):
+        self.install_conversations(self.host)
+        self.script(self.host["base"] / "bin" / "opencode", FAKE_OPENCODE_V2)
+        service = Path(self.host["env"]["HEARTING_FAKE_OC_DIR"]) / "service"
+        for running, private in (("http://127.0.0.1:4096\n", ""), ("stopped\n", "--standalone ")):
+            service.write_text(running)
+            snap = self.snapshot()
+            self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})
+            self.assertIn(f"EXPORT session export {private}{OPENCODE_ID}", self.sentinel.read_text().splitlines())
+        other = self.make_host("b")
+        self.script(other["base"] / "bin" / "opencode", FAKE_OPENCODE_V2)
+        (Path(other["env"]["HEARTING_FAKE_OC_DIR"]) / "service").write_text("stopped\n")
+        self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(other["base"] / "r"), "--apply",
+                 "--enable-native-resume", "--source-fenced", expect=0)
+        imported = [line for line in self.sentinel.read_text().splitlines() if line.startswith("IMPORT")]
+        self.assertEqual(len(imported), 1)
+        self.assertIn(f"IMPORT session import --standalone --directory {self.cwd} ", imported[0])
 
     def restored_payload(self, snap, native_id=CLAUDE_ID):
         """The conversation as another host reads it: the dry run calls it ready and `--apply` stages these bytes."""
