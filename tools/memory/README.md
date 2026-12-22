@@ -147,7 +147,7 @@ in the meantime becomes a conflict and is hidden until `mem conflicts` and `mem 
 **Overlaps.** A path name writes `/`, `.` and `_` all as `-`, so `work/notes` and `work_notes` have the same name. When a
 name fits folders of different projects, the list shows it as an overlap with those folders and `--apply` leaves it
 alone. Run `mem recall` in the unlabelled folder to see whose records they are; if they belong here, add `--from <name>`.
-The name moves as a whole.
+The name moves as a whole. A folder that was deleted or is not on this device does not show up as an overlap.
 
 **To go back,** run the printed `mem reattribute --undo …`, `mem sync` on every device, and delete the label. If the
 command was cut off, the `[rekey]` line of each finished move has its number (`migration=`). Memories written while the

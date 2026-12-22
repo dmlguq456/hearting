@@ -1763,11 +1763,15 @@ def _validate_repository_apply_group(con, migration_id):
 
 
 def _validate_repository_undo_group(con, apply_group):
+    """The undo of a move, or None while part of the move is not undone.
+
+    Devices that undo before they exchange each reverse the twin moves they
+    had heard of; together those count as one undo.
+    """
     objects = _repository_rekey_objects(con, apply_group["migration_id"], "undo")
     if not objects:
         return None
     batches = {}
-    backup_sha256 = None
     for obj in objects:
         metadata, payload = obj["metadata"], obj["payload"]
         index = metadata["batch_index"]
@@ -1775,14 +1779,10 @@ def _validate_repository_undo_group(con, apply_group):
                 or metadata["old"] != apply_group["old"]
                 or metadata["current"] != apply_group["current"]
                 or metadata["evidence"] != apply_group["evidence"]
-                or index in batches or obj["result"] not in ("local", "folded")):
+                or obj["result"] not in ("local", "folded")):
             return None
-        if backup_sha256 is None:
-            backup_sha256 = metadata["backup_sha256"]
-        elif metadata["backup_sha256"] != backup_sha256:
-            return None
-        target = apply_group["batches"][index]
-        if (metadata["apply_op_ids"] != target["op_ids"]
+        target, undone = apply_group["batches"][index], metadata["apply_op_ids"]
+        if (not set(undone) <= set(target["op_ids"])
                 or payload.get("kind") != "rekey" or payload.get("schema_minor") != 1
                 or protocol_v2.serving_project(payload) != apply_group["old"]
                 or payload.get("project_key") != apply_group["project_key"]):
@@ -1793,16 +1793,19 @@ def _validate_repository_undo_group(con, apply_group):
             return None
         for mutation in mutations:
             rid = mutation["record_id"]
-            if (_repository_frontier_heads(payload, rid) != target["op_ids"]
+            if (_repository_frontier_heads(payload, rid) != undone
                     or mutation.get("post_state") != target["prior_states"][rid]):
                 return None
-        batches[index] = {**obj, "record_ids": mutation_ids}
-    if set(batches) != set(range(len(apply_group["batches"]))):
+        batch = batches.setdefault(index, {"op_ids": [], "undone": set(), "record_ids": mutation_ids})
+        batch["op_ids"].append(obj["op_id"])
+        batch["undone"].update(undone)
+    if any(index not in batches or batches[index]["undone"] != set(target["op_ids"])
+           for index, target in enumerate(apply_group["batches"])):
         return None
     ordered = [batches[index] for index in range(len(batches))]
-    return {"batches": ordered, "operation_ids": [item["op_id"] for item in ordered],
+    return {"batches": ordered, "operation_ids": [op_id for item in ordered for op_id in item["op_ids"]],
             "record_ids": list(apply_group["record_ids"]),
-            "backup_sha256": backup_sha256}
+            "backup_sha256": objects[0]["metadata"]["backup_sha256"]}
 
 
 def _repository_operation_is_ancestor(con, ancestor, descendant):
@@ -1828,8 +1831,8 @@ def _repository_reapply_descends_undo(con, undo_group, apply_group):
                 return False
             batch, _mutation = target
             heads = _repository_frontier_heads(batch["payload"], rid) or []
-            if not any(_repository_operation_is_ancestor(con, undo_batch["op_id"], head)
-                       for head in heads):
+            if not any(_repository_operation_is_ancestor(con, op_id, head)
+                       for op_id in undo_batch["op_ids"] for head in heads):
                 return False
     return True
 
