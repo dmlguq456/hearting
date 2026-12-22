@@ -571,6 +571,11 @@ class ProjectMemoryReadTest(_TmpStoreCase):
             con = sqlite3.connect(str(self.store / "memory.db"))
             con.execute("DELETE FROM records WHERE id='shared'"); con.commit(); con.close()
             self.assertEqual(session_work.recent_memory("/home/demo/repo", 2)[0][0]["id"], "chosen")
+        # A record whose text is not UTF-8 costs only its own letters.
+        con = sqlite3.connect(str(self.store / "memory.db"))
+        con.execute("UPDATE records SET body=CAST(x'6162ff6364' AS TEXT) WHERE id='tidied'"); con.commit(); con.close()
+        memcol._newest_cache.clear()
+        self.assertEqual([(row["id"], row["snippet"]) for row in session_work.recent_memory("/home/demo/repo", 5)[0]][1], ("tidied", "ab\ufffdcd"))
         # A store that cannot be read leaves the journal's rows.
         (self.store / "memory.db").write_bytes(b"not a database")
         memcol._newest_cache.clear()

@@ -445,6 +445,13 @@ def service_script(relative_script: str | Path, service_current: str | Path | No
 
 
 def _proc_start_identity(pid: int):
+    if sys.platform == "darwin":
+        import process_row
+        try:
+            found = process_row.observed(int(pid))[1]
+        except (ValueError, TypeError):
+            return None
+        return None if found is None or found["state"] == "Z" else found["start"]
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(")") + 2:].split()
@@ -1098,14 +1105,7 @@ def _safe_id(value: str) -> str:
 
 
 def _proc_start_for_store(pid: int):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-        fields = raw[raw.rfind(")") + 2:].split()
-        if not fields or fields[0] in {"Z", "X"}:
-            return None
-        return fields[19]
-    except (OSError, ValueError, TypeError, IndexError):
-        return None
+    return _proc_start_identity(pid)
 
 
 def _pending_name_writer_gone(name: str) -> bool:
@@ -1989,9 +1989,9 @@ def _retained_submission_current(message, members):
                 != (recipient.get("harness"), recipient.get("session_id"))
                 or record.get("claim_owner") != owner):
             return False
-        deadline = record.get("claim_deadline_ns")
         if (record.get("state") in {"claimed", "sent-ambiguous"}
-                and type(deadline) is int and deadline <= time.monotonic_ns()):
+                and type(record.get("claim_deadline_ns")) is int
+                and not pending.claim_is_live(record)):
             try:
                 pending.renew_unsubmitted_claim(root, storage, delivery_id,
                     claim_owner=owner, target_session=recipient["session_id"],

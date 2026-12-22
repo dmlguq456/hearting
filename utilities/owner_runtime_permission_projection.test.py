@@ -169,7 +169,8 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
             "CODEX_HOME": str(self.codex_home),
             "OPENCODE_RUNTIME_VERSION": "1.19.0",
             "OPENCODE_CONFIG_CONTENT": json.dumps({"permission": {"bash": "allow", "edit": "allow"}}),
-            "PYTHONDONTWRITEBYTECODE": "1",
+            # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+            "PYTHONPYCACHEPREFIX": sys.pycache_prefix or "",
         }
         return env
 

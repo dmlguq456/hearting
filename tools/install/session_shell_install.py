@@ -122,18 +122,61 @@ def _profile(enabled, *, dry_run=False):
     return {"path": str(path), "changed": after != data}
 
 
-def prepare_assets(*, dry_run=False):
-    node, npm = shutil.which("node"), shutil.which("npm")
-    if not node or not npm:
-        raise ValueError("session shell runtime unavailable; native launchers remain in use")
+class RuntimeUnavailable(ValueError):
+    """Node or npm is missing, so the panel cannot be prepared on this host yet."""
+
+
+def _entry():
     spec = importlib.util.spec_from_file_location("hearting_shell_entry", _source() / "entry.py")
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-    target = module.asset_root(node)
+    return module
+
+
+def _runtime(module):
+    """``(node, npm, env)`` for the asset build; ``env`` is None when PATH already has that Node."""
+    node = module.find_node()
+    if not node or node == shutil.which("node"):
+        return node, shutil.which("npm"), None
+    # The installer's copy: npm is its neighbour and finds its own node through PATH.
+    directory = os.path.dirname(node)
+    path = os.pathsep.join(p for p in (directory, os.environ.get("PATH")) if p)
+    return node, shutil.which("npm", path=path), dict(os.environ, PATH=path)
+
+
+def _ready(target):
     try:
-        if json.loads((target / "ready.json").read_text()) == {"key": target.name}:
-            return target
+        return json.loads((target / "ready.json").read_text()) == {"key": target.name}
     except (OSError, ValueError):
-        pass
+        return False
+
+
+def panel_gap():
+    """Why an enabled panel would not open in a new window: None, ``node``, ``npm`` or ``not_ready``."""
+    if not _client().policy()[0]:
+        return None
+    module = _entry()
+    node, npm, _env = _runtime(module)
+    if not node:
+        return "node"
+    try:
+        ready = _ready(module.asset_root(node))
+    except (OSError, subprocess.SubprocessError):
+        ready = False
+    if ready and any((_bin() / harness).is_file() for harness in HARNESSES):
+        return None
+    if module._below_minimum(node):
+        return "node"
+    return "not_ready" if npm else "npm"
+
+
+def prepare_assets(*, dry_run=False, timeout=None):
+    module = _entry()
+    node, npm, env = _runtime(module)
+    if not node or not npm:
+        raise RuntimeUnavailable("session shell runtime unavailable; native launchers remain in use")
+    target = module.asset_root(node)
+    if _ready(target):
+        return target
     if dry_run:
         return target
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -143,8 +186,8 @@ def prepare_assets(*, dry_run=False):
         stage = Path(directory)
         for name in ("package.json", "package-lock.json"):
             shutil.copyfile(_source() / name, stage / name)
-        result = subprocess.run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=stage,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        result = subprocess.run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=stage, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
         if result.returncode:
             raise ValueError("session shell asset build failed; native launchers remain in use")
         subprocess.run([node, "-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
@@ -157,7 +200,7 @@ def prepare_assets(*, dry_run=False):
     return target
 
 
-def ensure(*, dry_run=False, enabled=None, default_enabled=False):
+def ensure(*, dry_run=False, enabled=None, default_enabled=False, timeout=None):
     client = _client()
     # Presence is a user choice, even if invalid or unreadable. Seed only the
     # exact absent leaf observed before preparing assets and launchers.
@@ -176,7 +219,14 @@ def ensure(*, dry_run=False, enabled=None, default_enabled=False):
     if not planned:
         raise ValueError("no native interactive CLI found")
     profile = _profile(True, dry_run=True)
-    assets = prepare_assets(dry_run=dry_run)
+    try:
+        assets = prepare_assets(dry_run=dry_run, timeout=timeout)
+    except RuntimeUnavailable:
+        # The new-install default still stands: status says why the panel is off,
+        # and the next install or update prepares it once Node is there.
+        if seed_default and not dry_run:
+            _write(client.policy_path(), b'{"enabled":true}\n', expected=policy_before)
+        raise
     if not dry_run:
         for launcher, data, before in planned:
             if before.kind != "file" or launcher.read_bytes() != data:

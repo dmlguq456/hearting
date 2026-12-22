@@ -46,6 +46,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -416,10 +417,13 @@ def _main_runtime_state(row: _Row) -> str:
         return "unknown"
     current_namespace = ""
     try:
-        from dispatch_contract import process_namespace_identity
+        from dispatch_contract import process_identity_disposition, process_namespace_identity
         current_namespace = process_namespace_identity()
         if not current_namespace or current_namespace != namespace:
             return "unknown"
+        if sys.platform == "darwin":
+            state = process_identity_disposition(int(pid), start)
+            return "unknown" if state == "unresolved" else state
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(")") + 2:].split()
         if len(fields) <= 19:

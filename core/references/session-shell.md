@@ -105,9 +105,24 @@ they change nothing on screen, so after their two quiet seconds the reading alon
 them (11-16: a window kept messages for hours after an Esc). Keys that may have typed, or
 brought a past prompt or a suggestion back (Up, Down, Right, End), and the native has not
 painted after (an unechoed CSI u key) wait for its next paint or
-submitted turn; a focus report is no key and restarts no quiet time. OpenCode's keys always
-wait for the next submitted turn: its focus can leave the composer while the composer still
-reads empty (a dialog such as `/models` over the transcript, its terminal pane). For
+submitted turn; a focus report is no key and restarts no quiet time.
+
+What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`
+and Esc, or a draft and Ctrl-C, left an empty box "maybe a draft" until the window's next prompt,
+and a retire and four messages waited for it). The box is found first, from its first row to its
+closing rule, footer or border, in all three harnesses alike. Anything that shows in it besides the
+native's own placeholder is a draft, whatever the caret and the keys say; a box with an end missing
+is not read. Only a box where nothing shows is then told from a draft of blanks: by the native's own
+faint placeholder, which only an empty box has, or by the caret on the first cell of a one-row box,
+since it stands after everything typed. So the clearing key need not be known. A caret that was
+moved back (Left, Home, Up, a click) may stand before blanks; the host keeps only that from the keys
+(`composer-keys.cjs`), and such a box, or one after a key of unknown effect, stays unproven. An Enter
+on blanks alone and Ctrl-J submit nothing in any of the three, so neither ends that doubt. A draft
+Claude's Ctrl-S put away holds the window as long as Claude says so over the box: only the person's
+own Enter gives it back, not a background task's turn. (OpenCode keeps its stashed prompts in a file
+that outlives the window.) OpenCode's focus can leave the composer while the composer still reads
+empty (a dialog such as `/models` over the transcript, its terminal pane): there every key and click
+since the last submitted turn needs the caret in the composer. For
 delivery a Claude session record that says `shell` (the turn ended while a background shell
 it started still runs) is at rest as `idle` is; tidy and Fleet read that record as before.
 A start or selection (a resume picker's Enter, `/clear`,
@@ -115,7 +130,7 @@ OpenCode's plugin reload), or OpenCode's return to its home route (`/new`: its d
 counts the bytes up to the last Enter as submitted, as delivery readiness does; keys after
 that Enter are settled as above. A window with no selected session (OpenCode on its home
 route) reads its own composer only to take its first input (the host asks nothing else about
-input there), so a click or keys after that Enter keep it waiting for the next submitted turn;
+input there), by the same caret after a click or keys;
 OpenCode's plugin reload (deselect, then select of the
 same session, no keys between) keeps an open popup. The owner starts the successor from the same installed path. The old host stops
 reading, withdraws its binding and writes a private seed: the native screen
@@ -1673,11 +1688,12 @@ person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데", the
 is none. Unfolded, one row each, newest first, sent and received alike: `⇄` a discussion, else the request's own mark; the number, the title,
 how it ended (`concluded`, `replied`, `answered`, `rejected`, `cancelled`; a discussion that ended with no conclusion says so by its word,
 `deadline`, `cancelled`, `done`) and when (the time today, else the day); a discussion's conclusion on a second row. Opened, each reads as it
-did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are. It is
+did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are; once
+the requests tab has no other row that opens the popup, `MESSAGES` stands there alone with `Past` after it, and a press opens it. It is
 the popup's one reading (`popup`, `kind: past`), made only as the person gets there: how many when the popup opens (again when the panel's
 `requests_past` mark says that changed), the rows once unfolded, thirty at a time (`+N more ▸`), one's deliveries and body once it is opened;
-`⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. Then the peer
-delivery reading `r`. On every list screen PgDn reads a chosen line longer than the
+`⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. `r` there reads the
+deliveries' own records under the list (12-22: only then, as every message says its delivery in a word). On every list screen PgDn reads a chosen line longer than the
 screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (12-22: the same list over the saved records, MEM above). The bottom line lists the sections with
 something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to

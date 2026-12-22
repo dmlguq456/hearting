@@ -128,8 +128,10 @@ record pointer; keep requested output.
 
 Memory candidates in a main prompt (headline and ID): ignore unrelated ones;
 read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact or handoff,
-and after a large task.
+Run the `session-tidy` Skill when context is filling, before compact, and after
+a large task. Asked for a handoff (「인계」) with no receiver, run
+`hearting run session_tidy handoff` once; never ask about closing the old
+window.
 
 ## Where to look
 

@@ -573,11 +573,11 @@ PINNED_TABS = (2546, 20, 15)
 PINNED_FOLDS = (20, 7)   # (sizes, the most MESSAGES rows folded at one: the request box takes its two-row form beside them)
 # Pin the centered settings popup separately from the old in-panel editor.
 PINNED_SETTINGS_DIGESTS = {
-    (36, 30, 2): "519c0fedca6ebb82c76492a65772e16dde6b62f3053568a375aa57ee650c0270",
+    (36, 30, 2): "e0796eac7a01b99cf3cc24a3648420761b9f1692bd77767ee95d804b54c5ae60",
     (36, 12, 0): "ae9d26f65fb19b8f5937cbc98d8fcc7878c860ebe51509f0ca29b2c0f8c61355",
-    (69, 30, 2): "97a75c31701f55c38c7bafeedafeba9005eab599a82e287d246a8b9c519ed636",
+    (69, 30, 2): "e8a1c0e1099fdd7b2f79da00cf83d825ba57b904acb5a61959aab5624ffae4aa",
     (69, 12, 0): "ef4af0b978f4f4377337aa33ee2b57cb382baf9cdc1a6118f9801b0fd9290403",
-    (100, 30, 2): "6972296f89e855a8e3df8e5a6265e139f337c9ddca0f2c3ea3ee355b4df57bcd",
+    (100, 30, 2): "2a9bdf47a4b388fae5d41c2ee41737462df62d11dc847a0a86f4ba383a212050",
     (100, 12, 0): "8567e41387326e42c5c7bc731b3cfe03e3af4acdba5a4451b53693a5b9b400d9"}
 
 

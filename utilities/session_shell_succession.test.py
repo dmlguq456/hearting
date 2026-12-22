@@ -57,7 +57,7 @@ def composer():
     if codex_model:
         row=os.get_terminal_size(0).lines-3
         return f'\x1b[{row};1H› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  {sid} · Context 19% used · {codex_model}\r\n  ? for shortcuts'
-    if harness=='codex':return '\x1b[2m›\x1b[0m \r\n\r\n'
+    if harness=='codex':return '› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n'
     if harness=='opencode':return '┃\r\n┃  \r\n┃\r\n'
     return '❯ \r\n'+'─'*18+'\r\n'
 def fill():
