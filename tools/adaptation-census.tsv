@@ -332,6 +332,7 @@ utility-deferred	extract_web_figures.py
 utility-deferred	fleet_cutover_gate.py
 utility-deferred	foreground_terminal.py
 utility-deferred	frame_interview.py
+utility-deferred	framed_start_fixture.py
 utility-deferred	harness-capacity.py
 utility-deferred	harness_capabilities.py
 utility-deferred	harness_capabilities.test.py
