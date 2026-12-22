@@ -1327,6 +1327,32 @@ class DocumentReviewBatchFixture(RevisionBatchFixture):
         self.revise_plan("correct the plan after a review leg was lost")
         self.assert_both_legs_open_on_the_new_plan(gap, sibling, before_rows)
 
+    def _case_test_both_plan_reviews_passed_then_unrevised_plan_change_names_revise(self):
+        _result, first = self.doc_start()
+        self.assertEqual(first["newly_started"], 2, first)
+        self.settle(first)
+        _result, replay = self.doc_start()
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        (self.output / "plan.md").write_text("plan edited after both PASS, no revise\n")
+        before_rows = self.jobs.read_text().splitlines()
+        before_trace = self.trace.read_text().splitlines()
+        for _again in range(2):
+            result, receipt = self.doc_start(expected=65)
+            text = result.stdout + result.stderr
+            self.assertIn("completion-marker-integrity-broken", text)
+            self.assertIn("review-input-content-changed", text)
+            self.assertIn("--node plan ", text)
+            self.assertNotIn("partial-failure", text)
+            self.assertEqual(receipt.get("state"), "blocked", receipt)
+            self.assertEqual(self.jobs.read_text().splitlines(), before_rows)
+            self.assertEqual(self.trace.read_text().splitlines(), before_trace)
+            self.assertEqual(self._partial_seals(), [])
+        self.revise_plan("correct the plan after both reviews passed")
+        _result, receipt = self.doc_start()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertTrue({leg["attempt_id"] for leg in first["legs"]}.isdisjoint(
+            {leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+
     def _case_test_a_plan_revision_while_a_gap_waits_opens_both_legs_on_the_new_plan(self):
         gap, sibling = self.doc_gap_waiting()
         (self.output / "plan.md").write_text("owner correction of the plan while a review leg is lost\n")
