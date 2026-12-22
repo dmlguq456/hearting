@@ -101,6 +101,7 @@ definitions:
 - 🟡 item fields: missing content or reinforcement suggestion
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
+Unless told `Final verdict:`, add the heading `## Verdict: PASS` or `## Verdict: FAIL` (any 🔴).
 
 ### Style and Constraints
 

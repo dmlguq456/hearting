@@ -122,6 +122,16 @@ def terminal_conflict_pending(metadata: Mapping[str, str]) -> bool:
     return any(not _conflict_reviewed(entry) for entry in terminal_conflicts(metadata).values())
 
 
+def own_fail_pending(metadata: Mapping[str, str]) -> bool:
+    """A conflict whose only open side is the review attempt's own later FAIL.
+
+    The gate stays held, but the reviewer did reach a verdict: the round is not still settling,
+    so a new review of the node can start and decide.
+    """
+    pending = [entry for entry in terminal_conflicts(metadata).values() if not _conflict_reviewed(entry)]
+    return bool(pending) and all(entry.get("note") == REVIEW_BLOCKING_NOTE for entry in pending)
+
+
 def deferred_completion(metadata: Mapping[str, str]) -> str:
     """Whether this row was closed by the completion budget's own deferral.
 
@@ -172,6 +182,11 @@ def readable_result(metadata: Mapping[str, str]) -> str:
     if note == "dead-worker-blocked" and failure_class == "blocked":
         return "BLOCKED"
     return ""
+
+
+def withdrawn_review_pass(metadata: Mapping[str, str]) -> bool:
+    """A review attempt that published a PASS and then ended FAIL: its marker no longer stands."""
+    return metadata.get("note") == REVIEW_BLOCKING_NOTE and metadata.get("prior_terminal_note") == "completed-marker"
 
 
 def finished_verdict(status: str, metadata: Mapping[str, str]) -> bool:

@@ -31,6 +31,7 @@ from dispatch_attempt_policy import (
     SUCCESS_NOTES,
     deferred_completion,
     readable_result,
+    own_fail_pending,
     terminal_conflict_pending,
 )
 
@@ -612,7 +613,8 @@ def classify_round_row(status, metadata, *, worker_type):
     """
     if status in OPEN_STATES:
         return "live"
-    if deferred_completion(metadata) == "pending" or terminal_conflict_pending(metadata):
+    if deferred_completion(metadata) == "pending" or (
+            terminal_conflict_pending(metadata) and not own_fail_pending(metadata)):
         return "unsettled"
     note = metadata.get("note", "")
     if status == "done" and (
