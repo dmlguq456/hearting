@@ -121,6 +121,7 @@ from dispatch_contract import (  # noqa: E402
     validate_attempt_metadata,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
+import notice_text  # noqa: E402
 import dispatch_subsession_advance as subsession_advance  # noqa: E402
 from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
@@ -1665,6 +1666,20 @@ RUNTIME_V1_FOLLOWUP_PREFIXES = {
            "do not reproduce it for the person."),
     False: "Owner finished; no harvest. Close per §0.5.",
 }
+_RUNTIME_V1_FOLLOWUP_KEYS = {True: "notice.followup.finished_summary", False: "notice.followup.finished"}
+
+
+def runtime_v1_followup_prefix(has_summary: bool, lang: str | None = None) -> str:
+    """The current first line of a finished runtime-v1 owner, in ``lang`` (default: declared)."""
+    return notice_text.text(_RUNTIME_V1_FOLLOWUP_KEYS[has_summary],
+                            RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary], lang)
+
+
+def runtime_v1_followup_forms(has_summary: bool) -> tuple[str, ...]:
+    return notice_text.forms(_RUNTIME_V1_FOLLOWUP_KEYS[has_summary],
+                             RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary])
+
+
 # The first line v4.32.4 shipped (frozen; receipt recovery only).
 SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES = {
     True: ("Original request/format apply. Review the result and continue approved work or its existing "
@@ -1750,14 +1765,23 @@ def completion_match_followups(receipt: dict, *, jobs: str, current: str | None 
     """Keep the current send body first and render the other match variants."""
     if current is None:
         current = completion_followup_text(receipt, jobs=jobs)
-    return (current, *(completion_followup_text(receipt, jobs=jobs, **options)
-                       for options in COMPLETION_MATCH_VARIANTS[1:]))
+    rendered = (current, *(completion_followup_text(receipt, jobs=jobs, **options)
+                           for options in COMPLETION_MATCH_VARIANTS[1:]))
+    # A sent body may have been worded in another language than this reader's: only the
+    # follow-up's first line differs, so swap it instead of reading the registry again.
+    swapped = []
+    for has_summary in RUNTIME_V1_FOLLOWUP_PREFIXES:
+        forms = runtime_v1_followup_forms(has_summary)
+        swapped.extend(text.replace(sent, other, 1) for text in rendered
+                       for sent in forms if sent in text for other in forms if other != sent)
+    return (*rendered, *(text for text in dict.fromkeys(swapped) if text not in rendered))
 
 
 def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
-                             ignore_answer: bool = False, legacy_refusal_tail: bool = False) -> str:
+                             ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                             lang: str | None = None) -> str:
     if not include_provider_failure:
-        return _completion_work_followup(receipt, jobs=jobs, legacy=True)  # exact shipped body for replay matching
+        return _completion_work_followup(receipt, jobs=jobs, legacy=True, lang=lang)  # exact shipped body for replay matching
     lines = []
     refused = False
     suppress_blocker_lines = _receipt_has_blocked_owner(jobs, receipt.get("children"))
@@ -1772,11 +1796,11 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
     lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
-                                           legacy_refusal_tail=legacy_refusal_tail))
+                                           legacy_refusal_tail=legacy_refusal_tail, lang=lang))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False, refused: bool = False, legacy_refusal_tail: bool = False) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False, refused: bool = False, legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1850,7 +1874,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                      if work_commands.get(child["attempt_id"]) not in blocked_notes]
         return "\n".join(blocked_notes.values()) + ("\n" + _completion_work_followup(
             {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
-            legacy_refusal_tail=legacy_refusal_tail) if remaining else "")
+            legacy_refusal_tail=legacy_refusal_tail, lang=lang) if remaining else "")
     gap_starts = _group_gap_starts(receipt, jobs)
     commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],
@@ -1868,7 +1892,7 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
             if followup.get("unrequested"):
                 names = ", ".join(followup["unrequested"])
                 notes.append(f"Results not applied to tracked files and not marked for replacement by the request: {names}.")
-        return (RUNTIME_V1_FOLLOWUP_PREFIXES[bool(summaries)]
+        return (runtime_v1_followup_prefix(bool(summaries), lang)
                 + "".join("\n" + summary for summary in summaries)
                 + "".join("\n" + note for note in kept_notes)
                 + ("".join("\n" + note for note in notes)

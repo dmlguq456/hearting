@@ -601,7 +601,12 @@ class TitleConsistencyTest(_ConfigHomeMixin, unittest.TestCase):
                      "Hearting supervision needs attention. This is not workflow completion. reason=join-deadline owner=att-example.",
                      "/quit", "<system-reminder>Hook output</system-reminder>",
                      "<hook-output>English output</hook-output>",
-                     "Peer task\n(peer-from: codex [ab] peer ; ref=12345678)")
+                     "Peer task\n(peer-from: codex [ab] peer ; ref=12345678)",
+                     *(entry["ko"] for key, entry in json.loads(
+                         (producer.parents[1] / "tools/i18n/messages.json").read_text(encoding="utf-8")
+                     )["messages"].items() if key in {
+                         "notice.header.notice", "notice.header.gate", "notice.header.completion",
+                         "notice.header.supervision_attention"}))
         for harness in ("claude", "codex", "opencode"):
             for text in automated:
                 with self.subTest(harness=harness, text=text):

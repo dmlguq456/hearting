@@ -2851,6 +2851,26 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0][1:], ("claude", "new-sid"))
 
+    def test_retire_result_is_worded_in_the_language_and_names_a_nameless_window_by_pane(self):
+        for language, expected in (
+                ("en", "[retire] w1:pOld normal-exit handover=1 — the retire you booked has completed; "
+                       "continue with the successor seat."),
+                ("ko", "[retire] w1:pOld normal-exit handover=1 — 예약하신 은퇴가 끝났습니다. 후임 자리에서 이어서 진행하세요.")):
+            with self.subTest(language), tempfile.TemporaryDirectory() as root, \
+                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": root, "FLEET_NOW_LANG": language}):
+                store, duty = self.booking(predecessor="opencode", successor="claude")
+                ident = {**duty["intent"]["identity"], "name": "-"}
+                with contextlib.ExitStack() as stack:
+                    for patcher in self._cleanup_mocks():
+                        stack.enter_context(patcher)
+                    peer_steward._finish_retire_cleanup(store, duty, ident, ident["foreground"])
+                rows = self._retire_pending_rows(duty["id"])
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["text"].splitlines()[0], expected)
+                # The next language books the same duty id; its result would otherwise reuse this row.
+                (peer_steward.peer_message._pending_dir() / (rows[0]["ref"] + ".json")).unlink()
+                store._record_path(duty["id"]).unlink()
+
     def test_booked_retire_result_announced_once_when_completion_reprocessed(self):
         store, duty = self.booking(predecessor="opencode", successor="claude")
         foreground = duty["intent"]["identity"]["foreground"]

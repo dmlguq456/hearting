@@ -32,6 +32,7 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
+import notice_text  # noqa: E402
 from dispatch_recipient_receipt import IDENTITY_KEY  # noqa: E402
 
 SWEEP_LEASE_SECONDS = 30.0
@@ -1235,7 +1236,7 @@ def _replace_runtime_v1_followups(text: str, roots: list[Path], records: list[di
     """Swap each record's exact current follow-up prefix for a frozen shipped one."""
     from dispatch_completion_join import RUNTIME_V1_FOLLOWUP_PREFIXES
     for root, record in zip(roots, records):
-        follow = _followup(root, record, include_provider_failure=False)
+        follow = _followup(root, record, include_provider_failure=False, lang="en")
         for has_summary, prefix in RUNTIME_V1_FOLLOWUP_PREFIXES.items():
             if has_summary in frozen and follow.startswith(prefix):
                 text = text.replace(follow, frozen[has_summary] + follow[len(prefix):], 1)
@@ -1274,7 +1275,7 @@ def _legacy_opencode_completion_body(text: str, roots: list[Path], records: list
 
 
 def _followup(root: Path, record: dict, *, include_provider_failure: bool = True, ignore_answer: bool = False,
-              legacy_refusal_tail: bool = False) -> str:
+              legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     """The exact next handle for one completion record (the queue carrier's text); never raises."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if receipt.get("kind") in {"supervision", "notice"} or not isinstance(receipt.get("children"), list):
@@ -1285,7 +1286,8 @@ def _followup(root: Path, record: dict, *, include_provider_failure: bool = True
         if jobs is None:
             return ""
         return completion_followup_text(receipt, jobs=str(jobs), include_provider_failure=include_provider_failure,
-                                        ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail)
+                                        ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail,
+                                        lang=lang)
     except Exception:  # noqa: BLE001 -- the bounded receipt line still reaches the parent
         return ""
 
@@ -1500,7 +1502,15 @@ ROUTINE_NAMES_SHOWN = 3
 _ATTENTION_CHECKPOINT_KEY_RE = re.compile(r"^experiment:[^:]+:attention-checkpoint:")
 
 
-def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
+def delivery_header_forms() -> tuple[str, ...]:
+    """Every language's block header and overflow pointer, for a reader of sent text."""
+    return tuple(form for key, english in (
+        ("notice.header.gate", GATE_DELIVERY_HEADER), ("notice.header.notice", NOTICE_DELIVERY_HEADER),
+        ("notice.header.completion", COMPLETION_DELIVERY_HEADER), ("notice.header.overflow", OVERFLOW_HEADER))
+        for form in notice_text.forms(key, english))
+
+
+def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = None) -> dict:
     """Where each notice goes in a delivery: `(0, …)` needs attention and is shown first,
     `(1, …)` keeps its own line, `(2, position)` is folded into the one routine line.
 
@@ -1595,28 +1605,42 @@ def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
             if name not in names:
                 names.append(name)
         checkpoints -= ended  # a run that also ended is counted once, as ended
+        lang = lang or notice_text.language()
+
+        def words(key, english, **fields):
+            return notice_text.text(key, english, lang, **fields)
+
         counts = []
         if ended:
-            counts.append(f"{len(ended)} ended normally")
+            counts.append(words("notice.routine.ended", "{count} ended normally", count=len(ended)))
         if checkpoints:
-            counts.append(f"{len(checkpoints)} still running normally")
+            counts.append(words("notice.routine.running", "{count} still running normally",
+                                count=len(checkpoints)))
         shown = ", ".join(names[:ROUTINE_NAMES_SHOWN])
         more = len(names) - ROUTINE_NAMES_SHOWN
-        line = (f"Routine, nothing to do ({len(runs)} run{'s' if len(runs) != 1 else ''}): "
-                + ", ".join(counts)
-                + (f" ({len(quiet)} short or without metrics)" if quiet else "")
-                + f" -- {shown}" + (f" and {more} more" if more > 0 else ""))
+        line = words(
+            "notice.routine.line", "Routine, nothing to do ({runs}): {counts}{quiet} -- {shown}{more}",
+            runs=(words("notice.routine.run", "{count} run", count=1) if len(runs) == 1
+                  else words("notice.routine.runs", "{count} runs", count=len(runs))),
+            counts=", ".join(counts),
+            quiet=(words("notice.routine.quiet", " ({count} short or without metrics)", count=len(quiet))
+                   if quiet else ""),
+            shown=shown,
+            more=words("notice.routine.more", " and {count} more", count=more) if more > 0 else "")
     return {"places": places, "routine": folded, "routine_line": line, "attached": attached}
 
 
 def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
-                     ignore_answer: bool = False, legacy_refusal_tail: bool = False) -> str:
+                     ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                     lang: str | None = None) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
-    answered, completions are consumed, so they get separate instructions.
+    answered, completions are consumed, so they get separate instructions. Headings are in ``lang``
+    (default: the declared language); receipt lines are the same bytes in every language.
     """
 
+    lang = lang or notice_text.language()
     gate_lines: list[tuple[str, str]] = []
     notice_records: list[tuple[Path, dict]] = []
     lines: list[tuple[str, str]] = []
@@ -1655,15 +1679,16 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             text = bound_text(root, record)
             lines.append((str(record.get("delivery_id", "")), text))
             follow = _followup(root, record, include_provider_failure=include_provider_failure,
-                               ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail)
+                               ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail,
+                               lang=lang)
             if follow and follow not in followups:
                 followups.append(follow)
     blocks: list[str] = []
     if gate_lines:
-        blocks.append(GATE_DELIVERY_HEADER + "\n" + "\n".join(
+        blocks.append(notice_text.text("notice.header.gate", GATE_DELIVERY_HEADER, lang) + "\n" + "\n".join(
             f"- {line}" for _delivery_id, line in sorted(gate_lines)))
     if notice_records:
-        layout = _notice_layout(notice_records)
+        layout = _notice_layout(notice_records, lang)
         attention: list[tuple[tuple, str]] = []
         individual: list[tuple[tuple, str]] = []
         held = {id(record) for members in layout["attached"].values() for _root, record in members}
@@ -1679,10 +1704,11 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             (attention if place[0] == 0 else individual).append((place, text))
         notice_lines: list[str] = []
         if attention:
-            notice_lines.append(f"Needs attention ({len(attention)}), shown first:")
+            notice_lines.append(notice_text.text(
+                "notice.needs_attention", "Needs attention ({count}), shown first:", lang, count=len(attention)))
             notice_lines.extend(f"- {line}" for _key, line in sorted(attention))
             if individual or layout["routine"]:
-                notice_lines.append("Other notices:")
+                notice_lines.append(notice_text.text("notice.other", "Other notices:", lang))
         notice_lines.extend(f"- {line}" for _key, line in sorted(individual))
         if layout["routine"]:
             markers = []
@@ -1693,9 +1719,11 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             notice_lines.append("- " + layout["routine_line"]
                                 + "".join("\n" + marker for marker in markers))
         if notice_lines:
-            blocks.append(NOTICE_DELIVERY_HEADER + "\n" + "\n".join(notice_lines))
+            blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
+                          + "\n" + "\n".join(notice_lines))
     if lines:
-        blocks.append(COMPLETION_DELIVERY_HEADER + "\n" + "\n".join(
+        blocks.append(notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang)
+                      + "\n" + "\n".join(
             f"- {line}" for _delivery_id, line in sorted(lines))
                       + "".join("\n" + follow for follow in followups))
     return "\n\n".join(blocks)
@@ -1922,11 +1950,12 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
     if keep_last_lines > 0:
         markers.extend(line for line in lines[-keep_last_lines:] if line not in markers)
     tail = f"\n[... {len(text)} characters in all; full text: {path}]\n" + "\n".join(markers)
-    head_budget = max(0, max_size - measure(OVERFLOW_HEADER + "\n") - measure(tail))
+    header = notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
+    head_budget = max(0, max_size - measure(header + "\n") - measure(tail))
     head = text[:head_budget]
     while head and measure(head) > head_budget:
         head = head[:max(0, len(head) - max(1, (measure(head) - head_budget) // 3 + 1))]
-    return OVERFLOW_HEADER + "\n" + head + tail
+    return header + "\n" + head + tail
 
 
 def fit(batches, render, max_size: int, *, measure=len):
@@ -2372,11 +2401,13 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
             # Before failure kinds were rendered, the same immutable receipt was sent
             # with this exact body. Compare whole messages under the existing bindings.
             from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
-            prior_variants = tuple(delivery_context(batches, **options)
-                                   for options in COMPLETION_MATCH_VARIANTS[1:])
-            # prior_variants[0] is the no-provider-line legacy body the prior-delivery
-            # derivations below are built from; every variant is an exact match candidate.
-            if native_text not in prior_variants and native_text not in _opencode_prior_delivery_bodies(prior_variants[0], selected):
+            # Every variant in every language it may have been sent in is an exact match
+            # candidate. The prior-delivery derivations are built from the English
+            # no-provider-line legacy body: earlier releases sent English only.
+            exact = (delivery_context(batches, lang=language, **options)
+                     for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS)
+            if native_text not in exact and native_text not in _opencode_prior_delivery_bodies(
+                    delivery_context(batches, lang="en", **COMPLETION_MATCH_VARIANTS[1]), selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))

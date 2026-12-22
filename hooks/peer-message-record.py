@@ -397,14 +397,16 @@ def handle_stop(payload, out):
     if str(_UTILITIES_DIR) not in sys.path:
         sys.path.insert(0, str(_UTILITIES_DIR))
     from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS, hold_stop_sends
+    from notice_text import text as notice_words
+    header = notice_words("notice.header.stop", _STOP_HEADER)
     # An earlier block's records are ACKed only from the native transcript.
     settle_stop_records(payload)
     text, batches = tool_boundary_records(
-        session_id, _deadline(), max_chars=CLAUDE_CONTEXT_CHARS - len(_STOP_HEADER) - 2,
+        session_id, _deadline(), max_chars=CLAUDE_CONTEXT_CHARS - len(header) - 2,
         payload=payload)
     try:
         if text:
-            out.write(json.dumps({"decision": "block", "reason": _STOP_HEADER + "\n\n" + text},
+            out.write(json.dumps({"decision": "block", "reason": header + "\n\n" + text},
                                  ensure_ascii=False) + "\n")
             out.flush()
         else:

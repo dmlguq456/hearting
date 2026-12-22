@@ -1395,7 +1395,7 @@ def classified_receipt(
         if state == "success":
             # The shared runtime-v1 follow-up line (Codex and OpenCode carry the same one);
             # the close contract itself is the adapter bootstrap's (§0.5).
-            from dispatch_completion_join import RUNTIME_V1_FOLLOWUP_PREFIXES
+            from dispatch_completion_join import runtime_v1_followup_prefix
             summary = _sealed_summary(row, launch.attempt_id)
             head = kept = ""
             if row is not None and row.metadata.get("capability") == "unit":
@@ -1404,7 +1404,7 @@ def classified_receipt(
                     head, kept = unit_continue.notice_lines(str(launch.jobs), row.metadata, agent_home=home)
                 except Exception:  # noqa: BLE001 -- the extra lines never block a wake
                     head = kept = ""
-            instruction = (RUNTIME_V1_FOLLOWUP_PREFIXES[bool(summary)]
+            instruction = (runtime_v1_followup_prefix(bool(summary))
                            + ("\n" + (head + "\n" if head else "") + summary if summary else "")
                            + ("\n" + kept if kept else ""))
         elif state == "cancelled":
@@ -1932,14 +1932,16 @@ def gate_wake_message(launch: Launch, notices: list[str], *, human_gate: bool,
     answered, not harvested; the owner may still be waiting or may have paused
     at the gate."""
 
+    import notice_text
     if not human_gate:
-        return ((f"Hearting resource notice while owner attempt_id={launch.attempt_id} is still running; "
-                 "this is not the owner's completion, and its own completion will still wake this session. "
-                 if resource_notice else "") + " ".join(notices))
-    return (
-        "Hearting human gate awaiting your decision (SD-123/129). Runtime gate receipt "
-        f"schema=2 state=attention attempt_id={launch.attempt_id} armed={launch.armed} "
-        "owner=waiting-or-parked required_action=human-gate. "
+        return ((notice_text.text(
+            "notice.resource_while_running",
+            "Hearting resource notice while owner attempt_id={attempt_id} is still running; "
+            "this is not the owner's completion, and its own completion will still wake this session. ",
+            attempt_id=launch.attempt_id) if resource_notice else "") + " ".join(notices))
+    return (notice_text.text(
+        "notice.gate_wake",
+        "Hearting human gate awaiting your decision (SD-123/129). Runtime gate receipt {receipt} "
         "The owner is waiting on `workflow-supervisor.py await-release` or has paused at the "
         "gate; either way it is answered, not harvested, and a release continues the work. Read the artifact named below (an interview file or frame summary) and show "
         "the [방향 확인] card in your reply. The gate's questions are already on the Hearting "
@@ -1949,9 +1951,10 @@ def gate_wake_message(launch: Launch, notices: list[str], *, human_gate: bool,
         "`workflow-supervisor.py release --route <route file> --gate <name> --decision "
         "proceed|revise|stop [--answers <answers.json>]`. A release re-arms this "
         "hook for the owner's completion. Do not start or re-arm Background Bash, Monitor, "
-        "liveness, or dispatch-wait, and do not emit a periodic progress recap. "
-        + " ".join(notices)
-    )
+        "liveness, or dispatch-wait, and do not emit a periodic progress recap. ",
+        receipt=(f"schema=2 state=attention attempt_id={launch.attempt_id} armed={launch.armed} "
+                 "owner=waiting-or-parked required_action=human-gate."))
+        + " ".join(notices))
 
 
 def no_arm_notice(payload: object, *, reason: str | None = None) -> int:
