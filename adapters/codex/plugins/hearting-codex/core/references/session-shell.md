@@ -57,8 +57,9 @@ answer. A window started on v4.18.5–v4.18.8 runs a host whose `focused` stays
 false with the Fleet explorer open, so there a tidy or continue key can go in
 while the explorer is open; restarting the window brings a host that refuses
 it. A host without the `screen` answer gets no typed key, the same skip, card
-kept, as before. A refused tidy is not retried by a new wait: a manual one
-ends `skipped` with its card kept; an automatic one is judged again only while
+kept, as before. A manual tidy's `/compact` waits for an open shell screen to
+close inside its booking's expiry; its other refusals are not retried by a new
+wait and end `skipped` with its card kept. An automatic one is judged again only while
 its card request is still pending, and a refusal after the card was accepted
 ends `unverified`/`compact-pending` for that work span (the next idle is
 `not-rearmed`, the card stays). Keyboard bytes remain ordered behind the admitted paste and its
