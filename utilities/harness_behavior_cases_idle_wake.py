@@ -21,7 +21,9 @@ its next action with no typed prompt, and how long that took. The plain
 ``idle-wake-handed-route``
     Another session launched a solo route and hands it over while it runs
     (``peer-steward request --route``). The receiver took the request, rests again, and
-    the route's completion must wake it.
+    the route's completion must wake it. ``idle-wake-handed-from-<harness>`` is the same with a
+    launching session of that harness: its own completion carrier (the Codex sidecar, the
+    OpenCode runner duty) has to leave the completion to the receiver's.
 
 ``idle-wake-reinstall``
     Hearting is installed again from the same source while the session rests,
@@ -75,7 +77,7 @@ def _wake_source(text: str) -> str:
     """Which carrier put the receipt in front of the model (diagnostics only)."""
     if NATIVE_WAKE in text or "Stop hook feedback" in text:
         return "claude-async-rewake"
-    if "(peer-from:" in text or "Hearting runtime" in text:
+    if "(peer-from:" in text or "Hearting runtime" in text or "Hearting 런타임" in text:
         return "runtime-message-or-sweep"
     return "other"
 
@@ -214,6 +216,7 @@ class IdleWakeHandedRouteScenario(_IdleWake):
     summary = ("Another session hands over its running solo route; its completion wakes the "
                "resting receiver, and only once.")
     HANDED = "HB-HANDED-ROUTE"
+    LAUNCHER = None          # the launching session's harness; the receiver's own when None
 
     def register_args(self):
         return ("register", "whoami")
@@ -222,8 +225,8 @@ class IdleWakeHandedRouteScenario(_IdleWake):
         super().prepare(run)
         self.launcher = str(uuid.uuid4())
         conf = run.home.root / "hb_fx.json"
-        conf.write_text(json.dumps(dict(json.loads(conf.read_text(encoding="utf-8")), launcher=self.launcher)),
-                        encoding="utf-8")
+        conf.write_text(json.dumps(dict(json.loads(conf.read_text(encoding="utf-8")), launcher=self.launcher,
+                                        launcher_harness=self.LAUNCHER)), encoding="utf-8")
 
     def disturb(self, run):
         from harness_capabilities import session_env
@@ -235,7 +238,8 @@ class IdleWakeHandedRouteScenario(_IdleWake):
             return {"ok": False, "reason": launched}
         names = {name for variables in session_env().values() for name in variables}
         env = {key: value for key, value in run.home.env.items() if key not in names}
-        env.update({session_env()[run.harness][0]: self.launcher, "AGENT_DISPATCH_CALLER_HARNESS": run.harness})
+        launcher = self.LAUNCHER or run.harness
+        env.update({session_env()[launcher][0]: self.launcher, "AGENT_DISPATCH_CALLER_HARNESS": launcher})
         before = len(run.main_requests())
         sent = subprocess.run([sys.executable, str(_main_module(run).SOURCE / "utilities/peer-steward.py"), "request",
                                f"{run.harness}:{receiver}", self.HANDED, "--route", route],
@@ -258,6 +262,21 @@ class IdleWakeHandedRouteScenario(_IdleWake):
         run.evidence["completion_arrivals"] = sum(b > a for a, b in zip([0, *counts], counts))
         run.note(f"the completion reached the receiver in {run.evidence['completion_arrivals']} request(s)")
         return outcome if run.evidence["completion_arrivals"] == 1 or outcome != "pass" else "fail"
+
+
+class IdleWakeHandedFromClaudeScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "idle-wake-handed-from-claude", "claude"
+    summary = "As idle-wake-handed-route, launched and handed over by a Claude session."
+
+
+class IdleWakeHandedFromCodexScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "idle-wake-handed-from-codex", "codex"
+    summary = "As idle-wake-handed-route, launched and handed over by a Codex session."
+
+
+class IdleWakeHandedFromOpenCodeScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "idle-wake-handed-from-opencode", "opencode"
+    summary = "As idle-wake-handed-route, launched and handed over by an OpenCode session."
 
 
 class IdleWakeReinstallScenario(_IdleWake):
@@ -460,6 +479,7 @@ class IdleWakeBackgroundLaunchScenario(_IdleWake):
 
 
 SCENARIOS = [IdleWakeFrameScenario, IdleWakeFramePairScenario, IdleWakeChildAttentionScenario,
-             IdleWakeHandedRouteScenario, IdleWakeReinstallScenario, IdleWakeRestartScenario,
+             IdleWakeHandedRouteScenario, IdleWakeHandedFromClaudeScenario, IdleWakeHandedFromCodexScenario,
+             IdleWakeHandedFromOpenCodeScenario, IdleWakeReinstallScenario, IdleWakeRestartScenario,
              IdleWakeRestartContinueScenario, IdleWakeRestartPeerScenario,
              IdleWakeBackgroundLaunchScenario]

@@ -466,9 +466,7 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
     marker lives, so it is read too; a result the parent already took is not
     delivered a second time to its successor.
     """
-    cwd = row.metadata.get("parent_cwd")
-    if not isinstance(cwd, str) or not os.path.isabs(cwd):
-        return False
+    cwd = str(row.metadata.get("parent_cwd") or "")
     sessions = [recipient_sid]
     if storage_recipient and storage_recipient != recipient_sid:
         from dispatch_seat_handover import _registered_parent_harness
@@ -483,7 +481,7 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
         )
         for session_id in sessions:
             transcript, reason = resolve_session_transcript(
-                session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home)
+                session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home) if os.path.isabs(cwd) else (None, None)
             if transcript is None and reason is None:
                 # The transcript stays in the folder the session started in; a route it launched
                 # from a worktree names that worktree instead.
@@ -513,6 +511,89 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
         return False
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
+
+
+def received_by_a_holder(root, storage, record, jobs) -> bool:
+    """Whether this completion must not be sent (again): a session that held its job has it. It is then settled.
+
+    The record is looked for where that session keeps its own, by its harness and not the asking carrier's: a
+    receiver, of any harness, may look before the session that handed the route on does. A copy its Codex queue
+    still holds unread is taken out first, so it is read by the receiver alone; one that queue let go of at this
+    very moment counts as there, and the next look finds it read. What cannot be looked up proves nothing.
+    """
+    from dispatch_completion_join import JoinContractError, current_attempt_row
+    from dispatch_seat_handover import _effective, job_sessions
+    from dispatch_session_sweep import is_completion_record
+    try:
+        row = current_attempt_row(Path(jobs), record["attempt_ids"][0]) if is_completion_record(record) else None
+    except JoinContractError:
+        row = None
+    if row is None:
+        return False
+    current = tuple(reversed(_effective(row.metadata, jobs)))
+    for harness, sid in job_sessions(row.metadata, jobs):
+        if harness == "codex" and (harness, sid) == current:
+            continue  # its own courier and prompt settle that one, with the turn that received it
+        try:
+            if _has_completion(root, storage, row, record, jobs, harness, sid):
+                return True
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            continue
+    return False
+
+
+def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
+    """``received_by_a_holder`` for one of those sessions."""
+    import codex_queue_delivery
+    import dispatch_pending_delivery as pending
+    from dispatch_recipient_receipt import (
+        MARKER_RE, SOURCE_BY_HARNESS, delivered_in, receipt_marker, settle_native_receipt)
+    from dispatch_seat_handover import record_recipient_binding
+    from peer_obligations import ObligationStore
+    if harness == "claude":
+        return _settle_claude_native_dispatch_receipt(root, storage, row, sid, record)
+    if harness == "opencode":
+        from attempt_view import normalize_opencode_db_row
+        from opencode_runtime import read_session_parts
+        stored = read_session_parts(sid)
+        texts = [event["part"].get("text") or "" for part in stored["parts"]
+                 for event in normalize_opencode_db_row(part, stored["generation"]) if event["type"] == "user"]
+    elif harness == "codex":
+        from codex_queue_dispatch import resolve_queue_socket
+        socket = resolve_queue_socket()
+        texts = codex_queue_delivery.received_texts(socket, sid, record["delivery_id"])
+    else:
+        return False
+    evidence = {"harness": harness, "session_id": sid, "source": SOURCE_BY_HARNESS[harness],
+                "bindings": delivered_in(texts, record, storage)}
+    if settle_native_receipt(root, storage, harness, sid, record, evidence,
+                             acked_by=f"native-receipt:{harness}:{sid}")["received"]:
+        return True
+    if harness != "codex":
+        return False
+
+    def keeps(text):
+        return any(record_recipient_binding(pending.read(root, storage, named) or {}, storage, harness="codex",
+                                            jobs=jobs) == ("codex", sid) for named, _digest in MARKER_RE.findall(text))
+    out = codex_queue_delivery.take_back(socket, sid, receipt_marker(record, storage), keeps=keeps)
+    if out:  # The runner's duty that sent it has nothing on its way to that session now, should the job come back.
+        store = ObligationStore(root)
+        for duty in store.list(kinds={"registered-batch"}):
+            seen = dict(duty.get("observation") or {})
+            if out == "delivery-peer-%s" % seen.pop("transfer_ref", ""):
+                store.update(duty["id"], observation=seen)
+    return out is False
+
+
+def settle_received(jobs, attempt) -> None:
+    """Settle a finished attempt's completion that one of its holders already has, as a hand-off does at once."""
+    import dispatch_pending_delivery as pending
+    from dispatch_completion_join import current_attempt_row
+    row, root = current_attempt_row(Path(jobs), attempt), Path(jobs).parent
+    if row is not None and row.metadata.get("delivery_id"):
+        record = pending.read(root, row.metadata["parent_sid"], row.metadata["delivery_id"])
+        if record is not None and record["state"] in pending.OPEN_STATES and record.get("attempts"):
+            received_by_a_holder(root, row.metadata["parent_sid"], record, jobs)
 
 
 def _closed_registered_route_outcome(row, jobs):

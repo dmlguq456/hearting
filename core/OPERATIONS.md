@@ -892,8 +892,20 @@ Before delivery, the supervisor atomically commits the bounded receipt payload,
 deterministic receipt id and digest, exact attempt set, and row revisions. A
 restart reuses that committed payload and identity. The receiving runtime
 acknowledges the exact receipt after its turn completes; a different receipt
-cannot be consumed by a stale turn. Harvest inspects or reconciles the worker
-record and does not acknowledge notification delivery. Neither a missing harvest
+cannot be consumed by a stale turn. A supervised owner's harvest inspects or
+reconciles the worker record and does not acknowledge notification delivery. A
+parent session's own read does, where the command printed the result: the `start`
+receipt that carries it, an exact-attempt harvest that prints its verdict and
+artifact, and closing a finished route ack the one record the carriers deliver
+from, so the same completion does not arrive again after the parent went on.
+`status`, and a harvest that prints only the registry row, show that the work
+ended and not its result, so the delivery stays owed. That reader is the session that answers
+for the attempt; a dispatched worker, a native sub-session and runtime code that
+runs `start` itself leave the delivery owed. A parent may close the route before
+the owner's completion is settled: the settlement of those same terminal results
+adds its names to that closure and goes on, and the completion counts as read by
+the session that closed the route. A closure over another execution's result
+still stops the settlement. Neither a missing harvest
 command nor an unchanged worker row authorizes repeated model turns or owner
 termination. The common controller commits exact terminal evidence before
 delivering completion and retains unresolved closure, child recovery, and parent
@@ -1059,13 +1071,31 @@ launch-input binding belong to that round; earlier terminal attempts and sealed
 inputs remain intact. The census counts exact attempts regardless of display slugs.
 Conflicting terminal evidence preserves that result and receipt while pausing
 automatic consumption. `dispatch-registry.py resolve-terminal-conflict` previews
-the exact row and prints its `apply_command`, which carries that row's digest
-(`--expected-row-sha256`); the parent's review report (`--review-evidence <report>`)
-releases consumption.
+the exact row. When the committed result can be kept it prints an `apply_command`,
+which carries that row's digest (`--expected-row-sha256`); the parent's review
+report (`--review-evidence <report>`) releases consumption. When it prints none, a
+recorded PASS does not stand and a new review of the node decides.
 A different conflict invalidates that disposition; classifier ranks grant no override.
 
+One reviewer's own last word is not such a conflict. When a review attempt that
+published a PASS ends with a finished FAIL, its row becomes that FAIL; the PASS stays
+in `prior_*` and in its numbered marker, and the next review becomes the current one.
+The conflict above is kept when the PASS was already used: its receipt was sealed for
+a parent session, its owner or route has ended, or a stage that depends on the review
+has started. A row closed by an owner's ruling is not changed.
+
 An explicit FAIL or BLOCKED in bound completion evidence cannot publish a
-normal success marker. Structured verdict evidence and a review report's declared
+normal success marker, and neither can a registered reviewer's report whose verdict
+cannot be read. The runtime reads one heading line of the report,
+`## Verdict: PASS` or `## Verdict: FAIL` (`평결` for `Verdict`), or a structured
+`verdict`; without one, only the attempt's own PASS handoff completes the review.
+A FAIL or BLOCKED heading that opens a report stands. Where the report keeps earlier
+rounds, it gives way to a PASS heading only in a later numbered round (`Round N`,
+written below or above) or in this attempt's own section (its attempt id in the heading
+or an `Attempt:` line); a passing item, a numbered subsection or a closed verdict line
+does not withdraw it. Past the opening, a reviewer's own report is read the same way, and
+where the order cannot be told the verdict is unread and the handoff decides.
+Structured verdict evidence and a review report's declared
 result share this rule; an evidence-bound owner closure keeps its separate,
 reduced-independence meaning. A legacy marker that committed BLOCKED evidence
 does not make that review a PASS. The existing terminal-conflict review may
@@ -2378,7 +2408,9 @@ notice tells a human to inspect and recover it. A deterministic producer
 finalize refusal (the same recorded route lineage, or for `output-invalid` the
 same named files) is held the same way: when the route lineage, those files or
 the installed runtime changes, a later join or finish invocation judges it
-again.
+again. A closure judged again after that completion's own delivery is over
+(received, expired or pruned) writes the parent nothing, whatever it finds: an
+old closure or a route file that is gone is not news.
 A pending batch duty older than the 14-day obligation retention is closed as
 `expired` only when every attempt it watches, and every replacement or retry
 row that continues one of them, is proven ended and process-quiescent by the
@@ -3470,6 +3502,8 @@ For retirement, registered work held by the session blocks exit while a process
 is live, the current attempt on an open route can still await an answer or
 execution, or a result for the session is still in delivery. An open route with
 a BLOCKED owner can still await an answer after its result is acknowledged.
+A stage is the work of the session that holds its owner now, so a handed-over
+owner takes its running stages along.
 Retire waits if it cannot verify the process, route or current delivery records.
 If both attempts failed before launch and the workflow ended, the carrier
 can use the route's explicit close to settle the original failure notice.
@@ -3992,12 +4026,15 @@ interrupted, stage workers stay with their owner, and a replacement of the owner
 the receiver. From then on anyone else's `start`, `correct` or `close` changes nothing and names
 the holder, whatever became of the owner; what the runtime starts later on its own (a usage-limit
 resume, a lost owner's continuation) starts and reports as the holder at that time, and the end
-of the session that handed it on no longer closes it. It moves only to a session proven live on the same harness that has not held
-it. Completions that arrive together (one parent cycle, a frame pair) do so per session:
-each session receives together what it holds of them now, and waits only for that. A
-completion the sender already received is not delivered to the receiver again: the sender still
-settles it from its own native record, and an item its Codex queue holds unread moves to the
-receiver's. A route that was
+of the session that handed it on no longer closes it. It moves to any session proven live, on
+the same harness or another, and may come back to one that held it before; what changes is the
+session its results go to, and its workers keep their harness and model. Completions that arrive
+together (one parent cycle, a frame pair) do so per session: each session receives together what
+it holds of them now, and waits only for that. A completion the sender already received is not
+delivered to the receiver again: whoever looks first, it is settled from the native record of the
+session that received it, by that session's harness, and an item its Codex queue holds unread is
+taken out of it. The receiver's window, closed and reopened, starts the route again as the window
+that launched a route does. A route that was
 stopped, closed without its proof, closed automatically or cannot be read stays where it is.
 With several routes, either all move or none does, and each one that cannot prints its own
 refusal line. Refusals end with `hint=` when there is advice to show. When the route moved but the request
@@ -4071,7 +4108,20 @@ with `discuss say`: one sealed message (role `said`) that uses no turn, keeps th
 the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
 receipt's word. Where a discussion is settled its conclusion, remaining disagreement,
 evidence and gist go into the document. One that closed without a final answer is written
-so, and words that had not arrived wait for the next round. A document that cannot be
+so, and words that had not arrived wait for the next round. A round between three (`--with
+<address>`) is the discussion between three above: its first record alone carries `topic`,
+the words go to both and stand in the round once everybody has them, else they wait for the
+next. The synthesis is its conclusion; without one the document says so. A place named
+`temporary` or `temporary:<harness>` is a temporary member (`utilities/discussion_guest.py`):
+a read-only unit route (§5.10c) whose first turn is that side's partial answer and whose
+second, started by the opener's one follow-up through `correct --route`, is its final one. It
+starts before anything is sent, on a model neither the opener nor another member runs; when
+none can be had nothing opens and the line says why. The runtime seals each answer from the
+route's report, once, and the route's completion notice names the discussion, so nobody
+copies it or waits for it. Words said while it works go with its next turn. One that fails or
+meets a usage limit is shown so, its route is closed, and the discussion goes on with who is
+left. A cancel closes its route, and at the deadline the watcher its worker already has stops
+it (`--run-until`). A document that cannot be
 written leaves the settlement as it is and is written by a later settlement, `show`,
 `discuss` command or runner pass.
 

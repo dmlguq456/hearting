@@ -15,7 +15,9 @@ One topic goes on through several discussions with another session, and the pers
 
 ``round`` opens an ordinary discussion (``peer-steward request --discussion``) as this topic's next round; its opening carries the earlier
 conclusions, what is disputed and open, and the words not sent yet. ``round <rq-id>`` takes a discussion this session opened without the
-record (``start "<title>" --round <rq-id>`` begins a record with it). ``say`` puts the person's words into the round that runs, between the
+record (``start "<title>" --round <rq-id>`` begins a record with it). ``--with <session>`` adds one more to the round that opens (never to
+one that runs), and either may be ``temporary``: a member opened in the background on another model, for this round alone
+(``temporary:<harness>`` only when the person named it). ``say`` puts the person's words into the round that runs, between the
 turns, else keeps them for the next one. A round's end is written into the record by itself, and no round opens by itself.
 
 ``add`` takes decided, dissent, open, changed, basis or roadmap; ``--replaces "<first words>"`` settles or corrects a line that
@@ -29,6 +31,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -107,31 +111,73 @@ def _running(caller, found):
 
 
 def _other(request):
-    """The other session of a round as an address the next one opens with."""
+    """The others of a round as the addresses the next one opens with."""
     import peer_request
     record = peer_request.load(request) if request else None
-    who = peer_request.current_recipient(record) if record else None
-    return "%s:%s" % (who["harness"], who["session_id"]) if who else "<%s>" % t("discuss.round.session")
+    if record is None:
+        return "<%s>" % t("discuss.round.session")
+
+    def address(one):
+        if one.get("guest"):
+            return "temporary" + (":" + one["guest"]["harness"] if one["guest"].get("named") else "")
+        who = peer_request.current_recipient(one)
+        return "%s:%s" % (who["harness"], who["session_id"])
+    return " --with ".join(map(address, (peer_request.discussion_parent(record) and peer_request.discussion_records(record)) or [record]))
+
+
+def _to_backlog(found):
+    """The one backlog command that keeps an ended discussion's roadmap for later, or "" (no roadmap, or a job names this record already).
+
+    It is printed, never run (12-23, the first discussion held here): a job for each roadmap line would only cut the list finer, and which
+    job is meant is read here, not guessed by the agent. The open job under this very title takes the record's place as a note, and is
+    ready where it waited for this talk; without one the whole discussion is one new job. (`backlog add` under an open title would make a
+    second job in most places.) Two jobs of that title leave it to the person."""
+    import backlog
+    if not found["items"]["roadmap"]:
+        return ""
+    title, root = found["title"], _root()
+    try:
+        raw = backlog._read(Path(root) / backlog.NAME)[0] or b""
+    except (OSError, SystemExit):
+        return ""
+    lines = raw.decode("utf-8", "surrogateescape").splitlines(keepends=True)
+    same = ["".join(lines[start:end]) for start, end in backlog._job_blocks(lines) if lines[start][2:].strip() == title]
+    place = os.path.relpath(found["path"], root)
+    if len(same) > 1 or any(place in block for block in same):
+        return ""
+    note = shlex.quote(t("discuss.backlog_note", path=place, roadmap=" · ".join(found["items"]["roadmap"])))
+    if same:
+        waits = re.search(r"(?m)^  state:\s*discuss\s*$", same[0])
+        return "hearting run backlog " + ("state %s ready --note %s" if waits else "note %s %s") % (shlex.quote(title), note)
+    said = next((line.strip()[1:-1] for line in R.parse(found["text"])["head"] if re.fullmatch(r'"[^\n]+"', line.strip())), "")
+    return "hearting run backlog add %s%s --note %s" % (shlex.quote(title), " --source " + shlex.quote(said) if said else "", note)
 
 
 def _next(found, unsaid="", caller=None):
     items = found["items"]
     waiting = [*items["dissent"], *items["open"]]
     if found["state"] == "ended":
-        return t("discuss.next.ended", path=found["path"])
+        command = _to_backlog(found)
+        return t("discuss.next.ended_later" if command else "discuss.next.ended", path=found["path"], command=command)
     if unsaid:
         return t("discuss.next.unsaid", line=unsaid)
     if found["rounds"]:
-        now = _running(caller, found)[0] if caller else None
+        now, record = _running(caller, found) if caller else (None, None)
         last = next((one for one in reversed(found["rounds"]) if one["request"]), None)
         if now:
-            return t("discuss.next.running", n=now["n"], request=now["request"])
+            return _next_in(now, record)
         if found["rounds"][-1]["request"] is None:
             return t("discuss.next.round", n=found["rounds"][-1]["n"], session=_other(last and last["request"]))
         return t("discuss.next.concluded", n=last["n"])
     if waiting:
         return t("discuss.next.settle", line=waiting[0])
     return t("discuss.next.close" if items["decided"] else "discuss.next.first")
+
+
+def _next_in(now, record=None):
+    """The one next step while a round runs: what a round with a third voice or a temporary member is waiting for, else its answer."""
+    import discussion_rounds
+    return (discussion_rounds.turn(record) if record else "") or t("discuss.next.running", n=now["n"], request=now["request"])
 
 
 def _said(words, path, unsaid="", file=True, caller=None):
@@ -212,18 +258,25 @@ def _put_in(harness, sid, path, words, last=True):
     now, record = _running((harness, sid), found)
     if record is not None:
         import peer_request_cmd
-        ref, why = peer_request_cmd.say(_steward(), {"harness": harness, "session_id": sid}, record["id"], words)
+        me, at = {"harness": harness, "session_id": sid}, time.time()
+        sent = [(one, *peer_request_cmd.say(_steward(), me, one["id"], words, at)) for one in discussion_rounds._records(record)
+                if not peer_request.guest_out(one)]
+        ref, why = next(((ref, "") for _one, ref, _why in sent if ref), ("", sent[0][2] if sent else "nobody-left"))
+        if ref and (len(sent) > 1 or record.get("guest")):
+            record = peer_request.load_settled(record["id"])
+            members = discussion_rounds._records(record)
+            lacking = [one["id"] for one, sealed, _why in sent
+                       if ((discussion_rounds._row(sealed) if sealed else None) or {}).get("state") != "received"]
+            state = discussion_rounds.heard(members, lacking)
+            print(t("discuss.said_round", n=now["n"], state=t("fleet.session_panel.talk_all") if state is True else state))
+            return _put_said(record, path, (harness, sid), last)
         if ref:
             record, who = peer_request.load_settled(record["id"]), "[%s]" % peer_request._name(record["recipient"])
             row = discussion_rounds._row(ref)
             state = (t("fleet.session_panel.talk_both") if (row or {}).get("state") == "received"
                      else " ".join([who, peer_request.delivery_word(row) or t("peer.delivery.sent")]))
             print(t("discuss.said_round", n=now["n"], state=state))
-            if not discussion_rounds.written(record):
-                print(t("discuss.unwritten", path=path))
-            if last:
-                print(_next(R.load(path), caller=(harness, sid)))
-            return 0
+            return _put_said(record, path, (harness, sid), last)
         print(t("discuss.said_unsent", why=why))
     try:
         number, _new = R.add_word(path, words, time.time())
@@ -239,6 +292,15 @@ def _put_in(harness, sid, path, words, last=True):
     return 0
 
 
+def _put_said(record, path, caller, last):
+    import discussion_rounds
+    if not discussion_rounds.written(record):
+        print(t("discuss.unwritten", path=path))
+    if last:
+        print(_next(R.load(path), caller=caller))
+    return 0
+
+
 def round_(harness, sid, args):
     """The topic's next round: an ordinary discussion opened with what the record holds, or one this session opened before."""
     import discussion_rounds
@@ -247,15 +309,17 @@ def round_(harness, sid, args):
     if found is None:
         return code
     path, caller = found["path"], (harness, sid)
-    now, _mine = _running(caller, found)
+    now, mine = _running(caller, found)
     found = R.load(path)                     # (with what an ended round came to, where that was still owed)
     if now:
         print(t("discuss.round_running", n=now["n"], request=now["request"]))
-        print(t("discuss.next.running", n=now["n"], request=now["request"]))
+        if args.other:
+            print(t("discuss.round_later", n=now["n"] + 1))
+        print(_next_in(now, mine))
         return 1
     numbers = [record["topic"]["round"] for record in _rounds(caller, path)] + [one["n"] for one in found["rounds"] if one["request"]]
     number = max(numbers, default=0) + 1
-    if peer_request._ID.fullmatch(args.session):
+    if peer_request._ID.fullmatch(args.session) and not args.other:
         return _join(caller, path, args.session, number)
     body, carried, counts = R.opening(found, _asked(args))
     if not args.text and not args.body_file and not counts["rounds"] and not counts["said"]:
@@ -266,7 +330,7 @@ def round_(harness, sid, args):
     with contextlib.redirect_stdout(out):
         code = peer_request_cmd.request(argparse.Namespace(
             target=args.session, text=body, body_file=None, body_stdin=False, title="%s · %s" % (found["title"][:60], t("discuss.round", n=number)),
-            rev=None, cancel=False, reason=None, discussion=True, discuss_with=None, synthesis=False, deadline=None, route=None,
+            rev=None, cancel=False, reason=None, discussion=True, discuss_with=args.other, synthesis=False, deadline=None, route=None,
             topic={"record": path, "round": number, "carried": carried}), _steward())
     line = out.getvalue().strip()
     request = peer_request_cmd._field(line, "request")
@@ -278,14 +342,17 @@ def round_(harness, sid, args):
     print(t("discuss.round_opened", n=number, request=request))
     print(t("discuss.round_carried", **{key: counts[key] for key in ("rounds", "dissent", "open", "said")}))
     print(line)
-    return _round_said(caller, path, record)
+    code = _round_said(caller, path, record)
+    if "discussion_guest" in sys.modules:
+        sys.modules["discussion_guest"].hosted()
+    return code
 
 
 def _round_said(caller, path, record, last=True):
     import discussion_rounds
     print(t("discuss.file" if discussion_rounds.written(record) else "discuss.unwritten", path=path))
     if last and discussion_rounds.ended(record) is None:
-        print(t("discuss.next.running", n=record["topic"]["round"], request=record["id"]))
+        print(_next_in({"n": record["topic"]["round"], "request": record["id"]}, record))
     elif last:
         print(_next(R.load(path), caller=caller))
     return 0
@@ -399,7 +466,9 @@ def main(argv=None):
     word = sub.add_parser("say", allow_abbrev=False, help="put the person's words into the discussion, as said")
     word.add_argument("text", help="the words exactly as said (- reads them from standard input)")
     again = sub.add_parser("round", allow_abbrev=False, help="open this topic's next discussion with another session")
-    again.add_argument("session", help="the other session's address, or the id of a discussion this session opened (rq-xxxxxx)")
+    again.add_argument("session", help="the other session's address, temporary (a member opened for this round alone; temporary:<harness> "
+                                       "when the person named one), or the id of a discussion this session opened (rq-xxxxxx)")
+    again.add_argument("--with", dest="other", metavar="SESSION", help="one more in this round: another session, or temporary")
     again.add_argument("text", nargs="?", default="", help="what to ask (- reads it from standard input); what the record holds goes along by itself")
     again.add_argument("--body-file", help="read what to ask from this file")
     close = sub.add_parser("end", allow_abbrev=False, help="end the discussion")

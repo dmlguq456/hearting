@@ -40,6 +40,7 @@ shared-utility-deferred	context_alert.py
 shared-utility-deferred	context_repeat.py
 shared-utility-deferred	conversation_reader.py
 shared-utility-deferred	discuss.py
+shared-utility-deferred	discussion_guest.py
 shared-utility-deferred	discussion_rounds.py
 shared-utility-deferred	dispatch-readiness.py
 shared-utility-deferred	dispatch_attempt_policy.py
@@ -47,6 +48,7 @@ shared-utility-deferred	dispatch_capacity_evidence.py
 shared-utility-deferred	dispatch_delivery_batch_fixture.py
 shared-utility-deferred	dispatch_notice_receipt.py
 shared-utility-deferred	dispatch_notice_state.py
+shared-utility-deferred	notice_text.py
 shared-utility-deferred	dispatch_owner_input.py
 shared-utility-deferred	dispatch_parent_completion.py
 shared-utility-deferred	dispatch_receipt_identity.py
@@ -70,6 +72,7 @@ shared-utility-deferred	harness_behavior_cases_context_rearm.py
 shared-utility-deferred	harness_behavior_cases_codex_hooks.py
 shared-utility-deferred	harness_behavior_cases_d.py
 shared-utility-deferred	harness_behavior_cases_design_mcp.py
+shared-utility-deferred	harness_behavior_cases_discussion_guest.py
 shared-utility-deferred	harness_behavior_cases_e.py
 shared-utility-deferred	harness_behavior_cases_followthrough.py
 shared-utility-deferred	harness_behavior_cases_idle_wake.py

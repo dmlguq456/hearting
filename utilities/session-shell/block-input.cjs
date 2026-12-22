@@ -728,9 +728,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
           // function key) is an Alt combination. 11-26: Alt/Option+Enter (`ESC CR`, `ESC LF`) puts a line break
           // in a written answer, Alt+B/F step a word, Alt+D and Alt+Backspace delete one. Any other one (Esc
           // then a control byte too) is dropped, never the native's (an Enter there would submit its text, a ^C
-          // interrupt its turn); the popup stands. Only a second Esc closes it, and is dropped.
+          // interrupt its turn); the popup stands. Only a second Esc closes it, and is dropped. (12-23: one that begins
+          // a sequence of its own, a focus report or a paste's start, is no second Esc: the first closed the popup and
+          // the sequence goes on whole, or its `[I` would reach the native as text.)
           escape='';
-          if(byte===0x1b){leave();escapedAt=Date.now();return data.subarray(i+1);}
+          if(byte===0x1b){leave();escapedAt=Date.now();return data.subarray(/^\x1b(?:\[|O[\s\S])/.test(data.toString('latin1',i,i+3))?i:i+1);}
           if(byte===0x0d||byte===0x0a)newline(row);
           else if(c==='b'||c==='f'){if(placing(row))place(row,c==='b'?'wordLeft':'wordRight');}
           else if(c==='d'){if(placing(row))cutWord(row,1);}
