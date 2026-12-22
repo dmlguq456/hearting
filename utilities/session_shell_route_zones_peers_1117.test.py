@@ -98,7 +98,7 @@ assert.deepEqual(rows,[
 // No request, no `request` rule and no press that shows the requests in the work tab.
 const work=render([direct,dispatch],requests,44,60),wr=plain(work);
 assert(!wr.some(s=>/\[6c\]|\[c2\]|받은 요청의 제목|보낸 요청의 제목|REQUEST|─ (direct|dispatch|request) ─/.test(s)),wr.join('\n'));
-assert(!work.hits.some(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&wr[h.row].startsWith('│ │')),JSON.stringify(work.hits));
+assert(!work.hits.some(h=>/^(?:tab:requests$|popup:MESSAGES)/.test(h.action)&&wr[h.row].startsWith('│ │')),JSON.stringify(work.hits));
 // The requests tab holds them in one box: the one this session has to answer stands first (11-30).
 const own=draw([direct,dispatch],requests,44,60,{tab:'requests'}),at=own.findIndex(s=>/^│ ╭─ 2 REQUESTS ─+╮ │$/.test(s));
 assert(at>0,own.join('\n'));assert(/^│ │ ← \[6c\]/.test(own[at+1])&&own.findIndex(s=>/^│ │ → \[c2\]/.test(s))>at+1,own.join('\n'));

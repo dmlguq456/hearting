@@ -798,6 +798,11 @@ class Cases:
         self.assertEqual((seen(A), seen(B)), ((1, {"rt-kept"}), (1, {"rt-moved"})))
         self.finish(meta["attempt_id"])
         self.assertEqual((seen(A), seen(B)), ((1, {"rt-kept"}), (0, set())))
+        self.team("crew")
+        ids.add(self.ids["rt-crew"])
+        self.assertEqual((seen(A), seen(B)), ((2, {"rt-kept", "rt-crew"}), (0, set())))
+        self.assertEqual(self.hand(B, "rt-crew")[0], 0)
+        self.assertEqual((seen(A), seen(B)), ((1, {"rt-kept"}), (1, {"rt-crew"})), "its running stage counts for the receiver")
         with mock.patch.object(handover, "_pass_lineage_graph", side_effect=OSError("ledger")):
             self.assertEqual(seen(B), (None, set()), "an unreadable lineage is not shown as none")
 
