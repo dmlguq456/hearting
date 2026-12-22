@@ -4518,10 +4518,6 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
-  "handover.refused.harness-mismatch": {
-   "en": "hand it to a session of the same harness",
-   "ko": "같은 하네스의 세션에 넘기세요"
-  },
   "handover.refused.receiver-not-live": {
    "en": "hand it to a session that is running now",
    "ko": "지금 살아 있는 세션에 넘기세요"
@@ -4529,10 +4525,6 @@
   "handover.refused.route-closed": {
    "en": "this route cannot take a later request; start new work from the receiver",
    "ko": "이 route는 다음 요청을 이어 받을 수 없습니다. 받는 세션이 새로 띄우세요"
-  },
-  "handover.refused.route-held-before": {
-   "en": "a session that held this route before cannot take it again",
-   "ko": "전에 이 route를 쥔 세션에는 다시 넘길 수 없습니다"
   },
   "handover.refused.route-not-held": {
    "en": "only the session that holds the route now can hand it over",

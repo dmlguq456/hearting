@@ -3966,8 +3966,9 @@ and the runtime appends each handed route's recorded facts to the body. A route 
 moves at once and whole, its owner and its frame legs together, whether a step is running,
 the owner rests between steps, or it passed, failed or was blocked; running work is not
 interrupted, stage workers stay with their owner, and a replacement of the owner reports to
-the receiver. It moves only to a session proven live on the same harness that has not held
-it. Completions that arrive together (one parent cycle, a frame pair) do so per session:
+the receiver. It moves to any session proven live, on the same harness or another, and may
+come back to one that held it before; only the session its results go to changes, never the
+harness or model of its workers. Completions that arrive together (one parent cycle, a frame pair) do so per session:
 each session receives together what it holds of them now, and waits only for that. A
 completion the sender already took is not delivered to the receiver again. A route that was
 stopped, closed without its proof, closed automatically or cannot be read stays where it is.

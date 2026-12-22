@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Route hand-off: `peer-steward request <session> --route <id>` hands a route -- one step, a team route or its
-frame legs, running, resting, passed or failed -- to another live session of the same harness.
+frame legs, running, resting, passed or failed -- to another live session of any harness, back to one that
+held it before included.
 
 Real seat ledgers, request records, route files, closure records and pending deliveries, with a
 synthetic registry, under a private root. Only the carrier's far end is replaced (who is calling,
-address resolution, the native queue, the liveness proof). Every case runs once per harness pair
+address resolution, the native queue, the liveness proof). Every case runs once per launching harness
 (Claude, Codex, OpenCode).
 """
 import os, sys  # noqa: E401
@@ -74,6 +75,7 @@ _SPEC.loader.exec_module(peer_steward)
 peer_message = peer_steward.peer_message
 
 A, B, B2, C, D = "sid-aaaa-1111", "sid-bbbb-2222", "sid-bbbb-3333", "sid-cccc-4444", "sid-eeee-6666"
+X, Y = "sid-dddd-5555", "sid-ffff-7777"      # live sessions of the two other harnesses
 OTHER_HARNESS = {"claude": "codex", "codex": "opencode", "opencode": "claude"}
 
 
@@ -98,7 +100,7 @@ class Cases:
         self.jobs.write_text("")
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
         h = self.harness
-        self.sessions = {A: h, B: h, B2: h, C: h, D: h, "sid-dddd-5555": OTHER_HARNESS[h]}
+        self.sessions = {A: h, B: h, B2: h, C: h, D: h, X: OTHER_HARNESS[h], Y: OTHER_HARNESS[OTHER_HARNESS[h]]}
         self.caller = A
         self.liveness = {}
         self.alias_ready = True
@@ -165,10 +167,10 @@ class Cases:
 
     def row(self, attempt, route, *, status="done", parent=A, depth="1", worker="owner", node="one-shot",
             doc=None, **extra):
-        h = self.harness
+        h = self.sessions[parent]
         rid = doc["route_id"] if doc else self.ids.get(route, route)
         meta = {"dispatch_depth": depth, "worker_type": worker, "attempt_id": attempt,
-                "parent_sid": parent, "parent_harness": h, "harness": h,
+                "parent_sid": parent, "parent_harness": h, "harness": self.harness,
                 "parent_completion_delivery": parent_completion(h)["carrier"],
                 "route_id": rid, "route_hash": doc["route_hash"] if doc else "sha256:" + route, "route_node": node,
                 "attempt_schema_version": "2", "failure_class": "pass", **extra}
@@ -219,7 +221,7 @@ class Cases:
         return handover.effective_parent(meta, self.jobs)
 
     def ledger_rows(self, sid):
-        seat = handover._assignment_seat(self.harness, sid)
+        seat = handover._assignment_seat(self.sessions[sid], sid)
         raw = st.read_bytes(st._ledger_path(seat)) or b""
         return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
@@ -237,7 +239,7 @@ class Cases:
         import dispatch_completion_join as join
         receipt = self.receipt(meta["attempt_id"], success)
         route, node, parent = join.pending_record_identity(meta, self.jobs)
-        return pending.create(root=self.jobs.parent, recipient_kind=parent_completion(self.harness)["carrier"],
+        return pending.create(root=self.jobs.parent, recipient_kind=meta["parent_completion_delivery"],
                               recipient_key=meta["parent_sid"], delivery_id="delivery-" + meta["attempt_id"],
                               session_generation="", session_generation_supported="0", attempt_ids=[meta["attempt_id"]],
                               parent_attempt_id=parent, route_id=route, route_node=node,
@@ -294,7 +296,8 @@ class Cases:
 
     def sweep(self, sid):
         with mock.patch("dispatch_notice_state.keep_claim", return_value=True):
-            claimed, _count = sweep_module.sweep_deliver(self.jobs.parent, parent_completion(self.harness)["carrier"], sid)
+            claimed, _count = sweep_module.sweep_deliver(
+                self.jobs.parent, parent_completion(self.sessions[sid])["carrier"], sid)
         return sorted(a for record in claimed for a in record["attempt_ids"])
 
     def running(self, name, **row):
@@ -758,9 +761,7 @@ class Cases:
                  ((B, "rt-unknown"), self.refused("route-not-held", "rt-unknown", not_held)),
                  ((B, "rt-r1", "rt-x"), self.refused("route-not-held", "rt-x", not_held)),
                  ((B, "rt-pair"), self.refused("route-not-held", "rt-pair", not_held)),
-                 ((A, "rt-r1"), "request=- delivery=refused reason=request-to-self"),
-                 (("sid-dddd-5555", "rt-r1"), self.refused("harness-mismatch", "rt-r1",
-                                                           "hint=hand it to a session of the same harness"))]
+                 ((A, "rt-r1"), "request=- delivery=refused reason=request-to-self")]
         for argv, line in cases:
             with self.subTest(argv=argv):
                 self.assertEqual(self.hand(*argv)[1], line)
@@ -816,22 +817,56 @@ class Cases:
         self.assertIsNotNone(peer_message._read_pending(ref.group(1)))
         self.assertEqual(self.holder(meta2), B)
 
-    def test_a_route_never_returns_to_a_session_that_held_it(self):
-        h = self.harness
-        meta = self.resting("r1")
-        self.assertEqual(self.hand(B, "rt-r1")[0], 0)
-        self.assertEqual(self.hand(C, "rt-r1")[1].split(" hint=")[0], self.refused("route-not-held", "rt-r1"))
-        with mock.patch.object(st, "now_epoch", return_value=1.0):  # a clock that went backwards
-            rc, out = self.hand(C, "rt-r1", who=B)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(self.holder(meta), C)
-        for back in (A, B):
-            with self.subTest(back=back):
-                self.assertEqual(self.hand(back, "rt-r1", who=C), (1, self.refused(
-                    "route-held-before", "rt-r1", "hint=a session that held this route before cannot take it again")))
+    # --- back and forth, over /clear, retire and harnesses
+    PATHS = {"back": "hand:B hand:A", "away-and-back": "hand:B hand:C hand:B", "twice": "hand:B hand:A hand:B hand:A",
+             "clear-between": "hand:B clear:B2 hand:A hand:B2", "clear-after-return": "hand:B hand:A clear:D hand:B",
+             "retire-back": "hand:B retire:A hand:C", "return-then-retire": "hand:B hand:A retire:C",
+             "all-mixed": "hand:B clear:B2 retire:C hand:A clear:D hand:C hand:D"}
+
+    def _walk(self, steps, metas):
+        """Each step from whoever holds the routes then; the rows are the ones the runtime writes for it."""
+        now = A
+        for step in steps.split():
+            act, to = step.split(":")
+            to, h = globals()[to], self.sessions[now]
+            if act == "hand":
+                rc, out = self.hand(to, *[r for r, _meta in metas], who=now)
+                self.assertEqual(rc, 0, out)
+            elif act == "clear":
+                handover._append_transition_row(st._pane_seat_of("w1:p" + now), {
+                    "ts": time.time(), "harness": h, "sid": to, "event": "handover", "source": "clear", "from": now,
+                    "bindings": [handover.binding_of(self.jobs, meta) for _route, meta in metas]})
+            else:
+                self.assertTrue(handover.record_retire_handover(now, h, to, self.sessions[to], jobs=self.jobs,
+                                                                successor_seat=st._pane_seat_of("w1:p" + to)))
+            now = to
+            self.assertEqual({self.holder(meta) for _route, meta in metas}, {now}, step)
+        return now
+
+    def _walked_routes_report_once_to_their_last_holder(self, steps):
+        """A solo and a team route, one of each ending PASS and one BLOCKED."""
+        ends = {"solo": None, "solo-blocked": "blocked", "team": None, "team-blocked": "blocked"}
+        metas = {name: (self.team if name.startswith("team") else self.running)(name) for name in ends}
+        last = self._walk(steps, [("rt-" + name, meta) for name, meta in metas.items()])
         self.assertFalse(handover.lineage_graph().binding_conflicts)
-        self.assertEqual(handover.record_recipient_binding({"attempt_ids": ["att-r1"]}, A, harness=h,
-                                                           jobs=self.jobs), (h, C))
+        others = sorted({A, *(globals()[step.split(":")[1]] for step in steps.split())} - {last})
+        for name, meta in metas.items():
+            if name in ("solo", "team"):
+                self.only_holder_acts(meta, last, *others)
+            self.assertEqual(handover.record_recipient_binding({"attempt_ids": ["att-" + name]}, A, harness=self.harness,
+                                                               jobs=self.jobs), (self.sessions[last], last))
+            self.ends(meta, ends[name])
+        self.assertEqual({sid: self.sweep(sid) for sid in others}, {sid: [] for sid in others})
+        self.assertEqual((self.sweep(last), self.sweep(last)), (sorted("att-" + name for name in ends), []))
+        self.assertEqual({sid: self.sweep(sid) for sid in others}, {sid: [] for sid in others})
+
+    def test_a_clock_that_went_backwards_keeps_the_hand_offs_in_order(self):
+        meta = self.resting("r1")
+        with mock.patch.object(st, "now_epoch", side_effect=[3.0, 2.0, 1.0]):
+            for who, to in ((A, B), (B, C), (C, B)):
+                self.assertEqual(self.hand(to, "rt-r1", who=who)[0], 0)
+        self.assertEqual(self.hand(C, "rt-r1")[1].split(" hint=")[0], self.refused("route-not-held", "rt-r1"))
+        self.assertEqual(self.holder(meta), B)
 
     def test_receiver_clear_and_retire_follow_the_existing_lineage(self):
         h = self.harness
@@ -846,9 +881,77 @@ class Cases:
         # retire carries unfinished work only: a resting route stays with B2 exactly as one it launched does.
         self.assertEqual((self.holder(meta), self.holder(own)), (B2, B2))
         self.assertFalse(handover.lineage_graph().binding_conflicts)
+        # What B holds is B2's since the /clear: handing a route to B would leave it with B2.
         self.assertEqual(self.hand(B, "rt-r1", who=B2)[1].split(" hint=")[0],
-                         self.refused("route-held-before", "rt-r1"))
+                         self.refused("receiver-not-live", "rt-r1"))
         self.assertFalse(handover.route_assigned(own, self.jobs), "clear/retire alone is no hand-off")
+
+    def test_a_route_handed_to_another_harness_is_that_sessions_in_every_way(self):
+        """Both other harnesses, a solo and a team route: the completion or the BLOCKED notice arrives once there,
+        `start`, `correct` and `close` are the receiver's, no worker's row changes, and the next turn reports there."""
+        import work_start
+        for to in (X, Y):
+            for shape, make in (("solo", self.running), ("team", self.team)):
+                for failure in (None, "blocked"):
+                    name = "%s-%s-%s" % (self.sessions[to], shape, failure)
+                    with self.subTest(case=name):
+                        meta = make(name)
+                        attempt, registry = meta["attempt_id"], self.jobs.read_bytes()
+                        rc, out = self.hand(to, "rt-" + name)
+                        self.assertEqual(rc, 0, out)
+                        self.assertIn(" harness=%s " % self.sessions[to], out)
+                        self.assertEqual(self.jobs.read_bytes(), registry, "the workers keep their harness and model")
+                        self.assertEqual(handover._effective(meta, self.jobs), (to, self.sessions[to]))
+                        self.only_holder_acts(meta, to, A, B)
+                        doc = json.loads((self.root / "routes" / ("rt-%s.json" % name)).read_text())
+                        rows = work_start._rows(self.jobs)
+                        with mock.patch.object(work_start, "_current_parent_session_id", return_value=A), \
+                                self.held_by_another():
+                            work_start._slot(doc, "owner", rows, self.jobs)
+                        with mock.patch.object(work_start, "_current_parent_session_id", return_value=to):
+                            self.assertEqual(work_start._slot(doc, "owner", rows, self.jobs), attempt)
+                        self.ends(meta, failure)
+                        self.assertEqual((self.sweep(A), self.sweep(to), self.sweep(to), self.sweep(A)),
+                                         ([], [attempt], [], []))
+                        turn = self.row(attempt + "-turn2", "rt-" + name, doc=doc, parent=to, status="running",
+                                        node=meta["route_node"])           # the turn the receiver's `correct` starts
+                        self.ends(turn, failure)
+                        self.assertEqual((self.sweep(A), self.sweep(to), self.sweep(to)),
+                                         ([], [turn["attempt_id"]], []))
+
+    def _runner_wakes(self, meta):
+        """The sessions the obligation runner's pass prompts for ``meta``: its duties read back, the far end replaced."""
+        import session_shell
+        store, woken = peer_obligations.ObligationStore(self.jobs.parent), []
+        with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
+                mock.patch.object(peer_steward, "_current_shell_binding", lambda h, s: (object(), "")), \
+                mock.patch.object(session_shell, "control", lambda *a, **k: {"ok": True, "state": "idle", "empty": True}), \
+                mock.patch.object(peer_steward, "cmd_prompt",
+                                  lambda args, *, expected_recipient, **k: woken.append(expected_recipient) or 0):
+            for duty in store.list(kinds={"registered-batch"}):
+                if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]:
+                    with contextlib.suppress(pending.PendingDeliveryError):  # as the runner's loop: a leased claim waits
+                        peer_steward._resume_registered_obligation(duty, store)
+        return woken
+
+    def test_the_runner_wakes_the_receiver_with_no_carrier_of_the_launching_session(self):
+        """Nothing else was armed for the route: the hand-off itself leaves the runner the duty, on any harness, so a
+        resting receiver is woken by the end, once, and by a stall of the running route before it."""
+        import dispatch_supervision as supervision
+        for to in (B, X, Y):
+            for failure in (None, "blocked"):
+                name = "wake-%s-%s" % (self.sessions[to], failure)
+                with self.subTest(case=name):
+                    meta, receiver = self.running(name, **self.intent("att-" + name, failure is None)), (self.sessions[to], to)
+                    self.assertEqual(self._runner_wakes(meta), [])
+                    self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    self.assertEqual(self._runner_wakes(meta), [], "nothing to say while it runs")
+                    with mock.patch.object(peer_obligations, "retain_registered_notice"), \
+                            mock.patch.object(supervision, "notice_is_current", return_value=True):
+                        supervision.materialize(self.jobs, {meta["attempt_id"]}, reason="attempt-stalled")
+                        self.assertEqual(self._runner_wakes(meta), [receiver])
+                    self.ends(meta, failure)
+                    self.assertEqual((self._runner_wakes(meta), self._runner_wakes(meta)), ([receiver], []))
 
     def test_folding_never_drops_an_assign_row(self):
         h = self.harness
@@ -943,6 +1046,21 @@ class Cases:
             with self.subTest(changed=sorted(changed)):
                 path.write_text(json.dumps(dict(doc, **changed)))
                 self.assertEqual(peer_request_cmd._route_notes(me, "[bb]", [self.ids["rt-r1"]]), "")
+
+
+def _path_case(steps, abroad):
+    def test(self):
+        if abroad:                       # B's window is of the second harness and C's of the third
+            self.sessions.update({B: OTHER_HARNESS[self.harness], B2: OTHER_HARNESS[self.harness],
+                                  C: OTHER_HARNESS[OTHER_HARNESS[self.harness]]})
+        self._walked_routes_report_once_to_their_last_holder(steps)
+    return test
+
+
+for _name, _steps in Cases.PATHS.items():
+    for _abroad in (False, True):
+        setattr(Cases, "test_path_%s%s" % (_name.replace("-", "_"), "_over_harnesses" if _abroad else ""),
+                _path_case(_steps, _abroad))
 
 
 class ClaudePair(Cases, unittest.TestCase):

@@ -6957,7 +6957,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             _schedule_message_obligation(transferred, pane)
             return
         if not notice_id and row.status in {"open", "running"}:
-            records, _ = addressed_records(jobs.parent, intent["carrier"], recipient_sid)
+            records, _ = addressed_records(jobs.parent, parent_completion(recipient_harness)["carrier"], recipient_sid)
             record = next((r for r in records if row.attempt_id in (r.get("attempt_ids") or [])
                            and (is_human_gate_record(r) or
                                 r.get("receipt", {}).get("kind") == "supervision")), None)
@@ -11094,7 +11094,7 @@ def build_parser():
     p_request.add_argument("--synthesis", action="store_true", help=argparse.SUPPRESS)
     p_request.add_argument("--deadline", type=int, default=None, help="earlier discussion deadline as a Unix timestamp (default: 30 minutes)")
     p_request.add_argument("--route", action="append", default=None, metavar="ROUTE_ID",
-                           help="also hand this route you hold to the receiver (repeatable; same harness)")
+                           help="also hand this route you hold to the receiver (repeatable; any harness)")
     p_request.set_defaults(func=cmd_request)
 
     p_report = sub.add_parser("report", help="report on a request you received (final unless --partial)")
