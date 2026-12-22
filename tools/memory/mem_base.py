@@ -763,8 +763,8 @@ def _state_namespace(state):
     return "global" if state.get("scope") == "global" else state.get("cwd_origin")
 
 
-def _lineage_access_times(con, record_ids, live_ids=()):
-    """Return the ``last_accessed`` each record's own v2 lineage already states.
+def _lineage_access_times(con, record_ids):
+    """Return the ``last_accessed`` the fold gives each record.
 
     Reading a record touches its local access date but authors no operation, so
     the row and the folded state legitimately disagree on that one field. Every
@@ -774,51 +774,58 @@ def _lineage_access_times(con, record_ids, live_ids=()):
     record. Carrying the lineage's own value forward keeps the evidence exact
     while leaving access recency server-local.
 
-    A tombstone head states no record. When the record is still live (its id is
-    in ``live_ids``) that tombstone never took effect, so the walk follows the
-    heads it names back to the operations that do state one: replicas that
-    expired the same record apart leave several such heads over one state. A
-    record added again after a real deletion inherits nothing. Heads that state
-    different dates stay unresolved, for the ordinary conflict path.
+    The walk keeps what the fold keeps: behind the record's heads, the nearest
+    operations that were not blocked, less any that another of them follows. A
+    blocked deletion or replacement never took effect, so the walk passes it. An
+    effective deletion ends the walk: a record added again inherits nothing.
+    States with different dates stay unresolved, for the ordinary conflict path.
     """
-    payloads = {}
+    operations = {}
 
-    def payload_of(op_id):
-        if op_id not in payloads:
+    def load(op_id):
+        if op_id not in operations:
             row = con.execute(
-                "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
+                "SELECT o.payload_bytes,a.result FROM sync_objects o "
+                "LEFT JOIN sync_applied a ON a.op_id=o.op_id WHERE o.op_id=?", (op_id,)
             ).fetchone()
             try:
-                payloads[op_id] = protocol_v2.canonical_loads(bytes(row[0])) if row else {}
+                payload = protocol_v2.canonical_loads(bytes(row[0])) if row else {}
             except (ValueError, TypeError):
-                payloads[op_id] = {}
-        return payloads[op_id]
+                payload = {}
+            operations[op_id] = payload, bool(row and str(row[1]).startswith("blocked"))
+        return operations[op_id]
+
+    def blocked(op_id):
+        return load(op_id)[1]
+
+    def earlier(op_id, rid):
+        return [str(head) for frontier in load(op_id)[0].get("frontiers", ())
+                if str(frontier.get("record_id")) == rid for head in frontier.get("heads", ())]
+
+    def walk(op_ids, rid, passes):
+        seen, pending = set(), list(op_ids)
+        while pending:
+            op_id = pending.pop()
+            if op_id not in seen:
+                seen.add(op_id)
+                if passes(op_id):
+                    pending.extend(earlier(op_id, rid))
+        return seen
 
     resolved = {}
     for rid in set(record_ids):
-        pending = [str(row[0]) for row in con.execute(
+        heads = [str(row[0]) for row in con.execute(
             "SELECT op_id FROM sync_frontier WHERE record_id=?", (rid,))]
-        seen = set()
-        stated = set()
-        while pending:
-            op_id = pending.pop()
-            if op_id in seen:
-                continue
-            seen.add(op_id)
-            payload = payload_of(op_id)
-            state = next((
-                mutation.get("post_state") for mutation in payload.get("mutations", ())
-                if str(mutation.get("record_id")) == rid), None)
-            if isinstance(state, dict):
-                stated.add(state.get("last_accessed"))
-                continue
-            if rid not in live_ids:
-                continue
-            for frontier in payload.get("frontiers", ()):
-                if str(frontier.get("record_id")) == rid:
-                    pending.extend(str(head) for head in frontier.get("heads", ()))
-        if len(stated) == 1 and None not in stated:
-            resolved[rid] = stated.pop()
+        kept = {op_id for op_id in walk(heads, rid, blocked) if not blocked(op_id)}
+        if len(kept) > 1:
+            kept -= walk([head for op_id in kept for head in earlier(op_id, rid)],
+                         rid, lambda op_id: True)
+        dates = {mutation["post_state"].get("last_accessed")
+                 for op_id in kept for mutation in load(op_id)[0].get("mutations", ())
+                 if str(mutation.get("record_id")) == rid
+                 and isinstance(mutation.get("post_state"), dict)}
+        if len(dates) == 1 and None not in dates:
+            resolved[rid] = dates.pop()
     return resolved
 
 

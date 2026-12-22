@@ -1084,8 +1084,7 @@ def _capture_v2_operation(con, kind, *, post_ids=(), tombstones=None,
     prior_states = dict(prior_states or {})
     lineage = (dict(lineage_access) if lineage_access is not None else
                _lineage_access_times(
-                   con, set(prior_states) | set(post_ids) | set(tombstones),
-                   live_ids=set(prior_states)))
+                   con, set(prior_states) | set(post_ids) | set(tombstones)))
     prior_states = {
         rid: _with_lineage_access(_canonical_record_state(state), rid, lineage)
         for rid, state in prior_states.items()
