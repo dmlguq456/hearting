@@ -237,6 +237,7 @@ parties and number, `REV`, the delivery (`sent`, `delivered`, `seen`; `awaiting 
 left), every report, and the body. A closed request stays 15 minutes after it closed, sent or received; on the panel its result stands first and then the way it went (`✓ ←` answered, `✕ →` rejected or cancelled; the result green or red, the arrow the request color; at 36 cells its time gives way); a sent one
 stays longer until its last answer has been seen. After that, **Past** at the bottom of the popup keeps what closed in the last 7 days, requests and
 discussions, sent or received: **Enter** unfolds it, and again on a row reads that one (also in a window you restored).
+With nothing else left there the tab keeps one row, `MESSAGES Past`; press it.
 
 A message you sent that has not gone into the other window reads the same in `MESSAGES` (`→ [b2] · awaiting delivery · text stands in its input …`): the first words always show, the reason as far as the row reaches, and the `MESSAGES` popup shows it whole when you open the message.
 
