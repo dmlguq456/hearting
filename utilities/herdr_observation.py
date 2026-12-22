@@ -22,6 +22,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
+import process_row
+
 
 HERDR_API_PROTOCOL = 22
 _API_LINE_LIMIT = 16 * 1024 * 1024
@@ -628,14 +630,8 @@ def _native_status_path(endpoint: str, pane_id: str, harness: str, session_id: s
 
 
 def _process_start_ticks(pid: int) -> str | None:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        fields = stat[stat.rindex(")") + 1:].split()
-        if fields[0] in {"Z", "X"} or not fields[19].isdigit():
-            return None
-        return fields[19]
-    except (OSError, ValueError, IndexError):
-        return None
+    row = process_row.row(pid)
+    return None if row is None or row["state"] in {"Z", "X"} or not row["start"].isdigit() else row["start"]
 
 
 def record_native_status(payload: dict, *, now: float | None = None) -> bool:
@@ -656,11 +652,9 @@ def record_native_status(payload: dict, *, now: float | None = None) -> bool:
             or status not in {"idle", "working", "blocked", "unknown"}
             or _process_start_ticks(pid) != pid_start):
         return False
-    try:
-        namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        if namespace != os.readlink("/proc/self/ns/pid"):
-            return False
-    except OSError:
+    from dispatch_contract import process_namespace_identity
+    namespace = process_namespace_identity(pid)
+    if not namespace or namespace != process_namespace_identity():
         return False
     observed_at = payload.get("observed_at", time.time() if now is None else now)
     if type(observed_at) not in (float, int) or not (0 < observed_at < float("inf")):
@@ -698,12 +692,7 @@ def record_native_status(payload: dict, *, now: float | None = None) -> bool:
 
 
 def _process_parent(pid: int) -> int | None:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        fields = stat[stat.rindex(")") + 1:].split()
-        return int(fields[1])
-    except (OSError, ValueError, IndexError):
-        return None
+    return (process_row.row(pid) or {}).get("parent")
 
 
 def _is_descendant(pid: int, ancestor: int, *, depth: int = 6) -> bool:
@@ -734,6 +723,7 @@ def read_native_status(endpoint: str, pane: str, harness: str, session_id: str,
     (same PID namespace); the pane and session id are in the record key, so
     another session's record cannot match.
     """
+    from dispatch_contract import process_namespace_identity
     try:
         path = _native_status_path(endpoint, pane, harness, session_id)
         row = json.loads(path.read_text(encoding="utf-8"))
@@ -747,15 +737,14 @@ def read_native_status(endpoint: str, pane: str, harness: str, session_id: str,
                 or current - row["observed_at"] < 0
                 or (max_age is not None and current - row["observed_at"] > max_age)
                 or _process_start_ticks(pid) != pid_start
-                or row.get("pid_namespace") != os.readlink(f"/proc/{pid}/ns/pid")
-                or row.get("pid_namespace") != os.readlink("/proc/self/ns/pid")):
+                or not process_namespace_identity(pid) == row.get("pid_namespace") == process_namespace_identity()):
             return None
         writer, writer_start = row.get("pid"), row.get("pid_start")
         if writer == pid and writer_start == pid_start:
             return row
         if (type(writer) is int and writer > 1 and isinstance(writer_start, str)
                 and _process_start_ticks(writer) == writer_start
-                and os.readlink(f"/proc/{writer}/ns/pid") == row["pid_namespace"]
+                and process_namespace_identity(writer) == row["pid_namespace"]
                 and _is_descendant(writer, pid)):
             return row
         return None

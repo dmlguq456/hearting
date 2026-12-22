@@ -258,24 +258,17 @@ def _start_queued(item: dict) -> dict:
         return item
     pid = item.get("runner_pid")
     started = str(item.get("runner_pid_start") or "")
+    import process_row
     if isinstance(pid, int) and pid > 0:
-        try:
-            current = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-            current = current[current.rfind(")") + 2:].split()[19]
-            if not started or current == started:
-                return item
-        except (OSError, IndexError, ValueError):
-            pass
+        current = process_row.row(pid)
+        if current and (not started or current["start"] == started):
+            return item
     try:
         pid = start_detached(item["id"])
         item.pop("runner_start_error", None)
         if pid:
             item["runner_pid"] = int(pid)
-            try:
-                raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
-                item["runner_pid_start"] = raw[raw.rfind(")") + 2:].split()[19]
-            except (OSError, IndexError, ValueError):
-                item["runner_pid_start"] = ""
+            item["runner_pid_start"] = (process_row.row(int(pid)) or {}).get("start", "")
         write_item(item)
     except (OSError, subprocess.SubprocessError) as exc:
         item["runner_start_error"] = type(exc).__name__

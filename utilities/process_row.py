@@ -258,6 +258,42 @@ def foreign_commands() -> list[list[str]] | None:
         return None
 
 
+def tcp_listeners() -> dict[int, tuple[frozenset[str], frozenset[int]]] | None:
+    """macOS: ``{port: (sockets, pids)}`` of this user's IPv4 TCP listeners; None when unread.
+
+    From ``lsof``, as the session shell's Node host reads it (``-b``: no wait on a stalled network
+    mount). A socket is named by its kernel address, which stands where Linux's inode does.
+    """
+    try:
+        done = subprocess.run(["/usr/sbin/lsof", "-b", "-w", "-nP", "-a", "-u", str(os.geteuid()), "-i4TCP",
+                               "-sTCP:LISTEN", "-F", "pdn"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=2, env={"LC_ALL": "C"})
+        # It exits 1 and says nothing when there is no such socket.
+        if done.returncode not in (0, 1) or done.returncode and (done.stdout or done.stderr):
+            return None
+        return listener_table(done.stdout.decode("utf-8", "replace"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def listener_table(text: str) -> dict[int, tuple[frozenset[str], frozenset[int]]]:
+    """The listeners in one ``lsof -F pdn`` output: a ``p`` line per process, ``f`` ``d`` ``n`` per socket."""
+    found, pid, socket = {}, 0, ""
+    for line in text.splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p":
+            pid = int(value)
+        elif field == "f":
+            socket = ""
+        elif field == "d":
+            socket = value
+        elif field == "n":
+            sockets, pids = found.setdefault(int(value.rpartition(":")[2]), (set(), set()))
+            sockets.add(socket or f"{pid}")
+            pids.add(pid)
+    return {port: (frozenset(sockets), frozenset(pids)) for port, (sockets, pids) in found.items()}
+
+
 def terminal_name(number: int) -> str:
     """macOS: a controlling terminal number (``row``'s ``tty``) as ``ps -o tty=`` names it; ``?`` for none."""
     if not number:

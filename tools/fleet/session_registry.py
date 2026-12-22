@@ -32,6 +32,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 from collections import OrderedDict
@@ -126,8 +127,12 @@ _SID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
 
 def _proc_argv(pid):
     try:
-        with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
-            raw = handle.read(_MAX_BYTES)
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            raw = procscan._raw_cmdline(pid, _MAX_BYTES)
+        else:
+            with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
+                raw = handle.read(_MAX_BYTES)
     except Exception:
         return []
     return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
@@ -194,8 +199,12 @@ _MAX_RECORDS = 512
 def _proc_start(pid):
     """Live ``/proc/<pid>/stat`` field 22 as a string (the PID-reuse guard), else None."""
     try:
-        with open("/proc/%d/stat" % int(pid), "rb") as handle:
-            tail = handle.read(4096).rsplit(b")", 1)[1].split()
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            tail = [field.encode("ascii") for field in procscan._stat_fields(pid)]
+        else:
+            with open("/proc/%d/stat" % int(pid), "rb") as handle:
+                tail = handle.read(4096).rsplit(b")", 1)[1].split()
     except (OSError, ValueError, IndexError):
         return None
     if len(tail) < 20 or tail[0] in (b"Z", b"X"):

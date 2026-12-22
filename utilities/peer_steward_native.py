@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 
 
+import process_row
+from dispatch_contract import process_namespace_identity
 from peer_steward_base import (
     _interpret_payload, _UTILITIES_DIR,
 )
@@ -88,8 +90,8 @@ def native_agent(harness, session_id, *, pane=None, server=None, census=None):
         live = pane_ownership._process(pid)
         if not live or str(live[5]) != birth:
             return None
-        namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        if namespace != os.readlink("/proc/self/ns/pid"):
+        namespace = process_namespace_identity(pid)
+        if not namespace or namespace != process_namespace_identity():
             return None
         from terminal_surface import native_turn
         state = native_turn(harness, pid, session_id, marks := {})
@@ -99,10 +101,7 @@ def native_agent(harness, session_id, *, pane=None, server=None, census=None):
             name = _from_name(harness, session_id)
         except Exception:
             pass
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = None
+        cwd = process_row.cwd(pid, 2)
         agent = {"agent": harness, "agent_status": state, "agent_session": {"value": session_id},
                  "name": name or session_id[:8], "pane_id": pane or "-", "server": server, "pid": pid,
                  "pid_start": birth, "pid_namespace": namespace, "cwd": cwd, "turn_mark": marks.get("turn")}
@@ -137,7 +136,7 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
     """
     if pid is not None and pid_start and pid_namespace:
         try:
-            if pid_namespace != os.readlink("/proc/self/ns/pid"):
+            if pid_namespace != process_namespace_identity():
                 return "unknown"
             from dispatch_contract import process_identity_disposition
             disposition = process_identity_disposition(int(pid), str(pid_start))

@@ -5,6 +5,7 @@ import { spawnSync, spawn } from "node:child_process"
 import { execFileSync } from "node:child_process" // selectPython only; the line above is what tests stub
 import { appendFileSync, existsSync, mkdirSync, writeFileSync, renameSync, utimesSync, openSync, readSync, closeSync, realpathSync, readFileSync, readdirSync, constants, fstatSync, lstatSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
+import { createRequire } from "node:module"
 
 if (!process.env.PYTHONPYCACHEPREFIX && !process.env.PYTHONDONTWRITEBYTECODE) {
   const stateRoot = process.env.HARNESS_STATE_ROOT ||
@@ -3245,8 +3246,15 @@ function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
   })
 }
 
+let darwinStart // macOS: one `ps` for this process; its start never changes
 function pendingPeerProcessIdentity() {
   try {
+    if (process.platform === "darwin") {
+      // No /proc there: the session shell's own reader gives the start utilities/process_row.py reads.
+      const reader = path.join(root, "utilities", "session-shell", "process-row.cjs")
+      darwinStart ||= createRequire(reader)(reader).processRow(process.pid)?.start
+      return darwinStart ? { pid: process.pid, start: darwinStart } : null
+    }
     const stat = readFileSync("/proc/self/stat", "utf8")
     const split = stat.lastIndexOf(") ")
     const start = stat.slice(split + 2).trim().split(/\s+/)[19]
