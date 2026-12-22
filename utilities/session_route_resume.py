@@ -533,6 +533,20 @@ def run(harness, sid=None, *, parent_pid=None):
     return results
 
 
+def _register_codex(sid):
+    """Have Herdr told which conversation a reopened Codex window shows.
+
+    Codex runs its start hook at the first turn. Until then a saved layout held no
+    conversation for the window, so it could not be reopened elsewhere."""
+    try:
+        if os.environ.get("HERDR_PANE_ID"):
+            _tools()
+            from fleet.herdr_projection import _defer_until_proven
+            _defer_until_proven(sid, True, reopened=True)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -543,6 +557,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.sid and not args.parent_pid:
         parser.error("run requires --sid or --parent-pid")
+    if args.harness == "codex" and args.sid:
+        _register_codex(args.sid)
     try:
         run(args.harness, args.sid, parent_pid=args.parent_pid)
     except Exception:

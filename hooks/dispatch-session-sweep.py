@@ -116,6 +116,11 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
     # tool boundary's rule: the asyncRewake sends a completion, and this turn's Stop carries
     # one it did not deliver. Carrying it here showed the queued wake's completion twice.
     turn_running = bool((observed or {}).get("turn_running"))
+    # A turn a notification opens takes every notification that waited with it, and each one's
+    # prompt hook runs before the transcript shows the next. A completion the rewake hook has
+    # claimed may be the next one, so it is left to that turn as at a tool boundary (2026-12-23).
+    notified = (_event_name(payload) == "UserPromptSubmit"
+                and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"))
     if _event_name(payload) == "UserPromptSubmit":
         # The previous turn's Stop blocks: ACK what the transcript holds, owe
         # the rest again (Claude Code may have overridden a block at its cap).
@@ -144,7 +149,7 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
                 records, _entries = sweep_deliver(
                     root, RECIPIENT_KIND, session_id,
                     notice_context=notice_context, deadline_ns=deadline_ns, received_out=received,
-                    defer_completions=turn_running,
+                    defer_completions=turn_running, defer_woken=notified,
                     **({"receipt_observer": receipt_observer} if receipt_observer else {}))
         except Exception:  # noqa: BLE001 -- fail-open (§13.33.1-(3))
             continue
@@ -168,7 +173,7 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
         # (peer-message-record.py stop) or the next prompt.
         context, batches, rest = fit_inline(batches, CLAUDE_CONTEXT_CHARS)
     prompt = _event_name(payload) == "UserPromptSubmit"
-    if received and prompt and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"):
+    if received and notified:
         # A notification woke this turn and is in its own prompt: received, and owed its
         # follow-through like a carried record (PG-44). A typed prompt owes nothing for them.
         _note_turn_received(payload, session_id, [(None, received)])

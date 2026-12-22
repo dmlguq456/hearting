@@ -1948,12 +1948,34 @@ def _live_tui_start(pid):
 
 def _daemon_session_for_process(pid, environ=None, observation=None, *, fresh=False):
     """The sole root thread whose codex_tui listener belongs to this live TUI PID."""
+    threads = _daemon_threads_for_process(pid, environ, observation, fresh=fresh)
+    return next(iter(threads)) if threads and len(threads) == 1 else None
+
+
+def threads_of_process(pid, origins):
+    """Every root thread Codex names for this live TUI; empty when it named none.
+
+    ``origins`` is one reading of its app-server, None when that did not answer. A TUI that just
+    moved on (/new, /fork, /resume) is named for both threads for a while. A TUI without an
+    app-server is named by the one conversation file it holds open.
+    """
+    threads = _daemon_threads_for_process(pid, origins=origins) if origins else None
+    if threads:
+        return threads
+    from . import procscan
+    path = _proc_rollout(pid, procscan._read_cwd(pid)[0] or "", _home())
+    return {_sid(path)} if path else set()
+
+
+def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=False, origins=None):
+    """The root threads whose codex_tui listener belongs to this live TUI PID, or None unread."""
     from . import procscan
     start = _live_tui_start(pid)
     if not start:
         return None
-    env = environ if isinstance(environ, dict) else procscan.read_environ(pid)
-    origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
+    if origins is None:
+        env = environ if isinstance(environ, dict) else procscan.read_environ(pid)
+        origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
     listeners = {}
@@ -1974,8 +1996,8 @@ def _daemon_session_for_process(pid, environ=None, observation=None, *, fresh=Fa
         inodes, owners = observed
         if inodes and owners == {int(pid)}:
             candidates.add(thread_id)
-    if len(candidates) != 1:
-        return None
+    if not candidates:
+        return candidates
     recheck = observation.recheck_scan if not fresh and isinstance(observation, DaemonIdentityObservation) else {}
     if (not _daemon_endpoint_current(origins)
             or any(not _listener_unchanged(port, observed, recheck)
@@ -1985,7 +2007,7 @@ def _daemon_session_for_process(pid, environ=None, observation=None, *, fresh=Fa
         if isinstance(observation, DaemonIdentityObservation):
             observation.invalidate()
         return None
-    return next(iter(candidates))
+    return candidates
 
 
 def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=False):

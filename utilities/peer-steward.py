@@ -2561,8 +2561,18 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         return None, False
     observed = False
     try:
+        import session_shell
         binding, reason = _pane_shell_binding_result(pane, harness, info=info,
             **({"allow_unselected": True} if allow_unselected else {}))
+        reopened = ""
+        if binding is None and not reason and harness == "codex":
+            # A reopened Codex before its first turn: the seat names no thread, Codex does.
+            binding, reason = _pane_shell_binding_result(pane, harness, info=info, allow_unselected=True)
+            reopened = session_shell.codex_reopened_thread(binding) if binding else ""
+            if reopened and not session_shell.codex_reopened_shown(binding, reopened):
+                reopened = ""
+            if not reopened:
+                binding = None
         if binding is None:
             return None, bool(reason)
         observed = True
@@ -2586,7 +2596,6 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         unselected = binding["sid"] == _UNSELECTED_SEAT
         # Protection, not re-proof: a shared Codex daemon can retain several roots,
         # so input goes only to the thread the TUI currently selects.
-        import session_shell
         if harness == "codex" and not unselected and not session_shell._codex_current_root(
                 pid, binding["native_start"], binding["sid"]):
             return None, True
@@ -2597,7 +2606,7 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         keys = ("harness", "sid", "incarnation", "socket", "host_pid", "host_start",
                 "native_pid", "native_start", "broker_pid", "broker_start")
         return {"pid": pid, **identity, "shell_pid": info["shell_pid"],
-                "shell_start": shell_start, "session_id": binding["sid"],
+                "shell_start": shell_start, "session_id": reopened or binding["sid"],
                 "attachment": {key: binding[key] for key in keys if key in binding}}, True
     except ImportError:
         return None, observed  # Optional reader absence keeps independent bare proof available.
@@ -2639,8 +2648,9 @@ _UNSELECTED_SEAT = "-"
 
 
 def _unselected_seat(ident, booked):
-    """Whether a retire booked an unselected seat: no session in Herdr's view (``ident``),
-    in the booked foreground, nor in the booked attachment. The one place this is decided.
+    """Whether a retire booked an unselected seat: no session in the booked attachment, and
+    Herdr's view (``ident``) and the booked foreground agree: none, or the thread a Codex
+    window was reopened with. The one place this is decided.
 
     Such a seat has had no turn: every turn starts with the native start hook, which
     selects the seat and so changes the booked attachment (the host at once, its record
@@ -2648,8 +2658,8 @@ def _unselected_seat(ident, booked):
     form checks that follow still decide. ``booked`` is the duty's booked foreground."""
     booked = booked if isinstance(booked, dict) else {}
     attachment = booked.get("attachment") if isinstance(booked.get("attachment"), dict) else {}
-    return (isinstance(ident, dict) and ident.get("session_id") == _UNSELECTED_SEAT
-            and booked.get("session_id") == _UNSELECTED_SEAT
+    return (isinstance(ident, dict) and bool(ident.get("session_id"))
+            and booked.get("session_id") == ident["session_id"]
             and attachment.get("sid") == _UNSELECTED_SEAT)
 
 
@@ -2775,9 +2785,13 @@ def _effective_retire_state(state, ident):
 
 
 def _retire_request_identity(ident, foreground):
-    if (foreground and foreground.get("session_id")
-            and peer_message.usable_session_id(ident.get("session_id"))
-            and foreground["session_id"] != ident["session_id"]):
+    named = peer_message.usable_session_id((foreground or {}).get("session_id"))
+    held = peer_message.usable_session_id(ident.get("session_id"))
+    # A reopened Codex that Herdr has no number for yet stays unbooked: its bound work
+    # is looked up by that number.
+    unheld = named and not held and (foreground.get("attachment") or {}).get("sid") == _UNSELECTED_SEAT
+    if (foreground and foreground.get("session_id") and held
+            and foreground["session_id"] != ident["session_id"]) or unheld:
         foreground = None
     exact = {"server": _HERDR_SESSION or "default", "pane": ident["pane"],
              "harness": ident["harness"], "session_id": ident["session_id"],
@@ -3503,6 +3517,9 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
     _HERDR_SESSION = None if server == "default" else server
     try:
         _retire_cutover(duty)
+        if read_context is not None:
+            # The cutover may have just moved this seat's work: read that, not the pass's lineage.
+            read_context.invalidate_lineage_graph()
         subject = _retire_subject_state(duty)
         if subject == "gone":
             _complete_gone_retire(store, duty)
@@ -6137,7 +6154,7 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                 sid, expected_sid = proven, None
         if isinstance(native_session_id, str) and peer_message.usable_session_id(native_session_id):
             sid = native_session_id
-        if (observed_state == "unknown" and sid == _UNSELECTED_SEAT and isinstance(info, dict)
+        if (observed_state == "unknown" and sid == ident.get("session_id") and isinstance(info, dict)
                 and _unselected_seat(ident, unselected_seat)
                 and info.get("shell_pid") == unselected_seat.get("shell_pid")
                 and _proc_start_ticks(info.get("shell_pid")) == unselected_seat.get("shell_start")):
@@ -7470,8 +7487,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                                      read_context=read_context)
                     if (not notice_is_current(member["record"]) or latest_row is None
                             or latest_row.status not in {"open", "running"}
-                            or effective_parent(latest_row.metadata, jobs,
-                                                read_context=read_context) != recipient_sid):
+                            or effective_parent(latest_row.metadata, jobs) != recipient_sid):
                         for pending_member in transfer_members:
                             pending.release_claim(jobs.parent, storage_recipient,
                                 pending_member["delivery_id"], claim_owner=claim_owner)
@@ -8075,7 +8091,10 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
 
     ``between_duties`` runs after each non-notice duty, so the runner can hand
     a notice accepted meanwhile to its courier instead of the next pass.
+    Returns the ids of the retire duties it ran; one it left (an older runner
+    holds ``runner.lock``) is not among them.
     """
+    ran_retires = set()
     if duties is None:
         duties = _runner_duties(store, store.list())
     retry_state = {} if retry_state is None else retry_state
@@ -8129,6 +8148,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
             elif kind == "retire":
                 with peer_obligations.legacy_runner_lock(store) as acquired:
                     if acquired:
+                        ran_retires.add(duty_id)
                         _resume_retire_obligation(
                             duty, store, read_context=read_context,
                             persist_followup=True, runner_lock_held=True)
@@ -8168,6 +8188,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     attempts + 1)
             else:
                 retry_state.pop(duty_id, None)
+    return ran_retires
 
 
 # A group that sends nothing on its turn (its recipient away, its transfer still
@@ -9437,13 +9458,17 @@ def cmd_obligation_runner(args):
                 retry_state=duty_retry_state, notice_selection=notice_selection,
                 runner_incarnation=runner_incarnation)
 
-        with _shared_revision_pass(), _steward_relation_pass():
-            _reconcile_obligations(store, duties, read_context=read_context,
-                                   retry_state=duty_retry_state,
-                                   notice_selection=notice_selection,
-                                   runner_incarnation=runner_incarnation,
-                                   settlement_context=settlement_context,
-                                   between_duties=deliver_new_notices)
+        # One lineage observation serves every duty of this pass (each registered duty otherwise
+        # re-stats every seat ledger). A seat handed over meanwhile is seen by the next pass; the
+        # checks right before a send read lineage without this context.
+        with _shared_revision_pass(), _steward_relation_pass(), read_context.pinned_lineage():
+            ran_retires = _reconcile_obligations(
+                store, duties, read_context=read_context,
+                retry_state=duty_retry_state,
+                notice_selection=notice_selection,
+                runner_incarnation=runner_incarnation,
+                settlement_context=settlement_context,
+                between_duties=deliver_new_notices)
         if service_current:
             retired_for_exec.clear()
             peer_obligations.exec_service_runner(
@@ -9460,7 +9485,7 @@ def cmd_obligation_runner(args):
             _reconcile_external_obligations(
                 store, service_current=service_current, snapshot=external_snapshot,
                 settlement_context=settlement_context,
-                handled=frozenset(duty["id"] for duty in duties))
+                handled=ran_retires)
         _release_freed_memory(min_interval=0.0)
         with contextlib.suppress(Exception):
             settlement_context.checkpoint_settled_proofs(min_interval=0.0)
