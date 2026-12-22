@@ -636,6 +636,10 @@ class ReaderTests(Fixture):
         row = self.row(self.audit(), "/camp")
         self.assertEqual(row["bundle"], {"cycle": None, "path": self.CAMP})
         self.assertIn("폴더째가 아니라", row["release"])
+        self.cycle("2026-03-01_use", {"artifacts/c.yaml": f"x: {self.CAMP}/2026-02-01_small/artifacts/x.wav"})
+        row = self.row(self.audit(), "/camp")            # one file of it is an input; the scattered rest is not
+        self.assertEqual(row["release_kind"], "ask-together")
+        self.assertIn("설정 파일이 가리키는 파일은 입력이라 남김", row["release"])
 
     def test_only_the_head_of_a_large_text_is_read_and_the_output_counts_it(self):
         path = f"{self.CAMP}/2026-01-01_src/artifacts/raw-results/m0.mat"

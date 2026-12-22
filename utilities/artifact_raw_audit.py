@@ -1148,22 +1148,25 @@ def _chains(bundles: Mapping[str, Mapping[str, Any]], links: Mapping[str, Iterab
 def _bundle_release(item: Mapping[str, Any], chain: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
     """(kind, one line) of what lets go of a bundle."""
     readers = len(item["readers"] or ())
+    scattered = _is_whole_cycle(f"{item['cycle'] or ''}/{item['path']}".strip("/"))
     if item["state"] == "active":
         return "wait", "쓰는 중: 쓰기가 멎은 뒤 다시 점검하면 다시 판정"
-    if item["input"]:
+    if item["input"] and not scattered:
         return "keep", f"입력이라 남김: 다른 사이클 {item['input']}개의 설정 파일이 직접 가리킴"
     together = f"읽는 사이클 {readers}개를 보이고 함께 물음"
     if chain:
         together += f"(서로 읽는 묶음 {len(chain['bundles'])}개 {_fmt_bytes(chain['bytes'])}, 덩어리 {chain['id']})"
     if item["open_readers"]:
         together += f"; 그중 닫히지 않은 사이클 {item['open_readers']}개는 다 썼는지 먼저 확인"
+    if item["input"]:
+        together += "; 설정 파일이 가리키는 파일은 입력이라 남김"
     if item["state"] == "unclosed":
         return "close-cycle", (f"닫히지 않음({item['unclosed_days']}일째): 사이클을 닫거나 버리기로 정하면 "
                                + (together if readers else "묶음 승인 후보"))
     if item["state"] == "unknown":
         return "unknown", "읽는 쪽을 아직 찾지 못함: scan부터 다시 하면 다시 판정"
     line = together if readers or chain else "읽는 쪽 없음: 묶음 승인 후보"
-    if _is_whole_cycle(f"{item['cycle'] or ''}/{item['path']}".strip("/")):
+    if scattered:
         line += "(폴더째가 아니라 구성원 목록에 적힌 파일만)"
     if item["cycle_mentions"] and not readers:
         line += f"(사이클 폴더째 부르는 사이클 {item['cycle_mentions']}개는 승인 전에 확인)"
