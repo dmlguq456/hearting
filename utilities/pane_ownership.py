@@ -733,9 +733,8 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
     tmux_found = shutil.which("tmux")
     if not executable and not tmux_found:
         return []
-    try:
-        process_ids = [int(item) for item in os.listdir("/proc") if item.isdigit()]
-    except OSError:
+    process_ids = process_row.pids()
+    if process_ids is None:
         return []
     candidates = {}
     from fleet.collectors import codex as codex_collector
@@ -797,9 +796,8 @@ def codex_tui_processes_for_session(session_id, *, codex_observation=None):
     """Return exact live native Codex TUI process identities for a thread."""
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
-    try:
-        process_ids = [int(item) for item in os.listdir("/proc") if item.isdigit()]
-    except OSError:
+    process_ids = process_row.pids()
+    if process_ids is None:
         return []
     found = []
     from fleet.collectors import codex as codex_collector
@@ -976,8 +974,7 @@ def verified_pane(pane, harness, sid=None, *, pid=None, executable=None, server=
                         and str(target["start"]) == str(own[5])
                         and record.get("sessionId") == sid
                         and record.get("jobId") == target["job"]):
-                    words = [part for part in Path(f"/proc/{foreground[0]}/cmdline")
-                             .read_bytes().split(b"\0") if part]
+                    words = [part for part in process_row.argv(foreground[0]) or () if part]
                     job = target["job"].encode()
                     attached_bg = (len(words) == 3 and _native_claude_executable(os.fsdecode(words[0]))
                                    and words[1:] == [b"attach", job])

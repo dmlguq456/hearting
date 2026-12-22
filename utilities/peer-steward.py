@@ -67,10 +67,11 @@ from types import SimpleNamespace
 _UTILITIES_DIR = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(_UTILITIES_DIR))
-from dispatch_contract import (pidfd_open, process_start_ticks, resolve_agent_home,
+from dispatch_contract import (pidfd_open, process_namespace_identity, process_start_ticks, resolve_agent_home,
                                resolve_dispatch_state_root)  # noqa: E402
 from parent_next_directive import steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
+import process_row  # noqa: E402
 from process_row import descriptor_path  # noqa: E402
 import shared_readiness  # noqa: E402
 import dispatch_batch_obligations  # noqa: E402
@@ -1256,13 +1257,8 @@ def _pane_is_managed(pane):
         pid = process.get("pid")
         if not pid:
             continue
-        try:
-            with open("/proc/%d/environ" % int(pid), "rb") as fh:
-                raw = fh.read()
-        except Exception:
-            continue
         if any(entry.startswith(_MANAGED_ENV_MARK.encode() + b"=")
-               for entry in raw.split(b"\0")):
+               for entry in process_row.environ(pid) or ()):
             return True
     return False if processes else None
 
@@ -5121,7 +5117,7 @@ def cmd_watch_run(args):
             target_start = expected_agent.get("pid_start")
             target_ns = expected_agent.get("pid_namespace")
             if (type(target_pid) is int and target_start and target_ns
-                    and target_ns == os.readlink("/proc/self/ns/pid")):
+                    and target_ns == process_namespace_identity()):
                 if native_lifetime(expected_agent.get("harness"),
                                    expected_agent.get("session_id"),
                                    pid=target_pid, pid_start=target_start,
@@ -6004,9 +6000,9 @@ def _prompt_foreground_proof(pane, harness, expected_sid):
     pid, start = foreground["pid"], foreground["start"]
     if _proc_start_ticks(pid) != start:
         return None
+    namespace = process_namespace_identity(pid)
     try:
-        namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        if (namespace != os.readlink("/proc/self/ns/pid")
+        if (not namespace or namespace != process_namespace_identity()
                 or _proc_start_ticks(pid) != start
                 or not attachment and _prompt_process_session(pane, harness, info) != (expected_sid, None)):
             return None
@@ -6245,7 +6241,7 @@ def _watch_readiness_result(target, native_state, identity, result, server, *,
             or current.get("pane_id") not in {identity.get("pane"), "-"}
             or current.get("pid") != expected_pid
             or str(current.get("pid_start") or "") != expected_start
-            or current.get("pid_namespace") != os.readlink("/proc/self/ns/pid")):
+            or current.get("pid_namespace") != process_namespace_identity()):
         return SimpleNamespace(state="unknown", reason="shared-readiness-native-identity-changed")
     native_identity = {
         "harness": identity["harness"], "session_id": identity["session_id"],
@@ -9697,14 +9693,13 @@ def _peer_reference_access_evidence(harness, sid, *, binding=None, native_owner=
             pid, start = native_owner
         else:
             return None
-        argv = [part.decode("utf-8", "replace") for part in
-                Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0") if part]
+        argv = [part.decode("utf-8", "replace") for part in process_row.argv(int(pid)) or () if part]
         evidence = {
             "schema": "peer-read-access-observation-v1",
             "observed_at": time.monotonic(),
             "recipient": {"harness": harness, "session_id": sid},
             "local_process": {"pid": int(pid), "start": str(start), "argv": argv,
-                              "pid_namespace": os.readlink(f"/proc/{int(pid)}/ns/pid")},
+                              "pid_namespace": process_namespace_identity(int(pid))},
         }
         return evidence if peer_message._reference_access_evidence_valid(evidence, recipient) else None
     except Exception:
@@ -9846,8 +9841,8 @@ def _window_first_input(identity):
     if identity.get("session_id") is not None or not isinstance(seat, list) or len(seat) != 2:
         return None
     try:
-        namespace = os.readlink(f"/proc/{int(seat[0])}/ns/pid")
-    except (OSError, ValueError, TypeError):
+        namespace = process_namespace_identity(int(seat[0]))
+    except (ValueError, TypeError):
         return None
     proof = {"schema": "peer-first-input-process-v1", "harness": identity.get("harness"),
              "pid": seat[0], "start": str(seat[1] or ""), "pid_namespace": namespace, "pane_id": pane}

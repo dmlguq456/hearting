@@ -1451,8 +1451,9 @@ def _scan_macos_process_table() -> ProcessTableScan:
 
     The kernel withholds the environment of Apple's own programs, so a tag comes from the
     process's lineage (`process_row.lineage_environ`): its nearest live ancestor that shows
-    one. An Apple program whose parent has ended is the one that cannot be told. It is a
-    denied environment, judged for each attempt by `_denied_process_outside_attempt`.
+    one. An Apple program under launchd, an orphan or launchd's own, is the one that cannot be
+    told. It is a denied environment, judged for each attempt by its start and its coalition
+    (`_denied_process_outside_attempt`).
     """
 
     scan = _macos_group_scan()

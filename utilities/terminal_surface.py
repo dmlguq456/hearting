@@ -40,8 +40,11 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from typing import Optional
+
+import process_row
 
 
 _HERE = Path(__file__).resolve().parent
@@ -266,6 +269,9 @@ def pane_surface(pane, *, tmux=None, herdr_session=None):
 def _proc_table():
     """``(pid, group, tty)`` of every live process this user owns, read once."""
     rows = []
+    if sys.platform == "darwin":
+        read = (process_row.row(pid) for pid in process_row.own_pids() or ())
+        return [(row["pid"], row["pgid"], row["tty"]) for row in read if row and row["state"] != "Z"]
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -293,13 +299,14 @@ def _foreground_members(group, tty, table=None):
         if pgrp != group or terminal != tty:
             continue
         try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            record = _process(pid)
-            if (not raw.endswith(b"\0") or len(raw) > 65536 or not record
+            words, record = process_row.argv(pid), _process(pid)
+            if words is None or sys.platform != "darwin" and words.pop() != b"":
+                continue  # Linux ends the last word with a NUL; without it the line was cut
+            if (not words or sum(len(word) + 1 for word in words) > 65536 or not record
                     or record[2] != group or record[3] != tty):
                 continue
-            members.append({"pid": pid, "argv": [part.decode("utf-8") for part in raw[:-1].split(b"\0")]})
-        except (OSError, UnicodeError):
+            members.append({"pid": pid, "argv": [word.decode("utf-8") for word in words]})
+        except UnicodeError:
             continue
     return members
 
@@ -554,10 +561,7 @@ def _opencode_turn(observed):
 
 
 def _cwd(pid):
-    try:
-        return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return None
+    return process_row.cwd(pid, 2)
 
 
 def next_cell(layout):
@@ -931,10 +935,9 @@ class TmuxSurface:
             return False
         try:
             pid = int(found[0])
-            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            if int(stat[5]) != pid:
-                return False
-        except (OSError, ValueError, IndexError):
+        except ValueError:
+            return False
+        if (process_row.row(pid) or {}).get("tpgid") != pid:
             return False
         lines = [line.rstrip() for line in (self._tmux("capture-pane", "-p", "-t", self._target(pane))
                                             or "").splitlines()

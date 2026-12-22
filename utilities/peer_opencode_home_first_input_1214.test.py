@@ -32,7 +32,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
 import peer_address
+import process_row
 import session_shell
+from dispatch_contract import process_namespace_identity
 from fleet import process_identity
 
 READ_IDENTITY = process_identity.process_identity  # the real reader: the fixture replaces it per test
@@ -123,7 +125,7 @@ class _Home(unittest.TestCase):
     def proof(self):
         return {"schema": "peer-first-input-process-v1", "harness": "opencode",
                 "pid": self.native["pid"], "start": self.native["start"],
-                "pid_namespace": os.readlink(f"/proc/{self.native['pid']}/ns/pid"), "pane_id": self.pane}
+                "pid_namespace": process_namespace_identity(self.native["pid"]), "pane_id": self.pane}
 
     def made(self):
         """The first input made a session: the native's selection republishes its seat."""
@@ -387,8 +389,7 @@ class ServiceReceiptTest(_Home):
         pid, chain = os.getpid(), []
         while pid > 1:
             chain.append(pid)
-            with open("/proc/%d/stat" % pid) as handle:
-                pid = int(handle.read().rsplit(") ", 1)[1].split()[1])
+            pid = (process_row.row(pid) or {}).get("parent", 0)
         self.assertNotIn(self.native["pid"], chain)
 
     def assert_unbound(self):

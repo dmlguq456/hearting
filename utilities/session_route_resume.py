@@ -28,6 +28,8 @@ import sys
 import time
 import types
 
+import process_row
+
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test
 except ImportError:  # a partial tree without it: no record
@@ -296,12 +298,7 @@ def _launch_key(pid):
     keeps pid and birth, so it is automatically the same opening, and every
     other opening — even one whose hook was cancelled twice — is a new one.
     """
-    start = None
-    try:
-        start = (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19].decode()
-    except (OSError, ValueError, IndexError):
-        pass
-    return {"pid": pid, "start": start}
+    return {"pid": pid, "start": (process_row.row(pid) or {}).get("start")}
 
 
 def _claim_once(harness, sid, launch):
@@ -329,6 +326,8 @@ def _claim_once(harness, sid, launch):
 
 
 def _direct_children(pid):
+    if sys.platform == "darwin":
+        return sorted(process_row.children(pid) or ())
     children = []
     try:
         entries = list(Path("/proc").iterdir())
@@ -347,10 +346,12 @@ def _direct_children(pid):
 
 
 def _looks_like(harness, pid):
+    argv = process_row.argv(pid)
+    if argv and argv[0] and Path(argv[0].decode("utf-8", "replace")).name == harness:
+        return True
+    if sys.platform == "darwin":
+        return process_row.name(pid) == harness
     try:
-        argv0 = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")[0]
-        if argv0 and Path(argv0.decode("utf-8", "replace")).name == harness:
-            return True
         return (Path("/proc") / str(pid) / "comm").read_text().strip() == harness
     except OSError:
         return False
@@ -385,7 +386,7 @@ def _wait_sid(harness, parent_pid, timeout=None):
                 sid = _proven_sid(harness, pid)
                 if sid:
                     return sid
-        if not Path("/proc", str(parent_pid)).exists() and not _direct_children(parent_pid):
+        if not process_row.exists(parent_pid) and not _direct_children(parent_pid):
             return None
         if time.monotonic() >= deadline:
             return None

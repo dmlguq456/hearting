@@ -247,6 +247,10 @@ def process_identity(pid, harness, *, live_codex=None, codex_observation=None):
 
 def _proc_stat(pid):
     try:
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            fields = procscan._stat_fields(pid)
+            return int(fields[1]), fields[19]
         with open(f"/proc/{int(pid)}/stat", "rb") as handle:
             raw = handle.read(8192)
         fields = raw[raw.rindex(b") ") + 2:].split()
@@ -257,8 +261,8 @@ def _proc_stat(pid):
 
 def _proc_argv(pid, *, max_bytes=32768):
     try:
-        with open(f"/proc/{int(pid)}/cmdline", "rb") as handle:
-            raw = handle.read(max_bytes + 1)
+        from .collectors import procscan
+        raw = procscan._raw_cmdline(int(pid), max_bytes + 1)
     except (OSError, ValueError):
         return None
     if not raw or len(raw) > max_bytes:
@@ -399,7 +403,11 @@ def launch_context(pid, harness, session_id):
         return None
     argv = _proc_argv(pid)
     try:
-        cwd = os.readlink(f"/proc/{pid}/cwd")
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            cwd = procscan._read_cwd(pid)[0] or None
+        else:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         cwd = None
     _parent, after = _proc_stat(pid)
