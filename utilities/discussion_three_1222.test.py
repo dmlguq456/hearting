@@ -55,6 +55,7 @@ class Leg:
 
     def __init__(self, base, jobs):
         self.base, self.jobs, self.calls, self.rows, self.refuse, self.closed, self.launched = base, Path(jobs), [], {}, None, [], None
+        self.ending = False           # (its worker is done, its route has not ended yet)
         base.mkdir(exist_ok=True)
 
     def _write(self):
@@ -103,7 +104,9 @@ class Leg:
 
     def outcome(self, _jobs, attempt):
         report = self.rows[attempt][1].get("report")
-        return {"classification": "success" if report else "failure", "handoff": "artifact: %s\nverdict: PASS\nblocker: none" % report}
+        if self.ending or not report:           # (a route that has not ended: `delivery` in route_authority.decide_continuation)
+            return {"classification": "attention", "required_action": "finish-workflow"}
+        return {"classification": "success", "handoff": "artifact: %s\nverdict: PASS\nblocker: none" % report}
 
     def running(self):
         return [aid for aid, (status, _meta) in self.rows.items() if status == "open"]
@@ -320,6 +323,18 @@ class Guests(Three):
                 self.discuss()
                 record = pr.load(other)
                 self.assertEqual((record["state"], len(record["reports"]), len(self.leg.closed)), (state, 1, 0 if said else 1))
+
+    def test_2_an_answer_is_waited_for_until_its_route_has_ended(self):
+        # 12-23, the first real one: the panel read the discussion in the 27 seconds between the worker's sealed report and the end of its
+        # route, and the answer was written down as none.
+        rq = self.alone()
+        self.leg.ending = True
+        self.leg.ends(ANSWER)
+        for _look in range(2):
+            record = pr.load_settled(rq)
+            self.assertEqual((record["state"], record["reports"], self.leg.closed, record["guest"].get("over")), ("open", [], [], None))
+        self.leg.ending = False
+        self.assertEqual([(report["kind"], report["result"]) for report in pr.load_settled(rq)["reports"]], [("partial", "그림은 산출물 폴더에 둔다")])
 
     def test_2_beside_a_session_and_two_of_them(self):
         self.begin()
