@@ -1336,19 +1336,28 @@ _ARTIFACT_VERDICT_HEAD_BYTES = 4096
 
 
 # One report often keeps every round of a review: a round that failed, then the round that checked the
-# correction, below it or above it. The verdict read is this attempt's, never the first one in the file.
-_REPORT_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
-_REPORT_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]*([^\n]*)", re.MULTILINE)
-_ROUND_LABEL_RE = re.compile(r"\bround[ _-]*(\d+)|라운드[ ]*(\d+)|(\d+)[ ]*(?:회차|라운드|차(?![가-힣]))", re.IGNORECASE)
+# correction, below it or above it. The verdict read is this attempt's where the report tells which it is.
+_REPORT_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^[ \t]{0,3}\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
+_REPORT_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})([^\n]*)", re.MULTILINE)
+_ROUND_LABEL_RE = re.compile(
+    r"\bround[ _-]*(\d{1,3})|라운드[ ]*(\d{1,3})|(?<!\d)(\d{1,3})[ ]*(?:회차|라운드|차(?![가-힣]))", re.IGNORECASE)
 _REVIEW_TITLE_RE = re.compile(r"review|검토|리뷰|\U0001F4CB", re.IGNORECASE)
-_ATTEMPT_LINE_RE = re.compile(r"^[\s*_>-]*(?:attempt|시도)\b[^\n]*", re.IGNORECASE | re.MULTILINE)
-# Every way a report states a verdict. Only `_ARTIFACT_VERDICT_RE` is read as one; the others tell
-# that a round exists, so an older heading is not taken for its verdict.
+_ATTEMPT_LINE_RE = re.compile(r"^[ \t*_>-]*(?:attempt|시도)\b[^\n]*", re.IGNORECASE | re.MULTILINE)
+
+
+def _closed_names(*kinds):
+    return "|".join(_audit_form_pattern(label.split(":", 1)[-1].strip())
+                    for kind, label in _AUDIT_VERDICT_FORMS if kind in kinds)
+
+
+# Every way a report states its verdict: the heading, the unit's token line, a closed review verdict. Only
+# `_ARTIFACT_VERDICT_RE` is read as a verdict; the others can only tell that a heading is not the last word.
+# A list item, a table cell or a quote speaks of one item, not of the report.
 _VERDICT_STATEMENT_RE = re.compile(
-    r"^[ \t]{0,3}(?:#{1,6}[ \t]*)?[-*_`>| \t]*(?:\d+[.)][ \t]*)?(?:(?:final|review|최종|검토)[ \t]*)?"
-    r"(?:verdict|평결|판정)[ \t]*(?:\([^)\n]*\))?[\s*_`:\uff1a|(\u2014\u2013-]*"
-    r"(?:(?P<fail>🔴(?![\s*]*0)|❌|FAIL|BLOCKED|불합격|수정 후 병합|changes requested|보류|hold\b)"
-    r"|(?P<ok>✅|🟢|🟡|🔴|PASS|통과|no issues|병합|merge\b))",
+    r"^[ \t]{0,3}(?:#{1,6})?[*_` \t]*(?:\d+[.)][ \t]*)?(?:(?:final|review|최종|검토)[ \t]*)?"
+    r"(?:verdict|평결|판정)(?:[ \t]*\([^)\n]*\))?[\s*_`:\uff1a(\u2014\u2013-]*"
+    r"(?:(?P<fail>🔴(?![\s*]*0)|❌|FAIL|BLOCKED|불합격|" + _closed_names("fix", "hold") + r")"
+    r"|(?P<ok>✅|🟢|🟡|🔴|PASS|통과|no issues|" + _closed_names("merge") + r"))",
     re.IGNORECASE | re.MULTILINE)
 
 
@@ -1356,7 +1365,7 @@ def _round_label(heading: str) -> int:
     """The highest round a heading names (`Round 2`, `2회차`, `R9` in a review's title), or 0."""
     found = [int(number) for match in _ROUND_LABEL_RE.findall(heading) for number in match if number]
     if _REVIEW_TITLE_RE.search(heading):
-        found += [int(number) for number in re.findall(r"\bR(\d+)\b", heading)]
+        found += [int(number) for number in re.findall(r"\bR(\d{1,3})\b", heading)]
     return max(found, default=0)
 
 
@@ -1364,81 +1373,85 @@ def _names_attempt(text: str, attempt_id: str) -> bool:
     return attempt_id in text or any(attempt_id.startswith(short) for short in re.findall(r"att-[0-9a-f]{8,}", text))
 
 
-def _current_round_verdict(text: str, attempt_id: str = "") -> str:
-    """The verdict heading of this attempt's section, else of the latest numbered round.
+def _agreed_verdict(statements) -> str:
+    """The heading's verdict when these statements all say the same thing, else ""."""
+    declared = [verdict for _at, verdict, _ok in statements if verdict]
+    return declared[-1] if declared and len({ok for _at, _verdict, ok in statements}) == 1 else ""
 
-    `unstated` when the order cannot be told, or when that round states its verdict in another form.
-    """
-    text = _REPORT_FENCE_RE.sub(lambda block: re.sub(r"[^\n]", " ", block.group()), text)
-    headings = [(match.start(), len(match.group(1)), match.group(2)) for match in _REPORT_HEADING_RE.finditer(text)]
-    statements: list[dict] = []
-    stated = set()
-    previous = -1
+
+def _current_round_verdict(text: str, attempt_id: str = "", *, failed: bool = False) -> str:
+    """The verdict heading of this attempt's section, else of the latest numbered round, where the report
+    tells which that is; "" when it does not. `failed`: the report opens on a FAIL or BLOCKED heading."""
+    text = _REPORT_FENCE_RE.sub("\n", text)
+    headings = [(match.start(), len(match.group(1)), match.group(2), _round_label(match.group(2)))
+                for match in _REPORT_HEADING_RE.finditer(text)]
+    statements, rounds, seen = [], [], 0   # rounds: (position, verdict, number) of each verdict heading
     for match in _VERDICT_STATEMENT_RE.finditer(text):
         at = match.start()
-        stated.add(at)
-        line = text[at:].split("\n", 1)[0]
-        declared = _ARTIFACT_VERDICT_RE.match(text, at)
-        named = [(level, _round_label(title)) for start, level, title in headings
-                 if previous < start < at and _round_label(title)]
-        label = max([_round_label(line), *(n for level, n in named if level == min(named)[0])])
-        entry = {"at": {at}, "ok": bool(match["ok"]), "round": label,
-                 "verdict": declared.group(1).upper() if declared else ""}
-        previous = at
-        if statements and not named and statements[-1]["ok"] == entry["ok"]:
-            statements[-1]["at"].add(at)   # the same round says it again (a token line beside the heading)
-            statements[-1]["verdict"] = entry["verdict"] or statements[-1]["verdict"]
-        else:
-            statements.append(entry)
-    if not statements:
-        return "unstated"
+        end = text.find("\n", at)
+        line = text[at:end if end >= 0 else len(text)][:256]
+        declared = _ARTIFACT_VERDICT_RE.match(line)
+        verdict = declared.group(1).upper() if declared else ""
+        statements.append((at, verdict, bool(match["ok"])))
+        if verdict:
+            first = seen
+            while seen < len(headings) and headings[seen][0] <= at:
+                seen += 1
+            depth = next((level for start, level, _title, _number in headings[first:seen] if start == at), 6)
+            named = [(level, number) for start, level, _title, number in headings[first:seen]
+                     if start < at and number and level <= depth]   # a deeper note names no section of this heading
+            if named or not rounds or rounds[-1][1] != verdict:   # else the same round says it again
+                rounds.append((at, verdict, max([_round_label(line), *(n for level, n in named if level == min(named)[0])])))
+    if not rounds or failed and rounds[0][1] == "PASS":   # an opening FAIL inside a code block still stands
+        return ""
+    last, _verdict, latest = rounds[-1]
+    later = any(start > last and level <= depth and number > max(latest, 1) for start, level, _title, number in headings)
+    agreed = _agreed_verdict(statements)
+    if agreed:   # a FAIL is not carried into a later round that says no verdict of its own
+        return "" if later and agreed != "PASS" else agreed
 
-    own = []
-    for index, (start, level, title) in enumerate(headings if attempt_id else ()):
-        end = headings[index + 1][0] if index + 1 < len(headings) else len(text)
-        if not (_names_attempt(title, attempt_id) or any(
-                _names_attempt(line, attempt_id) for line in _ATTEMPT_LINE_RE.findall(text[start:end]))):
-            continue
-        at = min((at for entry in statements for at in entry["at"] if at >= start), default=None)
-        if at is not None and not any(start < other < at and depth <= level and (
-                _round_label(name) or "att-" in name or "\U0001F4CB" in name) for other, depth, name in headings):
-            own.append(next(entry for entry in statements if at in entry["at"]))
-    if own and len({entry["ok"] for entry in own}) == 1:
-        return own[-1]["verdict"] or "unstated"
+    for index, (start, level, title, _number) in enumerate(headings if attempt_id else ()):
+        body = text[start:headings[index + 1][0] if index + 1 < len(headings) else len(text)]
+        if _names_attempt(title, attempt_id) or any(
+                _names_attempt(line, attempt_id) for line in _ATTEMPT_LINE_RE.findall(body)):
+            stop = next((other for other, below, name, number in headings[index + 1:] if below <= level and (
+                number or "att-" in name or "\U0001F4CB" in name)), len(text))
+            section = [entry for entry in statements if start <= entry[0] < stop]
+            if section:
+                return _agreed_verdict(section)
 
-    rounds = [entry["round"] for entry in statements]
-    depth = next((level for start, level, _title in reversed(headings) if start <= previous), 6)
-    if any(start > previous and level <= depth and _round_label(title) > max(rounds + [1])
-           for start, level, title in headings):
-        return "unstated"   # a later round is there and says no verdict that can be read
-    if len({entry["ok"] for entry in statements}) == 1:
-        return next((entry["verdict"] for entry in reversed(statements) if entry["verdict"]), "unstated")
-    numbered = [number for number in rounds if number]
-    if numbered and rounds[-1] > 1 and numbered == sorted(set(numbered)) and 0 not in rounds[rounds.index(numbered[0]):]:
-        return statements[-1]["verdict"] or "unstated"   # each round written below the one before
-    if len(numbered) > 1 and numbered == sorted(set(numbered), reverse=True) and 0 not in rounds[:len(numbered)]:
-        return statements[0]["verdict"] or "unstated"    # the latest round written on top
-    return "unstated"
+    numbers = [number for _at, _verdict, number in rounds]
+    known = [number for number in numbers if number]
+    if numbers[-1] > 1 and known == sorted(set(known)) and numbers[-len(known):] == known:
+        verdict, newer = rounds[-1][1], [entry for entry in statements if entry[0] > last]   # written below the others
+    elif len(known) > 1 and known == sorted(set(known), reverse=True) and numbers[:len(known)] == known:
+        verdict, newer = rounds[0][1], [entry for entry in statements if entry[0] < rounds[0][0]]   # written on top
+        later = False
+    else:
+        return ""
+    return "" if later or any(ok != (verdict == "PASS") for _at, _verdict, ok in newer) else verdict
 
 
 def artifact_declared_verdict(path: Path, attempt_id: str = "") -> str:
-    """The verdict declared by structured evidence or by a report's heading for the current round.
+    """The verdict declared by structured evidence or a report opening heading.
 
     Returns `PASS`/`FAIL`/`BLOCKED`, `unstated` when the artifact declares no
-    such heading (or which round it belongs to cannot be told), or `unreadable`
-    when the file cannot be read. Without `attempt_id` a file counts as declaring
-    a verdict only when a heading opens it, inside the first 4KB. With it, the
-    file is that review attempt's own report and its later rounds are read too.
+    such heading, or `unreadable` when the head cannot be read.
+
+    A report that keeps several rounds is read further. An opening FAIL or BLOCKED
+    becomes a PASS only where a later round, or this attempt's own section, clearly
+    has a PASS heading; otherwise it stands. With `attempt_id` the file is that
+    review attempt's own report: a heading past the opening is read too, and an
+    opening PASS that the report contradicts is `unstated`, so the handoff decides.
     """
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             head = handle.read(_ARTIFACT_VERDICT_HEAD_BYTES)
-            if path.suffix.lower() != ".json" and (attempt_id or _ARTIFACT_VERDICT_RE.search(head)):
-                return _current_round_verdict(head + handle.read(), attempt_id)
     except OSError:
         return "unreadable"
-    if path.suffix.lower() == ".json":
+    structured = path.suffix.lower() == ".json"
+    if structured:
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
@@ -1452,7 +1465,21 @@ def artifact_declared_verdict(path: Path, attempt_id: str = "") -> str:
                 if verdict in verdicts:
                     return verdict
     match = _ARTIFACT_VERDICT_RE.search(head)
-    return match.group(1).upper() if match else "unstated"
+    opening = match.group(1).upper() if match else "unstated"
+    failed = opening in {"FAIL", "BLOCKED"}
+    if structured or not (attempt_id or failed):
+        return opening
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return opening
+    current = _current_round_verdict(text, attempt_id, failed=failed)
+    if failed and attempt_id and current == "PASS":
+        # The gates read the same report without the attempt. A PASS they would not read is not one.
+        current = _current_round_verdict(text, failed=True)
+    if failed:
+        return current or opening
+    return current or "unstated"
 
 
 def review_artifact_conflict(envelope_verdict: str, declared: str) -> str:

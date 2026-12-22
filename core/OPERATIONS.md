@@ -1075,10 +1075,12 @@ normal success marker, and neither can a registered reviewer's report whose verd
 cannot be read. The runtime reads one heading line of the report,
 `## Verdict: PASS` or `## Verdict: FAIL` (`평결` for `Verdict`), or a structured
 `verdict`; without one, only the attempt's own PASS handoff completes the review.
-Where a report keeps earlier rounds, the verdict is the one in this attempt's section
-(its attempt id in the heading or an `Attempt:` line), else in the latest numbered
-round (`Round N`), written below or above the others; when that order cannot be told,
-or the latest round has no such heading, the verdict is unread and no FAIL is guessed.
+A FAIL or BLOCKED heading that opens a report stands. Where the report keeps earlier
+rounds, it gives way to a PASS heading only in a later numbered round (`Round N`,
+written below or above) or in this attempt's own section (its attempt id in the heading
+or an `Attempt:` line); a passing item, a numbered subsection or a closed verdict line
+does not withdraw it. Past the opening, a reviewer's own report is read the same way, and
+where the order cannot be told the verdict is unread and the handoff decides.
 Structured verdict evidence and a review report's declared
 result share this rule; an evidence-bound owner closure keeps its separate,
 reduced-independence meaning. A legacy marker that committed BLOCKED evidence

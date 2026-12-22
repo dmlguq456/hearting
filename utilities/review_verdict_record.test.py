@@ -7,6 +7,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -17,6 +18,7 @@ import dispatch_completion_join as J
 import dispatch_contract as D
 import dispatch_supervision as SUP
 import review_round_cap as ROUND
+import codex_dispatch_terminal as T
 from codex_dispatch_terminal import artifact_declared_verdict, inspect_terminal_attempt
 
 spec = importlib.util.spec_from_file_location("verdict_record_fixture", ROOT / "utilities/dispatch_completion_marker.test.py")
@@ -62,15 +64,37 @@ STACKED_REPORTS = {
     "the section heading names the attempt, latest on top": (
         "## {aid}\n\n## Verdict: {new}\n\n## " + OTHER + "\n\n## Verdict: {old}\n"),
 }
+# A FAIL heading stays the verdict, whatever else the report says of its items or of the round before.
+FAILED_REPORTS = {
+    "an item that passes": "## Verdict: FAIL\n\n## 항목 2\n\n- 판정: 통과\n",
+    "a table of items": "## Verdict: FAIL\n\n## 볼 것\n\n| 판정 | 통과 |\n|---|---|\n",
+    "a suggestion": "## Verdict: FAIL\n\n## 🟡 Suggested\n\n- 판정: 🟡 (non-blocking)\n",
+    "the check of the round before": (
+        "Final verdict: changes requested — head 0483a5553\n\n## 📋 Code Review Results\n\n## Verdict: FAIL\n\n"
+        "## 2회차 🔴 종결 확인\n\n- 1건 open\n"),
+    "numbered item sections": "## Verdict: FAIL\n\n## 4회차 항목 닫힘\n\n판정: 통과\n\n## 2차 🔴 대조\n\n**판정**: ✅\n",
+    "a round title under the heading": "## Verdict: FAIL\n\n## 📋 Code Review Results (2회차 · 닫힘 확인)\n\n🔴 1건 open\n",
+    "a BLOCKED round": "## Verdict: BLOCKED\n\n## Round 2 findings\n\n**Verdict** ✅ No issues\n",
+    "the heading quoted from a fixture": "```\n## Verdict: FAIL\n```\n\n## Verdict: PASS\n",
+}
 # Reports of a passing round whose place among the rounds, or whose verdict, the runtime cannot read.
+# {body} puts the older FAIL heading inside the opening 4 KB or past it.
 UNREAD_ROUNDS = {
     "sections without a round or an attempt": (
-        "## 📋 Code Review Results\n\n## Verdict: FAIL\n\n# Independent implementation review — source ca01bdf4\n\n## Verdict: PASS\n"),
+        "## 📋 Code Review Results\n\n{body}## Verdict: FAIL\n\n# Independent implementation review — source ca01bdf4\n\n## Verdict: PASS\n"),
     "the latest round has no heading the runtime reads": (
-        "## 📋 Code Review Results\n\n## Verdict: FAIL\n\n## Round 2\n\n**Verdict** ✅ No issues\n"),
+        "## 📋 Code Review Results\n\n{body}## Verdict: FAIL\n\n## Round 2\n\n**Verdict** ✅ No issues\n"),
     "the latest round points at another file": (
-        "## 📋 Code Review Results (round 1)\n\n## Verdict: FAIL\n\n## Round 2 (closure check)\n\n"
+        "## 📋 Code Review Results (round 1)\n\n{body}## Verdict: FAIL\n\n## Round 2 (closure check)\n\n"
         "See round_2.md — prior 🔴 closed. Verdict: ✅ No issues\n"),
+    **{f"{name}, {line}": text.replace("{line}", line) for line in ("Final verdict: mergeable", "최종 판정: 병합 가능") for name, text in {
+        "a closed verdict in a new section": (
+            "## 📋 Code Review Results\n\n{body}## Verdict: FAIL\n\n## Re-check after correction\n\n**{line}** — head 0483a5553\n"),
+        "a closed verdict on the first line": (
+            "{line} — head 0483a5553\n\n## Closure check\n\n{body}## Earlier review\n\n## Verdict: FAIL\n"),
+        "a closed verdict in this attempt's section": (
+            "## Re-check\n\nAttempt: `{aid}`\n\n{line} — head 0483a5553\n\n{body}## Earlier review\n\n## Verdict: FAIL\n"),
+    }.items()},
 }
 
 
@@ -233,30 +257,99 @@ class ReviewVerdictRecordTest(unittest.TestCase):
                     self.complete(aid)
                 self.assertEqual((self.dir / "plan-check.json").read_bytes(), accepted)
 
-    def test_a_round_that_cannot_be_told_is_unread_and_its_handoff_decides(self):
+    def complete_refused(self, aid, reason="$"):
+        with self.assertRaisesRegex(ValueError, "^" + REFUSED + reason):
+            self.complete(aid)
+        self.assertFalse((self.dir / "plan-check.json").exists())
+
+    def test_a_fail_heading_stands_whatever_else_the_report_says(self):
+        for index, (name, text) in enumerate(FAILED_REPORTS.items()):
+            with self.subTest(name):
+                self.report = self.f.artifact / f"reviews/failed-{index}.md"
+                self.report.write_text(text)
+                opening = T._ARTIFACT_VERDICT_RE.search(text).group(1)
+                aid = f"att-failed-{index}"
+                self.assertEqual((artifact_declared_verdict(self.report), artifact_declared_verdict(self.report, aid)),
+                                 (opening, opening))
+                self.row(aid, "PASS")
+                self.complete_refused(aid)   # a registered review, even with a PASS handoff
+                self.row(aid + "-owner", "PASS")
+                self.f.jobs.write_text(self.f.jobs.read_text().replace("worker_type=review", "worker_type=owner"))
+                self.complete_refused(aid + "-owner")   # and the review an owner completes itself
+
+    def test_a_round_that_cannot_be_told_keeps_the_opening_verdict(self):
+        for index, (name, text) in enumerate(UNREAD_ROUNDS.items()):
+            with self.subTest(name, older="in the opening"):
+                aid = f"att-unread-opening-{index}"
+                self.report = self.f.artifact / f"reviews/unread-opening-{index}.md"
+                self.report.write_text(text.replace("{body}", "").replace("{aid}", aid))
+                self.row(aid, "PASS")
+                self.assertEqual((artifact_declared_verdict(self.report), artifact_declared_verdict(self.report, aid)), ("FAIL", "FAIL"))
+                self.complete_refused(aid)
+
+    def test_a_round_past_the_opening_that_cannot_be_told_is_unread_and_its_handoff_decides(self):
         for index, (name, text) in enumerate(UNREAD_ROUNDS.items()):
             with self.subTest(name):
-                self.report = self.f.artifact / f"reviews/unread-{index}.md"
-                self.report.write_text(text)
-                self.row(f"att-unread-fail-{index}", "FAIL")
-                self.assertEqual(artifact_declared_verdict(self.report, f"att-unread-fail-{index}"), "unstated")
-                self.assertEqual(artifact_declared_verdict(self.report), "unstated")   # the gate reads the same
-                with self.assertRaisesRegex(ValueError, "under this round's own `## Round N` heading"):
-                    self.complete(f"att-unread-fail-{index}")
-                row = J.exact_attempt_row(self.f.jobs, f"att-unread-fail-{index}")
-                self.assertTrue(J.settle_finished_attempt(self.f.jobs, row)["closed"])
-                self.row(f"att-unread-pass-{index}", "PASS")
-                self.complete(f"att-unread-pass-{index}")
+                self.setUp()
+                failed, passed = f"att-unread-fail-{index}", f"att-unread-pass-{index}"
+                self.report.write_text(text.replace("{body}", LONG + "\n").replace("{aid}", failed))
+                self.row(failed, "FAIL")
+                self.assertEqual((artifact_declared_verdict(self.report), artifact_declared_verdict(self.report, failed)), ("unstated", "unstated"))
+                self.complete_refused(failed, ".*under this round's own `## Round N` heading")
+                self.assertTrue(J.settle_finished_attempt(self.f.jobs, J.exact_attempt_row(self.f.jobs, failed))["closed"])
+                self.report = self.f.artifact / "reviews/unread-pass.md"
+                self.report.write_text(text.replace("{body}", LONG + "\n").replace("{aid}", passed))
+                self.row(passed, "PASS")
+                self.assertNotIn("review_verdict_conflict", self.handoff(passed))
+                self.complete(passed)
                 marker, ready = self.gate()
-                self.assertEqual((marker["attempt_id"], ready.state), (f"att-unread-pass-{index}", "ready"), ready)
+                self.assertEqual((marker["attempt_id"], ready.state), (passed, "ready"), ready)
+
+    def test_every_closed_review_verdict_tells_that_an_older_heading_is_not_the_last_word(self):
+        for kind, line in T._AUDIT_VERDICT_FORMS:
+            older = "FAIL" if kind == "merge" else "PASS"
+            for name, text in (("above", f"## Verdict: {older}\n\n## Re-check\n\n{line} — head 0483a5553\n"),
+                               ("below", f"{line} — head 0483a5553\n\n## Earlier review\n\n## Verdict: {older}\n")):
+                with self.subTest(line, older=name):
+                    self.report.write_text("## Review\n\n" + LONG + "\n" + text)
+                    self.assertEqual(artifact_declared_verdict(self.report, AID), "unstated")
+                    self.report.write_text(text)   # in the opening a FAIL stands, and a PASS is no longer read as one
+                    self.assertEqual(artifact_declared_verdict(self.report, AID), "FAIL" if older == "FAIL" else "unstated")
+                    self.assertEqual(artifact_declared_verdict(self.report), older)
+
+    def test_a_pass_the_gates_would_not_read_is_not_accepted(self):
+        # Only the attempt id tells the order here, and the gates read the report without it.
+        self.report.write_text(f"## {OTHER}\n\n## Verdict: FAIL\n\n## {AID}\n\n## Verdict: PASS\n")
+        self.row(verdict="PASS")
+        self.assertEqual((artifact_declared_verdict(self.report), artifact_declared_verdict(self.report, AID)), ("FAIL", "FAIL"))
+        self.complete_refused(AID)
+
+    def test_a_large_report_is_read_at_once(self):
+        line = "2026-12-22 12:00:00 test output line number with some ordinary text ok\n"
+        for name, text in (
+            ("a closed code block", "```\n" + line * 6000 + "```\n"), ("an unclosed code block", "```\n" + line * 6000),
+            ("blank lines", "\n" * 20000), ("a heading of spaces", "#" + " " * 20000 + "\n"),
+            ("a verdict of spaces", "## Verdict:" + " " * 20000 + "x\n"),
+            ("many rounds", "".join(f"## Notes\n\n## Verdict: {v}\n\n" for v in ("PASS", "FAIL") * 1500)),
+        ):
+            for opening, other in (("PASS", "FAIL"), ("FAIL", "PASS")):   # they differ, so every step of the reading runs
+                with self.subTest(name, opening=opening):
+                    self.report.write_text(f"## Results\n\n## Verdict: {opening}\n\n**Verdict**: {other}\n\n{text}")
+                    took = []
+                    for _ in range(3):
+                        started = time.perf_counter()
+                        artifact_declared_verdict(self.report, AID)
+                        took.append(time.perf_counter() - started)
+                    self.assertLess(min(took), 0.2)
 
     def test_the_order_of_rounds_is_read_only_where_the_report_tells_it(self):
         for name, text, attempt, expected in (
-            ("an unnumbered section after round 2", "## Round 2\n## Verdict: FAIL\n## 📋 Code Review Results\n## Verdict: PASS\n", "", "unstated"),
-            ("one round stated twice, differently", "## Round 2\n## Verdict: FAIL\n## Round 2\n## Verdict: PASS\n", "", "unstated"),
-            ("this attempt's verdict in another form", f"## Round 2 — {OTHER}\n**Verdict** ✅ No issues\n## Round 1\n## Verdict: FAIL\n", OTHER, "unstated"),
+            ("an unnumbered section after round 2", "## Round 2\n## Verdict: FAIL\n## 📋 Code Review Results\n## Verdict: PASS\n", "", "FAIL"),
+            ("one round stated twice, differently", "## Round 2\n## Verdict: FAIL\n## Round 2\n## Verdict: PASS\n", "", "FAIL"),
+            ("this attempt's verdict in another form", f"## Round 2 — {OTHER}\n**Verdict** ✅ No issues\n## Round 1\n## Verdict: FAIL\n", OTHER, "FAIL"),
             ("this attempt named by its short id", "## att-10b87ef4\n## Verdict: PASS\n## att-99999999\n## Verdict: FAIL\n", OTHER, "PASS"),
             ("a finding id is no round", "## Results\n### R7 finding\n## Verdict: FAIL\n## Round 2\n## Verdict: PASS\n", "", "PASS"),
+            ("a pass under a mere note about the next round", "## Results\n## Verdict: FAIL\n### Round 2 대비\n## Verdict: PASS\n", "", "FAIL"),
             ("a note about the next round", "## Results (round 1)\n## Verdict: FAIL\n### Round 2 대비\n", "", "FAIL"),
             ("the state of the prior round", "## Results (round 2)\n## Verdict: PASS\n## round 1 🔴 상태\n", "", "PASS"),
         ):
