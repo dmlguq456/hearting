@@ -1004,6 +1004,8 @@ def _launch_failure_reason(launch):
 _TEMPORARY_REFUSALS = frozenset({
     "admission-busy", "handover-unreadable", "model-worker-governor-denied",
     "opencode-runtime-version-unavailable",   # the version probe also times out on a loaded machine
+    "opencode-runtime-inspection-failed",     # a busy or broken runtime gave no answer to read
+    "child-launch-failed",                    # an OSError around the spawn: mostly host state, not the inputs
 })
 _CAUSE_LIMIT = 240   # a permission comparison runs to thousands of characters; its head names the field
 

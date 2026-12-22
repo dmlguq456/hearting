@@ -1403,7 +1403,7 @@ class WorkStartTest(unittest.TestCase):
         self.assertNotIn("temporary", permanent)
         self.assertNotIn("in about a minute", permanent)
 
-    def test_a_never_started_owner_with_a_permanent_cause_is_not_restarted_by_the_runtime(self):
+    def _start_never_started(self, reason):
         import capacity_auto_resume as CAP
         self.route["nodes"] = []
         def arm(result, route_file, jobs, **kwargs):   # the real wake condition, without a detached process
@@ -1411,8 +1411,24 @@ class WorkStartTest(unittest.TestCase):
             return pause and {"record": "/x.json", "resume_at": "2026-10-07T12:01:00Z", "state": "armed",
                               "cause": pause[1]}
         with mock.patch("capacity_auto_resume.arm", side_effect=arm):
-            result = W.start_work(self.route, self.path, self.jobs,
-                                  run=self._unstarted_run("worker-route-binding-invalid"))
+            return W.start_work(self.route, self.path, self.jobs, run=self._unstarted_run(reason))
+
+    def _assert_restarted_by_the_runtime(self, reason):
+        result = self._start_never_started(reason)
+        self.assertEqual((result["state"], result["reason"], result["required_action"], result["launch_reason"]),
+                         ("waiting-capacity", "owner-launch-not-started", "wait-for-auto-resume", reason), result)
+        self.assertEqual(result["auto_resume"]["state"], "armed")
+        self.assertIn(f"did not start ({reason})", result["next_step"])
+        self.assertNotIn("refused again", result["next_step"])
+
+    def test_an_owner_whose_opencode_inspection_got_no_answer_is_restarted_by_the_runtime(self):
+        self._assert_restarted_by_the_runtime("opencode-runtime-inspection-failed")
+
+    def test_an_owner_whose_process_could_not_be_spawned_is_restarted_by_the_runtime(self):
+        self._assert_restarted_by_the_runtime("child-launch-failed")
+
+    def test_a_never_started_owner_with_a_permanent_cause_is_not_restarted_by_the_runtime(self):
+        result = self._start_never_started("worker-route-binding-invalid")
         self.assertEqual((result["state"], result["reason"], result["required_action"]),
                          ("needs-attention", "owner-launch-not-started", "inspect-preparation"), result)
         self.assertNotIn("auto_resume", result)
