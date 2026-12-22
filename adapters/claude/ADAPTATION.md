@@ -149,7 +149,9 @@ main/orchestrator chooses per job and the wrapper only reflects that choice:
   supervisor when the probe reports support (an explicit `poll`, `unsupported` or `indeterminate` probe keeps
   the one-shot launch without refusal); non-owner and dispatch-depth-2 one-shot workers keep
   `--no-session-persistence`. Owner corrections (`capability-route.py correct`) are accepted from
-  registration and delivered as the next turn of the same `--resume` session; one sent after the
+  registration; one sent while a turn runs joins the result of its current tool call through the same
+  `PostToolUse` hook (`hooks/peer-message-record.py post-tool`, skipped for a subagent's `agent_id`), any
+  other goes with the next turn of the same `--resume` session. One sent after the
   owner ended BLOCKED continues the route through a replacement owner (shared `dispatch_replacement`). `--completion-delivery auto` probes both CLI flags;
   forced supervised mode fails before registration, and the checked legacy path
   is reported as `poll-fallback`. Before each supervised turn the bridge writes
@@ -644,7 +646,7 @@ unimplemented follow-up work.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. Claude PTY and first-input delivery reserve a pending claim, repeat the native pane and draft checks, then mark it unverified immediately before `herdr prompt`. Hook context follows the same boundary immediately before output flush. A write already marked unverified is not sent again.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). Claude PTY and first-input delivery reserve a pending claim, repeat the native pane and draft checks, then mark it unverified immediately before `herdr prompt`. Hook context follows the same boundary immediately before output flush. A write already marked unverified is not sent again.
 
 ## Resume and model fallback
 

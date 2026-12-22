@@ -931,6 +931,60 @@ class SymlinkNotFollowedFixture(RunTestsFixtureBase):
         self.assertIn("collected=1", result.stdout)
 
 
+class NamedSuiteSelectionFixture(unittest.TestCase):
+    """--select with suite files' own paths skips the tree walk and picks exactly
+    what the walk picks; every other selector still walks."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "repo"
+        self.mod = load_runner_module()
+        for rel in ("a.test.py", "lib/b.test.sh", "lib/deep/test_c.py", "lib-x/d.test.py",
+                    "lib/x[1].test.py", ".agent_reports/old.test.py", "lib/__pycache__/e.test.py"):
+            write_suite(self.root, rel, "raise SystemExit(0)\n")
+        (self.root / "lib" / "plain.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "linked.test.py").symlink_to(self.root / "a.test.py")
+        (self.root / "linkdir").symlink_to(self.root / "lib", target_is_directory=True)
+
+    def walked(self, patterns):
+        return [s for s in self.mod.collect_suites(self.root)
+                if any(self.mod.glob_match(self.mod.suite_relpath(self.root, s), g) for g in patterns)]
+
+    def test_named_files_match_the_walk(self):
+        for patterns in (["a.test.py"], ["lib/b.test.sh"], ["lib/deep/test_c.py"],
+                         ["lib/deep/test_c.py", "lib-x/d.test.py", "a.test.py", "lib/b.test.sh", "a.test.py"]):
+            with self.subTest(patterns=patterns):
+                named = self.mod.suites_named_by(self.root, patterns)
+                self.assertEqual(named, self.walked(patterns))
+                self.assertEqual(len(named), len(set(patterns)))
+
+    def test_anything_else_is_left_to_the_walk(self):
+        for patterns in ([], ["lib/*.test.sh"], ["lib"], ["lib/"], ["a.test.py", "lib/*"], ["./a.test.py"],
+                         ["lib/../a.test.py"], [str(self.root / "a.test.py")], ["gone.test.py"],
+                         ["lib/plain.py"], ["lib/x[1].test.py"], ["linked.test.py"], ["linkdir/b.test.sh"],
+                         [".agent_reports/old.test.py"], ["lib/__pycache__/e.test.py"], ["a.test.py/"]):
+            with self.subTest(patterns=patterns):
+                self.assertIsNone(self.mod.suites_named_by(self.root, patterns))
+
+    def test_a_named_run_does_not_walk_the_tree(self):
+        def census(*selectors):
+            args = ["--census", "--root", str(self.root)]
+            for selector in selectors:
+                args += ["--select", selector]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.mod._run_main(args), 0)
+            return out.getvalue()
+
+        before = census("lib/*", "a.test.py")
+        with mock.patch.object(self.mod, "collect_suites", side_effect=AssertionError("walked")):
+            self.assertEqual(census("a.test.py", "lib/b.test.sh"), "collected=2 py=1 sh=1\n")
+            with self.assertRaisesRegex(AssertionError, "walked"):
+                census("lib/*")
+        self.assertEqual(before, census("lib/*", "a.test.py"))
+
+
 class CompareBaselineFixture(RunTestsFixtureBase):
     def _write_report(self, name: str, rows: list[tuple[str, str, str]]) -> Path:
         p = self.root / name
@@ -1955,6 +2009,25 @@ class CiLikeProfileFixture(unittest.TestCase):
         repo = self.root / "repo"
         env = self.mod.build_isolated_env(self.root / "iso", repo)
         self.assertEqual(env["PYTHONPATH"], str(repo))
+
+    def test_isolated_env_keeps_bytecode_in_the_runs_own_root(self):
+        repo = self.root / "repo"
+        (repo / "pkg").mkdir(parents=True)
+        (repo / "pkg" / "mod.py").write_text("VALUE = 7\n", encoding="utf-8")
+        run_root = self.root / "iso"
+        env = self.mod.build_isolated_env(run_root, repo)
+        prefix = Path(env["PYTHONPYCACHEPREFIX"])
+        self.assertTrue(prefix.is_relative_to(run_root))
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", env)
+        # The runner's own hook is already compiled where a suite's Python looks for it.
+        self.assertEqual([p.name.split(".")[0] for p in prefix.rglob("*.pyc")], ["usercustomize"])
+        code = ("import importlib.util as u, pkg.mod, usercustomize as h; print(pkg.mod.__cached__); "
+                "print(u.cache_from_source(h.__file__))")
+        shown = subprocess.run([sys.executable, "-c", code], env=env, cwd=self.root,
+                               capture_output=True, text=True, check=True).stdout.splitlines()
+        for cached in map(Path, shown):
+            self.assertTrue(cached.is_file() and cached.is_relative_to(prefix), cached)
+        self.assertEqual([p for p in repo.rglob("*") if p.suffix == ".pyc"], [])
 
     def test_isolated_env_switches_the_workflow_group_review_off(self):
         # Sealing a cycle in a suite must not start a background model review.

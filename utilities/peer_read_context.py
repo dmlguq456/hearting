@@ -31,7 +31,6 @@ class PeerReadContext:
         self._registry_views = {}
         self._registry_snapshots = {}
         self._jobs_keys = {}
-        self._handover_snapshots = None
         self._handover_ledgers = {}
         self._lineage_graphs = {}
         self._lineage_hot = None     # (the signature object the held graph was built for, that graph)
@@ -187,11 +186,6 @@ class PeerReadContext:
         if raw not in self._jobs_keys:
             self._jobs_keys[raw] = str(Path(jobs).resolve(strict=False))
         return self._jobs_keys[raw]
-
-    def handover_snapshots(self, loader):
-        if self._handover_snapshots is None:
-            self._handover_snapshots = tuple(loader())
-        return self._handover_snapshots
 
     def handover_rows(self, seat, loader):
         key = (str(getattr(seat, "kind", "")), str(getattr(seat, "key", "")))

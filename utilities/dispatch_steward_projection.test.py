@@ -3,6 +3,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
 import copy
 import json
 import os
@@ -21,36 +22,20 @@ from split_module_fixture import patch_split
 
 
 class StewardProjectionTest(unittest.TestCase):
-    def test_snapshot_seat_projection_revalidates_changed_and_unsafe_files(self):
+    def test_the_seats_with_a_handover_file_are_its_names_and_need_no_reading(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch_split(tidy, 'state_root', return_value=Path(directory)):
+            self.assertEqual(handover._snapshot_seat_keys(), set())
             root = Path(directory) / 'handover'
             root.mkdir()
-            path = root / 'fixture.json'
-            doc = dict(schema=handover.SCHEMA, bindings=[],
-                       seat=dict(key='seat-a', kind='pane'), **{'from': dict(sid='origin')})
-            path.write_text(json.dumps(doc))
-            with mock.patch.object(handover, 'read_snapshot', wraps=handover.read_snapshot) as read:
-                self.assertEqual(handover._snapshot_seat_keys(), {'seat-a'})
-                self.assertEqual(handover._snapshot_seat_keys(), {'seat-a'})
-                self.assertEqual(read.call_count, 2)
-                with supervision.route_attention_read_scope():
-                    self.assertEqual(handover._snapshot_seat_keys(), {'seat-a'})
-                    self.assertEqual(handover._snapshot_seat_keys(), {'seat-a'})
-                    self.assertEqual(read.call_count, 3)
-                    doc['seat']['key'] = 'seat-b'
-                    replacement = root / 'replacement'
-                    replacement.write_text(json.dumps(doc))
-                    replacement.replace(path)
-                    self.assertEqual(handover._snapshot_seat_keys(), {'seat-b'})
-                    doc['bindings'] = [dict(jobs='incomplete')]
-                    path.write_text(json.dumps(doc))
-                    with self.assertRaises(ValueError):
-                        handover._snapshot_seat_keys()
-                    path.unlink()
-                    path.symlink_to(replacement)
-                    with self.assertRaises(ValueError):
-                        handover._snapshot_seat_keys()
+            (root / 'seat-a.json').write_text('')
+            (root / 'seat-b.json').symlink_to(root / 'seat-a.json')
+            (root / '.seat-c.json.1.ab.tmp').write_text('{}')
+            with mock.patch.object(handover, 'read_snapshot') as read:
+                for scope in (contextlib.nullcontext(), supervision.route_attention_read_scope()):
+                    with scope:
+                        self.assertEqual(handover._snapshot_seat_keys(), {'seat-a', 'seat-b'})
+            read.assert_not_called()
 
     def test_grouped_role_supersession_matches_original_oracle(self):
         states = {}

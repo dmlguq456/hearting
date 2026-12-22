@@ -1853,6 +1853,15 @@ def _color(args) -> bool:
     return not getattr(args, "json", False) and sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
 
+def connect_harness(name, *, color=False):
+    """`hearting connect <name>`; the panel's settings window saves a connection through it too."""
+    def activate(runtime):
+        return cmd_runtime(build_parser().parse_args(
+            ["runtime", "activate", "--runtime", runtime, "--mode", "packaged"]))
+
+    return harness_connect.connect(name, installed_runtimes("global"), activate, color=color)
+
+
 def cmd_connect(args):
     files = installed_runtimes("global")
     if args.first:
@@ -1861,12 +1870,7 @@ def cmd_connect(args):
         return harness_connect.status(files, color=_color(args))
     if args.harness == "herdr":
         return harness_connect.connect_herdr(_hang_herdr_history_key, color=_color(args))
-
-    def activate(runtime):
-        return cmd_runtime(build_parser().parse_args(
-            ["runtime", "activate", "--runtime", runtime, "--mode", "packaged"]))
-
-    return harness_connect.connect(args.harness, files, activate, color=_color(args))
+    return connect_harness(args.harness, color=_color(args))
 
 
 def cmd_disconnect(args):

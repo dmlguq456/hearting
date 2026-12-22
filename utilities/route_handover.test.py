@@ -1197,6 +1197,141 @@ class Cases:
                 self.assertEqual(peer_request_cmd._route_notes(me, "[bb]", [self.ids["rt-r1"]]), "")
 
 
+    # --- a handover file (session-tidy/handover/<seat>.json) that cannot be read
+    UNREADABLE = {"empty": lambda path: path.write_bytes(b""),
+                  "half": lambda path: path.write_bytes(path.read_bytes()[:path.stat().st_size // 2]),
+                  "refused": lambda path: path.chmod(0)}
+
+    def seat(self, name, *sids):
+        """A pane where ``sids`` started one after another, a while ago."""
+        seat = st.Seat("pane", name, "w1:" + name, harness=self.harness)
+        for order, sid in enumerate(sids):
+            self.starts(seat, sid, "startup", at=st.now_epoch() - 100 + order)
+        return seat
+
+    def starts(self, seat, sid, source="clear", at=None):
+        """``sid`` starts there: the ledger row and the hand-over its start hook records, if any."""
+        at = at or st.now_epoch() + 1
+        st._append_ledger_entry(seat, {"ts": at, "first_seen": at, "harness": self.harness, "sid": sid,
+                                       "event": "start", "source": source})
+        with st.seat_lock(seat.key):
+            return handover.record_locked(seat, self.harness, sid, "start", source, at)
+
+    def booked(self, seat, sid):
+        """``sid`` books its hand-over there, as `session_tidy.py enqueue` does; the file it leaves."""
+        with st.seat_lock(seat.key):
+            handover.write_snapshot_locked(seat, self.harness, sid, jobs=self.jobs)
+        return handover._snapshot_path(seat.key)
+
+    def asks(self, sid, meta, *acts):
+        """What each command answers ``sid`` about this route, without what differs between two calls."""
+        message = self.root / "message.md"
+        message.write_text("one more thing")
+        path = next(path for path in (self.root / "artifacts" / ".runtime" / "routes").glob(meta["route_id"] + ".json"))
+        argv = {"start": ("start", "--route", path, "--jobs", self.jobs), "close": ("close", "--route", path),
+                "correct": ("correct", "--attempt-id", meta["attempt_id"], "--message-file", message, "--jobs", self.jobs)}
+        answers = {}
+        for act in acts:
+            code, answer = self.command(sid, *argv[act])
+            reason = answer.get("reason") or getattr(code, "reason", None)
+            answers[act] = (reason, str(answer.get("detail") or (code if isinstance(code, Exception) else "")))
+        return answers
+
+    # A finished stage under a running owner, as the launcher writes the row: what `close` and `start` look at.
+    LAUNCHED = dict(launch_started="1", launch_outcome="reaped-before-publish", unit="_kernel/owner", transport="headless",
+                    execution_surface="registered-headless", fallback_hop="same-harness-headless", intensity="standard",
+                    capability="autopilot-code", capability_mode="dev", owner="autopilot-code",
+                    assigned_contract="autopilot-code")
+
+    def launched(self, name, parent):
+        meta = self.team(name, stage="done", parent=parent, artifact_root=self.root / "artifacts", **self.LAUNCHED)
+        self.place(name)
+        return meta
+
+    def test_an_unreadable_handover_file_holds_only_the_routes_of_its_own_seat(self):
+        """12-22: a machine that stops while it writes can leave one such file. Whether A's work went to the session
+        that started after it is then unknown, so neither gets it and both are told why. C's route goes on."""
+        for kind, damage in self.UNREADABLE.items():
+            with self.subTest(kind=kind):
+                old, new, elsewhere = (sid + "-" + kind for sid in (A, B, C))
+                own, other = self.launched("own-" + kind, old), self.launched("other-" + kind, elsewhere)
+                seat = self.seat("seat-" + kind, old)
+                path = self.booked(seat, old)
+                whole, healthy = path.read_bytes(), self.asks(elsewhere, other, "start", "correct")
+                damage(path)
+                self.assertIsNone(self.starts(seat, new), "nothing says what it was to take over")
+                self.assertEqual(self.asks(elsewhere, other, "start", "correct"), healthy)
+                self.assertEqual(self.holder(other), elsewhere)
+                before = self.jobs.read_bytes()
+                for sid in (old, new):
+                    for act, (reason, detail) in self.asks(sid, own, "start", "close").items():
+                        with self.subTest(by=sid, act=act):
+                            self.assertEqual(reason, "handover-unreadable")
+                            self.assertIn("handover-file-unreadable:handover/seat-%s.json" % kind, detail)
+                self.assertEqual(self.jobs.read_bytes(), before)
+                self.ends(own), self.ends(other)
+                self.assertEqual([self.sweep(sid) for sid in (old, new, elsewhere)], [[], [], [other["attempt_id"]]])
+                self.assertEqual(self.asks(elsewhere, other, "close")["close"], (None, ""))
+                path.chmod(0o600), path.write_bytes(whole)
+                self.assertEqual((self.sweep(new), self.sweep(old)), ([], [own["attempt_id"]]), "kept until it can be told")
+
+    def test_the_ledger_answers_for_an_unreadable_handover_file(self):
+        """A hand-over the seat's ledger records is known without the file, and with nobody after A there is none."""
+        for kind, damage in self.UNREADABLE.items():
+            with self.subTest(kind=kind):
+                old, new, single = (sid + "-" + kind for sid in (A, B, C))
+                moved, alone = self.launched("moved-" + kind, old), self.launched("alone-" + kind, single)
+                seats = self.seat("moved-" + kind, old), self.seat("alone-" + kind, single)
+                files = self.booked(seats[0], old), self.booked(seats[1], single)
+                self.assertIsNotNone(self.starts(seats[0], new))
+                asked = ((old, moved), (new, moved), (single, alone))
+                healthy = [self.asks(sid, meta, "start") for sid, meta in asked]
+                for path in files:
+                    damage(path)
+                self.assertEqual((self.holder(moved), self.holder(alone)), (new, single))
+                self.assertEqual([self.asks(sid, meta, "start") for sid, meta in asked], healthy)
+                self.assertIn("parent-close-owner-not-owned", self.asks(old, moved, "close")["close"][1])
+                self.ends(moved), self.ends(alone)
+                self.assertEqual([self.sweep(sid) for sid in (old, new, single)],
+                                 [[], [moved["attempt_id"]], [alone["attempt_id"]]])
+                for path in files:
+                    path.chmod(0o600)
+
+    def test_a_handed_route_whose_receivers_seat_cannot_be_read_names_nobody(self):
+        meta = self.launched("handed", A)
+        seat = self.seat("receiver", B)
+        self.assertEqual(self.hand(B, "rt-handed")[0], 0)
+        self.booked(seat, B).write_bytes(b"")
+        self.starts(seat, D)
+        for sid in (A, B, D):
+            for act, (reason, detail) in self.asks(sid, meta, "start", "correct", "close").items():
+                with self.subTest(by=sid, act=act):
+                    self.assertEqual(reason, "handover-unreadable")
+                    self.assertIn("handover/receiver.json", detail)
+        self.ends(meta)
+        self.assertEqual([self.sweep(sid) for sid in (A, B, D)], [[], [], []])
+
+    def test_a_reopened_session_resumes_its_routes_past_another_seats_unreadable_file(self):
+        """After a reboot the window's own takeover runs the real `start` of each route it left running."""
+        import session_route_resume as reopened
+        reopened._tools()
+        from fleet import route_chain
+        own, other = self.launched("own", A), self.launched("other", C)
+        seat = self.seat("seat-of-a", A)
+        self.booked(seat, A).write_bytes(b"")
+        self.starts(seat, B)
+        os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.root / "chain")
+        for sid, meta in ((A, own), (C, other)):
+            path = self.root / "artifacts" / ".runtime" / "routes" / (meta["route_id"] + ".json")
+            self.assertTrue(route_chain.append(self.harness, sid, route_chain.build_line(
+                {"route_id": meta["route_id"]}, event="compose", harness=self.harness, session_id=sid, route_file=path, now=1.0)))
+        got = {sid: reopened.run(self.harness, sid) for sid in (A, C)}
+        self.assertEqual([(entry["route_id"], entry["reason"]) for entry in got[A]], [(own["route_id"], "handover-unreadable")])
+        self.assertEqual([entry["route_id"] for entry in got[C]], [other["route_id"]])
+        self.assertNotIn("handover-unreadable", json.dumps(got[C]))
+        self.assertEqual([(who, sid) for who, sid, _notice in self.notices if sid == A], [(self.harness, A)])
+
+
 class ClaudePair(Cases, unittest.TestCase):
     harness = "claude"
 

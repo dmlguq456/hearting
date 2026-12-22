@@ -324,12 +324,18 @@ def _seen_place(seen: Optional[Places], path: Path, read: Callable[[], Place]) -
     return place
 
 
-def iter_cycle_dirs(campaign: Path, *, _seen: Optional[Places] = None) -> Iterator[Tuple[Path, str]]:
+def iter_cycle_dirs(campaign: Path, *, skip_without_executions: bool = False,
+                    _seen: Optional[Places] = None) -> Iterator[Tuple[Path, str]]:
     """Yield new direct children and legacy ``cycles/*`` children.
 
     ``_seen`` (in process only) receives every folder this walk opens -- the
     campaign, ``cycles`` and each request's execution folder -- with the read
-    that judged it, so a begin can read the same places alike again."""
+    that judged it, so a begin can read the same places alike again.
+
+    ``skip_without_executions`` leaves a folder with no execution folder
+    unopened instead of reading its marker and record to learn it holds no
+    member; the paths yielded are the same, only a damaged marker there is not
+    refused. Not for a walk that passes ``_seen``."""
 
     campaign = Path(campaign)
     direct = _seen_place(_seen, campaign, partial(_folder_place, campaign, _cycle_dir_name))
@@ -342,6 +348,8 @@ def iter_cycle_dirs(campaign: Path, *, _seen: Optional[Places] = None) -> Iterat
     for row in sorted(rows, key=lambda item: item[0].as_posix()):
         yield row
         import artifact_request
+        if skip_without_executions and not artifact_request.has_execution_folder(row[0]):
+            continue
         for member in artifact_request.members(campaign.parent.parent, row[0], _seen=_seen):
             yield member, "request-execution"
 

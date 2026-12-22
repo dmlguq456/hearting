@@ -2679,6 +2679,39 @@ class NativeQueueDeliveryTest(unittest.TestCase):
         )
         send.assert_not_called()
 
+    def test_native_queue_takes_over_a_claim_made_before_a_reboot_at_once(self) -> None:
+        module = load_completion_module()
+        pending = module.pending_delivery
+        for uptime_ahead, sends in ((0, 0), (80 * 3600 * 10**9, 1)):
+            with self.subTest(uptime_ahead=uptime_ahead), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                jobs = root / "jobs.log"
+                jobs.touch()
+                receipt = {"schema_version": 1, "kind": "supervision",
+                           "owner_attempt_id": "att-owner", "sealed_batch_id": "batch-exact"}
+                delivery_id = "delivery-" + "a" * 32
+                watcher_record(module, root, delivery_id, receipt)
+                args = SimpleNamespace(queue_socket=root / "private.sock", jobs=jobs,
+                    parent_session_id=SESSION, sealed_batch_id="batch-exact", interval=0.1)
+                watcher = module.NoticeWatcher(args, {"att-owner"}, capability=None)
+                with mock.patch.object(pending.time, "monotonic_ns",
+                                       return_value=time.monotonic_ns() + uptime_ahead):
+                    pending.claim(root, SESSION, delivery_id, claim_owner="old-notice",
+                        lease_seconds=300, require_generation_proof=True,
+                        live_recipient_generation=(SESSION, "1"), jobs=jobs)
+                with mock.patch.object(module.notice_receipt, "validate_pending_record"), \
+                     mock.patch.object(module.notice_receipt, "context", return_value={
+                         "additionalContext": {"notice": {"value": "typed notice"}}}), \
+                     mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="notice-id"), \
+                     mock.patch.object(module, "queue_target", return_value=SESSION), \
+                     mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                         side_effect=native_add_result({"status": "queued"})) as send, \
+                     mock.patch.object(module.codex_queue_delivery, "_known_consumed", return_value=None), \
+                     mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]):
+                    with contextlib.suppress(pending.PendingDeliveryError):
+                        watcher._one(pending.record_path(root, SESSION, delivery_id))
+                self.assertEqual(send.call_count, sends)
+
     def test_native_queue_notice_stays_unacked_while_exact_item_is_pending(self) -> None:
         module = load_completion_module()
         pending = module.pending_delivery

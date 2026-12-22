@@ -15,6 +15,19 @@ def config_path():
     return root / "hearting" / "fleet.json"
 
 
+def light_ground():
+    """Whether Fleet stands on a light terminal, by what the session panel goes by: its theme setting (``light`` in
+    ``session-shell.json``), else the terminal's own ``COLORFGBG``. Neither one says so: False, the dark ground's colors."""
+    try:
+        value = json.loads(config_path().with_name("session-shell.json").read_text(encoding="utf-8"))
+        if isinstance(value, dict) and value.get("theme") == "light":
+            return True
+    except (OSError, UnicodeError, ValueError):
+        pass
+    _ink, separator, ground = os.environ.get("COLORFGBG", "").rpartition(";")
+    return bool(separator) and ground in ("7", "15")
+
+
 def _read():
     path = config_path()
     if path.is_symlink() or not path.is_file():

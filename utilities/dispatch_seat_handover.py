@@ -15,6 +15,9 @@ The relation is one fact in two files under the session-tidy state folder:
 ``sessions/<seat>.jsonl``  the seat ledger; ``run_hook`` appends one ``event=handover`` row
                            (A -> B, with the bindings) when it sees B's confirmed start.
 
+The ledger answers; the snapshot only says what that row will bind.  One that cannot be read
+leaves unknown only what its own seat may have handed on (:func:`_hold_unread_seats`).
+
 Rules: one direction (A -> B), never A -> B and A -> C, B -> C only through B's own next
 tidy.  The session at the end of a chain answers for every attempt an earlier row bound unless
 a later row handed it elsewhere.  Two ways in: a confirmed clear at the same pane and harness (a ``clear`` start source
@@ -39,7 +42,6 @@ keeps the accepted handover pending instead of treating unknown ownership as emp
 """
 
 from __future__ import annotations
-from collections import OrderedDict
 from collections.abc import Mapping
 import contextvars
 import threading
@@ -90,6 +92,9 @@ class LineageGraph:
     seat_edges: tuple
     seat_unresolved: frozenset
     binding_conflicts: frozenset = frozenset()
+    # Seats whose handover snapshot cannot be read (and when it was written), and the sessions one leaves unresolved.
+    unread_seats: object = MappingProxyType({})
+    unread: object = MappingProxyType({})
 
 
 def _lineage_generation(info):
@@ -156,18 +161,12 @@ def _observation_holds(observed, current) -> bool:
 
 
 def _snapshot_signature():
-    """Stat-only identity of every handover snapshot the validator reads."""
-    try:
-        names = sorted(entry.name for entry in os.scandir(_snapshot_dir())
-                       if entry.name.endswith(".json"))
-    except FileNotFoundError:
-        return ()
+    """Stat-only identity of every handover snapshot; whether each one reads is `_unread_snapshots`."""
+    directory = _snapshot_dir()
     observed = []
-    for name in names:
-        info = os.lstat(_snapshot_dir() / name)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise OSError("handover-snapshot-unsafe")
-        observed.append((name, *_lineage_generation(info)))
+    for key in sorted(_snapshot_seat_keys()):
+        with contextlib.suppress(FileNotFoundError):    # gone since the listing: no longer a snapshot
+            observed.append((f"{key}.json", *_lineage_generation(os.lstat(directory / f"{key}.json"))))
     return tuple(observed)
 
 
@@ -257,17 +256,17 @@ def _build_lineage_graph(read_context=None, *, reuse_compact=False, observed=Non
                 compact = _build_compact_lineage_graph(directory, read_context)
             if compact is not None:
                 return compact
-        # Snapshots are not a second lineage reader; their unreadable schema
-        # still prevents a current authority judgment.
-        _all_snapshots()
+        # Snapshots are not a second lineage reader; one that cannot be read
+        # still leaves its own seat's hand-over unknown.
+        unread = _unread_snapshots(_snapshot_signature())
         signature, contents = observed if observed is not None else _readable_lineage_signature(directory)
         metadata = (signature[0], tuple(item[:-1] for item in signature[1]), signature[2])
         cached = _LINEAGE_GRAPH_CACHE.get("full")
 
         def load():
-            if cached is not None and cached[0] == signature:
+            if cached is not None and cached[0] == signature and cached[1].unread_seats == unread:
                 return cached[1]
-            graph = _build_lineage_graph_uncached(signature, contents)
+            graph = _build_lineage_graph_uncached(signature, contents, unread=unread)
             # A replacement while the parser was reading must not publish a
             # graph under the earlier observation's identity.
             if not _observation_holds(metadata, _lineage_signature(directory)):
@@ -325,7 +324,8 @@ def _build_compact_lineage_graph(directory: Path, read_context=None, *, reuse_ge
             return None
         cache_key = (publication, published, signature, snapshots)
         cached = _LINEAGE_GRAPH_CACHE.get("compact")
-        if cached is not None and cached[0] == cache_key:
+        if (cached is not None and cached[0] == cache_key and cached[1].unread_seats == _unread_snapshots(
+                item for item in snapshots if Path(item[0]).stem in cached[1].unread_seats)):
             if read_context is not None:
                 _replace_pass_graph(read_context, signature, cached[1])
             return cached[1]
@@ -337,9 +337,9 @@ def _build_compact_lineage_graph(directory: Path, read_context=None, *, reuse_ge
             snapshots = _snapshot_signature()
     except (OSError, ValueError, TypeError):
         return None
-    if payload.get("snapshots") != [list(item) for item in snapshots]:
-        # Changed or unpublished snapshots keep the full fail-closed read.
-        _all_snapshots()
+    # Only a snapshot this publication did not read whole is read here.
+    published_snapshots = payload.get("snapshots") if isinstance(payload.get("snapshots"), list) else []
+    unread = _unread_snapshots(item for item in snapshots if list(item) not in published_snapshots)
     if signature is None:
         signature = _lineage_signature(directory)
     location, files, _generation = signature
@@ -374,7 +374,7 @@ def _build_compact_lineage_graph(directory: Path, read_context=None, *, reuse_ge
                                   for index in sorted(_compact_row_indexes(rows))]
     if not _observation_holds(signature, _lineage_signature(directory)):
         raise OSError("lineage-observation-changed")
-    graph = _build_lineage_graph_uncached(signature, {}, compact_rows=compact_rows)
+    graph = _build_lineage_graph_uncached(signature, {}, compact_rows=compact_rows, unread=unread)
     if reuse_generations:
         _remember_readable_ledgers(location, current)
     if cache_key is not None and _compact_publication_generation(publication) == published:
@@ -456,8 +456,9 @@ def build_lineage_rows_payload(directory=None) -> dict:
         raise OSError("lineage-observation-changed")
     # The effect path may skip re-reading unchanged snapshots only when the
     # runner validated exactly these incarnations in this same publication.
+    # One it could not read stays out, so every reader looks at that one again.
     snapshot_before = _snapshot_signature()
-    _all_snapshots()
+    unread = _unread_snapshots(snapshot_before)
     snapshot_after = _snapshot_signature()
     if snapshot_before != snapshot_after:
         raise OSError("handover-snapshot-changed")
@@ -465,7 +466,7 @@ def build_lineage_rows_payload(directory=None) -> dict:
             "generated_at": time.time(),
             "ledgers": ledgers,
             "skipped": skipped,
-            "snapshots": [list(item) for item in snapshot_after]}
+            "snapshots": [list(item) for item in snapshot_after if Path(item[0]).stem not in unread]}
 
 
 def publish_lineage_rows(dispatch_root=None, *, expected_root_identity=None) -> dict:
@@ -505,7 +506,7 @@ def _pass_lineage_graph(read_context=None, *, reuse_compact=False) -> LineageGra
         raise
 
 
-def _build_lineage_graph_uncached(signature, contents, compact_rows=None) -> LineageGraph:
+def _build_lineage_graph_uncached(signature, contents, compact_rows=None, unread=MappingProxyType({})) -> LineageGraph:
     st = _st()
     edges, keys_by_vertex, rows_by_key, latest_bindings = set(), {}, {}, {}
     for filename, *_generation in signature[1]:
@@ -556,8 +557,70 @@ def _build_lineage_graph_uncached(signature, contents, compact_rows=None) -> Lin
                         MappingProxyType({vertex: tuple(sorted(keys))
                                           for vertex, keys in keys_by_vertex.items()}), frozen_rows,
                         frozen_bindings, signature, seat_edges, seat_unresolved)
-    return replace(graph, binding_conflicts=_binding_conflicts(graph))
+    graph = replace(graph, binding_conflicts=_binding_conflicts(graph))
+    return _hold_unread_seats(graph, unread) if unread else graph
 
+
+# Rows a session's own hooks write while it sits at a seat (a card or a release can be written for it later).
+_PRESENT_EVENTS = frozenset({"start", "prompt", "real-prompt", "compact"})
+
+
+def _hold_unread_seats(graph, unread) -> LineageGraph:
+    """Leave unresolved whoever an unreadable snapshot may have handed on, and nobody else.
+
+    ``unread``: seat -> when its snapshot was last written. A session books its hand-over there; the
+    hand-over happens when the next session of its harness starts at the seat, and the seat's ledger
+    records both that start and the hand-over. So the ledger still answers for a session it shows
+    handed on, for one nobody followed there, for one that came after the file was written (it booked
+    nothing), and for one that was still there after the other had come and booked later than that.
+    Any other session that was followed is unknown: its hand-over may be missing because the snapshot
+    could not be read. So are the sessions whose work had reached it."""
+    st, held = _st(), {}
+    handed = {origin for origin, _target in graph.seat_edges}
+    for key, written in sorted(unread.items()):
+        if key not in graph.ledger_rows:
+            continue                      # no session is known to have been there
+        with st.seat_ledger_readonly_scope():
+            rows = st._read_ledger_lines(st.Seat("pane", key))    # every row: a compact graph has no activity
+        if not getattr(rows, "usable", True):
+            raise OSError("lineage-ledger-unavailable")
+        came, present = {}, {}
+        for index, row in enumerate(rows):
+            vertex, ts = (row.get("harness"), row.get("sid")), float(row.get("ts") or 0)
+            if all(isinstance(part, str) and part for part in vertex):
+                came[vertex] = min(came.get(vertex, (math.inf, 0)), (float(row.get("first_seen") or ts), index))
+                if row.get("event") in _PRESENT_EVENTS:
+                    present[vertex] = max(present.get(vertex, 0), ts)
+        for vertex, start in came.items():
+            if (start[0] <= written and vertex not in handed and ("", vertex[1]) not in handed
+                    and any(other[0] == vertex[0] and later > start
+                            and (present.get(vertex, 0) <= later[0] or written <= later[0])
+                            for other, later in came.items())):
+                held[vertex] = f"handover/{key}.json"
+
+    def with_ancestors(pairs):
+        reached, pending = dict(held), list(held)
+        while pending:
+            vertex = pending.pop()
+            for origin, target in pairs:
+                if target == vertex and origin not in reached:
+                    reached[origin] = reached[vertex]
+                    pending.append(origin)
+        return reached
+
+    conversation = with_ancestors([((h, origin), (h, target)) for h, origin, target in graph.edges])
+    # A row registered without its parent's harness asks about the session id alone.
+    conversation.update({("", sid): name for (_harness, sid), name in conversation.items()})
+    seats = with_ancestors(graph.seat_edges)
+    return replace(graph, unresolved=graph.unresolved | set(conversation),
+                   seat_unresolved=graph.seat_unresolved | set(seats),
+                   unread_seats=MappingProxyType(dict(unread)), unread=MappingProxyType({**seats, **conversation}))
+
+
+def _unresolved(graph, vertex, otherwise="handover-lineage-unresolved") -> ValueError:
+    """Why ``vertex`` has no single holder: the snapshot that cannot be read, else the recorded rows."""
+    name = graph.unread.get(vertex)
+    return ValueError(f"handover-file-unreadable:{name}" if name else otherwise)
 
 
 def _seat_graph(rows_by_key, edges):
@@ -714,7 +777,7 @@ def _binding_conflicts(graph):
 
 
 def _seat_end(graph, harness, session, *, cross_harness_only=False):
-    vertices = {vertex for pair in graph.seat_edges for vertex in pair}
+    vertices = {vertex for pair in graph.seat_edges for vertex in pair} | {v for v in graph.unread if v[0]}
     start = (harness, session)
     if cross_harness_only and start not in vertices:
         # A target's transfer needs a qualified source. An unqualified
@@ -728,7 +791,7 @@ def _seat_end(graph, harness, session, *, cross_harness_only=False):
     elif start not in vertices and ("", session) in vertices:
         start = ("", session)  # Legacy accepted retire with no source harness.
     if start in graph.seat_unresolved:
-        raise ValueError("notice-lineage-unresolved")
+        raise _unresolved(graph, start, "notice-lineage-unresolved")
     outgoing = dict(graph.seat_edges)
     current, crossed = start, False
     while current in outgoing:
@@ -889,12 +952,6 @@ def read_snapshot(seat_key: str) -> Optional[dict]:
     return None
 
 
-def _all_snapshots(read_context=None) -> list[dict]:
-    if read_context is not None:
-        return list(read_context.handover_snapshots(_all_snapshots_uncached))
-    return _all_snapshots_uncached()
-
-
 def _bindings_readable(bindings):
     return isinstance(bindings, list) and all(
         isinstance(binding, dict)
@@ -913,69 +970,25 @@ def _snapshot_data_usable(data):
             and _bindings_readable(data.get('bindings')))
 
 
-_PASSIVE_SNAPSHOT_SEATS = OrderedDict()
-_PASSIVE_SNAPSHOT_LOCK = threading.RLock()
-
-
-def _snapshot_seat_keys():
-    from dispatch_supervision import passive_read_context
-    if passive_read_context() is None:
-        return {str(snapshot['seat']['key']) for snapshot in _all_snapshots()}
-    directory = _snapshot_dir()
-    try:
-        with os.scandir(directory) as entries:
-            names = sorted(entry.name for entry in entries if entry.name.endswith('.json'))
-    except FileNotFoundError:
-        return set()
-    keys = set()
-    for name in names:
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError('handover-snapshot-unsafe')
-        def signature():
-            st = path.stat()
-            return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns,
-                    st.st_ctime_ns, read_snapshot, _snapshot_data_usable, SCHEMA)
-        before = signature()
-        key = str(path)
-        with _PASSIVE_SNAPSHOT_LOCK:
-            held = _PASSIVE_SNAPSHOT_SEATS.get(key)
-            if held is not None and held[0] == before:
-                _PASSIVE_SNAPSHOT_SEATS.move_to_end(key)
-                seat_key = held[1]
-            else:
-                held = None
-        if held is None:
-            data = read_snapshot(path.stem)
-            seat_key = str(data['seat']['key']) if _snapshot_data_usable(data) else None
-            if before == signature() and (seat_key is None or len(seat_key) <= 4096):
-                with _PASSIVE_SNAPSHOT_LOCK:
-                    _PASSIVE_SNAPSHOT_SEATS[key] = (before, seat_key)
-                    _PASSIVE_SNAPSHOT_SEATS.move_to_end(key)
-                    while len(_PASSIVE_SNAPSHOT_SEATS) > 128:
-                        _PASSIVE_SNAPSHOT_SEATS.popitem(last=False)
-        if seat_key is None:
-            raise ValueError('handover-snapshot-invalid')
-        keys.add(seat_key)
-    return keys
-
-
-def _all_snapshots_uncached() -> list[dict]:
+def _snapshot_seat_keys() -> set:
+    """The seats that have a handover snapshot. The file name is the seat key, so an unreadable one counts."""
     try:
         with os.scandir(_snapshot_dir()) as entries:
-            names = sorted(entry.name for entry in entries if entry.name.endswith(".json"))
+            return {Path(entry.name).stem for entry in entries if entry.name.endswith(".json")}
     except FileNotFoundError:
-        return []
-    out = []
-    for name in names:
-        path = _snapshot_dir() / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("handover-snapshot-unsafe")
-        data = read_snapshot(path.stem)
-        if not _snapshot_data_usable(data):
-            raise ValueError("handover-snapshot-invalid")
-        out.append(data)
-    return out
+        return set()
+
+
+def _unread_snapshots(observed) -> dict:
+    """The seats, among these `_snapshot_signature` entries, whose snapshot is there but cannot be read -- empty,
+    cut short, refused, damaged or not a plain file -- and when each was last written."""
+    unread = {}
+    for name, *generation in observed:
+        key, (*_inode, written, _size, mode) = Path(name).stem, generation
+        if not stat.S_ISREG(mode) or (
+                not _snapshot_data_usable(read_snapshot(key)) and os.path.lexists(_snapshot_path(key))):
+            unread[key] = written / 1e9
+    return unread
 
 
 def handover_rows(seat, *, read_context=None) -> list[dict]:
@@ -2161,7 +2174,7 @@ def _observe_recipient(question, *, metadata, jobs, session, harness, read_conte
         else:
             raise ValueError("unknown-recipient-question")
         if disposition == "unresolved":
-            raise ValueError("handover-lineage-unresolved")
+            raise _unresolved(graph, (current_harness, current))
         return RecipientResolution(current, current_harness,
             "confirmed" if (current, current_harness) != (registered, original_harness) else "no-handover",
             registered, original_harness)
@@ -2259,13 +2272,14 @@ def resolve_attempt_recipient(jobs, attempt, registered, harness="", *, read_con
                         bindings.add((_logical_key(binding), parent))
         owners = {_lineage_holder(graph, key, parent, harness) for key, parent in bindings}
         if len(owners) > 1 or any(state == "unresolved" for _sid, _harness, state in owners):
-            raise ValueError("handover-conflicting-attempt")
+            raise _unresolved(graph, next(((name, sid) for sid, name, _state in owners
+                                           if (name, sid) in graph.unread), None), "handover-conflicting-attempt")
         if owners:
             current, current_harness, _state = next(iter(owners))
         else:
             # With no binding this is still a job question, not seat succession.
             if legacy_membership_unknown or _chain_end(graph, harness, registered)[1] != "self":
-                raise ValueError("missing-attempt-binding")
+                raise _unresolved(graph, (harness, registered), "missing-attempt-binding")
             current, current_harness = registered, harness
         return RecipientResolution(current, current_harness,
             "confirmed" if (current, current_harness) != (registered, harness) else "no-handover", registered, harness)
@@ -3161,7 +3175,7 @@ def _record_locked(seat, harness: str, sid: str, event: str, source: str, now: f
 
 def record_retire_handover(predecessor_sid: str, predecessor_harness: str, successor_sid: str,
                            successor_harness: str, *, env=None, jobs=None,
-                           now: Optional[float] = None, successor_seat=None) -> Optional[dict]:
+                           now: Optional[float] = None, successor_seat=None, after=None) -> Optional[dict]:
     """Record the current holder's transfer to its exact seat successor.
 
     A validated typed acceptance may call this before reply delivery or physical
@@ -3177,7 +3191,9 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
     :class:`RegistryUnreadable` instead of returning None; callers keep their
     existing continuation pending and observe again. Deferred retire uses the
     seat proved by its immutable requester and original successor mark; its
-    observer need not own that physical pane.
+    observer need not own that physical pane. ``after`` is the ``(harness, sid)``
+    of the predecessor's last successor once that is confirmed over: the transfer
+    goes on from it, so what it had taken over is not left with it.
     """
     if not predecessor_sid or not successor_sid or predecessor_sid == successor_sid:
         return None
@@ -3193,6 +3209,10 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
                                    key=st._native_session_key(successor_harness, successor_sid))
     jobs = jobs or _default_jobs()
     now = st.now_epoch() if now is None else now
+    if after is not None:
+        held = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
+        if (held.state, held.harness, held.session_id) == ("confirmed", *after):
+            predecessor_harness, predecessor_sid = after
     # Never acquire another physical seat after the common mutation lock.
     # Lock order: destination seat -> lineage write -> source -> sorted bindings.
     with st.seat_lock(seat.key), st.seat_lock(LINEAGE_WRITE_KEY), \
@@ -3216,6 +3236,9 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
                       or isinstance(r.get("from"), str) and r["from"] == predecessor_sid
                       and r.get("source") == "retire")]
         if prior:
+            if (source.session_id, source.harness) == (successor_sid, successor_harness):
+                # Already this one's, directly or through a successor that ended in between.
+                prior = [r for values in seats.values() for r in values if r.get("source") == "retire"]
             return next((r for r in prior if (r["sid"], r["harness"]) ==
                          (successor_sid, successor_harness)), None)
         if source.session_id != predecessor_sid:
@@ -3305,16 +3328,17 @@ def route_job(rows, route_id: str):
                  if eligible_row(meta) and route_identity(meta)[0] == route_id), None)
 
 
-def handed_route_holders() -> dict:
-    """Route id -> ``{harness, session_id, ts}`` of the session that holds it now, for every route a hand-off moved."""
-    graph, held = lineage_graph(), {}
+def handed_route_holders(graph) -> dict:
+    """Route id -> ``{harness, session_id, ts}`` of the session that holds it now, for every route a hand-off moved.
+    One in ``graph.unread`` held it last; whether it still does is unknown."""
+    held = {}
     for rows in graph.ledger_rows.values():
         for row in rows:
             for binding in (row.get("bindings") or ()) if row.get("source") == "assign" else ():
                 key = _lineage_identity_key(binding)
                 sid, harness, state = _lineage_holder(graph, key, str(binding.get("parent") or ""), str(row.get("harness") or ""))
                 since = max(float(row.get("ts") or 0), (held.get(key[1]) or {}).get("ts", 0.0))
-                if state != "unresolved":
+                if state != "unresolved" or (harness, sid) in graph.unread:
                     held[key[1]] = {"harness": harness, "session_id": sid, "ts": since}
     return held
 

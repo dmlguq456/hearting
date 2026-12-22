@@ -72,6 +72,13 @@ _TINT_RGB_1000 = {
     236: (169, 182, 235),  # #2b2e3c
 }
 
+# The same hues on a light terminal: the deep counterparts the session panel already takes there (`HUES.light` in
+# utilities/session-shell/panel-view.cjs, contrast 4.5 or more on white; a test holds the two tables equal), and the row
+# bands as steps down from white. A header or footer bar brings its own ground, so its colors stay as they are.
+_LIGHT_256 = {253: 237, 252: 238, 150: 22, 186: 58, 217: 88, 116: 23, 209: 166, 176: 60, 147: 25, 153: 31, 230: 22,
+              219: 132, 137: 94, 208: 130, 99: 55, 43: 29, 69: 26, 214: 130, 205: 162, 180: 94, 38: 24}
+_LIGHT_TINT_256 = {233: 255, 234: 254, 236: 254}
+
 
 def _palette_fg(name, fallback):
     if curses is not None and getattr(curses, "COLORS", 0) >= 256:

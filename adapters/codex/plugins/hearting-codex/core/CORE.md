@@ -663,9 +663,10 @@ with one stable successor per exact predecessor. A join carries one bounded
 original-to-final projection while the registry retains every verified edge.
 Carriers use their verified jobs path when the sealed terminal receipt
 intentionally has an empty `job_registry`; a registered or merely claimed
-successor is not execution or consumption. Intermediate failure stays pending
-while a launched successor owns the result, and the final result or inability
-to continue follows the existing delivery path. Original rows and receipts,
+successor is not execution or consumption. Until the successor is launched the
+failure notice stays pending; the launch closes it, because the successor then
+owns the result, and the final result or inability to continue follows the
+existing delivery path. Original rows and receipts,
 completed stages, review ceilings, runtime pins, live or unknown work,
 unsettled cleanup, semantic FAIL or BLOCKED, and human decisions retain their
 existing handling. Automatic replacement currently follows the existing

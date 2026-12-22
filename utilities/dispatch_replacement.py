@@ -3558,10 +3558,24 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
         return result
 
 
+def _retire_source_notice(jobs, aid):
+    """The launched successor owes the parent the result, so its source's failure notice ends here."""
+    import dispatch_pending_delivery as PD
+    try:
+        meta = _rows(registry_text(jobs))[aid][1]
+        if meta.get('parent_sid') and meta.get('delivery_id'):
+            PD.retire_replaced(Path(jobs).resolve(strict=True).parent, meta['parent_sid'],
+                               meta['delivery_id'], jobs=jobs)
+    except (KeyError, OSError, ValueError, PD.PendingDeliveryError, DC.DispatchContractError):
+        pass  # The next carrier's claim makes the same judgment.
+
+
 def advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capacity=False):
     """Run the existing controller and settle only conclusive duty refusals."""
     result = _advance(jobs, aid, run=run, authority_check=authority_check,
                       resume_capacity=resume_capacity)
+    if result.get('state') in {'running', 'reused'}:
+        _retire_source_notice(jobs, aid)
     if result.get('state') == 'needs-attention':
         reason = result.get('reason', '')
         diagnostic = dict(

@@ -76,7 +76,6 @@ class ProfileRetiredTest(unittest.TestCase):
             "MEM_PROJECTS": str(self.projects),
             "MEM_DUMP_COMMIT": "0",
             "MEM_EXCHANGE_AUTO": "0",
-            "PYTHONDONTWRITEBYTECODE": "1",
         })
         env.update(extra)
         return env
