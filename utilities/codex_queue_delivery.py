@@ -507,29 +507,34 @@ def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
 
 def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
                            include_provider_failure: bool = True, ignore_answer: bool = False,
-                           legacy_refusal_tail: bool = False) -> str:
+                           legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     """Render one producer-identical sibling batch unit."""
     import dispatch_session_sweep as sweep
     members = sorted(records, key=lambda record: record["delivery_id"])
     return sweep.delivery_context([(root, [
         {**record, "attempts": 0, sweep.STORAGE_KEY: storage_key} for record in members])],
         include_provider_failure=include_provider_failure, ignore_answer=ignore_answer,
-        legacy_refusal_tail=legacy_refusal_tail)
+        legacy_refusal_tail=legacy_refusal_tail, lang=lang)
 
 
 def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) -> list[str]:
+    """The body to send first, then every other wording an earlier send may carry."""
     from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
-    return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, **options)
-                              for options in COMPLETION_MATCH_VARIANTS))
+    import notice_text
+    current = notice_text.language()
+    languages = (current, *(lang for lang in notice_text.LANGUAGES if lang != current))
+    return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, lang=lang, **options)
+                              for lang in languages for options in COMPLETION_MATCH_VARIANTS))
 
 
 def prior_followup_text(current: str) -> str | None:
     """The one exact historical completion wording retained for recovery: the
     previous success first line, or the previous open-row harvest line."""
-    from dispatch_completion_join import RUNTIME_V1_FOLLOWUP_PREFIXES, SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES
+    from dispatch_completion_join import (RUNTIME_V1_FOLLOWUP_PREFIXES, SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES,
+                                          runtime_v1_followup_forms)
     head, newline, rest = current.partition("\n")
-    for has_summary, prefix in RUNTIME_V1_FOLLOWUP_PREFIXES.items():
-        if head == prefix:
+    for has_summary in RUNTIME_V1_FOLLOWUP_PREFIXES:
+        if head in runtime_v1_followup_forms(has_summary):
             return SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary] + newline + rest
     if head.startswith(_SHIPPED_SUCCESS_FOLLOWUP_START):
         return _PRIOR_SUCCESS_FOLLOWUP + newline + rest

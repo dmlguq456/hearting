@@ -69,6 +69,7 @@ _UTILITIES_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_UTILITIES_DIR))
 from dispatch_contract import (pidfd_open, process_start_ticks, resolve_agent_home,
                                resolve_dispatch_state_root)  # noqa: E402
+import notice_text  # noqa: E402
 from parent_next_directive import steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
 import shared_readiness  # noqa: E402
@@ -3108,8 +3109,10 @@ def _retain_retire_result(requester, duty, retired_name, handover=""):
             _schedule_message_obligation(row, "")
             return
     tail = f" handover={handover}" if handover else ""
-    body = (f"[retire] {retired_name} normal-exit{tail} — the retire you booked "
-            "has completed; continue with the successor seat.")
+    body = notice_text.text(
+        "notice.retire.result",
+        "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
+        "continue with the successor seat.", name=retired_name, tail=tail)
     _text, ref = peer_message.prepare_peer_message(
         body, sender, sender, defer=True, refs=[ref_key], receipt="retire-complete")
     with peer_message.pending_lock(ref):
@@ -3178,7 +3181,9 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             # the ledger: retain it on the normal message obligation (which
             # records what it actually sends when it delivers).
             try:
-                _retain_retire_result(requester, current, ident["name"], handover)
+                # A window with no name is told by its pane address, never "-".
+                named = ident.get("name")
+                _retain_retire_result(requester, current, named if named not in (None, "", "-") else pane, handover)
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # The completed duty itself remains the record.
         else:
