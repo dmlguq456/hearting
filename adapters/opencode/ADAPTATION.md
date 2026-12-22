@@ -735,8 +735,11 @@ printed bounded-wait fallback; registration alone never promises a wake.
 
 Every registered dispatch-depth-1 owner, including quick and solo, uses this
 controller (no probe; route binding and execution supervision are separate), so
-`capability-route.py correct` is accepted from registration and a correction is
-delivered as the next `--session` turn of the same native session. One sent after the
+`capability-route.py correct` is accepted from registration. A correction sent
+while a turn runs joins the result of its current tool call: the plugin's
+`execute.after` runs `hooks/peer-message-record.py post-tool` for the bound session
+(a call that ends in error status keeps its own result, so the next call takes it).
+Any other goes with the next `--session` turn of the same native session. One sent after the
 owner ended BLOCKED continues the route through a replacement owner (shared
 `dispatch_replacement`). The first
 turn runs under a placeholder session that binds to the observed `sessionID`.

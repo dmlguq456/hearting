@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import shlex
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -503,6 +504,185 @@ else:
                     f.tearDown()
                     f.doCleanups()
 
+    # One finished tool call of the owner's process, through the harness's own carrier: the Claude hook
+    # as its settings run it, the OpenCode plugin's `execute.after`. Prints the text added to the result.
+    CLAUDE_TOOL_END = """
+import json,subprocess,sys
+def tool_end(session, **extra):
+ done=subprocess.run([sys.executable,HOOK,'post-tool'],text=True,capture_output=True,input=json.dumps(
+  {'session_id':session,'hook_event_name':'PostToolUse','tool_name':'Bash','tool_input':{},**extra}))
+ assert done.returncode==0,done.stderr
+ return json.loads(done.stdout)['hookSpecificOutput']['additionalContext'] if done.stdout.strip() else ''
+"""
+    OPENCODE_TOOL_END = """
+import json,subprocess,sys
+def tool_end(session, status='completed', parent=None):
+ done=subprocess.run(['node','--input-type=module','-e',PLUGIN,session,status,parent or ''],text=True,capture_output=True)
+ assert done.returncode==0,done.stderr
+ return done.stdout.strip()
+"""
+    OPENCODE_PLUGIN = r"""
+import { pathToFileURL } from "node:url"
+const [session, status, parent] = process.argv.slice(1)
+const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default
+const hooks = new Map()
+const ctx = {
+  location: { directory: process.cwd(), project: { id: "fixture" } }, app: { log: async () => {} },
+  session: { get: async ({ sessionID }) => ({ data: { id: sessionID, agent: "build",
+      title: parent ? "a subtask" : "hearting-worker-att-fixture", parentID: parent || null } }),
+    prompt: async () => ({ data: null }), context: async () => ({ data: [] }), hook: async () => {} },
+  tool: { hook: async (name, fn) => hooks.set(name, fn) }, shell: { hook: async () => {} },
+  permission: { hook: async () => {} },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true })) } },
+}
+const cleanup = await plugin.setup(ctx)
+const event = { tool: "shell", sessionID: session, status, input: { command: "true" },
+  ...(status === "completed" ? { result: { content: [{ type: "text", text: "RESULT" }] } } : { error: { message: "x" } }) }
+await hooks.get("execute.after")(event)
+console.log((event.result?.content || []).slice(1).map((part) => part.text).join("\n"))
+await cleanup()
+process.exit(0)
+"""
+
+    def test_a_running_turn_gets_the_correction_at_its_next_tool_end_and_only_there(self):
+        if not shutil.which('node'):
+            self.skipTest('node is required for the OpenCode plugin')
+        fixture = load('owner_input_turn_fixture', ROOT/'utilities/claude_session_supervisor.test.py')
+        for harness in ('claude', 'opencode'):
+            with self.subTest(harness=harness):
+                f = fixture.ClaudeSessionSupervisorTest('test_no_child_finishes_without_resume')
+                f.setUp()
+                try:
+                    f.jobs.write_text(fixture.owner_row(f.lease).replace('harness=claude', 'harness='+harness))
+                    native = f.base/'turn-runtime.py'
+                    native.write_text(('HOOK=%r\n' % str(ROOT/'hooks/peer-message-record.py') + self.CLAUDE_TOOL_END
+                                       if harness == 'claude' else
+                                       'PLUGIN=%r\n' % self.OPENCODE_PLUGIN + self.OPENCODE_TOOL_END) + """
+import os,time
+from pathlib import Path
+prompt=sys.stdin.read()
+claude='--format' not in sys.argv
+def event(kind,part): print(json.dumps({'type':kind,'sessionID':'ses_input','part':part}),flush=True)
+session=sys.argv[sys.argv.index('--resume' if '--resume' in sys.argv else '--session-id')+1] if claude else 'ses_input'
+if not claude: event('step_start',{})
+seen=[]
+if not Path('turn-trace').exists():
+ Path('turn-ready').touch()
+ deadline=time.monotonic()+30
+ while not Path('turn-release').exists() and time.monotonic()<deadline: time.sleep(.01)
+ # Not the owner's turn: another session (a stage worker's, a helper's) and a native subagent's own call.
+ seen.append(['other session',tool_end('ses_other')])
+ seen.append(['subagent',tool_end(session,agent_id='agent-1',agent_type='Explore') if claude
+              else tool_end('ses_child',parent='ses_input')])
+ if not claude: seen.append(['failed call',tool_end(session,status='error')])
+ seen.append(['owner',tool_end(session)])
+ seen.append(['owner again',tool_end(session)])
+with open('turn-trace','a') as out: out.write(json.dumps({'prompt':prompt,'seen':seen})+'\\n')
+text='artifact: -\\nverdict: PASS\\nblocker: none'
+if claude: print(json.dumps({'type':'result','is_error':False,'result':text}),flush=True)
+else:
+ event('text',{'text':text}); event('step_finish',{'reason':'stop'})
+""")
+                    command = f.command()
+                    # The phase record beside the lease, where every dispatch wrapper puts it.
+                    command[command.index('--state-file')+1] = str(f.lease.with_suffix('.json'))
+                    option = '--claude-command' if harness == 'claude' else '--opencode-command'
+                    value = shlex.join([sys.executable, str(native)])
+                    if option in command:
+                        command[command.index(option)+1] = value
+                    else:
+                        command += [option, value]
+                    if harness == 'opencode':
+                        command += ['--runtime-harness', 'opencode']
+                    # What the dispatch wrapper puts in a registered owner's environment.
+                    env = {**f.child_env(), 'AGENT_SESSION_ROLE': 'worker', 'AGENT_DISPATCH_REGISTERED_WORKER': '1',
+                           'AGENT_DISPATCH_WORKER_TYPE': 'owner', 'AGENT_DISPATCH_DEPTH': '1',
+                           'AGENT_DISPATCH_ATTEMPT_ID': fixture.PARENT, 'AGENT_DISPATCH_JOBS': str(f.jobs),
+                           'AGENT_DISPATCH_SUPERVISOR_LEASE_FILE': str(f.lease), 'AGENT_HOME': str(ROOT),
+                           'OPENCODE_VERSION': '2.0.32',
+                           'PLUGIN_PATH': str(ROOT/'adapters/opencode/plugins/hearting-guards.js')}
+                    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True, env=env, cwd=f.base)
+                    process.stdin.write('initial work'); process.stdin.close(); process.stdin = None
+                    try:
+                        deadline = time.monotonic()+20
+                        while not (f.base/'turn-ready').exists() and time.monotonic() < deadline:
+                            if process.poll() is not None: break
+                            time.sleep(.01)
+                        self.assertTrue((f.base/'turn-ready').exists())
+                        message = f.base/'message.md'
+                        message.write_text('stop waiting; write it down as not measured')
+                        sent = subprocess.run([sys.executable, str(ROOT/'utilities/capability-route.py'), 'correct',
+                            '--attempt-id', fixture.PARENT, '--jobs', str(f.jobs), '--message-file', str(message)],
+                            text=True, capture_output=True, env=f.child_env())
+                        self.assertEqual(sent.returncode, 0, sent.stdout+sent.stderr)
+                        receipt = json.loads(sent.stdout)
+                        self.assertEqual(receipt['requests'][0]['state'], 'queued')
+                        self.assertEqual((receipt['owner_phase'], receipt['delivery_timing']),
+                                         ('running-turn', 'active-turn'))
+                        self.assertIn('tool call', receipt['delivery_notice'])
+                        (f.base/'turn-release').touch()
+                        out, err = process.communicate(timeout=60)
+                        self.assertEqual(process.returncode, 0, out+err)
+                        turns = [json.loads(line) for line in (f.base/'turn-trace').read_text().splitlines()]
+                        self.assertEqual(len(turns), 1, 'the correction opened another turn')
+                        seen = dict(turns[0]['seen'])
+                        self.assertIn('stop waiting; write it down', seen.pop('owner'))
+                        self.assertEqual(set(seen.values()), {''}, seen)
+                        item = I.inspect(f.jobs, fixture.PARENT)['requests'][0]
+                        self.assertEqual([e['state'] for e in item['events']],
+                                         ['queued', 'sending', 'accepted', 'turn-completed'])
+                        self.assertEqual(item['turn_id'], '1')
+                    finally:
+                        (f.base/'turn-release').touch()
+                        if process.poll() is None: process.kill(); process.communicate(timeout=5)
+                finally:
+                    f.tearDown()
+                    f.doCleanups()
+
+    def hand_over(self, write, *, session='thread-1', seconds=60):
+        env = {'AGENT_DISPATCH_JOBS': str(self.jobs), 'AGENT_DISPATCH_ATTEMPT_ID': self.attempt}
+        with mock.patch.dict(os.environ, env):
+            return I.hand_over_in_turn(session, write, deadline=time.monotonic()+seconds)
+
+    def test_a_hand_over_that_breaks_off_is_unknown_and_never_sent_again(self):
+        I.submit(self.jobs, self.attempt, 'half sent', 'half')
+        def broken(text):
+            raise BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            self.hand_over(broken)
+        self.assertEqual(self.state()[0]['state'], 'sending')
+        self.assertNotIn('half sent', self.control.prepare('next turn'))
+        self.assertFalse(self.hand_over(self.fail))
+        self.control.close()
+        self.assertEqual(self.state()[0]['state'], 'delivery-unknown')
+
+    def test_what_a_tool_end_does_not_claim_waits_for_the_next_turn(self):
+        I.submit(self.jobs, self.attempt, 'still to come', 'later')
+        self.assertFalse(self.hand_over(self.fail, session='another-session'))
+        self.assertFalse(self.hand_over(self.fail, seconds=-1))       # the hook has too little time left
+        with mock.patch.object(I, 'supervisor_lease_is_held', return_value=False):
+            self.assertFalse(self.hand_over(self.fail))               # nobody would settle the receipt
+        self.assertEqual([e['state'] for e in self.state()[0]['events']], ['queued'])
+        self.assertIn('still to come', self.control.prepare('next turn'))
+
+    def test_a_correction_over_the_claude_context_limit_arrives_with_its_whole_copy(self):
+        from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS
+        body = 'stop here. ' + 'detail ' * 3000
+        I.submit(self.jobs, self.attempt, body, 'long')
+        whole, got = I.OwnerInput.text([{'id': 'long', 'text': body}]), []
+        self.jobs.write_text(self.jobs.read_text().replace('harness=codex', 'harness=claude').replace(
+            'app-server-supervised', 'session-resume-supervised'))
+        value = json.loads(I._path(self.jobs, self.attempt).read_text())
+        value['target'] = I._target(self.jobs, self.attempt)[1]
+        I._path(self.jobs, self.attempt).write_text(json.dumps(value))
+        self.assertTrue(self.hand_over(got.append))
+        self.assertLessEqual(len(got[0]), CLAUDE_CONTEXT_CHARS)
+        self.assertIn('stop here. ', got[0])
+        copy = Path(got[0].split('full text: ')[1].split(']')[0])
+        self.assertEqual(copy.read_text(), whole)
+
     def test_pending_input_yields_serial_successor_decision_to_existing_owner(self):
         import dispatch_subsession_advance as advance
         from unittest import mock
@@ -896,13 +1076,25 @@ class OwnerFinishCorrectionRegressionTest(OwnerInputTest):
         self.assertIn("goes into the owner's running turn", notice)
         self.assertNotIn('are delayed', notice)
 
-    def test_queued_claude_and_opencode_remain_next_owner_turn(self):
+    def test_every_harness_says_when_a_queued_correction_goes_in(self):
+        value = json.loads(I._path(self.jobs, self.attempt).read_text())
+        for harness in ('claude', 'codex', 'opencode'):
+            for phase, live, timing in (('running-turn', True, 'active-turn'), ('running-turn', False, 'next-owner-turn'),
+                                        ('parked', True, 'next-owner-turn'), ('unknown', True, 'phase-unavailable')):
+                with self.subTest(harness=harness, phase=phase, live=live):
+                    value['transport'] = harness + '-active-turn'
+                    result = I._public(value, owner_phase=phase, live=live)
+                    self.assertEqual(result['delivery_timing'], timing)
+                    self.assertEqual('current tool call ends' in result['delivery_notice'], timing == 'active-turn')
+
+    def test_an_owner_of_an_earlier_release_still_gets_it_at_its_next_turn(self):
         for transport in ('claude-next-turn', 'opencode-next-turn'):
-            with self.subTest(transport=transport):
-                value = json.loads(I._path(self.jobs, self.attempt).read_text())
-                value['transport'] = transport
-                result = I._public(value, owner_phase='unknown')
-                self.assertEqual(result.get('delivery_timing'), 'next-owner-turn')
+            for phase in ('running-turn', 'unknown'):
+                with self.subTest(transport=transport, phase=phase):
+                    value = json.loads(I._path(self.jobs, self.attempt).read_text())
+                    value['transport'] = transport
+                    result = I._public(value, owner_phase=phase, live=True)
+                    self.assertEqual(result.get('delivery_timing'), 'next-owner-turn')
 
 
 # These subclasses reuse the parent's fixture for their own tests and override none of its

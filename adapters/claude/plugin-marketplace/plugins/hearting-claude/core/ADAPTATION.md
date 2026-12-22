@@ -465,9 +465,13 @@ live unless its optional `--stop-resources` selects the exactly linked runs.
 An interrupted close is continued by the existing execution observers. No
 adapter adds a cancellation command, reason requirement or approval step.
 
-Owner corrections are accepted independently of delivery. Codex active-turn
-steering is only accepted after a matching turn response; Claude and OpenCode
-next-turn transports deliver on a later owner turn. An owner parked on model
+Owner corrections are accepted independently of delivery. A correction sent
+while the owner's turn runs goes into that turn when its current tool call ends:
+Codex steers the turn (accepted only after a matching turn response), and on
+Claude and OpenCode the owner's own tool-end hook adds it to that call's result
+(`dispatch_owner_input.hand_over_in_turn`). Only the native session bound to the
+attempt takes it, never a stage worker or a native subagent; what no tool call
+took goes with the next owner turn. An owner parked on model
 children receives a queued correction at the next checkpoint of the same
 30-second join pieces that carry resource attention
 (`join_with_resource_attention`): the children are not delivered, keep running

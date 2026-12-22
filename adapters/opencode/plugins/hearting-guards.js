@@ -1476,7 +1476,8 @@ async function setupOpenCodeV2(ctx) {
       const originalText = output.output
       if (v2WorkerSessions.has(event.sessionID)) {
         // A worker keeps only the shared contract's observations: the spec-read record
-        // (as the general hook below does for `read`) and the spec-sync nudge.
+        // (as the general hook below does for `read`) and the spec-sync nudge. An owner's
+        // queued corrections join a completed result; an error result cannot carry them.
         if (event.tool === "read" && event.status === "completed") {
           const args = event.input || {}
           const readFile = normalizeFile(ctx, args.filePath || args.path || args.file)
@@ -1485,6 +1486,9 @@ async function setupOpenCodeV2(ctx) {
         await appendSpecSyncNudge(ctx, { tool: event.tool, sessionID: event.sessionID, args: event.input || {} }, output, root)
         afterSkillTool({ tool: event.tool, sessionID: event.sessionID, args: event.input || {},
           completed: event.status === "completed" }, output, baseDir(ctx))
+        if (event.status === "completed" && Array.isArray(content)) {
+          await appendOwnerCorrection(event.sessionID, output)
+        }
       } else {
         // Only a completed result with native content carries appended text back
         // to the model (an error result keeps its own error); tell the shared hook.
@@ -3189,6 +3193,12 @@ async function pendingPeerTransitionAsync(sid, options, timeoutMs = 1500) {
 // On timeout the child is killed and its stdout is still drained to `close`, so a
 // line it flushed before the kill is parsed, not dropped; `drainMs` bounds that.
 function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
+  return toolContextAsync([path.join(root, "utilities", "peer-message.py"),
+    "context", "--to-harness", "opencode", "--to-session-id", sid,
+    "--event", "PostToolUse", "--native-delivery"], null, timeoutMs, drainMs)
+}
+
+function toolContextAsync(args, input, timeoutMs, drainMs = 1000) {
   return new Promise((resolve) => {
     let out = ""
     let child
@@ -3216,16 +3226,32 @@ function peerToolContextAsync(sid, timeoutMs = 2500, drainMs = 1000) {
       drain = setTimeout(finish, drainMs)
     }, timeoutMs)
     try {
-      child = spawn("python3", [path.join(root, "utilities", "peer-message.py"),
-        "context", "--to-harness", "opencode", "--to-session-id", sid,
-        "--event", "PostToolUse", "--native-delivery"], {
-        cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" }, stdio: ["ignore", "pipe", "ignore"],
+      child = spawn("python3", args, {
+        cwd: root, env: { ...process.env, AGENT_HOME: root, HEARTING_PEER_DISPLAY_GATE: "2" },
+        stdio: [input === null ? "ignore" : "pipe", "pipe", "ignore"],
       })
     } catch { finish(); return }
+    if (input !== null) { child.stdin.on("error", () => {}); child.stdin.end(input) }
     child.on("error", () => finish())
     child.stdout.on("data", (chunk) => { out += chunk })
     child.on("close", () => finish())
   })
+}
+
+// A registered owner's queued corrections (`capability-route.py correct`) join this finished call's
+// result, through the hook Claude runs at the same boundary (`hooks/peer-message-record.py`). The
+// supervisor's input file is read first: a call with nothing queued for this exact session, a stage
+// worker's or a child (task) session's included, spawns nothing.
+async function appendOwnerCorrection(sid, output) {
+  const lease = process.env.AGENT_DISPATCH_SUPERVISOR_LEASE_FILE || ""
+  if (!sid || !lease || process.env.AGENT_DISPATCH_WORKER_TYPE !== "owner" || typeof output?.output !== "string") return
+  try {
+    const state = JSON.parse(readFileSync(lease.replace(/\.lease$/, ".input.json"), "utf8"))
+    if (state.thread_id !== sid || !state.requests.some((item) => item.state === "queued")) return
+  } catch { return }
+  const { text } = await toolContextAsync([path.join(root, "hooks", "peer-message-record.py"), "post-tool"],
+    JSON.stringify({ session_id: sid, hook_event_name: "PostToolUse" }), 9000)
+  if (text) output.output += "\n" + text
 }
 
 function pendingPeerProcessIdentity() {
@@ -4624,6 +4650,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     }
     afterSkillTool({ ...input, args }, output, baseDir(ctx),
       promptBySession.get(input.sessionID || "opencode-plugin") || "")
+    if (workerSession) await appendOwnerCorrection(input.sessionID, output)
     if (specSyncNudge && typeof output?.output === "string") {
       const text = await specSyncNudge
       if (text) output.output += "\n" + text

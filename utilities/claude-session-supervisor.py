@@ -1457,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             input_thread = session_id
         control = OwnerInput(args.jobs, args.parent_attempt_id, input_thread,
-                             args.runtime_harness + "-next-turn", emit)
+                             args.runtime_harness + "-active-turn", emit)
         if turn_transport == "stream-json":
             stream_session = ClaudeStreamSession(args, session_id, resume=bool(saved_session))
         recovered = read_supervisor_phase_state(

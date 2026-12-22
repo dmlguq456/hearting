@@ -149,7 +149,9 @@ main/orchestrator chooses per job and the wrapper only reflects that choice:
   supervisor when the probe reports support (an explicit `poll`, `unsupported` or `indeterminate` probe keeps
   the one-shot launch without refusal); non-owner and dispatch-depth-2 one-shot workers keep
   `--no-session-persistence`. Owner corrections (`capability-route.py correct`) are accepted from
-  registration and delivered as the next turn of the same `--resume` session; one sent after the
+  registration; one sent while a turn runs joins the result of its current tool call through the same
+  `PostToolUse` hook (`hooks/peer-message-record.py post-tool`, skipped for a subagent's `agent_id`), any
+  other goes with the next turn of the same `--resume` session. One sent after the
   owner ended BLOCKED continues the route through a replacement owner (shared `dispatch_replacement`). `--completion-delivery auto` probes both CLI flags;
   forced supervised mode fails before registration, and the checked legacy path
   is reported as `poll-fallback`. Before each supervised turn the bridge writes

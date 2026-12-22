@@ -21,6 +21,12 @@ dispatch wrapper and supervisor; the model is the loopback fixture.
     continues it in the same session; it ends PASS and the route closes. A later request on that closed route
     (``correct --route``) is then admitted as turn 2 although turn 1 took three owners, wakes the same session,
     ends PASS and closes the route again.
+
+``owner-correct-in-turn``
+    ``capability-route.py correct`` sent while the owner's first turn is inside one long tool call. On Claude and
+    OpenCode that call is a native subagent whose own command is running: the subagent's next request must not
+    carry the text, the owner's next request must, and the turn that got it is the only one. On Codex (no tool
+    socket here) the model's answer is held instead and the text is steered into the running turn as before.
 """
 from __future__ import annotations
 
@@ -255,17 +261,21 @@ class OwnerContinueScenario(SoloReviewScenario):
             if not self.needs_tui:
                 run.evidence["parent_outputs"] = [text[-1500:] for text in self.parent_outputs]
 
+    def readiness_probe(self, run):
+        """The readiness the compose reads for this harness, kept beside the run."""
+        probe = ("import importlib.util,json,sys\n"
+                 "spec=importlib.util.spec_from_file_location('ndе',sys.argv[1]); m=importlib.util.module_from_spec(spec)\n"
+                 "spec.loader.exec_module(m); print(json.dumps([m.auth_check(sys.argv[2],sys.argv[3]),"
+                 "m.command_check(sys.argv[2],sys.argv[3])]))\n")
+        env = {key: value for key, value in {**run.home.env, **self.parent_identity}.items() if value}
+        done = subprocess.run([sys.executable, "-c", probe, str(_base().SOURCE / "utilities/nested-dispatch-eligibility.py"),
+                               run.harness, str(run.home.workspace)], env=env, cwd=str(run.home.workspace),
+                              text=True, capture_output=True, timeout=300)
+        return (done.stdout + done.stderr)[-1200:]
+
     def start_first(self, run, ev):
-        if not self.needs_tui:   # the readiness the compose below reads, kept beside the run
-            probe = ("import importlib.util,json,sys\n"
-                     "spec=importlib.util.spec_from_file_location('ndе',sys.argv[1]); m=importlib.util.module_from_spec(spec)\n"
-                     "spec.loader.exec_module(m); print(json.dumps([m.auth_check(sys.argv[2],sys.argv[3]),"
-                     "m.command_check(sys.argv[2],sys.argv[3])]))\n")
-            env = {key: value for key, value in {**run.home.env, **self.parent_identity}.items() if value}
-            done = subprocess.run([sys.executable, "-c", probe, str(_base().SOURCE / "utilities/nested-dispatch-eligibility.py"),
-                                   run.harness, str(run.home.workspace)], env=env, cwd=str(run.home.workspace),
-                                  text=True, capture_output=True, timeout=300)
-            ev["readiness_probe"] = (done.stdout + done.stderr)[-1200:]
+        if not self.needs_tui:
+            ev["readiness_probe"] = self.readiness_probe(run)
         self.ask(run, START)
         done = self.wait_owner(1)
         wait_for(lambda: False, 5, 1)
@@ -456,5 +466,137 @@ class OwnerContinueAnswerHeadlessScenario(HeadlessParent, OwnerContinueAnswerSce
     summary = OwnerContinueAnswerScenario.summary + " (opening session: a shell with one native session id)"
 
 
+class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
+    name = "owner-correct-in-turn"
+    summary = ("A correction sent while the owner's turn is inside one tool call reaches that same turn once, when "
+               "the call ends; a native subagent's own call does not take it and no further turn is opened for it.")
+    TEXT = "HB-OC-CORRECT stop waiting for the machine and write it down as not measured."
+    MARK = "HB-OC-CORRECT"
+    SUB = "SCENARIO-OC-SUB run the one command you are given and answer done"
+
+    def gate(self, run, name):
+        """A command that says it runs and ends when the driver lets it."""
+        base = shlex.quote(str(run.home.root / name))
+        return (f"touch {base}.running; i=0; while [ ! -e {base}.go ] && [ $i -lt 500 ]; do sleep 0.2; i=$((i+1)); "
+                f"done; echo gate-{name}-ended")
+
+    def script(self, run):
+        # The opening session is one of the harness under test: its own native session id.
+        self.parent_identity = {"claude": {"CLAUDE_CODE_SESSION_ID": "0c0de100-0000-4000-8000-0000000c0de1"},
+                                "opencode": {"OPENCODE_SESSION_ID": "ses_hb0c0de1fixtureparent0001"},
+                                "codex": HeadlessParent.parent_identity}[run.harness]
+        self.worker_end, self.parent_outputs = threading.Event(), []
+        self.seen, self.held = [], threading.Event()      # (who, last_kind, first carries it, times in all)
+        cell = self
+
+        def note(who, record):
+            before, count = [row for row in cell.seen if row[0] == who], record["text"].count(cell.MARK)
+            cell.seen.append((who, record["last_kind"], count > (before[-1][3] if before else 0), count))
+            return len(before) + 1
+
+        def answer(record, earlier):
+            text = record["text"]
+            if unit.side_request(record):
+                return Reply("TITLE: fixture owner correction\nNOW: fixture")
+            if "Dispatch metadata:" in text and WORK in text:
+                step = note("owner", record)
+                target = OUTPUT.findall(text)[-1] + "/oc_report.md"
+                if run.harness == "codex":
+                    if step == 1:
+                        return Reply("Working on it.", gate=cell.held)
+                    report = Path(target)
+                    if not report.resolve().is_relative_to(Path(run.home.env["AGENT_ARTIFACT_ROOT"]).resolve()):
+                        raise ValueError("fixture report escaped its artifact root")
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    report.write_text("corrected\n", encoding="utf-8")
+                elif step == 1:
+                    from harness_behavior_cases_subagent_redirect import SEAM_AGENT, spawn_call
+                    # A model of its own keeps the call native (Hearting takes only what a brief can carry).
+                    extra = {"model": "haiku"} if run.harness == "claude" else None
+                    return Reply(shell=spawn_call(SEAM_AGENT[run.harness], cell.SUB, extra=extra))
+                elif step == 2:
+                    return Reply(shell=cell.gate(run, "second") + f"; mkdir -p {shlex.quote(str(Path(target).parent))} && "
+                                 f"echo corrected > {shlex.quote(target)}")
+                return Reply(f"artifact: {target}\nverdict: PASS\nblocker: none")
+            if cell.SUB in text and run.harness != "codex":
+                return Reply(shell=cell.gate(run, "first")) if note("subagent", record) == 1 else Reply("done")
+            return Reply("Nothing new.")
+        return answer
+
+    def prepare(self, run):
+        super().prepare(run)
+        (run.home.root / "correct.md").write_text(self.TEXT + "\n", encoding="utf-8")
+
+    def correct(self, run, attempt, *message):
+        """The real `correct` command as another session sends it; without a message file it only reads."""
+        env = {key: value for key, value in {**run.home.env, **self.parent_identity}.items() if value}
+        done = subprocess.run([sys.executable, str(_base().SOURCE / "utilities" / "capability-route.py"), "correct",
+                               "--attempt-id", attempt, "--jobs", str(self.jobs), *message], env=env,
+                              cwd=str(run.home.workspace), text=True, capture_output=True, timeout=120)
+        text = done.stdout + done.stderr
+        try:
+            value, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+        except ValueError:
+            return {"output": text[-900:]}
+        return {**{k: value.get(k) for k in ("state", "reason", "transport", "owner_phase", "delivery_timing",
+                                             "delivery_notice")},
+                "requests": [{"state": r.get("state"), "turn_id": r.get("turn_id"),
+                              "events": [(e.get("state"), e.get("mode"), round(e.get("time", 0), 2))
+                                         for e in r.get("events", [])]} for r in value.get("requests") or []]}
+
+    def drive(self, run):
+        ev, root = run.evidence, run.home.root
+        try:
+            self.ask(run, START)
+            reached = (lambda: any(who == "owner" for who, *_ in self.seen)) if run.harness == "codex" else \
+                (root / "first.running").exists
+            ended = lambda: any(r["status"] in TERMINAL_STATES for r in self.owner_rows())   # noqa: E731
+            if self.owner_rows():
+                wait_for(lambda: reached() or ended(), 90, 0.5)
+            if not reached():
+                ev["readiness_probe"] = self.readiness_probe(run)
+                run.note("the owner's first turn never reached its tool call")
+                return "inconclusive"
+            attempt = self.owner_rows()[-1]["attempt_id"]
+            ev["sent"] = self.correct(run, attempt, "--message-file", str(root / "correct.md"))
+            state = lambda: (ev.setdefault("reads", []).append(self.correct(run, attempt))   # noqa: E731
+                             or ((ev["reads"][-1].get("requests") or [{}])[0].get("state")))
+            if run.harness == "codex":
+                ev["state_in_turn"] = wait_for(lambda: state() == "accepted" and "accepted", 30, 1)
+                self.held.set()
+            else:
+                ev["state_inside_the_call"] = state()
+                (root / "first.go").touch()
+                second = wait_for(lambda: (root / "second.running").exists(), 120, 0.5)
+                ev["state_in_turn"] = state() if second else "second-call-never-ran"
+                (root / "second.go").touch()
+            done = self.wait_owner(1)
+            ev["state_at_the_end"] = state()
+            ev["seen"] = self.seen
+            logs = [p for p in self.jobs.parent.rglob("*.jsonl") if attempt in p.name or SLUG in p.name]
+            ev["turns"] = sum(line.count('"dispatch.supervisor.turn-started"') + line.count('"turn.started"')
+                              for p in logs for line in p.read_text(encoding="utf-8", errors="replace").splitlines())
+            ev["rows"] = [self.row_view(r) for r in self.owner_rows()]
+            owner = [row for row in self.seen if row[0] == "owner"]
+            first = next((row for row in owner if row[2]), None)
+            ok = (bool(done) and len(ev["rows"]) == 1 and ev["state_in_turn"] == "accepted"
+                  and ev["state_at_the_end"] == "turn-completed" and owner[-1][3] == 1
+                  and sum(row[2] for row in owner) == 1
+                  and not any(row[3] for row in self.seen if row[0] == "subagent"))
+            if run.harness != "codex":
+                ok = (ok and ev["state_inside_the_call"] == "queued" and first is not None and first[1] == "tool"
+                      and len(owner) == 3 and sum(row[0] == "subagent" for row in self.seen) == 2)
+            run.note(f"in_turn={ev['state_in_turn']} end={ev['state_at_the_end']} turns={ev['turns']} "
+                     f"seen={[row[:3] for row in self.seen]}")
+            return "pass" if ok else "fail"
+        finally:
+            self.held.set()
+            for name in ("first.go", "second.go"):
+                (root / name).touch()
+            self.worker_end.set()
+            ev["parent_outputs"] = [text[-6000:] for text in self.parent_outputs]
+
+
 SCENARIOS = [OwnerContinueScenario, OwnerContinueMissingScenario, OwnerContinueAnswerScenario,
-             OwnerContinueHeadlessScenario, OwnerContinueMissingHeadlessScenario, OwnerContinueAnswerHeadlessScenario]
+             OwnerContinueHeadlessScenario, OwnerContinueMissingHeadlessScenario, OwnerContinueAnswerHeadlessScenario,
+             OwnerCorrectInTurnScenario]
