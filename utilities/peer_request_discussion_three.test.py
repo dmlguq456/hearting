@@ -41,6 +41,10 @@ class ThreeSessionDiscussion(requests.Fixture):
     question = "How should a run recover?"
     result = "결론: One retry\n남은 이견: After interruption\n근거: 판 1 답 2"
 
+    def setUp(self):
+        super().setUp()
+        os.environ["FLEET_NOW_LANG"] = "ko"    # the summaries below are read in Korean
+
     def cli(self, who, *argv):
         self.caller = who
         output = io.StringIO()
@@ -257,7 +261,7 @@ class ThreeSessionDiscussion(requests.Fixture):
         rc, out = self.cli(A, "request", right, "--cancel")
         self.assertEqual(rc, 1, out)
         self.assertIn(f"request={right} delivery=refused reason=request-closed", out.splitlines())
-        summary = pr.load(left)["discussion_pair"]["summary"]
+        summary = pr.discussion_summary_text(pr.load(left)["discussion_pair"]["summary"])
         self.assertIn("결론: Retry · Log", summary)
         self.assertIn(summary, out)
         self.assertEqual(self.cli(A, "request", left, "--cancel"),

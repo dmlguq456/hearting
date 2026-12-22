@@ -47,7 +47,7 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # (`<member>:<bytes>`) with FAKE_SSH_FLAGS (a folder): the stream stops that far
 # into the member, says so with `paused` there, and goes on once `go` appears
 # (a send still streaming while another starts). FAKE_SSH_TAR_LOG: a folder
-# that keeps every tar stream sent, before any cut.
+# that keeps every tar stream sent, before any cut. FAKE_SSH_CALLS: a file that gets one line per call.
 FAKE_SSH = r'''#!/usr/bin/env python3
 import io, os, shlex, subprocess, sys, tarfile, time
 try:        # each connection its own session and process group, as sshd starts it
@@ -55,6 +55,9 @@ try:        # each connection its own session and process group, as sshd starts 
 except OSError:
     pass
 mode = os.environ.get('FAKE_SSH_MODE')
+if os.environ.get('FAKE_SSH_CALLS'):
+    with open(os.environ['FAKE_SSH_CALLS'], 'a') as handle:
+        handle.write('call\n')
 if mode == 'down':
     sys.stderr.write('ssh: connect to host localhost port 2222: Connection refused\n')
     sys.exit(255)
@@ -467,6 +470,34 @@ class ShowTests(unittest.TestCase):
         for missing in ('favicon.ico', 'app.webmanifest', 'next.html'):
             self.assertIn(f'note: index.html: "{missing}" is not in the folder', done.stdout)
 
+    def test_a_nul_in_an_address_is_said_and_the_page_is_handed_over(self):
+        self.set_config(port=free_port())
+        folder = self.base / 'work' / 'nul'
+        folder.mkdir(parents=True)
+        (folder / 'index.html').write_text('<a href="a%00">nav</a><img src="b%00.png">', encoding='utf-8')
+        for target in (folder / 'index.html', folder):      # a single page looks each file up, a folder lists them
+            with self.subTest(target=target.name):
+                done = self.run_show(str(target))
+                self.assertEqual((done.returncode, done.stderr), (0, ''))
+                for ref in ('a%00', 'b%00.png'):
+                    self.assertIn(f'note: index.html: "{ref}" is not in the folder', done.stdout)
+
+    def test_a_missing_preload_image_set_is_said_and_a_missing_image_set_is_refused(self):
+        self.set_config(port=free_port())
+        folder = self.base / 'work' / 'preload'
+        folder.mkdir(parents=True)
+        hint = '<link rel="preload" as="image" href="hero.png" imagesrcset="small.png 1x, big.png 2x">'
+        (folder / 'index.html').write_text(hint, encoding='utf-8')
+        done = self.run_show(str(folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for missing in ('hero.png', 'small.png', 'big.png'):
+            self.assertIn(f'note: index.html: "{missing}" is not in the folder', done.stdout)
+        (folder / 'index.html').write_text(hint + '<img srcset="small.png 1x">', encoding='utf-8')
+        done = self.run_show(str(folder))
+        self.assertEqual(done.returncode, 3)
+        self.assertIn('"small.png" is not in the folder', done.stderr)
+        self.assertNotIn('big.png', done.stderr)
+
     def test_a_name_that_is_not_utf8_is_refused_before_anything_starts(self):
         self.set_config(port=free_port())
         folder = self.base / 'work' / 'legacy'
@@ -637,6 +668,39 @@ class ShowTests(unittest.TestCase):
         page = self.laptop_list()
         self.assertTrue(page.endswith('</html>\n'))
         self.assertEqual(list((self.laptop_home / 'agent_delivery').rglob('.hearting-index-*')), [])
+
+    def test_a_list_rewritten_meanwhile_is_made_again_with_both_rows(self):
+        """Two pages at once: the list made before the other one was handed over never replaces the newer list."""
+        self.laptop_config()
+        other = self.make_bundle(self.base / 'work' / 'other')
+        held = self.base / 'held'
+        held.mkdir()
+        # these fixtures may live in /tmp, which the list hides: show their rows
+        shown = ('import sys; sys.path.insert(0, sys.argv.pop(1)); import delivery_index, page_delivery; '
+                 'delivery_index.build.__kwdefaults__["scratch"] = (); sys.exit(page_delivery.main())')
+        # the first hand-over has made its list (without the second page) and waits before the laptop writes it
+        first = subprocess.Popen(
+            [sys.executable, '-c', shown, str(HERE), str(self.page), '--name', 'first', '--json'], cwd=self.base,
+            env={**self.env, 'FAKE_SSH_RECV_FROM': 'mkdir "$wk"\n',
+                 'FAKE_SSH_RECV_TO': f'touch {held}/at; while [ ! -e {held}/go ]; do sleep 0.1; done; mkdir "$wk"\n'},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: first.poll() is None and first.kill())
+        self.wait_for(held / 'at')
+        second = self.show_json(str(other), '--name', 'second')
+        self.assertEqual(second['laptop_index']['state'], 'written')
+        (held / 'go').touch()
+        out, err = first.communicate(timeout=120)
+        report = json.loads(out)
+        self.assertEqual(report['laptop_index']['state'], 'written', err)
+        page = self.laptop_list()
+        for name, done in (('first', report), ('second', second)):
+            self.assertIn(f'data-id="{done["bundle"]["id"]}"', page)
+            self.assertIn(f'href="{name}/', page)                  # the name path, as the laptop writes it
+        base = self.laptop_home / 'agent_delivery'
+        self.assertEqual([p for pattern in ('.hearting-index-*', '.wk-*') for p in base.rglob(pattern)], [])
+        calls = self.base / 'calls'             # nobody else wrote it: the list goes within the copy's two calls
+        self.show_json(str(self.page), extra={'FAKE_SSH_CALLS': str(calls)})
+        self.assertEqual(calls.read_text().count('call'), 2)
 
     def test_a_record_with_a_reason_no_longer_given_still_reads(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
@@ -1519,7 +1583,7 @@ class ShowTests(unittest.TestCase):
 
     # -- the edges of the lock-free structure: clearing, writing, the sender's records, the order --------
     def test_a_copy_cut_a_day_ago_is_resumed_at_the_first_try(self):
-        """가: leftovers are cleared only once the send's own work is done, never what it copies from."""
+        """가: leftovers are cleared only once the send's own work is done, never what it still needs."""
         self.laptop_config()
         log = self.tar_log()
         self.run_show(str(self.page), '--name', 'analysis',
@@ -1530,9 +1594,19 @@ class ShowTests(unittest.TestCase):
         again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
         self.assertEqual((again['state'], again['sent']), ('arrived', 1))
         self.assertEqual(self.payloads(log)[-1], ['영상/clip.mp4'])
-        self.assertTrue(cut.exists())                       # what it copied from stays for now
-        self.show_json(str(self.page))
-        self.assertEqual(self.receiving(rid), [])           # the next send clears it by age
+        self.assertEqual(self.receiving(rid), [])           # arrived: what it copied from is a day old and done with
+
+    def test_a_resumed_send_that_does_not_arrive_keeps_the_day_old_copy_it_continues(self):
+        self.laptop_config()
+        self.run_show(str(self.page), '--name', 'analysis',
+                      extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4'})
+        rid = self.registered_id()
+        cut = next((self.store(rid) / 'incoming').iterdir())
+        self.age(cut, 25 * 3600)
+        again = self.show_json(str(self.page), extra={'FAKE_SSH_MODE': 'cut',            # cut before its end member
+                                                      'FAKE_SSH_CUT_AT': 'end@start'})['bundle']['laptop']
+        self.assertNotEqual(again['state'], 'arrived')
+        self.assertTrue(cut.exists())                       # not published: the next send still continues it
 
     def test_a_send_that_starts_while_another_ends_keeps_its_place(self):
         """가: a shared folder is never removed, so a send making its own place in it is never broken."""

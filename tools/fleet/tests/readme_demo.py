@@ -205,6 +205,12 @@ def snapshot(now=None, workdir=None):
         sent.setdefault(frm["harness"] + ":" + frm["session_id"], []).append({
             "to": dict(to), "summary": note, "at": now - minutes * 60, "kind": kind,
             "status": "received", "refs": []})
+    # The one request still open between them, as the panels show it (``readme_panel._requests``).
+    from tools.fleet.tests import readme_panel
+    open_request = dict(readme_panel.open_request(now), created=now - 16 * 60)
+    requests = {"requests": {open_request["id"]: open_request},
+                "sides": {"claude:readme-claude-api": [[open_request["id"], "out"]],
+                          "codex:readme-codex-api": [[open_request["id"], "in"]]}}
     api_session.work_projection = dataclasses.replace(
         api_session.work_projection,
         result={"name": "Fix the pagination off-by-one", "result": "success",
@@ -276,7 +282,7 @@ def snapshot(now=None, workdir=None):
                             "state": "success", "last_good": False, "observed_at": now,
                             # The session page's MESSAGES: each session's own sent records, from the
                             # same exchanges (a request and its report stay PEERS' PEER REQUEST line).
-                            "messages": {"sent": sent, "requests": {}, "sides": {}, "rows": {}, "refs": []}},
+                            "messages": {"sent": sent, "rows": {}, "refs": [], **requests}},
                                       "replay_sources": {"peer_messages": peer_messages}})
     # Both GPU processes belong to the sessions above; without this the Explorer would compute
     # "not registered" rows from the host list it was handed.

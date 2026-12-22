@@ -2318,6 +2318,130 @@
    "en": "applies to all three harnesses · change it with Apply",
    "ko": "세 하네스 공통 · 설정은 Apply로 변경"
   },
+  "fleet.now_view.action": {
+   "en": "Watch",
+   "ko": "지금 보기"
+  },
+  "fleet.now_view.changed": {
+   "en": "run replaced",
+   "ko": "실행 바뀜"
+  },
+  "fleet.now_view.cut": {
+   "en": "… (+{count} characters: open the record with attempt-view)",
+   "ko": "… (+{count}자: attempt-view로 기록 열기)"
+  },
+  "fleet.now_view.earlier": {
+   "en": "earlier steps · ↑",
+   "ko": "앞 걸음 더 · ↑"
+  },
+  "fleet.now_view.ended": {
+   "en": "ended",
+   "ko": "끝남"
+  },
+  "fleet.now_view.following": {
+   "en": "following",
+   "ko": "따라가는 중"
+  },
+  "fleet.now_view.key_all": {
+   "en": "f all",
+   "ko": "f 전체"
+  },
+  "fleet.now_view.key_close": {
+   "en": "⏎ fold",
+   "ko": "⏎ 접기"
+  },
+  "fleet.now_view.key_end": {
+   "en": "End newest",
+   "ko": "End 맨 아래"
+  },
+  "fleet.now_view.key_head": {
+   "en": "f less",
+   "ko": "f 앞부분"
+  },
+  "fleet.now_view.key_leave": {
+   "en": "Esc close",
+   "ko": "Esc 닫기"
+  },
+  "fleet.now_view.key_open": {
+   "en": "⏎ open",
+   "ko": "⏎ 펼치기"
+  },
+  "fleet.now_view.key_rows": {
+   "en": "↑↓ rows",
+   "ko": "↑↓ 줄"
+  },
+  "fleet.now_view.lines": {
+   "en": "{count} lines",
+   "ko": "{count}줄"
+  },
+  "fleet.now_view.none": {
+   "en": "No record",
+   "ko": "기록 없음"
+  },
+  "fleet.now_view.none_ended": {
+   "en": "this run left nothing to read",
+   "ko": "이 실행은 읽을 기록을 남기지 않았습니다"
+  },
+  "fleet.now_view.none_yet": {
+   "en": "this run has left nothing to read yet",
+   "ko": "이 실행은 아직 읽을 기록을 남기지 않았습니다"
+  },
+  "fleet.now_view.now": {
+   "en": "now",
+   "ko": "지금"
+  },
+  "fleet.now_view.omitted": {
+   "en": "… (+{count} lines · f all)",
+   "ko": "… (+{count}줄 생략 · f 전체)"
+  },
+  "fleet.now_view.paused": {
+   "en": "paused · End to follow",
+   "ko": "멈춤 · End로 따라가기"
+  },
+  "fleet.now_view.read_only": {
+   "en": "read only",
+   "ko": "읽기만"
+  },
+  "fleet.now_view.review": {
+   "en": "The reviewer's words and report open when it ends",
+   "ko": "검토자의 말과 보고는 끝난 뒤에 열립니다"
+  },
+  "fleet.now_view.role_frame": {
+   "en": "frame",
+   "ko": "frame"
+  },
+  "fleet.now_view.role_owner": {
+   "en": "owner",
+   "ko": "owner"
+  },
+  "fleet.now_view.role_reviewer": {
+   "en": "reviewer",
+   "ko": "reviewer"
+  },
+  "fleet.now_view.role_unit": {
+   "en": "unit",
+   "ko": "unit"
+  },
+  "fleet.now_view.role_worker": {
+   "en": "worker",
+   "ko": "worker"
+  },
+  "fleet.now_view.said": {
+   "en": "Said",
+   "ko": "말"
+  },
+  "fleet.now_view.task": {
+   "en": "Task",
+   "ko": "과제"
+  },
+  "fleet.now_view.unreadable": {
+   "en": "The record could not be read",
+   "ko": "기록을 읽지 못했습니다"
+  },
+  "fleet.now_view.waiting": {
+   "en": "waiting",
+   "ko": "기다리는 중"
+  },
   "fleet.output.cleaned": {
    "en": "source cleaned up",
    "ko": "원천 정리됨"
@@ -2353,6 +2477,26 @@
   "fleet.output.unreadable_because": {
    "en": "could not read · {reason}",
    "ko": "읽지 못함 · {reason}"
+  },
+  "fleet.overview.link_discussion": {
+   "en": "discuss",
+   "ko": "토론"
+  },
+  "fleet.overview.link_open": {
+   "en": "request",
+   "ko": "요청"
+  },
+  "fleet.overview.link_partial": {
+   "en": "partial",
+   "ko": "일부 답"
+  },
+  "fleet.overview.link_steward": {
+   "en": "steward",
+   "ko": "감독"
+  },
+  "fleet.overview.link_watched": {
+   "en": "watched",
+   "ko": "감독"
   },
   "fleet.overview.number_chip": {
    "en": "mismatch {count}",

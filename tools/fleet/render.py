@@ -2894,6 +2894,7 @@ _EXPLORER_COMPOSE_GENERATION = None
 _EXPLORER_NATIVE_DISPLAY = None
 _EXPLORER_ORDER = []         # main-session ids in first-seen order, so the navigation does not reshuffle
 _EXPLORER_SIZE = None
+_EXPLORER_NOW_RECORD = None  # the record the open ``지금 보기`` window was last given
 _EXPLORER_EARLIER = False    # the output pane was scrolled past its first row: read further back once
 _EXPLORER_RUNTIME = None
 _EXPLORER_GENERATION = 0
@@ -3028,6 +3029,8 @@ def _explorer_requests(snapshot, state, model):
     state = _explorer_state_for(state, 0)
     kind, _, ident = str(state.scope or "-").partition(":")
     requests = {"panes": (FocusKey("*", "panes"), (), ())}
+    if state.now_view is not None:
+        requests["now"] = (FocusKey("*", "now"), (), (state.now_view.target.attempt,))
     if kind not in {"session", "route", "repo"} and state.view not in {"HISTORY", "PEERS"}:
         if state.view == "MODELS":
             requests["models"] = (FocusKey("*", "models"), (), ())
@@ -3113,9 +3116,9 @@ class _ExplorerFeed:
         for kind in _EXPLORER_INTERVALS:
             request = requests.get(kind)
             if request is None:
-                if kind == "session":
+                if kind in ("session", "now"):
                     self.selected.pop(kind, None)
-                    self.results["session"] = None
+                    self.results[kind] = None
                 continue
             pump = self._pump(kind)
             key, expanded, wants = request
@@ -3142,7 +3145,8 @@ class _ExplorerFeed:
                     from .explorer.focus import retain_focus_last_good
                     result = retain_focus_last_good(previous, result)
                 self.results[kind] = result
-        token = tuple(self._mark(kind) for kind in _EXPLORER_INTERVALS)
+        # ``now`` goes to the open window's state (``_explorer_accept_now_view``), not to the view model.
+        token = tuple(self._mark(kind) for kind in _EXPLORER_INTERVALS if kind != "now")
         changed = token != self.token
         self.token = token
         if changed:
@@ -3155,6 +3159,10 @@ class _ExplorerFeed:
                 config=records("models", "models", None), panes=records("panes", "panes", {}),
                 results=dict(self.results))
         return self.last, changed
+
+    def load_earlier(self):
+        """Read further back in what is open: the row's window, else the selected session's output."""
+        return self._pump("now" if "now" in self.selected else "session").load_earlier()
 
     def _mark(self, kind):
         """What identifies the content of a kind's newest result: a read that found the same thing again
@@ -3317,16 +3325,18 @@ def _explorer_apply_effects(effects, vm, *, snapshot=None):
     """Run typed explorer effects and publish immediate action feedback."""
     from dataclasses import replace as _replace_state
     global _EXPLORER_STATE, _EXPLORER_MODEL, _EXPLORER_PUBLISHED_MODEL
-    global _EXPLORER_COMPOSE_MODEL, _EXPLORER_RESULT
+    global _EXPLORER_COMPOSE_MODEL, _EXPLORER_RESULT, _EXPLORER_EARLIER
 
     effects = tuple(effects or ())
     for effect in effects:
+        if effect and effect[0] == "now-view.earlier":
+            _EXPLORER_EARLIER = True
         if effect and effect[0] == "shell.panel":
             _explorer_open_shell_panel(effect, snapshot, vm)
         elif effect and effect[0] == "owner-note.submit":
             _explorer_queue_owner_note(effect)
     effects = tuple(effect for effect in effects if not effect
-                    or effect[0] not in {"shell.panel", "owner-note.submit"})
+                    or effect[0] not in {"shell.panel", "owner-note.submit", "now-view.earlier"})
     question_effects = tuple(effect for effect in effects
                              if effect and isinstance(effect[0], str)
                              and effect[0].startswith("questions."))
@@ -3450,6 +3460,19 @@ def _explorer_accept_owner_note(receipt, *, restored=False):
             _EXPLORER_STATE = set_receipt(state, receipt)
     elif current is not None and current.request_id == receipt.request_id:
         _EXPLORER_STATE = set_receipt(state, receipt)
+
+
+def _explorer_accept_now_view(result):
+    """Hand the newest read of the open window's own attempt to that window."""
+    global _EXPLORER_STATE, _EXPLORER_NOW_RECORD
+    from dataclasses import replace
+    from .explorer.now_view import accept
+    view = getattr(_EXPLORER_STATE, "now_view", None)
+    record = (result.source_records or {}).get("now") if view is not None and result is not None else None
+    if record is None or (record is _EXPLORER_NOW_RECORD and view.state != "loading"):
+        return
+    _EXPLORER_NOW_RECORD = record
+    _EXPLORER_STATE = replace(_EXPLORER_STATE, now_view=accept(view, record))
 
 
 def _explorer_restore_owner_note(state, model):
@@ -6938,7 +6961,8 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
                  "question_refs": _explorer_question_refs()}
         if key == "e" and state.view == "QUESTIONS":
             _EXPLORER_TEXT = bytearray()
-        if key == "end" and not note_editing and _EXPLORER_MODEL is not None and size is not None:
+        if (key == "end" and not note_editing and state.now_view is None
+                and _EXPLORER_MODEL is not None and size is not None):
             from .explorer.frame import measure_pane_max
             event["max_scroll"] = measure_pane_max(
                 _EXPLORER_MODEL, state, int(size[1]), int(size[0]))
@@ -7397,6 +7421,7 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
                 if focus_changed:
                     _EXPLORER_RESULT = focus_result
                     _HIT_VALID = False
+                _explorer_accept_now_view(selection_feed.results.get("now"))
 
             question_editing = _explorer_text_input()
             if (ch in (ord("q"), ord("Q")) and not _explorer_searching()
@@ -7447,7 +7472,7 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
                 if _EXPLORER_EARLIER:
                     _EXPLORER_EARLIER = False
                     if selection_feed is not None:
-                        selection_feed.pump.load_earlier()
+                        selection_feed.load_earlier()
                 if (ch in (ord("r"), ord("R")) and not _explorer_searching()
                         and not question_editing):
                     pump.request(force=True)
