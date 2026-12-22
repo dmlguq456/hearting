@@ -870,21 +870,6 @@ def sweep_deliver(
             pending_delivery.submission_fence_identity(record, session_id))
         return fence is None or fence.get("state") == "not-accepted"
 
-    def taken_by_registered_parent(record, storage_key):
-        """A Claude completion an earlier holder's carrier sent: its receipt may be in the registered parent's
-        transcript before that session's next pass. The runner asks the same before it sends one again."""
-        if (harness != "claude" or storage_key == session_id or not record.get("attempts")
-                or not is_completion_record(record)):
-            return False
-        try:
-            from dispatch_completion_join import current_attempt_row
-            from peer_steward_native import _settle_claude_native_dispatch_receipt
-            row = current_attempt_row(record_jobs(root, record), record["attempt_ids"][0])
-            return row is not None and _settle_claude_native_dispatch_receipt(
-                root, storage_key, row, session_id, record)
-        except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError):
-            return False
-
     def release_group(records, storage_key, claim_owner, identities):
         for member in records:
             member_id = member["delivery_id"]
@@ -941,8 +926,6 @@ def sweep_deliver(
             except pending_delivery.PendingDeliveryError:
                 continue
         elif state != "pending":
-            continue
-        if taken_by_registered_parent(current, storage_key):
             continue
         claim_owner = (
             f"session-sweep:{recipient_kind}:{os.getpid()}:{time.monotonic_ns()}"

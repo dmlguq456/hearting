@@ -180,6 +180,13 @@ def bound_delivery_ids(text: str, storage_recipient: str, roots) -> list[str]:
     return ids if len(records) == 1 and above == _sent_notice_text(records[0]) else []
 
 
+def delivered_in(texts, record: dict, storage_recipient: str) -> list[tuple[str, str]]:
+    """This record's binding when one of ``texts`` is a Hearting delivery that carries its exact marker line."""
+    marker, heads = receipt_marker(record, storage_recipient), _delivery_heads()
+    return MARKER_LINE_RE.findall(marker) if any(
+        text.startswith(heads) and marker in text.split("\n") for text in texts) else []
+
+
 def without_answer_text(text: str, records) -> str:
     """``text`` less the answer each answer notice among ``records`` carries, as its delivery shows it.
 

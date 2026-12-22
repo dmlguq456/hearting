@@ -814,8 +814,11 @@ def _native_rollout_file(path: Path, *, trusted_home: Path) -> bool:
 
 
 def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
-                          expected_message=None):
-    """Observe an exact userMessage in the native projection without writing it."""
+                          expected_message=None, naming=None):
+    """Observe an exact userMessage in the native projection without writing it.
+
+    ``naming`` asks by content instead: every message of Hearting's own (its client id) that names this delivery,
+    whatever batch it came in. What is there counts though the running turn's later items are not projected yet."""
     deadline = time.monotonic() + max(0.0, timeout)
     state_db = history_db = None
 
@@ -893,6 +896,13 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
             return unknown("native-projection-incomplete")
         projection_complete = projected_offset == rollout_size
 
+        if naming is not None:
+            items = [json.loads(row["item_json"]) for row in history_db.execute(
+                "SELECT item_json FROM thread_items WHERE thread_id = ? AND item_type = 'userMessage' "
+                "AND json_extract(item_json, '$.clientId') LIKE 'delivery-%' AND instr(item_json, ?) > 0",
+                (thread_id, naming))]
+            return _PeerObservation("matched", {"items": [
+                item for item in items if _peer_text_input(item.get("content"), item["content"][0].get("text"))]})
         rows = history_db.execute(
             "SELECT ti.turn_id, ti.item_id, ti.item_type, ti.item_json, "
             "tt.turn_id AS confirmed_turn_id, tt.status AS confirmed_turn_status "
@@ -940,6 +950,13 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
             history_db.close()
         if state_db is not None:
             state_db.close()
+
+
+def received_texts(path: Path, thread_id: str, delivery_id: str) -> list[str]:
+    """The texts of this thread's own user messages that Hearting queued and that name ``delivery_id``. Another
+    process asks this read-only; a store that cannot be read shows none."""
+    observed = _observe_peer_message(path, thread_id, None, timeout=1.0, naming=delivery_id)
+    return [item["content"][0]["text"] for item in (observed.turn or {}).get("items", ())]
 
 
 def _start_interrupted_owned_item(
@@ -1344,29 +1361,26 @@ def send_at_least_once(
     raise QueueDeliveryError("queue-add-unconfirmed", ambiguous=True)
 
 
-def take_back(path: Path, thread_id: str, client_message_id: str, *, timeout: float = 5.0,
-              session: DeliverySession | None = None) -> bool | None:
-    """Take one exact unread Hearting item out of a thread's queue before another thread is given it.
+def take_back(path: Path, thread_id: str, marker: str, *, keeps, timeout: float = 5.0) -> str | bool | None:
+    """Take Hearting's unread item that carries this receipt marker out of a thread's queue before another
+    session is given it, whatever batch it came in, unless the thread still ``keeps`` something in its text.
 
-    True: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
-    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it.
-    A request whose outcome is unknown raises, and the next pass looks again.
+    Its client message id: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
+    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it,
+    or the request's outcome is unknown: the next pass looks again.
     """
     try:
-        pending, item_id = _pending_item(
-            list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session)), client_message_id)
-    except QueueDeliveryError as exc:
-        if exc.ambiguous:
-            raise
+        found = [(item.get("id"), text, item["clientUserMessageId"]) for item in list_queue(path, thread_id, timeout=timeout)
+                 if str(item.get("clientUserMessageId") or "").startswith("delivery-")
+                 for text in [item["input"][0]["text"]] if marker in text]
+    except (QueueDeliveryError, KeyError, IndexError, TypeError):
         return None
-    if not pending:
+    if not found or keeps(found[0][1]):
         return None
     try:
-        return bool(item_id) and delete_queue_item(path, thread_id, item_id, timeout=timeout,
-                                                   **_session_kwargs(session))
-    except QueueDeliveryError as exc:
-        if exc.ambiguous:
-            raise
+        return (bool(found[0][0]) and delete_queue_item(path, thread_id, found[0][0], timeout=timeout)
+                and found[0][2])
+    except QueueDeliveryError:
         return False
 
 

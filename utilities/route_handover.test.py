@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Route hand-off: `peer-steward request <session> --route <id>` hands a route -- one step, a team route or its
-frame legs, running, resting, passed or failed -- to another live session of the same harness.
+frame legs, running, resting, passed or failed -- to another live session of any harness, back to one that
+held it before included.
 
 Real seat ledgers, request records, route files, closure records and pending deliveries, with a
 synthetic registry, under a private root. Only the carrier's far end is replaced (who is calling,
-address resolution, the native queue, the liveness proof). Every case runs once per harness pair
+address resolution, the native queue, the liveness proof). Every case runs once per launching harness
 (Claude, Codex, OpenCode).
 """
 import os, sys  # noqa: E401
@@ -14,8 +15,10 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import re
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -24,6 +27,7 @@ from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
+import codex_queue_delivery as queue  # noqa: E402
 import dispatch_pending_delivery as pending  # noqa: E402
 import dispatch_recipient_inbox as inbox  # noqa: E402
 import dispatch_seat_handover as handover  # noqa: E402
@@ -31,11 +35,14 @@ import dispatch_session_sweep as sweep_module  # noqa: E402
 import peer_address  # noqa: E402
 import peer_obligations  # noqa: E402
 import peer_request as pr  # noqa: E402
+import peer_steward_native  # noqa: E402
 import route_authority  # noqa: E402
 import session_tidy as st  # noqa: E402
 import session_notice  # noqa: E402
 import steward_check  # noqa: E402
+from dispatch_completion_join import JoinContractError  # noqa: E402
 from harness_capabilities import parent_completion  # noqa: E402
+from session_identity import identity  # noqa: E402
 from route_identity import route_hash, route_id_from_hash  # noqa: E402
 
 _ROUTE_SPEC = importlib.util.spec_from_file_location("capability_route_for_handover_test", str(_HERE / "capability-route.py"))
@@ -73,7 +80,22 @@ sys.modules[_SPEC.name] = peer_steward
 _SPEC.loader.exec_module(peer_steward)
 peer_message = peer_steward.peer_message
 
-A, B, B2, C, D = "sid-aaaa-1111", "sid-bbbb-2222", "sid-bbbb-3333", "sid-cccc-4444", "sid-eeee-6666"
+
+def _program(name, path):
+    spec = importlib.util.spec_from_file_location(name, str(_HERE.parent / path))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+codex_completion = _program("codex_completion_for_handover_test", "utilities/codex-managed-completion.py")
+claude_prompt = _program("claude_prompt_for_handover_test", "hooks/dispatch-session-sweep.py")
+supervisor = _program("workflow_supervisor_for_handover_test", "utilities/workflow-supervisor.py")
+codex_prompt = _program("codex_prompt_for_handover_test", "adapters/codex/hooks/userprompt-lifecycle.py")
+
+A, B, B2, C, D = "ses_aaaa1111", "ses_bbbb2222", "ses_bbbb3333", "ses_cccc4444", "ses_eeee6666"
+X, Y = "ses_dddd5555", "ses_ffff7777"      # live sessions of the two other harnesses
 OTHER_HARNESS = {"claude": "codex", "codex": "opencode", "opencode": "claude"}
 
 
@@ -98,7 +120,7 @@ class Cases:
         self.jobs.write_text("")
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
         h = self.harness
-        self.sessions = {A: h, B: h, B2: h, C: h, D: h, "sid-dddd-5555": OTHER_HARNESS[h]}
+        self.sessions = {A: h, B: h, B2: h, C: h, D: h, X: OTHER_HARNESS[h], Y: OTHER_HARNESS[OTHER_HARNESS[h]]}
         self.caller = A
         self.liveness = {}
         self.alias_ready = True
@@ -115,7 +137,7 @@ class Cases:
                 (peer_steward, "_prompt_carrier_note", lambda *a, **k: None),
                 (peer_steward, "_record", lambda **k: None),
                 (peer_address, "resolve", self._resolve),
-                (peer_message, "peer_alias", lambda h, s: "[%s]" % s[4:6] if self.alias_ready else "[?]"),
+                (peer_message, "peer_alias", lambda h, s: "[%s]" % s[4:6] if s and self.alias_ready else "[?]"),
                 (peer_message, "deliver_pending_codex", self._queue),
                 (peer_obligations, "ensure_normal_runner", lambda *a, **k: True),
                 (session_notice, "notify", lambda h, s, **k: self.notices.append((h, s, k))),
@@ -127,6 +149,7 @@ class Cases:
         return value() if callable(value) else value
 
     def _resolve(self, target, **_kw):
+        target = target.rpartition(":")[2]                       # `<harness>:<session>`, as the runner addresses it
         harness = self.sessions.get(target)
         return ({"harness": harness, "session_id": target}, None) if harness else (None, "target-not-found")
 
@@ -165,10 +188,10 @@ class Cases:
 
     def row(self, attempt, route, *, status="done", parent=A, depth="1", worker="owner", node="one-shot",
             doc=None, **extra):
-        h = self.harness
+        h = self.sessions[parent]
         rid = doc["route_id"] if doc else self.ids.get(route, route)
         meta = {"dispatch_depth": depth, "worker_type": worker, "attempt_id": attempt,
-                "parent_sid": parent, "parent_harness": h, "harness": h,
+                "parent_sid": parent, "parent_harness": h, "harness": self.harness,
                 "parent_completion_delivery": parent_completion(h)["carrier"],
                 "route_id": rid, "route_hash": doc["route_hash"] if doc else "sha256:" + route, "route_node": node,
                 "attempt_schema_version": "2", "failure_class": "pass", **extra}
@@ -216,7 +239,7 @@ class Cases:
         return handover.effective_parent(meta, self.jobs)
 
     def ledger_rows(self, sid):
-        seat = handover._assignment_seat(self.harness, sid)
+        seat = handover._assignment_seat(self.sessions[sid], sid)
         raw = st.read_bytes(st._ledger_path(seat)) or b""
         return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
@@ -234,7 +257,7 @@ class Cases:
         import dispatch_completion_join as join
         receipt = self.receipt(meta["attempt_id"], success)
         route, node, parent = join.pending_record_identity(meta, self.jobs)
-        return pending.create(root=self.jobs.parent, recipient_kind=parent_completion(self.harness)["carrier"],
+        return pending.create(root=self.jobs.parent, recipient_kind=meta["parent_completion_delivery"],
                               recipient_key=meta["parent_sid"], delivery_id="delivery-" + meta["attempt_id"],
                               session_generation="", session_generation_supported="0", attempt_ids=[meta["attempt_id"]],
                               parent_attempt_id=parent, route_id=route, route_node=node,
@@ -278,9 +301,9 @@ class Cases:
 
     @contextlib.contextmanager
     def acting(self, sid):
-        import work_start
-        with mock.patch.object(work_start, "_current_parent_session_id", return_value=sid), \
-                mock.patch.object(route_authority, "default_parent_session_id", return_value=sid):
+        """The environment a command of ``sid``'s own window has: its harness's session variable, nobody else's."""
+        import session_route_resume
+        with mock.patch.dict(os.environ, session_route_resume.child_env(self.sessions[sid], sid), clear=True):
             yield
 
     def command(self, sid, *argv):
@@ -330,7 +353,8 @@ class Cases:
             for act, (code, answer) in answers.items():
                 with self.subTest(by=sid, act=act):
                     self.assertEqual((code, answer.get("reason"), answer.get("holder")), (
-                        0 if act == "start" else 69, "work-parent-recovery-required", self.harness + ":" + holder), answer)
+                        0 if act == "start" else 69, "work-parent-recovery-required", self.sessions[holder] + ":" + holder),
+                        answer)
         self.assertEqual(self.jobs.read_bytes(), before)
         for worker in (meta["attempt_id"], meta["attempt_id"] + "-execute"):
             if "attempt_id=%s," % worker in self.jobs.read_text():
@@ -346,7 +370,7 @@ class Cases:
         """One delivery pass of ``sid``, ``later`` seconds from now: what it is given."""
         with mock.patch("dispatch_notice_state.keep_claim", return_value=True):
             claimed, _count = sweep_module.sweep_deliver(
-                self.jobs.parent, parent_completion(self.harness)["carrier"], sid, receipt_observer=observer,
+                self.jobs.parent, parent_completion(self.sessions[sid])["carrier"], sid, receipt_observer=observer,
                 now_ns=time.monotonic_ns() + int(later * 1e9))
         return sorted(a for record in claimed for a in record["attempt_ids"])
 
@@ -619,6 +643,7 @@ class Cases:
                      execution_surface="registered-headless", fallback_hop="same-harness-headless", intensity="standard",
                      capability="autopilot-code", capability_mode="dev",
                      artifact_root=self.root / "artifacts", owner="autopilot-code", assigned_contract="autopilot-code")
+        turn = itertools.count()
         for shape in ("solo", "team"):
             for owner in ("running", None, "fail", "blocked"):
                 with self.subTest(shape=shape, owner=owner or "passed"):
@@ -631,12 +656,18 @@ class Cases:
                         self.ends(meta, owner)
                     doc, path = self.place(name)
                     outcome = path.with_name(path.stem + ".outcome.json")
-                    self.assertEqual(self.hand(B, "rt-" + name)[0], 0)
+                    # Each receiving harness at least twice over the eight; the last two come back to the sender.
+                    to = (B, X, Y)[next(turn) % 3]
+                    self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    old, holder = A, to
+                    if owner == "blocked":
+                        self.assertEqual(self.hand(A, "rt-" + name, who=to)[0], 0)
+                        old, holder = to, A
                     before = self.jobs.read_bytes()
-                    code, answer = self.command(A, "close", "--route", path, "--summary", "old session")
-                    self.assertEqual((code, answer.get("holder")), (69, self.harness + ":" + B), answer)
+                    code, answer = self.command(old, "close", "--route", path, "--summary", "old session")
+                    self.assertEqual((code, answer.get("holder")), (69, self.sessions[holder] + ":" + holder), answer)
                     self.assertEqual((outcome.exists(), self.jobs.read_bytes()), (False, before))
-                    code, answer = self.command(B, "close", "--route", path, "--summary", "receiver")
+                    code, answer = self.command(holder, "close", "--route", path, "--summary", "receiver")
                     self.assertIsNone(code, answer)
                     self.assertTrue(outcome.exists() or answer.get("state") in {"cancelled", "termination-pending"}, answer)
         meta = self.team("free", stage="done", **ended)
@@ -680,8 +711,11 @@ class Cases:
         import subprocess
         from harness_capabilities import CARRIER_ENV
         from session_identity import identity, session_env
+        from session_route_resume import child_env
         name, kind = session_env()[self.harness][0], parent_completion(self.harness)["carrier"]
-        for case, handed, readable in (("moved", True, True), ("kept", False, True), ("unread", True, False)):
+        cases = {"moved": (B,), "abroad": (X,), "far": (Y,), "back": (X, A), "kept": (), "unread": (B,)}
+        for case, route in cases.items():
+            holder, readable = route[-1] if route and case != "unread" else A, case != "unread"
             with self.subTest(case=case):
                 doc, path = self.route(case, closed=False, shape="team")
                 for node in ("frame", "frame-alternative"):
@@ -693,9 +727,9 @@ class Cases:
                 env = {**os.environ, name: A, CARRIER_ENV: "%s:%s" % (kind, A)}
                 armed = resume.arm(pause, path, self.jobs, environ=env,
                                    spawn=lambda *_a, **kw: spawned.append(kw["env"]) or mock.Mock(pid=1))
-                if handed:
-                    self.assertEqual(self.hand(B, "rt-" + case)[0], 0)
-                    again = resume.arm(pause, path, self.jobs, environ={**env, name: B}, spawn=self.fail)
+                for who, to in zip((A, *route), route):
+                    self.assertEqual(self.hand(to, "rt-" + case, who=who)[0], 0)
+                    again = resume.arm(pause, path, self.jobs, environ=child_env(self.sessions[to], to, env), spawn=self.fail)
                     self.assertEqual(again["state"], "already-armed")
 
                 def call(argv, *, env=None, **_kw):
@@ -707,21 +741,41 @@ class Cases:
                 with mock.patch.dict(os.environ, spawned[0], clear=True), broken:
                     resume.run(Path(armed["record"]), sleep=lambda _s: None, call=call, cleared=lambda _r: False,
                                follow=lambda _p: None, now=lambda: time.time() + 3600)
-                holder = B if case == "moved" else A
                 caller = identity(fired[0])
-                self.assertEqual((len(fired), caller.harness, caller.session_id), (1, self.harness, holder))
-                self.assertEqual(fired[0][CARRIER_ENV], "%s:%s" % (kind, holder), "its completion carrier names it too")
-                self.assertEqual([notice[:2] for notice in self.notices], [(self.harness, holder)])
+                self.assertEqual((len(fired), caller.harness, caller.session_id), (1, self.sessions[holder], holder))
+                self.assertEqual(fired[0][CARRIER_ENV], "%s:%s" % (
+                    parent_completion(self.sessions[holder])["carrier"], holder), "its completion carrier names it too")
+                self.assertEqual([notice[:2] for notice in self.notices], [(self.sessions[holder], holder)])
 
-    def test_a_reopened_sender_does_not_start_the_routes_it_handed_on(self):
+    def test_a_reopened_window_starts_again_the_routes_it_holds_once(self):
+        """The takeover a reopened window runs (``session_route_resume.run``): the sender's leaves out what it handed
+        on, the receiver's has it though it never started it, on any harness, and a later opening of either is the same."""
         import session_route_resume as reopened
-        from dispatch_registry_cache import registry_view
-        kept, moved = self.team("stays"), self.team("goes")
-        self.assertEqual(self.hand(B, "rt-goes")[0], 0)
-        view = registry_view(self.jobs)
-        running = lambda sid, meta: reopened._running_here(  # noqa: E731
-            view, sid, {"route_id": meta["route_id"], "route_hash": meta["route_hash"]}, self.jobs)
-        self.assertEqual([running(sid, meta) for sid in (A, B) for meta in (kept, moved)], [True, False, False, True])
+        from tools.fleet import route_chain
+        os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.root / "chain")
+        paths = {}
+        for name in ("stays", "goes", "abroad", "far", "back", "ended"):
+            meta = self.team(name)
+            paths[name] = meta["owner_route_file"]
+            route_chain.append(self.harness, A, route_chain.build_line(
+                {"route_id": meta["route_id"]}, event="compose", harness=self.harness, session_id=A,
+                route_file=paths[name], now=time.time()))
+        for name, route in {"goes": (B,), "abroad": (X,), "far": (Y,), "back": (X, A), "ended": (B,)}.items():
+            for who, to in zip((A, *route), route):
+                self.assertEqual(self.hand(to, "rt-" + name, who=who)[0], 0)
+        self.finish("att-ended")
+        started = []
+        with mock.patch.object(reopened, "_start_one", side_effect=lambda path, env: started.append((path, identity(env))) or {
+                "route_file": path, "state": "started"}):
+            for sid, names in ((A, ["stays", "back"]), (B, ["goes"]), (X, ["abroad"]), (Y, ["far"]), (C, [])):
+                with self.subTest(window=self.sessions[sid]):
+                    started.clear()
+                    for _again in range(2):                             # the same opening runs it once
+                        reopened.run(self.sessions[sid], sid, parent_pid=os.getpid())
+                    self.assertEqual([path for path, _who in started], [paths[name] for name in names])
+                    self.assertEqual({(who.harness, who.session_id) for _path, who in started} - {(self.sessions[sid], sid)}, set())
+        with mock.patch.object(handover, "handed_route_holders", side_effect=OSError("ledger")):
+            self.assertEqual(reopened.open_routes(self.sessions[B], B), [])
 
     def test_a_question_the_route_waits_on_is_asked_of_the_receiver(self):
         """A human gate a stage raised and a blocked owner: both name the session that holds the route now, so the
@@ -1010,9 +1064,7 @@ class Cases:
                  ((B, "rt-unknown"), self.refused("route-not-held", "rt-unknown", not_held)),
                  ((B, "rt-r1", "rt-x"), self.refused("route-not-held", "rt-x", not_held)),
                  ((B, "rt-pair"), self.refused("route-not-held", "rt-pair", not_held)),
-                 ((A, "rt-r1"), "request=- delivery=refused reason=request-to-self"),
-                 (("sid-dddd-5555", "rt-r1"), self.refused("harness-mismatch", "rt-r1",
-                                                           "hint=hand it to a session of the same harness"))]
+                 ((A, "rt-r1"), "request=- delivery=refused reason=request-to-self")]
         for argv, line in cases:
             with self.subTest(argv=argv):
                 self.assertEqual(self.hand(*argv)[1], line)
@@ -1068,22 +1120,56 @@ class Cases:
         self.assertIsNotNone(peer_message._read_pending(ref.group(1)))
         self.assertEqual(self.holder(meta2), B)
 
-    def test_a_route_never_returns_to_a_session_that_held_it(self):
-        h = self.harness
-        meta = self.resting("r1")
-        self.assertEqual(self.hand(B, "rt-r1")[0], 0)
-        self.assertEqual(self.hand(C, "rt-r1")[1].split(" hint=")[0], self.refused("route-not-held", "rt-r1"))
-        with mock.patch.object(st, "now_epoch", return_value=1.0):  # a clock that went backwards
-            rc, out = self.hand(C, "rt-r1", who=B)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(self.holder(meta), C)
-        for back in (A, B):
-            with self.subTest(back=back):
-                self.assertEqual(self.hand(back, "rt-r1", who=C), (1, self.refused(
-                    "route-held-before", "rt-r1", "hint=a session that held this route before cannot take it again")))
+    # --- back and forth, over /clear, retire and harnesses
+    PATHS = {"back": "hand:B hand:A", "away-and-back": "hand:B hand:C hand:B", "twice": "hand:B hand:A hand:B hand:A",
+             "clear-between": "hand:B clear:B2 hand:A hand:B2", "clear-after-return": "hand:B hand:A clear:D hand:B",
+             "retire-back": "hand:B retire:A hand:C", "return-then-retire": "hand:B hand:A retire:C",
+             "all-mixed": "hand:B clear:B2 retire:C hand:A clear:D hand:C hand:D"}
+
+    def _walk(self, steps, metas):
+        """Each step from whoever holds the routes then; the rows are the ones the runtime writes for it."""
+        now = A
+        for step in steps.split():
+            act, to = step.split(":")
+            to, h = globals()[to], self.sessions[now]
+            if act == "hand":
+                rc, out = self.hand(to, *[r for r, _meta in metas], who=now)
+                self.assertEqual(rc, 0, out)
+            elif act == "clear":
+                handover._append_transition_row(st._pane_seat_of("w1:p" + now), {
+                    "ts": time.time(), "harness": h, "sid": to, "event": "handover", "source": "clear", "from": now,
+                    "bindings": [handover.binding_of(self.jobs, meta) for _route, meta in metas]})
+            else:
+                self.assertTrue(handover.record_retire_handover(now, h, to, self.sessions[to], jobs=self.jobs,
+                                                                successor_seat=st._pane_seat_of("w1:p" + to)))
+            now = to
+            self.assertEqual({self.holder(meta) for _route, meta in metas}, {now}, step)
+        return now
+
+    def _walked_routes_report_once_to_their_last_holder(self, steps):
+        """A solo and a team route, one of each ending PASS and one BLOCKED."""
+        ends = {"solo": None, "solo-blocked": "blocked", "team": None, "team-blocked": "blocked"}
+        metas = {name: (self.team if name.startswith("team") else self.running)(name) for name in ends}
+        last = self._walk(steps, [("rt-" + name, meta) for name, meta in metas.items()])
         self.assertFalse(handover.lineage_graph().binding_conflicts)
-        self.assertEqual(handover.record_recipient_binding({"attempt_ids": ["att-r1"]}, A, harness=h,
-                                                           jobs=self.jobs), (h, C))
+        others = sorted({A, *(globals()[step.split(":")[1]] for step in steps.split())} - {last})
+        for name, meta in metas.items():
+            if name in ("solo", "team"):
+                self.only_holder_acts(meta, last, *others)
+            self.assertEqual(handover.record_recipient_binding({"attempt_ids": ["att-" + name]}, A, harness=self.harness,
+                                                               jobs=self.jobs), (self.sessions[last], last))
+            self.ends(meta, ends[name])
+        self.assertEqual({sid: self.sweep(sid) for sid in others}, {sid: [] for sid in others})
+        self.assertEqual((self.sweep(last), self.sweep(last)), (sorted("att-" + name for name in ends), []))
+        self.assertEqual({sid: self.sweep(sid) for sid in others}, {sid: [] for sid in others})
+
+    def test_a_clock_that_went_backwards_keeps_the_hand_offs_in_order(self):
+        meta = self.resting("r1")
+        with mock.patch.object(st, "now_epoch", side_effect=[3.0, 2.0, 1.0]):
+            for who, to in ((A, B), (B, C), (C, B)):
+                self.assertEqual(self.hand(to, "rt-r1", who=who)[0], 0)
+        self.assertEqual(self.hand(C, "rt-r1")[1].split(" hint=")[0], self.refused("route-not-held", "rt-r1"))
+        self.assertEqual(self.holder(meta), B)
 
     def test_receiver_clear_and_retire_follow_the_existing_lineage(self):
         h = self.harness
@@ -1098,9 +1184,77 @@ class Cases:
         # retire carries unfinished work only: a resting route stays with B2 exactly as one it launched does.
         self.assertEqual((self.holder(meta), self.holder(own)), (B2, B2))
         self.assertFalse(handover.lineage_graph().binding_conflicts)
+        # What B holds is B2's since the /clear: handing a route to B would leave it with B2.
         self.assertEqual(self.hand(B, "rt-r1", who=B2)[1].split(" hint=")[0],
-                         self.refused("route-held-before", "rt-r1"))
+                         self.refused("receiver-not-live", "rt-r1"))
         self.assertFalse(handover.route_assigned(own, self.jobs), "clear/retire alone is no hand-off")
+
+    def test_a_route_handed_to_another_harness_is_that_sessions_in_every_way(self):
+        """Both other harnesses, a solo and a team route: the completion or the BLOCKED notice arrives once there,
+        `start`, `correct` and `close` are the receiver's, no worker's row changes, and the next turn reports there."""
+        import work_start
+        for to in (X, Y):
+            for shape, make in (("solo", self.running), ("team", self.team)):
+                for failure in (None, "blocked"):
+                    name = "%s-%s-%s" % (self.sessions[to], shape, failure)
+                    with self.subTest(case=name):
+                        meta = make(name)
+                        attempt, registry = meta["attempt_id"], self.jobs.read_bytes()
+                        rc, out = self.hand(to, "rt-" + name)
+                        self.assertEqual(rc, 0, out)
+                        self.assertIn(" harness=%s " % self.sessions[to], out)
+                        self.assertEqual(self.jobs.read_bytes(), registry, "the workers keep their harness and model")
+                        self.assertEqual(handover._effective(meta, self.jobs), (to, self.sessions[to]))
+                        self.only_holder_acts(meta, to, A, B)
+                        doc = json.loads((self.root / "routes" / ("rt-%s.json" % name)).read_text())
+                        rows = work_start._rows(self.jobs)
+                        with mock.patch.object(work_start, "_current_parent_session_id", return_value=A), \
+                                self.held_by_another():
+                            work_start._slot(doc, "owner", rows, self.jobs)
+                        with mock.patch.object(work_start, "_current_parent_session_id", return_value=to):
+                            self.assertEqual(work_start._slot(doc, "owner", rows, self.jobs), attempt)
+                        self.ends(meta, failure)
+                        self.assertEqual((self.sweep(A), self.sweep(to), self.sweep(to), self.sweep(A)),
+                                         ([], [attempt], [], []))
+                        turn = self.row(attempt + "-turn2", "rt-" + name, doc=doc, parent=to, status="running",
+                                        node=meta["route_node"])           # the turn the receiver's `correct` starts
+                        self.ends(turn, failure)
+                        self.assertEqual((self.sweep(A), self.sweep(to), self.sweep(to)),
+                                         ([], [turn["attempt_id"]], []))
+
+    def _runner_wakes(self, meta):
+        """The sessions the obligation runner's pass prompts for ``meta``: its duties read back, the far end replaced."""
+        import session_shell
+        store, woken = peer_obligations.ObligationStore(self.jobs.parent), []
+        with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
+                mock.patch.object(peer_steward, "_current_shell_binding", lambda h, s: (object(), "")), \
+                mock.patch.object(session_shell, "control", lambda *a, **k: {"ok": True, "state": "idle", "empty": True}), \
+                mock.patch.object(peer_steward, "cmd_prompt",
+                                  lambda args, *, expected_recipient, **k: woken.append(expected_recipient) or 0):
+            for duty in store.list(kinds={"registered-batch"}):
+                if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]:
+                    with contextlib.suppress(pending.PendingDeliveryError):  # as the runner's loop: a leased claim waits
+                        peer_steward._resume_registered_obligation(duty, store)
+        return woken
+
+    def test_the_runner_wakes_the_receiver_with_no_carrier_of_the_launching_session(self):
+        """Nothing else was armed for the route: the hand-off itself leaves the runner the duty, on any harness, so a
+        resting receiver is woken by the end, once, and by a stall of the running route before it."""
+        import dispatch_supervision as supervision
+        for to in (B, X, Y):
+            for failure in (None, "blocked"):
+                name = "wake-%s-%s" % (self.sessions[to], failure)
+                with self.subTest(case=name):
+                    meta, receiver = self.running(name, **self.intent("att-" + name, failure is None)), (self.sessions[to], to)
+                    self.assertEqual(self._runner_wakes(meta), [])
+                    self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    self.assertEqual(self._runner_wakes(meta), [], "nothing to say while it runs")
+                    with mock.patch.object(peer_obligations, "retain_registered_notice"), \
+                            mock.patch.object(supervision, "notice_is_current", return_value=True):
+                        supervision.materialize(self.jobs, {meta["attempt_id"]}, reason="attempt-stalled")
+                        self.assertEqual(self._runner_wakes(meta), [receiver])
+                    self.ends(meta, failure)
+                    self.assertEqual((self._runner_wakes(meta), self._runner_wakes(meta)), ([receiver], []))
 
     def test_folding_never_drops_an_assign_row(self):
         h = self.harness
@@ -1211,6 +1365,7 @@ class Cases:
 
     def starts(self, seat, sid, source="clear", at=None):
         """``sid`` starts there: the ledger row and the hand-over its start hook records, if any."""
+        self.sessions.setdefault(sid, self.harness)
         at = at or st.now_epoch() + 1
         st._append_ledger_entry(seat, {"ts": at, "first_seen": at, "harness": self.harness, "sid": sid,
                                        "event": "start", "source": source})
@@ -1244,6 +1399,7 @@ class Cases:
                     assigned_contract="autopilot-code")
 
     def launched(self, name, parent):
+        self.sessions.setdefault(parent, self.harness)
         meta = self.team(name, stage="done", parent=parent, artifact_root=self.root / "artifacts", **self.LAUNCHED)
         self.place(name)
         return meta
@@ -1331,8 +1487,449 @@ class Cases:
         self.assertNotIn("handover-unreadable", json.dumps(got[C]))
         self.assertEqual([(who, sid) for who, sid, _notice in self.notices if sid == A], [(self.harness, A)])
 
+    def test_a_reopened_receiver_whose_seat_cannot_be_read_starts_nothing_it_was_handed(self):
+        """Someone else may hold its routes now. A receiver at another seat has its own again as always."""
+        import session_route_resume as reopened
+        unread, known = self.launched("unread", A), self.launched("known", A)
+        seat = self.seat("receiver", B)
+        self.assertEqual((self.hand(B, "rt-unread")[0], self.hand(C, "rt-known")[0]), (0, 0))
+        files = [str(self.root / "artifacts" / ".runtime" / "routes" / (meta["route_id"] + ".json")) for meta in (unread, known)]
+        self.finish(unread["attempt_id"])                   # B answered it once: the turn that runs now is B's own row
+        self.row("att-unread-turn2", "rt-unread", doc=json.loads(Path(files[0]).read_text()), parent=B, status="running", node="",
+                 owner_route_id=unread["route_id"], owner_route_hash=unread["route_hash"], owner_route_file=files[0])
+        path = self.booked(seat, B)
+        self.assertEqual([reopened.open_routes(self.harness, sid) for sid in (B, C)], [files[:1], files[1:]])
+        path.write_bytes(b"")
+        self.starts(seat, D)
+        self.assertEqual([reopened.open_routes(self.harness, sid) for sid in (B, C)], [[], files[1:]])
 
-class ClaudePair(Cases, unittest.TestCase):
+
+class Native:
+    """The three native records a receipt is proved from, as each harness keeps them, and its own next boundary:
+    Claude's transcript and prompt hook, Codex's queue, history store, courier and prompt hook, OpenCode's store and
+    plugin command. Only the App Server process, the lease clock and the runner's far end are replaced."""
+
+    def native_setup(self):
+        self.queue, self.turns, self.clock = {}, 0, 0
+        real = time.monotonic_ns
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for obj, name, value in ((queue, "_rpc", self._app_server), (queue, "DeliverySession", mock.MagicMock()),
+                                 (time, "monotonic_ns", lambda: real() + self.clock)):
+            stack.enter_context(mock.patch.object(obj, name, value))
+        home = self.root / "home" / ".codex"
+        for folder in (home, home / "sessions", home / "app-server-control"):
+            folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.socket, self.history = home / "app-server-control" / "app-server-control.sock", home / "thread_history_1.sqlite"
+        with sqlite3.connect(home / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, history_mode TEXT)")
+            for sid in self.sessions:
+                (home / "sessions" / (sid + ".jsonl")).touch(mode=0o600)
+                db.execute("INSERT INTO threads VALUES (?, ?, 'paginated')", (sid, str(home / "sessions" / (sid + ".jsonl"))))
+        with sqlite3.connect(self.history) as db:
+            db.executescript("""
+                CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, PRIMARY KEY(thread_id, turn_id));
+                CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, item_json TEXT, item_type TEXT,
+                                           rollout_ordinal INTEGER, PRIMARY KEY(thread_id, turn_id, item_id));
+                CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER,
+                                                              next_rollout_ordinal INTEGER);""")
+            db.executemany("INSERT INTO thread_history_projection_state VALUES (?, 0, 10000)", [(sid,) for sid in self.sessions])
+        for path in (home / "state_5.sqlite", self.history):
+            path.chmod(0o600)
+        self.store = self.root / "xdg-data" / "opencode" / "opencode.db"
+        self.store.parent.mkdir(parents=True)
+        with sqlite3.connect(self.store) as db:
+            db.execute("CREATE TABLE session_message (session_id TEXT, type TEXT, seq INTEGER, data TEXT)")
+
+    def _app_server(self, _path, method, params, **_kwargs):
+        waiting = self.queue.setdefault(params["threadId"], [])
+        if method == "thread/read":
+            return {"thread": {"id": params["threadId"], "cwd": "/repo"}}
+        if method == "thread/queue/list":
+            return {"data": list(waiting)}
+        if method == "thread/queue/add":
+            waiting.append(dict(params, id="item-%d" % len(waiting)))
+            return {"queuedSubmission": waiting[-1]}
+        if method == "thread/queue/delete":
+            kept = [item for item in waiting if item["id"] != params["queuedSubmissionId"]]
+            self.queue[params["threadId"]] = kept
+            return {"deleted": len(kept) < len(waiting)}
+        return {"data": []}
+
+    def codex_reads(self, sid, *, hook=False):
+        """The thread goes idle and takes what its queue holds, each into its history. ``hook``: the prompt hook runs
+        for that turn, as it does in Codex; without it, nothing has acknowledged the item yet."""
+        items = self.queue.pop(sid, [])
+        for item in items:
+            self.turns += 1
+            message = {"type": "userMessage", "clientId": item["clientUserMessageId"],
+                       "content": [{"type": "text", "text": item["input"][0]["text"], "text_elements": []}]}
+            with sqlite3.connect(self.history) as db:
+                db.execute("INSERT INTO thread_turns VALUES (?, ?, 'inProgress')", (sid, "turn-%d" % self.turns))
+                db.execute("INSERT INTO thread_items VALUES (?, ?, ?, ?, 'userMessage', ?)",
+                           (sid, "turn-%d" % self.turns, "item-%d" % self.turns, json.dumps(message), self.turns))
+        if items and hook:
+            self.next(sid)
+
+    def courier(self, meta, seconds=0.3, every=0.05):
+        """The Codex courier its launch left delivers for the registered parent's records: some passes, or exactly one
+        when the next (``every``) comes later than it runs."""
+        args = argparse.Namespace(queue_socket=self.socket, thread_id=meta["parent_sid"], jobs=self.jobs, timeout=seconds,
+                                  delivery_retry_interval=every)
+        success = pending.read(self.jobs.parent, meta["parent_sid"], meta["delivery_id"])["receipt"]["state"] == "ready"
+        return codex_completion.deliver_to_native_queue(args, self.receipt(meta["attempt_id"], success), {meta["attempt_id"]})
+
+    def messages(self, sid):
+        with sqlite3.connect(self.store) as db:
+            rows = db.execute("SELECT data FROM session_message WHERE session_id=? ORDER BY seq", (sid,)).fetchall()
+        return [{"info": {"sessionID": sid, "role": "user"}, "parts": [{"type": "text", "text": json.loads(raw)["text"]}]}
+                for (raw,) in rows]
+
+    def shown(self, sid, text):
+        """What the carrier of ``sid``'s harness puts into its conversation."""
+        self.turns += 1
+        if self.sessions[sid] == "opencode":
+            with sqlite3.connect(self.store) as db:
+                db.execute("INSERT INTO session_message VALUES (?, 'user', ?, ?)", (sid, self.turns, json.dumps({"text": text})))
+            return
+        event = {"type": "user", "sessionId": sid, "promptSource": "system", "turnOrigin": "task_notification",
+                 "origin": {"kind": "task-notification", "producer": "session-task"},
+                 "message": {"content": "<task-notification><summary>Stop hook feedback</summary>%s</task-notification>" % text}}
+        self.transcript(sid).parent.mkdir(parents=True, exist_ok=True)
+        with self.transcript(sid).open("a") as handle:
+            handle.write(json.dumps(event) + "\n")
+
+    def woken(self, sid, meta, *, read=True):
+        """The carrier that wakes ``sid`` sends it this completion. ``read``: it is in the conversation; nothing has
+        acknowledged it yet, because the turn's first tool call comes now."""
+        storage, delivery = meta["parent_sid"], meta["delivery_id"]
+        if self.sessions[sid] == "codex" and storage == sid:
+            self.courier(meta)
+            self.assertEqual(len(self.queue[sid]), 1)
+            if read:
+                self.codex_reads(sid)
+        elif self.sessions[sid] == "opencode":
+            text = self.plugin(sid)
+            self.assertIn(delivery, text)
+            if read:
+                self.shown(sid, text)
+            return text
+        else:
+            from dispatch_recipient_receipt import receipt_marker
+            record = pending.claim(self.jobs.parent, storage, delivery, claim_owner="hook", lease_seconds=30.0, jobs=self.jobs)
+            pending.mark_sent_ambiguous(self.jobs.parent, storage, delivery, claim_owner="hook")
+            if read:
+                self.shown(sid, receipt_marker(record, storage))
+            return receipt_marker(record, storage)
+
+    def plugin(self, sid):
+        """The OpenCode plugin's idle look: its ``deliver`` command with the session's own messages."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"messages": self.messages(sid)}))):
+            sweep_module.main(["deliver", "--recipient-kind", "opencode-turn", "--session", sid])
+        return json.loads(out.getvalue())["text"]
+
+    def next(self, sid):
+        """What ``sid``'s own next prompt or idle look gives it (``""`` for nothing), through its harness's hook."""
+        harness = self.sessions[sid]
+        if harness == "opencode":
+            text = self.plugin(sid)
+            if text:
+                self.shown(sid, text)
+                self.plugin(sid)
+            return text
+        if harness == "codex":
+            batches, parts = codex_prompt.native_queue_prompt_receipts(sid)
+            for root, records in batches:
+                sweep_module.ack_delivered(root, sid, records, acked_by="codex-native-prompt:" + sid)
+            return "".join(parts)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            claude_prompt._process_session({"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "go on",
+                                            "transcript_path": str(self.transcript(sid))}, sid)
+        return out.getvalue()
+
+    def kept(self, meta):
+        return pending.read(self.jobs.parent, meta["parent_sid"], meta["delivery_id"])["state"]
+
+    def lease_ends(self):
+        self.clock += 3600 * 10**9
+
+    def _queue(self, ref, **_kw):
+        """A completion the runner sends also enters the Codex thread's queue, as the real add does."""
+        fresh = peer_message._read_pending(ref)["state"] == "pending"
+        result = super()._queue(ref)
+        row = peer_message._read_pending(ref)
+        if fresh and row.get("dispatch_notice"):
+            self._app_server(None, "thread/queue/add", {
+                "threadId": row["to"]["session_id"], "clientUserMessageId": "delivery-peer-" + ref,
+                "input": [{"type": "text", "text": peer_message.pasted_text(row, strict=True)}]})
+        return result
+
+    def runner_sends(self, meta):
+        """One runner pass over this completion's duties with its own send real, down to the sealed message. The
+        sessions the duties are of."""
+        store, rest = peer_obligations.ObligationStore(self.jobs.parent), {"ok": True, "state": "idle", "empty": True}
+        duties = [duty for duty in store.list(kinds={"registered-batch"})
+                  if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]]
+        with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
+                mock.patch.object(peer_steward, "_current_shell_binding", lambda h, s: (
+                    (object(), "") if h == "claude" else (None, ""))), \
+                mock.patch("session_shell.control", lambda *a, **k: rest), \
+                mock.patch("session_shell.deliver_pending", lambda *a, **k: {"reason": "busy"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for duty in duties:
+                with contextlib.suppress(pending.PendingDeliveryError):
+                    peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+        return {duty["intent"]["identity"]["session_id"] for duty in duties}
+
+    def runner(self, meta):
+        """One runner pass over this completion's duties: the sessions it prompts, their transfer then read."""
+        woken = self._runner_wakes(meta)
+        for _harness, sid in woken:
+            record = pending.read(self.jobs.parent, meta["parent_sid"], meta["delivery_id"])
+            pending.ack_received(self.jobs.parent, meta["parent_sid"], meta["delivery_id"], acked_by="peer-received:fixture",
+                                 expected_identity=pending.received_ack_identity(record, meta["parent_sid"], meta["delivery_id"]))
+        return [sid for _harness, sid in woken]
+
+    def finished(self, name, **row):
+        extra = dict(self.intent("att-" + name, True), registered_worker="1", launch_claimed="1", launch_started="1",
+                     execution_surface="registered-headless", launch_outcome="reaped-before-publish",
+                     delivery_recipient_kind=parent_completion(self.harness)["carrier"],
+                     parent_cwd=str(self.root / "worktree"))
+        meta = self.resting(name, **{**extra, **row})
+        self.completion(meta, success=True)
+        return meta
+
+
+class Received(Native):
+    """A completion arrives by a wake and the turn's first tool call hands the route on, before anything
+    acknowledged it. In every direction: whoever looks first, what the sender read goes to nobody again, and what it
+    did not read reaches the receiver once."""
+
+    def setUp(self):
+        super().setUp()
+        self.native_setup()
+
+    def looks(self, meta, to, first):
+        """Everything that may deliver it from now on, ``first`` before the rest; how often ``to`` is given it."""
+        given = []
+        order = {"sender": ("sender", "receiver", "runner"), "receiver": ("receiver", "runner", "sender"),
+                 "runner": ("runner", "receiver", "sender")}[first]
+        for _round in range(2):
+            for who in order:
+                if who == "runner":
+                    given += self.runner(meta)
+                elif text := self.next(A if who == "sender" else to):
+                    self.assertIn(meta["delivery_id"], text)
+                    given.append(A if who == "sender" else to)
+                if self.harness == "codex":
+                    self.courier(meta)
+                    self.codex_reads(A)
+                    given += [to for _item in self.queue.get(to, ())]
+                    self.codex_reads(to, hook=True)
+            self.lease_ends()
+        return given
+
+    def test_what_the_sender_was_woken_with_is_not_sent_again(self):
+        for to in (B, X, Y):
+            for first in ("sender", "receiver", "runner"):
+                for leased in (True, False) if first == "receiver" else (False,):
+                    name = "read-%s-%s-%s" % (self.sessions[to], first, leased)
+                    with self.subTest(to=self.sessions[to], first=first, leased=leased):
+                        meta = self.finished(name, **({"parent_cwd": ""} if first == "runner" else {}))   # some rows name none
+                        self.woken(A, meta)
+                        self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                        if not leased:
+                            self.lease_ends()
+                        self.assertEqual((self.looks(meta, to, first), self.kept(meta)), ([], "acked"))
+
+    def test_what_the_sender_never_read_reaches_the_receiver_once(self):
+        for to in (B, X, Y):
+            for first in ("sender", "receiver", "runner"):
+                name = "unread-%s-%s" % (self.sessions[to], first)
+                with self.subTest(to=self.sessions[to], first=first):
+                    meta = self.finished(name)
+                    self.woken(A, meta, read=False)
+                    self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    self.lease_ends()
+                    self.assertEqual((self.looks(meta, to, first), self.kept(meta)), ([to], "acked"))
+
+
+    def test_a_wake_a_busy_sender_reads_after_the_hand_off_is_not_sent_again(self):
+        """It was on its way when the route moved and enters the sender's conversation later: the receiver's own look,
+        or the runner's, finds it there. (An unread Codex item cannot: it leaves that queue with the hand-off.)"""
+        for to in (B, X, Y):
+            for first in ("receiver", "runner"):
+                name = "late-%s-%s" % (self.sessions[to], first)
+                with self.subTest(to=self.sessions[to], first=first):
+                    meta = self.finished(name)
+                    refused = mock.patch("codex_queue_delivery.list_queue", side_effect=OSError("not loaded"))
+                    text = self.woken(A, meta, read=False)
+                    with refused if self.harness == "codex" else contextlib.nullcontext():
+                        self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    self.codex_reads(A) if self.harness == "codex" else self.shown(A, text)
+                    self.lease_ends()
+                    self.assertEqual((self.looks(meta, to, first), self.kept(meta)), ([], "acked"))
+
+    def test_a_record_that_cannot_be_looked_up_never_keeps_the_completion_back(self):
+        """No proof is no receipt: a sender whose native record cannot be read leaves the receiver its one copy."""
+        for number, (to, broken) in enumerate(((X, OSError("store")), (Y, RuntimeError("home")), (B, None))):
+            with self.subTest(to=self.sessions[to], broken=broken):
+                meta = self.finished("dark-%d" % number)
+                self.woken(A, meta, read=False)
+                self.queue.clear()
+                lost = (mock.patch.object(peer_steward_native, "_has_completion", side_effect=broken) if broken else
+                        mock.patch("dispatch_completion_join.current_attempt_row", side_effect=JoinContractError("schema")))
+                with lost:
+                    self.assertEqual(self.hand(to, "rt-dark-%d" % number)[0], 0)
+                    self.lease_ends()
+                    self.assertIn(meta["delivery_id"], self.next(to))
+                self.assertEqual(self.next(to), "")
+
+    def test_a_route_that_comes_back_brings_no_completion_twice(self):
+        """A -> X -> A, and over a session of the same harness: what A received first stays received, and what the
+        session in between received does not come to A again."""
+        for between in (B, X, Y):
+            with self.subTest(between=self.sessions[between]):
+                name = "back-%s" % between
+                first = self.finished(name)
+                self.woken(A, first)
+                self.assertEqual(self.hand(between, "rt-" + name)[0], 0)
+                doc = json.loads((self.root / "routes" / ("rt-%s.json" % name)).read_text())
+                attempt = "att-%s-turn2" % name
+                second = self.row(attempt, "rt-" + name, doc=doc, parent=between, registered_worker="1", launch_claimed="1",
+                                  launch_started="1", execution_surface="registered-headless",
+                                  launch_outcome="reaped-before-publish", parent_cwd=str(self.root / "worktree"),
+                                  delivery_recipient_kind=parent_completion(self.sessions[between])["carrier"],
+                                  **self.intent(attempt, True))
+                self.completion(second, success=True)
+                self.woken(between, second)
+                self.assertEqual(self.hand(A, "rt-" + name, who=between)[0], 0)
+                self.lease_ends()
+                for sid in (A, between, A):
+                    self.assertEqual(self.next(sid), "", sid)
+                for meta in (first, second):
+                    self.assertEqual((self.runner(meta), self.kept(meta)), ([], "acked"))
+
+    def test_the_runners_message_still_unread_leaves_a_codex_window_that_hands_on(self):
+        """A -> X -> C, or over a session of A's own harness: the runner's message waits in a Codex window's queue while
+        its turn hands the route on. The next session is given the completion once and that window none."""
+        from dispatch_recipient_receipt import receipt_marker
+        codex = next(sid for sid in (B, X, Y) if self.sessions[sid] == "codex")
+        meta = self.finished("onward")
+        self.assertEqual(self.hand(codex, "rt-onward")[0], 0)
+        record = pending.claim(self.jobs.parent, A, meta["delivery_id"], claim_owner="retained-rewake:x", lease_seconds=30.0)
+        pending.mark_sent_ambiguous(self.jobs.parent, A, meta["delivery_id"], claim_owner="retained-rewake:x")
+        text = "%s\n%s\n\n(runtime-from: runtime [?] Hearting runtime ; ref=%s)" % (
+            sweep_module.COMPLETION_DELIVERY_HEADER, receipt_marker(record, A), "a" * 32)
+        self._app_server(None, "thread/queue/add", {"threadId": codex, "clientUserMessageId": "delivery-peer-" + "a" * 32,
+                                                    "input": [{"type": "text", "text": text}]})
+        self.assertEqual(self.hand(C, "rt-onward", who=codex)[0], 0)
+        self.assertEqual((self.queue[codex], self.kept(meta)), ([], "sent-ambiguous"))
+        self.lease_ends()
+        self.assertIn(meta["delivery_id"], self.next(C))
+        self.assertEqual((self.next(C), self.next(codex)), ("", ""))
+
+    def test_a_message_taken_out_of_a_codex_window_goes_there_again_when_the_route_comes_back(self):
+        """A -> X -> C -> X before C was given it: the runner's message left X's queue unread with the first move, so
+        nothing is on its way to X any more and the runner wakes the resting window with it once."""
+        codex = next(sid for sid in (B, X, Y) if self.sessions[sid] == "codex")
+        meta = self.finished("returned")
+        self.assertEqual(self.hand(codex, "rt-returned")[0], 0)
+        self.runner_sends(meta)
+        self.assertEqual(len(self.queue[codex]), 1)
+        self.assertEqual(self.hand(C, "rt-returned", who=codex)[0], 0)
+        self.assertEqual(self.queue[codex], [])
+        self.assertEqual(self.hand(codex, "rt-returned", who=C)[0], 0)
+        for _round in range(3):
+            self.lease_ends()
+            self.runner_sends(meta)
+            self.assertEqual(len(self.queue[codex]), 1)
+        self.codex_reads(codex, hook=True)
+        self.lease_ends()
+        self.assertEqual([self.next(sid) for sid in (codex, C, A)], ["", "", ""])
+        self.runner_sends(meta)
+        self.assertEqual((self.kept(meta), self.queue.get(codex, [])), ("acked", []))
+
+    def test_two_duties_for_one_completion_send_it_once(self):
+        """The launching window's hook left the runner a duty and the hand-off left another. A receiver in a long turn
+        has not read the first one's message when its lease ends: the other duty does not send a second. The runner's
+        own send is real here, down to the sealed message."""
+        for to in (B, X, Y):
+            with self.subTest(to=self.sessions[to]):
+                name = "duties-" + self.sessions[to]
+                meta = self.running(name, **self.intent("att-" + name, True))
+                peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+                self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                self.ends(meta)
+                for _round in range(3):
+                    self.assertEqual(self.runner_sends(meta), {A, to})
+                    self.lease_ends()
+                sent = [row for path in (self.root / "peer-state").rglob("*.json") if path.parent.name == "pending"
+                        for row in [json.loads(path.read_text())] if (row.get("dispatch_notice") or {}).get("delivery_id") == meta["delivery_id"]]
+                self.assertEqual([row["dispatch_notice"]["recipient_sid"] for row in sent], [to])
+
+    def test_a_batch_still_unread_in_the_senders_queue_leaves_it_when_all_of_it_moved(self):
+        """Two completions Codex holds as one unread message: moved together it leaves that queue, and stays while the
+        sender still holds one of them."""
+        if self.harness != "codex":
+            self.skipTest("only Codex holds an unread message of its own")
+        from dispatch_recipient_receipt import receipt_marker
+        for moved in (2, 1):
+            with self.subTest(moved=moved):
+                self.queue.clear()
+                metas = [self.finished("both-%d-%d" % (moved, number)) for number in range(2)]
+                records = [pending.claim(self.jobs.parent, A, meta["delivery_id"], claim_owner="codex-native-queue",
+                                         lease_seconds=30.0) for meta in metas]
+                text = "AGENT_HARNESS_COMPLETION_V1\n{}\n" + "\n".join(receipt_marker(record, A) for record in records)
+                self._app_server(None, "thread/queue/add", {"threadId": A, "clientUserMessageId": "delivery-batch",
+                                                            "input": [{"type": "text", "text": text}]})
+                self.assertEqual(self.hand(X, *["rt-both-%d-%d" % (moved, number) for number in range(moved)])[0], 0)
+                self.assertEqual(len(self.queue[A]), 2 - moved)
+                self.lease_ends()
+                self.assertEqual([meta["delivery_id"] in given for given in [self.next(X)] for meta in metas], [True, moved == 2])
+
+    def test_a_codex_receivers_courier_and_the_runner_do_not_both_send(self):
+        """The hand-off leaves the runner a duty, and a Codex launch has a courier that follows a Codex receiver
+        itself. While that courier's own duty is open the runner leaves the completion to it."""
+        import dispatch_batch_obligations as couriers
+        if self.harness != "codex":
+            self.skipTest("only Codex has a courier process of its own")
+        meta = self.finished("busy")
+        args = argparse.Namespace(jobs=self.jobs, attempt_id=[meta["attempt_id"]], sealed_batch_id="batch-fixture",
+                                  parent_attempt_id=None, parent_session_id=A)
+        duty, _record = couriers.create(args)
+        self.assertEqual(self.hand(B, "rt-busy")[0], 0)
+        self.courier(meta)
+        self.assertEqual(len(self.queue[B]), 1, "queued; the receiver is in a turn and has not read it")
+        self.lease_ends()
+        self.assertEqual(self._runner_wakes(meta), [])
+        self.codex_reads(B, hook=True)
+        self.courier(meta)
+        self.assertEqual((self.kept(meta), self.next(B)), ("acked", ""))
+        couriers.update(self.jobs, duty, state="complete")
+        lost = self.finished("lost")
+        self.assertEqual(self.hand(B, "rt-lost")[0], 0)
+        self.assertEqual(self._runner_wakes(lost), [("codex", B)], "with no courier the runner sends it")
+
+
+def _path_case(steps, abroad):
+    def test(self):
+        if abroad:                       # B's window is of the second harness and C's of the third
+            self.sessions.update({B: OTHER_HARNESS[self.harness], B2: OTHER_HARNESS[self.harness],
+                                  C: OTHER_HARNESS[OTHER_HARNESS[self.harness]]})
+        self._walked_routes_report_once_to_their_last_holder(steps)
+    return test
+
+
+for _name, _steps in Cases.PATHS.items():
+    for _abroad in (False, True):
+        setattr(Cases, "test_path_%s%s" % (_name.replace("-", "_"), "_over_harnesses" if _abroad else ""),
+                _path_case(_steps, _abroad))
+
+
+class ClaudePair(Received, Cases, unittest.TestCase):
     harness = "claude"
 
     def test_a_second_sender_settles_what_it_received(self):
@@ -1360,11 +1957,95 @@ class ClaudePair(Cases, unittest.TestCase):
                 self.transcript(A).unlink(missing_ok=True)
 
 
-class CodexPair(Cases, unittest.TestCase):
+class CodexPair(Received, Cases, unittest.TestCase):
     harness = "codex"
 
+    def claimed_once(self, name, step, read, app_server=None):
+        """The courier claimed the completion once when ``step`` moves the route, so its next claim is the first look
+        after it. ``read``: when A's thread took the message, if it did. ``app_server`` answers during the move."""
+        meta = self.finished(name)
+        self.courier(meta, every=15.0)
+        self.assertEqual((len(self.queue[A]), pending.read(self.jobs.parent, A, meta["delivery_id"])["attempts"]), (1, 1))
+        if read == "before":
+            self.codex_reads(A)
+        with mock.patch.object(queue, "_rpc", app_server or self._app_server):
+            self._walk(step, [("rt-" + name, meta)])
+        if read.startswith("after"):
+            self.codex_reads(A, hook=read.endswith("hook"))
+        self.lease_ends()
+        self.courier(meta, every=15.0)
+        self.assertEqual([len(self.queue.get(sid, ())) for sid in (A, B)], [0, 0 if read else 1])
+        self.codex_reads(B, hook=True)
+        self.assertEqual((self.kept(meta), self.next(A), self.next(B)), ("acked", "", ""))
 
-class OpenCodePair(Cases, unittest.TestCase):
+    def test_a_completion_claimed_once_before_a_hand_off_that_could_settle_nothing(self):
+        """``taking``: Codex is just starting the turn that takes the item, so its delete says no, and A reads it.
+        ``unlisted``: that queue cannot be listed at the hand-off, and the unread item leaves it with the next claim."""
+        def taking(path, method, params, **kwargs):
+            return {"deleted": False} if method == "thread/queue/delete" else self._app_server(path, method, params, **kwargs)
+
+        def unlisted(path, method, params, **kwargs):
+            if method == "thread/queue/list":
+                raise queue.QueueDeliveryError("queue-list-refused")
+            return self._app_server(path, method, params, **kwargs)
+
+        for name, read, app_server in (("taking", "after", taking), ("taking-hook", "after, hook", taking), ("unlisted", "", unlisted)):
+            with self.subTest(case=name):
+                self.queue.clear()
+                self.claimed_once(name, "hand:B", read, app_server)
+
+    def test_a_completion_claimed_once_and_read_before_a_clear(self):
+        self.claimed_once("cleared", "clear:B", "before")
+
+    def test_a_completion_claimed_once_and_unread_at_a_clear(self):
+        self.claimed_once("cleared-unread", "clear:B", "")
+
+    def test_a_gate_raised_while_the_courier_runs_reaches_whoever_holds_the_route(self):
+        """A stage of the running route asks the person (`workflow-supervisor.py gate --block`). The runner leaves a
+        Codex holder's notices to the open courier, so that courier's own watch puts the question into the holder's
+        queue: the launching thread's while it holds the route, the receiver's after a hand-off, once."""
+        import dispatch_batch_obligations as couriers
+        import frame_interview
+        for holder in (A, B):
+            with self.subTest(holder=holder):
+                self.queue.clear()
+                name = "gate-" + holder
+                meta = self.team(name, transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                                 launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-" + name)
+                args = argparse.Namespace(jobs=self.jobs, attempt_id=[meta["attempt_id"]], sealed_batch_id="batch-" + name,
+                                          parent_attempt_id=None, parent_session_id=A)
+                couriers.create(args)
+                peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+                if holder != A:
+                    self.assertEqual(self.hand(holder, "rt-" + name)[0], 0)
+                question = self.root / "artifacts" / "shards" / (name + ".json")
+                question.parent.mkdir(parents=True, exist_ok=True)
+                question.write_text(json.dumps({
+                    "schema": frame_interview.SCHEMA, "route_id": meta["route_id"], "round": 1, "summary": "frame-summary.json",
+                    "understanding": "You want the sign-in error fixed and to choose how much of the page changes with it.",
+                    "brief": {"problem": "Signing in fails with an error.", "outcome": "Signing in works again.",
+                              "affected": "Everyone who signs in.", "constraints": "Nothing else changes.", "open": ""},
+                    "questions": [{"id": "q-scope", "topic": "How much to change", "kind": "choice", "recommended": 0,
+                                   "question": "Should the fix cover only the error, or the whole page?",
+                                   "options": [{"label": "The error only", "means": "The page stays as it is."},
+                                               {"label": "The whole page", "means": "The page is written again."}],
+                                   "why": "Only you can say how much of the page may change."}]}))
+                with mock.patch.object(sys, "argv", ["workflow-supervisor.py", "gate", "--block", "--gate", "frame-review", "--route",
+                                                     meta["owner_route_file"], "--artifact", str(question), "--jobs", str(self.jobs)]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(supervisor.main(), 0)
+                self.assertEqual(self._runner_wakes(meta), [])
+                watch = codex_completion.NoticeWatcher(argparse.Namespace(
+                    **vars(args), interval=0.05, queue_socket=self.socket, control_socket=None), {meta["attempt_id"]}, {"epoch": 1})
+                for _pass in range(2):
+                    for record, storage in watch._candidate_paths():
+                        watch._one(record, storage_key=storage)
+                    self.lease_ends()
+                self.assertEqual([["human-gate" in item["input"][0]["text"] for item in self.queue.get(sid, ())] for sid in (A, B)],
+                                 [[True], []] if holder == A else [[], [True]], list(watch.errors))
+
+
+class OpenCodePair(Received, Cases, unittest.TestCase):
     harness = "opencode"
 
 
