@@ -1494,6 +1494,7 @@ exec "$@"
         runtime = f"/run/user/{os.getuid()}"
         manager = {"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
         self.settle()
+        # destructive-ok: reason=let the installed systemd-run answer in place of the stand-in; boundary=the one stand-in script this test's own setUp wrote below its private root
         (self.host["base"] / "bin" / "systemd-run").unlink()
         env = {**self.unit_env(), **manager}
         done = subprocess.run(["systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", "--property=Type=oneshot",
