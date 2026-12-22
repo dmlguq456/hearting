@@ -264,15 +264,49 @@ def unit_route_field(args) -> str | None:
             getattr(args, "owner_route_binding", None), "route_file", None)
         if not route_file or not getattr(args, "unit", None):
             return None
-        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        if not isinstance(route, dict):
-            return None
-        field = route.get("field")
-        if "field" not in route:
-            field, _source = _route_topology().route_field(route)
-        return field if isinstance(field, str) and _FIELD_LABEL_RE.match(field) else None
+        return _sealed_field(json.loads(Path(route_file).read_text(encoding="utf-8")))
     except Exception:
         return None
+
+
+def _sealed_field(route) -> str | None:
+    """A route record's field, or its recipe's default for a route sealed before fields; None when unknown."""
+    if not isinstance(route, dict):
+        return None
+    try:
+        field = route["field"] if "field" in route else _route_topology().route_field(route)[0]
+    except Exception:
+        return None
+    return field if isinstance(field, str) and _FIELD_LABEL_RE.match(field) else None
+
+
+# What a session that makes the work itself keeps of what already works; the same four lines on every such route.
+_KEEP_EXISTING = (
+    "Keep what works. Behavior, screens and output that work today stay as they are unless the task says to "
+    "change them.",
+    "Before building something new, find what already does it and extend that.",
+    "When the task needs an existing behavior or look removed or changed, name each one in your report under "
+    "`Removed or changed`; nothing disappears silently.",
+    "A choice the person has not made keeps its current value; a new option goes behind a switch, never in as "
+    "the default.",
+)
+
+
+def maker_owner_prompt(route) -> str:
+    """For an owner that makes the route's work itself (it has no unit text): keep what exists, then the
+    fundamentals of the route's field, the lines a unit gets. ``""`` for a team route's owner, whose
+    stages carry them. Text only."""
+    if not one_shot_owner(route):
+        return ""
+    lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
+             "grant no permission; the Assignment wins any conflict. A decision only a person can make goes on "
+             "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]
+    field = _sealed_field(route)
+    fundamentals = field_fundamentals(_REPO_ROOT, field)
+    if fundamentals:
+        lines += [f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):",
+                  *(f"- {line}" for line in fundamentals)]
+    return "\n".join(lines) + "\n\n"
 
 
 @functools.lru_cache(maxsize=1)
@@ -1997,7 +2031,8 @@ def _owner_spec_transaction_prompt(route, route_file, node_id, worktree, *, afte
 
 def owner_route_steps_prompt(args, environ) -> str:
     """The sealed route's facts an owner otherwise digs out of the contracts: the exact first command,
-    each node's output location, the entry-gate state. Text only; the runtime enforces every gate."""
+    each node's output location, the entry-gate state; then what an owner that makes the work itself keeps in
+    view (``maker_owner_prompt``). Text only; the runtime enforces every gate."""
     if getattr(args, "worker_type", None) != "owner":
         return ""
     route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
@@ -2005,6 +2040,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         return ""
     try:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        maker = maker_owner_prompt(route)
         import dispatch_stage_advance
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
         stages = [n for n in nodes if _dispatchable_stage(n)]
@@ -2012,12 +2048,12 @@ def owner_route_steps_prompt(args, environ) -> str:
         transactions = {n["id"] for n in nodes if route.get("artifact_root") and worktree
                         and _owner_spec_transaction(route, n)}
         if not stages and not transactions:
-            return ""
+            return maker
         if one_shot_review_route(route):
             review = one_shot_review_prompt(route, route_file)
             if "one-shot" in transactions:
-                return _owner_spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review
-            return review
+                return _owner_spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review + maker
+            return review + maker
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return ""
@@ -2110,7 +2146,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         elif kind == route_base.AUXILIARY_ARBITER_NODE:
             lines.append(f"{obligation} in arbiter node {arbiter}'s own completion evidence; "
                          "the owner does not run arbitrate for this group.")
-    return "\n".join(lines) + "\n\n"
+    return "\n".join(lines) + "\n\n" + maker
 
 
 def node_inputs_prompt(route, node_id, output_dir) -> str:
