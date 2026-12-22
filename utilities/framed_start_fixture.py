@@ -259,7 +259,7 @@ class SourceRepoStartBase(StartBase):
         git = lambda *args: subprocess.run(
             ["git", "-C", str(self.primary), *args], check=True, capture_output=True, text=True).stdout.strip()
         return (git("rev-parse", "HEAD"), git("branch", "--show-current"), git("write-tree"),
-                git("diff", "--binary"), git("diff", "--cached", "--binary"), git("status", "--porcelain"),
+                git("diff", "--binary"), git("diff", "--cached", "--binary"), git("--no-optional-locks", "status", "--porcelain"),
                 (self.primary / "base.txt").read_bytes(), (self.primary / "untracked.txt").read_bytes())
 
 
