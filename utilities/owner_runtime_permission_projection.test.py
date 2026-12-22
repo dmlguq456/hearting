@@ -607,7 +607,6 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
         self.assertEqual(len(resolved_settings), 1)
         self.assertEqual(len(launch_envs), 1)
         self.assertEqual(len(worker_commands), 1)
-        self.assertIn("--opencode-standalone", worker_commands[0])
         selected_model = resolved_settings[0]["model"]
         selected_variant = resolved_settings[0]["variant"]
         provider, model_id = selected_model.split("/", 1)
@@ -652,7 +651,6 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
             runtime_harness="opencode", parent_attempt_id=attempt,
             jobs=str(self.jobs["opencode"]), worktree=str(self.repo), turn_timeout=10,
             model=selected_model, variant=selected_variant, opencode_agent="build",
-            opencode_standalone=True,
             opencode_command=shlex.join([sys.executable, str(fake)]),
             owner_input=None, owner_runtime_turn_ordinal=1,
         )

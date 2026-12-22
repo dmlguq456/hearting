@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A restarted OpenCode service must not run a Hearting worker's conversation again.
+"""Hearting's OpenCode runs and the person's shared service stay apart: a restarted service never runs a
+worker's conversation again, and no Hearting run starts that service from its own configuration.
 
 Runs the installed OpenCode 2 with the real plugin in a private HOME, database and service port;
 every model request goes to a local fake provider. Skipped where OpenCode 2 is not installed.
@@ -27,7 +28,7 @@ sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
 import fixture_processes  # noqa: E402
 import opencode_runtime  # noqa: E402
 
-JOBS = ("HUMAN", "KILLED", "BACKGROUND", "CHILD", "LIVE")
+JOBS = ("HUMAN", "KILLED", "BETWEEN", "BACKGROUND", "CHILD", "LIVE", "TITLE")
 
 
 class ClaimTest(unittest.TestCase):
@@ -84,7 +85,8 @@ class RestartTest(unittest.TestCase):
         self.db = self.root / "data" / "opencode" / "opencode.db"
 
     def start_provider(self):
-        self.requests, test = [], self
+        self.requests, self.hold, test = [], threading.Event(), self
+        self.addCleanup(self.hold.set)
 
         class Provider(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -100,8 +102,11 @@ class RestartTest(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data.encode())
+                try:
+                    self.end_headers()
+                    self.wfile.write(data.encode())
+                except OSError:
+                    pass                                         # the test killed this client
 
             def log_message(self, *_args):
                 pass
@@ -118,14 +123,20 @@ class RestartTest(unittest.TestCase):
         messages = body.get("messages") or []
         first = json.dumps(next((row for row in messages if row.get("role") == "user"), ""))
         job = next((name for name in JOBS if "JOB-" + name in first), "")
-        if not job or not body.get("tools"):
+        if job == "TITLE" or job and body.get("tools"):
+            self.requests.append((job, json.dumps(body)))
+        if job in ("", "TITLE") or not body.get("tools"):
             return {"content": "title"}, "stop"
-        self.requests.append((job, json.dumps(messages)))
         results = sum(row.get("role") == "tool" for row in messages)
+        if job == "BETWEEN" and results and not self.go.exists():
+            # Its tool has ended and the next request is not answered: no tool is running.
+            (self.root / "BETWEEN-TOOLS").touch()
+            self.hold.wait(30)
         if results and not (job == "BACKGROUND" and results == 1):
             return {"content": "finished " + job}, "stop"
         name, arguments = "shell", {"description": "wait", "command":
-            f"touch {self.root}/{job}; for i in $(seq 200); do [ -e {self.go} ] && break; sleep .1; done; echo TOOL-OUTPUT"}
+            f"touch {self.root}/{job}; for i in $(seq 200); do [ -e {self.go} ] && break; sleep .1; done; echo TOOL-OUTPUT"
+            if job != "BETWEEN" else "true"}
         if job == "BACKGROUND" and not results:
             name, arguments = "subagent", {"agent": "general", "description": "helper", "prompt": "JOB-CHILD",
                                            "background": True}
@@ -185,10 +196,10 @@ class RestartTest(unittest.TestCase):
     def test_a_restarted_service_continues_a_person_but_no_worker(self):
         service = self.service()
         person = self.start("run", "--model", "local/custom", "--title", "Main work", "JOB-HUMAN")
-        killed, background, live = map(self.worker, ("KILLED", "BACKGROUND", "LIVE"))
-        for job in ("HUMAN", "KILLED", "CHILD", "LIVE"):
+        killed, between, background, live = map(self.worker, ("KILLED", "BETWEEN", "BACKGROUND", "LIVE"))
+        for job in ("HUMAN", "KILLED", "BETWEEN-TOOLS", "CHILD", "LIVE"):
             self.wait(job + " tool", (self.root / job).exists)
-        for process in (person, service, killed, background):
+        for process in (person, service, killed, between, background):
             self.kill(process)
         before = {job: self.count(job) for job in JOBS}
         self.service()
@@ -209,6 +220,40 @@ class RestartTest(unittest.TestCase):
         self.assertEqual(self.worker("CORRECTION", "--session", self.session("KILLED")).wait(20), 0)
         self.assertIn("JOB-KILLED", self.requests[-1][1])
         self.assertIn("JOB-CORRECTION", self.requests[-1][1])
+
+    def test_hearting_runs_leave_the_persons_service_to_the_person(self):
+        """2026-12-19: a title run came first, its service answered the person's windows for three days."""
+        (self.root / "config" / "opencode" / "AGENTS.md").write_text("PERSON-INSTRUCTIONS")
+        registration = self.root / "state" / "opencode" / "service.json"
+        # Were a title run to start a service again, it must not take the real one's default port.
+        title_config = self.root / "state" / "hearting" / "fleet-title-workdir" / "config" / "opencode"
+        title_config.mkdir(parents=True)
+        shutil.copy(self.root / "config" / "opencode" / "service.json", title_config)
+        script = """
+import importlib.util, json, sys
+root = sys.argv[1]
+sys.path[:0] = [root + "/utilities", root + "/tools/fleet"]
+import refresh_title, unit_continue
+spec = importlib.util.spec_from_file_location("eligibility", root + "/utilities/nested-dispatch-eligibility.py")
+eligibility = importlib.util.module_from_spec(spec); spec.loader.exec_module(eligibility)
+command = refresh_title.provider_command("opencode", "JOB-TITLE", model="local/custom", home=root, explicit_provider=True)
+text, _index = refresh_title.run_provider_cascade([command], timeout=30, env=None)
+print(json.dumps([text, eligibility.auth_check("opencode", ".")[1], unit_continue.opencode_session_exists("ses_none")]))
+"""
+        done = subprocess.run([sys.executable, "-c", script, str(ROOT)], cwd=self.project, env=self.env, text=True,
+                              capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout.splitlines()[-1]), ["title", "auth-unavailable", False])
+        self.assertEqual(self.count("TITLE"), 1)
+        self.assertFalse(registration.exists())
+
+        self.go.touch()
+        self.assertEqual(self.start("run", "--model", "local/custom", "JOB-HUMAN").wait(25), 0)
+        request = json.loads(self.requests[-1][1])
+        self.assertIn("PERSON-INSTRUCTIONS", json.dumps(request["messages"]))
+        self.assertIn("shell", [tool["function"]["name"] for tool in request["tools"]])
+        environ = Path(f"/proc/{json.loads(registration.read_text())['pid']}/environ").read_bytes().split(b"\0")
+        self.assertIn(f"XDG_CONFIG_HOME={self.root / 'config'}".encode(), environ)
 
 
 if __name__ == "__main__":

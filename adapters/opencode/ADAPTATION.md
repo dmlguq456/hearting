@@ -630,6 +630,16 @@ conversations keep their mark and continue as before. A separate worker database
 not used: V2 keeps logins in that database, so a worker there would have none. Regression against the
 installed CLI: `utilities/opencode_worker_restart.test.py`.
 
+**Hearting runs never start the shared service (V2)**: a CLI call that finds no shared service starts
+it, and the service keeps that call's config home for every window opened later. On 2026-12-19 a Fleet
+title run came first after the service had stopped; the person's window then had only `glob` and `grep`
+and lost its instructions for three days. So `opencode_runtime.run_argv` always adds `--standalone` on
+V2 (workers, titles, summaries), and the two lookups whose subcommands have no such option read the
+database instead of the CLI: the stored-login check (no login value is read) and the check that a
+session still exists. Measured on 2.0.32: `run`, `models`, `auth list`, `session list|export|delete`,
+`mcp list` and `debug config` start the service; `--version`, `--help` and any `--standalone` call do
+not. Killing a standalone run ends its private server too.
+
 **Disclosed structural constraint (V1)**: `opencode run` V1 has a known bug
 (anomalyco/opencode#8203) where it **hangs indefinitely on API errors** (rate limit / 429)
 instead of exiting, and V1 has no retry hook. The launch early-exit-watch requires the child to *exit*, so a hang-on-limit

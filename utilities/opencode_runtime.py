@@ -1124,17 +1124,17 @@ def run_argv(*, binary: str = "opencode", cwd: str | None = None,
              agent: str | None = None, model: str | None = None,
              variant: str | None = None, session: str | None = None,
              title: str | None = None, pure: bool = False,
-             standalone: bool = False,
              version: tuple[int, int, int] | None = None) -> list[str]:
     """Build a run command while preserving the V1 spelling and V2 cwd contract.
 
     The caller supplies ``cwd`` to ``Popen``/the shell. V2 removed ``--dir`` and
     ``--variant``; a V2 model variant is part of ``provider/model#variant``.
-    ``standalone`` is opt-in and has no effect on V1 or existing callers.
+    A V2 run always gets its own private server: a run that finds no shared service starts it, and
+    that service keeps the run's config home and cwd for every window the person opens later.
     """
     modern = is_v2(binary, version=version)
     result = [binary, "run"]
-    if modern and standalone:
+    if modern:
         result.append("--standalone")
     if not modern and pure:
         result.append("--pure")
@@ -1201,6 +1201,22 @@ def credential_store_present(*, db_path: str | Path | None = None, environ=None)
         return con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential' LIMIT 1"
         ).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
+    finally:
+        if con is not None:
+            con.close()
+
+
+def credential_stored(*, environ=None) -> bool:
+    """Whether V2 holds any login, read without its value. ``opencode auth list`` answers the same,
+    but starts the person's shared service from the caller's environment when none is running."""
+    uri = "file:" + quote(str(opencode_db_path(environ).resolve()), safe="/:\\") + "?mode=ro"
+    con = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        return con.execute(
+            "SELECT 1 FROM credential WHERE integration_id IS NOT NULL LIMIT 1").fetchone() is not None
     except (OSError, sqlite3.Error):
         return False
     finally:
