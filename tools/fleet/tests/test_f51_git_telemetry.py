@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -675,12 +676,76 @@ os.execv(os.environ["DISPLAY_REAL_GIT"], [os.environ["DISPLAY_REAL_GIT"], *sys.a
             if str(path).endswith("/MERGE_HEAD"):
                 raise PermissionError("private fixture")
             return original(path, *args, **kwargs)
+        scandir = os.scandir
+        def unlisted(path=".", *args, **kwargs):
+            if str(path).endswith("worktrees"):
+                raise PermissionError("private fixture")
+            return scandir(path, *args, **kwargs)
         with mock.patch.object(gitinfo, "_display_command", side_effect=failing), \
+             mock.patch.object(gitinfo.os, "scandir", side_effect=unlisted), \
              mock.patch.object(gitinfo.os, "stat", side_effect=unreadable):
             fields = self.refresh()["git"]
         self.assertIsNone(fields["worktree_count"])
         self.assertIsNone(fields["extra_worktrees"])
         self.assertIsNone(fields["operation"])
+
+    def observed_count(self, cwd):
+        """(projected worktree count, whether the listing was asked), checked against the listing."""
+        real, asked = gitinfo._display_command, []
+        def record(argv, fd):
+            if "worktree" in argv:
+                asked.append(argv)
+            return real(argv, fd)
+        with mock.patch.object(gitinfo, "_display_command", side_effect=record):
+            fields = self.refresh(cwd)["git"]
+        listed = subprocess.check_output(["git", "-C", str(cwd), "worktree", "list", "--porcelain"],
+                                         text=True).splitlines()
+        count = sum(line.startswith("worktree ") for line in listed)
+        self.assertEqual((fields["worktree_count"], fields["extra_worktrees"]),
+                         (count, count - 1), str(cwd))
+        return count, bool(asked)
+
+    def test_plain_layout_counts_the_folder_as_the_listing_did(self):
+        self.assertEqual(self.observed_count(self.root), (1, False))
+        for name in ("one", "two", "gone"):
+            self.git("worktree", "add", "-q", "-b", name, str(self.base / name))
+        self.git("worktree", "lock", str(self.base / "two"))
+        shutil.rmtree(self.base / "gone")  # not yet pruned: listed, and counted
+        (self.root / ".git" / "worktrees" / "stray-file").write_text("not an entry")
+        self.assertEqual(self.observed_count(self.root), (4, False))
+        self.assertEqual(self.observed_count(self.base / "one"), (4, False))
+        # git answers `../.git` from here; `..` must follow the link, not the spelled path.
+        (self.root / "sub").mkdir()
+        (self.base / "elsewhere").mkdir()
+        os.symlink(self.root / "sub", self.base / "elsewhere" / "link")
+        self.assertEqual(self.observed_count(self.base / "elsewhere" / "link"), (4, False))
+
+    def test_other_layouts_still_ask_the_listing(self):
+        separate = self.base / "separate"
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", str(self.base / "store"),
+                        str(separate)], check=True)
+        subprocess.run(["git", "-C", str(separate), "-c", "user.name=t", "-c", "user.email=t@e",
+                        "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        subprocess.run(["git", "-C", str(separate), "worktree", "add", "-q", "-b", "side",
+                        str(self.base / "separate-side")], check=True)
+        self.assertEqual(self.observed_count(separate), (2, True))
+
+        bare = self.base / "bare.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.root), str(bare)], check=True)
+        subprocess.run(["git", "-C", str(bare), "worktree", "add", "-q", "-b", "side",
+                        str(self.base / "bare-side")], check=True)
+        self.assertEqual(self.observed_count(self.base / "bare-side"), (2, True))
+
+        self.git("config", "core.worktree", str(self.root))
+        self.assertEqual(self.observed_count(self.root), (1, True))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_unreadable_worktrees_folder_asks_the_listing(self):
+        self.git("worktree", "add", "-q", "-b", "one", str(self.base / "one"))
+        folder = self.root / ".git" / "worktrees"
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o755)
+        self.assertTrue(self.observed_count(self.root)[1])
 
     def test_cache_only_cold_warm_stale_branch_and_other_repo_binding(self):
         value = self.refresh()
