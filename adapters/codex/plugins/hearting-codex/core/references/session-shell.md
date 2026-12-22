@@ -592,6 +592,14 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
   작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip keep the route
   lines.
+  **Discussion with the person** (12-22, the person: "실질적으로 사용자과 토론을 하는 라우팅도 그닥 없는듯", then direction 가 of the pictures,
+  「대화가 곧 토의」): this session's discussion record (`hearting run discuss`, `core/WORKFLOW.md` §0.2.1) stands in the same box among the
+  direction checks, after the ones still open: `⇄ <title>`, then `정해진 것 N: <the newest>`, `이견 N · …` (yellow) and `열린 것 N: a · b`,
+  each only where the record has one. `⇄N` counts it while it is open. Once ended: `✓ <title>`, `끝`, the same lines and `로드맵: …`, for an
+  hour. The box takes no answer; a press opens the record in a popup (`DISCUSSION`, no section of the ←→ cycle; read when it opens and again
+  when the record changes). Every word is the record's own (`fleet.discussion_record`, read only): the session finds its record by a pointer
+  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. Short of
+  rows `열린 것` goes first, then `이견`, then the boxes from the last.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
   독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
   in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):

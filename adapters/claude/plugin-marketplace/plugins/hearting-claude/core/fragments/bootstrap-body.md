@@ -70,6 +70,11 @@ destructive or external-facing work. Delegate a read-only job with `--unit <unit
 error here when it names the line; otherwise run `--unit qa/root-cause` before
 reading; fix by its report: small here, else `--shape solo --field code`.
 
+When the person's words set a direction rather than a task, offer once, in one
+line, to open a discussion (「논의로 열까요?」). No answer is a no: do not repeat
+it or start one yourself. On a yes, `hearting run discuss start "<title>"`, then
+follow the `next` line each call prints.
+
 ## Following the runtime
 
 Do the next action the command or hook prints, in order:

@@ -39,6 +39,7 @@ shared-utility-deferred	compute-hosts
 shared-utility-deferred	context_alert.py
 shared-utility-deferred	context_repeat.py
 shared-utility-deferred	conversation_reader.py
+shared-utility-deferred	discuss.py
 shared-utility-deferred	dispatch-readiness.py
 shared-utility-deferred	dispatch_attempt_policy.py
 shared-utility-deferred	dispatch_capacity_evidence.py

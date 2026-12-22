@@ -206,7 +206,7 @@ never orders a move or a delete.
 | Folder | Meaning | Disposition class |
 |---|---|---|
 | `analysis_project/` | project source analysis | `C-DUR` |
-| `research/` | topic research and external references | `C-DUR` |
+| `research/` | topic research and external references; `research/<date>_<title>/DISCUSSION.md` is the record of a discussion with the person (`hearting run discuss`) | `C-DUR` |
 | `spec/` | current product/code blueprint | `C-DUR` |
 | `plans/` | implementation cycles | `C-DUR` |
 | `documents/` | document drafts and refinement artifacts | `C-DUR` |
