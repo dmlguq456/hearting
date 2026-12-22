@@ -429,9 +429,11 @@ def _start_result(stdout):
 def _start_one(route_file, env=None):
     command = [sys.executable, str(_utilities() / "capability-route.py"), "start", "--route", route_file]
     entry = {"route_file": route_file}
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=START_TIMEOUT, env=env)
+                              timeout=START_TIMEOUT,
+                              env={**(os.environ if env is None else env), RUNTIME_READER_ENV: "1"})
         entry["returncode"] = done.returncode
         result = _start_result(done.stdout)
         if done.returncode != 0:
