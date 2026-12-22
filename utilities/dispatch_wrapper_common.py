@@ -1629,6 +1629,21 @@ def bind_parent_completion_delivery(args: argparse.Namespace, *, probe) -> None:
 
 
 def launch_parent_completion_sidecar(args: argparse.Namespace, jobs: Path, *, launch, annotate) -> None:
+    if getattr(args, "parent_completion_delivery", None) == "opencode-turn":
+        # The delivery kind is the parent's, not this wrapper's worker harness:
+        # an OpenCode parent's execution may be launched through any wrapper.
+        # No native hook arms for such an execution, so leave the runner duty
+        # that makes a missing completion record here, before the spawn. The
+        # resident runner follows the confirmed successor, so the duty stays
+        # valid across a seat handover. Best-effort, like the sidecar launch
+        # it stands beside: a failure leaves the plugin carrier delivering
+        # records the close itself made.
+        try:
+            from peer_obligations import retain_registered_completion
+            retain_registered_completion(
+                jobs, args.attempt_id, args.parent_session_id or "", "opencode-turn")
+        except (OSError, ValueError, RuntimeError):
+            pass
     parent_completion.launch_parent_completion_sidecar(args, jobs, launch=launch, annotate=annotate)
 
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in, single-start ingress; the original argv and permission ingress survive."""
 from __future__ import annotations
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -93,13 +94,38 @@ def _exit_on_signal(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+# Set in this process's environment once the route takeover has been detached,
+# so the Herdr re-exec below (same pid, same argv) does not detach it twice.
+# Popped before the native CLI execs, on every path, so it never reaches it.
+ROUTE_RESUME_SPAWNED = "HEARTING_ROUTE_RESUME_SPAWNED"
+
+
+def _spawn_route_resume(harness, native_args):
+    """A reopening command detaches its route takeover here, before any exec.
+
+    This entry is the one place every harness's window passes through, at the
+    moment the window opens: no hook timeout and no first-turn delay can lose
+    it. The child does the lookup and the once-mark; a failure here is
+    swallowed and the session still opens normally.
+    """
+    if os.environ.get(ROUTE_RESUME_SPAWNED):
+        return
+    with contextlib.suppress(Exception):
+        import session_route_resume
+        if session_route_resume.spawn_from_entry(harness, native_args, env=os.environ,
+                                                 parent_pid=os.getpid()):
+            os.environ[ROUTE_RESUME_SPAWNED] = "1"
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) < 2 or args[0] not in session_shell.HARNESSES:
         raise SystemExit("internal session shell ingress requires a native executable")
     harness, executable, *native_args = args
     command = [executable, *native_args]
+    _spawn_route_resume(harness, native_args)
     def original():
+        os.environ.pop(ROUTE_RESUME_SPAWNED, None)
         try:
             os.execvpe(executable, command, os.environ)
         except OSError as exc:
@@ -126,6 +152,7 @@ def main(argv=None):
         # The path stays as the launcher named it (the installed link, not the release it
         # points at today): the host's launch path is how it sees the next release installed.
         os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *args], hinted)
+    os.environ.pop(ROUTE_RESUME_SPAWNED, None)
     with tempfile.TemporaryDirectory(prefix="hearting-shell-", dir="/tmp") as directory:
         # A closed window (SIGHUP) or a stop request (SIGTERM) ends this owner
         # through the normal unwind, so the per-session directory is removed.

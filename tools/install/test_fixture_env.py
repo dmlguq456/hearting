@@ -47,11 +47,12 @@ class FixtureEnvironmentTest(unittest.TestCase):
 
     def test_launcher_pinned_paths_do_not_survive_into_the_fixture(self) -> None:
         # A dispatched worker carries pins for the operator's real files
-        # (DISPATCH_DEFAULTS_CONFIG above all: build_worker_home sets it so
-        # the worker still reads the user config). A fixture env built from
+        # (HEARTING_USER_DISPATCH_DEFAULTS above all: build_worker_home sets it
+        # so the worker still reads the user config). A fixture env built from
         # that worker env must not keep any of them pointing outside.
         pinned = {
             "DISPATCH_DEFAULTS_CONFIG": "/outside/hearting/dispatch-defaults.yaml",
+            "HEARTING_USER_DISPATCH_DEFAULTS": '["/outside/hearting/dispatch-defaults.yaml"]',
             "COMPUTE_HOSTS_CONFIG": "/outside/hearting/compute-hosts.yaml",
             "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/outside/claude-secure",
             "CLAUDE_HOME": "/outside/hearting-claude",

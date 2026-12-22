@@ -60,10 +60,34 @@ def _defaults_module():
 
 
 def config_path(environ=None) -> Path:
-    """The file dispatch reads for this user: the explicit override, else the user-owned policy."""
+    """The file a save goes to: the explicit override, else the user-owned policy.
+
+    A dispatched worker saves into its private home instead of the person's own file,
+    so resolving this path and writing to it is as safe there as `set_allocation`.
+    """
     environment = os.environ if environ is None else environ
     override = environment.get("DISPATCH_DEFAULTS_CONFIG")
-    return Path(override) if override else paths.hearting_config_dir() / "dispatch-defaults.yaml"
+    return worker_safe(Path(override) if override else
+                       paths.hearting_config_dir() / "dispatch-defaults.yaml", environment)
+
+
+def worker_safe(path: Path, environ=None) -> Path:
+    """``path``, or in a dispatched worker the private file that stands in for the person's."""
+    environment = os.environ if environ is None else environ
+    if not environment.get("HEARTING_WORKER_HOME"):
+        return path
+    return Path(_defaults_module().save_path(path, environment))
+
+
+def _seed(module, path: Path) -> tuple[bytes, str]:
+    """What a missing policy file starts from: a worker's private copy continues the
+    person's own settings, anything else the shipped policy."""
+    shipped = Path(module.SHIPPED_CONFIG_PATH)
+    if os.environ.get("HEARTING_WORKER_HOME") and path == config_path():
+        current = Path(module.default_config_path())
+        if current != shipped:
+            return current.read_bytes(), "worker copy of the user policy"
+    return shipped.read_bytes(), "user-missing; shipped seed"
 
 
 def _text(value) -> str:
@@ -225,10 +249,8 @@ def set_allocation(updates: dict, *, config: str | Path | None = None, dry_run: 
     path = Path(config) if config is not None else config_path()
     missing = not path.exists() and not path.is_symlink()
     if missing:
-        shipped = Path(module.SHIPPED_CONFIG_PATH)
-        raw = shipped.read_bytes()
+        raw, reason = _seed(module, path)
         mode = 0o600
-        reason = "user-missing; shipped seed"
     else:
         if path.is_symlink() or not path.is_file():
             raise DispatchSettingsError(f"policy file must be a regular non-symlink file: {path}")
@@ -346,9 +368,8 @@ def set_policy_text(sentences, *, config: str | Path | None = None, dry_run: boo
     path = Path(config) if config is not None else config_path()
     missing = not path.exists() and not path.is_symlink()
     if missing:
-        raw = Path(module.SHIPPED_CONFIG_PATH).read_bytes()
+        raw, reason = _seed(module, path)
         mode = 0o600
-        reason = "user-missing; shipped seed"
     else:
         if path.is_symlink() or not path.is_file():
             raise DispatchSettingsError(f"policy file must be a regular non-symlink file: {path}")

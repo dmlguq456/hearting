@@ -87,6 +87,8 @@ def recorded_codex_worker_environment(agent_home, worker_home, identity):
         source_release.resolve(strict=True), config_home, home, "owner", home_environment,
     )
     values["HOME"] = str(home_environment)
+    # A home built before this was recorded names no file: its saves still stay private.
+    values.update(_builder.worker_config_values(manifest.get("dispatch_defaults_sources") or []))
     return values
 
 

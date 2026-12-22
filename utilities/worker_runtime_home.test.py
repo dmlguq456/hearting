@@ -716,7 +716,7 @@ class WorkerHomes(unittest.TestCase):
         nested_auth = Path(nested_opencode['XDG_DATA_HOME']) / 'opencode/auth.json'
         self.assertEqual(nested_auth.resolve(),
                          (selected_opencode_data / 'opencode/auth.json').resolve())
-        self.assertEqual(nested_opencode['DISPATCH_DEFAULTS_CONFIG'], str(defaults_path.resolve()))
+        self.assertEqual(json.loads(nested_opencode['HEARTING_USER_DISPATCH_DEFAULTS'])[0], str(defaults_path))
 
         nested_claude = prepare_worker_home(
             ROOT, 'claude', 'review', 'nested-account-b-claude', env={**env, **claude})
@@ -1207,8 +1207,8 @@ class WorkerHomes(unittest.TestCase):
         parent = self._user_rules_parent('user_rules:\n  opencode: off\n')
         first = prepare_worker_home(ROOT, 'opencode', 'owner', 'outer', env=parent)
         self.assertFalse((Path(first['OPENCODE_CONFIG_DIR']) / 'hearting-user-rules.md').exists())
-        self.assertEqual(first.get('DISPATCH_DEFAULTS_CONFIG'),
-                         str((Path(parent['XDG_CONFIG_HOME']) / 'hearting/dispatch-defaults.yaml').resolve()))
+        self.assertEqual(json.loads(first['HEARTING_USER_DISPATCH_DEFAULTS']),
+                         [str(Path(parent['XDG_CONFIG_HOME']) / 'hearting/dispatch-defaults.yaml')])
         nested_env = {**parent, **{key: value for key, value in first.items() if value is not None}}
         nested = prepare_worker_home(ROOT, 'opencode', 'stage', 'inner', env=nested_env)
         self.assertFalse((Path(nested['OPENCODE_CONFIG_DIR']) / 'hearting-user-rules.md').exists())
@@ -1216,12 +1216,115 @@ class WorkerHomes(unittest.TestCase):
     def test_a_deleted_user_config_means_the_default_for_nested_workers(self):
         parent = self._user_rules_parent('')
         first = prepare_worker_home(ROOT, 'opencode', 'owner', 'outer-deleted', env=parent)
-        pinned = Path(first['DISPATCH_DEFAULTS_CONFIG'])
+        pinned = Path(json.loads(first['HEARTING_USER_DISPATCH_DEFAULTS'])[0])
         pinned.unlink()  # the user removes their config while work is running
         nested_env = {**parent, **{key: value for key, value in first.items() if value is not None}}
         nested = prepare_worker_home(ROOT, 'opencode', 'stage', 'inner-deleted', env=nested_env)
         rules = Path(nested['OPENCODE_CONFIG_DIR']) / 'hearting-user-rules.md'
         self.assertTrue(rules.is_file())  # absent switch: on
+
+    def _in_environment(self, env, code, *args):
+        """Run ``code`` as a script started in ``env`` would run; its stdout lines."""
+        prelude = ('import os, sys\nfrom pathlib import Path\n'
+                   f'sys.path[:0] = [{str(ROOT / "tools/install")!r}, {str(ROOT / "utilities")!r}]\n'
+                   'import dispatch_settings as settings, routing_config\n'
+                   'defaults = settings._defaults_module()\n')
+        done = subprocess.run([sys.executable, '-c', prelude + code, *args], env=env,
+                              text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.splitlines()
+
+    def _person(self, *, custom=False):
+        """A person's environment and policy file under a temporary HOME."""
+        home = Path(tempfile.mkdtemp(dir=self.base, prefix='person-'))
+        real = home / ('dotfiles/policy.yaml' if custom else '.config/hearting/dispatch-defaults.yaml')
+        real.parent.mkdir(parents=True)
+        shipped = (ROOT / 'profiles/dispatch-defaults.yaml').read_text(encoding='utf-8')
+        real.write_text('# the person\'s own line\n' + re.sub(r'(?m)^  window: \d+', '  window: 41', shipped),
+                        encoding='utf-8')
+        env = {**self.env, 'HOME': str(home), 'PATH': os.environ['PATH'],
+               'XDG_STATE_HOME': str(home / '.local/state')}
+        if custom:
+            env['DISPATCH_DEFAULTS_CONFIG'] = str(real)
+        return env, real
+
+    def _worker(self, person, harness, version='1.19.0'):
+        with patch.dict(os.environ, {'OPENCODE_RUNTIME_VERSION': version}):
+            values = prepare_worker_home(ROOT, harness, 'owner', f"{person['HOME']}-{harness}-{version}",
+                                         env={**person, 'OPENCODE_RUNTIME_VERSION': version})
+        env = {**person, 'AGENT_DISPATCH_DEPTH': '1', 'AGENT_SESSION_ROLE': 'worker'}
+        env.update({key: value for key, value in values.items() if value is not None})
+        return env
+
+    WORKERS = (('claude', '1.19.0'), ('codex', '1.19.0'), ('opencode', '1.19.0'), ('opencode', '2.0.32'))
+
+    def test_no_worker_save_path_reaches_the_persons_policy_file(self):
+        direct = ('for path in (settings.config_path(), routing_config.config_path()):\n'
+                  '    path.parent.mkdir(parents=True, exist_ok=True)\n'
+                  '    path.write_text("clobbered")\n    print(path)\n')
+        saves = ('print(settings.set_allocation({"window": 57})["config_path"])\n'
+                 'print(settings.set_policy_text(["a worker sentence"])["config_path"])\n'
+                 'saved = Path(defaults.default_config_path()).read_text()\n'
+                 'assert "  window: 57" in saved and "# a worker sentence" in saved, saved\n'
+                 # The private copy continues the person's file, not the shipped one.
+                 'assert "# the person\'s own line" in saved, saved\n')
+        for custom in (False, True):
+            for harness, version in self.WORKERS:
+                for name, code in (('direct write', direct), ('saves', saves)):
+                    with self.subTest(custom=custom, harness=harness, version=version, way=name):
+                        person, real = self._person(custom=custom)
+                        before = real.read_bytes()
+                        env = self._worker(person, harness, version)
+                        # A script may also hand the person's path back as its own override.
+                        for extra in ({}, {'DISPATCH_DEFAULTS_CONFIG': str(real)}):
+                            if extra and name == 'saves':
+                                continue
+                            paths = self._in_environment({**env, **extra}, code)
+                            for path in paths:
+                                self.assertTrue(Path(path).is_relative_to(env['HEARTING_WORKER_HOME']), path)
+                        self.assertEqual(real.read_bytes(), before)
+                        self.assertEqual([p.name for p in real.parent.iterdir()], [real.name])
+
+    def test_a_worker_reads_the_persons_policy_file_live(self):
+        window = ('print(defaults.query_allocation(defaults.load_validated(defaults.default_config_path(), '
+                  'defaults.default_topology_path())[0])["window"])\n')
+        for custom in (False, True):
+            for harness, version in self.WORKERS:
+                with self.subTest(custom=custom, harness=harness, version=version):
+                    person, real = self._person(custom=custom)
+                    env = self._worker(person, harness, version)
+                    self.assertEqual(self._in_environment(env, window), ['41'])
+                    real.write_text(real.read_text().replace('  window: 41', '  window: 42'))
+                    self.assertEqual(self._in_environment(env, window), ['42'])
+                    self.assertEqual(self._in_environment(env, 'print(routing_config.ensure(["claude"])["status"])'),
+                                     ['created' if custom or (harness, version) == ('opencode', '1.19.0')
+                                      else 'preserved'])
+
+    def test_a_worker_script_that_isolates_its_config_keeps_reads_and_saves_there(self):
+        code = ('assert defaults.default_config_path() == defaults.SHIPPED_CONFIG_PATH\n'
+                'print(settings.set_allocation({"window": 57})["config_path"])\n'
+                'print(defaults.default_config_path())\n')
+        for harness, version in self.WORKERS:
+            with self.subTest(harness=harness, version=version):
+                person, real = self._person()
+                before = real.read_bytes()
+                own = Path(tempfile.mkdtemp(dir=self.base))
+                env = {**self._worker(person, harness, version), 'HOME': str(own),
+                       'XDG_CONFIG_HOME': str(own / '.config')}
+                target = str(own / '.config/hearting/dispatch-defaults.yaml')
+                self.assertEqual(self._in_environment(env, code), [target, target])
+                self.assertEqual(real.read_bytes(), before)
+
+    def test_a_persons_session_saves_its_own_policy_file(self):
+        for custom in (False, True):
+            with self.subTest(custom=custom):
+                person, real = self._person(custom=custom)
+                before = real.read_text()
+                saved = self._in_environment(person, 'print(settings.config_path())\n'
+                                             'print(settings.set_allocation({"window": 57})["config_path"])\n')
+                self.assertEqual(saved, [str(real)] * 2)
+                self.assertEqual(real.read_text(), before.replace('  window: 41', '  window: 57'))
+                self.assertEqual(real.with_name(real.name + '.bak').read_text(), before)
 
     def test_a_bad_user_rules_value_never_stops_worker_homes(self):
         parent = self._user_rules_parent('user_rules: opencode: off\n')

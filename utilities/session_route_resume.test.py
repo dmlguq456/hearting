@@ -38,6 +38,7 @@ class _Base(unittest.TestCase):
         self.env = self.iso.patched_environ()
         self.env.__enter__()
         self.addCleanup(self.env.__exit__, None, None, None)
+
         os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.iso.root / "chain")
         os.environ["FLEET_SESSION_REGISTRY_DIR"] = str(self.iso.root / "registry")
         self.jobs = self.iso.root / "dispatch" / "jobs.log"
@@ -163,63 +164,179 @@ class ChildEnvTest(_Base):
             self.assertEqual(route_chain.writer_identity(env), (harness, SID), harness)
 
 
-class RequestTest(_Base):
-    resume = {"session_seq": 3, "ts": 100.0}
+class ResumeCommandTest(_Base):
+    """The entry's one question: is this argv a reopening command, and which session?"""
 
-    def request(self, harness="claude", sid=SID):
+    def test_explicit_sid_forms_for_each_harness(self):
+        self.assertEqual(srr.resume_command("claude", ["--resume", SID]), (True, SID))
+        self.assertEqual(srr.resume_command("claude", ["-r", SID]), (True, SID))
+        self.assertEqual(srr.resume_command("claude", ["--model", "x", "--resume=" + SID]), (True, SID))
+        self.assertEqual(srr.resume_command("codex", ["resume", SID]), (True, SID))
+        self.assertEqual(srr.resume_command("codex", ["-c", "model=o", "resume", SID]), (True, SID))
+        self.assertEqual(srr.resume_command("opencode", ["--session", SID]), (True, SID))
+        self.assertEqual(srr.resume_command("opencode", ["-s=" + SID]), (True, SID))
+
+    def test_sidless_reopening_forms_for_each_harness(self):
+        self.assertEqual(srr.resume_command("claude", ["--continue"]), (True, None))
+        self.assertEqual(srr.resume_command("claude", ["--resume"]), (True, None))
+        self.assertEqual(srr.resume_command("codex", ["resume", "--last"]), (True, None))
+        self.assertEqual(srr.resume_command("codex", ["resume"]), (True, None))
+        self.assertEqual(srr.resume_command("opencode", ["--continue"]), (True, None))
+        self.assertEqual(srr.resume_command("opencode", ["--last"]), (True, None))
+        self.assertEqual(srr.resume_command("opencode", ["-c"]), (True, None))
+
+    def test_new_fork_and_utility_commands_are_not_reopenings(self):
+        for harness, args in (
+                ("claude", []), ("claude", ["--session-id", SID]), ("claude", ["--resume", SID, "--fork-session"]),
+                ("claude", ["--help"]), ("claude", ["--", "--resume", SID]),
+                ("codex", []), ("codex", ["fork", SID]), ("codex", ["exec", "resume", SID]),
+                ("codex", ["resume", SID, "--fork"]),
+                ("opencode", []), ("opencode", ["run", "--session", SID]),
+                ("opencode", ["--session", SID, "--fork"]), ("opencode", ["serve"])):
+            self.assertEqual(srr.resume_command(harness, args), (False, None), (harness, args))
+        self.assertEqual(srr.resume_command("nope", ["--resume", SID]), (False, None))
+
+
+class SpawnFromEntryTest(_Base):
+    def spawn(self, harness="claude", args=("--resume", SID), env=None):
         with mock.patch.object(srr.subprocess, "Popen") as popen:
-            result = srr.request(harness, sid, resume=self.resume)
+            result = srr.spawn_from_entry(harness, list(args), env={} if env is None else env, parent_pid=4242)
         return result, popen
 
-    def test_no_running_route_spawns_nothing(self):
-        result, popen = self.request()
-        self.assertFalse(result)
-        popen.assert_not_called()
-        self.route("composed")
-        self.route("ended", owner="done")
-        result, popen = self.request()
-        self.assertFalse(result)
-        popen.assert_not_called()
-
-    def test_spawns_once_per_resume_generation(self):
-        self.route("a", owner="running")
-        result, popen = self.request()
+    def test_resume_detaches_run_without_waiting(self):
+        result, popen = self.spawn()
         self.assertTrue(result)
         self.assertEqual(popen.call_count, 1)
         command, kwargs = popen.call_args.args[0], popen.call_args.kwargs
-        self.assertEqual(command[1:], [str(Path(srr.__file__).resolve()), "run", "--harness", "claude", "--sid", SID])
+        self.assertEqual(command[1:], [str(Path(srr.__file__).resolve()), "run", "--harness", "claude",
+                                       "--sid", SID, "--parent-pid", "4242"])
         self.assertTrue(kwargs["start_new_session"] and kwargs["close_fds"])
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(route_chain.writer_identity(kwargs["env"]), ("claude", SID))
-        # The same resume generation (hook retry, steward pass) does not spawn again.
-        again, popen2 = self.request()
-        self.assertFalse(again)
-        popen2.assert_not_called()
-        # A later resume of the same session is a new generation.
-        self.resume = {"session_seq": 4, "ts": 200.0}
-        later, popen3 = self.request()
-        self.assertTrue(later)
-        self.assertEqual(popen3.call_count, 1)
+
+    def test_sidless_resume_detaches_with_the_entry_pid(self):
+        result, popen = self.spawn("codex", ("resume", "--last"))
+        self.assertTrue(result)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[1:][1:], ["run", "--harness", "codex", "--parent-pid", "4242"])
+
+    def test_new_session_worker_and_already_spawned_spawn_nothing(self):
+        for args, env in (((), None), (("--session-id", SID), None),
+                          (("--resume", SID), {"AGENT_DISPATCH_DEPTH": "1"}),
+                          (("--resume", SID), {srr.SPAWN_MARKER: "1"})):
+            result, popen = self.spawn(args=args, env=env if env is not None else {})
+            self.assertFalse(result, args)
+            popen.assert_not_called()
+
+    def test_failures_are_swallowed(self):
+        with mock.patch.object(srr.subprocess, "Popen", side_effect=OSError("no exec")):
+            self.assertFalse(srr.spawn_from_entry("claude", ["--resume", SID], env={}, parent_pid=4242))
+        self.assertFalse(srr.spawn_from_entry("nope", ["--resume", SID], env={}, parent_pid=4242))
+        self.assertFalse(srr.spawn_from_entry("claude", ["--continue"], env={}, parent_pid=None))
+
+
+class ClaimOnceTest(_Base):
+    """`run` looks up and marks once per opening, then starts.
+
+    An opening is identified by its entry process (pid + birth), never by the
+    hook's ledger row: at entry time that row is still the previous opening's
+    (or absent), and deduping on it skipped every second reopening.
+    """
+
+    def record_resume(self, seq, ts=100.0):
+        seat = session_resume._seat("claude", SID)
+        st._append_ledger_entry(seat, {"event": "start", "harness": "claude", "sid": SID,
+                                       "source": "resume", "ts": ts, "session_seq": seq, "prompt_seq": seq})
+
+    def opening(self, harness="claude"):
+        """One entry process of a window opening: a real pid with a real birth tick."""
+        child = subprocess.Popen(["bash", "-c", f"exec -a {harness} {sys.executable} -c 'import time; time.sleep(30)'"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(child.kill)
+        return child
+
+    def prior_mark(self, harness, pid):
+        """The previous opening's takeover mark, as `run` left it in the ledger."""
+        seat = session_resume._seat(harness, SID)
+        st._append_ledger_entry(seat, {"event": srr.EVENT, "harness": harness, "sid": SID,
+                                       "ts": 1.0, "launch_process": srr._launch_key(pid)})
+
+    def completed(self):
+        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+    def test_previous_openings_mark_does_not_skip_this_opening(self):
+        # The ledger's newest resume row at entry time is the previous
+        # opening's, and this opening's start row is not recorded yet (the
+        # hook runs seconds later, at the first turn, or never). The previous
+        # mark must not skip this takeover — for every harness.
+        for harness in srr.HARNESSES:
+            self.route(harness + "-prev", harness=harness, owner="running")
+            self.prior_mark(harness, self.opening(harness).pid)
+            current = self.opening(harness)
+            _seat_key, _raw, rows = session_resume._ledger(harness, SID)
+            self.assertFalse([r for r in rows if r.get("event") == "start"], harness)
+            with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
+                results = srr.run(harness, SID, parent_pid=current.pid)
+            self.assertEqual([r["state"] for r in results], ["started"], harness)
+            self.assertEqual(run.call_count, 1, harness)
+
+    def test_two_openings_without_any_start_row_both_take_over(self):
+        # The hook was cancelled twice running: no start row was ever recorded,
+        # yet two different openings each take over (a repeat `start` on the
+        # same route is `start`'s own no-op judgment, not this mark's).
+        self.route("a", owner="running")
+        with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
+            self.assertEqual(len(srr.run("claude", SID, parent_pid=self.opening().pid)), 1)
+            self.assertEqual(len(srr.run("claude", SID, parent_pid=self.opening().pid)), 1)
+        self.assertEqual(run.call_count, 2)
+        _seat_key, _raw, rows = session_resume._ledger("claude", SID)
+        self.assertFalse([r for r in rows if r.get("event") == "start"])
+
+    def test_same_opening_twice_starts_once(self):
+        # The same entry process again (its re-exec) is the same opening.
+        self.route("a", owner="running")
+        current = self.opening()
+        with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
+            self.assertEqual(len(srr.run("claude", SID, parent_pid=current.pid)), 1)
+            self.assertEqual(srr.run("claude", SID, parent_pid=current.pid), [])
+        self.assertEqual(run.call_count, 1)
+
+    def test_no_running_route_marks_nothing(self):
+        self.record_resume(3)
+        self.assertEqual(srr.run("claude", SID), [])
+        _seat_key, _raw, rows = session_resume._ledger("claude", SID)
+        self.assertFalse([r for r in rows if r.get("event") == srr.EVENT])
 
     def test_ledger_mark_is_ignored_by_resume_lookup(self):
         self.route("a", owner="running")
-        st_seat = session_resume._seat("claude", SID)
-        st._append_ledger_entry(st_seat, {"event": "start", "harness": "claude", "sid": SID, "source": "resume",
-                                          "ts": 100.0, "session_seq": 3, "prompt_seq": 0})
-        before = session_resume._resume("claude", SID)
-        self.assertEqual(before["session_seq"], 3)
-        self.request()
-        after = session_resume._resume("claude", SID)
-        self.assertEqual(after["session_seq"], 3)
+        self.record_resume(3)
+        self.assertEqual(session_resume._resume("claude", SID)["session_seq"], 3)
+        with mock.patch.object(srr.subprocess, "run", return_value=self.completed()):
+            srr.run("claude", SID)
+        self.assertEqual(session_resume._resume("claude", SID)["session_seq"], 3)
 
-    def test_failures_are_swallowed(self):
+    def test_sidless_run_resolves_the_proven_native_sid(self):
         self.route("a", owner="running")
-        with mock.patch.object(srr.subprocess, "Popen", side_effect=OSError("no exec")):
-            self.assertFalse(srr.request("claude", SID, resume=self.resume))
+        child = subprocess.Popen(["bash", "-c", f"exec -a claude {sys.executable} -c 'import time; time.sleep(30)'"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(child.kill)
+        with mock.patch.object(srr, "_proven_sid", return_value=SID), \
+             mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
+            results = srr.run("claude", parent_pid=os.getpid())
+        self.assertEqual([r["state"] for r in results], ["started"])
+        self.assertEqual(run.call_count, 1)
+
+    def test_lookup_failure_propagates_to_the_cli_boundary(self):
+        # `main` swallows it (the detached child ends quietly); `run` itself
+        # does not pretend a failed lookup took anything over.
+        self.route("a", owner="running")
         with mock.patch.object(srr, "open_routes", side_effect=RuntimeError("boom")):
-            self.assertFalse(srr.request("claude", SID, resume=self.resume))
-        self.assertFalse(srr.request("nope", SID, resume=self.resume))
-        self.assertFalse(srr.request("claude", "", resume=self.resume))
+            with self.assertRaises(RuntimeError):
+                srr.run("claude", SID)
+            self.assertEqual(srr.main(["run", "--harness", "claude", "--sid", SID]), 0)
+        self.assertEqual(srr.run("nope", SID), [])
+        self.assertEqual(srr.run("claude"), [])
 
 
 class RunTest(_Base):
@@ -276,9 +393,26 @@ class RunTest(_Base):
         notify.assert_called_once()
         key = notify.call_args.kwargs["key"]
         self.assertEqual(key, "route-resume-blocked:rt-a")
+        # The notice text follows the user's declared language (the shared
+        # catalog `session_resume` uses), carrying the route and the reason.
+        translate = st._ui_translator()
+        self.assertEqual(notify.call_args.kwargs["subject"], translate("route-resume.blocked.subject"))
+        self.assertEqual(notify.call_args.kwargs["text"],
+                         translate("route-resume.blocked.text", route_id="rt-a",
+                                   reason="replacement-owner-child-unsettled"))
         with mock.patch.object(srr.subprocess, "run", return_value=blocked), \
              mock.patch("session_notice.notify") as again:
-            srr.run("claude", SID)
+            self.assertEqual(srr.run("claude", SID), [])   # same opening: not started again
+        again.assert_not_called()
+        # A later, different opening (a new entry process) takes over again and
+        # reuses the same notice key, so the session still hears it once.
+        child = subprocess.Popen(["bash", "-c", f"exec -a claude {sys.executable} -c 'import time; time.sleep(30)'"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(child.kill)
+        with mock.patch.object(srr.subprocess, "run", return_value=blocked), \
+             mock.patch("session_notice.notify") as again:
+            srr.run("claude", SID, parent_pid=child.pid)
         self.assertEqual(again.call_args.kwargs["key"], key)
 
     def test_timeout_and_exec_failure_are_recorded_and_the_walk_continues(self):
@@ -300,8 +434,9 @@ class RunTest(_Base):
             self.assertEqual(srr.main(["run", "--harness", "claude", "--sid", SID]), 0)
 
 
-class ReopenHookTest(_Base):
-    """Only the reopening (SessionStart resume) asks for the takeover, for every harness."""
+class OldCallSitesGoneTest(_Base):
+    """The takeover has the one entry caller now: neither the SessionStart hook's
+    tail nor OpenCode's resume report starts a route (or marks one)."""
 
     def setUp(self):
         super().setUp()
@@ -323,39 +458,21 @@ class ReopenHookTest(_Base):
             st.run_hook(harness, "start", SID, source=source, env=env)
         return register
 
-    def test_reopen_requests_takeover_for_each_harness_even_when_nothing_is_notified(self):
+    def test_hook_resume_starts_and_marks_nothing_for_each_harness(self):
         for harness in srr.HARNESSES:
             self.record_start(harness, "resume")
-            with mock.patch.object(srr, "request") as request:
+            self.route("a", harness=harness, owner="running")
+            with mock.patch.object(srr.subprocess, "Popen") as popen, \
+                 mock.patch.object(srr.subprocess, "run") as run:
                 register = self.hook(harness, "resume")
-            request.assert_called_once()
-            self.assertEqual(request.call_args.args, (harness, SID))
-            self.assertEqual(request.call_args.kwargs["resume"]["session_seq"], 1)
             register.assert_called_once()
+            popen.assert_not_called()
+            run.assert_not_called()
+            _seat_key, _raw, rows = session_resume._ledger(harness, SID)
+            self.assertFalse([r for r in rows if r.get("event") == srr.EVENT], harness)
 
-    def test_not_a_resume_requests_nothing(self):
-        self.record_start("claude", "startup")
-        with mock.patch.object(srr, "request") as request:
-            self.hook("claude", "startup")
-            self.hook("claude", "resume")  # no resume start recorded
-        request.assert_not_called()
-
-    def test_worker_requests_nothing(self):
-        self.record_start("claude", "resume")
-        with mock.patch.object(srr, "request") as request:
-            self.hook("claude", "resume", env={"AGENT_DISPATCH_DEPTH": "1"})
-        request.assert_not_called()
-
-    def test_a_failing_takeover_does_not_change_the_notice_flow(self):
-        self.record_start("claude", "resume")
-        with mock.patch.object(srr, "reopened", side_effect=RuntimeError("boom")):
-            register = self.hook("claude", "resume")
-        register.assert_called_once()
-        with mock.patch.object(srr, "request", side_effect=RuntimeError("boom")):
-            self.assertFalse(srr.reopened("claude", SID))
-
-    def test_opencode_resume_report_requests_takeover(self):
-        # OpenCode's start hook names no source: its reopening is the selected TUI's resume report.
+    def test_opencode_resume_report_starts_and_marks_nothing(self):
+        self.route("a", harness="opencode", owner="running")
         child = subprocess.Popen(["bash", "-c", f"exec -a opencode {sys.executable} -c 'import time; time.sleep(30)' -s {SID}"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(child.wait, 5)
@@ -367,20 +484,26 @@ class ReopenHookTest(_Base):
         from fleet.collectors import opencode
         with mock.patch("os.getppid", return_value=child.pid), \
              mock.patch.object(opencode, "session_of_process", return_value=(SID, "opencode-tui-selection")), \
-             mock.patch.object(srr, "reopened") as reopened, \
+             mock.patch.object(srr.subprocess, "Popen") as popen, \
+             mock.patch.object(srr.subprocess, "run") as run, \
              mock.patch("session_resume.register", return_value=None) as register:
             session_resume.record_opencode_resume({"harness": "opencode", "pid": child.pid, "start": start, "sid": SID})
-        reopened.assert_called_once_with("opencode", SID)
         register.assert_called_once()
+        popen.assert_not_called()
+        run.assert_not_called()
+        _seat_key, _raw, rows = session_resume._ledger("opencode", SID)
+        self.assertFalse([r for r in rows if r.get("event") == srr.EVENT])
 
-    def test_register_alone_requests_nothing(self):
+    def test_register_alone_starts_nothing(self):
         # `register` is also the steward's periodic pass: it never starts a route.
         self.record_start("claude", "resume")
         self.route("a", owner="running")
-        with mock.patch.object(srr, "request") as request, \
+        with mock.patch.object(srr.subprocess, "Popen") as popen, \
+             mock.patch.object(srr.subprocess, "run") as run, \
              mock.patch("session_resume.observation", return_value="completed"):
             self.assertIsNone(session_resume.register("claude", SID, source="resume"))
-        request.assert_not_called()
+        popen.assert_not_called()
+        run.assert_not_called()
 
     def test_steward_pass_starts_no_route(self):
         """The review probe's shape: a live session whose last start was a resume, one route
@@ -405,6 +528,54 @@ class ReopenHookTest(_Base):
         run.assert_not_called()
         _seat_key, _raw, rows = session_resume._ledger("claude", SID)
         self.assertFalse([r for r in rows if r.get("event") == srr.EVENT])
+
+
+class EntrySpawnTest(_Base):
+    """The session-shell entry detaches the takeover before exec and never waits."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "shell_entry_route_resume", ROOT / "utilities/session-shell/entry.py")
+        cls.entry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.entry)
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.environ.pop, self.entry.ROUTE_RESUME_SPAWNED, None)
+
+    def test_spawn_failure_is_swallowed_and_opens_normally(self):
+        with mock.patch.object(srr, "spawn_from_entry", side_effect=RuntimeError("boom")):
+            self.entry._spawn_route_resume("claude", ["--resume", SID])
+        self.assertNotIn(self.entry.ROUTE_RESUME_SPAWNED, os.environ)
+
+    def test_spawned_marker_blocks_the_reexec_second_spawn(self):
+        with mock.patch.object(srr, "spawn_from_entry", return_value=True) as spawn:
+            self.entry._spawn_route_resume("claude", ["--resume", SID])
+            self.entry._spawn_route_resume("claude", ["--resume", SID])
+        spawn.assert_called_once()
+        self.assertEqual(os.environ[self.entry.ROUTE_RESUME_SPAWNED], "1")
+
+    def test_entry_execs_the_native_cli_without_the_marker(self):
+        seen = {}
+
+        def fake_execvpe(executable, command, env):
+            seen["env"] = dict(env)
+            raise SystemExit(7)
+
+        for failure in (False, True):
+            seen.clear()
+            os.environ.pop(self.entry.ROUTE_RESUME_SPAWNED, None)
+            spawn = mock.Mock(side_effect=RuntimeError("boom") if failure else True)
+            with mock.patch.object(srr, "spawn_from_entry", spawn), \
+                 mock.patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: False)), \
+                 mock.patch.object(self.entry.os, "execvpe", fake_execvpe):
+                with self.assertRaises(SystemExit) as raised:
+                    self.entry.main(["claude", "/bin/true", "--resume", SID])
+            self.assertEqual(raised.exception.code, 7)
+            self.assertNotIn(self.entry.ROUTE_RESUME_SPAWNED, seen["env"])
+            self.assertNotIn(self.entry.ROUTE_RESUME_SPAWNED, os.environ)
 
 
 if __name__ == "__main__":

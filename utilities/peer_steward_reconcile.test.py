@@ -710,7 +710,7 @@ class ReconcileDutyTest(IsolatedCase):
     def test_manual_call_is_unchanged_and_bounded_call_stops_at_the_limit(self):
         self._open_records(5)
         unlimited = join.reconcile_pending_delivery(self.jobs)
-        self.assertEqual(set(unlimited), {"materialized", "expired", "skipped",
+        self.assertEqual(set(unlimited), {"expired", "skipped",
                                           "pruned_records", "pruned_locks", "prune_skipped"})
         full = join.reconcile_pending_delivery(self.jobs, max_rows=500,
                                                time_budget_s=30)

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -3820,6 +3821,178 @@ class SameModelReviewNoteTest(unittest.TestCase):
         ]
         self.assertEqual(self._notes(rows), [("rev-block", "opus", "same-model"),
                                              ("rev-pass", "opus", "same-model-unchecked")])
+
+
+class CarrierRecordApprovalTest(unittest.TestCase):
+    """A waiting carrier may create the completion record only once the result is approved.
+
+    The carriers of all three harnesses call `ensure_completion_record`, which reaches the
+    same `materialize_after_terminal_close` the close used. This pins, on a real route, commit
+    and producer fixture (settlement and admission are the real functions, only the process
+    fact and the stored evidence differ), that an unapproved owner result never becomes a
+    completion record, a claim or a body, however often the carrier asks; and that the
+    approved one becomes exactly one record.
+    """
+
+    NATIVE = OwnerTerminalPlacementReplayTest.NATIVE
+    KINDS = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
+             ("opencode", "opencode-turn"))
+
+    def _owner(self, harness, kind):
+        import dispatch_completion_join as join
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, path, jobs, owner, cycle, review, request = fixture._prepare_fixture(
+            harness, "autopilot-spec")
+        report = fixture.write_output(cycle, rel="owner-report.md", data=b"verified transaction report\n")
+        text = f"artifact: {report}\nverdict: PASS\nblocker: none"
+        log = jobs.parent / "owner.jsonl"
+        log.write_text("\n".join(json.dumps(r) for r in self.NATIVE[harness](text)) + "\n")
+        jobs.write_text(jobs.read_text().replace(
+            "worker_type=owner",
+            f"attempt_schema_version=2,worker_type=owner,log_file={log},workflow_completion=runtime-v1"))
+        lines = jobs.read_text().splitlines()
+        for index, line in enumerate(lines):
+            fields = line.split("\t")
+            meta = T.dispatch_contract.parse_registry_metadata(fields[5])
+            if meta.get("attempt_id") != owner:
+                continue
+            meta.update(execution_surface="registered-headless", transport="headless",
+                        fallback_hop="same-harness-headless", failure_class="pass",
+                        note="completed-supervisor", launch_outcome="reaped-before-publish",
+                        parent_sid="fixture-parent", parent_completion_delivery=kind)
+            fields[5] = ",".join(f"{k}={v}" for k, v in meta.items())
+            lines[index] = "\t".join(fields)
+        jobs.write_text("\n".join(lines) + "\n")
+        self.assertTrue(T.dispatch_contract.close_attempt_row(jobs, owner, "completed-supervisor"))
+        row = join.exact_attempt_row(jobs, owner)
+        self.assertEqual(row.metadata["delivery_intent"], "1")
+        return fixture, route, jobs, owner, row.metadata
+
+    def _completion_records(self, jobs, meta):
+        """Completion records (not supervision notices) for the owner's delivery id."""
+        import dispatch_pending_delivery as pending
+        root = jobs.resolve().parent
+        record = pending.read(root, meta["parent_sid"], meta["delivery_id"])
+        return [] if record is None else [record]
+
+    def _supervision_notices(self, jobs):
+        found = []
+        for path in (jobs.resolve().parent / "pending-delivery").glob("*/*.json"):
+            record = json.loads(path.read_text())
+            if (record.get("receipt") or {}).get("kind") == "supervision":
+                found.append(path.name)
+        return sorted(found)
+
+    def _ask(self, jobs, owner, memo, times, start=0.0, step=400.0):
+        import dispatch_completion_join as join
+        outcome = None
+        for turn in range(times):
+            outcome = join.ensure_completion_record(
+                jobs, owner, memo, interval=5.0, now=start + turn * step)
+        return outcome
+
+    def test_unapproved_results_never_become_a_record_then_approval_makes_exactly_one(self):
+        from dispatch_contract_process import ProcessQuiescence
+        import dispatch_completion_join as join
+        route_module = owner_route_binding.ROUTE
+        live = ProcessQuiescence("live", "attempt-process-group-live")
+        for harness, kind in self.KINDS:
+            with self.subTest(parent=kind, held="live-process-group"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                memo = {}
+                with mock.patch.object(T.dispatch_contract, "attempt_process_quiescence",
+                                       return_value=live):
+                    outcome = self._ask(jobs, owner, memo, 6)
+                self.assertIsNone(outcome.path)
+                self.assertTrue(outcome.wait)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+                self.assertEqual(
+                    sorted((jobs.resolve().parent / "pending-delivery").glob("*/*.claim*")), [])
+                # The process drains: the same row, asked again, yields exactly one record.
+                outcome = self._ask(jobs, owner, memo, 1, start=10_000.0)
+                self.assertIsNotNone(outcome.path, outcome)
+                self.assertEqual(len(self._completion_records(jobs, meta)), 1)
+                record = self._completion_records(jobs, meta)[0]
+                self.assertEqual(record["recipient_kind"], kind)
+                self.assertEqual(record["state"], "pending")
+                self.assertIsNone(record["claim_owner"])
+                again = self._ask(jobs, owner, memo, 3, start=20_000.0)
+                self.assertEqual(again.reason, "record-present")
+                self.assertEqual(len(self._completion_records(jobs, meta)), 1)
+            with self.subTest(parent=kind, held="marker-absent"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                completion = route_module.completion_dir(route["route_id"], jobs=jobs)
+                markers = sorted(completion.glob("*.json"))
+                self.assertTrue(markers)
+                for marker in markers:
+                    marker.unlink()
+                outcome = self._ask(jobs, owner, {}, 4)
+                self.assertIsNone(outcome.path)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+            with self.subTest(parent=kind, held="other-attempt-bound"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                completion = route_module.completion_dir(route["route_id"], jobs=jobs)
+                for marker in sorted(completion.glob("*.json")):
+                    body = json.loads(marker.read_text())
+                    body["attempt_id"] = "att-some-other-attempt"
+                    marker.write_text(json.dumps(body))
+                outcome = self._ask(jobs, owner, {}, 4)
+                self.assertIsNone(outcome.path)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+            with self.subTest(parent=kind, held="evidence-unreadable"):
+                fixture, route, jobs, owner, meta = self._owner(harness, kind)
+                with mock.patch.object(T, "_commit_state_path", side_effect=OSError("unreadable")):
+                    outcome = self._ask(jobs, owner, {}, 4)
+                self.assertIsNone(outcome.path)
+                self.assertEqual(self._completion_records(jobs, meta), [])
+
+    def test_repeated_asks_on_a_pending_owner_add_no_duplicate_side_effects(self):
+        from dispatch_contract_process import ProcessQuiescence
+        import dispatch_completion_join as join
+        live = ProcessQuiescence("live", "attempt-process-group-live")
+        fixture, route, jobs, owner, meta = self._owner("claude", "claude-parent-runtime")
+        root = jobs.resolve().parent
+        with mock.patch.object(T.dispatch_contract, "attempt_process_quiescence", return_value=live):
+            self._ask(jobs, owner, {}, 1)
+            notices = self._supervision_notices(jobs)
+            duties = sorted(path.name for path in (root / "peer-obligations").glob("**/*.json")) \
+                if (root / "peer-obligations").is_dir() else []
+            started = time.monotonic()
+            for turn in range(20):
+                join.materialize_after_terminal_close(jobs, owner)
+            per_call = (time.monotonic() - started) / 20
+            self.assertEqual(self._supervision_notices(jobs), notices)
+            after = sorted(path.name for path in (root / "peer-obligations").glob("**/*.json")) \
+                if (root / "peer-obligations").is_dir() else []
+            self.assertEqual(after, duties)
+        self.assertEqual(self._completion_records(jobs, meta), [])
+        print(f"carrier-record-approval: notices={len(notices)} duties={len(duties)} "
+              f"seconds-per-pending-call={per_call:.3f}")
+
+    def test_backoff_calls_the_creator_on_first_absence_on_change_and_after_the_wait(self):
+        from dispatch_contract_process import ProcessQuiescence
+        import dispatch_completion_join as join
+        live = ProcessQuiescence("live", "attempt-process-group-live")
+        fixture, route, jobs, owner, meta = self._owner("claude", "claude-parent-runtime")
+        calls = []
+        real = join.materialize_after_terminal_close
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        memo = {}
+        with mock.patch.object(T.dispatch_contract, "attempt_process_quiescence", return_value=live), \
+             mock.patch.object(join, "materialize_after_terminal_close", side_effect=counted):
+            # A first absence; asks inside the 5 s wait; then waits of 10 s, 20 s, 40 s, 80 s (capped at 300 s).
+            seen = []
+            for now in (0.0, 1.0, 4.0, 5.0, 6.0, 14.0, 15.0, 100.0, 400.0, 1000.0):
+                join.ensure_completion_record(jobs, owner, memo, interval=5.0, now=now)
+                seen.append(len(calls))
+        self.assertEqual(seen, [1, 1, 1, 2, 2, 2, 3, 4, 5, 6])
+        self.assertLessEqual(memo["backoff"], join.RECORD_WAIT_BACKOFF_CAP_SECONDS)
 
 
 if __name__ == "__main__":

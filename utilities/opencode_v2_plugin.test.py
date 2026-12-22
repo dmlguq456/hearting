@@ -587,6 +587,19 @@ try {
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_the_carrier_tick_never_asks_the_helper_to_create_a_record(self):
+        # Record creation belongs to the retained runner duty, not to the
+        # plugin's per-session timer: the tick keeps its original shape, so a
+        # process still running the previous plugin version (which sends
+        # exactly this) and a restarted one behave alike, and neither pays a
+        # registry scan per tick.
+        source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
+        self.assertIn('command("recipients", sid)', source)
+        self.assertNotIn("createState", source)
+        self.assertNotIn("CARRIER_CREATE_BACKOFF", source)
+        self.assertNotIn('command("owed-sessions"', source)
+        self.assertNotIn("completionCandidates", source)
+
     def test_a_quiet_supervisor_notice_opens_no_idle_turn_and_rides_the_next_natural_turn(self):
         # `dispatch_session_sweep deliver` marks a quiet notice to a supervising session
         # `waits` (session_notice.waits_for_next_delivery). The carrier keeps it deferred,

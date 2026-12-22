@@ -147,17 +147,23 @@ rather than a signal from the installer, so no install path has to find live
 windows; where the link's directory cannot be watched, only the idle check
 remains.
 A session reopened under the same native session ID (Claude `--resume`, Codex
-`resume`, OpenCode `-s`) takes back the routes it left running. The reopening itself
-(the SessionStart hook with source `resume`, or OpenCode's selected-TUI resume report;
-never the steward's periodic resume pass) starts, once per resume, a detached
-`utilities/session_route_resume.py` that runs `capability-route.py start --route`
-for every route this session's route-chain ledger names whose file exists, has no
-outcome, and has work this session launched still open in the dispatch registry:
-the latest owner attempt is `open`/`running` (a route without an owner: any of its
-attempts). Oldest first, this is the start a person used to run by hand, so a live
-owner is reused, a dead one is replaced, and the existing gates still refuse. A
-route that was only composed, or whose owner ended (`done`, `killed`, `cancelled`),
-waits for a person's own `start`. Each result is kept under the
+`resume`, OpenCode `-s`; a sidless `--continue`/`--last` resolves its ID from the
+native process the entry launched) takes back the routes it left running. The
+one caller is this shell's entry (`utilities/session-shell/entry.py`): every
+harness's window passes through it when the window opens, and a reopening
+command there detaches `utilities/session_route_resume.py run` without waiting
+for it — never the SessionStart hook's tail (its 5-second limit cancelled the
+takeover whenever many windows reopened together, and Codex's hook runs only at
+the first turn), the steward's periodic resume pass, or a harness-specific
+resume report. The detached `run` does the lookup and the once-per-resume mark
+itself, then runs `capability-route.py start --route` for every route this
+session's route-chain ledger names whose file exists, has no outcome, and has
+work this session launched still open in the dispatch registry: the latest
+owner attempt is `open`/`running` (a route without an owner: any of its
+attempts). Oldest first, this is the start a person used to run by hand, so a
+live owner is reused, a dead one is replaced, and the existing gates still
+refuse. A route that was only composed, or whose owner ended (`done`, `killed`,
+`cancelled`), waits for a person's own `start`. Each result is kept under the
 session state's `route-resume/`. Only the last started route's receipt reaches
 the next prompt; the others show in the panel and Fleet. Resume aliases are a
 display join and are not read. An automatic display switch keeps the native
