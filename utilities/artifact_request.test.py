@@ -130,6 +130,39 @@ class RequestFolderTest(S.SourceRepoStartBase):
         dirs = artifact_reader.cycle_bucket_dirs(self.root, "plans")
         self.assertTrue({first["cycle_id"], second["cycle_id"]}.issubset({r[1]["cycle_id"] for r in dirs}))
 
+    def test_the_walk_that_skips_folders_without_executions_keeps_every_member(self):
+        import artifact_entrance
+        import artifact_locator
+        import artifact_request
+        leg, _, _ = self.selected([S.CODE_STAGED, S.CODE_STAGED])
+        frame = self.cycle(self.route)
+        frame_dir = P.cycle_dir(self.root, frame["campaign_id"], frame["cycle_id"])
+        member = P.cycle_dir(self.root, self.cycle(leg)["campaign_id"], self.cycle(leg)["cycle_id"])
+
+        def walked(**kwargs):
+            return list(artifact_locator.iter_cycle_dirs(frame_dir.parent, **kwargs))
+
+        self.assertIn((member, "request-execution"), walked())
+        self.assertEqual(walked(skip_without_executions=True), walked())
+        short = artifact_entrance.scan(self.root)
+        with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
+            self.assertEqual(artifact_entrance.scan(self.root), short)
+
+        self.assertFalse(artifact_request.has_execution_folder(member))
+        self.assertTrue(artifact_request.has_execution_folder(frame_dir))
+        # A link or a file on the way is still judged, and refused, by `members`.
+        internal = frame_dir / "_internal"
+        aside = frame_dir / "aside"
+        internal.rename(aside)
+        self.assertFalse(artifact_request.has_execution_folder(frame_dir))
+        for put in (lambda: internal.symlink_to(aside / "nothing"), lambda: internal.write_text("")):
+            put()
+            self.assertTrue(artifact_request.has_execution_folder(frame_dir))
+            for kwargs in ({}, {"skip_without_executions": True}):
+                with self.assertRaisesRegex(artifact_locator.LocatorError, "request-members-unreadable"):
+                    walked(**kwargs)
+            internal.unlink()
+
     def test_same_name_and_plain_parent_do_not_grant_request_membership(self):
         leg, path, _ = self.selected([S.CODE_STAGED])
         frame = self.cycle(self.route)
