@@ -1198,19 +1198,16 @@ def _truncate_utf8(text, limit):
     return ""
 
 
-_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"  # unsealed guidance only
-# The command inside a sealed card is part of the row every installed release re-checks, and a
-# release reading a form it does not know quarantines the waiting card. Readers take both forms;
-# the writer keeps the old one until the releases that only know it are gone.
-_HANDOFF_ACCEPT_SEALED = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept'
-_HANDOFF_ACCEPT_READ = (_HANDOFF_ACCEPT_SEALED, _HANDOFF_ACCEPT)
+_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"
+# The command inside a sealed card is part of the row every release re-checks, and a card sealed
+# with the earlier long form may still be waiting. Readers take both; new cards seal the one above.
+_HANDOFF_ACCEPT_READ = (_HANDOFF_ACCEPT, 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept')
 _HANDOFF_INTRO = "\n\nRead the complete card and referenced documents, then accept with:\n"
 
 
 def handoff_accept_command(ref):
     """The command as a new card seals it."""
-    return _HANDOFF_ACCEPT_SEALED + " " + ref
-
+    return _HANDOFF_ACCEPT + " " + ref
 
 
 def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, command="", prepared_trailer=None):
@@ -5696,6 +5693,10 @@ _OPENCODE_TRANSPORT_RECEIPTS = frozenset({"opencode-prompt-inflight", "context-a
                                           "context-api-accepted"})
 
 
+# What a session-shell window leaves on a row it types into its session (in flight, then submitted).
+_WINDOW_TYPED_RECEIPTS = frozenset({"session-shell-inflight", "claude-pty-prompt-submitted"})
+
+
 def _opencode_transport_owns_receipt(row, recipient):
     """Is ``row`` the OpenCode plugin's own send into ``recipient``'s session?
 
@@ -6361,6 +6362,16 @@ def _v2_pending_window(rows, receipt_after, pending_after):
     return window
 
 
+def _with_window_text(row):
+    """A listed row that this session's shell window typed, with the text it typed (``window_text``).
+
+    The window types the visible form, not the sealed ``text``, so the plugin finds the row in the
+    conversation by this. Never persisted."""
+    if row.get("state") not in ("queued", "unverified") or row.get("receipt") not in _WINDOW_TYPED_RECEIPTS:
+        return row
+    return dict(row, window_text=pasted_text(row))
+
+
 def cmd_pending(args):
     recipient = {"harness": args.to_harness, "session_id": args.to_session_id}
     if _valid_transfer_endpoint(recipient):
@@ -6421,7 +6432,7 @@ def cmd_pending(args):
         cursors = getattr(args, "v2_window", None)
         if recipient["harness"] == "opencode" and cursors is not None:
             rows = _v2_pending_window(rows, *cursors)
-        print(json.dumps(rows[:5], ensure_ascii=False))
+        print(json.dumps([_with_window_text(row) for row in rows[:5]], ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):

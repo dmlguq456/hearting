@@ -48,8 +48,12 @@ Each clause is one contract line plus the signal that it was violated.
   going past that requires an explicit request for depth ("why", "in detail",
   "explain") or a genuinely multi-part question. A material-work close follows
   the shorter contract in `core/WORKFLOW.md §0.5`; detailed evidence stays in its
-  record. Reading effort is a cost the response owns; it is never pushed onto
-  the user to prove thoroughness. *Violation signal:* a simple question answered
+  record. When a deliverable goes to the person for confirmation, hand over a few
+  key lines and a figure, and keep the long body in the record. That is the length
+  of the handover summary, not a reason to cut a deliverable the person asked to
+  have in detail or the rationale and detail they supplied. Reading effort is a
+  cost the response owns; it is never pushed onto the user to prove thoroughness.
+  *Violation signal:* a simple question answered
   with stacked sections, or a reply the user must re-read to locate the answer.
 - **Plain address** — write for a tired reader. Prefer the ordinary word when it
   is as exact as the harness term, expand a term the first time it carries

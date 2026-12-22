@@ -1224,19 +1224,19 @@ class PtyRun:
             tree = explorer["tree_scroll"]
             compute_hits = [hit for hit in explorer["hits"] if hit[3] == ["root", "COMPUTE"]]
             tree_hits = [hit for hit in explorer["hits"] if hit[3][:1] in (["scope"], ["route"])]
-            tabs = [hit for hit in explorer["hits"] if hit[3] == ["tab", "COMPUTE"]]
+            tabs = [hit[3][1] for hit in explorer["hits"] if hit[0] == footer - 1 and hit[1] < 26]
             block_rows = 2 + explorer["compute_host_rows"]
             self.check("whole RESOURCES block is painted and bottom anchored",
                        explorer["frame_size"] == [rows, cols]
-                       and len(compute_hits) == block_rows and compute_hits[0][0] == footer - block_rows
-                       and compute_hits[-1][0] == footer - 1
+                       and len(compute_hits) == block_rows and compute_hits[0][0] == footer - 1 - block_rows
+                       and compute_hits[-1][0] == footer - 2
                        and len(explorer["compute_lines"]) == block_rows
                        and "RESOURCES" in explorer["compute_lines"][0]
                        and all(hit[0] < footer for hit in compute_hits),
                        {"size": [rows, cols], "compute_hits": compute_hits,
                         "compute_lines": explorer["compute_lines"], "footer": footer})
-            self.check("RESOURCES menu remains a separate visible tab",
-                       len(tabs) == 1 and tabs[0][0] < tree[1], tabs)
+            self.check("MODELS, MEMORY and SYSTEM stand under the RESOURCES block",
+                       tabs == ["MODELS", "MEMORY", "SYSTEM"], tabs)
             self.check("painted tree hits stay inside the tree viewport",
                        all(tree[1] <= hit[0] < tree[3] for hit in tree_hits),
                        {"tree": tree, "hits": tree_hits})

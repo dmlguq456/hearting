@@ -50,7 +50,10 @@ class NavState:
         return cls(**values)
 
 
-VIEWS = ("OVERVIEW", "PEERS", "ROUTES", "QUESTIONS", "HISTORY", "COMPUTE", "MEMORY", "MODELS", "SYSTEM")
+MENU_VIEWS = ("OVERVIEW", "PEERS", "ROUTES", "QUESTIONS", "HISTORY")     # the VIEWS list: what the fleet is made of
+UTILITY_VIEWS = ("MODELS", "MEMORY", "SYSTEM")                           # the one row at the foot of the left column
+# The Tab order, as the left column reads from top to bottom (COMPUTE is its RESOURCES box).
+VIEWS = MENU_VIEWS + ("COMPUTE",) + UTILITY_VIEWS
 
 
 _MODEL_FIND_FOLDS = ("ui:mfind", "ui:mfocus", "ui:mcursor")
