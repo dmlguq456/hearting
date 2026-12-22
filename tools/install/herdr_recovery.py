@@ -373,13 +373,23 @@ def _ref_entry(wid, tab_index, pane_key, session, dropped, strict, path):
     return entry
 
 
-def normalize_state(raw, *, strict=False):
+def _public_pane_id(workspace_id, number) -> str:
+    """The pane id Herdr shows for a pane number of its saved state (``encode_public_number``)."""
+    digits, text = "123456789ABCDEFGHJKMNPQRSTVWXYZ0", ""
+    while isinstance(number, int) and number > 0:
+        number, digit = divmod(number - 1, len(digits))
+        text = digits[digit] + text
+    return f"{workspace_id}:p{text}" if text else ""
+
+
+def normalize_state(raw, *, strict=False, left=None):
     """Allowlist ``session.json`` into ``(state, mapping, dropped)``.
 
     ``state`` holds the layout only; native references live in ``mapping``. A lenient pass (raw
     Herdr file) drops unknown fields and lists their paths; a strict pass (a record or manifest we
     wrote ourselves) refuses them. Pane references that appear twice lose their ID in the mapping,
-    so a later reader never sees one ID claimed by two panes."""
+    so a later reader never sees one ID claimed by two panes. ``left`` names the panes that moved on
+    from the ID they still hold (`_left_codex_panes`); theirs is taken back before that count."""
     dropped: list[str] = []
     if not isinstance(raw, dict):
         raise RecoveryError("inconsistent-state", "state is not an object")
@@ -427,6 +437,8 @@ def normalize_state(raw, *, strict=False):
                 "repo_root": _cwd(space.get("repo_root"), wp + ".worktree_space.repo_root"),
                 "checkout_path": _cwd(space.get("checkout_path"), wp + ".worktree_space.checkout_path"),
                 "is_linked_worktree": space["is_linked_worktree"]}
+        numbers = ws.get("public_pane_numbers") if left else None
+        numbers = numbers if isinstance(numbers, dict) else {}
         for ti, tab in enumerate(tabs):
             tp = f"{wp}.tabs[{ti}]"
             if not isinstance(tab, dict):
@@ -457,6 +469,9 @@ def normalize_state(raw, *, strict=False):
                     if not isinstance(session, dict):
                         raise RecoveryError("inconsistent-state", f"{tp}.panes.{key}.agent_session")
                     mapping.append(_ref_entry(wid, ti, key, session, dropped, strict, f"{tp}.panes.{key}.agent_session"))
+                    held = mapping[-1]["native_id"]
+                    if left and held is not None and left.get(_public_pane_id(wid, numbers.get(key))) == held:
+                        mapping[-1].update(native_id=None, status="mapping-invalid", reason="conversation-changed")
             out_ws["tabs"].append({"custom_name": _scrub_name(tab.get("custom_name"), dropped, tp + ".custom_name"),
                                    "layout": layout, "panes": out_panes, "zoomed": tab["zoomed"],
                                    "focused": focused, "root_pane": root})
@@ -484,6 +499,40 @@ def normalize_state(raw, *, strict=False):
         state["collapsed_space_keys"] = list(keys)
     _mark_duplicates(mapping)
     return state, mapping, dropped
+
+
+def _left_codex_panes(source: dict, session, env) -> dict[str, str]:
+    """Panes of this Herdr whose reopened Codex window moved on before its first turn: ``{pane: ID it left}``.
+
+    Herdr is told that ID when the window opens and hears of a /new, /fork or /resume at the next turn at
+    the earliest. The window itself is asked, and only its own pane loses the ID: another window may hold it."""
+    try:
+        _utilities_path()
+        import session_shell
+        left = session_shell.codex_windows_left()
+    except Exception:  # noqa: BLE001 - without the shell's reader no window was registered early
+        return {}
+    live = _live_source(source, session, env) if left else None
+    if live is None:
+        return {}
+    socket_path = os.path.realpath(live["socket_path"] or Path(live["session_dir"]) / "herdr.sock")
+    return {row["pane"]: row["sid"] for row in left
+            if row["pane"] and row["socket_path"] and os.path.realpath(row["socket_path"]) == socket_path}
+
+
+def _utilities_path() -> None:
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+
+
+def _live_source(source: dict, session, env) -> dict | None:
+    """This host's live Herdr when ``source`` is its saved state, else None."""
+    if not source["method"].startswith("explicit"):
+        return source
+    live = resolve_source(session, env={k: v for k, v in env.items() if k != "HEARTING_RECOVERY_SOURCE_ROOT"})
+    same = os.path.realpath(source["session_dir"]) == os.path.realpath(live["session_dir"])
+    return live if same else None
 
 
 def _mark_duplicates(mapping: list[dict]) -> None:
@@ -1415,7 +1464,8 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         cs = _cadence_load(ns)
         raw, st = read_stable(src_json, STATE_MAX_BYTES)
         try:
-            state, mapping_now, _ = normalize_state(json.loads(raw))
+            left = _left_codex_panes(source, session, env)
+            state, mapping_now, _ = normalize_state(json.loads(raw), left=left)
         except ValueError as exc:
             raise RecoveryError("inconsistent-state", "saved state is not JSON") from exc
         digest = portable_digest(state, mapping_now)
@@ -1442,7 +1492,7 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         os.mkdir(stage, 0o700)
         try:
             doc, _ = _build_generation(stage, ns, src_json, source, identity, endpoint, env, when,
-                                       layout_only, previous)
+                                       layout_only, previous, left)
             gen = doc["generation"]
             # Digests were counted while writing; what is left to check is that every file has its whole size.
             verified, manifest_digest = verify_bundle(stage, full=False)
@@ -1550,7 +1600,7 @@ def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, 
     return result
 
 
-def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when, layout_only, previous):
+def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when, layout_only, previous, left):
     raw = None
     held = {(e["runtime"], e["native_id"]): (ns / previous[0] / e["payload"]["member"], e["payload"])
             for e in previous[1]["mapping"] if e.get("payload")} if previous else {}
@@ -1560,7 +1610,7 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
             parsed = json.loads(raw)
         except ValueError as exc:
             raise RecoveryError("inconsistent-state", "saved state is not JSON") from exc
-        state, mapping, dropped = normalize_state(parsed)
+        state, mapping, dropped = normalize_state(parsed, left=left)
         os.mkdir(stage / "herdr", 0o700)
         os.mkdir(stage / "conversations", 0o700)
         _write_private(stage / "herdr" / "session.json", raw)
@@ -2264,15 +2314,11 @@ def _layout_only_agents(args, env) -> dict | None:
 
     The server that owns the saved state answers for itself. None when it did not answer, when every
     agent pane has its id, or when the source is not this host's live Herdr."""
-    source = live = resolve_source(args.session, getattr(args, "source_root", None),
-                                   getattr(args, "session_json", None), env)
-    if source["method"].startswith("explicit"):
-        live = resolve_source(args.session, env={k: v for k, v in env.items() if k != "HEARTING_RECOVERY_SOURCE_ROOT"})
-        if os.path.realpath(source["session_dir"]) != os.path.realpath(live["session_dir"]):
-            return None
-    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
-    if utilities not in sys.path:
-        sys.path.insert(0, utilities)
+    live = _live_source(resolve_source(args.session, getattr(args, "source_root", None),
+                                       getattr(args, "session_json", None), env), args.session, env)
+    if live is None:
+        return None
+    _utilities_path()
     import herdr_observation
     sock = live["socket_path"] or str(Path(live["session_dir"]) / "herdr.sock")
     server = herdr_observation.server_version(sock, timeout=2)

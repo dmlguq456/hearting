@@ -94,5 +94,27 @@ class StartSeatTest(AnswerReachesIdleShellTest):
         self.assertEqual(row["handoff"]["successor"]["session_id"], SID)
 
 
+    def test_a_retire_exits_a_codex_window_nobody_has_typed_into(self):
+        # 12-23: the host read the composer of a seat with no session only for a courier, so a
+        # reopened Codex before its first turn refused the exit key as not idle.
+        # OpenCode's home screen refuses it as before.
+        for harness, typed in (("codex", False), ("codex", True), ("opencode", False)):
+            with self.subTest(harness=harness, typed=typed):
+                rig = ShellRig(self, ENTRY, "unspoken-%s-%d" % (harness, typed), harness, env={
+                    "ARI_NATIVE_UNSELECTED": "1", "ARI_CODEX_AGENTS": "1"}).start(selected=False)
+                seat = rig.binding
+                rig.wait(lambda: session_shell.control(seat, "status", courier=True).get("empty"),
+                         "the startup composer never read empty")
+                if typed:
+                    rig.type("a draft")
+                    rig.wait_for(b"a draft", "the draft never painted")
+                answer = session_shell.control(seat, "retire-keys", ref="retire:unspoken",
+                    epoch=session_shell.control(seat, "status")["epoch"],
+                    keys=[{"op": "send-text", "value": "\x1b[5~"}])
+                self.assertEqual((answer.get("ok"), answer.get("reason")),
+                                 (True, None) if (harness, typed) == ("codex", False) else (False, "not-idle-empty"))
+                rig.stop()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

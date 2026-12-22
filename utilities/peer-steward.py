@@ -2561,8 +2561,18 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         return None, False
     observed = False
     try:
+        import session_shell
         binding, reason = _pane_shell_binding_result(pane, harness, info=info,
             **({"allow_unselected": True} if allow_unselected else {}))
+        reopened = ""
+        if binding is None and not reason and harness == "codex":
+            # A reopened Codex before its first turn: the seat names no thread, Codex does.
+            binding, reason = _pane_shell_binding_result(pane, harness, info=info, allow_unselected=True)
+            reopened = session_shell.codex_reopened_thread(binding) if binding else ""
+            if reopened and not session_shell.codex_reopened_shown(binding, reopened):
+                reopened = ""
+            if not reopened:
+                binding = None
         if binding is None:
             return None, bool(reason)
         observed = True
@@ -2586,7 +2596,6 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         unselected = binding["sid"] == _UNSELECTED_SEAT
         # Protection, not re-proof: a shared Codex daemon can retain several roots,
         # so input goes only to the thread the TUI currently selects.
-        import session_shell
         if harness == "codex" and not unselected and not session_shell._codex_current_root(
                 pid, binding["native_start"], binding["sid"]):
             return None, True
@@ -2597,7 +2606,7 @@ def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
         keys = ("harness", "sid", "incarnation", "socket", "host_pid", "host_start",
                 "native_pid", "native_start", "broker_pid", "broker_start")
         return {"pid": pid, **identity, "shell_pid": info["shell_pid"],
-                "shell_start": shell_start, "session_id": binding["sid"],
+                "shell_start": shell_start, "session_id": reopened or binding["sid"],
                 "attachment": {key: binding[key] for key in keys if key in binding}}, True
     except ImportError:
         return None, observed  # Optional reader absence keeps independent bare proof available.
@@ -2639,8 +2648,9 @@ _UNSELECTED_SEAT = "-"
 
 
 def _unselected_seat(ident, booked):
-    """Whether a retire booked an unselected seat: no session in Herdr's view (``ident``),
-    in the booked foreground, nor in the booked attachment. The one place this is decided.
+    """Whether a retire booked an unselected seat: no session in the booked attachment, and
+    Herdr's view (``ident``) and the booked foreground agree: none, or the thread a Codex
+    window was reopened with. The one place this is decided.
 
     Such a seat has had no turn: every turn starts with the native start hook, which
     selects the seat and so changes the booked attachment (the host at once, its record
@@ -2648,8 +2658,8 @@ def _unselected_seat(ident, booked):
     form checks that follow still decide. ``booked`` is the duty's booked foreground."""
     booked = booked if isinstance(booked, dict) else {}
     attachment = booked.get("attachment") if isinstance(booked.get("attachment"), dict) else {}
-    return (isinstance(ident, dict) and ident.get("session_id") == _UNSELECTED_SEAT
-            and booked.get("session_id") == _UNSELECTED_SEAT
+    return (isinstance(ident, dict) and bool(ident.get("session_id"))
+            and booked.get("session_id") == ident["session_id"]
             and attachment.get("sid") == _UNSELECTED_SEAT)
 
 
@@ -2775,9 +2785,13 @@ def _effective_retire_state(state, ident):
 
 
 def _retire_request_identity(ident, foreground):
-    if (foreground and foreground.get("session_id")
-            and peer_message.usable_session_id(ident.get("session_id"))
-            and foreground["session_id"] != ident["session_id"]):
+    named = peer_message.usable_session_id((foreground or {}).get("session_id"))
+    held = peer_message.usable_session_id(ident.get("session_id"))
+    # A reopened Codex that Herdr has no number for yet stays unbooked: its bound work
+    # is looked up by that number.
+    unheld = named and not held and (foreground.get("attachment") or {}).get("sid") == _UNSELECTED_SEAT
+    if (foreground and foreground.get("session_id") and held
+            and foreground["session_id"] != ident["session_id"]) or unheld:
         foreground = None
     exact = {"server": _HERDR_SESSION or "default", "pane": ident["pane"],
              "harness": ident["harness"], "session_id": ident["session_id"],
@@ -6140,7 +6154,7 @@ def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, 
                 sid, expected_sid = proven, None
         if isinstance(native_session_id, str) and peer_message.usable_session_id(native_session_id):
             sid = native_session_id
-        if (observed_state == "unknown" and sid == _UNSELECTED_SEAT and isinstance(info, dict)
+        if (observed_state == "unknown" and sid == ident.get("session_id") and isinstance(info, dict)
                 and _unselected_seat(ident, unselected_seat)
                 and info.get("shell_pid") == unselected_seat.get("shell_pid")
                 and _proc_start_ticks(info.get("shell_pid")) == unselected_seat.get("shell_start")):
