@@ -1006,6 +1006,7 @@ _TEMPORARY_REFUSALS = frozenset({
     "opencode-runtime-version-unavailable",   # the version probe also times out on a loaded machine
     "opencode-runtime-inspection-failed",     # a busy or broken runtime gave no answer to read
     "child-launch-failed",                    # an OSError around the spawn: mostly host state, not the inputs
+    "attempt-registration-dependency-changed",   # another writer changed a related row while this start prepared
 })
 _CAUSE_LIMIT = 240   # a permission comparison runs to thousands of characters; its head names the field
 
