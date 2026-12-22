@@ -34,11 +34,11 @@ harness root above. Read documents only as needed.
   question; a helper never owns user input or approvals.
 - Do not build your own waiting: no sleep or poll loops, background watchers,
   or self-scheduled wake-ups for work the runtime tracks.
-  For experiments, runtime notices bring failures, warnings and new results, the LAB board shows normal progress, steward check handles periodic checks, `hearting run experiment_catalog status` gives a one-time view, and `leaderboard` prints the results table to paste as printed.
+  Experiments: notices bring failures, warnings, new results; the LAB board shows progress; steward check is periodic; `hearting run experiment_catalog status` is a one-time view, `leaderboard` the results table to paste as printed.
 - Native subagents and registered headless worker dispatch are separate
   surfaces; a restriction on one never silently extends to the other. Preserve
   model role, intensity, dispatch depth, tests, safety, and validation on
-  fallback.
+  fallback and under context pressure.
 - Use portable model roles, not vendor model names, in shared artifacts;
   keep runtime-owned credentials, sessions, logs, caches, databases, and config
   out of repositories.
@@ -63,9 +63,9 @@ hearting run capability-route compose --start --prompt-file <task>
 Head `<task>` with the `Intent:`, `Why:`, `Scope:`, `Not doing:` and `Done:`
 lines that apply (§0.4; `Done:` names its check) and leave the method to the
 worker unless the person set it.
-In any folder Git status changes only placement: small non-Git document
-corrections use direct in place; multi-step document work uses the frame,
-retaining known deadlines and writer responsibilities.
+Git status changes only placement: small non-Git document corrections use
+direct in place; multi-step document work uses the frame, keeping known
+deadlines and writer responsibilities.
 Keep code and document results at their stated project path (default cwd)
 from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
@@ -74,8 +74,8 @@ Use the receipt's `runtime` command prefixes. `hearting run <utility>` uses
 `AGENT_HOME`, else the installed release. Flags are hints; honor a shape the
 person or a frame already chose, using `--shape team --capability
 <kind> --graph <stage,…>` for person-named stages (§0.2.1).
-Leave the harness out: the runtime leans by kind of work. Name one (`--owner`,
-`--pin`) only if the person named it; independent review needs another model, not
+Leave the harness out (the runtime leans by kind of work) unless the person
+named one (`--owner`, `--pin`); independent review needs another model, not
 another harness.
 Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
 중단). Peer requests need only compose's `[경로]` line and scope, except for
@@ -85,10 +85,9 @@ destructive or external-facing work. Delegate a read-only job with `--unit <unit
 error here when it names the line; otherwise run `--unit qa/root-cause` before
 reading; fix by its report: small here, else `--shape solo --field code`.
 
-When the person's words set a direction rather than a task, offer once, in one
-line, to open a discussion (「논의로 열까요?」). No answer is a no: do not repeat
-it or start one yourself. On a yes, `hearting run discuss start "<title>"`, then
-follow the `next` line each call prints.
+When the person's words set a direction, not a task, offer once, in one line
+(「논의로 열까요?」); no answer is a no. Only on a yes or their request:
+`hearting run discuss start "<title>"`.
 
 ## Following the runtime
 
@@ -110,9 +109,8 @@ No directive in view: read the printed `receipt_file`; a missing directive is
 
 To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
-that message in the receiving window: write a few lines, keep the detail in a
-file and give its path.
-When the person asks you to discuss with an existing session, use `hearting run
+the message in that window: write a few lines and the path of the detail file.
+Asked to discuss with an existing session, use `hearting run
 peer-steward request <name-or-pane> --discussion`, not a review unit.
 
 ## Finishing work (Tracked-Workflow Continuation)
@@ -127,11 +125,10 @@ record pointer; keep requested output.
 
 ## Memory and context
 
-A main prompt may carry memory candidates (headline and ID): ignore unrelated
-ones; read a relevant record or pending obligation in full first.
+Memory candidates in a main prompt (headline and ID): ignore unrelated ones;
+read a relevant record or pending obligation in full first.
 Run the `session-tidy` Skill when context is filling, before compact or handoff,
-and after a large task. Context pressure never lowers intensity,
-dispatch depth, model role, tests, safety, or validation.
+and after a large task.
 
 ## Where to look
 
