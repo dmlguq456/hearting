@@ -152,6 +152,7 @@ class DiscussionTest(fixture.Fixture):
         self.check_turns(rq, ["request", "report"])
 
     def test_existing_settlement_ends_unanswered_discussion_at_thirty_minutes(self):
+        os.environ["FLEET_NOW_LANG"] = "ko"    # the summary below is read in Korean
         rq = self.seed()
         partial = self.partial(rq)
         deadline = pr.load(rq)["discussion_deadline"]

@@ -312,6 +312,20 @@ class ApplyTest(Base):
                 self.assertFalse(os.path.samefile(s.root / link["path"], s.root / g["primary"]["path"]))
         self.assertEqual(D.verify(journal)["reverted_groups"], len(groups))
 
+    def test_sealed_revision_directories_are_linked_reverted_and_stay_sealed(self):
+        store = standard(self.base)
+        revisions = store.root / f"shared/spec/{REF}/revisions"
+        sealed = [p for p in revisions.rglob("*") if p.is_dir()]
+        for path in sorted(sealed, key=lambda p: len(p.parts), reverse=True):
+            path.chmod(0o555)
+        journal, _, groups, _ = self.plan(store)
+        totals = D.apply(journal)
+        self.assertEqual((totals["skipped"], totals["group_skipped"]), ({}, {}))
+        self.assertTrue(self.linked_paths(store, groups))
+        self.assertEqual(D.revert(journal)["skipped"], {})
+        self.assertEqual(self.linked_paths(store, groups), [])
+        self.assertEqual({p.stat().st_mode & 0o777 for p in sealed}, {0o555})
+
     def test_atomic_writer_breaks_only_its_own_link(self):
         s, original, journal, groups, _ = self.applied()
         target = s.root / "campaigns/2026-10-01_c/2026-10-01_cycle-1/artifacts/spec/_internal/versions/v1/prd.md"

@@ -86,17 +86,23 @@ def _request(rid, title, state, requester, recipient, updated, revisions, report
             "reports": list(reports), "body": body}
 
 
-def _requests(now):
-    """The request records each demo session is a party to (``_request_views``)."""
+def open_request(now):
+    """The request still open in the demo: [4f] asked [b2] for the API tests, half answered."""
     four_f = {"harness": "claude", "session_id": API, "name": "web-api-4f"}
     b2 = {"harness": "codex", "session_id": API_REVIEW, "name": "web-api-b2"}
-    tests = _request(
+    return _request(
         "rq-7d21c4", "Test run", "partial", four_f, b2, _ago(now, 2),
         [{"n": 1, "label": "", "state": "current", "transfer_ref": "t-demo-1"}],
         [{"n": 1, "kind": "partial", "revision": 1, "at": _ago(now, 2), "transfer_ref": "t-demo-2",
           "result": "31 of 40 suites pass; 9 still running", "remaining": "9 suites"}],
         body="Re-run the API test suites on feat/rate-limit and report the result.\n"
              "A partial report is fine while suites are still running.")
+
+
+def _requests(now):
+    """The request records each demo session is a party to (``_request_views``)."""
+    tests = open_request(now)
+    four_f, b2 = tests["requester"], tests["recipient"]
     review = _request(
         "rq-3a90e1", "Review the pagination fix", "final", four_f, b2, _ago(now, 19),
         [{"n": 1, "label": "", "state": "current", "transfer_ref": "t-demo-3"}],

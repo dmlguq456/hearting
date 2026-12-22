@@ -188,6 +188,19 @@ class BackfillTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn('latest', err)
 
+    def test_sealed_revisions_convert_and_restore_and_stay_sealed(self):
+        for name in (self.r1, self.r2, self.r3, self.r4, self.r5):
+            storage.seal_revision(self.base / 'revisions' / name)
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.run_tool('--restore', self.r3, '--apply')
+        self.assertEqual(code, 0, out + err)
+        self.assert_all_logical()
+        for name in (self.r2, self.r3):
+            directory = self.base / 'revisions' / name
+            self.assertEqual([p for p in [directory, *directory.rglob('*')] if p.stat().st_mode & 0o222], [], name)
+        self.assertEqual([p.name for p in (self.base / 'revisions').iterdir() if p.name.startswith('.')], [])
+
     def test_crash_quarantine_is_recovered_by_next_apply(self):
         # Simulate a crash after moving r2/b.txt out but before the header swap.
         rev_dir = self.base / 'revisions' / self.r2

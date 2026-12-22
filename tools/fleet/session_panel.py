@@ -814,9 +814,9 @@ def _summary_label(kind, line):
 
 
 def _summary_parts(summary):
-    """``{"result", "remaining", "evidence", "synthesis"}`` of a written summary (``peer_request.discussion_summary``'s three
-    lines, or the opener's own synthesis in any form), the one reading the box, the timeline and the popup share; a part
-    whose value is ``"-"`` says it has none.
+    """``{"result", "remaining", "evidence", "synthesis"}`` of a stored summary (an automatic one's who and which step, worded
+    here in this window's language; an older record's three lines; or the opener's own synthesis in any form), the one reading
+    the box, the timeline and the popup share; a part whose value is ``"-"`` says it has none.
 
     12-16 (the supervisor's rule, the third review of #2537): only what a synthesis begins with is read; nothing is looked
     for further down. Its beginning is its first line past blank lines, lines without a letter or a digit and a line
@@ -824,6 +824,9 @@ def _summary_parts(summary):
     a label alone with the text line under it, one list mark off, unless another label, a heading, a quote or a fence
     comes first; a dash says none and takes nothing) up to the first other line. A sentence there stands as ``synthesis``
     (`종합: …`, a leading `종합:` off); anything else (a heading, a quote, a fence, indented code) gives nothing."""
+    if isinstance(summary, dict):
+        from .explorer.output import utility
+        return utility("peer_request").discussion_summary_parts(summary, ui_text)
     _words, synthesis, _labelled, lead = _summary_words()
     lines = list(_summary_lines(summary))
     at = 0
@@ -858,13 +861,16 @@ def _summary_parts(summary):
 
 
 def _summary_automatic(summary):
-    return isinstance(summary, str) and _AUTOMATIC_SUMMARY.fullmatch(summary) is not None
+    """A summary nobody wrote: stored as who and which step, or (an older record) as `peer_request.discussion_summary`'s lines."""
+    return isinstance(summary, dict) or (isinstance(summary, str) and _AUTOMATIC_SUMMARY.fullmatch(summary) is not None)
 
 
 def _discussion_delivery(view, revision):
-    """Current delivery concerns for the opener, from this member's own request view."""
+    """``(concern, unreached)`` for the opener, from this member's own request view: the current delivery concern, and whether
+    the opener's follow-up (the message read once one is sent) has not reached that session."""
     record = view["record"]
-    row = (view.get("rows") or {}).get(revision.get("transfer_ref"))
+    followups = revision.get("followups") or ()
+    row = (view.get("rows") or {}).get(followups[-1] if followups else revision.get("transfer_ref"))
     delivery = _request_delivery(row, gone=bool(view.get("gone")))
     detail, head = _request_delivery_text(row, delivery) if delivery in ("waiting", "gone") else ("", "")
     sending = sum(isinstance(entry, dict) for entry in record.get("sending") or ())
@@ -874,7 +880,7 @@ def _discussion_delivery(view, revision):
             preparing += " %d" % sending
         detail = detail + " · " + preparing if detail else preparing
         head = head or preparing
-    return {"head": head, "text": detail} if head else None
+    return ({"head": head, "text": detail} if head else None), bool(followups) and delivery in ("waiting", "gone")
 
 
 def _discussion_answers(record):
@@ -961,7 +967,7 @@ def discussion_rows(views, now, tag_of, own=None):
             members.append((pair["recipient"], None))
         three = bool(pair)
         deadline = root.get("discussion_deadline")
-        summary = pair.get("summary") if pair and isinstance(pair.get("summary"), str) else None
+        summary = pair.get("summary") if pair and isinstance(pair.get("summary"), (str, dict)) else None
 
         closed = lambda record: (record or {}).get("state") in ("final", "rejected", "cancelled")  # noqa: E731
         # 12-16: a record a new revision made an ordinary request again ended its part then (`peer_request.settle_discussion`
@@ -999,14 +1005,17 @@ def discussion_rows(views, now, tag_of, own=None):
                 {"word": word("request_report_final"), "mark": final_mark}]})
             if closed(record):
                 continue
+            unreached = False
             if record and not done and (view := outgoing.get(record["id"])):
-                if delivery := _discussion_delivery(view, first):
+                delivery, unreached = _discussion_delivery(view, first)
+                if delivery:
                     turns[-1]["delivery"] = delivery
             if not partial and not terminal:
                 waiting_first.append(entry(endpoint))
             elif partial and not followup:
                 waiting_followup.append(entry(endpoint))
-            elif followup and not terminal:
+            # A follow-up that has not reached it is no final answer owed: its delivery line says where it stands.
+            elif followup and not terminal and not unreached:
                 waiting_final.append(entry(endpoint))
         next_turn = None
         if not done:
@@ -1037,7 +1046,7 @@ def discussion_rows(views, now, tag_of, own=None):
         # A written synthesis keeps the evidence it quoted. Format references we generate from replies in the screen language.
         if summary is not None:
             parts = _summary_parts(summary)
-        elif not three and root.get("state") == "cancelled" and isinstance((root.get("cancel") or {}).get("summary"), str):
+        elif not three and root.get("state") == "cancelled" and isinstance((root.get("cancel") or {}).get("summary"), (str, dict)):
             parts = _summary_parts(root["cancel"]["summary"])
         elif done:
             results, remaining, evidence = [], [], []

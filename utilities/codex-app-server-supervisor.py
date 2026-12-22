@@ -49,7 +49,6 @@ from dispatch_completion_join import (
     delivery_timing_fields,
     exact_attempt_row,
     log_delivery_refusal,
-    materialize_after_terminal_close,
     prepare_supervisor_outbox,
     partition_runtime_wait_children,
     refresh_supervisor_outbox_actions,
@@ -169,14 +168,12 @@ def attempt_stage_advance(args, current_rows, new_attempts, delivery_timing=None
 
 def reconcile(args: argparse.Namespace, terminal: SupervisorTerminal) -> bool:
     try:
-        outcome = reconcile_supervisor_terminal(
+        reconcile_supervisor_terminal(
             args.jobs, args.parent_attempt_id, terminal, emit=emit
         )
-        # SD-111 P2 trigger 1: dispatch_supervisor_terminal cannot import this
-        # module (circular), so its own docstring asks the caller to close
-        # the gap when the row actually closed.
-        if outcome == "closed":
-            materialize_after_terminal_close(Path(args.jobs), args.parent_attempt_id)
+        # The completion record of a closed owner is made by the carrier that
+        # waits for it, once the owner's process is gone and the result is
+        # approved; this live supervisor is neither.
         return True
     except Exception as exc:
         reason = f"terminal-reconcile-failed-{type(exc).__name__}"

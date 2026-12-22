@@ -651,28 +651,27 @@ def _worker_account_selection(harness, env):
     """Read the existing validated dispatch-defaults config from this env."""
     defaults = _dispatch_defaults_module()
     config_path = defaults.default_config_path(environ=env)
-    # Inside a worker the path was pinned by the parent's build; a file the
-    # user removed since then means the shipped defaults, like at top level.
-    vanished = bool(env.get('HEARTING_WORKER_HOME'))
-    if (not env.get('DISPATCH_DEFAULTS_CONFIG') or vanished) and not os.path.lexists(config_path):
+    if not env.get('DISPATCH_DEFAULTS_CONFIG') and not os.path.lexists(config_path):
         # Account selection is optional. A minimal packaged root may omit the
         # shipped defaults file entirely; keep the pre-account worker-home
         # behavior in that case. Explicit paths and present configs still pass
         # through the validated loader below, so requested-input and content
         # errors remain visible.
-        return None, None
+        return None
     config, _warnings = defaults.load_validated(
         config_path, defaults.default_topology_path())
-    account = defaults.query_worker_account(config, harness)
-    configured = config.get('worker_account')
-    # A v1 OpenCode worker masks XDG_CONFIG_HOME, so a nested worker would fall
-    # back to the shipped defaults and miss the user's file (account selection
-    # and the user_rules switch). Pin any user file for OpenCode workers.
-    user_file = (os.path.realpath(config_path)
-                 != os.path.realpath(defaults.SHIPPED_CONFIG_PATH))
-    pin = (isinstance(configured, dict) and configured) or (harness == 'opencode' and user_file)
-    pin_config = str(Path(config_path).resolve(strict=False)) if pin else None
-    return account, pin_config
+    return defaults.query_worker_account(config, harness)
+
+
+def worker_config_values(sources):
+    """A worker's launch values for the person's dispatch-defaults files.
+
+    Every worker reads those files live under their own name, whatever the harness masks
+    and whichever file the person chose. The name a save resolves is cleared, so a
+    worker's save lands in its private home (`dispatch-defaults.py::save_path`).
+    """
+    return {_dispatch_defaults_module().USER_CONFIG_SOURCES_ENV: json.dumps(sources),
+            'DISPATCH_DEFAULTS_CONFIG': ''}
 
 
 def _resolve_worker_account_path(value, *, env, cwd=None):
@@ -780,16 +779,14 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
     home.chmod(0o700)
     values = {'HEARTING_WORKER_HOME': str(home)}
     home_env = env.get('HOME') or str(Path.home())
-    account_value, defaults_config = _worker_account_selection(harness, env)
+    account_value = _worker_account_selection(harness, env)
     account_source = (
         _resolve_worker_account_path(account_value, env=env)
         if account_value is not None else None
     )
-    if defaults_config is not None:
-        # OpenCode's worker XDG_CONFIG_HOME is private. Carry the existing
-        # config path so nested workers read the same account selection and
-        # user_rules switch.
-        values['DISPATCH_DEFAULTS_CONFIG'] = defaults_config
+    config_sources = [os.path.abspath(path)
+                      for path in _dispatch_defaults_module().user_config_sources(env)]
+    values.update(worker_config_values(config_sources))
     if harness == 'codex':
         model_config_home = env.get('CODEX_HOME') or Path(home_env) / '.codex'
     elif harness == 'claude':
@@ -1063,6 +1060,7 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
         metadata.update(
             codex_config_home=str(source.expanduser().absolute()),
             home_environment=str(Path(home_env).expanduser().absolute()),
+            dispatch_defaults_sources=config_sources,
         )
     if harness == 'claude':
         metadata['claude_secure_storage_dir'] = secure_storage

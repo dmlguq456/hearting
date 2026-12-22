@@ -29,6 +29,7 @@ from dispatch_contract import (  # noqa: E402
     completion_marker_gate,
     PRELAUNCH_PROCESS_BLOCK_REASONS,
     completion_marker_is_current,
+    gate_currency,
     dispatch_state_roots,
     parse_registry_metadata,
     recover_unstarted_attempt,
@@ -681,6 +682,31 @@ def _changed_input_peer_refusal(jobs: Path, route: dict, route_file, detail: str
                        f"{peer}:integrity-broken:review-input-content-changed")
     error.next_action = action
     return error
+
+
+def _changed_input_finished_refusal(jobs: Path, route: dict, route_file, results: list[dict]):
+    """The same refusal when every leg finished, so there is no gap for the partial path to see.
+
+    A finished leg is replayed by its exact attempt. When the only thing wrong with the failed
+    replays is that the reviewed input changed after the PASS without a revision, the same command
+    can never settle it, so it ends as the partial path does. None keeps the ordinary receipt.
+    """
+    failed = [row for row in results if row.get("launch_state") == "failed"]
+    if any(row.get("reason") != "existing-completed-attempt-completion-marker-not-current"
+           for row in failed):
+        return None
+    for row in failed:
+        node = next((item for item in route.get("nodes", []) if item.get("id") == row.get("node")), None)
+        if node is None:
+            continue
+        marker_path = ROUTE_MODULE.completion_dir(route["route_id"], jobs=jobs) / f"{row['node']}.json"
+        if gate_currency(route, node, marker_path, jobs=jobs).reason == "review-input-content-changed":
+            refusal = _changed_input_peer_refusal(
+                jobs, route, route_file,
+                f"continuation-source-node-unverified:{row['node']}:review-input-content-changed")
+            if refusal is not None:
+                return refusal
+    return None
 
 
 def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict], group: str,
@@ -3980,6 +4006,11 @@ def main(argv: list[str] | None = None) -> int:
                 results.append(existing)
     except BatchError as exc:
         return fail(exc.reason, 73, detail=exc.detail, admitted=0, spawned=0)
+
+    refusal = _changed_input_finished_refusal(jobs, route, args.route, results)
+    if refusal is not None:
+        return fail(refusal.reason, 65, detail=refusal.detail, next_action=refusal.next_action,
+                    admitted="0", spawned="0", registered="0", started="0", child_spawned="0")
 
     # Exact readiness can change after the admission observation. Preserve
     # its refusal before considering the budget for absent/fresh work.

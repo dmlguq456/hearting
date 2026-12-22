@@ -361,7 +361,7 @@ class OpenCodeDispatchContextTest(unittest.TestCase):
         self.assertFalse(any(any("launch-fence.py" in str(arg) for arg in call.args[0])
                              for call in spawn.call_args_list))
 
-    def test_supervised_owner_command_carries_standalone_mode_and_selected_model(self):
+    def test_supervised_owner_command_carries_the_selected_model(self):
         args = types.SimpleNamespace(
             jobs_path=str(self.jobs), attempt_id="att-owner-command",
             worktree=str(self.worktree), agent="build", route_file=None,
@@ -372,7 +372,6 @@ class OpenCodeDispatchContextTest(unittest.TestCase):
                                      "context_window_execution_mode": "standalone"},
         )
         command = DISPATCH.shell_command(args, self.root / "prompt.txt", self.root / "log.txt")
-        self.assertIn("--opencode-standalone", command)
         self.assertIn("--model fixture/model", command)
         self.assertIn("--variant fast", command)
 

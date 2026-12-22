@@ -530,6 +530,22 @@ class Popup(Case):
                 self.assertNotIn(waiting, member_text)
                 self.assertNotIn(gone, member_text)
 
+    def test_the_followups_delivery_is_the_one_read(self):
+        records = two(["partial", "followup"])
+        views = views_for("74", records)
+        views[0]["rows"]["tr-rq-77aa01-f"] = {"state": "pending", "held": {"reason": "draft"}}
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+            opener, = render({"model": model_for("74", views), "width": 32, "popup": 72})
+        panel = "\n".join(inside(r) for r in box_rows(opener["rows"], "DISCUSSION"))
+        self.assertIn("[d4] 전달 대기", panel)
+        self.assertNotIn("최종 답", panel)
+        box, = boxes("74", views)
+        self.assertIsNone(box["next"])
+        views[0]["rows"]["tr-rq-77aa01-f"] = {"state": "received"}
+        box, = boxes("74", views)
+        self.assertNotIn("delivery", box["members"][0])
+        self.assertEqual(([e["tag"] for e in box["next"]["who"]], box["next"]["word"]), (["d4"], "최종 답"))
+
     def test_9_the_popup_reads_it_by_time(self):
         views = views_for("74", three(["partial", "followup", "final"], ["partial"])) + [plain()]
         model = model_for("74", views)
