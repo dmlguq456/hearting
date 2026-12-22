@@ -3559,10 +3559,19 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         # including refs that a previous writer could not index.
         claude_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
+    def closed_undelivered(row):
+        # Nothing carries it any more: the same words sent again are a new message.
+        from peer_obligations import ObligationStore, UNDELIVERABLE_REASONS
+        try:
+            duty = ObligationStore().get("message-" + row["ref"]) or {}
+        except (OSError, ValueError):
+            return False
+        return (duty.get("observation") or {}).get("reason") in UNDELIVERABLE_REASONS
+
     def existing():
         for row in _pending_rows(strict=True, received_match=first_input_candidate,
                                  claude_seed=claude_seed):
-            if same_intent(row):
+            if same_intent(row) and not closed_undelivered(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
                     # Reuse still-unresolved or submitted intents without acquiring
                     # a send/binding claim. Only a known unsent exact recovery binds.
@@ -5079,7 +5088,8 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                           if isinstance(item, str) and item.startswith("peer-watch:")]
             recipient_binding = pending_delivery_binding(current, include_acked=True)
             if (recipient_binding is None and not watch_refs
-                    and _valid_pane_bound_endpoint(current.get("to") or {})):
+                    and (_valid_pane_bound_endpoint(current.get("to") or {})
+                         or evidence.get("kind") == "recipient-never-found")):
                 recipient_binding = {"recipient": dict(current["to"]), "watches": []}
             saved_binding = evidence.get("recipient_binding")
             if (recipient_binding is None
@@ -5091,22 +5101,31 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 if (effective.get("session_id") != evidence.get("session_id")
                         or effective.get("harness") != evidence.get("harness")):
                     return "changed"
-            elif evidence.get("kind") == "recipient-session-ended":
+            elif evidence.get("kind") == "recipient-never-found":
+                if effective.get("session_id") is not None:
+                    return "changed"
+                if original_process is not None:
+                    # The window's own native can still make the session while it runs.
+                    from dispatch_contract import process_identity_disposition
+                    if process_identity_disposition(
+                            original_process["pid"], original_process["start"]) != "dead":
+                        return "unknown"
+            elif evidence.get("kind") in {"recipient-session-ended", "recipient-ended-with-successor"}:
                 if (effective.get("session_id") != evidence.get("session_id")
                         or effective.get("harness") != evidence.get("harness")
                         or evidence.get("lifetime") != "ended"):
                     return "changed"
+                replaced = evidence["kind"] == "recipient-ended-with-successor"
                 try:
-                    # The lineage answers first: a session with a confirmed successor is
-                    # refused without the fresh process walk its end proof takes.
+                    # The lineage answers first: a session with a confirmed successor is refused
+                    # (until the message is too old to wait for it) without the fresh process
+                    # walk its end proof takes.
                     import dispatch_seat_handover as handover
                     graph = handover.lineage_graph()
                     _end, disposition = handover._chain_end(
                         graph, effective.get("harness"), effective.get("session_id"))
-                    if disposition == "successor":
-                        return "changed"
-                    if disposition != "self":
-                        return "unknown"
+                    if disposition != ("successor" if replaced else "self"):
+                        return "changed" if disposition in {"self", "successor"} else "unknown"
                     from peer_steward_native import native_lifetime
                     if native_lifetime(effective.get("harness"),
                                        effective.get("session_id")) != "ended":

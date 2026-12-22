@@ -524,5 +524,241 @@ class RunnerPassNameTest(fixture._TmpRootMixin, unittest.TestCase):
         self.assertEqual(self.peer._read_pending(ref)["bound_to"]["session_id"], "sid-new")
 
 
+class UndeliverableMessageTest(fixture._TmpRootMixin, unittest.TestCase):
+    """After thirty days the runner closes a message nobody is left to take, once its sender knows."""
+
+    SENDER = {"harness": "claude", "session_id": "waiting-sender", "name": "asker"}
+
+    def setUp(self):
+        super().setUp()
+        import dispatch_seat_handover
+        import peer_address
+        import peer_steward_native
+        from fleet.collectors import steward
+
+        self.peer = peer_steward.peer_message
+        self.store = peer_steward.peer_obligations.ObligationStore()
+        self.address = peer_address
+        self.table = []
+        self.lifetimes, self.successors = {}, {}
+
+        def lifetime(harness, sid, **_):
+            return self.lifetimes.get(sid, "unknown")
+
+        for target, name, replacement in (
+            (peer_address, "native_sessions", lambda: self.table),
+            (peer_address, "_registry_name", lambda _harness, sid: sid.removeprefix("sid-")),
+            (peer_steward, "_current_shell_binding", lambda *_a, **_k: (None, "attachment-missing")),
+            (peer_steward_native, "native_lifetime", lifetime),
+            (steward, "session_liveness", lifetime),
+            (dispatch_seat_handover, "_chain_end", lambda _graph, _harness, sid, **_: (
+                (self.successors[sid], "successor") if sid in self.successors else (sid, "self"))),
+        ):
+            patch = mock.patch.object(target, name, side_effect=replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def send(self, body, to, *, days=30, sender=None, **row):
+        """One message accepted ``days`` ago; ``row`` is what its record carries besides."""
+        sender = self.SENDER if sender is None else sender
+        address = to if isinstance(to, str) else None
+        if address:
+            to = {"harness": None, "session_id": None, "name": address}
+        _text, ref = self.peer.prepare_peer_message(body, sender, to, defer=True, original_target=address)
+        if row:
+            with self.peer.pending_lock(ref):
+                self.peer._save_pending(dict(self.peer._read_pending(ref), **row))
+        peer_steward._schedule_message_obligation(self.peer._read_pending(ref), to.get("name") or to["session_id"])
+        self.age("message-" + ref, days)
+        return ref
+
+    def age(self, duty_id, days):
+        record = self.store.get(duty_id)
+        record["accepted_at"] -= days * 86400
+        self.store._write_record(self.store._record_path(duty_id), record)
+
+    def run_pass(self):
+        from peer_read_context import PeerReadContext
+
+        peer_steward._reconcile_obligations(
+            self.store, [duty for duty in self.store.list(kinds={"message"})
+                         if duty["state"] not in {"complete", "cancelled"}],
+            read_context=PeerReadContext(registry_append_only=True))
+
+    def outcome(self, ref):
+        duty = self.store.get("message-" + ref)
+        return duty["state"], duty["delivery"], duty["observation"]["reason"]
+
+    def assert_open(self, ref):
+        self.assertIn(self.store.get("message-" + ref)["state"], {"pending", "unknown"})
+
+    def notices(self):
+        return [self.store.get(path.stem) for path in sorted(self.store.root.glob("delay-*.json"))]
+
+    def boundary(self, session):
+        """What the session's own next hook shows it."""
+        out = io.StringIO()
+        self.peer.emit_peer_context(session, "PostToolUse", stream=out, native_delivery=True)
+        return out.getvalue()
+
+    CLOSED = ("cancelled", "failed", "recipient-never-found")
+
+    def test_an_address_that_never_became_a_session_closes_after_thirty_days(self):
+        window = {"harness": "codex", "session_id": None, "name": "w1:p1", "pane_id": "w1:p1"}
+        for number, (to, row) in enumerate((
+                ("nobody", {}), ("w9:p9", {}), ("moved", {"receipt": "target-identity-changed"}),
+                ("twins", {"receipt": "target-name-ambiguous"}), (window, {}))):
+            with self.subTest(to=to, **row):
+                young = self.send("young %d" % number, to, days=29.9, **row)
+                old = self.send("old %d" % number, to, **row)
+                kept = self.peer._read_pending(old)["text"]
+                self.run_pass()
+                self.assert_open(young)
+                self.assertEqual(self.outcome(old), self.CLOSED)
+                # Closing is not receiving: the message and its state stay as they were.
+                after = self.peer._read_pending(old)
+                self.assertEqual((after["text"], after.get("bound_to")), (kept, None))
+                self.assertNotEqual(after["state"], "received")
+                self.assertIsNone(self.store.get("message-" + old)["result"])
+
+    def test_a_message_to_an_ended_session_with_a_successor_closes_and_is_not_sent_on(self):
+        ended = {"harness": "claude", "session_id": "sid-ended", "name": "worker"}
+        successor = {"harness": "claude", "session_id": "sid-next", "name": "worker"}
+        self.lifetimes.update({"sid-ended": "ended", "sid-next": "live"})
+        self.successors["sid-ended"] = "sid-next"
+        young, old = self.send("young work", ended, days=29.9), self.send("old work", ended)
+        self.run_pass()
+        self.assertEqual(self.outcome(young), ("pending", "pending", "recipient-end-unsettled"))
+        self.assertEqual(self.outcome(old), ("cancelled", "failed", "recipient-ended-with-successor"))
+        self.assertEqual(self.peer.pending_messages(successor), [])
+        self.assertEqual(self.boundary(successor), "")
+        # The ended session itself, opened again, is not handed what was closed either.
+        shown = self.boundary(ended)
+        self.assertIn("young work", shown)
+        self.assertNotIn("old work", shown)
+
+    def test_what_may_still_be_taken_stays_open(self):
+        def session(sid):
+            return {"harness": "claude", "session_id": sid, "name": None}
+
+        class Unread(list):
+            unread = frozenset({"claude"})
+
+        self.lifetimes.update({"sid-unknown": "unknown", "sid-live": "live"})
+        unknown = self.send("its end is not confirmed", session("sid-unknown"), days=60)
+        live = self.send("it is alive", session("sid-live"), days=60)
+        self.table = Unread()
+        unread = self.send("nobody could be asked", "nobody", days=60)
+        self.run_pass()
+        for ref in (unknown, live, unread):
+            self.assert_open(ref)
+        # A name somebody holds by now is delivered to that session, however old it is.
+        self.table = [{"harness": "claude", "sid": "sid-nobody", "pid": 0, "env": {}, "binding": None}]
+        self.lifetimes["sid-nobody"] = "live"
+        self.run_pass()
+        self.assert_open(unread)
+        self.assertEqual(self.peer._read_pending(unread)["bound_to"]["session_id"], "sid-nobody")
+        self.assertEqual(self.notices(), [])
+
+    def test_a_window_whose_process_still_runs_keeps_its_first_input(self):
+        import dispatch_contract_process as process
+        from dispatch_contract import process_namespace_identity
+
+        to = {"harness": "codex", "session_id": None, "name": "w1:p1", "pane_id": "w1:p1"}
+        _visibility, start, _state = process._proc_observation(os.getpid())
+        proof = {"schema": "peer-first-input-process-v1", "harness": "codex", "pane_id": "w1:p1",
+                 "pid_namespace": process_namespace_identity()}
+        live = self.send("live window", to, first_input_process={**proof, "pid": os.getpid(), "start": str(start)})
+        dead = self.send("closed window", to, first_input_process={**proof, "pid": 999999999, "start": "1"})
+        self.run_pass()
+        self.assert_open(live)
+        self.assertEqual(self.outcome(dead), self.CLOSED)
+        told = self.boundary(self.SENDER)
+        self.assertIn(dead, told)
+        self.assertNotIn(live, told)
+
+    def test_an_untold_sender_receives_one_notice_naming_every_message_before_they_close(self):
+        import notice_text
+
+        self.lifetimes["waiting-sender"] = "live"
+        other_sender = {"harness": "claude", "session_id": "other-sender", "name": None}
+        ended = {"harness": "claude", "session_id": "sid-ended", "name": "worker"}
+        self.lifetimes["sid-ended"], self.successors["sid-ended"] = "ended", "sid-next"
+        mine = [self.send("first", "nobody"), self.send("second", "no-one"), self.send("third", ended)]
+        other = self.send("another sender's", "nobody", sender=other_sender)
+        real, received = self.peer.cancel_message_obligation, []
+
+        def cancel(ref, **proof):
+            if not received:
+                received.append(self.boundary(self.SENDER))  # before anything has closed
+            return real(ref, **proof)
+
+        with mock.patch.object(self.peer, "cancel_message_obligation", side_effect=cancel), \
+             mock.patch.object(notice_text, "language", return_value="ko"):
+            self.run_pass()
+        self.assertEqual([self.outcome(ref)[0] for ref in (*mine, other)], ["cancelled"] * 4)
+        self.assertIn("못 전한 것으로 닫았습니다", received[0])
+        for ref in mine:
+            self.assertEqual(received[0].count("- ref " + ref), 1)
+        self.assertNotIn(other, received[0])
+        self.assertIn("- ref " + other, self.boundary(other_sender))
+        self.assertEqual(len(self.notices()), 2)
+        # Received once, it is not repeated by the next pass or by the sender's own hook.
+        self.run_pass()
+        self.assertEqual({duty["state"] for duty in self.notices()}, {"complete"})
+        self.assertEqual(self.boundary(self.SENDER), "")
+
+    def test_a_message_stays_open_while_its_senders_notice_cannot_be_made(self):
+        ref = self.send("work", "nobody")
+        real, busy = self.peer.pending_lock, [ref]
+
+        def pending_lock(key, *args, **options):
+            if key in busy:  # Another writer holds the row at the moment the notice is made.
+                busy.remove(key)
+                raise BlockingIOError(key)
+            return real(key, *args, **options)
+
+        with mock.patch.object(self.peer, "pending_lock", side_effect=pending_lock):
+            self.run_pass()
+        self.assertEqual((busy, self.notices()), ([], []))
+        self.assert_open(ref)
+        self.run_pass()
+        self.assertEqual(self.outcome(ref), self.CLOSED)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_sender_already_told_or_ended_or_without_address_gets_no_notice(self):
+        gone = {"harness": "claude", "session_id": "gone-sender", "name": None}
+        self.lifetimes["gone-sender"] = "ended"
+        refs = [self.send("told", "nobody", sender_notice_at=time.time()),
+                self.send("sender ended", "nobody", sender=gone),
+                self.send("no address", "nobody", sender={"harness": "unknown", "session_id": None, "name": "unknown"})]
+        self.run_pass()
+        self.assertEqual([self.outcome(ref) for ref in refs], [self.CLOSED] * 3)
+        self.assertEqual(self.notices(), [])
+
+    def test_a_notice_still_on_its_way_reaches_the_sender_after_the_message_closed(self):
+        ref = self.send("work", "nobody", days=0, created=time.time() - 7200)
+        self.run_pass()  # The ordinary one-hour notice, which the sender has not taken yet.
+        self.assertEqual(len(self.notices()), 1)
+        self.age("message-" + ref, 30)
+        for _pass in range(2):
+            self.run_pass()
+        self.assertEqual(self.outcome(ref), self.CLOSED)
+        self.assertEqual([duty["state"] for duty in self.notices()], ["pending"])
+        self.assertIn(ref, self.boundary(self.SENDER))
+        self.assertEqual([duty["state"] for duty in self.notices()], ["complete"])
+
+    def test_the_same_words_sent_again_after_closing_are_a_new_message(self):
+        ref = self.send("work", "nobody")
+        self.assertEqual(self.send("work", "nobody", days=0), ref)  # A retry while it is open.
+        self.run_pass()
+        self.assertEqual(self.outcome(ref), self.CLOSED)
+        again = self.send("work", "nobody", days=0)
+        self.assertNotEqual(again, ref)
+        self.table = [{"harness": "claude", "sid": "sid-nobody", "pid": 0, "env": {}, "binding": None}]
+        self.run_pass()
+        self.assertIn("work", self.boundary({"harness": "claude", "session_id": "sid-nobody"}))
+
+
 if __name__ == "__main__":
     unittest.main()
