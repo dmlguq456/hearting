@@ -87,8 +87,7 @@ not peel one layer per pass.
   verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
   requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
   Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
-  The runtime starts this check on the prior reviewer's harness when it can, as a new
-  session: read the prior review file; do not rely on remembering it.
+  This check runs in a new session: read the prior review file; do not rely on remembering it.
 - **Delta check** (the lineage passed earlier content): judge the change, what it
   affects, and whether a closed finding came back.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
@@ -106,14 +105,14 @@ definitions:
 - Item fields: Why it matters / Suggested fix
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
+Unless told `Final verdict:`, add the heading `## Verdict: PASS` or `## Verdict: FAIL` (any 🔴).
 
 Return per the dual return switch (`io.return`).
 
 ### Limits
 
 - Estimates inform review; they are not caps.
-- Limit 🟡 output to the 5–7 most important findings (🔴 is governed by the Round
-  Protocol above). When uncertain, say the behavior may
+- Limit 🟡 output to the 5–7 most important findings. When uncertain, say the behavior may
   be intentional and name the fact to confirm.
 - Unchanged code is NOT a review target (but verify interactions with changed code).
 

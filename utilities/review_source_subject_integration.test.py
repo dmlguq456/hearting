@@ -475,7 +475,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
             ))
             self._row(metadata, extra={"launch_outcome": "reaped-before-publish"})
             evidence = self.artifact_root / f"{attempt}.md"
-            evidence.write_text("independent plan review: PASS\n", encoding="utf-8")
+            evidence.write_text("## Verdict: PASS\n\nindependent plan review\n", encoding="utf-8")
             marker = ROUTE_WRITER._publish_completion_locked(
                 self.route, review, review["id"], evidence, jobs=self.jobs,
                 attempt_id=attempt, attempt_metadata=metadata,
@@ -1161,7 +1161,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         canonical_before_late_a = (ROUTE_WRITER.completion_dir(self.route["route_id"], jobs=self.jobs)
                                    / "impl-review.json").read_bytes()
         late_path = self.artifact_root / "att-review-A-late.md"
-        late_path.write_text("late old source PASS", encoding="utf-8")
+        late_path.write_text("## Verdict: PASS\n\nlate old source", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "review-source-subject-changed-before-completion"):
             ROUTE_WRITER._publish_completion_locked(
                 self.route, self.review_node, self.review_node["id"], late_path, jobs=self.jobs,
