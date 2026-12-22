@@ -2935,8 +2935,21 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-16 (the person: "MEM과 가장 하단을 구분하는 줄이 필요"): beside the native area a thin rule (a section
     // head's rule, its color) parts the bottom sections (MESSAGES, MEM) from the last row (5h/7d, the gear and
     // the fold button); short of rows it goes before any content row.
-    const need=()=>core+(keepTabGap?1:0)+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
-      +(keepOptional?optional.size:0)+listNeed()+SECTIONS.reduce((n,s)=>n+sectionSize(s),0)+footRule()+1;
+    // The steps below ask how many rows what now stands takes, most of them over a state asked about before, and a section's rows are laid out
+    // whole to be counted: each state is counted once a draw, the frame's rows and the middle's (every section but QUESTIONS) apart. (`choices()`
+    // names the whole state, as `restore` needs it to; the lists' two are added.)
+    const stateRows=new Map();
+    const rowsNow=()=>{
+      const stands=choices()+listsOn+keepLists;let taken=stateRows.get(stands);
+      if(!taken){
+        const sizes=middle=>SECTIONS.reduce((n,s)=>n+((s.name!=='QUESTIONS')===middle?sectionSize(s):0),0);
+        taken={middle:listNeed()+sizes(true),frame:core+(keepTabGap?1:0)+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)
+          +(keepMetaGap?metaGaps.size:0)+(keepOptional?optional.size:0)+sizes(false)+footRule()+1};
+        stateRows.set(stands,taken);
+      }
+      return taken;
+    };
+    const need=()=>{const taken=rowsNow();return taken.frame+taken.middle;};
     const budget=rows;
     // Short of rows (spec rule 34 (b), 11-15): the empty rows, the rule above the last row (11-16) and a
     // value's further rows first (a route title's second row too); then MEM and the question step down
@@ -2958,14 +2971,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // (Which a step is, the step itself tells: one that leaves the frame's rows as they are is the middle's.) 12-02 (review of
     // the tabs: a frame step given back by `need` came back where the tab's middle was short and not where it was long): so with tabs the ladder
     // runs twice, first the frame's steps, given and given back by `frameNeed` alone, then the middle's, by `need`. Without tabs it runs once.
-    const middleNeed=()=>listNeed()+SECTIONS.reduce((n,s)=>n+(s.name==='QUESTIONS'?0:sectionSize(s)),0);
-    const frameNeed=()=>need()-middleNeed()+view.middle;
+    const middleNeed=()=>rowsNow().middle;
+    const frameNeed=()=>rowsNow().frame+view.middle;
     let overBudget=()=>need()>budget,middlePhase=false;
     const give=(can,apply,undo,family=null)=>{
       if(!view.tabs){while(need()>budget&&can()){apply();gave.push({undo,family});}return;}
       while(overBudget()&&can()){
-        const was=choices(),rows=need()-middleNeed();apply();
-        if((need()-middleNeed()===rows)!==middlePhase){restore(was);break;}
+        const was=choices(),rows=rowsNow().frame;apply();
+        if((rowsNow().frame===rows)!==middlePhase){restore(was);break;}
         gave.push({undo,family});
       }
     };
