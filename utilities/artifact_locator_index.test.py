@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -744,6 +745,50 @@ class ScanReadsTest(F.ProducerTestBase, IndexEquivalenceMixin):
         import artifact_request
         with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
             self.assertEqual(P._scan_layout(self.root), scan)
+
+    def test_the_layout_scan_answers_the_same_however_many_folders_are_read_at_once(self):
+        import artifact_producer_store as ST
+        cycles = [self._sealed_cycle(f"wide-{i}", f"wide-{i % 3}") for i in range(6)]
+        folders = [Path(row["cycle_dir"]) for row in cycles]
+        shutil.copytree(folders[0], folders[1].with_name("copy-of-another"))      # an ID seen twice
+        (folders[2].parent / "2026-01-01_by-hand" / "artifacts").mkdir(parents=True)
+        (folders[2].parent / "2026-01-01_by-hand" / "note.md").write_text("kept\n", encoding="utf-8")
+        (folders[3].parent / "a-link").symlink_to(folders[3].name)
+        (folders[4].parent / "cycles").mkdir()
+        (folders[5].parent / "a-file").write_text("", encoding="utf-8")
+        (self.root / "campaigns/2026-01-01_no-campaign").mkdir()
+        (self.root / "campaigns/zz-link").symlink_to(folders[0].parent.name)
+        wide = P._scan_layout(self.root)
+        with mock.patch.object(ST, "_READERS", 1):
+            one = P._scan_layout(self.root)
+        self.assertEqual(wide, one)
+        for part in ("campaigns", "cycles", "folder_campaign"):   # the order is an answer too
+            self.assertEqual(list(getattr(wide, part).items()), list(getattr(one, part).items()))
+        self.assertEqual({reason.split(" ")[0] for _where, reason in wide.blockers},
+                         {"id-seen-twice", "not-a-cycle", "symbolic-link", "old-cycles-layout", "no-campaign-id"})
+        self.assertEqual([where for where, _reason in wide.blockers], sorted(where for where, _reason in wide.blockers))
+
+    def test_a_reconcile_waits_for_several_folders_at_once(self):
+        # On a network share each of these reads is a round trip; one after another they were most of a begin.
+        import artifact_producer_cycle_ops as OPS
+        import artifact_producer_history as HIST
+        for i in range(2):
+            self._sealed_cycle(f"together-{i}", "together")
+        for module, name in ((OPS, "_look_at_folder"), (HIST, "_control_keys")):
+            with self.subTest(read=name):
+                real, under_way, together = getattr(module, name), [], threading.Event()
+
+                def read(*args):
+                    under_way.append(args)
+                    if len(under_way) > 1:
+                        together.set()
+                    self.assertTrue(together.wait(timeout=20), "read one after another")
+                    return real(*args)
+
+                with mock.patch.object(module, name, read):
+                    out = P.reconcile_root(self.root)
+                self.assertEqual(out["status"], "unchanged", out)
+                self.assertTrue(together.is_set())
 
     def test_a_damaged_marker_stops_a_reconcile_before_anything_is_recorded(self):
         # The campaign's index refuses a damaged marker. A hand-made change beside one, once recorded, would
