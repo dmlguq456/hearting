@@ -552,14 +552,19 @@ class VerificationLeaseTest(MacTest):
     LEASE = (sys.executable, str(ROOT / "utilities/verification-background-lease.py"), "--timeout", "60")
 
     def test_the_command_keeps_its_result_and_a_detached_process_ends_with_it(self):
-        left = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', \"import subprocess; "
-                "subprocess.run(['/bin/sleep', '300'])\"], start_new_session=True); print('ran'); sys.exit(3)")
+        # The command ends only once the Apple program is up: one that starts while its parent is being
+        # ended is an orphan nobody saw, which the lease cannot tell (process_row.lineage_environ).
+        left = ("import subprocess, sys; up = subprocess.Popen([sys.executable, '-c', \"import subprocess; "
+                "sleep = subprocess.Popen(['/bin/sleep', '300'], stdout=-3, stderr=-3); print(sleep.pid, flush=True); sleep.wait()\"],"
+                " start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True);"
+                " print(up.pid, up.stdout.readline().strip()); sys.exit(3)")
         for option in ((), ("--require-subreaper",)):
             with self.subTest(option=option):
                 done = subprocess.run([*self.LEASE, *option, "--", sys.executable, "-c", left], env=self.env,
                                       capture_output=True, text=True, timeout=60)
-                self.assertEqual((done.returncode, done.stdout), (3, "ran\n"), done.stderr)
-                self.assertIn("verification-scope-ended", done.stderr)
+                self.assertEqual(done.returncode, 3, done.stderr)
+                ended = done.stderr.partition("verification-scope-ended pids=")[2].split("\n")[0].split(",")
+                self.assertEqual(sorted(ended), sorted(done.stdout.split()), done.stderr)
                 self.assertEqual(self.own(), {})
 
     def test_an_opencode_start_reads_its_version_and_a_stalled_inspection_is_ended(self):
