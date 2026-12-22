@@ -80,15 +80,19 @@ def delegated(rows, running_routes, open_requests=None):
 
 def recent_memory(cwd, limit=2):
     """Spec E9 rules 37 (b), 46 (c): this repo's and the global newest saved memory records
-    (11-15, panel polish 5: both, newest first) from the journal Fleet reads (``memory.by_repo``'s
-    grouping and the global group of the same read), ``limit`` at most, and the journal path to
-    watch; ``([], [])`` without a cwd. A supersede names its replacement in the snippet; the
+    (11-15, panel polish 5: both, newest first), ``limit`` at most, and the paths to watch;
+    ``([], [])`` without a cwd. They are the store's own newest records (``memory.newest_records``).
+    Where the store cannot be read, the journal Fleet reads gives them (``memory.by_repo``'s
+    grouping and the global group of the same read): a supersede names its replacement in the snippet; the
     replacement's headline is asked for, and the replacement's own add right beside it names the
     same record, so it is shown once; the retired record's own older add is not shown. A global
     record written from this repo is in both groups and is shown once."""
     if not cwd:
         return [], []
     own, path = memory.recent_saved(project_of(cwd))
+    records, store = memory.newest_records(project_of(cwd), limit)
+    if records is not None:
+        return [{**row, "headline_id": row["id"]} for row in records], [path, *store]
     everywhere, _path = memory.recent_saved_global()
     rows, listed = [], set()
     for row in sorted(own + everywhere, key=lambda row: str(row.get("ts") or ""), reverse=True):
