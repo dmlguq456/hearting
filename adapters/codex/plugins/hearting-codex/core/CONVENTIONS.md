@@ -200,14 +200,17 @@ choose an allowed relief harness for low-risk, independently verifiable work whe
 the weaker output cannot silently become final; it records that semantic judgment
 instead of encoding a permanent vendor-capacity claim in
 portable core. User-local policy owns enabled harnesses, band membership, and
-promotion thresholds; installation creates it once from available runtimes and
+promotion thresholds; installation creates it once, connecting the runtimes that are
+installed and signed in (with none confirmed, those installed), and
 subsequent updates preserve it.
 
-The bands are a recommended default, not a wall. A policy that breaks one (a band
-naming a disabled harness, OpenCode in a deep band, an empty or disjoint
+The bands are a recommended default, not a wall. A policy that breaks one
+(OpenCode in a deep band, an empty or disjoint
 quality-peer pair, an OpenCode-only setup) is still read as written: the validator
 prints `warning=` lines, readers use the normalized policy, and only structural
-damage rejects the file. A harness left out of a profile means "skip it for
+damage rejects the file. `hearting connect <name>` and `hearting disconnect <name>`
+change the enabled list; a disconnected harness keeps its rows, which readers skip
+without a warning until it is connected again. A harness left out of a profile means "skip it for
 this profile" (the shipped `deep` omits OpenCode). Every enabled harness is a
 worker candidate; the optional `allocation.harness_weights` block scales a harness's
 target share of default placements in the `balanced` strategy (the shipped default
