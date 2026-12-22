@@ -6,10 +6,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
+import gc
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import signal
 import stat
@@ -40,6 +42,7 @@ from dispatch_completion_join import (  # noqa: E402
     ensure_completion_record,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
+import dispatch_registry_cache  # noqa: E402
 from dispatch_receipt_identity import TERMINAL_CLASSIFICATIONS  # noqa: E402
 import peer_obligations  # noqa: E402
 import shared_readiness  # noqa: E402
@@ -383,7 +386,8 @@ def _session_owner_rows(
 ) -> list[tuple[str, float]]:
     """`_session_owner_states` without the status column."""
 
-    return [(attempt_id, age) for attempt_id, age, _status in _session_owner_states(jobs, session, statuses)]
+    return [(attempt_id, age) for attempt_id, age, _status
+            in _session_owner_states_in_child(jobs, session, statuses)]
 
 
 def _session_owner_states(
@@ -447,6 +451,60 @@ def _session_owner_states(
     return rows
 
 
+def _session_owner_states_in_child(
+    jobs: Path, session: str, statuses: frozenset[str]
+) -> list[tuple[str, float, str]]:
+    """`_session_owner_states`, run by a forked child that hands back only its rows.
+
+    The scan unfolds the whole registry (text, lines, a dict per attempt), and
+    the freed heap stayed with a process that then waits for hours: ~350MB per
+    awaited attempt on a 54MB registry (2026-12-22). The child takes that memory
+    with it. Anything but a complete answer -- no pipe, no fork, a child that
+    raised, died, or is still silent after `HOLD_MAX_SECONDS` -- is scanned here
+    instead, so the caller gets the same rows or the same error either way."""
+
+    try:
+        reader, writer = os.pipe()
+    except OSError:
+        return _session_owner_states(jobs, session, statuses)
+    try:
+        child = os.fork()
+    except OSError:
+        os.close(reader)
+        os.close(writer)
+        return _session_owner_states(jobs, session, statuses)
+    if child == 0:
+        try:
+            os.close(reader)
+            with os.fdopen(writer, "w", encoding="utf-8") as answer:
+                json.dump(_session_owner_states(jobs, session, statuses), answer)
+        finally:
+            os._exit(0)  # an incomplete answer does not parse; no traceback, no inherited exit handler
+    os.close(writer)
+    answered = False
+    try:
+        deadline = time.monotonic() + HOLD_MAX_SECONDS
+        parts: list[bytes] = []
+        while select.select([reader], [], [], max(0.0, deadline - time.monotonic()))[0]:
+            part = os.read(reader, 65_536)
+            if not part:
+                answered = True
+                break
+            parts.append(part)
+        rows = [(attempt_id, age, status) for attempt_id, age, status in json.loads(b"".join(parts))]
+    except (OSError, ValueError):
+        rows = None
+    finally:
+        os.close(reader)
+        try:
+            if not answered:
+                os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+        except OSError:
+            pass  # already reaped
+    return _session_owner_states(jobs, session, statuses) if rows is None else rows
+
+
 def _arm_window() -> int:
     return _bounded_number(
         "AGENT_CLAUDE_REWAKE_ARM_WINDOW_SECONDS", DEFAULT_ARM_WINDOW_SECONDS, 30, 86_400
@@ -485,7 +543,7 @@ def registry_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
     window = _arm_window()
     named = _single(_fields(_stdout(payload.get("tool_response"))), "attempt_id")
     refusal: ArmRefusal | None = None
-    rows = _session_owner_states(jobs, session, RECEIPT_ROW_STATUSES)
+    rows = _session_owner_states_in_child(jobs, session, RECEIPT_ROW_STATUSES)
     open_rows = {attempt_id for attempt_id, _age, status in rows if status in ARM_ROW_STATUSES}
     # A row that already ran to `done` is never a *new* claim (its completion
     # is the sweep's), but one whose claim this session already holds -- a
@@ -545,7 +603,7 @@ def boundary_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
     window = _arm_window()
     claims: list[tuple[Launch, ArmClaim]] = []
     refusal: ArmRefusal | None = None
-    for attempt_id, age, status in _session_owner_states(jobs, session, RECEIPT_ROW_STATUSES):
+    for attempt_id, age, status in _session_owner_states_in_child(jobs, session, RECEIPT_ROW_STATUSES):
         fresh = status in ARM_ROW_STATUSES and age <= window
         path = arm_path(jobs, attempt_id)
         if not fresh and not path.exists():
@@ -752,7 +810,12 @@ def arm_path(jobs: Path, attempt_id: str) -> Path:
 
 def _read_arm(path: Path) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if not text.strip("\0"):
+            # `_write_arm` renames a whole file into place, so only a machine that stopped before
+            # the bytes reached the disk leaves a blank one: who held it is lost, and gone.
+            return {"state": "blank", "attempt_id": path.stem, "arms": 0}
+        value = json.loads(text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -897,6 +960,11 @@ def _reclaim_refusal(existing: dict[str, Any], jobs: Path, session: str, *, now:
     The record's own refusals come first; the registry and lineage are read
     only for a record that may still be claimable."""
 
+    if existing.get("state") == "blank":
+        # Re-taken like any wait whose holder died; the registry row alone says whose it is.
+        metadata = _row_metadata(jobs, existing.get("attempt_id"))
+        owned = None if metadata is None else seat_handover.owns(metadata, session, jobs)
+        return None if owned else "handover-unreadable" if owned is None else "foreign-session"
     refusal = _record_refusal(existing, time.time() if now is None else now)
     if refusal is not None:
         return refusal
@@ -971,7 +1039,7 @@ def _prune_arm_directory(directory: Path, now: float) -> None:
             if state == "ended":
                 entry.unlink()
             elif age >= ARM_RETENTION_ANY_SECONDS and (
-                state in {"lapsed", "unreadable"} or not _holder_alive(record.get("holder"))
+                state in {"lapsed", "unreadable", "blank"} or not _holder_alive(record.get("holder"))
             ):
                 entry.unlink()
         except OSError:
@@ -1084,6 +1152,22 @@ def _bounded_number(name: str, default: int, minimum: int, maximum: int) -> int:
     return min(maximum, max(minimum, value))
 
 
+def _release_read_caches() -> None:
+    """Hold no registry view or seat lineage through a wait that reads neither.
+
+    Arming read both, and an open row's wait looks at neither again until the run
+    closes, hours later. Each is checked against the current files on every use, so
+    the next read gives the same answer; meanwhile the memory, and the replaced
+    `jobs.log` the view keeps open, go back to the system."""
+
+    if not (dispatch_registry_cache.metrics_snapshot()["cache_entries"] or seat_handover._LINEAGE_GRAPH_CACHE):
+        return
+    dispatch_registry_cache.clear_cache()
+    seat_handover._LINEAGE_GRAPH_CACHE.clear()
+    gc.collect()  # also empties the interpreter's free lists, which pin otherwise empty arenas
+    peer_obligations.release_freed_memory()
+
+
 def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                              deadline: float | None = None) -> tuple[str, str]:
     interval = _bounded_number(
@@ -1124,6 +1208,7 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
             except (OSError, ValueError, RuntimeError):
                 return "bridge-error", "readiness-observation-unreadable"
             result = shared_readiness.current_result(duty, identity)
+            closed = False
             if result is not None:
                 state = result.get("state")
                 if state == "ready":
@@ -1132,7 +1217,8 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                     return "attention", "terminal-failure-or-unclosed"
                 if state == "contract-error":
                     return "bridge-error", "readiness-contract-error"
-                if any(child.get("status") == "done" for child in result.get("children") or ()):
+                closed = any(child.get("status") == "done" for child in result.get("children") or ())
+                if closed:
                     # The run is closed but not settled. The runner only observes, and the
                     # settlement `ready` needs is made by the call that makes the record, so
                     # this carrier calls it here: after `ready` would wait for itself.
@@ -1143,6 +1229,8 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                 return "timeout", f"owner-not-quiescent-after-{maximum}s"
             if gate_probe is not None and gate_probe():
                 return "gate", "human-gate-open"
+            if not closed:
+                _release_read_caches()
             time.sleep(min(interval, remaining))
     finally:
         try:

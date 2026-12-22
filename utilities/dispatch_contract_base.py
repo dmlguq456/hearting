@@ -502,10 +502,15 @@ def agent_home_equivalent(a: str | Path, b: str | Path) -> bool:
 
     Stored/compared state paths must keep pointer form (no `.resolve()`); use
     this helper only at comparison sites, never to normalize a path before
-    writing or persisting it.
+    writing or persisting it. A path the source host recorded in a dispatch
+    root restored from it equals the same place in that root.
     """
 
-    return Path(a).resolve(strict=False) == Path(b).resolve(strict=False)
+    left, right = Path(a).resolve(strict=False), Path(b).resolve(strict=False)
+    if left == right:
+        return True
+    from dispatch_contract_roots import names_restored_path
+    return names_restored_path(left, right) or names_restored_path(right, left)
 
 
 def resolve_model_governor_root(

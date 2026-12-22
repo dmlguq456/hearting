@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from ..model import Session, etime_to_min, EXEC_WAIT_COMMS
 
@@ -17,6 +18,7 @@ _UTILITIES = str(Path(__file__).resolve().parents[3] / "utilities")
 if _UTILITIES not in sys.path:
     sys.path.insert(0, _UTILITIES)
 import claude_process_identity  # noqa: E402
+import process_row  # noqa: E402
 # Whether a start Claude Code wrote down names a process start: Fleet reads the one judgment here.
 from process_row import same_start  # noqa: E402,F401
 from runtime_observation import observe_once, observation_scope_active  # noqa: E402
@@ -37,6 +39,93 @@ class _CensusRows(list):
     def mark_incomplete(self, reason):
         self.census_complete = False
         self.census_reasons = tuple(dict.fromkeys((*self.census_reasons, reason)))
+
+
+# --- One process, Linux /proc or macOS libproc ---------------------------------------------
+# macOS reads go through utilities/process_row.py. As on Linux, a process that cannot be read
+# raises OSError and every reader below answers "unread", never "gone".
+
+def _macos():
+    return sys.platform == "darwin"
+
+
+def _stat_fields(pid):
+    """The words after comm in /proc/<pid>/stat: [0] state, [1] parent pid, [19] start (field 22).
+
+    macOS fills those three. An unread process raises OSError (or ValueError for a torn line)."""
+    if _macos():
+        process = process_row.row(int(pid))
+        if process is None:
+            raise OSError("process unread")
+        return [process["state"], str(process["parent"]), *[""] * 17, process["start"]]
+    with open("/proc/%s/stat" % pid) as f:
+        data = f.read()
+    return data[data.rindex(")") + 1:].split()   # comm (field 2) may itself hold spaces/parens
+
+
+def _raw_cmdline(pid, limit=None):
+    """The process's argument words as NUL-separated bytes, at most ``limit``; OSError when unread."""
+    if _macos():
+        words = process_row.argv(int(pid))
+        if words is None:
+            raise OSError("process arguments unread")
+        return b"".join(word + b"\0" for word in words)[:limit]
+    with open("/proc/%s/cmdline" % pid, "rb") as handle:
+        return handle.read() if limit is None else handle.read(limit)
+
+
+def _raw_environ(pid):
+    """The process's ``KEY=value`` entries as bytes; OSError when unread."""
+    if _macos():
+        entries = process_row.environ(int(pid))
+        if entries is None:
+            raise OSError("process environment unread")
+        return entries
+    with open("/proc/%s/environ" % pid, "rb") as handle:
+        return handle.read().split(b"\0")
+
+
+def _macos_name(name):
+    """A process name as Linux ``comm`` gives it: Codex's release binary started without its link is ``codex``."""
+    return "codex" if name and name.startswith("codex-") and name.endswith("-apple-darwin") else name
+
+
+def pid_visible(pid):
+    """Whether the process is there now, readable or not: False is the one proof it is gone."""
+    return process_row.exists(int(pid)) if _macos() else os.path.exists("/proc/%s" % pid)
+
+
+@observe_once(immutable=True)
+def _macos_processes():
+    """macOS: ``(complete, rows)`` of this user's processes, what Linux asks ``ps`` for; None when unread.
+
+    A row is ``(pid, parent, age in seconds, terminal, name, arguments)``. An unread process
+    leaves ``complete`` False: it may be a session.
+    """
+    read = process_row.own_processes()
+    if read is None:
+        return None
+    now, rows = int(time.time()), []
+    for process in read[0]:
+        rows.append((process["pid"], process["parent"], max(0, now - int(process["start"])),
+                     process_row.terminal_name(process["tty"]), _macos_name(process["name"]),
+                     " ".join(word.decode("utf-8", "replace") for word in process["argv"])))
+    return read[1], tuple(rows)
+
+
+def _macos_ps_lines():
+    """`_ps_lines` for macOS: the same four columns."""
+    read = _macos_processes()
+    if read is None:
+        return _CensusRows(complete=False, reasons=("process-list-unread",))
+    lines = []
+    for pid, _parent, age, _tty, name, args in read[1]:
+        hours, rest = divmod(age, 3600)
+        etime = "%d-%02d:%02d:%02d" % (hours // 24, hours % 24, rest // 60, rest % 60)
+        # comm is one column here; a name with spaces ("Google Chrome Helper") is no runtime's.
+        lines.append("%d %s %s %s" % (pid, "_".join(name.split()) or "?", etime, args))
+    return _CensusRows(lines, complete=read[0], reasons=() if read[0] else ("process-unread",))
+
 
 # Managed (client-server) Codex keeps one state dir per session and carries its socket
 # paths in argv: `--listen unix://<dir>/app-server.sock` on the session process that owns
@@ -107,8 +196,7 @@ def _shared_codex_daemon(args):
 def is_shared_codex_daemon(pid):
     """Read-only live argv check for callers that start from a PID, not ``scan``."""
     try:
-        with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
-            args = handle.read(16384).decode("utf-8", "replace").replace("\0", " ")
+        args = _raw_cmdline(int(pid), 16384).decode("utf-8", "replace").replace("\0", " ")
     except (OSError, TypeError, ValueError):
         return False
     return _shared_codex_daemon(args)
@@ -134,7 +222,11 @@ def _user_ps_args(columns):
 
 @observe_once
 def _read_cwd(pid):
-    """(resolved cwd, orphan?) — orphan = /proc/<pid>/cwd symlink ended in ' (deleted)'."""
+    """(resolved cwd, orphan?) — orphan = /proc/<pid>/cwd symlink ended in ' (deleted)'.
+
+    macOS has no such mark, so a folder is never called deleted there."""
+    if _macos():
+        return process_row.cwd(int(pid), claude_process_identity._PATH_READ_SECONDS) or "", False
     try:
         target = os.readlink("/proc/%d/cwd" % pid)
     except OSError:
@@ -148,12 +240,11 @@ def _read_cwd(pid):
 def read_environ(pid):
     """/proc/<pid>/environ → dict[str,str] (or {} on failure). pid: int or str. Read-only, same-user only."""
     try:
-        with open("/proc/%s/environ" % pid, "rb") as handle:
-            raw = handle.read()
+        entries = _raw_environ(pid)
     except OSError:
         return {}
     env = {}
-    for kv in raw.split(b"\0"):
+    for kv in entries:
         if b"=" in kv:
             k, v = kv.split(b"=", 1)
             env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
@@ -272,8 +363,7 @@ def codex_effective_cwd(argv, observed_cwd, launch_cwd=None):
 @observe_once
 def _read_argv(pid):
     try:
-        with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
-            return [part.decode("utf-8", "replace") for part in handle.read().split(b"\0") if part]
+        return [part.decode("utf-8", "replace") for part in _raw_cmdline(int(pid)).split(b"\0") if part]
     except (OSError, TypeError, ValueError):
         return []
 
@@ -281,6 +371,9 @@ def _read_argv(pid):
 @observe_once(immutable=True)
 def _visible_pids():
     """A fresh membership observation for the current passive collection pass."""
+    if _macos():
+        listed = process_row.pids()
+        return None if listed is None else frozenset(listed)
     try:
         with os.scandir('/proc') as entries:
             return frozenset(int(entry.name) for entry in entries if entry.name.isdigit())
@@ -308,16 +401,9 @@ def read_proc_start(pid):
         except (TypeError, ValueError):
             return None
     try:
-        with open("/proc/%s/stat" % pid) as f:
-            data = f.read()
-    except (OSError, ValueError):
-        return None
-    try:
-        rest = data[data.rindex(")") + 1:].split()
-        if rest[0] == "Z":
-            return None
-        return rest[19]           # field 22 = index 19 after (pid, comm) are consumed
-    except (ValueError, IndexError):
+        fields = _stat_fields(pid)
+        return None if fields[0] == "Z" else fields[19]
+    except (OSError, ValueError, IndexError):
         return None
 
 
@@ -332,9 +418,7 @@ def is_terminal_state(pid):
     share the rule of.
     """
     try:
-        with open("/proc/%s/stat" % pid) as f:
-            data = f.read()
-        return data[data.rindex(")") + 1:].split()[0] in ("Z", "X")
+        return _stat_fields(pid)[0] in ("Z", "X")
     except (OSError, ValueError, IndexError):
         return False
 
@@ -349,15 +433,15 @@ _PROVENANCE_COMMS = (
 @observe_once
 def _ppid_of(pid):
     try:
-        with open("/proc/%s/stat" % pid) as f:
-            data = f.read()
-        return int(data[data.rindex(")") + 1:].split()[1])   # field 4 = ppid
+        return int(_stat_fields(pid)[1])
     except (OSError, ValueError, IndexError):
         return None
 
 
 @observe_once
 def _comm_of(pid):
+    if _macos():
+        return _macos_name(process_row.name(int(pid)))
     try:
         with open("/proc/%s/comm" % pid) as f:
             return f.read().strip()
@@ -372,7 +456,11 @@ _INITIAL_PID_NAMESPACE = "pid:[4026531836]"
 
 
 def initial_pid_namespace():
-    """True when this process runs in the initial PID namespace; unreadable is False."""
+    """True when this process runs in the initial PID namespace; unreadable is False.
+
+    macOS has no PID namespaces: every caller sees the one process table."""
+    if _macos():
+        return True
     try:
         return os.readlink("/proc/self/ns/pid") == _INITIAL_PID_NAMESPACE
     except OSError:
@@ -430,6 +518,8 @@ def provenance(pid, max_depth=6):
 
 @observe_once
 def _ps_lines():
+    if _macos():
+        return _macos_ps_lines()
     # COLUMNS pinned huge: Claude Code injects terminal width into the statusline env and
     # ps truncates args= to COLUMNS, which would break argv matching downstream
     # (observed in statusline.sh:108). Harmless for procscan's comm match but kept for the shared
@@ -506,9 +596,7 @@ _EXEC_SANDBOX_COMMS = ("codex-linux-sandbox", "codex-linux-san", "bwrap")
 def _exec_identity(pid):
     """One local PID/start/parent observation; unreadable is not absence proof."""
     try:
-        with open("/proc/%s/stat" % pid) as handle:
-            raw = handle.read()
-        fields = raw[raw.rindex(")") + 1:].split()
+        fields = _stat_fields(pid)
         if fields[0] in ("Z", "X"):
             return None
         return (int(fields[1]), fields[19])
@@ -521,8 +609,7 @@ def _exec_is_wrapper(pid, comm):
         return True
     if comm in ("python", "python3"):
         try:
-            with open("/proc/%s/cmdline" % pid, "rb") as handle:
-                args = handle.read(16384).decode(errors="replace").split("\0")
+            args = _raw_cmdline(pid, 16384).decode(errors="replace").split("\0")
             return any(os.path.basename(arg) == "verification-background-lease.py"
                        for arg in args[1:3])
         except OSError:
@@ -557,8 +644,7 @@ def _exec_is_helper(pid, comm):
         # carry no marker, so match the script basename in cmdline, as
         # `_exec_is_wrapper` does for the background lease.
         try:
-            with open("/proc/%s/cmdline" % pid, "rb") as handle:
-                args = handle.read(16384).decode(errors="replace").split("\0")
+            args = _raw_cmdline(pid, 16384).decode(errors="replace").split("\0")
             if any(os.path.basename(arg) in ("opencode_tui_exit.py", "codex_tui_exit.py")
                    for arg in args[1:3]):
                 return True
@@ -581,8 +667,7 @@ def _opencode_snapshot_maintenance(pid):
     if not os.path.isabs(data):
         return False
     try:
-        with open("/proc/%s/cmdline" % pid, "rb") as handle:
-            raw = handle.read(16385)
+        raw = _raw_cmdline(pid, 16385)
         if len(raw) > 16384:
             return False
         args = raw.decode(errors="replace").split("\0")
@@ -607,6 +692,9 @@ def proc_tree():
     their own call — the same reason `_pid_ttys` is separate. comm is placed LAST because it
     can contain spaces; the numeric columns stay unambiguously splittable.
     """
+    if _macos():
+        return {pid: (parent, age, name)
+                for pid, parent, age, _tty, name, _args in (_macos_processes() or (False, ()))[1]}
     argv = _user_ps_args("pid=,ppid=,etimes=,comm=")
     if argv is None:
         return {}
@@ -843,6 +931,8 @@ def exec_children(pid, tree=None, kids=None, min_age=0,
 def _pid_ttys():
     """{pid: 'pts/N'} controlling tty per process (separate cheap ps so the main _ps_lines
     contract, shared with the dispatch scan, stays untouched). '?' (no tty) is kept as-is."""
+    if _macos():
+        return {pid: tty for pid, _parent, _age, tty, _name, _args in (_macos_processes() or (False, ()))[1]}
     argv = _user_ps_args("pid=,tty=")
     if argv is None:
         return {}

@@ -29,6 +29,7 @@ import json
 import random
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -524,24 +525,22 @@ const checks={};
     // three rows. Two identical scans before that read finishes can both be stale.
     const records=async()=> (await until(s=>!box(s)&&hasButton(s)&&has(/│ MEM +│/)(s)
       &&has('MEMREC_ONE')(s)&&has('MEMREC_TWO')(s),'the records tab with STATUS and both memories')).s;
-    // Every popup lists MEM in its footer. Only the title identifies the open section.
-    const memOpen=s=>box(s)?.rows[0].includes('MEM')&&popupHas('MEMREC_ONE_END')(s);
+    // Every popup lists MEM in its footer. Only the title identifies the open section. (12-22: a list, read from the store when it opens.)
+    const memOpen=s=>box(s)?.rows[0].includes('MEM')&&popupHas('MEM_THIRD')(s),twoOpen=popupHas('│ MEMREC_TWO_BODY');
     await tab('기록');
     const panel=await records();
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
     // (12-02: a record on up to two rows: the long one's second row ends in `…`, its end not there.)
     {const i=panel.findIndex(l=>l.includes('MEMREC_ONE'));checks.row_cut=i>=0&&(panel[i+1]||'').includes('…')&&!panel.some(l=>l.includes('MEMREC_ONE_END'));}
     const spot=await at('MEMREC_TWO');await press(spot.x,spot.y,0);
-    let r=await until(memOpen,'the MEM popup from the record',3000);
+    let r=await until(s=>memOpen(s)&&twoOpen(s),'the MEM popup on the record, open',10000);
     const b=box(r.s);checks.title=b.rows[0];checks.foot=b.rows.at(-1);
-    checks.whole=popupHas('MEMREC_ONE_END')(r.s);checks.second=popupHas('MEMREC_TWO second record')(r.s);
-    // (Both records fit the popup, so it stands at its top: the first row is the newest record's head.)
-    checks.first_row=body(r.s)[0];
+    checks.chosen=body(r.s).find(l=>l.includes('▶'))||'';checks.day=body(r.s)[0];
     await close();
     // The head opens it too; ←→ walk the sections (MEM is the last).
     await records();
     const head=await at(/│ MEM +│/);await press(head.x+2,head.y,0);
-    r=await until(memOpen,'the MEM popup from its head');checks.head_first=body(r.s)[0];
+    r=await until(memOpen,'the MEM popup from its head',10000);checks.head_first=body(r.s)[1];checks.head_open=twoOpen(r.s);
     await step('\x1b[D',s=>{const b=box(s);return !!b&&!b.rows[0].includes('MEM');},'a section before MEM');
     await step('\x1b[C',memOpen,'MEM again by →');checks.walk=true;
     await close();
@@ -649,8 +648,8 @@ class PtyTest(unittest.TestCase):
             'system': {}, 'routes': [], 'sessions': [{'tag': 'e1', 'repo_id': 'proj', 'harness': 'claude', 'state': 'idle',
                                                       'title': '이 창'}]}, ensure_ascii=False))
         if scenario == 'mem':
-            # 11-20: two saved memory records (global, so any folder reads them) in the case's own journal; the MEM section stands
-            # from them, and its popup reads each whole (the snippet is the body the journal keeps).
+            # 11-20: two saved memory records (global, so any folder reads them); 12-22: in the case's own store, their save times in its
+            # journal. A third is older than the five the panel holds: only the popup's own reading has it.
             journal = Path(self.env['XDG_STATE_HOME']) / 'agent-memory/write-events.jsonl'
             journal.parent.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - 300))
@@ -658,6 +657,15 @@ class PtyTest(unittest.TestCase):
                                                     'id': 'mem-%d' % n, 'snippet': snippet}) for n, snippet in enumerate((
                 'MEMREC_ONE first record body line, which goes on and on so that the one row cuts it short of its end MEMREC_ONE_END',
                 'MEMREC_TWO second record')) ) + '\n')
+            today = time.strftime('%Y-%m-%d', time.localtime(time.time() - 300))
+            kept = [('MEMREC_ONE first record body line, which goes on and on so that the one row cuts it short of its end MEMREC_ONE_END', today),
+                    ('MEMREC_TWO second record\nMEMREC_TWO_BODY', today), *(('MEM_OLD %d' % n, '2026-01-02') for n in range(3)), ('MEM_THIRD', '2026-01-01')]
+            store = Path(self.env['XDG_DATA_HOME']) / 'hearting/memory'; store.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(store / 'memory.db'))
+            db.execute('CREATE TABLE records (id, tier, scope, type, cwd_origin, created, updated, body, headline, topics, artifact_refs, status, injection_flag)')
+            db.executemany("INSERT INTO records VALUES (?, 'durable', 'global', 'decision', '', ?, ?, ?, ?, '[]', '[]', 'active', 0)",
+                           [('mem-%d' % n, day, day, text, text.split('\n')[0]) for n, (text, day) in reversed(list(enumerate(kept)))])
+            db.commit(); db.close()
         if scenario == 'backlog':
             (control / 'messages').write_text('')
             # 11-21: a backlog document in the artifact root: this window's campaign group (the newest document's folder) first, another group folded.
@@ -722,9 +730,10 @@ class PtyTest(unittest.TestCase):
         self.assertEqual(checks['rows'], 2, checks)                      # each record's first row (12-02: up to two rows a record)
         self.assertTrue(checks['row_cut'], checks)                        # the long record's second row ends in `…`, its end is not there
         self.assertIn('MEM', checks['title'], checks)
-        self.assertTrue(checks['whole'] and checks['second'], checks)     # the popup reads the record whole
-        self.assertIn('◆ global · decision', checks['first_row'], checks)  # each record's head: the mark, its scope, its kind and its age
-        self.assertIn('◆ global · decision', checks['head_first'], checks)
+        self.assertRegex(checks['chosen'], '▶ ◆ decision +MEMREC_TWO second record', checks)   # the popup stands on it, its body under it
+        self.assertRegex(checks['day'], '(오늘|어제) 2 ─', checks)
+        self.assertRegex(checks['head_first'], '▶ ◆ decision +MEMREC_ONE', checks)               # from the head: the top, nothing opened
+        self.assertFalse(checks['head_open'], checks)
         self.assertTrue(checks['walk'], checks)
 
     def test_the_backlog_part_lists_three_items_and_its_popup_opens_on_the_one_pressed(self):

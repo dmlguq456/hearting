@@ -1039,7 +1039,7 @@ class WorkflowConclusion(unittest.TestCase):
 
 def receive_result(directory, pr, output):
     with M.MergeTurn(directory, pr, emit=lambda _: None, interval=0.01) as turn:
-        output.put((pr, turn.result))
+        output.put((pr, turn.results.get(pr)))
 
 
 class ResultDelivery(unittest.TestCase):
@@ -1072,6 +1072,85 @@ class ResultDelivery(unittest.TestCase):
             leader.settle(22, result)
             self.assertEqual(self.messages.get(timeout=3), (22, result))
             self.assertEqual(self.messages.get(timeout=3), (22, result))
+
+
+def lead_and_settle_one(directory, entered, output):
+    with M.MergeTurn(directory, 11, emit=lambda _: None, interval=0.01) as leader:
+        entered.set()
+        deadline = time.monotonic() + 10
+        while len(leader.collect()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        output.put(leader.collect())
+        leader.settle(22, M.outcome(22, True, "merge-22"))
+
+
+class SeveralPrsInOneCall(unittest.TestCase):
+    setUp = Contention.setUp
+    stop_children = Contention.stop_children
+    queued = Contention.queued
+
+    def run_turn(self, client, prs, batch=True):
+        client.identity = "github.com/owner/repo"
+        client.batch_allowed = lambda: batch
+        lines = []
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}), \
+                M.MergeTurn(self.root, *prs, emit=lines.append) as turn:
+            merged = M.run_turn(client, turn, emit=lines.append, sleep=lambda _: None)
+        self.assertEqual(json.loads((self.root / "line.json").read_text()), [])
+        return merged, turn.results, lines
+
+    def test_one_call_validates_every_pr_in_one_batch(self):
+        client = BatchClient([11, 22, 33])
+        merged, results, lines = self.run_turn(client, [11, 22, 33, 22])
+        self.assertTrue(merged)
+        self.assertEqual(client.validations, [[11, 22, 33]])
+        self.assertEqual(sorted(results), [11, 22, 33])
+        self.assertEqual(lines[:2], ["merge-line: turn PR=#11,#22,#33", "merge-line: batch PRs=11,22,33"])
+
+    def test_a_failed_pr_fails_the_call_and_the_others_still_merge(self):
+        client = BatchClient([11, 22, 33])
+        client.bad = {22}
+        merged, results, _ = self.run_turn(client, [11, 22, 33])
+        self.assertFalse(merged)
+        self.assertEqual([pr for pr, _ in client.merges], [11, 33])
+        self.assertEqual({pr: row["ok"] for pr, row in results.items()}, {11: True, 22: False, 33: True})
+
+    def test_without_batches_each_pr_takes_the_original_path(self):
+        client = BatchClient([11, 22])
+        client.contains_base = lambda *_: True
+        client.current[11]["isDraft"] = True
+        merged, results, lines = self.run_turn(client, [11, 22], batch=False)
+        self.assertFalse(merged)
+        self.assertEqual(client.validations, [])
+        self.assertEqual(client.merges, [(22, "head-22")])
+        self.assertIn("closed or draft", results[11]["message"])
+        self.assertIn(results[11]["message"], lines)
+
+    def test_a_waiting_call_is_collected_whole_and_later_leads_only_what_is_left(self):
+        entered = self.ctx.Event()
+        child = self.ctx.Process(target=lead_and_settle_one, args=(self.root, entered, self.messages))
+        child.start()
+        self.children.append(child)
+        self.assertTrue(entered.wait(5))
+        with M.MergeTurn(self.root, 22, 33, emit=lambda _: None, interval=0.01) as turn:
+            self.assertEqual(self.messages.get(timeout=5), [11, 22, 33])
+            self.assertEqual((list(turn.results), turn.unsettled(), turn.collect()), ([22], [33], [33]))
+        child.join(5)
+        self.assertEqual(child.exitcode, 0)
+
+    def test_the_command_takes_several_numbers(self):
+        client = BatchClient([11, 22])
+        client.identity = "github.com/owner/repo"
+        client.batch_allowed = lambda: True
+        reminded = []
+        with mock.patch.object(M, "GitHub", lambda: client), \
+                mock.patch.object(sys, "argv", ["merge-line.py", "11", "22"]), \
+                mock.patch.object(M.signal, "signal"), mock.patch("builtins.print"), \
+                mock.patch.object(M, "remind_backlog", reminded.append), \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            self.assertEqual(M.main(), 0)
+        self.assertEqual(client.validations, [[11, 22]])
+        self.assertEqual(reminded, [11, 22])
 
 
 class RealIntegration(unittest.TestCase):
