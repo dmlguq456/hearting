@@ -672,7 +672,7 @@ class StageHandoffNoticeTest(unittest.TestCase):
             with self.subTest(harness=harness):
                 _proc, identity = self.process()
                 self.rows(harness, owner=identity)
-                for after in (6.1, 30.0, 70.0, 599.0):   # 70 s: the longest measured healthy hand-over
+                for after in (6.1, 30.0, 70.0, 599.0):   # recorded hand-overs: median 5 s, 527 of 529 inside the window
                     self.assertEqual(self.observe(after), [], after)
                     self.assertEqual(self.signature, ())   # nothing keeps the runner awake for it either
                     self.assertEqual(self.running, {"rt-handoff"})
