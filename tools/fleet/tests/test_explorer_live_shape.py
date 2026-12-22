@@ -38,6 +38,12 @@ def route_extension(key, value):
         return pair(value) and optional_pct(value[0]) and optional_number(value[1])
     if key in ("current", "closed"):
         return type(value) is bool
+    if key == "worker_attempt":
+        return isinstance(value, str) and bool(value)
+    if key == "now_views":
+        # The attempts the route's rows name, one entry each (``지금 보기`` opens them).
+        return (isinstance(value, (list, tuple)) and all(type(item).__name__ == "Target" and item.attempt for item in value)
+                and len({item.attempt for item in value}) == len(value))
     if key == "worker_context_index":
         return type(value) is int and value >= 0
     if key == "visibility":
@@ -209,7 +215,7 @@ def conform(live, samples, path, problems):
                 continue
             if path == "routes[]" and key in ("owner_gauge", "worker_contexts", "current",
                                               "worker_context_index", "visibility", "doer",
-                                              "closed"):
+                                              "closed", "now_views", "worker_attempt"):
                 if not route_extension(key, live[key]):
                     problems.append(f"{path}.{key}: invalid optional route field shape")
                 continue
