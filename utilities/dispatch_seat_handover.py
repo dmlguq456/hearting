@@ -3178,9 +3178,34 @@ def _record_locked(seat, harness: str, sid: str, event: str, source: str, now: f
     return row
 
 
+def _retire_rows(start: tuple, end: tuple) -> list:
+    """``(ledger key, row)`` of each recorded seat hand-over on the one way from ``start`` to ``end``, both
+    ``(harness, sid)``. A /clear on that way has none: work follows it by itself."""
+    graph = _writer_graph()
+    onward, recorded, found = dict(graph.seat_edges), {}, []
+    for key, rows in graph.ledger_rows.items():
+        for row in rows:
+            if row.get("source") == "retire":
+                recorded.setdefault((_st()._handover_origin(row), (row.get("harness"), row.get("sid"))), (key, dict(row)))
+    while start != end and start in onward:
+        hop = start, onward[start]
+        if hop in recorded:
+            found.append(recorded[hop])
+        start = onward[start]
+    return found
+
+
+def _writer_graph() -> LineageGraph:
+    """The lineage a writer goes by: one that cannot be read is unknown, not empty."""
+    try:
+        return _pass_lineage_graph()
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        raise RegistryUnreadable("handover-unreadable:" + str(exc)) from exc
+
+
 def record_retire_handover(predecessor_sid: str, predecessor_harness: str, successor_sid: str,
-                           successor_harness: str, *, env=None, jobs=None,
-                           now: Optional[float] = None, successor_seat=None, after=None) -> Optional[dict]:
+                           successor_harness: str, *, env=None, jobs=None, now: Optional[float] = None,
+                           successor_seat=None, after=None, again=False) -> Optional[dict]:
     """Record the current holder's transfer to its exact seat successor.
 
     A validated typed acceptance may call this before reply delivery or physical
@@ -3198,7 +3223,10 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
     seat proved by its immutable requester and original successor mark; its
     observer need not own that physical pane. ``after`` is the ``(harness, sid)``
     of the predecessor's last successor once that is confirmed over: the transfer
-    goes on from it, so what it had taken over is not left with it.
+    goes on from it, so what it had taken over is not left with it. What the
+    predecessor itself took up since goes the same way first, one recorded hop at a
+    time. ``again`` does that for a successor that is still there: the person hands
+    the seat on once more. A replay of either moves nothing more.
     """
     if not predecessor_sid or not successor_sid or predecessor_sid == successor_sid:
         return None
@@ -3213,11 +3241,26 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
         seat = dataclasses.replace(st.session_seat(seat, successor_harness, successor_sid),
                                    key=st._native_session_key(successor_harness, successor_sid))
     jobs = jobs or _default_jobs()
-    now = st.now_epoch() if now is None else now
-    if after is not None:
+    source, target = (predecessor_harness, predecessor_sid), (successor_harness, successor_sid)
+    if after is not None or again:
         held = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
-        if (held.state, held.harness, held.session_id) == ("confirmed", *after):
-            predecessor_harness, predecessor_sid = after
+        end = (held.harness, held.session_id)
+        if held.state == "confirmed" and end in (tuple(after or ()), target if again else ()):
+            for key, row in _retire_rows(source, end):
+                _record_retire_row(st._handover_origin(row), (row["harness"], row["sid"]),
+                                   _seat_of(key, read_snapshot(key)), jobs, now, end=end)
+            if end != target:
+                source = end
+    return _record_retire_row(source, target, seat, jobs, now)
+
+
+def _record_retire_row(predecessor: tuple, successor: tuple, seat, jobs, now, *, end=None) -> Optional[dict]:
+    """:func:`record_retire_handover`'s one row. With ``end`` the hop is recorded already and the seat has gone on
+    to ``end``: only what ``predecessor`` still holds is added to it, or nothing."""
+    st = _st()
+    predecessor_harness, predecessor_sid = predecessor
+    successor_harness, successor_sid = successor
+    now = st.now_epoch() if now is None else now
     # Never acquire another physical seat after the common mutation lock.
     # Lock order: destination seat -> lineage write -> source -> sorted bindings.
     with st.seat_lock(seat.key), st.seat_lock(LINEAGE_WRITE_KEY), \
@@ -3235,18 +3278,21 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
         source = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
         if source.state == "unreadable":
             raise RegistryUnreadable(source.reason)
-        prior = [r for values in seats.values() for r in values
+        prior = [] if end else [r for values in seats.values() for r in values
                  if (st.tidy_lineage_edge(r) is not None or r.get("source") == "retire")
                  and (st._handover_origin(r) == (predecessor_harness, predecessor_sid)
                       or isinstance(r.get("from"), str) and r["from"] == predecessor_sid
                       and r.get("source") == "retire")]
         if prior:
-            if (source.session_id, source.harness) == (successor_sid, successor_harness):
-                # Already this one's, directly or through a successor that ended in between.
-                prior = [r for values in seats.values() for r in values if r.get("source") == "retire"]
+            if (source.harness, source.session_id) == successor:
+                # Already this one's: directly, through a successor that ended in between, or by a /clear.
+                way = _retire_rows(predecessor, successor)
+                if way:
+                    return way[-1][1]
             return next((r for r in prior if (r["sid"], r["harness"]) ==
                          (successor_sid, successor_harness)), None)
-        if source.session_id != predecessor_sid:
+        now_at = (end or predecessor)[1]
+        if source.session_id != now_at:
             return None
         rows = {}
         if jobs:
@@ -3271,13 +3317,20 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
             source = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
             if source.state == "unreadable":
                 raise RegistryUnreadable(source.reason)
-            if source.session_id != predecessor_sid:
+            if source.session_id != now_at:
                 return None
             bindings = _deduplicate_bindings(binding for binding, _status in possible_rows
                 if effective_parent(rows[binding["attempt"]][1], jobs) == predecessor_sid)
+            if end and not bindings:
+                return None
             # If a job changed while waiting, transfer only the still-owned bindings.
-            kept = own_before["bindings"] if own_before and own_before["from"].get("sid") == successor_sid else []
+            kept = own_before["bindings"] if own_before and (
+                end or own_before["from"].get("sid") == successor_sid) else []
             union = _deduplicate_bindings([*kept, *bindings])
+            bound = _writer_graph().binding_rows
+            last = max((float(bound[key].get("ts") or 0) for key in map(_lineage_identity_key, bindings)
+                        if key in bound), default=0.0)
+            now = max(now, last + 0.001)  # after its last binding, as a route hand-off is
             row = {"ts": now, "harness": successor_harness, "sid": successor_sid,
                    "event": ROW_EVENT, "from": {"harness": predecessor_harness, "sid": predecessor_sid},
                    "source": "retire", "bindings": bindings}
@@ -3285,8 +3338,10 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
             if seat.kind == "project":
                 seat_data["session"] = {"harness": successor_harness, "sid": successor_sid}
             st.atomic_write_json(_snapshot_path(seat.key), {
-                "schema": SCHEMA, "seat": seat_data,
-                "from": {"harness": successor_harness, "sid": successor_sid}, "at": now,
+                # A seat that has gone on keeps its own snapshot; only the work it answers for grew.
+                **(own_before if end and own_before else {
+                    "schema": SCHEMA, "seat": seat_data,
+                    "from": {"harness": successor_harness, "sid": successor_sid}, "at": now}),
                 "bindings": union})
             _append_transition_row(seat, row)
             _bump_dispatch_edge_generation(jobs)

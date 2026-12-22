@@ -3081,11 +3081,14 @@ def _end_heirless_retire(store, duty):
                         observation={"phase": "cancelled", "reason": _HEIR_ENDED})
 
 
-def end_heirless_retires(source):
-    """Drop what a handoff booked for ``source``'s window; the caller confirmed its successor ended."""
+def end_heirless_retires(source, heir=None):
+    """Drop what a handoff booked for ``source``'s window; the caller confirmed its successor ended, or that
+    ``heir``, ``(harness, sid)``, sits there now (a /clear): only what another session asked for is dropped then."""
     store = peer_obligations.ObligationStore()
     for duty in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}):
-        if duty["intent"].get("handoff_ref") and _same_retire_source(duty["intent"].get("identity") or {}, source):
+        asked = duty["intent"].get("requester") or {}
+        if (duty["intent"].get("handoff_ref") and (asked.get("harness"), asked.get("session_id")) != heir
+                and _same_retire_source(duty["intent"].get("identity") or {}, source)):
             _end_heirless_retire(store, duty)
 
 

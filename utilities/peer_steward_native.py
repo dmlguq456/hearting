@@ -579,9 +579,9 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     if out:  # The runner's duty that sent it has nothing on its way to that session now, should the job come back.
         store = ObligationStore(root)
         for duty in store.list(kinds={"registered-batch"}):
-            seen = dict(duty.get("observation") or {})
-            if out == "delivery-peer-%s" % seen.pop("transfer_ref", ""):
-                store.update(duty["id"], observation=seen)
+            ref = (duty.get("observation") or {}).get("transfer_ref")
+            if ref and out == "delivery-peer-" + ref:
+                store.forget_transfer(duty["id"], ref)
     return out is False
 
 

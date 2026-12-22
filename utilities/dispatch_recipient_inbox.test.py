@@ -489,7 +489,7 @@ class ScopeBudgetTest(IsolatedCase):
 class EdgeGenerationWriterTest(IsolatedCase):
 
     def test_every_confirmed_edge_writer_bumps_and_activity_rows_do_not(self):
-        self.assertIn("_bump_dispatch_edge_generation", inspect.getsource(handover.record_retire_handover))
+        self.assertIn("_bump_dispatch_edge_generation", inspect.getsource(handover._record_retire_row))
         self.assertIn("_bump_dispatch_edge_generation", inspect.getsource(handover._record_locked))
         self.assertIn("bump_dispatch_edge_generation", inspect.getsource(tidy._fold_ledger))
         # Prompt and real-prompt activity rows are not edges: no bump there.
