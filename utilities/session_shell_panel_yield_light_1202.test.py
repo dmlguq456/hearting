@@ -116,8 +116,7 @@ const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(set
 // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
 const draw=a=>{globalThis.__calls=0;const v=pv.render({...a,tabGap:false});return {digest:digest(v,a.settings!==undefined),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.
-// (12-22: a tab answers for the panel with that row and without it.)
-const others=a=>TABS.some(t=>{if(t===a.tab)return false;const said=pv.render({...a,tab:t,tabGap:false},true);return typeof said==='object'?said.none:said;});const TABS=['work','requests','records'];
+const others=a=>TABS.some(t=>t!==a.tab&&pv.render({...a,tab:t},true));const TABS=['work','requests','records'];
 const out=given.cases.map(c=>{
   if(given.mode==='draw')return given.frames.map(frame=>draw({...args(c),frame}));
   const a=args(c),b=changed(c,c.kind);

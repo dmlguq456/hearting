@@ -3086,18 +3086,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes. (12-02, the work tab's boxes: the requests
     // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
     // 12-22 (the empty row over the tab row, `keepTabGap`): the frame is laid out with it and, where the tab row's rule would give way (`gives`), again
-    // without it, so that row never costs another; a tab that is asked answers for both at once, and both answers are kept, so the same screen
-    // drawn again asks no other tab.
+    // without it, so that row never costs another; the other tabs are asked about the layout at hand only, and each answer is kept, so the same
+    // screen drawn again asks no other tab.
     const bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
     let key,spare=false,gives=false;
     const ask=()=>{
       if(key===undefined){key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}}
-      if(key===null||yielded.key!==key||yielded.measure!==cellWidth){
-        const found={gap:false,none:false};
-        for(const t of TABS)if(t!==view.tab&&!(found.gap&&found.none)){const said=render({...arguments[0],tab:t,height},true);found.gap||=said.gap;found.none||=said.none;}
-        yielded={key,measure:cellWidth,...found};
-      }
-      return keepTabGap?yielded.gap:yielded.none;
+      if(key===null||yielded.key!==key||yielded.measure!==cellWidth)yielded={key,measure:cellWidth};
+      const gap=keepTabGap,said=gap?'withGap':'without';
+      yielded[said]??=TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},gap?'gap':true));
+      return yielded[said];
     };
     const layOut=gap=>{
       frameLadder(gap);
@@ -3130,11 +3128,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       return null;
     };
-    if(fromTab===true){
-      const gives=layOut(true),fewer=boxesHeld(),gap=fewer===null?gives:render({...arguments[0],directionBoxes:fewer},true).gap;
-      if(tabGapAt<0)return {gap,none:gap};
-      const bareGives=layOut(false),less=boxesHeld();
-      return {gap,none:less===null?bareGives:render({...arguments[0],directionBoxes:less},true).none};
+    // (asked by another tab: `true` about the layout without that row, `'gap'` about the one with it.)
+    if(fromTab===true||fromTab==='gap'){
+      const gives=layOut(fromTab==='gap'),fewer=boxesHeld();
+      return fewer===null?gives:render({...arguments[0],directionBoxes:fewer},fromTab);
     }
     layOut(fromTab?.room?fromTab.gap:true);
     let boxes=boxesHeld();

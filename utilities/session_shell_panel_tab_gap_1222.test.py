@@ -53,14 +53,17 @@ for(const n of [0,4,8])for(const width of [40,54])for(let height=8;height<=60;he
   if(n<8&&height>=40)assert(seen[0].endsWith('gap'),[n,width,height].join(' '));
 }
 assert(stood>100,String(stood));
-// Each draw of a panel, the other tabs' included, asks for the questions: counted by it.
+// Each draw of a panel, the other tabs' included, asks for the questions: counted by it. A first draw asks the two other tabs once, and once more
+// only where the empty row would cost the tab row its rule; the same screen drawn again asks none.
+let twice=0,first3=0;
 for(const n of [4,8])for(let height=16;height<=60;height++)for(const tab of TABS){
   let calls=0;const m=model(n);
   const args={width:40,height,side:true,fill:true,sid:'s',harness:'claude',tab,configuration:{},model:m,state:'idle',frame:1,background:'dark',brief:()=>{calls++;return null;},sent:()=>[]};
   const first=pv.render(args),asked=calls;calls=0;const again=pv.render({...args,frame:9});
-  assert(asked>=1&&asked<=3*per,[n,height,tab,asked].join(' '));assert.equal(calls,per,[n,height,tab,'again',calls].join(' '));
+  assert(asked>=1&&asked<=5*per,[n,height,tab,asked].join(' '));asked>3*per?twice++:first3++;assert.equal(calls,per,[n,height,tab,'again',calls].join(' '));
   assert.deepEqual(again.hits,first.hits);
 }
+assert(first3>4*twice,first3+' '+twice);
 for(const more of [{side:false,width:100,height:16},{folded:true}]){
   const a=draw(2,54,30,'work',true,more),b=draw(2,54,30,'work',false,more);assert.deepEqual([a.rows,a.hits],[b.rows,b.hits]);}
 """
