@@ -5837,6 +5837,79 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(world.typed(), [])
                 self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
 
+    def shell_screen(self, held):
+        """A shell seat's pane whose own screen holds the keys while ``held["open"]``."""
+        real = peer_steward._read_screen_reason
+
+        def read(target, **kwargs):
+            return (None, "shell-editor-open") if held["open"] else real(target, **kwargs)
+        return mock.patch.object(peer_steward, "_read_screen_reason", side_effect=read)
+
+    def test_manual_compact_waits_for_the_shells_own_screen_to_close_then_types_once(self):
+        # 0: the screen is closed from the start; 20: far past the unreadable-screen looks.
+        for looks_open in (0, 2, self.clear.SCREEN_DOUBT_LOOKS + 8):
+            with self.subTest(looks_open=looks_open):
+                seat = self.book(no_continue=True)
+                world = self.compacts(_ClearWorld(screens=[CLAUDE_EMPTY], new_sid=None))
+                held = {"open": looks_open > 0}
+                sleeps = []
+
+                def sleep(seconds):
+                    self.assertEqual(world.typed(), [])
+                    sleeps.append(seconds)
+                    held["open"] = len(sleeps) < looks_open
+
+                with self.shell_screen(held):
+                    outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "cleared", verdicts)
+                self.assertEqual([verdict.get("reason") for verdict in verdicts],
+                                 ["shell-editor-open"] * looks_open + [None])
+                self.assertEqual(sleeps, [self.clear.CONTINUE_INPUT_RETRY_SEC] * looks_open)
+                self.assertEqual(world.typed(), [["herdr", "agent", "prompt", world.pane, "/compact"]])
+
+    def test_manual_compact_ends_with_one_notice_when_the_shells_screen_outlasts_the_booking(self):
+        seat = self.book()
+        world = _ClearWorld()
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                with self.st.seat_lock(seat.key):
+                    held = self.clear.read_reservation(seat.key)
+                    self.clear._write_reservation({**held, "deadline": time.time() - 1})
+
+        with self.shell_screen({"open": True}):
+            outcome, _verdicts = self.run_booked_clear(seat, world, sleep)
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual(sleeps, [self.clear.CONTINUE_INPUT_RETRY_SEC] * 3)
+        self.assertEqual(world.typed(), [])
+        held = self.clear.read_reservation(seat.key)
+        self.assertEqual((held["status"], held["reason"]), ("skipped", "shell-editor-open"))
+        caller = self.st.session_seat(seat, "claude", "sid-A")
+        notices = self.st.read_json(self.st._notices_path(caller))
+        self.assertEqual([item["text"] for item in notices["items"]],
+                         [self.clear._notice_text("skipped", "shell-editor-open", "claude")])
+
+    def test_the_wait_for_the_shells_screen_never_types_over_the_person(self):
+        for reason, screen in (("draft", CLAUDE_DRAFT), ("form-open", CLAUDE_FORM), ("new-input", CLAUDE_EMPTY)):
+            with self.subTest(reason=reason):
+                seat = self.book()
+                world = _ClearWorld(screens=[screen])
+                held = {"open": True}
+
+                def sleep(_seconds):
+                    held["open"] = False
+                    if reason == "new-input":
+                        with self.st.seat_lock(seat.key):
+                            self.st.bump_prompt_seq(seat, "claude", "sid-A", time.time())
+
+                with self.shell_screen(held):
+                    outcome, _verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "skipped")
+                self.assertEqual(world.typed(), [])
+                self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
+
     def test_working_blocked_unreadable_and_form_screens_get_no_input(self):
         cases = (({"status": "working"}, "not-idle-working"), ({"status": "blocked"}, "form-open"),
                  ({"status": "unknown"}, "not-idle-unknown"), ({"screens": [None]}, "screen-unknown"),

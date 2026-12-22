@@ -191,6 +191,7 @@ const v2SessionInfo = new Map()
 const v2WorkerSessions = new Set()
 const v2ContractSessions = new Set()
 const v2ActiveSession = new AsyncLocalStorage()
+const restartClaimsReleased = new Set()
 let terminalContract = ""
 let terminalContractRetryAt = 0
 
@@ -1236,6 +1237,41 @@ function v2DiagnosticLog(input) {
   } catch { /* Diagnostics never affect a callback. */ }
 }
 
+// Is this the registered dispatch's own `opencode run --standalone` process? The shared service
+// can inherit the marker from the shell that first started it, so its own pid excludes it.
+function registeredWorkerProcess() {
+  return process.env.AGENT_DISPATCH_REGISTERED_WORKER === "1" && !sharedServiceProcess()
+}
+
+// Every start of the shared service resumes the sessions still marked as working, so a worker that
+// died, was cancelled, or is still running here would run again outside Hearting. A child process
+// clears the mark: a synchronous write here could wait on a transaction this event loop holds.
+// A mark that stayed (a locked database, a slow host) is tried again at the next model request.
+function releaseRestartClaim(sessionID) {
+  restartClaimsReleased.add(sessionID)
+  return new Promise((resolve) => {
+    let output = "", timer
+    const finish = (problem) => {
+      clearTimeout(timer)
+      if (problem) {
+        restartClaimsReleased.delete(sessionID)
+        v2DiagnosticLog({ body: { service: "hearting", level: "warn",
+          message: "worker-restart-claim-kept", extra: { sessionID, problem } } })
+      }
+      resolve()
+    }
+    try {
+      const child = spawn("python3", [path.join(root, "utilities", "opencode_runtime.py"),
+        "release-restart-claim", "--session", sessionID],
+      { cwd: root, env: { ...process.env, AGENT_HOME: root }, stdio: ["ignore", "pipe", "ignore"] })
+      timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 5000)
+      child.on("error", (error) => finish(String(error?.code || error)))
+      child.stdout.on("data", (chunk) => { output += chunk })
+      child.on("close", () => finish(/"state":"(released|absent)"/.test(output) ? "" : output.trim() || "no-result"))
+    } catch (error) { finish(String(error?.code || error)) }
+  })
+}
+
 async function setupOpenCodeV2(ctx) {
   const controller = new AbortController()
   const contextObservations = new Map()
@@ -1402,6 +1438,11 @@ async function setupOpenCodeV2(ctx) {
     const command = event.tool === "shell" && typeof event.input?.command === "string"
       ? event.input.command : ""
     if (command) rememberShellCommand(command, event.sessionID)
+    // A background subagent of a headless worker ends with that process, and the shared service
+    // would resume it and then its parent; run it in the foreground.
+    if (event.tool === "subagent" && event.input?.background && registeredWorkerProcess()) {
+      event.input.background = false
+    }
     try {
       await withSession(event.sessionID, async () => {
         const input = { tool: event.tool, sessionID: event.sessionID }
@@ -1488,6 +1529,9 @@ async function setupOpenCodeV2(ctx) {
     // Snapshot selection before any SDK await. A late lookup must not attach
     // this request to a TUI that selected it only after the request began.
     const sid = event.sessionID
+    // The first turn starts before this plugin loads; the event stream below covers later ones.
+    const releasing = registeredWorkerProcess() && !restartClaimsReleased.has(sid)
+      ? releaseRestartClaim(sid) : null
     const selections = v2ContextSelections(sid)
     const observation = { sessionID: sid,
       model: { providerID: event.model?.providerID, id: event.model?.id },
@@ -1503,6 +1547,7 @@ async function setupOpenCodeV2(ctx) {
       writeContextPolicy(observation, {}, { pid: selected.pid, start: selected.start })
     }
     try { return await withSession(sid, async () => {
+      await releasing
       const worker = v2WorkerSessions.has(sid)
       observation.worker = worker
       void (async () => {
@@ -1625,6 +1670,7 @@ async function setupOpenCodeV2(ctx) {
           || seq > observation.eventSeq)
         const stepStart = native.type === "session.step.started"
         const executionStart = native.type === "session.execution.started"
+        if (executionStart && registeredWorkerProcess()) void releaseRestartClaim(sessionID)
         if (observation?.sessionID && !observation.worker
             && ((advancing && !contiguous)
               || ((advancing || seq === null) && (stepStart || executionStart)
@@ -3340,9 +3386,25 @@ function nativeMessageTime(info) {
 // text, else the sealed text itself. History matching uses this same text, so a
 // late row's send and its receipt compare equal. The sealed text stays `row.text`
 // for the reserve byte check and for guidance parsing.
+// A row the shell window typed is listed with the text it typed (`window_text`).
 function peerSendText(row) {
+  if (row?.window_text) return row.window_text
   return row && typeof row.delay_header === "string" && row.delay_header
     && typeof row.text === "string" ? row.delay_header + row.text : row?.text
+}
+
+// The earliest native message (ms) that can be this row's. A one-line text can repeat in a
+// conversation, so a row the window typed counts only from its hand-over.
+function peerSentSince(row) {
+  return Number(row.window_text ? row.handed_over_at : row.created) * 1000 - 2000
+}
+
+// A row the shell window typed is received by the prompt callback of that message. When the
+// session ran without this plugin then, no callback came (12-21: an answer stayed `queued` and its
+// question open): the message found in the conversation goes to the same receive now.
+function receiveWindowTyped(ctx, sid, row, message) {
+  spawnPeerNotice(sid, promptText(message), baseDir(ctx))
+  pendingPeerTrace(ctx, sid, "receipt", "window-typed-receive", { refs: [row.ref] })
 }
 
 async function pendingPeerDelivery(ctx, sid) {
@@ -3502,13 +3564,13 @@ async function pendingPeerDelivery(ctx, sid) {
         })
         continue
       }
-      const created = Number(row.created) * 1000
       const matches = messages.filter((m) => m?.info?.sessionID === sid && m.info.role === "user"
         && promptText(m) === peerSendText(row)
-        && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-          && nativeMessageTime(m.info) >= created - 2000)))
+        && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+          && nativeMessageTime(m.info) >= peerSentSince(row))))
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (!mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         const consumed = messages.some((m) => m?.info?.sessionID === sid && m.info.role === "assistant"
@@ -3706,8 +3768,8 @@ async function pendingPeerDeliveryV2(ctx, sid) {
   }
   const exact = (messages, row) => messages.filter((m) => m?.info?.sessionID === sid
     && m.info.role === "user" && promptText(m) === peerSendText(row)
-    && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-      && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
+    && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+      && nativeMessageTime(m.info) >= peerSentSince(row))))
   try {
     // The in-process native read comes first: only this directory's root session
     // reaches the helper. A definite other-directory or child answer is kept.
@@ -3787,6 +3849,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (typeof mid !== "string" || !mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         if (row.state === "queued") {

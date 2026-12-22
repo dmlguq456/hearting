@@ -25,8 +25,9 @@ count), files verified on the laptop, or handed over and not yet confirmed.
 step waits on it and nothing refuses work because of it. The server starts
 again at the next ``hearting show`` or ``--status``; no boot unit is installed.
 Each laptop copy also rewrites the laptop folder's one-page list
-(``delivery_index.py``) inside the same ssh calls; a list that cannot be
-written is one output line and never fails the hand-over. With
+(``delivery_index.py``) inside the same ssh calls (made and written again when
+another hand-over wrote it meanwhile); a list that cannot be written is one
+output line and never fails the hand-over. With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
 on this host's Cairn server instead of copying it to the laptop
 (``cairn_register.py``); without that file nothing here changes.
@@ -231,9 +232,10 @@ class _Refs(html.parser.HTMLParser):
             if value is None:
                 continue
             if name in ('srcset', 'imagesrcset'):
+                kind = 'link' if tag == 'link' and name == 'imagesrcset' else 'resource'    # a preload hint
                 for item in value.split(','):
                     if item.strip():
-                        self.found.append(('resource', item.strip().split()[0]))
+                        self.found.append((kind, item.strip().split()[0]))
             elif name in self.RESOURCE:
                 self.found.append(('resource', value))
             elif name in ('href', 'xlink:href'):
@@ -404,8 +406,8 @@ def check_bundle(root: Path, entry: str, *, from_page: bool = False
         parsed.add(rel)
         for what, ref in _refs_in(root, rel, files.sizes[rel]):
             problem, target = _check_ref(rel, ref.strip(), files, t)
-            if problem:
-                (errors if what == 'resource' else warnings).append(problem)
+            if problem:     # a NUL (`%00`) can name no file: said, never a refusal
+                (errors if what == 'resource' and '\0' not in _ref_path(ref) else warnings).append(problem)
             elif target is not None and target not in reached:
                 reached.add(target)
                 queue.append(target)
@@ -422,6 +424,11 @@ def check_bundle(root: Path, entry: str, *, from_page: bool = False
     return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings)), bundle
 
 
+def _ref_path(ref: str) -> str:
+    """The file part of a reference: no query or fragment, escapes read."""
+    return unquote(ref.split('#', 1)[0].split('?', 1)[0])
+
+
 def _check_ref(rel, ref, files, t):
     """(problem, None) or (None, the file inside the folder it reaches, or None)."""
     if not ref or ref.startswith('#') or '{' in ref or '$' in ref or ref.startswith('//'):
@@ -430,9 +437,11 @@ def _check_ref(rel, ref, files, t):
         return t('show.problem.absolute', file=rel, ref=ref), None
     if SCHEME_RE.match(ref):
         return None, None   # http(s), data:, blob:, mailto: ... are not part of the folder
-    path = unquote(ref.split('#', 1)[0].split('?', 1)[0])
+    path = _ref_path(ref)
     if not path:
         return None, None
+    if '\0' in path:
+        return t('show.problem.missing', file=rel, ref=ref), None
     target = posixpath.normpath(posixpath.join(posixpath.dirname(rel), path))
     if target == '..' or target.startswith('../'):
         return t('show.problem.outside', file=rel, ref=ref), None
@@ -959,8 +968,9 @@ def _remote_base(laptop: dict) -> str:
     return '"$HOME"/' + shlex.quote(folder[2:]) if folder.startswith('~/') else shlex.quote(folder)
 
 
-def _remote(laptop: dict, script: str, *, stdin=None, timeout: float = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(script)], stdin=stdin,
+def _remote(laptop: dict, script: str, *, data: bytes | None = None,
+            timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(script)], input=data,
                           capture_output=True, timeout=timeout)
 
 
@@ -1232,6 +1242,14 @@ VERSIONS_AWK = r'''{ k = $1; printf "%s\n  \"%s\": {\n", (NR > 1 ? "," : ""), k
  printf "   \"openable\": %s\n  }", $2 }'''
 # `conflicts`: each recorded conflict as an entry of the list.
 CONFLICTS_AWK = r'''{ f = ENVIRON["st"] "/conflicts/" $0; printf "%s\n  ", (NR > 1 ? "," : ""); while ((getline l < f) > 0) print l; close(f) }'''
+# put <temp> <file> <its last line>: every shared file changes only this way, by one rename of a temp written in
+# full (its last line as it must end proves it); otherwise the temp goes, the file stays
+PUT = ('put() { if [ -s "$1" ]; then case $(tail -n 1 "$1") in $3) mv -f "$1" "$2" && return 0;; esac; fi; '
+       'rm -f "$1"; return 1; }')
+# `lid <list>`: the sha256 of the list there, `-` when there is none: which list a page was made from.
+LIST_ID = 'lid() { x=-; [ -f "$1" ] && x=$($H < "$1" | cut -c1-64); printf %s "$x"; }'
+# How often a list made from one since rewritten is made again.
+LIST_ROUNDS = 3
 # Shell that prints each value only the laptop knows, for the state templates.
 FILL = {
     'state': 'printf \'"%s"\' "$st"',
@@ -1247,6 +1265,47 @@ FILL = {
 }
 # The choosing call reads at most this long; what it did not report is not known.
 CHOOSE_SECONDS = 30
+
+
+def _put_list(list_path: str) -> str:
+    """`put_list`: `$wk/index.html` becomes the list, only over the one it was made from (`$was`, see `lid`)."""
+    return ('put_list() { new=$(lid "$wk/index.html"); '
+            f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
+            f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
+            f'elif [ "$(lid {list_path})" != "$was" ]; then echo @@index-stale; '
+            f"elif put \"$wk/index.html\" {list_path} '</html>'; then was=$new; echo @@index-ok; "
+            'else echo @@index-failed; fi; }')
+
+
+def _list_again(laptop: dict, base_dir: str, marker: str, nonce: str, make) -> str:
+    """Another hand-over wrote the list after this one read it: read the folder again, make the page with
+    `make(folders)` and write it over the list just read. 'ok', or why it stays unwritten."""
+    q = shlex.quote
+    list_path = q(posixpath.join(base_dir, 'index.html'))
+    read = (f'base={q(base_dir)}; ' + HASHER + LIST_ID + f'; printf "@@listed\\t%s\\n" "$(lid {list_path})"; '
+            + index_page.LISTING)
+    try:
+        for _ in range(LIST_ROUNDS):
+            text = _remote_listing(laptop, read, timeout=CHOOSE_SECONDS)[0].decode('utf-8', 'replace')
+            listed = next((line.partition('\t')[2] for line in text.split('\n') if line.startswith('@@listed\t')), None)
+            folders, complete = index_page.parse_listing(text)
+            if listed is None or not complete:
+                return 'listing'
+            try:
+                page = make(folders)
+            except Exception:
+                return 'error'
+            write = (f'cd {q(base_dir)} || exit 5; store={STORE}/{marker}; [ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5; '
+                     f'wk="$(pwd -P)/$store/.wk-{nonce}"; mkdir -p "$wk" || exit 1; was={q(listed)}; '
+                     + HASHER + PUT + '; ' + LIST_ID + '; ' + _put_list(list_path)
+                     + '; cat > "$wk/index.html" && put_list; rm -rf "${wk:?}"')
+            done = _remote(laptop, write, data=page.encode('utf-8'), timeout=CHOOSE_SECONDS)
+            said = done.stdout.decode('utf-8', 'replace').split()
+            if said != ['@@index-stale']:
+                return {'@@index-ok': 'ok', '@@index-taken': 'taken'}.get(said[-1] if said else '', 'failed')
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return 'failed'
 
 
 def _laptop_names(bundle: dict) -> list[str]:
@@ -1291,12 +1350,13 @@ def _choose_script(laptop: dict, bundle: dict, version_id: str, listing: bool) -
             'if [ "$i" = 1 ] && [ "$v" = 0 ]; then printf "@@from\\t%s\\n" "${src##*.}"; '
             "( cd \"$src\" && find . -path '*/.*' -prune -o -type f -exec $H {} + ) | sed \"s/^/@@sum$T/\"; fi; "
             'printf "@@inventoried\\n"; '
-            + (index_page.LISTING if listing else '') + 'exit 0; done; exit 3')
+            + (LIST_ID + '; printf "@@listed\\t%s\\n" "$(lid index.html)"; ' + index_page.LISTING if listing else '')
+            + 'exit 0; done; exit 3')
 
 
 def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bundle_sha256: str, nonce: str, *,
                     mode: str, order: str, now: str, receiving: str | None, templates: dict[str, list[str]],
-                    entry: str, token: str, pages: list[str], unreadable: bool, carried: str | None) -> str:
+                    entry: str, token: str, pages: list[str], listed: str, unreadable: bool, carried: str | None) -> str:
     """Receive, check, and publish a version only when every file passes; no lock, no waiting.
 
     Sends of one delivery may overlap; none waits for or looks at another,
@@ -1327,8 +1387,8 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
     only (a copy a day old, or ten minutes once its version is published,
     and nothing in it changed in the last ten minutes; a send's own copy left
     inside a version, ten minutes), whenever this send ends, arrived or not (`sweep`, from the exit
-    trap), never what it copied from, never a folder sends share, and never
-    at the cost of the send. The stream is unpacked only inside this send's
+    trap), never what it copied from unless this send published the version,
+    never a folder sends share, and never at the cost of the send. The stream is unpacked only inside this send's
     own folder. With what opens, the laptop says how far it had seen (the
     latest hand-over among the checked records), so the sender can tell an
     answer given before another send published from a later one.
@@ -1363,11 +1423,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         f'[ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5', 'mkdir -p "$store"', '[ ! -L "$store" ] || exit 5',
         'for d in incoming v manifests tx seen ok conflicts meta; do [ ! -L "$store/$d" ] || exit 5; done',
         'mkdir -p "$store/incoming" "$store/v" "$store/manifests" "$store/tx"',
-        HASHER.rstrip('; '), TOP.rstrip('; '),
-        # put <temp> <file> <its last line>: every shared file changes only this way, by one rename of a temp
-        # written in full (its last line as it must end proves it); otherwise the temp goes, the file stays
-        'put() { if [ -s "$1" ]; then case $(tail -n 1 "$1") in $3) mv -f "$1" "$2" && return 0;; esac; fi; '
-        'rm -f "$1"; return 1; }',
+        HASHER.rstrip('; '), TOP.rstrip('; '), PUT,
         'mkdir "$wk"', 'mkdir -p "$store/incoming"', 'mkdir "$rx"', '[ ! -L "$rx" ] || exit 5',
     ]
     if unreadable:      # a state this command cannot read is kept, never thrown away
@@ -1451,7 +1507,8 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'ln -s "$want" ".hearting-link-$n" && { mv -Tf ".hearting-link-$n" "$name" 2>/dev/null || mv -hf ".hearting-link-$n" "$name"; }; }',
     ]
     if pages:     # the list follows what opens: it never links a copy that is not whole, nor says arrived when it did not
-        lines += ['place_list() { if [ -z "$pk" ]; then i=none; elif [ "$pk" = legacy ]; then i=legacy; '
+        lines += [f'was={q(listed)}', LIST_ID, _put_list(list_path),
+                  'place_list() { if [ -z "$pk" ]; then i=none; elif [ "$pk" = legacy ]; then i=legacy; '
                   'elif [ "$pk" = "$ver" ] && [ "$publish" = 1 ]; then i=ok; else i=kept; fi; '
                   '[ -f "$ctl/index-$i.html" ] || i=none; [ -f "$ctl/index-$i.html" ] || return 0; '
                   # when the alias points at the version that opens, the list links it by its name path
@@ -1459,9 +1516,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
                   f'sed "s/{token}/$pk/g; s|href=\\"{STORE}/{marker}/v/$pk/|href=\\"$name/|g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; '
                   'else '
                   f'sed "s/{token}/$pk/g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; fi; '
-                  f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
-                  f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
-                  f"elif put \"$wk/index.html\" {list_path} '</html>'; then echo @@index-ok; else echo @@index-failed; fi; }}"]
+                  'put_list; }']
     else:
         lines += ['place_list() { :; }']
     lines += [
@@ -1480,13 +1535,14 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'while IFS= read -r b; do [ "$b" = "$top" ] || rm -f "$store/ok/$b"; done < "$wk/l"; '
         f'ls "$store/conflicts" 2>/dev/null | LC_ALL=C sort -r | tail -n +{LIST_CAP + 1} > "$wk/l"; '
         'while IFS= read -r b; do rm -f "$store/conflicts/$b"; done < "$wk/l"; return 0; }',
-        # Leftovers, by age only, once this send ends (arrived or not, from the exit trap); never what it copied from
-        # or its own folder, never a shared folder; whatever cannot be removed stays and changes nothing of the send.
+        # Leftovers, by age only, once this send ends (arrived or not, from the exit trap); never its own folder or a
+        # shared one, nor what it copied from until its version is published here (a send that arrived needs it no
+        # more, and the page may never be sent again); whatever cannot be removed stays and changes nothing of the send.
         # The age judgements below read the exit status, not captured output: a write this send failed may leave
         # buffered output in the shell that a capture would pick up as if the folder had matched.
         'sweep() { keep=; [ -s "$ctl/reuse" ] && IFS="$T" read -r ka _kpath < "$ctl/reuse" && keep="$store/incoming/$ver.$ka"; '
         'for d in "$store"/incoming/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
-        '{ [ "$d" = "$keep" ] || [ "$d" = "$rx" ]; } && continue; k=${d##*/}; k=${k%%.*}; '
+        '{ { [ "$d" = "$keep" ] && [ "$publish" != 1 ]; } || [ "$d" = "$rx" ]; } && continue; k=${d##*/}; k=${k%%.*}; '
         # a receiving folder a day old, or ten minutes once its version is published, and never while anything in
         # it changed in the last ten minutes (a send may still be writing deep inside a folder whose own time is old)
         'a=1440; [ -d "$store/v/$k" ] && a=10; find "$d" -maxdepth 0 -mmin +$a 2>/dev/null | grep -q . && '
@@ -1641,10 +1697,13 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     With `index(folders, laptop_dir, outcome) -> text`, the call that chooses
     the folder also lists the laptop folder, and the copy carries the list for
     each outcome; the one that matches what opens there is renamed over
-    `<laptop dir>/index.html` (no other ssh call; two hand-overs at once never
-    leave a half-written list). An `index.html` this command did not write is
-    left alone. The outcome is `result['index']`; it never changes the copy's
-    own state.
+    `<laptop dir>/index.html` (two hand-overs at once never leave a half-written
+    list). It goes only over the list the pages were made from, with no other
+    ssh call; when another hand-over wrote it meanwhile, the folder is listed
+    again and the page made again from the records here (`_list_again`, two
+    more calls), so neither row is lost. An `index.html` this command did not
+    write is left alone. The outcome is `result['index']`; it never changes the
+    copy's own state.
     """
     # A name with a backslash cannot be opened here (nor served): it stays out, the rest goes.
     left_out = sorted(rel for rel in files if '\\' in rel)
@@ -1684,7 +1743,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     text = stdout.decode('utf-8', 'replace')
     lines = text.split('\n')     # a name may hold U+2028 and the like: only a newline ends a row
     rows = {key: [line.split('\t')[1:] for line in lines if line.startswith(key + '\t')]
-            for key in ('@@dir', '@@link', '@@manifest', '@@kept', '@@scan', '@@odd')}
+            for key in ('@@dir', '@@link', '@@manifest', '@@kept', '@@scan', '@@odd', '@@listed')}
     remote_dir = [r[0] for r in rows['@@dir'] if r][-1:]
     if code not in (0, None) or not remote_dir or not remote_dir[0].startswith('/'):
         return {'state': 'missing', 'reason': 'unreachable', **facts}
@@ -1781,6 +1840,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     # The list for each thing the laptop may find opens; the version it opens is put in there.
     token = f'ZZ{nonce}ZZ'
     link = (rows['@@link'][-1] or [''])[0] if rows['@@link'] else ''
+    listed = (rows['@@listed'][-1] or ['-'])[0] if rows['@@listed'] else '-'     # the list the pages are made from
     pages, index_state = {}, None
     if index:
         folders, complete = index_page.parse_listing(text)
@@ -1809,7 +1869,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     order = '%017d' % int(bundle.get('order') or float(bundle.get('updated') or now) * 1_000_000)
     receive = _receive_script(base_dir, name, marker, version_id, content['bundle_sha256'], nonce, mode=mode,
                               order=order, now=_utc(now), receiving=nested(target) if mode == 'new' else None,
-                              templates=templates, entry=entry, token=token, pages=list(pages),
+                              templates=templates, entry=entry, token=token, pages=list(pages), listed=listed,
                               unreadable=unreadable, carried=carried)
     # What opens is said only by a laptop that decided it; until then the last one it said stands
     # (another send may have changed it meanwhile).
@@ -1879,7 +1939,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
             index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
-                           else {'state': 'unwritten', 'reason': 'taken' if placed == 'taken' else 'failed'})
+                           else {'state': 'unwritten', 'reason': placed if placed in ('taken', 'stale') else 'failed'})
         elif line.startswith('@@checked\t'):
             checked = [int(v) if v.strip().isdigit() else 0 for v in line.split('\t')[1:4]]
         elif line.split('\t', 1)[0] in ('@@missing', '@@mismatched', '@@extra'):
@@ -1895,6 +1955,22 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         shown = url(f'{name}/{entry}') if aliased else url(opens) if key else None
         kept = {'current': {'version_id': key, 'url': shown, 'open': opens} if key else None,
                 'current_seen': reach}
+    if index_state and index_state.get('reason') == 'stale':     # another hand-over wrote the list meanwhile
+        placed = 'failed'
+        if pick is not None:
+            said = {'laptop': {'state': 'arrived' if pick_key == version_id and outcome == '@@placed' else 'mismatch',
+                               't': now},
+                    'laptop_current': None if not pick_key else {
+                        'version_id': pick_key, 'open': f'{name}/{entry}' if pick_key == 'legacy' else fixed(pick_key)}}
+
+            def again(folders):
+                page = index(folders, base_dir, said)
+                # linked by the name path when the alias points at what opens, as the laptop does for its pages
+                return page.replace(f'href="{STORE}/{marker}/v/{pick_key}/', f'href="{name}/') if pick_aliased else page
+
+            placed = _list_again(laptop, base_dir, marker, nonce, again)
+        index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
+                       else {'state': 'unwritten', 'reason': placed})
     if process.returncode == 5:
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
     if process.returncode != 0:

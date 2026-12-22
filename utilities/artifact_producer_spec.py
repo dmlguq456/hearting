@@ -772,6 +772,11 @@ def _commit_shared(root: Path, journal: Mapping[str, Any]) -> None:
     # An already committed journal is cleanup only: never rewind a newer latest.
     if kind == 'spec':
         from artifact_spec_current import refresh
+        from artifact_spec_storage import seal_revision
+        # The new revision and every earlier one still holding one of its files.
+        # Also seals revisions published before sealing existed, as they are reused.
+        for holder in {journal['revision_id'], *(p for p, _ in _stored_sources(revision).values())}:
+            seal_revision(root / 'shared/spec' / ref_id / 'revisions' / holder)
         refresh(root, ref_id, journal['revision_id'])
     try:
         shared_journal_path(root, journal["revision_id"]).unlink()

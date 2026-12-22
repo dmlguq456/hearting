@@ -117,6 +117,13 @@ def compile_for(intensity, root, capability="autopilot-code", mode="dev", *,
                            dispatch_evidence=dispatch_evidence(), **common)
 
 
+def _corruptible(path):
+    """Damage a published revision on purpose: lift the seal on one file and its folder."""
+    for target in (path.parent, path):
+        target.chmod(target.stat().st_mode | 0o200)
+    return path
+
+
 class ProducerTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -4904,7 +4911,7 @@ class CompletedSpecPublicationTest(ProducerTestBase):
 
     def test_corrupt_admitted_descendant_keeps_historical_pending(self):
         original, _later, admitted = self._republished_contract()
-        path = Path(admitted["admission"]["revision_dir"]) / "c/prd.md"
+        path = _corruptible(Path(admitted["admission"]["revision_dir"]) / "c/prd.md")
         path.write_bytes(b"tampered\n")
         result = self._publish(original, settle=False)
         self.assertEqual((result["status"], result["reason"]), ("pending", "shared-revision-integrity"))
@@ -7110,6 +7117,47 @@ class SharedBaseGuardTest(ProducerTestBase):
         self.assertEqual(self._reference(first["shared_reference_id"]), reference)
 
 
+@unittest.skipIf(os.geteuid() == 0, "root is not stopped by file permissions")
+class PublishedSpecRevisionIsReadOnlyTest(ProducerTestBase):
+    _cycle = ComponentSetPreservation._cycle
+    _admit = ComponentSetPreservation._admit
+
+    def _writable(self, directory):
+        return sorted(p.relative_to(directory).as_posix() for p in [directory, *directory.rglob("*")]
+                      if p.lstat().st_mode & 0o222)
+
+    def test_neither_an_in_place_write_nor_a_replacing_editor_can_change_it(self):
+        admitted = self._admit(self._cycle([["a"]]), 0)
+        directory = Path(admitted["revision_dir"])
+        self.assertEqual(self._writable(directory), [])
+        prd = directory / "a/prd.md"
+        with self.assertRaises(PermissionError):
+            prd.write_bytes(b"edited")
+        # Editors that write a sibling and rename it over the target.
+        with self.assertRaises(PermissionError):
+            (prd.parent / "prd.md.tmp").write_bytes(b"edited")
+        # The derived view stays an ordinary writable copy.
+        (directory.parent.parent / "current/a/prd.md").write_bytes(b"scratch")
+        P._verified_shared_spec(self.root, admitted["shared_reference_id"],
+                                admitted["shared_reference_revision_id"])
+
+    def test_next_publication_seals_the_earlier_revision_it_still_reads_from(self):
+        cycle = self._cycle([["a", "b"], ["a", "b"]])
+        first = self._admit(cycle, 0)
+        earlier = Path(first["revision_dir"])
+        # A revision published before sealing existed.
+        for path in [earlier, *earlier.rglob("*")]:
+            path.chmod(path.stat().st_mode | 0o200)
+        (self.root / "shared/spec" / first["shared_reference_id"] / "current/a/prd.md").unlink()
+        (Path(cycle["cycle_dir"]) / "artifacts/gen1/b/prd.md").write_text("# b g0\n")
+        second = self._admit(cycle, 1)
+        self.assertEqual(second["status"], "admitted", second)
+        record = json.loads((Path(second["revision_dir"]) / P.REVISION_RECORD_NAME).read_text())
+        self.assertEqual(record["stored_in"]["b/prd.md"]["revision_id"], first["shared_reference_revision_id"])
+        self.assertEqual(self._writable(earlier), [])
+        self.assertEqual(self._writable(Path(second["revision_dir"])), [])
+
+
 class ComponentSetCheckSurface(ProducerTestBase):
     """D-87 (d): read-only adjacent-pair check, `components(new) >= components(old) - dropped(new)`."""
 
@@ -7187,8 +7235,7 @@ class ComponentSetCheckSurface(ProducerTestBase):
         reference_id, ids = self._chain([["a", "b"], ["a"]])
         record = (self.root / "shared" / "spec" / reference_id / "revisions" / ids[0]
                   / "revision.json")
-        record.chmod(0o600)
-        record.unlink()
+        _corruptible(record).unlink()
         report = P.check_component_sets(self.root, "spec", reference_id)
         self.assertEqual(report["unreadable"], [ids[0]])
         self.assertEqual([pair["verdict"] for pair in report["pairs"]], ["unknown"])
@@ -10379,7 +10426,7 @@ class SharedSpecMergeTest(SharedBaseGuardTest):
     def test_base_and_latest_bytes_are_verified_before_admission(self):
         cycle, initial, winner = self.fixture()
         for record in (initial, winner):
-            path = self.shared_file(record, "a/prd.md")
+            path = _corruptible(self.shared_file(record, "a/prd.md"))
             old = path.read_bytes()
             path.write_bytes(b"tampered")
             try:
@@ -10415,7 +10462,7 @@ class SharedSpecMergeTest(SharedBaseGuardTest):
         record_path = Path(merged["revision_dir"]) / P.REVISION_RECORD_NAME
         record = json.loads(record_path.read_text())
         record["spec_merge"]["source_content_digest"] = "sha256:" + "0" * 64
-        record_path.write_text(json.dumps(record))
+        _corruptible(record_path).write_text(json.dumps(record))
         with self.assertRaises(P.ProducerError) as exc:
             self._admit(cycle, 2)
         self.assertEqual(exc.exception.code, "shared-merge-proof-invalid")
@@ -10424,7 +10471,7 @@ class SharedSpecMergeTest(SharedBaseGuardTest):
         cycle, initial, winner = self.fixture()
         for base, operation in ((winner, lambda: self._admit(cycle, 2, base_revision=winner["shared_reference_revision_id"])),
                                 (initial, lambda: self._admit(cycle, 1))):
-            path = self.shared_file(base, "a/prd.md")
+            path = _corruptible(self.shared_file(base, "a/prd.md"))
             data = path.read_bytes(); path.write_bytes(b"tampered base")
             try:
                 with self.assertRaises(P.ProducerError) as exc: operation()
@@ -10437,7 +10484,7 @@ class SharedSpecMergeTest(SharedBaseGuardTest):
         cycle, initial, winner = self.fixture()
         for base, operation in ((winner, lambda: self._admit(cycle, 2, base_revision=winner["shared_reference_revision_id"])),
                                 (initial, lambda: self._admit(cycle, 1))):
-            path = Path(base["revision_dir"]) / P.REVISION_RECORD_NAME
+            path = _corruptible(Path(base["revision_dir"]) / P.REVISION_RECORD_NAME)
             original = path.read_bytes()
             for bad in (None, b"not-json"):
                 if bad is None: path.unlink()
@@ -10452,8 +10499,8 @@ class SharedSpecMergeTest(SharedBaseGuardTest):
         cycle, initial, winner = self.fixture()
         record_path = Path(winner["revision_dir"]) / P.REVISION_RECORD_NAME
         record = json.loads(record_path.read_text()); record.pop("spec_base_revision_id")
-        record_path.write_text(json.dumps(record))
-        (Path(initial["revision_dir"]) / "b/prd.md").write_bytes(b"tampered parent")
+        _corruptible(record_path).write_text(json.dumps(record))
+        _corruptible(Path(initial["revision_dir"]) / "b/prd.md").write_bytes(b"tampered parent")
         with self.assertRaises(P.ProducerError) as exc: self._admit(cycle, 1)
         self.assertEqual(exc.exception.code, "shared-revision-integrity")
 

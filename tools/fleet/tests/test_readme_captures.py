@@ -101,7 +101,11 @@ class ReadmeDemoRows(unittest.TestCase):
         # each Fleet list whole (nothing cut off below it).
         # PEERS lists the newest link of each kind: the request [4f] sent [b2] stands as a PEER REQUEST link.
         self.assertRegex(text["peers"], r"\[4f\] claude +→ +\[b2\] codex +PEER REQUEST")
-        self.assertIn("Test run for [4f]", text["overview"])
+        # OVERVIEW says the same request from both ends, and who watches whom.
+        self.assertRegex(text["overview"], r"\[4f\].*→ \[b2\] partial")
+        self.assertRegex(text["overview"], r"\[b2\].*← \[4f\] partial")
+        self.assertRegex(text["overview"], r"\[d1\].*⚑ \[e8\] watched")
+        self.assertRegex(text["overview"], r"└ .*\[e8\]")
         self.assertRegex(text["routes"], r"Rate limiting +code\(team(?:·\w+)?\) · 2/4: execute")
         self.assertIn("leg 1 · code dev", text["routes"])
         for name in ("overview", "peers", "routes"):

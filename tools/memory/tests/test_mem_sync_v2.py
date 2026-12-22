@@ -822,6 +822,83 @@ assert calls[0] >= 2, calls
             connection.close()
         self.assertEqual(last_accessed, "2099-01-01")
 
+    def test_expiry_after_two_peers_expired_the_same_records_keeps_exchange_open(self):
+        self.stores["c"] = self.root / "store-c"
+        self.exchanges["c"] = self.root / "exchange-c.git"
+        self.assertEqual(self._mem("c", "index", "--rebuild").returncode, 0)
+        self._activate_fresh("c")
+        record_ids = []
+        for word in ("alpha", "beta"):
+            added = self._mem("a", "add", "working", "lesson", f"{word} working record expires soon")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        # Reading one record moves only this server's own access date.
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        try:
+            connection.execute(
+                "UPDATE records SET last_accessed='2098-12-31' WHERE id=?", (record_ids[0],))
+            connection.commit()
+        finally:
+            connection.close()
+
+        def expire(name):
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 f"import sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+                 "mem.today = lambda: '2099-01-01'\n"
+                 "mem.lifecycle(apply=True, dup_scan=False)\n"],
+                cwd=self.project, env=self._environment(name, remote=True),
+                text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        expire("b")
+        expire("c")
+        # The peers' concurrent expiries block each other, so the server still
+        # holds both records under two tombstone heads and expires them itself.
+        self.assertEqual(self._sync("b")["status"], "remote-confirmed")
+        for name in "ca":
+            received = json.loads(self._mem(name, "sync", "--json", remote=True).stdout)
+            self.assertEqual(received["reason"], "blocked-operations")
+        self.assertEqual([row[0] for row in self._rows("a")], sorted(record_ids))
+        expire("a")
+        self.assertEqual(self._rows("a"), [])
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(self._rows(name), [])
+
+    def test_access_date_is_inherited_past_tombstones_only_for_live_records(self):
+        base = load_module("mem")
+        protocol = load_module("protocol_v2")
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE sync_objects (op_id TEXT, payload_bytes BLOB)")
+        connection.execute("CREATE TABLE sync_frontier (record_id TEXT, op_id TEXT)")
+
+        def put(op_id, mutation, heads):
+            payload = {"frontiers": [{"record_id": "r", "heads": heads}],
+                       "mutations": [{"record_id": "r", **mutation}]}
+            connection.execute("INSERT INTO sync_objects VALUES (?,?)",
+                               (op_id, protocol.canonical_bytes(payload)))
+
+        put("add", {"post_state": {"last_accessed": "2026-12-01"}}, [])
+        put("edit", {"post_state": {"last_accessed": "2026-12-09"}}, ["add"])
+        for op_id in ("expired-b", "expired-c"):
+            put(op_id, {"tombstone": {"action": "expire"}}, ["add"])
+        put("expired-edit", {"tombstone": {"action": "expire"}}, ["edit"])
+
+        def resolve(heads, live):
+            connection.execute("DELETE FROM sync_frontier")
+            connection.executemany("INSERT INTO sync_frontier VALUES ('r',?)",
+                                   [(head,) for head in heads])
+            return base._lineage_access_times(connection, ["r"], live_ids=live)
+
+        self.assertEqual(resolve(["add"], ()), {"r": "2026-12-01"})
+        self.assertEqual(resolve(["expired-b", "expired-c"], {"r"}), {"r": "2026-12-01"})
+        self.assertEqual(resolve(["expired-b"], ()), {})
+        self.assertEqual(resolve(["expired-b", "expired-edit"], {"r"}), {})
+
     def test_doctor_json_is_read_only_and_includes_local_plus_sync_checks(self):
         legacy_store = self.root / "store-legacy-doctor"
         legacy_store.mkdir()

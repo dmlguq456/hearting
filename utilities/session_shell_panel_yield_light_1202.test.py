@@ -113,15 +113,16 @@ const maskText=s=>{let r=s.replace(/›/g,'─');
 const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
 const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(settings?{...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),hits:v.hits.filter(h=>h.action!=='steward')}:{rows:v.rows.map((r,i)=>i?renamed(undress(r)):unflag(r)).filter(r=>!REQUEST_ROW(r)).map(r=>maskText(r.map(p=>p.text).join(''))),
   hits:v.hits.filter(h=>h.action!=='steward').map(normHit),routeArea:v.routeArea||null})).digest('hex');
-const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v,a.settings!==undefined),calls:globalThis.__calls};};
+// (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
+const draw=a=>{globalThis.__calls=0;const v=pv.render({...a,tabGap:false});return {digest:digest(v,a.settings!==undefined),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.
 const others=a=>TABS.some(t=>t!==a.tab&&pv.render({...a,tab:t},true));const TABS=['work','requests','records'];
 const out=given.cases.map(c=>{
   if(given.mode==='draw')return given.frames.map(frame=>draw({...args(c),frame}));
   const a=args(c),b=changed(c,c.kind);
   if(c.probe)return {flips:others(a)!==others(b)};
-  pv.render(a);const again=draw({...b,frame:13});
-  pv.render({...b,width:b.width+1});const first=draw({...b,frame:13});
+  pv.render({...a,tabGap:false});const again=draw({...b,frame:13});
+  pv.render({...b,width:b.width+1,tabGap:false});const first=draw({...b,frame:13});
   return {again,first};
 });
 process.stdout.write(JSON.stringify(out));

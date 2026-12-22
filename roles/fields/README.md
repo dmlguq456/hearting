@@ -22,7 +22,7 @@ They are a short list of fundamentals per field, each with a one-line gloss and 
 
 They are not a method. They do not set the order of the work, the tools, how deep to go, or how large a piece of work must be before a document is written. Those differ from person to person, and each page has a "Not decided here" section that says so. A line that binds a way of doing something does not belong on these pages.
 
-Every unit that runs on a route with a field gets that field's `## Fundamentals` lines carried with its worker text, without the glosses and sources; nothing else reads these pages.
+Every unit that runs on a route with a field gets that field's `## Fundamentals` lines carried with its worker text, without the glosses and sources, and so does the owner that makes a route's work by itself (a `solo` route), in its first instruction. Nothing else reads these pages.
 
 ## `other`
 
