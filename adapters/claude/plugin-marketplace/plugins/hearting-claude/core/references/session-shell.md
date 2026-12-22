@@ -182,7 +182,11 @@ refuse. A route that was only composed, or whose owner ended (`done`, `killed`,
 `cancelled`), waits for a person's own `start`. Each result is kept under the
 session state's `route-resume/`. Only the last started route's receipt reaches
 the next prompt; the others show in the panel and Fleet. Resume aliases are a
-display join and are not read. An automatic display switch keeps the native
+display join and are not read. The same detached `run` has Herdr told which
+conversation a reopened Codex window shows, once, because its hook runs only at
+the first turn: the command's ID is reported when Codex itself confirms that the
+window shows it, and the hook's later report always wins. A window that moved on
+before its first turn, and one whose command names no ID, stays unknown. An automatic display switch keeps the native
 process and needs none of this.
 During an admitted paste, its delayed Enter and held human bytes belong to the
 retained PTY owner. The display publishes a held count only after those bytes

@@ -1434,6 +1434,59 @@ def _codex_current_root(pid, birth, sid):
     return False if proved or current is not None else None
 
 
+def codex_launch_thread(binding) -> str:
+    """The thread this Codex window's command reopened (`codex resume <id>`), else ""."""
+    if not valid_binding(binding, harness="codex"):
+        return ""
+    from pane_ownership import _THREAD_ID_RE
+    from session_route_resume import resume_command
+    words = [os.fsdecode(part) for part in process_row.argv(binding["native_pid"]) or () if part]
+    reopening, sid = resume_command("codex", words[1:])
+    return sid if reopening and _THREAD_ID_RE.fullmatch(sid or "") else ""
+
+
+def codex_reopened_thread(binding) -> str:
+    """The thread an unspoken Codex window was reopened with, else "".
+
+    Codex runs its start hook at the first turn, so until then the seat stays '-'. The
+    command is only the number to ask about: `codex_reopened_shown` has Codex confirm it."""
+    return codex_launch_thread(binding) if (binding or {}).get("sid") == "-" else ""
+
+
+def codex_reopened_shown(binding, sid) -> bool:
+    """Whether that window still shows ``sid``, by Codex's own answer; every doubt is False.
+
+    A window that moved on before its first turn (/new, /fork, /resume) keeps its command
+    line. Its app-server then names the other thread beside or instead of ``sid``, and the
+    footer, when it can be read, must name ``sid`` too. A TUI without that app-server keeps
+    the old conversation file open after /new, so there only the footer can confirm it."""
+    from fleet.collectors import codex, procscan
+    if not sid or codex_reopened_thread(binding) != sid:
+        return False
+    pid, birth = binding["native_pid"], binding["native_start"]
+    env = procscan.read_environ(pid)
+    home = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
+    if not codex.rollout_exists_for_session_id(sid, homes=[home]):
+        return False
+    if codex.session_id_of_process(pid, fresh=True) != sid:
+        return False
+    selected = _codex_selected_root(binding)
+    if (selected.get("selected_sid") != sid if selected is not None
+            else codex.process_for_thread(sid, environ=env, fresh=True) != (pid, birth)):
+        return False
+    return read_binding(binding_path("codex", binding["host_pid"])) == binding
+
+
+def codex_reopened_left(sids) -> set[str]:
+    """Those of ``sids`` an unspoken window was reopened with and no window shows any more."""
+    seats = [(row, sid) for row in bindings(harness="codex", sid="-")
+             if (sid := codex_reopened_thread(row)) in sids]
+    # One more look: a repaint or a busy app-server is not a move.
+    shown = {sid for row, sid in seats
+             if codex_reopened_shown(row, sid) or codex_reopened_shown(row, sid)}
+    return {sid for _row, sid in seats if sid not in shown and not bindings(harness="codex", sid=sid)}
+
+
 def answer_attachment_shape(value):
     """Static private-claim validation; historical receipts need no live process."""
     keys = {"schema", "harness", "sid", "incarnation", "host_pid", "host_start",

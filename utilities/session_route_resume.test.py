@@ -429,6 +429,19 @@ class RunTest(_Base):
         run.assert_not_called()
         self.assertFalse(srr._result_path("claude", SID).exists())
 
+    def test_a_reopened_codex_window_has_its_number_reported_once_ahead_of_its_routes(self):
+        from fleet import herdr_projection
+        order = []
+        with mock.patch.object(herdr_projection, "_defer_until_proven",
+                               side_effect=lambda *a, **k: order.append((a, k))), \
+             mock.patch.object(srr, "run", side_effect=lambda *_a, **_k: order.append("routes")):
+            for pane, argv, reported in (("w1:p1", ["codex", "--sid", SID], True), ("w1:p1", ["claude", "--sid", SID], False),
+                                         ("w1:p1", ["codex", "--parent-pid", "4242"], False), ("", ["codex", "--sid", SID], False)):
+                with self.subTest(pane=pane, argv=argv), mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane}):
+                    order.clear()
+                    self.assertEqual(srr.main(["run", "--harness", *argv]), 0)
+                    self.assertEqual(order, [((SID, True), {"reopened": True})] * reported + ["routes"])
+
     def test_main_never_raises(self):
         with mock.patch.object(srr, "run", side_effect=RuntimeError("boom")):
             self.assertEqual(srr.main(["run", "--harness", "claude", "--sid", SID]), 0)

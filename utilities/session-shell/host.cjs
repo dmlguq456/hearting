@@ -3348,7 +3348,8 @@ async function request(req) {
     if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
     if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
-    await refreshReadiness();
+    // A window before its first input has a composer to read too (as `status` for a courier).
+    await refreshReadiness(firstInput());
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
     if(Number.isSafeInteger(req.deadline_ms)&&process.hrtime.bigint()/1000000n>=BigInt(req.deadline_ms))
       return refused(req,'retire-deadline');

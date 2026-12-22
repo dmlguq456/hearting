@@ -486,6 +486,41 @@ def normalize_state(raw, *, strict=False):
     return state, mapping, dropped
 
 
+def _drop_left_codex(mapping: list[dict], source: dict, session, env) -> None:
+    """Take back the number of a reopened Codex window that moved on before its first turn.
+
+    Herdr is told that number when the window opens and hears of a /new, /fork or /resume only
+    at the next turn. The window itself is asked: a wrong conversation is worse than none."""
+    held = [e for e in mapping if e["runtime"] == "codex" and e["native_id"] is not None]
+    if not held:
+        return
+    try:
+        _utilities_path()
+        import session_shell
+        left = session_shell.codex_reopened_left({e["native_id"] for e in held})
+    except Exception:  # noqa: BLE001 - without the shell's reader no window was registered early
+        return
+    if left and _live_source(source, session, env) is not None:
+        for entry in held:
+            if entry["native_id"] in left:
+                entry.update(native_id=None, status="mapping-invalid", reason="conversation-changed")
+
+
+def _utilities_path() -> None:
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+
+
+def _live_source(source: dict, session, env) -> dict | None:
+    """This host's live Herdr when ``source`` is its saved state, else None."""
+    if not source["method"].startswith("explicit"):
+        return source
+    live = resolve_source(session, env={k: v for k, v in env.items() if k != "HEARTING_RECOVERY_SOURCE_ROOT"})
+    same = os.path.realpath(source["session_dir"]) == os.path.realpath(live["session_dir"])
+    return live if same else None
+
+
 def _mark_duplicates(mapping: list[dict]) -> None:
     count: dict = {}
     for entry in mapping:
@@ -1418,6 +1453,7 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
             state, mapping_now, _ = normalize_state(json.loads(raw))
         except ValueError as exc:
             raise RecoveryError("inconsistent-state", "saved state is not JSON") from exc
+        _drop_left_codex(mapping_now, source, session, env)
         digest = portable_digest(state, mapping_now)
         fingerprint = transcript_fingerprint(mapping_now, env)
         saved_at = dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
@@ -1561,6 +1597,7 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
         except ValueError as exc:
             raise RecoveryError("inconsistent-state", "saved state is not JSON") from exc
         state, mapping, dropped = normalize_state(parsed)
+        _drop_left_codex(mapping, source, source["name"], env)
         os.mkdir(stage / "herdr", 0o700)
         os.mkdir(stage / "conversations", 0o700)
         _write_private(stage / "herdr" / "session.json", raw)
@@ -2264,15 +2301,11 @@ def _layout_only_agents(args, env) -> dict | None:
 
     The server that owns the saved state answers for itself. None when it did not answer, when every
     agent pane has its id, or when the source is not this host's live Herdr."""
-    source = live = resolve_source(args.session, getattr(args, "source_root", None),
-                                   getattr(args, "session_json", None), env)
-    if source["method"].startswith("explicit"):
-        live = resolve_source(args.session, env={k: v for k, v in env.items() if k != "HEARTING_RECOVERY_SOURCE_ROOT"})
-        if os.path.realpath(source["session_dir"]) != os.path.realpath(live["session_dir"]):
-            return None
-    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
-    if utilities not in sys.path:
-        sys.path.insert(0, utilities)
+    live = _live_source(resolve_source(args.session, getattr(args, "source_root", None),
+                                       getattr(args, "session_json", None), env), args.session, env)
+    if live is None:
+        return None
+    _utilities_path()
     import herdr_observation
     sock = live["socket_path"] or str(Path(live["session_dir"]) / "herdr.sock")
     server = herdr_observation.server_version(sock, timeout=2)

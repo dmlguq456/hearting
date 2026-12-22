@@ -580,9 +580,16 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
         if not isinstance(info, dict) or info.get("pane_id") != pane:
             return ""
         join = sys.modules[name]._pane_shell_binding_result
-        binding, reason = join(pane, harness, info=info,
+        options = {"allow_unselected": True} if harness == "codex" else {}
+        binding, reason = join(pane, harness, info=info, **options,
                                **({"expected": expected} if expected is not None else {}))
-        if binding is None or reason or session_id is not None and binding["sid"] != session_id:
+        if binding is None or reason:
+            return ""
+        # A reopened Codex has no start hook until its first turn: its seat names no thread
+        # yet, so the one it was reopened with is asked for and Codex confirms it below.
+        reopened = harness == "codex" and binding["sid"] == "-"
+        sid = session_shell.codex_reopened_thread(binding) if reopened else binding["sid"]
+        if not sid or session_id is not None and sid != session_id:
             return ""
         inner = binding["native_pid"]
         owner = binding.get("broker_pid", binding["host_pid"])
@@ -608,19 +615,20 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
                                     socket_path=socket_path, tmux=tmux)
         if not latest or latest.get("pane_id") != pane:
             return ""
-        current, reason = join(pane, harness, expected=binding, info=latest)
+        current, reason = join(pane, harness, expected=binding, info=latest, **options)
         if current is None or reason:
             return ""
         # Attachment identity alone does not authorize input into a loaded-but-
         # unselected root. This is the same fresh check used by shell answers.
-        selected = (session_shell._codex_current_root(inner, binding["native_start"], binding["sid"])
-                    if harness == "codex" else _native_session(inner, harness) == binding["sid"])
+        selected = (session_shell.codex_reopened_shown(binding, sid) if reopened else
+                    session_shell._codex_current_root(inner, binding["native_start"], sid)
+                    if harness == "codex" else _native_session(inner, harness) == sid)
         if not selected:
             return ""
         if harness == "claude" and (_runtime(inner) != (harness, False)
                                      or _registered_worker(inner)):
             return ""
-        return binding["sid"] if _process(inner) == record else ""
+        return sid if _process(inner) == record else ""
     except (ImportError, OSError, subprocess.SubprocessError, ValueError, TypeError,
             AttributeError, KeyError):
         return ""
