@@ -131,6 +131,22 @@ class TheCommand(Case):
         self.assertIn("discussion: open\n", self.text())
         self.assertNotIn("ended:", self.text())
 
+    def test_1_a_new_project_that_begins_with_a_discussion_takes_registered_work(self):
+        import artifact_producer
+        state = lambda: artifact_producer.classify_root(self.project / ".agent_reports")["state"]
+        self.assertEqual(state(), "inactive-empty")
+        self.discuss("start", "첫 이야기", "--said", "무엇부터 할까?")
+        self.assertEqual(state(), "active")
+        self.assertIn("무엇부터 할까?", self.text())
+        # An old folder stays as it is: a discussion opens nothing there.
+        old = self.base / "old"
+        (old / ".agent_reports/research/2025-01-01_note").mkdir(parents=True)
+        (old / ".agent_reports/research/2025-01-01_note/report.md").write_text("옛 글\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(old)], check=True)
+        self.project, before = old, artifact_producer.classify_root(old / ".agent_reports")["state"]
+        self.discuss("start", "옛 폴더의 이야기", sid="another-session")
+        self.assertEqual((before, artifact_producer.classify_root(old / ".agent_reports")["state"]), ("inactive-with-legacy",) * 2)
+
     def test_1_a_second_start_and_a_usage_error_write_nothing(self):
         self.talk()
         before = self.text()

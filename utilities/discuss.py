@@ -15,6 +15,7 @@ opens no route. ``start --file <record>`` goes on with a record in another sessi
 Exit 0 when written (or shown), 1 when nothing is written, 2 for a usage error. Words follow the person's language.
 """
 import argparse
+import contextlib
 import os
 import subprocess
 import sys
@@ -45,6 +46,16 @@ def _root():
     if done.returncode:
         raise SystemExit(done.stderr.strip() or "discuss: no artifact root here")
     return done.stdout.strip()
+
+
+def _open_root(root):
+    """An artifact folder with nothing in it yet is opened as the first registered work opens it: a record written there before that
+    would make it read as an old one, and no registered work would start in the project any more."""
+    import artifact_producer
+    with contextlib.suppress(OSError, artifact_producer.ProducerError):      # (what keeps it shut is said by the work that needs it open)
+        if artifact_producer.classify_root(Path(root))["state"] == "inactive-empty":
+            artifact_producer.open_empty_root(Path(root))
+    return root
 
 
 def _next(found, unsaid=""):
@@ -111,7 +122,7 @@ def start(harness, sid, args):
         except (OSError, ValueError) as exc:
             return _unread(path, exc)
         return _said(t("discuss.resumed"), path)
-    return _said(t("discuss.started"), R.start(_root(), harness, sid, args.title, args.said))
+    return _said(t("discuss.started"), R.start(_open_root(_root()), harness, sid, args.title, args.said))
 
 
 def change(harness, sid, args):
