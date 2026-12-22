@@ -87,7 +87,7 @@ sees a save; every output reports **measured ages** instead.
 | Phase | What it is | Reported as |
 |---|---|---|
 | **(a) local detection and capture** | A tick reads the saved Herdr state, compares its portable digest, and writes the record and/or a full generation to the restricted store | `saved_age_minutes` (age of the state the record carries), `transcript_saved_age_minutes` (age of the newest full generation), `last_tick_age_minutes` (when a tick last confirmed the save still covers the source) |
-| **(b) remote confirmation** | The record's write sits in the memory outbox until the existing exchange has pushed it and found it on the protected ref | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
+| **(b) remote confirmation** | The record's write sits in the memory outbox until the existing exchange has pushed it and found it on the protected ref. The tick starts that exchange and ends without waiting for it; a tick with nothing new starts it again while the last record still waits | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
 | **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command) to fetch and fold recent remote state, instead of waiting for lazy read sync | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
 
 **Portable record cadence (layout + pane → native ID).** `snapshot --publish-record --cadence` is a tick:
@@ -99,7 +99,7 @@ sees a save; every output reports **measured ages** instead.
   sooner than the next full generation. A changed state whose source file changed less than `coalesce` seconds ago is `deferred-burst`
   (exit 0) so a burst of edits becomes one write. A burst never delays the write beyond `max-defer` seconds, counted
   from its first deferral. The write that follows is one record, pointing at the newest full generation.
-* *Periodic fallback.* The tick is idempotent and cheap when nothing changed (about a quarter of a second on the
+* *Periodic fallback.* The tick is idempotent and cheap when nothing changed (about half a second on the
   reference host, which includes starting the tool), so the scheduler simply runs it every 60 seconds; see the unit
   below. The interval is the timer's own property and not a command knob.
 
@@ -130,12 +130,18 @@ A bad value is refused as `policy-invalid` (exit 64), never guessed. Every tick 
 **A failed or partial capture never replaces the last good state.** A generation is published only once every
 file is there at its whole size; a record is written only after its generation verified; a failed publication leaves the last record and the
 last generation untouched and the next tick retries. A full generation whose record failed is published by the next
-tick as a record pointing at it.
+tick as a record pointing at it. A tick that finds the memory store being written by another command, such as a long
+exchange, ends as `record-deferred` (exit 0) instead of failing its unit; if that lasts, `check --latest` says `stale`.
 
 **Freshness.** `check --latest --max-age-minutes N` judges the last tick, not the age of the newest generation, so an
 idle host with nothing new to save is not stale and a host whose ticker stopped is. `age_minutes` is still the
 generation age. The check cannot detect a stopped ticker if it runs inside the ticker's own unit; run it from a
 separate unit (below).
+
+**Agents without an ID.** A pane whose agent runs without an `agent_session` has no ID to keep, so only its place is
+saved. `snapshot` and `check --latest` ask the running server and say so in one line with its Herdr version
+(`layout_only_agents` in `--json`); the exit code does not change. Hearting registers an ID when a session starts,
+resumes, clears or compacts, on Herdr 0.7.0 or later. An older Herdr cannot name a pane's process, so none is registered there.
 
 **Triggers.** Only the periodic fallback is wired. Herdr's own integration hook
 (`hooks/herdr-agent-state.sh`, Herdr-managed and overwritten on update) acts only at an agent's `SessionStart`: it
@@ -187,6 +193,9 @@ Operating steps (all reversible):
 8. **Rollback:** stop only the isolated endpoint (`NEW_ROOT/attach.sh server stop`), then remove `NEW_ROOT`.
    Installed native payload files can be removed by their path; originals and bundles are never modified.
 
+Give the tick unit no short `TimeoutStartSec`: a full generation of large conversations takes minutes, and a unit
+stopped in the middle saves nothing. A oneshot unit has no limit unless one is written.
+
 Scheduler example (user systemd; identical on every eligible host, all policy values come from the shared
 environment file, not from this page). `hearting` is the installed command. The tick unit fails, and Fleet's
 Scheduled view shows it, when a capture or the record publication fails. The watchdog is a separate unit so it still
@@ -226,6 +235,12 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 ```
+
+The upload outlives the tick: it can take minutes on a large store, and systemd stops everything left in a oneshot
+unit's control group when its main process ends. The recovery commands therefore start the exchange in a transient
+scope of its own (`systemd-run --user --scope`), and the unit needs no `KillMode` setting. Without a user manager
+(launchd, cron, a system unit) the exchange starts in its own session, as after any memory write; only a systemd
+system unit would still stop it there, so give such a unit `KillMode=process`.
 
 These units pass `systemd-analyze --user verify`; they are an example, not installed by Hearting.
 Enable with `systemctl --user enable --now hearting-herdr-recovery.timer hearting-herdr-recovery-check.timer`,

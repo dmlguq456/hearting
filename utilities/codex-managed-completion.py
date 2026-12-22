@@ -133,19 +133,7 @@ def _update_duty(args, duty_id, **changes):
 
 
 def _parent_proc_state(pid):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-    except FileNotFoundError:
-        return "gone", None
-    except (OSError, TypeError, ValueError):
-        return "unknown", None
-    try:
-        fields = raw[raw.rfind(")") + 2:].split()
-        if fields[0] in {"Z", "X"}:
-            return "gone", None
-        return "live", fields[19]
-    except (IndexError, ValueError):
-        return "unknown", None
+    return batch_obligations._proc_lifetime(pid)
 
 
 def capture_parent_lifetime(args):

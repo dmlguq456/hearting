@@ -23,7 +23,7 @@ from dispatch_contract_base import (
 )
 
 from dispatch_contract_process import (
-    _runtime_ancestry_proc_stat, process_launch_identity, process_start_ticks,
+    _runtime_ancestry_proc_stat, process_launch_identity, process_start_ticks, process_state,
 )
 
 
@@ -497,6 +497,10 @@ def _unreaped_exit_code(proc: subprocess.Popen) -> int | None:
         return proc.returncode
     waitid = getattr(os, "waitid", None)
     if waitid is None:
+        if sys.platform == "darwin":
+            # Python has no waitid there before 3.13. The zombie says the child has ended and
+            # keeps its start time; its status stays unknown (-1) until that wait reaps it.
+            return -1 if process_state(proc.pid) == "Z" else None
         return proc.poll()
     try:
         info = waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)

@@ -1,0 +1,1 @@
+../../../../tools/install/test_panel_node.py
