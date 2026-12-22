@@ -1689,6 +1689,8 @@ def reopened_output_path(route, node, jobs, output_dir) -> str | None:
                 lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 lines = []
+            from dispatch_registry_archive import moved_rows
+            lines = [*moved_rows(jobs, lines, generations), *lines]
             for fields, meta in module.review_round_records(lines, generations, node_id, jobs=jobs):
                 encoded = meta.get("review_artifact_b64")
                 if (encoded and meta.get("review_artifact_sha256")

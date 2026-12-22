@@ -682,8 +682,8 @@ to wait for, unless its owner bound a route after launch), owes no parent delive
 no attempt log left. Rows go byte-exact to `<state root>/archive/registry-<YYYY-MM>/`
 (read by `dispatch-registry.py inventory --include-archive`) and are synced there before
 the registry is replaced under its lock; uncertain evidence keeps a row live.
-Whether a continuation ran is read there too. A closed-route replay or a
-correction puts its rows back first, and
+Whether a continuation ran and its earlier routes' reviews are read there
+too. A closed-route replay or a correction puts its rows back first, and
 `python3 <AGENT_HOME>/utilities/dispatch_registry_archive.py restore [--id <id>]`
 puts archived rows back in time order; rows that still qualify move again at
 the next pass. `dispatch-wait.sh --attempt-id` on a moved attempt answers from its
