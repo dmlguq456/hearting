@@ -1225,6 +1225,29 @@ assert calls[0] >= 2, calls
         with self.assertRaises(subprocess.CalledProcessError):
             git(self.remote, "show-ref", "--verify", REF)
 
+    def test_an_exchange_that_stopped_before_its_fold_is_finished_by_the_next(self):
+        kept = self._written_id(self._mem("a", "add", "durable", "lesson", "both servers hold this"))
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        self.assertEqual(self._mem("a", "delete", kept).returncode, 0)
+        received = self._written_id(self._mem("a", "add", "durable", "lesson", "received but not folded"))
+        self.assertEqual(self._sync("a")["status"], "remote-confirmed")
+        stopped = subprocess.run(
+            [sys.executable, "-c",
+             f"import os, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             "mem._apply_fold = lambda *args, **kwargs: os._exit(9)\nmem.sync(json_output=True)\n"],
+            cwd=self.project, env=self._environment("b", remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(stopped.returncode, 9, stopped.stderr + stopped.stdout)
+        self.assertEqual([row[0] for row in self._rows("b")], [kept])
+
+        # The server keeps writing until the next exchange.
+        written = self._written_id(self._mem("b", "add", "durable", "lesson", "written after the stop"))
+        for name in "ba":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual([row[0] for row in self._rows(name)], sorted((received, written)))
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
     def test_supersede_merge_delete_and_restore_converge(self):
         source = self._mem(
             "a", "add", "durable", "lesson", "superseded source state",
