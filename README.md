@@ -279,7 +279,7 @@ this on small demo files with measured times.
 ```bash
 hearting runtime status --runtime all   # active release, freshness, and whether a session must restart
 hearting update                         # stage and verify a release, switch, roll back on failure
-hearting connect                        # which agent CLIs get work: installed, signed in, connected
+hearting connect                        # which agent CLIs get work, and Herdr: installed, signed in, connected
 hearting config status                  # every user-owned config file and its state
 hearting session shell status           # whether new terminals open with the panel
 hearting session recovery list           # saved Herdr layouts other hosts published (restore: see core/references/herdr-host-recovery.md)
