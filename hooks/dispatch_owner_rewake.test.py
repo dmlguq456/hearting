@@ -3032,15 +3032,17 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.assertEqual(self.launches[0][self.launches[0].index("--automatic-retry-of") + 1],
                          "att-owner-1")
         self.assertEqual(record["proof"]["death_kind"], "runtime")
-        # (iii) the successor's PASS wakes session-2 (exit 2), and the deferred
-        # old-seat record stays deferred, not claimed by this carrier.
+        # (iii) the successor's PASS wakes session-2 (exit 2), and the launch closed the
+        # old seat's failure notice, so nothing is left there to tell.
         self.assertEqual(code, 2, observation)
         self.assertIn("Hearting dispatch", stdout)
         self.assertEqual(holder["launch"].attempt_id, record["replacement_attempt_id"])
         self.assertEqual(holder["claim"].session_id, "session-2")
         finished = json.loads(self.finished[record["replacement_attempt_id"]].read_text())
         self.assertEqual(finished["state"], "sent-ambiguous")
-        self.assertEqual(json.loads(record_path.read_text())["state"], "pending")
+        closed = json.loads(record_path.read_text())
+        self.assertEqual((closed["state"], closed["expiry_reason"], closed["attempts"]),
+                         ("rejected", rewake.pending_delivery.REPLACEMENT_LAUNCHED, 0))
 
     def test_a_deferred_claim_that_did_not_launch_reaches_the_current_seat(self):
         """d2 (gap session): when the bound carrier's launch refuses non-conclusively the
@@ -3079,12 +3081,13 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.assertNotIn("was not launched", stdout)
         self.assertIn("whether it launched could not be read", stdout)
 
-    def test_a_deferred_claim_whose_successor_already_launched_keeps_the_silent_exit(self):
+    def test_a_carrier_whose_successor_already_launched_keeps_the_silent_exit(self):
         """Existing behavior kept: once the reserved successor crossed the launch fence,
-        the ordinary follow path owns the continuation, so the deferred record still
-        exits silently instead of announcing a reservation that is already launched."""
+        the ordinary follow path owns the continuation, so a carrier that did not follow
+        it exits silently instead of announcing a reservation that is already launched.
+        The launch closed the notice, so there is nothing to claim either."""
         self._write_runtime_owner(status="open")
-        self._supervisor_death()
+        record_path = self._supervisor_death()
         record = self._record()
         # The exact ordinary launch the bound carrier would perform.
         effective, owns = self.handed_to("session-2")
@@ -3104,7 +3107,9 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         with mock.patch.object(rewake, "follow_replacement", return_value=None), \
                 mock.patch.object(rewake, "_carrier_one_claim", side_effect=record_claim):
             code, observation, stdout, _stderr, _holder = self._carrier()
-        self.assertTrue(any(isinstance(win, rewake.ClaimDeferred) for win in wins), wins)
+        self.assertEqual(wins, [None])
+        self.assertEqual(json.loads(record_path.read_text())["expiry_reason"],
+                         rewake.pending_delivery.REPLACEMENT_LAUNCHED)
         self.assertEqual((code, stdout, len(self.launches)), (0, "", 1))
         self.assertEqual(observation["reason"], "completion-claim-unavailable")
         self.assertEqual(record["replacement_attempt_id"], launched["attempt_id"])
