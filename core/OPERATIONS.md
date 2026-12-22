@@ -1059,13 +1059,31 @@ launch-input binding belong to that round; earlier terminal attempts and sealed
 inputs remain intact. The census counts exact attempts regardless of display slugs.
 Conflicting terminal evidence preserves that result and receipt while pausing
 automatic consumption. `dispatch-registry.py resolve-terminal-conflict` previews
-the exact row and prints its `apply_command`, which carries that row's digest
-(`--expected-row-sha256`); the parent's review report (`--review-evidence <report>`)
-releases consumption.
+the exact row. When the committed result can be kept it prints an `apply_command`,
+which carries that row's digest (`--expected-row-sha256`); the parent's review
+report (`--review-evidence <report>`) releases consumption. When it prints none, a
+recorded PASS does not stand and a new review of the node decides.
 A different conflict invalidates that disposition; classifier ranks grant no override.
 
+One reviewer's own last word is not such a conflict. When a review attempt that
+published a PASS ends with a finished FAIL, its row becomes that FAIL; the PASS stays
+in `prior_*` and in its numbered marker, and the next review becomes the current one.
+The conflict above is kept when the PASS was already used: its receipt was sealed for
+a parent session, its owner or route has ended, or a stage that depends on the review
+has started. A row closed by an owner's ruling is not changed.
+
 An explicit FAIL or BLOCKED in bound completion evidence cannot publish a
-normal success marker. Structured verdict evidence and a review report's declared
+normal success marker, and neither can a registered reviewer's report whose verdict
+cannot be read. The runtime reads one heading line of the report,
+`## Verdict: PASS` or `## Verdict: FAIL` (`평결` for `Verdict`), or a structured
+`verdict`; without one, only the attempt's own PASS handoff completes the review.
+A FAIL or BLOCKED heading that opens a report stands. Where the report keeps earlier
+rounds, it gives way to a PASS heading only in a later numbered round (`Round N`,
+written below or above) or in this attempt's own section (its attempt id in the heading
+or an `Attempt:` line); a passing item, a numbered subsection or a closed verdict line
+does not withdraw it. Past the opening, a reviewer's own report is read the same way, and
+where the order cannot be told the verdict is unread and the handoff decides.
+Structured verdict evidence and a review report's declared
 result share this rule; an evidence-bound owner closure keeps its separate,
 reduced-independence meaning. A legacy marker that committed BLOCKED evidence
 does not make that review a PASS. The existing terminal-conflict review may
