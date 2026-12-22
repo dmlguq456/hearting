@@ -3289,6 +3289,20 @@ def route_job(rows, route_id: str):
                  if eligible_row(meta) and route_identity(meta)[0] == route_id), None)
 
 
+def handed_route_holders() -> dict:
+    """Route id -> ``{harness, session_id, ts}`` of the session that holds it now, for every route a hand-off moved."""
+    graph, held = lineage_graph(), {}
+    for rows in graph.ledger_rows.values():
+        for row in rows:
+            for binding in (row.get("bindings") or ()) if row.get("source") == "assign" else ():
+                key = _lineage_identity_key(binding)
+                sid, harness, state = _lineage_holder(graph, key, str(binding.get("parent") or ""), str(row.get("harness") or ""))
+                since = max(float(row.get("ts") or 0), (held.get(key[1]) or {}).get("ts", 0.0))
+                if state != "unresolved":
+                    held[key[1]] = {"harness": harness, "session_id": sid, "ts": since}
+    return held
+
+
 def holder_environment(meta, jobs, environ=None) -> dict:
     """The environment of a command the runtime runs for this job later: a timer, a watcher. It was armed by
     whoever held the job then; the command acts for the session that holds it now. A job that never moved, or a
