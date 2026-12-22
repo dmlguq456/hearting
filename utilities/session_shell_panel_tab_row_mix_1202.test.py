@@ -270,7 +270,9 @@ class Looks(Scratch):
                 self.assertFalse(any(p.get("dim") for p in heavy), case)
                 border = under[0]   # the frame's own `│`
                 self.assertEqual(border["text"], "│")
-                self.assertEqual({(p.get("foreground"), bool(p.get("dim"))) for p in light}, {(border.get("foreground"), bool(border.get("dim")))}, case)
+                # 12-22: an idle session's frame takes its harness's color; the rule under the tabs keeps the neutral frame gray, as it does while it runs.
+                line = {"terminal": (244, False), "light": (243, False)}.get(case["theme"]) if case["colors"] == 256 else None
+                self.assertEqual({(p.get("foreground"), bool(p.get("dim"))) for p in light}, {line or (border.get("foreground"), bool(border.get("dim")))}, case)
                 count = next(p for p in parts["requests"] if p["text"] == "2")
                 q = next(j for j, row in enumerate(view["rows"]) if "QUESTIONS" in row)
                 question = next(p for p in view["parts"][q] if p.get("role") == "accent" and p["text"] == "1")

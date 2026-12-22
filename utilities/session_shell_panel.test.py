@@ -469,10 +469,10 @@ const top=paint({state:'idle',model:{tag:'[e9]',styles:{...model.styles,hb_claud
 assert.equal(top.find(x=>x.text==='●').foreground,150);
 assert.equal(top.find(x=>x.text==='e9').foreground,150);assert.equal(top.find(x=>x.text==='claude').foreground,116);
 // Spec rule 25: the whole frame takes that word's color, running and waiting their
-// session keys, idle and an unknown state the neutral line, in the same paint. Standing still
+// session keys, idle its harness's color one step back (12-22), an unknown state the neutral line, in the same paint. Standing still
 // (rule motion off) it keeps that color; moving (spec rule 47) a running frame is the neutral
 // line with an arc whose head is that color, and a waiting one starts its breath at it.
-for(const [state,want] of [['working',230],['submitting',230],['blocked',217],['idle',undefined],['unknown',undefined]]){
+for(const [state,want] of [['working',230],['submitting',230],['blocked',217],['idle',view.FACES.dark.rest.claude],['unknown',undefined]]){
  const v=paint({state,cfg:{rule_motion:'off'}}),frame=v.rows.flatMap(r=>[r[0],r.at(-1)]);
  assert(frame.every(x=>(x.foreground??undefined)===want&&(want===undefined?x.dim===true:x.dim!==true)),state+' '+JSON.stringify(frame[0]));
  assert(!v.rows.flat().some(x=>x.text==='╭'&&x.foreground===217),state+' no route failure here');
@@ -484,14 +484,14 @@ for(const [state,want] of [['working',230],['submitting',230],['blocked',217],['
  const R=view.FACES.dark.ramp.claude.orbit;   // (11-18: this window is Claude's: a running session's moving cells are its harness's ramp)
  if(want===230)assert(lit.every(x=>x.role==='orbit'&&x.foreground===R[1]&&x.dim!==true),state+' lit');
  if(want===217)assert(lines.every(x=>x.foreground===217&&x.dim!==true),state+' '+JSON.stringify(moving[0]));
- else if(want)assert(lines.every(x=>x.role==='frame'&&x.dim===true||x.role==='orbit'&&R.includes(x.foreground))&&lines.some(x=>x.foreground===(want===230?R[0]:want)),state);
+ else if(want&&state!=='idle')assert(lines.every(x=>x.role==='frame'&&x.dim===true||x.role==='orbit'&&R.includes(x.foreground))&&lines.some(x=>x.foreground===(want===230?R[0]:want)),state);
  else assert.deepEqual(moving,frame,state);
 }
 // A failed route turns only its own box line to the failure color; the frame stays the session's.
 const failed=paint({state:'idle',model:{routes:[route(0),{...route(1),state:'dead',kind:'dead'}]}});
 const box=failed.rows.flat().filter(x=>/^[╭╮╰╯]$/.test(x.text));
 assert(box.length===4&&box.every(x=>x.foreground===217&&x.bold===false),JSON.stringify(box));
-assert(failed.rows[0][0].foreground==null&&failed.rows[0][0].dim===true);
+assert(failed.rows[0][0].foreground===view.FACES.dark.rest.claude&&failed.rows[0][0].dim===false);
 // Repo row, then Git on its own row; the route box high; MESSAGES (no box) keeps to the bottom, right
 // above the quota row, the rows left over standing between the box and it (11-15).
 // (35 rows: every structural row of spec rule 35 stands with three routes in their full form, each now three rows: title, who with its CTX at the right edge, and NOW.)
@@ -2935,7 +2935,7 @@ for(const [colors,count] of [[256,3],[1<<24,6]]){
 // The steward `⚑` keeps its own blink.
 for(const [f,on] of [[0,true],[10,false]]){const v=run({state:'blocked',frame:f,model:{steward:true}});
  assert.equal(v.rows[0].find(p=>p.text==='⚑').bold===true,on);assert(v.blinks);}
-// (g) Still: idle and an unknown state keep the neutral frame; rule motion off, mono, NO_COLOR,
+// (g) Still: idle (here with no known harness) and an unknown state keep the neutral frame; rule motion off, mono, NO_COLOR,
 // eight colors and the settings screen keep the frame in the state's color (running 230, waiting
 // 217 where color shows). Nothing moves, nothing keeps the beat for the frame.
 const frameOf=v=>{const g=grid(v);return around(g[0].length,g.length).map(([y,x])=>g[y][x]).filter(c=>'┌┐└┘─│'.includes(c.ch));};
@@ -2943,6 +2943,21 @@ for(const state of ['idle','unknown',undefined]){
  const v=run({state,frame:7});assert.equal(v.motion,null);assert.equal(v.animated,false,String(state));
  assert(frameOf(v).every(c=>c.p.role==='frame'&&c.p.dim===true),String(state));
  assert.deepEqual(v.rows,run({state,frame:31}).rows);}
+// (g2) 12-22 (the person: "완전한 회색이아니라 원래 컬러를 어둡게", "2단계로"): the idle frame's color by harness, face, color depth and
+// shade: three hues apart, never the running, waiting or neutral line's; without hue, or with no harness to name, the line of before.
+{const F=view.FACES,line=o=>{const set=new Set(frameOf(run({state:'idle',frame:7,...o})).map(c=>JSON.stringify([c.p.foreground??null,c.p.dim===true])));assert.equal(set.size,1,JSON.stringify([...set]));return JSON.parse([...set][0]);};
+ for(const [o,f] of [[{},F.dark],[{background:'dark'},F.dark],[{background:'light'},F.light],[{cfg:{theme:'light'}},F.light],[{background:'dark',cfg:{shade:'medium'}},F.dark]]){
+  const seen=[];
+  for(const harness of ['claude','codex','opencode']){
+   assert.deepEqual(line({...o,harness}),[f.rest[harness],false],harness);
+   assert.deepEqual(line({...o,harness,model:{colors:16777216}}),[f.restRGB[harness],false],harness);
+   seen.push(f.rest[harness],f.restRGB[harness]);
+   assert(![f.frame,...f.orbit,...f.ramp[harness].orbit.slice(0,2),...f.breath].includes(f.rest[harness]),harness);}
+  assert.equal(new Set(seen).size,6);}
+ for(const o of [{cfg:{theme:'mono'}},{model:{no_color:true}},{model:{colors:8}}])
+  assert.deepEqual(line({...o,harness:'claude'}),line({...o,harness:'claude',state:'unknown'}),JSON.stringify(o));
+ assert.deepEqual(line({harness:'other'}),line({harness:'other',state:'unknown'}));
+ assert.deepEqual(line({harness:'codex',state:'unknown',background:'dark'}),[F.dark.frame,false]);}
 for(const [cfg,model,extra] of [[{rule_motion:'off'},{}],[{theme:'mono'},{}],[{},{no_color:true}],[{},{colors:8}],[{},{},{settings:{index:0,value:{...view.defaults}}}]]){
  for(const [state,want] of [['working',230],['blocked',217]]){
   const a=run({state,frame:7,cfg,model,extra}),b=run({state,frame:37,cfg,model,extra});

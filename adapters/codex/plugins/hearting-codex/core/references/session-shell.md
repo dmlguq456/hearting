@@ -333,8 +333,12 @@ included (a rejected one resumes nothing); a turn stopped by the person (Esc) is
 idle, a failed one keeps its wait. An Enter alone never claims a turn. Before any reading or event after
 start, resume, `/clear` or a session switch the state is left blank. The whole
 outer frame takes the state's color in the same paint: running and waiting
-Fleet's session keys, idle and an unknown state the neutral frame gray (the
-terminal's dim on an unknown face), no hue in `mono`; it stands still that way
+Fleet's session keys, idle its harness's running color one step back (12-21, the person: "완전한 회색이아니라 원래
+컬러를 어둡게"; of three drawn steps, the second: `FACES.*.rest` and `restRGB`, on a dark or unknown face
+#9e543b, #646491, #566a7e for Claude, Codex, OpenCode, in 256 colors 130, 61, 24; on a light face, where a
+darker line would read stronger than a running one, the paler #c3806a, #7591c9, #6897ae, 137, 104, 67), an
+unknown state or harness the neutral frame gray (the
+terminal's dim on an unknown face), no hue in `mono` (idle is the neutral line there, under `NO_COLOR` and in eight colors); it stands still that way
 with `rule motion` off, in `mono`, under `NO_COLOR`, in eight colors and on the
 settings screen. Otherwise this session's own state (not a route's) moves the open panel, beside the
 native area and under it alike (the folded strip has no frame: only its state glyph turns, and its wait blinks), as the

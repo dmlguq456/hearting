@@ -3,7 +3,7 @@
 // 11-15 (panel polish 4, spec rule 47): how the open panel shows that this session runs, picked by
 // the setting `rule motion` (`rule`, the default; `border`; `scanners`; `off`), and the values to tune.
 // `rule`: the outer frame stands still and lit at step BORDER_LIT of `FACES.*.orbit` (0 the brightest;
-// the still idle frame is the plain gray), and a light passes over the head rule: RULE_PEAK brightest
+// a still idle frame is its harness's color one step back, `FACES.*.rest`), and a light passes over the head rule: RULE_PEAK brightest
 // cells in its middle and RULE_FADE cells on each side one shade down each, out past one end and back
 // in RULE_SCAN spinner frames (100 ms each: 26 = 2.6 s), then the dark rule rests RULE_REST frames
 // (10 = 1 s) and the light comes in again on the same side.
@@ -108,6 +108,10 @@ const FACES={
     // its Fleet hue (`hb_*`: Claude orange 209, Codex lavender 147, OpenCode sky 153) one step down, so a name reads
     // as a label and never louder than its numbers. Claude's 166 is about 15 L* below 209.
     harnessName:{claude:166,codex:104,opencode:110},
+    // 12-22 (the person: "Idle 상태일때 완전한 회색이아니라 원래 컬러를 어둡게"; of three drawn steps, "2단계로"): the frame of an idle session is its
+    // harness's running color (209, 147, 153) taken down to L* 44, about 10 under the neutral frame gray, so the hue stays and the frame
+    // recedes from a running one. `rest` is the 256-color step picked by hand to keep the three hues apart, `restRGB` the 24-bit color.
+    rest:{claude:130,codex:61,opencode:24},restRGB:{claude:'#9e543b',codex:'#646491',opencode:'#566a7e'},
     // 11-18 (the person: "패널 스캐너 동작도"): while a session works, the moving frame and the head rule's light take the
     // session's harness color instead of the vanilla ramp: the same steps (the arc's four, the head rule's five, the wave's two
     // ends), each a step of that harness's hue (`orbit` brightest first: a lit tint of the harness color, the color, two steps
@@ -127,6 +131,8 @@ const FACES={
     // (The light face: the deep hues 166, 25, 31 (L* 54.7, 40, 52.3). Codex's name is the step lighter, 68 (L* 56.7); Claude's deep orange
     // and OpenCode's deep sky have more contrast on white than their base hues, so their names are the head's own deep hue.)
     harnessName:{claude:166,codex:68,opencode:31},
+    // (On white a darker line would read stronger than a running one, so the idle frame recedes toward the ground instead: L* 60.)
+    rest:{claude:137,codex:104,opencode:67},restRGB:{claude:'#c3806a',codex:'#7591c9',opencode:'#6897ae'},
     // 11-18 (PEERS: this window's number is its deep hue bold, every other window's one step back, "나머지는 컬러도 조금 어둡게"):
     // on white the step back is the lighter one. Claude uses base orange 209 here and deep 166 for its own number. Codex 68 (its name's own,
     // 16.8 from 25), OpenCode 66 (4.0 on white, 14.3 from 31, 23.5 from Codex's 68). Only PEERS reads it; the USAGE names keep `harnessName`.
@@ -194,6 +200,8 @@ function orbitTone(part,F,colors,harness=''){
   }
   return F.breath[Math.max(0,Math.min(F.breath.length-1,k))];
 }
+// An idle session's frame color on a face, for its harness (undefined for a harness the face has no color for).
+const restTone=(F,harness,colors)=>colors>256&&F.restRGB&&F.restRGB[harness]!==undefined?F.restRGB[harness]:F.rest?F.rest[harness]:undefined;
 function appearance(rows,configuration={},{colors=256,noColor=false,background='',harness='',ground=''}={}){
   const cfg={...defaults,...configuration},theme=['terminal','light','mono'].includes(cfg.theme)?cfg.theme:'terminal';
   if(noColor)return rows;
@@ -205,6 +213,9 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     let foreground=Number.isInteger(part.foreground)&&part.foreground>=0||/^#[0-9a-f]{6}$/i.test(String(part.foreground))?part.foreground:null,dim=part.dim===true,bold=part.bold===true;
     // Spec rule 25: a frame or route box in a state color reads as the plain line where no hue is shown.
     const role=theme==='mono'&&part.role==='frame-state'?'frame':theme==='mono'&&part.role==='route-dead'?'route':part.role||'';
+    // Spec rule 25: an idle session's frame (`rest`: its harness) takes that harness's color one step back, on its face (an unknown
+    // face the dark face's). Mono, `NO_COLOR` and fewer than 256 colors keep the neutral line.
+    const rest=role==='frame'&&part.rest&&theme!=='mono'&&full?restTone(FACES[known||'dark'],part.rest,colors):undefined;
     // (Box lines never turn bold: weight changes a line's stroke and, in some terminals, its width.)
     if(role==='route-dead')bold=false;
     // Spec rule 50 (d): Git's `↑N`/`↓N` keep Fleet's green and red only where the panel shows
@@ -247,6 +258,7 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     // Spec rule 22: on a known face each line takes its role's color with or
     // without a shade (frame 244/243, route 245/243, messages 242/245); an
     // unknown face keeps the terminal's own, mono keeps no hue.
+    else if(rest!==undefined){foreground=rest;dim=false;}
     else if(LINES.has(role)&&known&&theme!=='mono'){foreground=F[role];dim=false;}
     // 12-18: a button's tint is the popup chosen row's ground (the one named value, `chosen` in
     // each face) wherever hue can be shown; mono, NO_COLOR and eight colors draw the bracketed
@@ -254,7 +266,8 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     const buttonBg=role==='button'&&theme!=='mono'?popupTone(F,'chosen',colors):undefined;
     if(shade){
       // On a shade nothing is dimmed on top: secondary text and lines take their own color.
-      if(LINES.has(role)){foreground=F[role];dim=false;}
+      if(rest!==undefined){/* kept as it is */}
+      else if(LINES.has(role)){foreground=F[role];dim=false;}
       else if(role==='title'){foreground=F.title;dim=false;}
       // A kind word's bracket keeps its field's hue and its weight step (quick dim) on a shade too, as a zone rule's line does
       // its zone's (11-27).
@@ -3262,13 +3275,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // An unknown state has no glyph; an unknown number is left out.
   const own=LIVE[state];
   // Spec rule 25: the outer frame takes the color of that state: running and waiting
-  // their Fleet session key, idle and an unknown state the neutral frame gray (the
-  // terminal's dim on an unknown face). Route failures and results stay on their own
-  // rows' marks; the question box keeps its rose.
+  // their Fleet session key, idle its harness's color one step back (`rest`), an unknown
+  // state or harness the neutral frame gray (the terminal's dim on an unknown face). Route
+  // failures and results stay on their own rows' marks; the question box keeps its rose.
   const color=own&&own[1]!=='g_work_off'?own[1]:'dim';
   // Under `rule` the running frame's line stands lit and still (BORDER_LIT of the face's ramp).
   const frameText=v=>ruleMoving&&/^[─│┌┐└┘]+$/.test(v)?{...text(v,'g_spin'),role:'orbit',tone:'arc',level:BORDER_LIT}:
-    {...text(v,color),role:color==='dim'?'frame':'frame-state'};
+    {...text(v,color),role:color==='dim'?'frame':'frame-state',...(own&&color==='dim'&&harnessName?{rest:harnessName}:{})};
   // Spec rule 29, 35 (a): a steward's `⚑` alone blinks in Fleet's steward pink
   // (`tag_steward` ↔ `tag_steward_dim`) on the panel's one beat, idle or not; without
   // color, bold ↔ plain. Its number keeps the steward color without blinking, as on
