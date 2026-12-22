@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -570,6 +571,171 @@ class StartGapNoticeTest(unittest.TestCase):
         self.assertEqual(later["state"], "unknown")
         self.assertEqual(len(records), 1)
         self.assertIn("execution or progress is unverified", body)
+
+
+class StageHandoffNoticeTest(unittest.TestCase):
+    """2026-12-21 13:39 and 16:28 (rt-f5011149567ccf52): an implementation review ended with PASS,
+    the observer read its still-open row 6 s later, and the parent was told that "route settlement
+    or its completion marker remains pending". The owner was parked on that review and closed it
+    another 5-6 s later. The step between two stages is not a stall while its live taker has it.
+
+    Real registry rows, real processes, the real observer pass and pending-delivery records; only
+    the /proc census of the ended worker is fixed to "absent"."""
+
+    ENDED = {
+        "claude": [{"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "done"}]}},
+                   {"type": "result", "subtype": "success", "result": "verdict: PASS"}],
+        "codex": [{"type": "item.completed", "item": {"type": "agent_message", "id": "i1"}},
+                  {"type": "turn.completed"}],
+        "opencode": [{"type": "step_finish", "part": {"reason": "stop"}}],
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="stage-handoff-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.log = self.root / "worker.jsonl"
+        self.owner, self.worker = "att-handoff-owner", "att-handoff-review"
+        self.t0 = 1_797_827_993.0
+        for patcher in (
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "xdg-state"),
+                                             "AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state")}),
+                mock.patch.object(dispatch_contract, "attempt_execution_observation", side_effect=self._census),
+                mock.patch.object(supervision, "_attempt_human_wait", return_value=False),
+                mock.patch("peer_obligations.ensure_normal_runner")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _census(self, metadata):
+        if metadata["attempt_id"] == self.worker:
+            return dispatch_contract.AttemptExecutionObservation("absent", "attempt-tag-census-empty")
+        # A parked owner is its supervisor process, which the census cannot classify.
+        return dispatch_contract.AttemptExecutionObservation("unknown", "attempt-process-role-unclassified")
+
+    def process(self):
+        """A real process standing for the taker, as (process, its recorded identity)."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                start_new_session=True)
+        self.addCleanup(self.end, proc)
+        return proc, {"pid": str(proc.pid), "pgid": str(proc.pid),
+                      "pid_start": dispatch_contract.process_start_ticks(proc.pid) or ""}
+
+    @staticmethod
+    def end(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+
+    def rows(self, harness="claude", *, owner=None, owner_status="open", worker_status="open", **worker):
+        """The registry as one owner with its ended stage worker, or one ended unit leg."""
+        self.log.write_text("".join(json.dumps(line) + "\n" for line in self.ENDED[harness]), encoding="utf-8")
+        namespace = dispatch_contract.process_namespace_identity() or ""
+        common = {"attempt_schema_version": "2", "transport": "headless",
+                  "execution_surface": "registered-headless", "registered_worker": "1",
+                  "fallback_hop": "same-harness-headless", "route_hash": "sha256:" + "d" * 64,
+                  "parent_sid": "handoff-parent", "parent_harness": "claude",
+                  "parent_completion_delivery": parent_completion("claude")["carrier"],
+                  "managed_sealed_batch_id": "", "pid_scope": "host-visible", "pid_ns": namespace,
+                  "pid_observer_ns": namespace, "launch_lifecycle": "detached", "launch_started": "1"}
+        rows = []
+        if owner is not None:
+            rows.append((owner_status, {**common, "attempt_id": self.owner, "dispatch_depth": "1",
+                "worker_type": "owner", "harness": "claude", "owner_route_id": "rt-handoff", **owner}))
+            worker["parent_attempt_id"] = self.owner
+        rows.append((worker_status, {**common, "attempt_id": self.worker, "worker_type": "review",
+            "dispatch_depth": "2" if owner is not None else "1", "harness": harness,
+            "route_id": "rt-handoff", "route_node": "impl-review", "log_file": str(self.log),
+            "pid": "99999998", "pid_start": "1", **worker}))
+        temporary = self.jobs.with_name(".jobs.tmp")
+        temporary.write_text("".join(
+            f"2026-12-21T03:57:11Z\t{status}\t/repo\t{self.root}\t{meta['worker_type']}\t"
+            + ",".join(f"{key}={value}" for key, value in meta.items()) + "\n" for status, meta in rows),
+            encoding="utf-8")
+        os.replace(temporary, self.jobs)
+
+    def observe(self, after):
+        """The runner's own pass `after` seconds from the worker's end: the notices it records."""
+        with mock.patch.object(supervision.time, "time", return_value=self.t0 + after):
+            records = supervision.update_open_attempt_stall_observations(self.jobs)
+            self.signature = supervision.stall_observer_signature(self.jobs)
+            self.texts = [supervision.render_text(record["receipt"]) for record in records]
+            self.current = [supervision.notice_is_current(record) for record in records]
+            self.running = supervision.running_route_ids(self.jobs, {"rt-handoff"})
+        return sorted({record["delivery_id"] for record in records})
+
+    def recorded(self):
+        return sorted(path.stem for path in (self.root / "pending-delivery").glob("*/delivery-*.json"))
+
+    def test_a_stage_ended_under_its_live_owner_writes_the_parent_nothing(self):
+        for harness in self.ENDED:
+            with self.subTest(harness=harness):
+                _proc, identity = self.process()
+                self.rows(harness, owner=identity)
+                for after in (6.1, 30.0, 70.0, 599.0):   # 70 s: the longest measured healthy hand-over
+                    self.assertEqual(self.observe(after), [], after)
+                    self.assertEqual(self.signature, ())   # nothing keeps the runner awake for it either
+                    self.assertEqual(self.running, {"rt-handoff"})
+                observation = supervision.update_attempt_stall_observation(
+                    self.jobs, self.worker, persist=False, now=self.t0 + 70)
+                self.assertEqual((observation["state"], observation["reason"]),
+                                 ("observing", "settlement-unresolved"))
+                self.rows(harness, owner=identity, worker_status="done", note="completed-marker",
+                          failure_class="pass")
+                self.assertEqual(self.observe(605.0), [])
+                self.assertEqual(self.recorded(), [])
+                (self.root / "watchdog" / f"{self.worker}.json").unlink()
+
+    def test_a_live_owner_that_never_takes_the_result_is_noticed_once_after_the_window(self):
+        _proc, identity = self.process()
+        self.rows(owner=identity)
+        self.assertEqual(self.observe(6.0), [])
+        self.assertEqual(self.observe(605.0), [])
+        first = self.observe(607.0)
+        self.assertEqual(len(first), 1)   # one wait, one notice: the parked owner adds none of its own
+        self.assertEqual((self.current, self.running), ([True], set()))
+        self.assertIn("route settlement or its completion marker remains pending", self.texts[0])
+        self.assertEqual(self.observe(900.0), first)
+        self.assertEqual(self.observe(5000.0), first)
+        self.assertEqual(self.recorded(), first)
+
+    def test_a_dead_owner_is_noticed_once_at_the_next_pass(self):
+        proc, identity = self.process()
+        self.rows(owner=identity)
+        self.assertEqual(self.observe(6.0), [])
+        self.end(proc)
+        first = self.observe(12.0)
+        self.assertEqual(len(first), 1)
+        self.assertIn("route settlement or its completion marker remains pending", self.texts[0])
+        self.assertEqual(self.observe(700.0), first)
+        self.assertEqual(self.recorded(), first)
+
+    def test_a_closed_owner_or_a_reused_pid_takes_nothing(self):
+        _proc, identity = self.process()
+        for case, owner, status in (("closed", identity, "done"),
+                                    ("pid-reused", {**identity, "pid_start": "1"}, "open")):
+            with self.subTest(case=case):
+                self.rows(owner=owner, owner_status=status)
+                self.assertEqual(len(self.observe(6.0)), 1)
+                (self.root / "watchdog" / f"{self.worker}.json").unlink()
+
+    def test_a_unit_leg_is_with_its_own_watcher_and_noticed_when_that_is_gone(self):
+        watcher, identity = self.process()
+        self.rows(reap_watch="post-exit", reap_watch_pid=identity["pid"])
+        self.assertEqual(self.observe(6.0), [])
+        self.assertEqual(self.observe(30.0), [])
+        self.end(watcher)
+        first = self.observe(36.0)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(self.observe(40.0), first)
+        self.assertEqual(self.recorded(), first)
+
+    def test_a_worker_gone_without_a_result_is_noticed_at_once_under_a_live_owner(self):
+        _proc, identity = self.process()
+        self.rows(owner=identity)
+        self.log.write_text(json.dumps(self.ENDED["claude"][0]) + "\n", encoding="utf-8")
+        self.assertEqual(len(self.observe(6.0)), 1)
+        self.assertIn("no exact runtime/command process", self.texts[0])
 
 
 if __name__ == "__main__":
