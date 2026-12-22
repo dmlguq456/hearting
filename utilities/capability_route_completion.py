@@ -63,6 +63,35 @@ from capability_route_close import (
 )
 
 
+_UNREAD_REVIEW_VERDICT = (
+    "no verdict of this round could be read from this review's report. Give the report one heading line "
+    "`## Verdict: PASS` or `## Verdict: FAIL` (under this round's own `## Round N` heading when the report "
+    "keeps earlier rounds), or end with the final handoff: a PASS handoff completes the review.")
+
+
+def _registered_reviewer(node, metadata):
+    """Whether a registered review worker's own attempt completes this review node.
+
+    A review an owner (registered or not) or a native reviewer completes keeps its own rules.
+    """
+    return (node.get("kind") == "review-worker" and (metadata or {}).get("worker_type") == "review"
+            and str(metadata.get("registered_worker")).lower() in {"1", "true"})
+
+
+def _review_verdict_unread(route, metadata):
+    """Whether a registered review publishes a PASS that nothing it wrote says yet.
+
+    Asked only when its report declares no readable verdict. The attempt's own PASS, already
+    committed on its row or in its final handoff, stands in for the heading.
+    """
+    if verdict_pass(metadata) or success_note(metadata):
+        return False
+    handoff = inspect_terminal_attempt(
+        metadata.get("log_file"), worktree=route.get("cwd"), artifact_root_metadata=metadata.get("artifact_root"),
+        worker_type="review", artifact_binding=metadata)
+    return not (handoff.get("state") == "valid" and handoff.get("verdict") == "PASS")
+
+
 def _publish_completion_locked(
     route,
     node,
@@ -82,8 +111,12 @@ def _publish_completion_locked(
     """Publish marker history, exact-attempt link, and canonical marker under one node lock."""
 
     from codex_dispatch_terminal import artifact_declared_verdict
-    if not owner_override and artifact_declared_verdict(Path(evidence)) in {"FAIL", "BLOCKED"}:
+    reviewer = _registered_reviewer(node, attempt_metadata)
+    declared = artifact_declared_verdict(Path(evidence), str(attempt_id or "") if reviewer else "")
+    if not owner_override and declared in {"FAIL", "BLOCKED"}:
         raise ValueError("completion-evidence-verdict-not-pass")
+    if not owner_override and reviewer and declared != "PASS" and _review_verdict_unread(route, attempt_metadata):
+        raise ValueError("completion-evidence-verdict-not-pass: " + _UNREAD_REVIEW_VERDICT)
 
     # The same producer binding owns write admission and completion evidence.
     # An open neighbouring cycle cannot certify this route's completed work.
