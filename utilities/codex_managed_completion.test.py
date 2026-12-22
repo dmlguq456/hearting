@@ -3369,6 +3369,10 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
                 if mode == 'current':
                     self.assertEqual(len(sent), 1)
                     self.assertTrue(all((d in sent[0]['message'] for d in ids)))
+                elif mode == 'already-away':
+                    # A sibling handed on before the batch was read is not in it: only the rest is sent.
+                    self.assertEqual([[d in item['message'] for d in ids] for item in sent], [[True, False]])
+                    self.assertEqual(pending.read(root, sid, ids[1])['state'], 'pending')
                 else:
                     self.assertEqual(sent, [], 'an expanded sibling batch must not send any member whose current recipient differs')
                     for index, did in enumerate(ids):
@@ -3385,7 +3389,7 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
     def test_current_batch_positive(self):
         self.case('current')
 
-    def test_already_reassigned_sibling_must_withhold_whole_batch(self):
+    def test_an_already_reassigned_sibling_is_left_out_and_the_rest_is_sent(self):
         self.case('already-away')
 
     def test_later_member_check_cannot_leave_first_member_authority_stale(self):
