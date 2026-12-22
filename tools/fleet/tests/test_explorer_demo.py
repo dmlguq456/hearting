@@ -144,7 +144,7 @@ class TreeOverflow(unittest.TestCase):
                 frame = draw(many, NavState(), cols, rows)
                 with self.subTest(cols=cols, rows=rows):
                     _x0, top, width, bottom, offset, maximum, total, visible = frame.tree_scroll[:8]
-                    compute_top = rows - 4 - (2 + min(5, len(vm.compute)))
+                    compute_top = rows - 5 - (2 + min(5, len(vm.compute)))
                     # A faint rule row closes the tree above RESOURCES when the tree has a row.
                     self.assertEqual(bottom, compute_top - 1 if top < compute_top - 1 else compute_top)
                     self.assertEqual(visible, max(0, bottom - top))
