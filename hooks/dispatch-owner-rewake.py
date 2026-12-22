@@ -1116,6 +1116,7 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
     except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
         return "bridge-error", "readiness-runner-unavailable"
 
+    record_memo: dict = {}
     try:
         while True:
             try:
@@ -1131,6 +1132,12 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                     return "attention", "terminal-failure-or-unclosed"
                 if state == "contract-error":
                     return "bridge-error", "readiness-contract-error"
+                if any(child.get("status") == "done" for child in result.get("children") or ()):
+                    # The run is closed but not settled. The runner only observes, and the
+                    # settlement `ready` needs is made by the call that makes the record, so
+                    # this carrier calls it here: after `ready` would wait for itself.
+                    ensure_completion_record(launch.jobs, launch.attempt_id, record_memo,
+                                             interval=float(interval))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return "timeout", f"owner-not-quiescent-after-{maximum}s"
