@@ -357,7 +357,9 @@ prose is not read), a Claude subagent transcript that grows while the worker wai
 tool command that started after the last event and still runs, for at most as long as one
 command may (the 50-minute headless command ceiling); a command that outlives it is quiet
 and the advisory names its program; the same advisory may identify an exact terminal result whose
-existing route settlement or completion marker remains pending. Normal long
+existing route settlement or completion marker remains pending, once nobody live is left to take
+it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
+within the same two windows. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
@@ -3399,6 +3401,11 @@ compares that original lifetime before sending input. A proven-dead or reused
 agent PID completes the obligation as `target-already-gone`, without input,
 pane closure or handover to a later process in the same pane. Unreadable birth
 evidence remains unknown; a later observation cannot supply a missing original.
+The booked requester receives one result line for this end as for a normal exit.
+While a retire waits, the duty records the reason, rewritten only when it changes,
+and closing as already gone keeps it. A wait on a handoff card that the retiring
+session's later input or card has passed cannot clear by itself: the requester is
+told once for that card, and the retire stays booked for a new accepted handoff.
 Resumed retirement determines self-target from its recorded requester's session
 and pane identity. A cancelled request is terminal history:
 a new explicit request for the same lifetime accepts a fresh duty while retaining
@@ -3966,11 +3973,16 @@ and the runtime appends each handed route's recorded facts to the body. A route 
 moves at once and whole, its owner and its frame legs together, whether a step is running,
 the owner rests between steps, or it passed, failed or was blocked; running work is not
 interrupted, stage workers stay with their owner, and a replacement of the owner reports to
-the receiver. It moves to any session proven live, on the same harness or another, and may
-come back to one that held it before; what changes is the session its results go to, and its
-workers keep their harness and model. Completions that arrive together (one parent cycle, a
-frame pair) do so per session: each session receives together what it holds of them now, and waits only for that. A
-completion the sender already took is not delivered to the receiver again. A route that was
+the receiver. From then on anyone else's `start`, `correct` or `close` changes nothing and names
+the holder, whatever became of the owner; what the runtime starts later on its own (a usage-limit
+resume, a lost owner's continuation) starts and reports as the holder at that time, and the end
+of the session that handed it on no longer closes it. It moves to any session proven live, on
+the same harness or another, and may come back to one that held it before; what changes is the
+session its results go to, and its workers keep their harness and model. Completions that arrive
+together (one parent cycle, a frame pair) do so per session: each session receives together what
+it holds of them now, and waits only for that. A completion the sender already received is not
+delivered to the receiver again: the sender still settles it from its own native record, and an
+item its Codex queue holds unread moves to the receiver's. A route that was
 stopped, closed without its proof, closed automatically or cannot be read stays where it is.
 With several routes, either all move or none does, and each one that cannot prints its own
 refusal line. Refusals end with `hint=` when there is advice to show. When the route moved but the request
@@ -3999,8 +4011,12 @@ number and transfer ref are fixed in it before the message is sealed, and when a
 stops after the seal, the next list, `show`, `report` or runner pass completes the record
 from that seal; a message with no seal stays listed as not confirmed on both sides.
 
-When the person asks two existing sessions to discuss a point, the requesting model
-opens `request <address> --discussion`. The receiver can `report <rq-id> --rev 1`
+The requesting model opens a discussion, `request <address> --discussion`, when the
+person asks two existing sessions to discuss a point, and on its own when a design or
+direction question is still open, the other session shares the context, and what is needed
+is a conclusion with the remaining disagreement rather than one side's verdict. Checking
+work already made against its source material or criteria is a plain `request`.
+The receiver can `report <rq-id> --rev 1`
 with a final answer, or use `--partial` once. After the partial answer has an exact
 receipt, `show` gives the requester its one `request <rq-id>` follow-up. The receiver
 can then give the final answer after receiving it. The final body includes a conclusion,

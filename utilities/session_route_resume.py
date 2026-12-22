@@ -70,8 +70,9 @@ def _identity(route_file):
     return value if isinstance(value, dict) and isinstance(value.get("route_id"), str) else None
 
 
-def _running_here(view, sid, route):
-    """This session launched an attempt of `route`, and that work has not ended.
+def _running_here(view, sid, route, jobs):
+    """This session answers for `route` (it launched an attempt of it and did not hand it on), and that work
+    has not ended.
 
     The latest owner attempt decides for a route that has one (`done`, `killed` or
     `cancelled` ends it); a route without an owner counts while any attempt runs."""
@@ -85,7 +86,10 @@ def _running_here(view, sid, route):
             continue
         latest[meta.get("attempt_id") or record.order] = (record.order, record.status, meta)
     rows = sorted(latest.values(), key=lambda row: row[0])
-    if not any(meta.get("parent_sid") == sid for _order, _status, meta in rows):
+    from dispatch_seat_handover import effective_parent, eligible_row
+    metas = [meta for _order, _status, meta in rows]
+    if not any((effective_parent(meta, jobs) or meta.get("parent_sid")) == sid
+               for meta in [meta for meta in metas if eligible_row(meta)] or metas):
         return False
     owners = [status for _order, status, meta in rows if meta.get("worker_type") == "owner"]
     if owners:
@@ -121,7 +125,7 @@ def open_routes(harness, sid, *, jobs=None):
         if not Path(path).is_file() or capability_route_close.outcome_path(path).is_file():
             continue
         route = _identity(path)
-        if route is not None and _running_here(view, sid, route):
+        if route is not None and _running_here(view, sid, route, registry):
             found.append(path)
     return found
 

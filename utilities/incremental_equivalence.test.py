@@ -1439,6 +1439,22 @@ def e29(run):  # the claude transcript's agent type changes, size and mtime_ns r
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
 
 
+def e45a(run):  # the first agent is answered and another one starts, past what was read
+    path = run.fx.claude_stream()
+    rows = run.fx.claude_rows(extra=1)[-1:]
+    rows.append({"type": "user", "sessionId": CLAUDE_SID, "timestamp": iso(CLOCK_BASE - 600),
+                 "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": "toolu_a", "content": "ok"}]}})
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(run.fx.jsonl(rows))
+    touch(path, run.clock.now - 1)
+
+
+def e45b(run):  # truncated in place and written longer: the first agent runs again, two others with it
+    run.fx.write_stream(run.fx.claude_stream(), run.fx.claude_rows(extra=4)[:2]
+                        + run.fx.claude_rows(extra=4)[-3:], run.clock.now - 1)
+
+
 def _append_batches(run, names=("batch-a", "batch-b", "batch-c")) -> None:
     """Rows arrive by append, one batch each: the registry then holds segments of unequal sizes."""
     sizes = (2, 3, 1)
@@ -1852,6 +1868,9 @@ EVENTS = [
       Step("same size and mtime, other content", e28b, expect={**REG_STILL, **CODEX_STILL})]),
     ("E29", "a claude transcript rewritten with the same size and mtime",
      [Step("same stat", e29, expect={**REG_STILL, **CODEX_STILL})]),
+    ("E45", "a claude transcript read on from where it stopped, then truncated and written longer",
+     [Step("append", e45a, expect={**REG_STILL, **CODEX_STILL}),
+      Step("truncate and rewrite", e45b, expect={**REG_STILL, **CODEX_STILL})]),
     # E34: the answer-wait candidates are built per registry segment and merged in file order.
     ("E34a", "an attempt row of route 0 appended",
      [Step("append", e34a, expect={**REG_APPEND, "generation_segment_builds": "+",

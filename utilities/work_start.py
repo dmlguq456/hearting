@@ -734,28 +734,27 @@ def require_route_parent(meta, jobs, aid):
         raise DispatchContractError("work-parent-recovery-required", aid)
 
 
-def require_handed_holder(meta, jobs, aid):
-    """A route `request --route` handed on is its holder's alone: nobody else starts from its finished legs or
-    corrects its owner. A route nobody handed on stays open to both, as before."""
-    from dispatch_seat_handover import route_assigned
-    from peer_read_context import PeerReadContext
-    if route_assigned(meta, jobs, read_context=PeerReadContext(compact_lineage=True)):
-        require_route_parent(meta, jobs, aid)
-
-
 def handed_route_refusal(route_id, jobs):
-    """`correct`'s answer to a session that does not hold the route `request --route` handed on, else None."""
-    from dispatch_seat_handover import _effective, eligible_row, route_identity
-    for aid, (_status, meta) in _rows(jobs).items():
-        if route_identity(meta)[0] == route_id and eligible_row(meta):     # its jobs moved together: one answers for all
-            try:
-                require_handed_holder(meta, jobs, aid)
-            except DispatchContractError as exc:
-                return {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or "",
-                        "holder": ":".join(reversed(_effective(meta, jobs))),
-                        "next_step": "This route was handed to the session in `holder` (`request --route`); only that "
-                                     "session corrects it. Send it this text with `peer-steward request <holder>`."}
-            break
+    """The one judgment of who moves a route `request --route` handed on: the session that holds it now.
+
+    None, or the answer `start`, `correct` and `close` give anyone else. A route nobody handed on is
+    judged by each command as before. A worker of the route itself is no session and is not asked."""
+    from dispatch_seat_handover import _effective, route_assigned, route_job, route_identity
+    from peer_read_context import PeerReadContext
+    rows = _rows(Path(jobs))
+    meta = route_job(rows, route_id)
+    if meta is None or not route_assigned(meta, jobs, read_context=PeerReadContext(compact_lineage=True)):
+        return None
+    worker = rows.get(os.environ.get("AGENT_DISPATCH_ATTEMPT_ID"))
+    if worker and route_identity(worker[1])[0] == route_id:
+        return None
+    try:
+        require_route_parent(meta, jobs, meta["attempt_id"])
+    except DispatchContractError as exc:
+        return {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or "",
+                "holder": ":".join(reversed(_effective(meta, jobs))),
+                "next_step": "This route was handed to the session in `holder` (`request --route`); only that session "
+                             "starts, corrects or closes it. Send it what you have with `peer-steward request <holder>`."}
     return None
 
 
@@ -2958,9 +2957,6 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         attempts = set()
         # Validate every reused identity before starting any missing sibling.
         slots = [_slot(route, node["id"], rows, jobs) for node in frames]
-        for aid in slots:
-            if aid in rows:
-                require_handed_holder(rows[aid][1], jobs, aid)
         if any(aid not in rows for aid in slots):
             # Advisory and detached; the first leg's prompt waits for it at most PRIOR_ART_WAIT_SECONDS.
             _start_prior_art(route, request["text"])
@@ -4047,6 +4043,10 @@ def _close_unstarted_record_free(route, path, jobs, result, compose_argv):
 def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
                decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     import route_parent_close
+    refusal = handed_route_refusal(route["route_id"], jobs)
+    if refusal:
+        return {"route_id": route["route_id"], "route_file": str(Path(path).resolve()), "launches": [],
+                "owner_started": False, **refusal, "state": "needs-attention"}
     closing = route_parent_close.intent(route, jobs)
     if not closing:
         for _, metadata in _rows(jobs).values():
