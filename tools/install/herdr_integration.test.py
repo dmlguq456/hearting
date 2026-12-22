@@ -1231,12 +1231,12 @@ FAKE_SYSTEMCTL = """#!/bin/sh
 state={state}
 wants="$XDG_CONFIG_HOME/systemd/user/default.target.wants"
 echo "$*" >> "$state/calls"
-[ -e "$state/fail-$2" ] && {{ echo "refused $2" >&2; exit 1; }}
+[ -s "$state/fail-$2" ] && {{ echo "refused $2" >&2; exit 1; }}
 case "$2" in
   enable) mkdir -p "$wants" && ln -sf "../$3" "$wants/$3" ;;
   disable) rm -f "$wants/$3" ;;
   is-enabled) [ -L "$wants/$3" ] ;;
-  is-active) [ -e "$state/active" ] ;;
+  is-active) [ -s "$state/active" ] ;;
 esac
 """
 
@@ -1270,6 +1270,9 @@ class AutostartTests(unittest.TestCase):
         path = self.bin / name
         path.write_text(text)
         path.chmod(0o755)
+
+    def flag(self, name, on=True):
+        (self.state / name).write_text("on" if on else "")
 
     def run_cli(self, *arguments):
         import installer
@@ -1323,24 +1326,21 @@ class AutostartTests(unittest.TestCase):
 
     def test_disable_keeps_the_stop_rules_of_a_herdr_that_runs_from_the_unit(self):
         self.run_cli("enable")
-        (self.state / "active").touch()
+        self.flag("active")
         reloads = len(self.calls("daemon-reload"))
         code, lines = self.run_cli("disable")
         self.assertEqual((code, len(lines)), (0, 1))
         self.assertIn("repeat after the next boot", lines[0])
         self.assertTrue(self.unit.exists() and not self.wants.is_symlink())
         self.assertEqual(len(self.calls("daemon-reload")), reloads)
-        (self.state / "active").unlink()
+        self.flag("active", False)
         self.run_cli("disable")
         self.assertFalse(self.unit.exists())
 
     def test_without_a_user_manager_nothing_is_written_and_one_line_says_why(self):
-        def without_command():
-            (self.bin / "systemctl").unlink()
-            os.environ["PATH"] = str(self.bin)
         cases = (("macOS", lambda: os.environ.update(HARNESS_TEST_PLATFORM="darwin"), "has no systemd user manager"),
-                 ("no bus", (self.state / "fail-show").touch, "answers (refused show)"),
-                 ("no systemd", without_command, "no systemd user manager answers"))
+                 ("no systemd", lambda: os.environ.update(PATH=str(self.state)), "No such file or directory: 'systemctl'"),
+                 ("no bus", lambda: self.flag("fail-show"), "answers (refused show)"))
         for name, arrange, reason in cases:
             with self.subTest(name), mock.patch.dict(os.environ):
                 arrange()
@@ -1354,7 +1354,7 @@ class AutostartTests(unittest.TestCase):
     def test_a_missing_herdr_a_dry_run_and_a_foreign_unit_change_nothing(self):
         self.assertEqual(self.run_cli("enable", "--dry-run"), (0, ["session autostart: planned"]))
         self.assertFalse(self.unit.parent.exists())
-        (self.bin / "herdr").unlink()
+        (self.bin / "herdr").chmod(0o644)
         self.assertEqual(self.run_cli("enable"), (0, ["session autostart: skipped (herdr is not installed)"]))
         self.assertFalse(self.unit.parent.exists())
         self.unit.parent.mkdir(parents=True)
@@ -1365,10 +1365,10 @@ class AutostartTests(unittest.TestCase):
         self.assertEqual(self.calls("enable") + self.calls("disable"), [])
 
     def test_a_refused_enable_is_reported_and_a_later_one_finishes(self):
-        (self.state / "fail-enable").touch()
+        self.flag("fail-enable")
         self.assertEqual(self.run_cli("enable"), (1, ["session autostart: failed (refused enable)"]))
         self.assertEqual(self.run_cli("status"), (0, ["session autostart: disabled"]))
-        (self.state / "fail-enable").unlink()
+        self.flag("fail-enable", False)
         self.assertEqual(self.run_cli("enable")[0], 0)
         self.assertEqual(self.run_cli("status"), (0, ["session autostart: enabled"]))
 
