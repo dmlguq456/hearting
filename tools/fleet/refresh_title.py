@@ -215,9 +215,13 @@ def _human_language_text(text):
             or "(peer-from:" in text or _display_form_text(text)
             or text.lstrip().startswith(("[notice]",
                                         "Hearting notice about work you started",
+                                        "Hearting notice.",
                                         "Hearting human gate awaiting your decision",
                                         "Hearting supervision needs attention.",
                                         "Hearting runtime delivery", "<system-reminder>",
+                                        # The same headings in Korean (`tools/i18n/messages.json` notice.header.*).
+                                        "Hearting 알림.", "Hearting 사람 확인 대기",
+                                        "Hearting 감독에 확인이 필요합니다.", "Hearting 런타임 전달",
                                         "<hook-output>", "<hook_response>"))
             or re.match(r"^\s*/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)", text)):
         return ""

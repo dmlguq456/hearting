@@ -3246,12 +3246,15 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
             _schedule_message_obligation(row, "")
             return True
     tail = f" handover={handover}" if handover else ""
-    body = (f"[retire] {retired_name} normal-exit{tail} — the retire you booked "
-            "has completed; continue with the successor seat.")
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    # A window with no name is told by its pane address; "-" only when no pane is known either.
+    named = retired_name if retired_name not in (None, "", "-") else identity.get("pane") or "-"
+    body = _retire_text(
+        "notice.retire.result",
+        "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
+        "continue with the successor seat.", name=named, tail=tail)
     receipt = "retire-complete"
     if outcome != "normal-exit":
-        identity = (duty.get("intent") or {}).get("identity") or {}
-        named = retired_name if retired_name not in (None, "", "-") else identity.get("pane")
         if outcome == "held":
             receipt = "retire-held"
             body = _retire_text(
@@ -6412,7 +6415,8 @@ def _watch_publish_ready_receipt(target, native_state, arm, expected, server,
     return _WATCH_RECEIPT_PENDING if readiness_pending else False
 
 
-def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False):
+def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=None, handoff_acceptance=False,
+                                 delivery_ended=False):
     """Persist exact transport ownership without copying the sealed message body."""
     sender = row.get("from") or {}
     binding = peer_message.pending_delivery_binding(row)
@@ -6441,6 +6445,8 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
                      else recipient),
               "refs": list(row.get("refs") or []),
               "delay_notice_for": delay_notice_for or ""}
+    if delivery_ended:
+        intent["delivery_ended"] = True
     if row.get("producer_binding") is not None:
         intent["producer_binding"] = dict(row["producer_binding"])
     if handoff_acceptance:
@@ -6509,7 +6515,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                     if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
                         return None
                     import peer_request
-                    if peer_request.suppress_sender_delay_notice(current):
+                    if peer_request.suppress_sender_delay_notice(current, overdue=due_only):
                         return None
                     created = float(row.get("created") or time.time())
                     sent_at = datetime.datetime.fromtimestamp(
@@ -6523,7 +6529,9 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                         notice_id, "message", identity,
                         {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
                          "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                         "body": body, "from": recipient, "to": sender})
+                         "body": body, "from": recipient, "to": sender,
+                         # Without ``due_only`` the caller has just cancelled the delivery.
+                         **({} if due_only else {"delivery_ended": True})})
                     # Remember the courier's claim even after its terminal duty is pruned.
                     if current and current["ref"] == original_ref:
                         peer_message._save_pending(dict(current, sender_notice_at=time.time(),
@@ -6546,7 +6554,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
         if pending:
             _schedule_message_obligation(
                 pending, sender.get("name") or sender.get("session_id"),
-                delay_notice_for=original_ref)
+                delay_notice_for=original_ref, delivery_ended=not due_only)
         peer_obligations.ensure_normal_runner()
         return duty
     except (OSError, ValueError, OverflowError, peer_obligations.ObligationError):
@@ -6604,10 +6612,11 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     # notice ref as "ref"; reading it keeps one notice per overdue message.
     ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
     delay_for = intent.get("delay_notice_for") or ""
-    if delay_for:
-        # An additional notice follows its original duty: once that duty is
-        # settled (complete or cancelled) nothing more is owed. An open,
-        # unreadable, or missing original settles nothing.
+    if delay_for and not intent.get("delivery_ended"):
+        # A delay notice follows its original duty: once that duty is settled
+        # (complete or cancelled) nothing more is owed. An open, unreadable, or
+        # missing original settles nothing. The notice of a cancelled delivery
+        # reports that settlement, so it stays owed.
         original = store.get(_message_obligation_id(delay_for))
         if original and original.get("state") in {"complete", "cancelled"}:
             checkpoint(state="complete", delivery="not-required", cleanup="complete",
@@ -6954,6 +6963,19 @@ def _registered_runtime_disposition(metadata):
         return None
 
 
+def _sent_by_another_duty(record, owner, store, recipient):
+    """Whether another duty of this same completion already sent it to ``recipient`` and that transfer is still on its
+    way. Each session that held the job may have left a duty; the lease of one says nothing about its transfer."""
+    sender = str(record.get("claim_owner") or "")
+    if record.get("state") != "sent-ambiguous" or not sender.startswith("retained-rewake:") or sender == owner:
+        return False
+    ref = ((store.get(sender.removeprefix("retained-rewake:")) or {}).get("observation") or {}).get("transfer_ref")
+    transfer = (peer_message._read_pending(ref) if ref else None) or {}
+    to = transfer.get("to") or {}
+    return ((to.get("harness"), to.get("session_id")) == recipient
+            and transfer.get("state") in {"pending", "queued", "unverified"})
+
+
 def _resume_registered_obligation(duty, store, *, read_context=None):
     """Wake an exact restored recipient through the existing durable peer courier."""
     intent = duty.get("intent") or {}
@@ -7136,6 +7158,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
     if transferred_is_current and transferred and transferred.get("state") in {"queued", "unverified"}:
         return  # The existing message courier owns this accepted/ambiguous send.
+    if not notice_id and intent["carrier"] == "codex-native-queue" and recipient_harness == "codex":
+        import dispatch_batch_obligations
+        if dispatch_batch_obligations.courier_open(jobs, row.attempt_id):
+            return  # Its courier follows a Codex receiver itself; two senders would queue two copies.
     # A `lapsed` or `ended` arm is not watched, even while its holder carries another row's wake.
     if (not notice_id and holder and (arm or {}).get("state") not in {"lapsed", "ended"}
             and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
@@ -7218,7 +7244,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             _schedule_message_obligation(transferred, pane)
             return
         if not notice_id and row.status in {"open", "running"}:
-            records, _ = addressed_records(jobs.parent, intent["carrier"], recipient_sid)
+            records, _ = addressed_records(jobs.parent, parent_completion(recipient_harness)["carrier"], recipient_sid)
             record = next((r for r in records if row.attempt_id in (r.get("attempt_ids") or [])
                            and (is_human_gate_record(r) or
                                 r.get("receipt", {}).get("kind") == "supervision")), None)
@@ -7246,6 +7272,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if not (status.get("ok") and status.get("state") == "idle" and status.get("empty")):
                 return
         owner = "retained-rewake:" + duty["id"]
+        if record and _sent_by_another_duty(record, owner, store, (recipient_harness, recipient_sid)):
+            return
         if record and record.get("state") in {"claimed", "sent-ambiguous"}:
             pending.reclaim(jobs.parent, storage_recipient, delivery_id,
                             now_ns=time.monotonic_ns())
@@ -9202,9 +9230,10 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
                 read_context = PeerReadContext(registry_append_only=True)
                 observation_context = ObservationContext()
                 try:
-                    _reconcile_readiness_observations(
-                        store, duties, read_context=read_context,
-                        observation_context=observation_context, incarnation=incarnation)
+                    with _observation_process_scope():
+                        _reconcile_readiness_observations(
+                            store, duties, read_context=read_context,
+                            observation_context=observation_context, incarnation=incarnation)
                 except Exception:
                     pass
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
@@ -11354,7 +11383,7 @@ def build_parser():
     p_request.add_argument("--synthesis", action="store_true", help=argparse.SUPPRESS)
     p_request.add_argument("--deadline", type=int, default=None, help="earlier discussion deadline as a Unix timestamp (default: 30 minutes)")
     p_request.add_argument("--route", action="append", default=None, metavar="ROUTE_ID",
-                           help="also hand this route you hold to the receiver (repeatable; same harness)")
+                           help="also hand this route you hold to the receiver (repeatable; any harness)")
     p_request.set_defaults(func=cmd_request)
 
     p_report = sub.add_parser("report", help="report on a request you received (final unless --partial)")

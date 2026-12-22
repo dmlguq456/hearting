@@ -2552,8 +2552,12 @@ def main():
                 from start_receipt import print_next_line
                 print_next_line(result)
                 return code
-        if ROUTE_PLAN.is_framed_route(frame_raw):
-            from work_start import ARCHIVE_UNREAD, _framed_cycle, _restore_archived_route
+        from work_start import ARCHIVE_UNREAD, _restore_archived_route
+        _framed = ROUTE_PLAN.is_framed_route(frame_raw)
+        # An attempt id whose archived row cannot be read names no route file: the id itself is looked up then.
+        _owner_route = frame_raw.get("route_id") if isinstance(frame_raw,dict) else str(given)
+        if _framed:
+            from work_start import _framed_cycle
             _first = {}
             try:
                 _root, _record, _output = _framed_cycle(frame_raw)
@@ -2561,18 +2565,18 @@ def main():
                 _first = (ROUTE_PLAN.read_record(_decision_path).get("first_leg") or {}) if _decision_path.exists() else {}
             except ValueError:
                 pass   # conditions can precede the frame's first start/cycle
-            _leg_id = (_first.get("route") or {}).get("route_id")
-            # An archived owner is an owner, not "none yet".
-            _known = _restore_archived_route(jobs, _leg_id) if _leg_id else True
-            _leg_owner = route_owner_attempt(_leg_id, jobs) if _leg_id else None
+            _owner_route = (_first.get("route") or {}).get("route_id")
+        # An archived owner is an owner, not "none": its rows come back before it is looked up.
+        if _owner_route and not _restore_archived_route(jobs, _owner_route):
+            refusal = {"state": "not-admitted", **ARCHIVE_UNREAD}
+            print(json.dumps(refusal, ensure_ascii=False))
+            from start_receipt import print_next_line
+            print_next_line(refusal)
+            return 69
+        if _framed:
+            _leg_owner = route_owner_attempt(_owner_route, jobs) if _owner_route else None
             if _leg_owner:
                 given = _leg_owner
-            elif not _known:
-                refusal = {"state": "not-admitted", **ARCHIVE_UNREAD}
-                print(json.dumps(refusal, ensure_ascii=False))
-                from start_receipt import print_next_line
-                print_next_line(refusal)
-                return 69
             else:
                 from dispatch_owner_input import frame_input
                 result = frame_input(verify_route(frame_raw), message,
@@ -2664,8 +2668,10 @@ def main():
         result={**result, **compose_observations(route)}
         from start_receipt import stdout_result
         print(json.dumps(stdout_result(result),ensure_ascii=False))
-        from start_receipt import print_next_line
+        from start_receipt import acknowledge_read, print_next_line
         print_next_line(result, jobs=jobs)
+        sys.stdout.flush()
+        acknowledge_read(result, jobs)
         return 0
     if a.command=="compile":
         spec_read=(compose_spec_read(a.cwd,a.artifact_root,None) if a.spec_read is None else
@@ -2985,12 +2991,14 @@ def main():
                 return
             if legs:
                 print("stopped_attempts="+",".join(legs["stopped_attempts"]),file=sys.stderr)
+            from dispatch_completion_join import acknowledge_parent_read, parent_reader_session
             outcome=route_parent_close.close(route, a.route, stop_resources=a.stop_resources,
                                             summary=a.summary, commit=a.commit)
             if outcome is None:
                 outcome,created=close_route(route,a.route,a.commit,a.summary,allow_unproven=True,
                                             registry_current=route["_registry_current"],
-                                            record_parent_acceptance=True)
+                                            record_parent_acceptance=True,
+                                            closed_by_session=parent_reader_session())
                 if outcome.get("terminal_gate_proven") is not True:
                     # No running owner to stop: the owner had ended without a PASS. The unproven closure
                     # ends the ledger and the cycle as stopping a running owner does; the same close run
@@ -3009,7 +3017,9 @@ def main():
                     outcome=route_parent_close.explain_pending(outcome,UI_TEXT.translator())
                 print(json.dumps(outcome,sort_keys=True))
                 return
-            print(json.dumps(outcome,sort_keys=True))
+            print(json.dumps(outcome,sort_keys=True),flush=True)
+            # Closed: the parent went on from this ended attempt, so no carrier brings it later.
+            acknowledge_parent_read(route_parent_close.jobs_path(),{route_parent_close.latest_attempt(route)})
             if not created: print("capability-route: route already closed",file=sys.stderr)
             if outcome.get("review_independence_degraded"):
                 print(

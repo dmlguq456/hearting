@@ -507,29 +507,32 @@ def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
 
 def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
                            include_provider_failure: bool = True, ignore_answer: bool = False,
-                           legacy_refusal_tail: bool = False) -> str:
+                           legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     """Render one producer-identical sibling batch unit."""
     import dispatch_session_sweep as sweep
     members = sorted(records, key=lambda record: record["delivery_id"])
     return sweep.delivery_context([(root, [
         {**record, "attempts": 0, sweep.STORAGE_KEY: storage_key} for record in members])],
         include_provider_failure=include_provider_failure, ignore_answer=ignore_answer,
-        legacy_refusal_tail=legacy_refusal_tail)
+        legacy_refusal_tail=legacy_refusal_tail, lang=lang)
 
 
 def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) -> list[str]:
+    """The body to send first, then every other wording an earlier send may carry."""
     from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
-    return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, **options)
-                              for options in COMPLETION_MATCH_VARIANTS))
+    import notice_text
+    return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, lang=lang, **options)
+                              for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS))
 
 
 def prior_followup_text(current: str) -> str | None:
     """The one exact historical completion wording retained for recovery: the
     previous success first line, or the previous open-row harvest line."""
-    from dispatch_completion_join import RUNTIME_V1_FOLLOWUP_PREFIXES, SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES
+    from dispatch_completion_join import (RUNTIME_V1_FOLLOWUP_PREFIXES, SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES,
+                                          runtime_v1_followup_forms)
     head, newline, rest = current.partition("\n")
-    for has_summary, prefix in RUNTIME_V1_FOLLOWUP_PREFIXES.items():
-        if head == prefix:
+    for has_summary in RUNTIME_V1_FOLLOWUP_PREFIXES:
+        if head in runtime_v1_followup_forms(has_summary):
             return SHIPPED_RUNTIME_V1_FOLLOWUP_PREFIXES[has_summary] + newline + rest
     if head.startswith(_SHIPPED_SUCCESS_FOLLOWUP_START):
         return _PRIOR_SUCCESS_FOLLOWUP + newline + rest
@@ -814,8 +817,11 @@ def _native_rollout_file(path: Path, *, trusted_home: Path) -> bool:
 
 
 def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
-                          expected_message=None):
-    """Observe an exact userMessage in the native projection without writing it."""
+                          expected_message=None, naming=None):
+    """Observe an exact userMessage in the native projection without writing it.
+
+    ``naming`` asks by content instead: every message of Hearting's own (its client id) that names this delivery,
+    whatever batch it came in. What is there counts though the running turn's later items are not projected yet."""
     deadline = time.monotonic() + max(0.0, timeout)
     state_db = history_db = None
 
@@ -893,6 +899,13 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
             return unknown("native-projection-incomplete")
         projection_complete = projected_offset == rollout_size
 
+        if naming is not None:
+            items = [json.loads(row["item_json"]) for row in history_db.execute(
+                "SELECT item_json FROM thread_items WHERE thread_id = ? AND item_type = 'userMessage' "
+                "AND json_extract(item_json, '$.clientId') LIKE 'delivery-%' AND instr(item_json, ?) > 0",
+                (thread_id, naming))]
+            return _PeerObservation("matched", {"items": [
+                item for item in items if _peer_text_input(item.get("content"), item["content"][0].get("text"))]})
         rows = history_db.execute(
             "SELECT ti.turn_id, ti.item_id, ti.item_type, ti.item_json, "
             "tt.turn_id AS confirmed_turn_id, tt.status AS confirmed_turn_status "
@@ -940,6 +953,13 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
             history_db.close()
         if state_db is not None:
             state_db.close()
+
+
+def received_texts(path: Path, thread_id: str, delivery_id: str) -> list[str]:
+    """The texts of this thread's own user messages that Hearting queued and that name ``delivery_id``. Another
+    process asks this read-only; a store that cannot be read shows none."""
+    observed = _observe_peer_message(path, thread_id, None, timeout=1.0, naming=delivery_id)
+    return [item["content"][0]["text"] for item in (observed.turn or {}).get("items", ())]
 
 
 def _start_interrupted_owned_item(
@@ -1344,29 +1364,26 @@ def send_at_least_once(
     raise QueueDeliveryError("queue-add-unconfirmed", ambiguous=True)
 
 
-def take_back(path: Path, thread_id: str, client_message_id: str, *, timeout: float = 5.0,
-              session: DeliverySession | None = None) -> bool | None:
-    """Take one exact unread Hearting item out of a thread's queue before another thread is given it.
+def take_back(path: Path, thread_id: str, marker: str, *, keeps, timeout: float = 5.0) -> str | bool | None:
+    """Take Hearting's unread item that carries this receipt marker out of a thread's queue before another
+    session is given it, whatever batch it came in, unless the thread still ``keeps`` something in its text.
 
-    True: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
-    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it.
-    A request whose outcome is unknown raises, and the next pass looks again.
+    Its client message id: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
+    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it,
+    or the request's outcome is unknown: the next pass looks again.
     """
     try:
-        pending, item_id = _pending_item(
-            list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session)), client_message_id)
-    except QueueDeliveryError as exc:
-        if exc.ambiguous:
-            raise
+        found = [(item.get("id"), text, item["clientUserMessageId"]) for item in list_queue(path, thread_id, timeout=timeout)
+                 if str(item.get("clientUserMessageId") or "").startswith("delivery-")
+                 for text in [item["input"][0]["text"]] if marker in text]
+    except (QueueDeliveryError, KeyError, IndexError, TypeError):
         return None
-    if not pending:
+    if not found or keeps(found[0][1]):
         return None
     try:
-        return bool(item_id) and delete_queue_item(path, thread_id, item_id, timeout=timeout,
-                                                   **_session_kwargs(session))
-    except QueueDeliveryError as exc:
-        if exc.ambiguous:
-            raise
+        return (bool(found[0][0]) and delete_queue_item(path, thread_id, found[0][0], timeout=timeout)
+                and found[0][2])
+    except QueueDeliveryError:
         return False
 
 

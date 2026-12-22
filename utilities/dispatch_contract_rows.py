@@ -23,8 +23,8 @@ import sys
 import time
 from typing import Callable, Mapping
 from dispatch_attempt_policy import (
-    decide_attempt, SUCCESS_NOTES, committed_outcome, terminal_conflict_identity,
-    terminal_conflicts, terminal_conflict_pending,
+    decide_attempt, OPEN_STATES, REVIEW_BLOCKING_NOTE, SUCCESS_NOTES, committed_outcome,
+    terminal_conflict_identity, terminal_conflicts, terminal_conflict_pending,
 )
 from route_authority import RELAUNCH_STABLE_KEYS as _RELAUNCH_STABLE_KEYS
 
@@ -791,6 +791,44 @@ def reconcile_attempt_terminal(
     return outcome
 
 
+def _review_pass_used(lines: list[str], index: int, metadata: Mapping[str, str]) -> bool:
+    """Whether work already moved on from the PASS this review attempt published.
+
+    Its receipt was sealed for a parent session, its route or its parent has ended, or a stage
+    that depends on the review started after it. A gate read then is not read again, so the
+    reviewer's later FAIL stays a conflict that holds the gate and tells the parent.
+    """
+    if metadata.get("delivery_intent"):
+        return True
+    route_file = Path(metadata.get("route_file", ""))
+    marker = Path(metadata.get("completion_marker_history", ""))
+    try:
+        nodes = json.loads(route_file.read_text(encoding="utf-8"))["nodes"]
+        dependents = {str(node["id"]) for node in nodes
+                      if metadata.get("route_node") in (node.get("depends_on") or ())}
+        published = marker.stat().st_mtime_ns
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True  # unknown use: keep the held conflict
+    if route_file.with_name(route_file.stem + ".outcome.json").exists():
+        return True
+    for node_id in dependents:  # a stage its owner finished inline has a marker and no row
+        try:
+            if (marker.parent / f"{node_id}.json").stat().st_mtime_ns > published:
+                return True
+        except OSError:
+            continue
+    for position, line in enumerate(lines):
+        fields = line.split("\t")
+        if len(fields) != 6:
+            continue
+        row = parse_registry_metadata(fields[5])
+        if (row.get("attempt_id") == metadata.get("parent_attempt_id", "-") and fields[1] not in OPEN_STATES
+                or position > index and row.get("route_id") == metadata.get("route_id")
+                and row.get("route_node") in dependents):
+            return True
+    return False
+
+
 def _commit_attempt_terminal(
     jobs: Path,
     attempt_id: str,
@@ -844,23 +882,36 @@ def _commit_attempt_terminal(
             if (prior_outcome == next_outcome
                     and (not prior_class or not next_class or prior_class == next_class)):
                 return "already-terminal"
-            # A classifier is an evidence producer, not an authority that can
-            # rewrite another committed result (and its immutable receipt).
-            values = {
-                "terminal_conflict": "1",
-                "prior_terminal_note": metadata.get("note", ""),
-                "prior_classifier_source": metadata.get("classifier_source", ""),
-                "prior_failure_class": prior_class,
-                "conflicting_classifier_source": str(incoming.get("classifier_source", "")),
-                "conflicting_failure_class": next_class,
-                "conflicting_terminal_note": note,
-            }
-            conflicts = terminal_conflicts(metadata)
-            conflicts.setdefault(terminal_conflict_identity({**metadata, **values}), {
-                "note": note, "failure_class": next_class,
-                "classifier_source": str(incoming.get("classifier_source", "")),
-            })
-            values["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts, sort_keys=True).encode()).decode()
+            if (note == REVIEW_BLOCKING_NOTE and metadata.get("worker_type") == "review"
+                    and metadata.get("note") == "completed-marker"
+                    and not metadata.get("review_gate_closure") and not terminal_conflicts(metadata)
+                    and not _review_pass_used(lines, index, metadata)):
+                # The same reviewer's last word, not a second observer's: its FAIL is the result.
+                # The PASS it published first stays in `prior_*` and in its numbered marker.
+                values = {
+                    **{key: value for key, value in incoming.items() if value not in (None, "")},
+                    "note": note, "failure_class": next_class or "fail",
+                    "prior_terminal_note": metadata["note"], "prior_failure_class": prior_class,
+                    "prior_classifier_source": metadata.get("classifier_source", ""),
+                }
+            else:
+                # A classifier is an evidence producer, not an authority that can
+                # rewrite another committed result (and its immutable receipt).
+                values = {
+                    "terminal_conflict": "1",
+                    "prior_terminal_note": metadata.get("note", ""),
+                    "prior_classifier_source": metadata.get("classifier_source", ""),
+                    "prior_failure_class": prior_class,
+                    "conflicting_classifier_source": str(incoming.get("classifier_source", "")),
+                    "conflicting_failure_class": next_class,
+                    "conflicting_terminal_note": note,
+                }
+                conflicts = terminal_conflicts(metadata)
+                conflicts.setdefault(terminal_conflict_identity({**metadata, **values}), {
+                    "note": note, "failure_class": next_class,
+                    "classifier_source": str(incoming.get("classifier_source", "")),
+                })
+                values["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts, sort_keys=True).encode()).decode()
             fields[5] = _updated_attempt_metadata(fields[5], values, terminal=True)
             lines[index] = "\t".join(fields)
             _atomic_registry_replace(jobs, lines)

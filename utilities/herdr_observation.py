@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 import process_row
+from process_row import process_namespace_identity
 
 
 HERDR_API_PROTOCOL = 22
@@ -691,7 +692,8 @@ class ObservationTransport:
 
 
 def _native_status_path(endpoint: str, pane_id: str, harness: str, session_id: str) -> Path:
-    from dispatch_contract import stable_state_root
+    # OpenCode waits for each record: the light module, not all of `dispatch_contract`.
+    from dispatch_contract_roots import stable_state_root
     key = "\0".join((endpoint_name(endpoint), pane_id, harness, session_id)).encode()
     return stable_state_root(os.environ) / "herdr-observation" / "native-turn" / (sha256(key).hexdigest() + ".json")
 
@@ -719,7 +721,6 @@ def record_native_status(payload: dict, *, now: float | None = None) -> bool:
             or status not in {"idle", "working", "blocked", "unknown"}
             or _process_start_ticks(pid) != pid_start):
         return False
-    from dispatch_contract import process_namespace_identity
     namespace = process_namespace_identity(pid)
     if not namespace or namespace != process_namespace_identity():
         return False
@@ -790,7 +791,6 @@ def read_native_status(endpoint: str, pane: str, harness: str, session_id: str,
     (same PID namespace); the pane and session id are in the record key, so
     another session's record cannot match.
     """
-    from dispatch_contract import process_namespace_identity
     try:
         path = _native_status_path(endpoint, pane, harness, session_id)
         row = json.loads(path.read_text(encoding="utf-8"))

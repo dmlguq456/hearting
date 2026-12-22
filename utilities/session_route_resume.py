@@ -107,6 +107,8 @@ def open_routes(harness, sid, *, jobs=None):
     The dispatch registry then keeps only a route with no outcome yet that this
     session launched and whose latest owner (or, without one, any attempt) is
     `open`/`running`. A composed-only route has no attempt and is left alone.
+    A route handed to this session counts too: it holds the route, though nothing of
+    its own ledger names one it has not started itself.
     """
     _tools()
     from fleet import route_chain
@@ -119,8 +121,18 @@ def open_routes(harness, sid, *, jobs=None):
     view = registry_view(registry)
     session = types.SimpleNamespace(harness=harness, session_id=sid, session_aliases=[])
     seen, found = set(), []
-    for line in route_chain.session_lines(session, full_history=True):
-        path = line.get("route_file")
+    paths = [line.get("route_file") for line in route_chain.session_lines(session, full_history=True)]
+    try:
+        from dispatch_seat_handover import handed_route_holders, lineage_graph
+        graph = lineage_graph()   # whether a session in `unread` still holds its routes is unknown
+        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders(graph).items()
+                        if (held["harness"], held["session_id"]) == (harness, sid) and (harness, sid) not in graph.unread)
+    except (OSError, ValueError, TypeError):
+        handed = []  # an unreadable hand-off starts nothing; the next opening looks again
+    for _ts, rid in handed:
+        metas = [record.completion_metadata() for record in view.route_alias_candidates(rid)]
+        paths += [meta.get("owner_route_file") or meta.get("route_file") for meta in metas]
+    for path in paths:
         if not isinstance(path, str) or path in seen:
             continue
         seen.add(path)
@@ -429,9 +441,11 @@ def _start_result(stdout):
 def _start_one(route_file, env=None):
     command = [sys.executable, str(_utilities() / "capability-route.py"), "start", "--route", route_file]
     entry = {"route_file": route_file}
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=START_TIMEOUT, env=env)
+                              timeout=START_TIMEOUT,
+                              env={**(os.environ if env is None else env), RUNTIME_READER_ENV: "1"})
         entry["returncode"] = done.returncode
         result = _start_result(done.stdout)
         if done.returncode != 0:

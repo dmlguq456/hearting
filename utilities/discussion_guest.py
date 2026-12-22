@@ -328,17 +328,21 @@ def follow_up(record, ref):
 # -- its answers --------------------------------------------------------------------------------------------------
 
 def _ended(guest):
-    """How its last turn ended: None while it runs, ``(its report's text, when)``, or ``(None, when, why)`` without an answer."""
+    """How its last turn ended: None while it runs, ``(its report's text, when)``, or ``(None, when, why)`` without an answer.
+
+    A worker's row says it succeeded some tens of seconds before its route has ended and its report can be named: it still runs then."""
     import unit_ephemeral
     import work_start
+    from dispatch_attempt_policy import committed_outcome
     attempt = guest["turns"][-1]
     status, meta = _rows(guest).get(attempt, ("", {}))
     if status in ("", "open", "running"):
         return None
     outcome = work_start._outcome(Path(guest["jobs"]), attempt)
-    if outcome["classification"] == "pending":
+    named = outcome["classification"] == "success" and outcome.get("handoff")
+    if outcome["classification"] == "pending" or not named and committed_outcome(status, meta) == "succeeded":
         return None
-    if outcome["classification"] == "success":
+    if named:
         path = next((line.partition(":")[2].strip() for line in str(outcome.get("handoff") or "").splitlines()
                      if line.startswith("artifact:")), "")
         text = unit_ephemeral.answer_text(path)

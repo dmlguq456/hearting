@@ -52,6 +52,10 @@ WAIT_DELIVERIES = {
     "poll-fallback": "explicit-poll-fallback",
 }
 
+# Set by runtime code that runs `start` itself and reads the receipt: the parent
+# session never sees that output, so it is no read of the parent's.
+RUNTIME_READER_ENV = "AGENT_START_READ_BY_RUNTIME"
+
 # The disclosed finite fallback (`core/DESIGN_PRINCIPLES.md`, OPERATIONS §5.10).
 # Bounded on purpose: an unbounded wait is not a fallback, it is a hang.
 WAIT_MAX_SECONDS = 600

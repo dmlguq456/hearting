@@ -941,7 +941,11 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
     reused = visibility == "present" and actual != identity.expected_start
     group = (DC.ProcessGroupObservation("empty") if reused else
              DC.process_group_observation(identity.pid))
-    tagged = DC.attempt_tagged_descendants(meta)
+    # macOS shows no environment of an Apple program whose parent has ended. In the worker's own group
+    # it is the worker's all the same: no process joins a group of another session, and every registered
+    # run starts in a session of its own. A member with no start is another user's and stays unread.
+    told = {(p, s) for p, s, state in group.members if s and state != "Z"} if sys.platform == "darwin" else set()
+    tagged = DC.attempt_tagged_descendants(meta, told=told)
     members = {(p, s) for p, s, state in (*group.members, *tagged.members) if state != "Z"}
     if visibility == "present" and actual == identity.expected_start and leader_state != "Z":
         members.add((identity.pid, actual))
@@ -966,8 +970,10 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
         except FileNotFoundError:
             continue
         except OSError:
-            observed = False
-            continue
+            if (pid, start) not in told:
+                observed = False
+                continue
+            env = []
         matches = sorted(rid for rid in run_ids
                          if b"HEARTING_COMPUTE_RUN_ID=" + rid.encode() in env)
         if matches:
@@ -1440,6 +1446,7 @@ def _stop_resources(value, resources, protected_resources, ledger):
     return pending
 
 
+@DC.process_table_scan_outside()      # a join inside an observer's pass reaches this
 def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=None):
     """Same controller for close, join and post-exit recovery; bounded per pass.
 
@@ -1984,6 +1991,16 @@ def _resources_for_close(value, jobs):
     current = linked_resources(value["route"], Path(value["route_file"]), jobs, set(value["attempts"]))
     recorded.update({(r["kind"], r["run_id"]): r for r in current})
     return list(recorded.values())
+
+
+def latest_attempt(route, *, jobs=None):
+    """The attempt whose result finishes this route: its latest one. None when it cannot be read."""
+    try:
+        return next((meta["attempt_id"] for _fields, meta in reversed(_rows(jobs_path(jobs)).values())
+                     if DC.finishes_route(meta)
+                     and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}), None)
+    except (OSError, ValueError):
+        return None
 
 
 def close(route, path, *, jobs=None, stop_resources=False, summary=None, commit=None):

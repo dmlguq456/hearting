@@ -369,7 +369,9 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "pending")
         self.assertIsNotNone(completion.materialize_after_terminal_close(jobs, owner))
 
-    def test_retire_claim_cannot_publish_through_a_proven_legacy_close(self):
+    def test_retire_claim_cannot_publish_through_a_proven_close_of_another_result(self):
+        # A proven close that names no completion goes on when it took this same result
+        # (`parent_read_ack.test.py`); over another execution's result it is a conflict nobody waits for.
         fixture, _, route, path, jobs, owner, _, metadata = self.terminal_fixture()._settled(
             "codex", "owner-report.md")
         request = terminal.TerminalCommitRequest(path, owner, jobs, fixture.root)
@@ -381,6 +383,9 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assertTrue(written)
         self.assertTrue(outcome["terminal_gate_proven"])
         self.assertNotIn("terminal_commit_id", outcome)
+        for row in outcome["terminal_gates"].values():
+            row["marker_digest"] = "0" * 64
+        path.with_suffix(".outcome.json").write_text(json.dumps(outcome))
         retry = terminal.settle_terminal_commit(request)
         self.assertIn("route-close-outcome-conflict", retry.detail)
         state = terminal.owner_completion_state(jobs, "done", metadata)
@@ -809,6 +814,47 @@ class RetireBoundWorkTest(unittest.TestCase):
         }) + "\n")
         self.assertEqual(self.ready(retiring=True, session_id=successor).blockers, expected)
         self.assertEqual(self.ready(retiring=True).state, "ready")
+
+    def test_a_stage_goes_with_its_owner_only_when_that_owner_reads_as_handed_on(self):
+        owner = self.row("moved-owner", worker_type="owner", dispatch_depth="1", workflow_completion="runtime-v1")
+        stage = self.row("moved-stage", worker_type="stage", dispatch_depth="2",
+                         parent_attempt_id=owner["attempt_id"])
+        leg = self.row("own-leg", route=False, worker_type="stage", dispatch_depth="1")
+        self.scan = processes.ProcessTableScan(
+            {row["attempt_id"]: ((424243, "30", "S"),) for row in (owner, stage, leg)}, {})
+
+        def held(session_id=None):
+            ready = self.ready(retiring=True, session_id=session_id)
+            return ready.state, {attempt for attempt, _route, _reason in ready.blockers}
+
+        def rows(*entries):
+            self.write_rows(*(("open", entry) for entry in entries))
+        team, successor = {owner["attempt_id"], stage["attempt_id"]}, "sid-took-over"
+        rows(owner, stage)
+        self.assertEqual(held(), ("pending", team), "not handed on")
+        ledger = session_tidy.state_root() / "sessions" / "fixture-handover.jsonl"
+        ledger.parent.mkdir(parents=True)
+
+        def handed(*targets):
+            ledger.write_text("".join(json.dumps({
+                "ts": 2, "harness": "codex", "sid": target, "event": "handover", "source": "clear",
+                "from": {"harness": "codex", "sid": self.identity["session_id"]},
+                "bindings": [handover.binding_of(self.jobs, owner)]}) + "\n" for target in targets))
+        handed(successor)
+        self.assertEqual((held(), held(successor)), (("ready", set()), ("pending", team)))
+        rows(owner, stage, leg)
+        self.assertEqual(held(), ("pending", {leg["attempt_id"]}), "a leg without an owner is still its own session's")
+        for name, entries in (("missing", (stage,)), ("two different rows", (owner, {**owner, "note": "other"}, stage)),
+                              ("of another session", ({**owner, "parent_sid": "sid-other"}, stage))):
+            with self.subTest(owner=name):
+                rows(*entries)
+                self.assertEqual(held(), ("pending", {stage["attempt_id"]}))
+        rows(owner, stage)
+        handed(successor, "sid-also-took-over")
+        self.assertEqual(held()[0], "unknown", "two takers: nobody's yet, so the window stays")
+        ledger.unlink()
+        ledger.mkdir()
+        self.assertEqual(held()[0], "unknown", "the hand-off record cannot be read")
 
     def test_closed_pass_with_pruned_parent_delivery_is_ready(self):
         row = self.row("closed-pass")

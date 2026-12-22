@@ -31,6 +31,7 @@ from dispatch_attempt_policy import (
     SUCCESS_NOTES,
     deferred_completion,
     readable_result,
+    own_fail_pending,
     terminal_conflict_pending,
 )
 
@@ -453,7 +454,10 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
         lineage = verified_route_lineage(route)
         identities = {(r["route_id"], r["route_hash"]) for r in lineage}
         rows = []
-        for line in Path(jobs).read_text().splitlines():
+        lines = Path(jobs).read_text(encoding="utf-8").splitlines()
+        from dispatch_registry_archive import moved_rows
+        lines = [*moved_rows(jobs, lines, [route_id for route_id, _hash in identities]), *lines]
+        for line in lines:
             cols = line.split("\t")
             if len(cols) != 6:
                 continue
@@ -504,7 +508,7 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
                 return fields
             observe_terminal_review_failure(
                 attempt_route, attempt_node, latest["attempt_id"], review_artifact,
-                evidence_digest(review_artifact), Path(jobs).read_text(encoding="utf-8").splitlines(),
+                evidence_digest(review_artifact), lines,
             )
         except (DispatchContractError, OSError, ValueError, KeyError, TypeError):
             return fields
@@ -612,7 +616,8 @@ def classify_round_row(status, metadata, *, worker_type):
     """
     if status in OPEN_STATES:
         return "live"
-    if deferred_completion(metadata) == "pending" or terminal_conflict_pending(metadata):
+    if deferred_completion(metadata) == "pending" or (
+            terminal_conflict_pending(metadata) and not own_fail_pending(metadata)):
         return "unsettled"
     note = metadata.get("note", "")
     if status == "done" and (

@@ -484,6 +484,12 @@ def _read_only_records(jobs: str | Path) -> tuple[tuple[Path, dict | None, Excep
     return tuple(records)
 
 
+def courier_open(jobs: str | Path, attempt: str) -> bool:
+    """Whether a Codex courier still owes this attempt's completion; a stopped one is started again for it."""
+    return any(record and record.get("state") in _PENDING and attempt in (record.get("effective_attempts") or ())
+               for _path, record, _error in _read_only_records(jobs))
+
+
 def _proc_lifetime(pid):
     """Return (state, start) without treating unreadable /proc as process death."""
     if sys.platform == "darwin":

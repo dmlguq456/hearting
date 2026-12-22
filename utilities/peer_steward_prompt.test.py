@@ -4605,6 +4605,55 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
                          ("cancelled","failed","recipient-session-ended"))
         sender_notice.assert_called_once()
 
+    def test_a_queued_message_whose_recipient_ended_still_tells_the_sender_once(self):
+        # Handed to native I/O is not received: the one-hour warning stays quiet for such a row,
+        # the notice that its delivery was cancelled does not.
+        import peer_steward_native
+        import dispatch_seat_handover
+        from fleet.collectors import steward
+        pm = peer_steward.peer_message
+        for harness, receipt in (("claude", "claude-pty-prompt-submitted"),
+                                 ("codex", "native-queue-accepted")):
+            with self.subTest(harness=harness):
+                sender = {"harness": "claude", "session_id": "sender-" + harness, "name": "sender"}
+                recipient = {"harness": harness, "session_id": "ended-" + harness, "name": "worker"}
+                _text, ref = pm.prepare_peer_message("please do X", sender, recipient, defer=True)
+                with pm.pending_lock(ref):
+                    pm._save_pending(dict(pm._read_pending(ref), state="queued", receipt=receipt,
+                                          created=time.time() - 7200))
+                row = pm._read_pending(ref)
+                self.assertIn("handed_over_at", row)
+                store = peer_steward.peer_obligations.ObligationStore()
+                duty = peer_steward._schedule_message_obligation(row, recipient["session_id"])
+
+                def boundary():
+                    out = io.StringIO()
+                    pm.emit_peer_context(sender, "PostToolUse", stream=out, native_delivery=True)
+                    return out.getvalue()
+
+                self.assertIsNone(peer_steward._ensure_sender_delay_notice_if_due(row))
+                self.assertEqual(boundary(), "")
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward, "native_lifetime", return_value="ended"), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"), \
+                     mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                     mock.patch.object(dispatch_seat_handover, "lineage_graph", return_value={}), \
+                     mock.patch.object(dispatch_seat_handover, "_chain_end",
+                                       return_value=(recipient["session_id"], "self")):
+                    peer_steward._resume_message_obligation(duty, store)
+                self.assertEqual(store.get(duty["id"])["observation"]["reason"], "recipient-session-ended")
+                # The runner's next pass finds the original cancelled; this notice is still owed.
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"):
+                    peer_steward._reconcile_obligations(store, store.list(), retry_state={})
+                notice = "Your peer message ref %s is still pending delivery" % ref
+                self.assertEqual(boundary().count(notice), 1)
+                self.assertEqual(boundary(), "")
+                self.assertIsNotNone(store.get("delay-" + ref))
+                self.assertEqual(pm._read_pending(ref)["state"], "queued")
+
     def test_unknown_native_recipient_lifetime_keeps_pending_message(self):
         store,duty,row,_recipient=self._ordinary_message_duty("unknown-recipient")
         with mock.patch.object(peer_steward,"_current_shell_binding",return_value=(None,"attachment-missing")), \
