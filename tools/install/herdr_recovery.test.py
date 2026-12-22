@@ -920,6 +920,7 @@ class DispatchStateTests(DispatchStateFixture):
         (second / kept).write_bytes(bytes((second / kept).stat().st_size))
         for generation in (first, second):
             self.assertEqual(self.cli(self.host, "check", "--bundle", str(generation), expect=1)["status"], "bundle-corrupt")
+            # destructive-ok: reason=a person removes a generation the full check refused; boundary=one fixture generation directory under this test's temp root
             shutil.rmtree(generation)
         third = Path(self.snapshot()["backup_path"])
         self.assertEqual(self.files(self.unpacked(third, "c")[0] / "xdg-state" / "hearting"), self.files(root))
