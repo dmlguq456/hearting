@@ -10,12 +10,14 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import contextlib
 import hashlib
+import http.server
 import io
 import json
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -32,8 +34,10 @@ import session_shell_install  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "v24.19.0"
 TOP = f"node-{VERSION}-linux-x64"
-# A stand-in node: versions, the ABI probe, the require check and `npm ci` (run through it).
-FAKE_NODE = b"#!/bin/sh\ncase \"$1\" in --version) echo v24.19.0 ;; -p) echo 137 ;; esac\nexit 0\n"
+# A stand-in node: versions, its own path, the ABI probe, the require check and `npm ci` (run through it).
+FAKE_NODE = (b"#!/bin/sh\ncase \"$1\" in\n--version) echo v24.19.0 ;;\n"
+             b"-p) if [ \"$2\" = process.execPath ]; then echo \"$0\"; else echo 137; fi ;;\n"
+             b"esac\nexit 0\n")
 FAKE_NPM = b"#!/usr/bin/env node\n"
 KOREAN_OFF = "session shell: 패널 꺼짐 — Node가 없습니다."
 
@@ -156,6 +160,95 @@ class NodelessHostTest(unittest.TestCase):
         self.assertTrue(self.wrapper().is_file())
         self.assertEqual(self.status_line(), ["session shell: enabled"])
 
+    def user_node(self, directory):
+        """A person's own Node, which only their interactive shell puts on PATH."""
+        folder = self.root / directory
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, payload in (("node", FAKE_NODE), ("npm", FAKE_NPM)):
+            (folder / name).write_bytes(payload)
+            (folder / name).chmod(0o755)
+        return folder
+
+    def interactive_install(self, folder):
+        with self.network(), mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}):
+            self.activate()
+        self.assertTrue(self.wrapper().is_file())
+        self.assertIsNone(shutil.which("node"))  # from here on: `ssh host '<command>'`
+
+    def assert_non_interactive_shell_sees_the_panel(self, folder):
+        self.assertEqual(self.panel_check(), [])
+        self.assertEqual(self.status_line(), ["session shell: enabled"])
+        with self.network():
+            update = self.activate()
+        self.assertEqual(self.fetched, [], update["lines"])
+        self.assertFalse(node_runtime._node_root().exists())
+        self.assertFalse(any("패널 꺼짐" in line for line in update["lines"]), update["lines"])
+        self.assertIsNone(installer._panel_off_line())  # what an up-to-date `update` ends with
+        entry = session_shell_install._entry()
+        self.assertEqual(entry.find_node(), str(folder / "node"))
+        with mock.patch.object(subprocess, "check_output", side_effect=AssertionError("a window probes no Node")):
+            self.assertEqual(entry.find_node(probe=False), str(folder / "node"))  # what a new window runs
+
+    def test_non_interactive_verify_and_update_keep_a_node_in_the_user_bin(self):
+        folder = self.user_node("home/.local/bin")
+        self.interactive_install(folder)
+        self.assert_non_interactive_shell_sees_the_panel(folder)
+
+    def test_non_interactive_verify_and_update_keep_the_node_the_panel_was_built_with(self):
+        folder = self.user_node("opt/node-24/bin")  # no common place: only the install knows it
+        self.interactive_install(folder)
+        self.assert_non_interactive_shell_sees_the_panel(folder)
+
+    def test_an_install_made_before_the_record_is_read_from_common_user_places(self):
+        for place in ("home/.local/bin", "home/.nvm/versions/node/v24.19.0/bin"):
+            with self.subTest(place):
+                folder = self.user_node(place)
+                self.interactive_install(folder)
+                # destructive-ok: reason=reproduce an install that kept no record of its Node; boundary=one file under this test's temporary HOME
+                (session_shell_install._bin().parent / "node").unlink(missing_ok=True)
+                self.assert_non_interactive_shell_sees_the_panel(folder)
+                # destructive-ok: reason=remove this case's Node before the next one; boundary=two files this test wrote under its temporary HOME
+                (folder / "node").unlink(), (folder / "npm").unlink()
+
+    def test_every_off_line_says_how_to_turn_the_panel_off(self):
+        import ui_text
+        for reason in ("node", "npm", "not_ready"):
+            for language in ui_text.LANGUAGES:
+                with self.subTest(reason=reason, language=language):
+                    self.assertIn("hearting session shell disable",
+                                  ui_text.text(f"session_shell.panel_off_{reason}", language))
+        with self.network(reachable=False):
+            self.activate()
+        self.assertEqual([row["ok"] for row in self.panel_check()], [False])
+        self.run_command("session", "shell", "disable")  # the line's own way out
+        self.assertEqual(self.panel_check(), [])
+
+    def test_a_release_list_cut_off_in_transit_is_a_warning_and_the_activation_finishes(self):
+        class Cut(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b'400\r\n[{"version": "v24')  # 1024 bytes announced, then the line drops
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cut)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/index.json"
+        with mock.patch.object(node_runtime, "DIST_INDEX_URL", url), \
+                mock.patch.object(node_runtime.platform, "system", return_value="Linux"), \
+                mock.patch.object(node_runtime.platform, "machine", return_value="x86_64"):
+            result = self.activate()
+        self.assertTrue(any("node install failed" in line for line in result["lines"]), result["lines"])
+        self.assertTrue(result["lines"][-1].startswith(KOREAN_OFF), result["lines"])
+
     def test_checkout_install_runs_node_before_the_panel(self):
         order = []
         with mock.patch.object(node_runtime, "ensure_node",
@@ -196,6 +289,10 @@ class NodelessHostTest(unittest.TestCase):
         self.assertEqual(entry.find_node(), str(managed))
         old.write_text("#!/bin/sh\necho v22.1.0\n")
         self.assertEqual(entry.find_node(), str(old))
+        old.write_text("#!/bin/sh\necho v12.22.9\n")
+        with self.network():
+            self.activate()  # records the copy the panel was built with
+        self.assertEqual(entry.find_node(probe=False), str(managed))  # a window takes it, unprobed
         self.assertEqual(entry.MIN_NODE, node_runtime.MIN_NODE)
 
 

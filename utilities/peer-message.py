@@ -27,7 +27,9 @@ _UTILITIES_DIR = str(Path(__file__).resolve().parent)
 if _UTILITIES_DIR not in sys.path:
     sys.path.insert(0, _UTILITIES_DIR)
 
-from dispatch_contract import process_identity_disposition, resolve_dispatch_state_root, stable_state_root  # noqa: E402
+import process_row  # noqa: E402
+from dispatch_contract import (process_identity_disposition, process_namespace_identity,  # noqa: E402
+                               resolve_dispatch_state_root, stable_state_root)
 
 _KINDS = ("watch", "steer", "handoff", "gate-relay", "notice", "request", "report")
 _SURFACES = (
@@ -943,18 +945,9 @@ def _reference_local_process_matches(process):
             or any(not isinstance(arg, str) for arg in argv)
             or os.path.basename(argv[0]) != "codex"):
         return False
-    try:
-        raw_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        rest = raw_stat[raw_stat.rindex(")") + 1:].split()
-        current_start = rest[19]
-        current_argv = [part.decode("utf-8", "replace") for part in
-                        Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if part]
-        current_namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        own_namespace = os.readlink("/proc/self/ns/pid")
-    except (OSError, ValueError, IndexError):
-        return False
-    return (current_start == start and current_argv == argv
-            and current_namespace == namespace == own_namespace)
+    current_argv = [part.decode("utf-8", "replace") for part in process_row.argv(pid) or () if part]
+    return ((process_row.row(pid) or {}).get("start") == start and current_argv == argv
+            and process_namespace_identity(pid) == namespace == process_namespace_identity())
 
 
 def _reference_access_evidence_valid(evidence, recipient):
@@ -1737,8 +1730,7 @@ def _first_input_process_is_current(proof, session_id):
     if not _valid_first_input_process(proof) or not usable_session_id(session_id):
         return False
     try:
-        namespace = os.readlink(f"/proc/{proof['pid']}/ns/pid")
-        if namespace != proof["pid_namespace"] or namespace != os.readlink("/proc/self/ns/pid"):
+        if not process_namespace_identity(proof["pid"]) == proof["pid_namespace"] == process_namespace_identity():
             return False
         tools = str(Path(__file__).resolve().parent.parent / "tools")
         if tools not in sys.path:
@@ -5119,7 +5111,7 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 if original_process is None:
                     return "unknown"
                 try:
-                    namespace = os.readlink("/proc/self/ns/pid")
+                    namespace = process_namespace_identity()
                     from dispatch_contract import process_identity_disposition
                     if (original_process.get("pid_namespace") != namespace
                             or evidence.get("process") != original_process
@@ -5357,6 +5349,11 @@ def _request_receiver_guidance(text, recipient):
                 "Report this revision with `%s` (final), `%s` (more to come) or `%s`. "
                 "A report closes only this request and is not approval, release or an answer to a user question."
                 % (request_id, seal["revision"], show, cmds["final"], cmds["partial"], cmds["reject"]))
+    if peer_request.is_said(request_id, ref):
+        return ("The person's own words, put into peer discussion %s that you are in. Read them as said, with the turns so far, with "
+                "`%s`, and take them up in your next answer there. They take no turn, close nothing and approve no work or release; do "
+                "not answer them separately."
+                % (request_id, show))
     return ("Peer request %s update (read only; nothing to answer). Details: `%s`" % (request_id, show))
 
 
@@ -7439,6 +7436,12 @@ def cmd_release(args):
 
 def _steward_process_context():
     """Local host/boot/namespace fence for a previously proven session process."""
+    if sys.platform == "darwin":
+        host, boot = process_row.machine_id(), process_row.boot_session()
+        if not host or not boot:
+            raise OSError("host identity unread")
+        return {"host": hashlib.sha256(host.encode("ascii")).hexdigest(), "boot_id": boot,
+                "pid_namespace": process_namespace_identity()}
     return {"host": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest(),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "pid_namespace": os.readlink("/proc/self/ns/pid")}
@@ -7467,7 +7470,7 @@ def _steward_process_evidence(harness, session_id):
         if not before or not same_start(birth, str(before[5])):
             return None
         context = _steward_process_context()
-        if os.readlink(f"/proc/{pid}/ns/pid") != context["pid_namespace"]:
+        if process_namespace_identity(pid) != context["pid_namespace"]:
             return None
         after = pane_ownership._process(pid)
         if not after or after[5] != before[5]:
@@ -7489,7 +7492,7 @@ def _steward_ending_process(harness, session_id):
             if not before:
                 break
             if pane_ownership._native_user_tui(pid, harness):
-                if (os.readlink(f"/proc/{pid}/ns/pid") == context["pid_namespace"]
+                if (process_namespace_identity(pid) == context["pid_namespace"]
                         and pane_ownership._process(pid) == before):
                     return dict(context, pid=pid, pid_start=str(before[5]))
                 return None
@@ -7499,7 +7502,7 @@ def _steward_ending_process(harness, session_id):
             pid, birth = int(binding["native_pid"]), str(binding["native_start"])
             before = pane_ownership._process(pid)
             if (before and str(before[5]) == birth
-                    and os.readlink(f"/proc/{pid}/ns/pid") == context["pid_namespace"]
+                    and process_namespace_identity(pid) == context["pid_namespace"]
                     and pane_ownership._process(pid) == before):
                 return dict(context, pid=pid, pid_start=birth)
     except Exception:

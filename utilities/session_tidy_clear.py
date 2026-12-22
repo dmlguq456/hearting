@@ -418,11 +418,8 @@ def _cancel_locked(req: dict, harness: str, sid: str, user_seq: int) -> str:
 
 
 def _proc_start(pid: int) -> str:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        return raw[raw.rfind(")") + 2:].split()[19]
-    except (OSError, IndexError):
-        return ""
+    import process_row
+    return (process_row.row(pid) or {}).get("start", "")
 
 
 def _helper_is_live(helper) -> bool:

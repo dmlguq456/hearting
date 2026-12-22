@@ -400,10 +400,12 @@ class Popup(World):
             return v.hits.filter(a=>String(a.action).startsWith('popup:MESSAGES')).map(a=>v.rows[a.row].map(p=>p.text).join('').replace(/[│\\s]+/g,' ').trim());})));""",
                                 str(SHELL)], text=True, capture_output=True, timeout=60, input=json.dumps([
             ["requests", 54, True, self.panel()], ["requests", 40, True, self.panel()], ["requests", 54, True, self.panel(requests_past="")],
-            ["requests", 54, True, self.panel(messages=message)], ["work", 54, True, self.panel()], ["records", 54, True, self.panel()]]))
+            ["requests", 54, True, self.panel(messages=message)], ["work", 54, True, self.panel()], ["records", 54, True, self.panel()],
+            # (a round of this session's topic stands in the work tab's box: beside it this tab has nothing else to press either)
+            ["requests", 54, True, self.panel(requests=[{"id": "rq-0a0a0a", "discussion": "rq-0a0a0a", "state": "open", "topic": True}])]]))
         self.assertEqual(drawn.returncode, 0, drawn.stderr[-2000:])
-        alone, narrow, nothing, with_message, work, records = json.loads(drawn.stdout)
-        self.assertEqual((alone, narrow, nothing, work, records), (["MESSAGES 지난 것"], ["MESSAGES 지난 것"], [], [], []))
+        alone, narrow, nothing, with_message, work, records, topic = json.loads(drawn.stdout)
+        self.assertEqual((alone, narrow, nothing, work, records, topic), (["MESSAGES 지난 것"], ["MESSAGES 지난 것"], [], [], [], ["MESSAGES 지난 것"]))
         self.assertEqual(with_message[0], "MESSAGES", "a message's row opens the popup already: the head says no more")
 
 

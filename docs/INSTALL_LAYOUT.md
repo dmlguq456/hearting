@@ -508,10 +508,13 @@ harness install opencode
 The existing bounded version resolver distinguishes V1, V2, and unknown.
 V2 does not project a flat guard JS link into discovery. Each update renders
 the package import against the selected active root; verification checks both
-the regular entry and the imported module. Unknown preserves a valid existing
-carrier and binding, or restores a single prior carrier receipt; only a fresh
-unknown installation uses the legacy JS compatibility fallback. Ambiguous
-existing layouts remain intact and are diagnosed through normal verification.
+the regular entry and the imported module. Unknown, which includes a device
+without OpenCode, keeps the carrier already in use: one that matches its receipt
+exactly, or is missing while a single receipt remains, is bound to the active
+root at every update like any other. A carrier without a matching receipt is left
+as it is. Only a fresh unknown installation uses the legacy JS compatibility
+fallback. Ambiguous existing layouts remain intact and are diagnosed through
+normal verification.
 Explicit `.disabled`, `.disabled-*`, `.v1-disabled-*`, and `.dup-disabled-*`
 siblings prevent recreation of their absent active leaf and remain untouched,
 including dangling links. A disabled JS sibling does not disable a V2 package.

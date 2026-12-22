@@ -378,6 +378,29 @@ Examples of the same boundary:
 - **Full frame:** shared contracts, external API/schema changes, migrations,
   security or data risk, even when the edit is short.
 
+**Discussing a direction with the person** (12-22). The talk stays in the window, and
+`hearting run discuss` keeps its one record, `<artifact root>/research/<date>_<title>/DISCUSSION.md`:
+what is decided, disputed and still open, what changed and why, the grounds, and at the end
+the roadmap, with the person's words as said and the agent's proposals marked apart. It starts
+when the person asks for it, or says yes to one line offered once when their words set a
+direction rather than a task; with no answer, or when they simply go on talking, the offer is
+not made again and nothing starts. Every call prints the next step, so there is no procedure
+to remember. It is no route and adds no gate, approval or question: looking something up on
+the way is an ordinary unit, and work that follows from it opens as any other work does. The
+panel's work tab shows the record's counts, and a press opens it (`core/references/session-shell.md`).
+
+One topic goes on through several discussions with another session, each a **round** of the
+record: `hearting run discuss round <session> "<what to ask>"` opens the next one with the
+earlier conclusions, what is disputed and open and the person's words along by itself, and its
+end is written into the record by itself. What the person says about the topic in the window
+goes in as said, with `hearting run discuss say "<their words>"`: into the round that runs,
+else into the next. No round opens by itself, and the person has nothing to press or type in
+the panel (`core/OPERATIONS.md §5.14`). A third voice joins as a
+round opens, with `--with <session>`; one that runs stays as it is. Either place may be
+`temporary`: a read-only member started in the background for that round alone, on a model
+nobody else in it runs, for when no such session is open (`temporary:<harness>` when the
+person named one). Widening a round is the person's to ask for.
+
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,
 which `--shape` still accepts) means an owner and separate stages. Shape omission starts a

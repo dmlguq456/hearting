@@ -678,12 +678,12 @@ empty, and a log pass ran since that start. A group of rows that
 share an attempt or route id moves only as a whole, when every row ended (the
 last write of its attempt log, else its registration) at least 14 days ago,
 belongs to a route closed at least 14 days ago (a row with no route keys has none
-to wait for, unless its owner bound a route after launch), owes no parent delivery, has no
-attempt log left and, if it started, left its route's completion markers. Rows
-go byte-exact to `<state root>/archive/registry-<YYYY-MM>/` (read by
-`dispatch-registry.py inventory --include-archive`) and are synced there before
+to wait for, unless its owner bound a route after launch), owes no parent delivery and has
+no attempt log left. Rows go byte-exact to `<state root>/archive/registry-<YYYY-MM>/`
+(read by `dispatch-registry.py inventory --include-archive`) and are synced there before
 the registry is replaced under its lock; uncertain evidence keeps a row live.
-A closed-route replay puts its rows back first, and
+Whether a continuation ran is read there too. A closed-route replay or a
+correction puts its rows back first, and
 `python3 <AGENT_HOME>/utilities/dispatch_registry_archive.py restore [--id <id>]`
 puts archived rows back in time order; rows that still qualify move again at
 the next pass. `dispatch-wait.sh --attempt-id` on a moved attempt answers from its
@@ -4069,11 +4069,38 @@ section shows no line there, and the whole text opens with a press. Cancelling e
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
 
+A discussion between two sessions can be a round of a topic (12-22): `hearting run
+discuss round <address> "<question>"` opens it as this section says, with `topic` on its
+request record (the topic's document, the round's number), and `discuss round <rq-id>` or
+`discuss start "<title>" --round <rq-id>` names one its opener already has, running or
+ended. Only what the opener named is a round. The person's words go into the one that runs
+with `discuss say`: one sealed message (role `said`) that uses no turn, keeps the state and
+the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
+receipt's word. Where a discussion is settled its conclusion, remaining disagreement,
+evidence and gist go into the document. One that closed without a final answer is written
+so, and words that had not arrived wait for the next round. A round between three (`--with
+<address>`) is the discussion between three above: its first record alone carries `topic`,
+the words go to both and stand in the round once everybody has them, else they wait for the
+next. The synthesis is its conclusion; without one the document says so. A place named
+`temporary` or `temporary:<harness>` is a temporary member (`utilities/discussion_guest.py`):
+a read-only unit route (§5.10c) whose first turn is that side's partial answer and whose
+second, started by the opener's one follow-up through `correct --route`, is its final one. It
+starts before anything is sent, on a model neither the opener nor another member runs; when
+none can be had nothing opens and the line says why. The runtime seals each answer from the
+route's report, once, and the route's completion notice names the discussion, so nobody
+copies it or waits for it. Words said while it works go with its next turn. One that fails or
+meets a usage limit is shown so, its route is closed, and the discussion goes on with who is
+left. A cancel closes its route, and at the deadline the watcher its worker already has stops
+it (`--run-until`). A document that cannot be
+written leaves the settlement as it is and is written by a later settlement, `show`,
+`discuss` command or runner pass.
+
 People see a discussion apart from ordinary requests (display only): the shell
 panel's `소통` (`Talk`) tab draws one `DISCUSSION` box for it (a three-session one's
 two records together) with each session's turns, whose turn is next and, once it
 ended, the conclusion, remaining disagreement and evidence; the receiving window's
-notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`.
+notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`. In its opener's
+window a round of a topic stands in the work tab's box of that topic alone.
 
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting

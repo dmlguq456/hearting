@@ -842,7 +842,9 @@ let routePopup=null;
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
 const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory'};
+// 12-22: DISCUSSION, the record of the discussion with the person, is no section of the ←→ cycle, as RESULTS is none: a press on its box
+// opens it. It is read when it opens and again when the record changed (`refreshPopups`).
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory',DISCUSSION:'discussion'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
 // (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
@@ -935,7 +937,7 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list((m.requests||[]).filter(q=>q?.topic!==true))||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
@@ -1004,7 +1006,9 @@ function tableGuide(kind){
     // (the document read whole has the keys every popup has: its Esc goes back to the list, and Enter does too)
     // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End); 11-29 adds `o` (topic).
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
-    :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
+    :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open')
+    // (12-22: a topic with rounds has folds; a record without any keeps the keys every popup has)
+    :kind==='DISCUSSION'&&(table?.hits||[]).length?label('popup_discussion','Enter open or close every ▸'):'';
   if(kind==='RESULTS')return [label('popup_results_keys','↑↓ move · Enter/x close · a close all')];
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
   // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has.
@@ -1049,7 +1053,7 @@ function tableTitle(kind){
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
   if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
-  if(kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
+  if(kind==='SHELL'||kind==='SCHEDULED'||kind==='DISCUSSION')return [dim(kind)];
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
@@ -1308,7 +1312,7 @@ function nowRows(t){
 function popupNow(){
   if(!popupShown())return null;
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
-  const names=table&&table.kind==='RESULTS'?[...sections(),'RESULTS']:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
+  const names=table&&(table.kind==='RESULTS'||table.kind==='DISCUSSION')?[...sections(),table.kind]:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
@@ -1849,6 +1853,7 @@ function moveRow(delta){
 function enterRow(){
   const t=table;if(!t)return;
   if(t.kind==='RESULTS'){resultsCloseSel(t);return;}
+  if(t.kind==='DISCUSSION'){if((t.hits||[]).length)discussionFold(t,t.open==='all'?'':'all');return;}
   if(t.kind==='NOW'){enterNow(t);return;}
   if(listed(t.kind)&&t.listing){if(t.screen==='full'||t.screen==='link')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
   // (A popup opened on a route's page has not followed the unfolded row yet: back at the table it does.)
@@ -1861,6 +1866,12 @@ function enterRow(){
     }
     askTable();
   }
+}
+// 12-22: what is unfolded in the discussion's popup (`1,doc`; Enter: `all`, then none), drawn by the backend with it open or shut.
+function discussionFold(t,open){t.open=open;askTable();}
+function discussionPress(t,key){
+  const shown=t.open==='all'?(t.hits||[]).map(h=>h.action[1]):String(t.open||'').split(',').filter(Boolean);
+  discussionFold(t,(shown.includes(key)?shown.filter(k=>k!==key):[...shown,key]).join(','));
 }
 // A route page's work basis (`e`, or a press on its line) and back: what each worker's kept input held, beside what memory
 // says now. Read only when opened (never kept for the next opening); the page comes back as it stood.
@@ -2449,15 +2460,17 @@ let popupKeys={};
 function refreshPopups(panel){
   const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label]),
     MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id))};
+  keys.DISCUSSION=JSON.stringify((Array.isArray(panel.directions)?panel.directions:[]).filter(d=>d?.kind==='talk').map(d=>[d.path,d.stamp,d.rows]));
   const changed=name=>popupKeys[name]!==undefined&&popupKeys[name]!==keys[name];
   const route=table&&table.kind==='ROUTE'&&changed('ROUTE');
   // A standing NOW list reads again when this session's NOW changed (the read it holds is still the one shown).
   const now=table&&table.kind==='NOW'&&!table.page&&table.list&&changed('NOW');
   // (12-22: the MEM popup's list when the panel's own newest records changed)
   const mem=table&&table.kind==='MEM'&&changed('MEM');
+  const talk=table&&table.kind==='DISCUSSION'&&changed('DISCUSSION');
   // The key is in place before the reading it starts, so what it reads is kept under the key it stands for.
   popupKeys=keys;
-  if(route||now||mem)askTable();
+  if(route||now||mem||talk)askTable();
 }
 async function projection() {
   if(!sid||ended||relay||succeeding)return;if(projecting){projectionPending=true;return;}
@@ -2802,7 +2815,7 @@ function panelAction(action){
     const [,name,...rest]=action.split(':');
     // 12-18: RESULTS is no section of the ←→ cycle (the +N button opens it); it stands in the
     // sections line only while its own popup stands (popupNow).
-    if(SECTIONS.includes(name)||name==='RESULTS'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
+    if(SECTIONS.includes(name)||name==='RESULTS'||name==='DISCUSSION'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
   }
   queueDisplay();
 }
@@ -2935,6 +2948,7 @@ function popupMouse(code,x,y,release){
     const [verb,second]=target.action;
     if(table.kind==='ROUTE'&&verb==='route'&&second){if(table.open===second)enterRow();else{table.open=second;table.page=false;table.follow=true;askTable();}}
     else if(verb==='basis'&&second===table.open)enterBasis(table);
+    else if(table.kind==='DISCUSSION'&&verb==='fold'&&second)discussionPress(table,second);
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
     else if(verb==='dismiss-result'&&second)resultsDismiss([second]);

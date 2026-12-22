@@ -18,6 +18,7 @@
 // outside the TUI host; Bun loads it as a target-only module.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -48,12 +49,28 @@ function recordDir(env) {
   return path.join(base, ...RECORD_SUBDIR)
 }
 
+let darwinStart // macOS: one `ps` for this process; its start never changes
+function ownDarwinStart() {
+  // No /proc there: the session shell's own reader gives the start utilities/process_row.py reads.
+  for (const root of darwinStart ? [] : heartingRoots()) {
+    const reader = path.join(root, "utilities", "session-shell", "process-row.cjs")
+    if (!existsSync(reader)) continue
+    darwinStart = createRequire(reader)(reader).processRow(process.pid)?.start
+    break
+  }
+  return darwinStart
+}
+
 function ownLifecycle() {
   // Same lifecycle proof the server publisher uses: the start time guards
   // PID reuse, so a record can only ever match its own process.
   try {
     const pid = typeof process !== "undefined" ? process.pid : 0
     if (!Number.isInteger(pid) || pid <= 1) return null
+    if (process.platform === "darwin") {
+      const start = ownDarwinStart()
+      return start ? { pid, start } : null
+    }
     const stat = readFileSync("/proc/self/stat", "utf8")
     const body = stat.slice(stat.lastIndexOf(") ") + 2)
     if (stat.lastIndexOf(") ") < 0) return null

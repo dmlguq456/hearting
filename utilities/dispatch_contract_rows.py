@@ -1023,6 +1023,9 @@ def launch_reap_watch(
                 "--pid", str(pid),
                 "--pid-start", pid_start,
                 "--pgid", str(pgid),
+                # 12-22: a worker opened to answer by a time (a discussion's temporary member) ends then.
+                *(("--run-until", watcher_env["AGENT_DISPATCH_RUN_UNTIL"])
+                  if re.fullmatch(r"\d{1,12}", watcher_env.get("AGENT_DISPATCH_RUN_UNTIL") or "") else ()),
             ],
             cwd="/",
             env=watcher_env,

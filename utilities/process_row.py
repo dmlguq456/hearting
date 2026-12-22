@@ -258,6 +258,42 @@ def foreign_commands() -> list[list[str]] | None:
         return None
 
 
+def tcp_listeners() -> dict[int, tuple[frozenset[str], frozenset[int]]] | None:
+    """macOS: ``{port: (sockets, pids)}`` of this user's IPv4 TCP listeners; None when unread.
+
+    From ``lsof``, as the session shell's Node host reads it (``-b``: no wait on a stalled network
+    mount). A socket is named by its kernel address, which stands where Linux's inode does.
+    """
+    try:
+        done = subprocess.run(["/usr/sbin/lsof", "-b", "-w", "-nP", "-a", "-u", str(os.geteuid()), "-i4TCP",
+                               "-sTCP:LISTEN", "-F", "pdn"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=2, env={"LC_ALL": "C"})
+        # It exits 1 and says nothing when there is no such socket.
+        if done.returncode not in (0, 1) or done.returncode and (done.stdout or done.stderr):
+            return None
+        return listener_table(done.stdout.decode("utf-8", "replace"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def listener_table(text: str) -> dict[int, tuple[frozenset[str], frozenset[int]]]:
+    """The listeners in one ``lsof -F pdn`` output: a ``p`` line per process, ``f`` ``d`` ``n`` per socket."""
+    found, pid, socket = {}, 0, ""
+    for line in text.splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p":
+            pid = int(value)
+        elif field == "f":
+            socket = ""
+        elif field == "d":
+            socket = value
+        elif field == "n":
+            sockets, pids = found.setdefault(int(value.rpartition(":")[2]), (set(), set()))
+            sockets.add(socket or f"{pid}")
+            pids.add(pid)
+    return {port: (frozenset(sockets), frozenset(pids)) for port, (sockets, pids) in found.items()}
+
+
 def terminal_name(number: int) -> str:
     """macOS: a controlling terminal number (``row``'s ``tty``) as ``ps -o tty=`` names it; ``?`` for none."""
     if not number:
@@ -636,11 +672,11 @@ def _darwin_open_files(pid):
 
 # What dispatch asks on macOS to say that a worker started, still runs, or left nothing behind.
 # Layouts and rules read from XNU (<sys/proc_info.h>, bsd/kern/proc_info.c, kern_sysctl.c).
-# PROC_PIDUNIQIDENTIFIERINFO: 56 bytes, this process's unique id at 16 and at 24 the unique id
-# of the process that started it, which stays when launchd adopts an orphan.
 # PROC_PIDCOALITIONINFO: 40 bytes, the resource coalition first. launchd gives each job and
-# application its own coalition, and every descendant stays in it.
-_UNIQUEINFO, _UNIQUEINFO_SIZE = 17, 56
+# application its own coalition, and every descendant stays in it, an orphan too (measured
+# 12-22: two orphans had the coalition of the ssh session that started them, Dock another).
+# The kernel keeps no other word of who started an orphan: PROC_PIDUNIQIDENTIFIERINFO names
+# launchd for it as for launchd's own children (same measurement).
 _COALITIONINFO, _COALITIONINFO_SIZE = 20, 40
 # PROC_PIDTASKINFO: 96 bytes, the resident size at 8.
 _TASKINFO, _TASKINFO_SIZE = 4, 96
@@ -679,12 +715,6 @@ def observed(pid: int) -> tuple[str, dict | None]:
     return "inaccessible", None
 
 
-def started_by(pid: int) -> tuple[int, int] | None:
-    """macOS: ``(its unique id, the unique id of the process that started it)``; None when unread."""
-    raw = _darwin_info(pid, _UNIQUEINFO, _UNIQUEINFO_SIZE)
-    return None if raw is None else struct.unpack_from("=QQ", raw, 16)
-
-
 def coalition(pid: int) -> int | None:
     """macOS: the coalition of the launchd job or application the process belongs to; None when unread."""
     raw = _darwin_info(pid, _COALITIONINFO, _COALITIONINFO_SIZE)
@@ -703,9 +733,10 @@ def lineage_environ(pid: int) -> list[bytes]:
 
     The kernel shows no environment of Apple's own programs (``/bin/sh``, ``/bin/sleep``). A
     process starts with its parent's, so the nearest live ancestor that shows one answers for
-    it. A lineage that begins at launchd or at another user's process carries none of ours:
-    empty. FileNotFoundError when the process is gone; PermissionError when it cannot be told,
-    which is an Apple program whose own parent has ended.
+    it. A lineage that begins at another user's process carries none of ours: empty.
+    FileNotFoundError when the process is gone; PermissionError when it cannot be told: an
+    Apple program under launchd is an orphan or launchd's own, and only ``coalition`` tells
+    another application's.
     """
     visibility, process = observed(pid)
     if visibility == "missing" or process is not None and process["state"] == "Z":
@@ -717,9 +748,6 @@ def lineage_environ(pid: int) -> list[bytes]:
         if entries:
             return entries
         if process["parent"] <= _LAUNCHD:
-            launchd, own = started_by(_LAUNCHD), started_by(process["pid"])
-            if launchd is not None and own is not None and own[1] == launchd[0]:
-                return []
             break
         try:
             os.kill(process["parent"], 0)
