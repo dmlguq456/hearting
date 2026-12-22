@@ -209,6 +209,16 @@ class Reading(Case):
         self.assertEqual((len(items), "body" in items[0], items[0]["id"], items[0]["day"]), (5, False, "r0", day(0)))
         self.assertLess(len(json.dumps(items, ensure_ascii=False)), 2000)
 
+    def test_3b_a_text_that_is_not_utf8_hides_no_other_record(self):
+        self.keep([{"id": "r%d" % n, "type": "fact", "created": day(0), "body": "기억 %d\n둘째 줄" % n} for n in range(3)])
+        con = sqlite3.connect(str(self.store / "memory.db"))
+        con.execute("UPDATE records SET body=CAST(x'6162ff63640a6566' AS TEXT) WHERE id='r1'")
+        con.commit()
+        con.close()
+        records = self.answer()["records"]
+        self.assertEqual([(record["id"], record["lines"]) for record in records],
+                         [("r0", ["기억 0", "둘째 줄"]), ("r1", ["ab\ufffdcd", "ef"]), ("r2", ["기억 2", "둘째 줄"])])
+
     def test_4_long_bodies_fit_the_answer_and_say_where_they_were_cut(self):
         self.keep([{"id": "r%d" % n, "type": "fact", "created": day(0), "body": ("가" * 60 + "\n") * (400 if n % 9 == 0 else 3)} for n in range(90)])
         answer = self.answer()

@@ -1665,7 +1665,8 @@ person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데", the
 is none. Unfolded, one row each, newest first, sent and received alike: `⇄` a discussion, else the request's own mark; the number, the title,
 how it ended (`concluded`, `replied`, `answered`, `rejected`, `cancelled`; a discussion that ended with no conclusion says so by its word,
 `deadline`, `cancelled`, `done`) and when (the time today, else the day); a discussion's conclusion on a second row. Opened, each reads as it
-did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are. It is
+did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are; once
+the requests tab has no other row that opens the popup, `MESSAGES` stands there alone with `Past` after it, and a press opens it. It is
 the popup's one reading (`popup`, `kind: past`), made only as the person gets there: how many when the popup opens (again when the panel's
 `requests_past` mark says that changed), the rows once unfolded, thirty at a time (`+N more ▸`), one's deliveries and body once it is opened;
 `⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. Then the peer
