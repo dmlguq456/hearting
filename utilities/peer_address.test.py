@@ -89,6 +89,28 @@ class PeerAddressTest(unittest.TestCase):
         self.names[("claude", "sid-a")] = "reviewer"
         self.assertEqual(peer_address.resolve("reviewer"), (None, "target-name-ambiguous"))
 
+    def test_a_miss_in_a_table_that_was_not_read_whole_is_not_an_absence(self):
+        self.sessions = [_row("claude", "alpha-sid", "w1:p1")]
+        self.names[("claude", "alpha-sid")] = "alpha"
+        started = [{"source": "start", "name": "helper", "harness": "opencode", "pane": "w1:p3", "server": "default",
+                    "start_process": [7, "7"]}]
+        endpoint = {"server": "default", "socket": None, "tmux": None}
+        table = peer_address.NativeSessions(self.sessions)
+        for unread, name, pane in ((frozenset(), "target-name-not-found", "target-pane-unresolved"),
+                                   (frozenset({"codex"}), *["target-observation-unavailable"] * 2)):
+            table.unread = unread
+            with self.subTest(unread=unread), mock.patch.object(peer_address, "native_sessions", return_value=table), \
+                    mock.patch.object(peer_address, "_resolve_tag", return_value=("the tag", None)) as tag:
+                self.assertEqual(peer_address.resolve("beta"), (None, name))
+                self.assertEqual(peer_address.resolve("helper", started=started), (None, name))
+                self.assertEqual(peer_address.resolve("w1:p2"), (None, pane))
+                self.assertEqual(peer_address.window_seat("w1:p2", endpoint, table), (None, pane))
+                # What was seen is found all the same.
+                self.assertEqual(peer_address.resolve("alpha"), ({"harness": "claude", "session_id": "alpha-sid"}, None))
+                # A bare number is a tag only once no session has it for a name.
+                self.assertEqual(peer_address.resolve("e8"), (None, name) if unread else ("the tag", None))
+                self.assertEqual(tag.called, not unread)
+
     def test_window_address_uses_the_sessions_own_pane_value_on_the_same_server_only(self):
         self.sessions = [_row("claude", "sid-default", "wB:pB3"),
                          _row("codex", "thread-other", "wB:pB3", server="other")]
