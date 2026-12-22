@@ -960,6 +960,95 @@ assert calls[0] >= 2, calls
                 {row[0]: (row[2], row[4]) for row in self._record_states(name)},
                 {record_ids[0]: ("superseded", record_ids[1]), record_ids[1]: ("active", None)})
 
+    def _after_expiry(self, name, call):
+        """Run one ``mem`` call on a day when every working record has expired."""
+        result = subprocess.run(
+            [sys.executable, "-c",
+             f"import json, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             f"mem.today = lambda: '2099-01-01'\nprint(json.dumps({call}))\n"],
+            cwd=self.project, env=self._environment(name, remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def _blocked_results(self, name):
+        connection = sqlite3.connect(self.stores[name] / "memory.db")
+        try:
+            return [row[0].split(":")[0] for row in connection.execute(
+                "SELECT result FROM sync_applied WHERE result LIKE 'blocked%'")]
+        finally:
+            connection.close()
+
+    def _shared_working_records(self, *words):
+        record_ids = []
+        for word in words:
+            added = self._mem("a", "add", "working", "lesson", f"{word} working record of both servers")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        # Only this server read them, so the access dates differ between the two.
+        connection = sqlite3.connect(self.stores["b"] / "memory.db")
+        try:
+            connection.execute("UPDATE records SET last_accessed='2098-12-31'")
+            connection.commit()
+        finally:
+            connection.close()
+        return record_ids
+
+    EXPIRING = "mem._exchange_run_once(True)"
+
+    def _check_expiry_follows_the_peers(self, call, done):
+        first, second, graduated = self._shared_working_records("first", "second", "graduated")
+        # Due only on the server that has not heard of the graduation.
+        self.assertEqual(self._mem("a", "graduate", graduated).returncode, 0)
+        for name in "aba":
+            self.assertEqual(self._after_expiry(name, call), done)
+            self.assertEqual([row[0] for row in self._rows(name)], [graduated])
+            self.assertEqual(self._blocked_results(name), [])
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_background_exchange_expires_only_what_the_peers_left(self):
+        self._check_expiry_follows_the_peers(self.EXPIRING, [True, None])
+
+    def test_explicit_sync_expires_only_what_the_peers_left(self):
+        self._check_expiry_follows_the_peers("mem.sync(json_output=True)", 0)
+
+    def _check_overlap_settles(self):
+        for name in "ba":
+            self.assertEqual(self._after_expiry(name, self.EXPIRING), [True, None])
+            self.assertEqual(self._rows(name), [])
+            self.assertEqual(set(self._blocked_results(name)), {"blocked-resolved"})
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_expiry_while_the_remote_is_unreachable_settles_on_return(self):
+        self._shared_working_records("first", "second")
+        self.assertEqual(self._after_expiry("a", self.EXPIRING), [True, None])
+        remote, self.remote = self.remote, self.root / "missing-remote.git"
+        try:
+            self.assertEqual(self._after_expiry("b", self.EXPIRING), [False, "remote-unavailable"])
+        finally:
+            self.remote = remote
+        self.assertEqual(self._rows("b"), [])
+        self._check_overlap_settles()
+
+    def test_expiries_that_already_voided_each_other_settle(self):
+        record_ids = self._shared_working_records("first", "second")
+        self.assertEqual(self._after_expiry("a", self.EXPIRING), [True, None])
+        self._after_expiry("b", "mem.lifecycle(apply=True, dup_scan=False)")
+        self.assertEqual(self._after_expiry("b", "mem._exchange_run_once(False)"),
+                         [False, "blocked-operations"])
+        self.assertEqual([row[0] for row in self._rows("b")], sorted(record_ids))
+        self._check_overlap_settles()
+
+    def test_failed_expiry_stops_the_exchange_before_it_publishes(self):
+        self._shared_working_records("first")
+        status = self._after_expiry(
+            "a", "(setattr(mem, 'lifecycle', None), mem._exchange_run_once(True), mem._LAST_SYNC_STATUS)[2]")
+        self.assertEqual((status["reason"], status["exit_code"]), ("local-phase-failed", 2))
+        self.assertEqual(status["phases"]["lifecycle"], "failed")
+        self.assertEqual(status["phases"]["remote-push"], "not-reached")
+
     def test_access_date_is_inherited_past_tombstones_only_for_live_records(self):
         base = load_module("mem")
         protocol = load_module("protocol_v2")
