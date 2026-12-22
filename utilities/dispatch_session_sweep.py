@@ -76,6 +76,8 @@ def _append_self_instrumentation(
 
 
 DELIVER_LEASE_SECONDS = 120.0
+# The claim owner `dispatch-owner-rewake.py` leaves on a completion it sent; a reclaim clears it.
+CLAUDE_WAKE_OWNER = "claude-async-rewake:"
 # Claude cancels a prompt hook at 10 s and then nothing reaches the turn or is acked,
 # so the same records come back on every prompt. Records not reached within this
 # budget stay pending for the next prompt instead.
@@ -759,7 +761,8 @@ def sweep_deliver(
     root: Path, recipient_kind: str, session_id: str, *, now_ns: int | None = None,
     native_evidence: dict | None = None, receipt_observer=None,
     notice_context=None, deadline_ns: int | None = None, read_context=None,
-    select=None, defer_completions: bool = False, received_out: list | None = None,
+    select=None, defer_completions: bool = False, defer_woken: bool = False,
+    received_out: list | None = None,
 ) -> tuple[list[dict], int]:
     """Claude carrier 2 -- deliver, not merely refuse (2026-08-29 decision,
     supersedes the A-21 "surface nothing" slice for Claude).
@@ -780,7 +783,9 @@ def sweep_deliver(
     ``defer_completions`` (a Claude tool boundary): a registered completion is settled
     when the transcript already shows it received, but never claimed or carried here.
     The asyncRewake sends it; the turn's Stop and the next prompt carry what it did
-    not deliver. ``received_out`` collects the records the receipt observer showed
+    not deliver. ``defer_woken`` (a turn a Claude notification opened) keeps that rule for
+    the completions the asyncRewake already sent; one it never sent is carried here.
+    ``received_out`` collects the records the receipt observer showed
     received, so the caller can count them for the turn's follow-through (PG-44).
 
     Returns ``(claimed_records, entry_count)``; never raises.
@@ -917,7 +922,8 @@ def sweep_deliver(
             if received_out is not None:
                 received_out.append(current)
             continue
-        if defer_completions and is_completion_record(current):
+        if is_completion_record(current) and (defer_completions or defer_woken and str(
+                current.get("claim_owner") or "").startswith(CLAUDE_WAKE_OWNER)):
             continue
         if not currently_addressed(current, storage_key):
             continue
