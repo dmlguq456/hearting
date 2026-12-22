@@ -1896,20 +1896,56 @@ def record_model_http_result(model: str, status: int, body: bytes | str | dict =
     return {"state": "unknown", "reason": "unclassified-http", "http_status": status}
 
 
-def _record_provider_command() -> int:
-    """Private plugin bridge; reads one bounded JSON value from stdin and prints no body."""
+def release_restart_claim(session_id: str, *, db_path: str | Path | None = None,
+                          environ=None) -> dict:
+    """Clear the mark that lets OpenCode's shared service resume one session by itself.
+
+    V2 sets ``session_v2.time_suspended`` when a session starts working and clears it when the
+    session settles; every start of the shared service resumes each root session still marked, even
+    while another process is running it. A Hearting worker is continued only by Hearting, so its own
+    process clears the mark right after it is set. This is the module's one write to the database:
+    that column of that session, the value OpenCode itself writes when a session settles.
+    """
+    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+        return {"state": "unknown", "reason": "session-id-invalid"}
+    path = Path(db_path) if db_path is not None else opencode_db_path(environ)
+    connection = None
+    try:
+        # mode=rw never creates a database that is not there.
+        uri = "file:" + quote(str(path.resolve()), safe="/:\\") + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=2)
+        with connection:
+            changed = connection.execute(
+                "UPDATE session_v2 SET time_suspended=NULL WHERE id=? AND time_suspended IS NOT NULL",
+                (session_id,)).rowcount
+        return {"state": "released" if changed else "absent", "reason": None}
+    except (OSError, sqlite3.Error) as exc:
+        return {"state": "unknown", "reason": "database-write-failed", "detail": str(exc)}
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _plugin_command() -> int:
+    """Private plugin bridge; a provider response is one bounded value on stdin, never printed."""
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("action", choices=("record-provider-response",))
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--status", required=True, type=int)
+    actions = parser.add_subparsers(dest="action", required=True)
+    record = actions.add_parser("record-provider-response", add_help=False)
+    record.add_argument("--model", required=True)
+    record.add_argument("--status", required=True, type=int)
+    release = actions.add_parser("release-restart-claim", add_help=False)
+    release.add_argument("--session", required=True)
     args = parser.parse_args()
     try:
-        raw = sys.stdin.buffer.read(64 * 1024 + 1)
-        if len(raw) > 64 * 1024:
-            result = {"state": "unknown", "reason": "response-too-large"}
+        if args.action == "release-restart-claim":
+            result = release_restart_claim(args.session)
         else:
-            result = record_model_http_result(args.model, args.status, raw)
+            raw = sys.stdin.buffer.read(64 * 1024 + 1)
+            if len(raw) > 64 * 1024:
+                result = {"state": "unknown", "reason": "response-too-large"}
+            else:
+                result = record_model_http_result(args.model, args.status, raw)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
     except Exception:
@@ -1918,7 +1954,7 @@ def _record_provider_command() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_record_provider_command())
+    raise SystemExit(_plugin_command())
 
 
 def _table_columns(connection, table):

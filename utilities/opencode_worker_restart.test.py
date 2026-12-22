@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""A restarted OpenCode service must not run a Hearting worker's conversation again.
+
+Runs the installed OpenCode 2 with the real plugin in a private HOME, database and service port;
+every model request goes to a local fake provider. Skipped where OpenCode 2 is not installed.
+"""
+from __future__ import annotations
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+import fixture_processes  # noqa: E402
+import opencode_runtime  # noqa: E402
+
+JOBS = ("HUMAN", "KILLED", "BACKGROUND", "CHILD", "LIVE")
+
+
+class ClaimTest(unittest.TestCase):
+    def test_only_the_named_session_is_released(self):
+        with tempfile.TemporaryDirectory() as raw:
+            db = Path(raw) / "opencode.db"
+            missing = opencode_runtime.release_restart_claim("ses_worker", db_path=db)
+            self.assertEqual((missing["state"], db.exists()), ("unknown", False))
+            with sqlite3.connect(db) as con:
+                con.execute("CREATE TABLE session_v2 (id TEXT, time_suspended INTEGER)")
+                con.executemany("INSERT INTO session_v2 VALUES (?, 7)", [("ses_worker",), ("ses_main",)])
+            states = [opencode_runtime.release_restart_claim(sid, db_path=db)["state"]
+                      for sid in ("ses_worker", "ses_worker", "ses_x' OR '1'='1")]
+            self.assertEqual(states, ["released", "absent", "unknown"])
+            with sqlite3.connect(db) as con:
+                self.assertEqual(dict(con.execute("SELECT id, time_suspended FROM session_v2")),
+                                 {"ses_worker": None, "ses_main": 7})
+
+
+class RestartTest(unittest.TestCase):
+    def setUp(self):
+        self.binary = shutil.which("opencode")
+        if not self.binary:
+            self.skipTest("installed OpenCode CLI is unavailable")
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(fixture_processes.reap, str(self.root))
+        self.project, self.go = self.root / "project", self.root / "go"
+        config = self.root / "config" / "opencode"
+        for directory in (self.project, self.root / "tmp", config / "plugins" / "hearting-guards"):
+            directory.mkdir(parents=True)
+        self.env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root), "AGENT_HOME": str(ROOT),
+                    "TMPDIR": str(self.root / "tmp"), "PYTHONDONTWRITEBYTECODE": "1",
+                    **{f"XDG_{name}_HOME": str(self.root / name.lower())
+                       for name in ("CONFIG", "DATA", "STATE", "CACHE")}}
+        version = subprocess.run([self.binary, "--version"], cwd=self.project, env=self.env, text=True,
+                                 capture_output=True, timeout=15)
+        parsed = opencode_runtime.parse_version(version.stdout + "\n" + version.stderr)
+        if not parsed or parsed[0] < 2:
+            self.skipTest("OpenCode 2 is not installed")
+        provider = self.start_provider()
+        (config / "opencode.json").write_text(json.dumps({
+            "model": "local/custom", "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+            "providers": {"local": {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": f"http://127.0.0.1:{provider.server_port}/v1"},
+                "models": {"custom": {"name": "Fixture", "modelID": "fixture",
+                                      "limit": {"context": 164000, "input": 48000, "output": 8192}}}}}}))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            (config / "service.json").write_text(json.dumps({"port": probe.getsockname()[1]}))
+        (config / "plugins" / "hearting-guards" / "index.ts").write_text(
+            f'import Plugin from {json.dumps(str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))}\n'
+            "export default { id: Plugin.id, setup: Plugin.setup }\n")
+        self.db = self.root / "data" / "opencode" / "opencode.db"
+
+    def start_provider(self):
+        self.requests, test = [], self
+
+        class Provider(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                delta, finish = test.answer(body)
+                rows = [{"delta": {"role": "assistant", **delta}, "finish_reason": None},
+                        {"delta": {}, "finish_reason": finish}]
+                data = "".join("data: " + json.dumps({
+                    "id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+                    "choices": [{"index": 0, **row}]}) + "\n\n" for row in rows) + "data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def answer(self, body):
+        """The first request of a job opens a tool that waits for `go`; later ones finish the turn."""
+        messages = body.get("messages") or []
+        first = json.dumps(next((row for row in messages if row.get("role") == "user"), ""))
+        job = next((name for name in JOBS if "JOB-" + name in first), "")
+        if not job or not body.get("tools"):
+            return {"content": "title"}, "stop"
+        self.requests.append((job, json.dumps(messages)))
+        results = sum(row.get("role") == "tool" for row in messages)
+        if results and not (job == "BACKGROUND" and results == 1):
+            return {"content": "finished " + job}, "stop"
+        name, arguments = "shell", {"description": "wait", "command":
+            f"touch {self.root}/{job}; for i in $(seq 200); do [ -e {self.go} ] && break; sleep .1; done; echo TOOL-OUTPUT"}
+        if job == "BACKGROUND" and not results:
+            name, arguments = "subagent", {"agent": "general", "description": "helper", "prompt": "JOB-CHILD",
+                                           "background": True}
+        return {"tool_calls": [{"index": 0, "id": f"call_{len(self.requests)}", "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls"
+
+    def start(self, *argv, worker=False):
+        log = open(self.root / "run.log", "ab")
+        self.addCleanup(log.close)
+        env = {**self.env, "AGENT_DISPATCH_REGISTERED_WORKER": "1"} if worker else self.env
+        process = subprocess.Popen([self.binary, *argv], cwd=self.project, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=log, start_new_session=True)
+        self.addCleanup(self.kill, process)
+        return process
+
+    def worker(self, job, *session):
+        return self.start("run", "--standalone", "--format", "json", "--agent", "build", "--model", "local/custom",
+                          *(session or ("--title", "hearting-worker-att-" + job.lower())), "JOB-" + job, worker=True)
+
+    def service(self):
+        process = self.start("serve", "--service")
+        registration = self.root / "state" / "opencode" / "service.json"
+        self.wait("service", lambda: registration.exists()
+                  and json.loads(registration.read_text() or "{}").get("pid") == process.pid)
+        return process
+
+    @staticmethod
+    def kill(process):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(10)
+
+    def wait(self, what, ready, seconds=25):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if ready():
+                return
+            time.sleep(.05)
+        self.fail(f"{what} did not happen; requests={[job for job, _ in self.requests]}\n"
+                  + (self.root / "run.log").read_text()[-3000:])
+
+    def query(self, sql, *values):
+        con = sqlite3.connect(f"file:{self.db}?mode=ro", uri=True, timeout=5)
+        try:
+            return con.execute(sql, values).fetchall()
+        finally:
+            con.close()
+
+    def session(self, job):
+        return self.query("SELECT id FROM session_v2 WHERE title=?", "hearting-worker-att-" + job.lower())[0][0]
+
+    def count(self, job):
+        return sum(name == job for name, _ in self.requests)
+
+    def test_a_restarted_service_continues_a_person_but_no_worker(self):
+        service = self.service()
+        person = self.start("run", "--model", "local/custom", "--title", "Main work", "JOB-HUMAN")
+        killed, background, live = map(self.worker, ("KILLED", "BACKGROUND", "LIVE"))
+        for job in ("HUMAN", "KILLED", "CHILD", "LIVE"):
+            self.wait(job + " tool", (self.root / job).exists)
+        for process in (person, service, killed, background):
+            self.kill(process)
+        before = {job: self.count(job) for job in JOBS}
+        self.service()
+        # The person's conversation going on by itself also shows the service did its restart pass.
+        self.wait("the person's conversation", lambda: self.count("HUMAN") > before["HUMAN"])
+        time.sleep(1.5)
+        self.assertEqual({job: self.count(job) for job in JOBS}, {**before, "HUMAN": before["HUMAN"] + 1})
+
+        self.go.touch()
+        self.assertEqual(live.wait(20), 0)
+        self.assertEqual(self.count("LIVE"), before["LIVE"] + 1)        # its own next step, once
+        self.assertIn("TOOL-OUTPUT", self.requests[-1][1])             # with the tool result it waited for
+        notices = self.query("SELECT s.title FROM session_message m JOIN session_v2 s ON s.id=m.session_id "
+                             "WHERE m.type='synthetic'")
+        self.assertEqual(notices, [("Main work",)])
+
+        # Hearting's own next turn still continues the dead worker's conversation.
+        self.assertEqual(self.worker("CORRECTION", "--session", self.session("KILLED")).wait(20), 0)
+        self.assertIn("JOB-KILLED", self.requests[-1][1])
+        self.assertIn("JOB-CORRECTION", self.requests[-1][1])
+
+
+if __name__ == "__main__":
+    unittest.main()

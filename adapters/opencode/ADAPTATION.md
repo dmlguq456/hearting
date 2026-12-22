@@ -618,6 +618,18 @@ waiting at 20 s). Shorter
 retries keep OpenCode's own policy and its attempt ceiling (2 s back-off: 11 attempts, exit at
 82 s); interactive sessions are unchanged.
 
+**Service restart and workers (V2)**: a session is marked `session_v2.time_suspended` while it works,
+and every start of the shared service resumes each root session still marked, whatever process was
+running it (measured on 2.0.32: a killed worker ran again; a worker still running got a second
+runner, which also overwrote its running tool's result with "interrupted"). A registered worker's own
+process therefore clears its mark before the turn's first model request
+(`opencode_runtime.py release-restart-claim`), and its `subagent` calls run in the foreground, because
+a background child is resumed from a separate job record and then wakes its parent. Only Hearting
+continues a worker: the owner's next turn (`run --session`) or a replacement. A person's
+conversations keep their mark and continue as before. A separate worker database (`OPENCODE_DB`) is
+not used: V2 keeps logins in that database, so a worker there would have none. Regression against the
+installed CLI: `utilities/opencode_worker_restart.test.py`.
+
 **Disclosed structural constraint (V1)**: `opencode run` V1 has a known bug
 (anomalyco/opencode#8203) where it **hangs indefinitely on API errors** (rate limit / 429)
 instead of exiting, and V1 has no retry hook. The launch early-exit-watch requires the child to *exit*, so a hang-on-limit

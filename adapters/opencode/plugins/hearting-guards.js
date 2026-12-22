@@ -191,6 +191,7 @@ const v2SessionInfo = new Map()
 const v2WorkerSessions = new Set()
 const v2ContractSessions = new Set()
 const v2ActiveSession = new AsyncLocalStorage()
+const restartClaimsReleased = new Set()
 let terminalContract = ""
 let terminalContractRetryAt = 0
 
@@ -1236,6 +1237,38 @@ function v2DiagnosticLog(input) {
   } catch { /* Diagnostics never affect a callback. */ }
 }
 
+// Is this the registered dispatch's own `opencode run --standalone` process? The shared service
+// can inherit the marker from the shell that first started it, so its own pid excludes it.
+function registeredWorkerProcess() {
+  return process.env.AGENT_DISPATCH_REGISTERED_WORKER === "1" && !sharedServiceProcess()
+}
+
+// Every start of the shared service resumes the sessions still marked as working, so a worker that
+// died, was cancelled, or is still running here would run again outside Hearting. A child process
+// clears the mark: a synchronous write here could wait on a transaction this event loop holds.
+function releaseRestartClaim(sessionID) {
+  return new Promise((resolve) => {
+    let output = "", timer
+    const finish = (problem) => {
+      clearTimeout(timer)
+      if (problem) {
+        v2DiagnosticLog({ body: { service: "hearting", level: "warn",
+          message: "worker-restart-claim-kept", extra: { sessionID, problem } } })
+      }
+      resolve()
+    }
+    try {
+      const child = spawn("python3", [path.join(root, "utilities", "opencode_runtime.py"),
+        "release-restart-claim", "--session", sessionID],
+      { cwd: root, env: { ...process.env, AGENT_HOME: root }, stdio: ["ignore", "pipe", "ignore"] })
+      timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} }, 5000)
+      child.on("error", (error) => finish(String(error?.code || error)))
+      child.stdout.on("data", (chunk) => { output += chunk })
+      child.on("close", () => finish(/"state":"(released|absent)"/.test(output) ? "" : output.trim() || "no-result"))
+    } catch (error) { finish(String(error?.code || error)) }
+  })
+}
+
 async function setupOpenCodeV2(ctx) {
   const controller = new AbortController()
   const contextObservations = new Map()
@@ -1402,6 +1435,11 @@ async function setupOpenCodeV2(ctx) {
     const command = event.tool === "shell" && typeof event.input?.command === "string"
       ? event.input.command : ""
     if (command) rememberShellCommand(command, event.sessionID)
+    // A background subagent of a headless worker ends with that process, and the shared service
+    // would resume it and then its parent; run it in the foreground.
+    if (event.tool === "subagent" && event.input?.background && registeredWorkerProcess()) {
+      event.input.background = false
+    }
     try {
       await withSession(event.sessionID, async () => {
         const input = { tool: event.tool, sessionID: event.sessionID }
@@ -1488,6 +1526,10 @@ async function setupOpenCodeV2(ctx) {
     // Snapshot selection before any SDK await. A late lookup must not attach
     // this request to a TUI that selected it only after the request began.
     const sid = event.sessionID
+    // The first turn starts before this plugin loads; the event stream below covers later ones.
+    const releasing = registeredWorkerProcess() && !restartClaimsReleased.has(sid)
+      ? releaseRestartClaim(sid) : null
+    if (releasing) restartClaimsReleased.add(sid)
     const selections = v2ContextSelections(sid)
     const observation = { sessionID: sid,
       model: { providerID: event.model?.providerID, id: event.model?.id },
@@ -1503,6 +1545,7 @@ async function setupOpenCodeV2(ctx) {
       writeContextPolicy(observation, {}, { pid: selected.pid, start: selected.start })
     }
     try { return await withSession(sid, async () => {
+      await releasing
       const worker = v2WorkerSessions.has(sid)
       observation.worker = worker
       void (async () => {
@@ -1625,6 +1668,10 @@ async function setupOpenCodeV2(ctx) {
           || seq > observation.eventSeq)
         const stepStart = native.type === "session.step.started"
         const executionStart = native.type === "session.execution.started"
+        if (executionStart && registeredWorkerProcess()) {
+          restartClaimsReleased.add(sessionID)
+          void releaseRestartClaim(sessionID)
+        }
         if (observation?.sessionID && !observation.worker
             && ((advancing && !contiguous)
               || ((advancing || seq === null) && (stepStart || executionStart)
