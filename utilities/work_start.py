@@ -697,19 +697,31 @@ def _rows(jobs):
     return rows
 
 
+# A correction whose route has no live row while its archived rows cannot be read: the text stays with the caller.
+ARCHIVE_UNREAD = {"reason": "registry-archive-unreadable", "next_action": "same-command",
+                  "retry_when": "The dispatch registry and its archive can be read.",
+                  "next_step": "Retain the correction and run the same command again; whether this route already "
+                               "started its worker is unknown, so nothing was kept or started."}
+
+
 def _restore_archived_route(jobs, route_id):
     """Put a closed route's archived rows back before its replay reads the registry.
 
     Settled rows of routes closed long ago move to the dispatch archive; every check of a
     replay (the owner row, its completion proof, a framed decision's legs) reads the live
-    registry, so they come back first. A route any live row still names was never moved."""
+    registry, so they come back first. A route any live row still names was never moved.
+
+    False when the registry or its archive could not be read, or the lock stayed busy: a replay
+    reports what it finds, but a missing row then does not mean the route never started."""
     try:
-        if f"={route_id}".encode() in Path(jobs).read_bytes():
-            return
-        from dispatch_registry_archive import restore
-        restore(jobs, route_id)
+        if f"={route_id}".encode() not in Path(jobs).read_bytes():
+            from dispatch_registry_archive import restore
+            restore(jobs, route_id)
+        return True
+    except FileNotFoundError:
+        return True   # no registry: nothing was ever registered
     except OSError:
-        pass   # an unreadable registry or a busy lock: the replay reports what it finds
+        return False
 
 
 def _current_parent_session_id():
@@ -3572,8 +3584,11 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     leg = unit_leg(route)
     if leg is None:
         return 2, {"state": "not-admitted", "reason": "correct-unit-route-required"}
+    known = _restore_archived_route(jobs, route["route_id"])
     rows = _rows(jobs)
     turns = UC.chain(rows, route["route_id"], leg["id"])
+    if not turns and not known:
+        return 69, {"state": "not-admitted", **ARCHIVE_UNREAD}
     if text is None:
         return 0, {"state": "unit-turns", "route_id": route["route_id"],
                    "turns": [{"turn": UC.turn_of(m), "attempt_id": a, "status": st,
