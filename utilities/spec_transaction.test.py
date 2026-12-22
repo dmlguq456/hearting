@@ -982,7 +982,9 @@ class CycleLayoutTest(unittest.TestCase):
 
  def test_new_seed_refuses_corrupt_latest_before_receipt_or_copy(self):
   first=self._shared_v1()
-  (Path(first["revision_dir"])/"prd.md").write_text("tampered current")
+  published=Path(first["revision_dir"])/"prd.md"
+  published.chmod(0o644)  # published revisions are read-only; damage this one on purpose
+  published.write_text("tampered current")
   _r,_f,begun=self._cycle("corrupt-current")
   base=Path(begun["cycle_dir"])/"artifacts/spec"
   with self.assertRaises(self.P.ProducerError) as exc: TX.seed_cycle_spec(base,self.artifact)
