@@ -330,6 +330,27 @@ class RouteAutocloseTest(unittest.TestCase):
         self.sweep()
         self.assertEqual(self.outcome(route_file)["autoclose"]["reason"], "session-ended")
 
+    def test_the_end_of_the_session_that_handed_a_route_on_does_not_close_it(self):
+        """The receiver holds it: only the receiver's own end counts, whatever the old window left in its ledger."""
+        import dispatch_seat_handover as handover
+        self.claude_crashed("claude-sender")
+        self.claude_alive("claude-receiver")
+        files = {}
+        for name, receiver in (("held", "claude-receiver"), ("ended", "claude-gone")):
+            route_file, route = self.compose(name, "claude", "claude-sender")
+            files[name] = route_file
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+                handover._append_transition_row(handover._assignment_seat("claude", receiver), {
+                    "ts": time.time() - TWO_HOURS, "harness": "claude", "sid": receiver, "event": "handover", "source": "assign",
+                    "from": {"harness": "claude", "sid": "claude-sender"}, "bindings": [{
+                        "jobs": str(self.jobs), "attempt": "att-" + name, "route": route["route_id"], "hash": route["route_hash"],
+                        "node": "", "parent": "claude-sender"}]})
+            self.age(route_file, "claude", "claude-sender", TWO_HOURS)
+        self.claude_crashed("claude-gone")
+        self.sweep()
+        self.assertIsNone(self.outcome(files["held"]))
+        self.assertEqual(self.outcome(files["ended"])["autoclose"]["reason"], "session-ended")
+
     def test_quick_route_without_owner_closes_with_its_honest_proof(self):
         self.claude_crashed("claude-crashed")
         route_file, route = self.compose("solo", "claude", "claude-crashed", intensity="quick", start=False)

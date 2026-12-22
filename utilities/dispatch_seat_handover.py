@@ -23,7 +23,7 @@ a new session after the snapshot), or the official seat change across panes and 
 (``peer-steward start --beside`` -> ACK -> ``retire`` from the pane started beside the
 predecessor, :func:`record_retire_handover`).  Everything here is read-only except
 :func:`record_locked` / :func:`write_snapshot_locked` (caller holds the seat lock) and
-:func:`record_retire_handover`; :func:`record_route_assignment` hands single routes on without succession.
+:func:`record_retire_handover`; :func:`record_route_assignment` hands whole routes on without succession.
 
 Two questions, two functions:
 
@@ -3266,7 +3266,8 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
 # ---------------------------------------------------------------------------
 
 class RouteAssignmentRefused(ValueError):
-    """A hand-off that records nothing: ``args[0]`` is the refusal word, ``args[1:]`` the routes it names."""
+    """A hand-off that records nothing: ``args`` are ``(refusal word, route)`` pairs, one per route that
+    cannot move; an empty route stands for every route asked for."""
 
 
 def _assignment_seat(harness: str, sid: str):
@@ -3282,21 +3283,6 @@ def notice_edges(graph) -> tuple:  # what a derived inbox digests: confirmed edg
             for ledger in (rows.values() if isinstance(rows, Mapping) else ()) for r in ledger if r.get("source") == "assign"))
 
 
-def _unsettled(jobs, keys, route: str, attempts: set) -> bool:
-    """Whether a completion or notice of ``route`` still waits under these sessions (unreadable: yes)."""
-    import dispatch_pending_delivery as pending
-    for path in (p for key in sorted(keys) for p in pending.record_directory(
-            Path(jobs).resolve(strict=False).parent, key).glob("delivery-*.json")):
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if value["state"] in pending.OPEN_STATES and (value.get("route_id") == route or any(
-                    a in value.get("attempt_ids", ()) or a in str(value.get("lineage")) for a in attempts)):
-                return True
-        except (OSError, ValueError, TypeError, KeyError):
-            return True
-    return False
-
-
 def route_assigned(meta: dict, jobs, *, read_context=None) -> bool:
     """Whether a route hand-off (``source=assign``) bound this row's job."""
     key = (_jobs_key(jobs), *route_identity(meta))
@@ -3306,6 +3292,42 @@ def route_assigned(meta: dict, jobs, *, read_context=None) -> bool:
         return False
     return any(row.get("source") == "assign" and key in map(_lineage_identity_key, row.get("bindings") or ())
                for rows in ledgers for row in rows)
+
+
+def route_job(rows, route_id: str):
+    """One depth-1 job of a route, or None. A hand-off moves them all together, so any answers for the route.
+    ``rows`` maps an attempt to ``(status, metadata)`` in registry order."""
+    return next((meta for _status, meta in rows.values()
+                 if eligible_row(meta) and route_identity(meta)[0] == route_id), None)
+
+
+def handed_route_holders() -> dict:
+    """Route id -> ``{harness, session_id, ts}`` of the session that holds it now, for every route a hand-off moved."""
+    graph, held = lineage_graph(), {}
+    for rows in graph.ledger_rows.values():
+        for row in rows:
+            for binding in (row.get("bindings") or ()) if row.get("source") == "assign" else ():
+                key = _lineage_identity_key(binding)
+                sid, harness, state = _lineage_holder(graph, key, str(binding.get("parent") or ""), str(row.get("harness") or ""))
+                since = max(float(row.get("ts") or 0), (held.get(key[1]) or {}).get("ts", 0.0))
+                if state != "unresolved":
+                    held[key[1]] = {"harness": harness, "session_id": sid, "ts": since}
+    return held
+
+
+def holder_environment(meta, jobs, environ=None) -> dict:
+    """The environment of a command the runtime runs for this job later: a timer, a watcher. It was armed by
+    whoever held the job then; the command acts for the session that holds it now. A job that never moved, or a
+    lineage that cannot be read, keeps the environment it was armed with."""
+    env = dict(os.environ if environ is None else environ)
+    holder = resolve_recipient("job-holder", metadata=meta, jobs=jobs) if meta else None
+    if holder is None or holder.state != "confirmed":
+        return env
+    from harness_capabilities import CARRIER_ENV, parent_completion
+    from session_route_resume import child_env
+    if env.get(CARRIER_ENV):
+        env[CARRIER_ENV] = "%s:%s" % (parent_completion(holder.harness)["carrier"], holder.session_id)
+    return child_env(holder.harness, holder.session_id, env)
 
 
 def route_document(meta: dict):
@@ -3320,86 +3342,93 @@ def route_document(meta: dict):
     return doc if ok else None
 
 
-def check_route_assignment(sender_harness: str, sender_sid: str, receiver_harness: str,
-                           receiver_sid: str, routes, jobs, *, reserve=False, expected=None):
-    """``(bindings, last_ts)`` when the whole stream can move now, else :class:`RouteAssignmentRefused`.
-    Read-only. Only a resting one-step route its exact holder could ``correct`` now moves (closed on a
-    PASS, nothing running, waiting or unsettled), to a live same-harness session that has not held it."""
+def _settled_lineage_graph(context) -> LineageGraph:
+    """The pass's graph. A session that starts or folds its own ledger during the read changed the
+    observation, nothing is wrong with it: read it again, as the registry reader does."""
+    for left in (2, 1, 0):
+        try:
+            return _pass_lineage_graph(context)
+        except OSError:
+            if not left:
+                raise
+
+
+def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, graph, jobs, context):
+    """``(bindings, last_ts)``: every depth-1 job of ``route`` (its owner, its frame or unit legs), when the
+    sender holds all of them and the route can still go on; else :class:`RouteAssignmentRefused`."""
     import route_parent_close
-    import steward_check
-    import unit_continue as UC
     from capability_route_verify import verify_route
-    from dispatch_attempt_policy import verdict_pass
-    from dispatch_completion_join import acknowledged_attempt_receipt
+    from dispatch_attempt_policy import committed_outcome
     from dispatch_notice_state import closed_outcome
-    from dispatch_terminal_commit import owner_completion_state
+    tips, before = {}, set()          # each job's latest attempt; everyone who held the route
+    for status, meta in latest.values():
+        if route_identity(meta)[0] == route and eligible_row(meta):
+            if _effective(meta, jobs, read_context=context) != sender:
+                raise RouteAssignmentRefused(("route-not-held", route))
+            tips[route_identity(meta)] = status, meta
+            before.add(meta["parent_sid"])
+    if not tips:
+        raise RouteAssignmentRefused(("route-not-held", route))
+    ends = [tip for tip in tips.values() if tip[1]["worker_type"] == "owner"] or list(tips.values())
+    meta = ends[-1][1]
+    doc = route_document(meta)
+    try:  # `correct`'s own route check: a generation it cannot read, or another one's closure, takes no later turn
+        closed = closed_outcome(Path(meta.get("owner_route_file") or meta.get("route_file")), doc) or {} \
+            if doc and verify_route(doc) else None
+    except (ValueError, KeyError, TypeError, OSError):
+        closed = None
+    if (closed is None or closed.get("autoclose") or closed.get("terminal_gate_proven", True) is not True
+            or all(committed_outcome(status, end) == "cancelled" or route_parent_close.row_requested(end, jobs)
+                   for status, end in ends)):
+        raise RouteAssignmentRefused(("route-closed", route))
+    logical, last = {(_jobs_key(jobs), *job) for job in tips}, 0.0
+    for ledger in graph.ledger_rows.values():
+        for row in ledger:
+            if any(_lineage_identity_key(b) in logical for b in row.get("bindings") or ()):
+                before.update((row.get("sid"), (_st()._handover_origin(row) or ("", ""))[1]))
+                last = max(last, float(row.get("ts") or 0))
+    while grown := {target for _h, origin, target in graph.edges if origin in before} - before:
+        before |= grown  # a /clear successor of anyone who held it held it too
+    if receiver_sid in before:
+        raise RouteAssignmentRefused(("route-held-before", route))
+    return [binding_of(jobs, meta) for _status, meta in tips.values()], last
+
+
+def check_route_assignment(sender_harness: str, sender_sid: str, receiver_harness: str,
+                           receiver_sid: str, routes, jobs):
+    """``(bindings, last_ts)`` when every route can move now, else :class:`RouteAssignmentRefused` naming each
+    one that cannot. Read-only. A route its exact holder holds moves whole, whatever its shape and whether a step
+    runs, its owner rests, or it passed or failed, to a live same-harness session that has not held it; one
+    stopped, closed unproven or unreadable has no later turn. Stage workers answer to the owner and stay with it."""
+    import steward_check
     from dispatch_registry_cache import registry_view
     from peer_read_context import PeerReadContext
-    from work_start import follow_up_owner_route
     if sender_harness != receiver_harness:
-        raise RouteAssignmentRefused("harness-mismatch")  # first slice: same harness only
+        raise RouteAssignmentRefused(("harness-mismatch", ""))  # first slice: same harness only
     if _assignment_seat(receiver_harness, receiver_sid) is None or receiver_sid == sender_sid:
-        raise RouteAssignmentRefused("receiver-not-live")
-    context, sender = PeerReadContext(), (sender_sid, sender_harness)
-    graph, latest = _pass_lineage_graph(context), registry_view(Path(jobs)).handover_latest()
-    held, last = {}, 0.0
-    for route in dict.fromkeys(routes):
-        mine = [(status, meta) for status, meta in latest.values() if route_identity(meta)[0] == route]
-        turns = UC.chain(latest, route, UC.OWNER)
-        if mine and not turns and {_effective(m, jobs, read_context=context) for _s, m in mine if eligible_row(m)} == {sender}:
-            raise RouteAssignmentRefused("route-multistep", route)  # legs only (a frame pair), no owner turn
-        if not turns or any(_effective(meta, jobs, read_context=context) != sender for _a, _s, meta in turns):
-            raise RouteAssignmentRefused("route-not-held", route)
-        _attempt, status, meta = turns[-1]
-        doc = route_document(meta)
-        if expected is not None and tuple(expected[route]) != route_identity(meta)[1:]:
-            raise RouteAssignmentRefused("route-closed", route)
-        if not reserve and expected is not None and status not in OPEN_ROW_STATUSES and status != "done":
-            raise RouteAssignmentRefused("route-closed", route)  # a stopped reservation need not await a closure
-        if not reserve and (any(state in OPEN_ROW_STATUSES for state, _m in mine)
-                            or (doc and UC.next_turn(jobs, doc, UC.OWNER, latest))):
-            raise RouteAssignmentRefused("route-running", route)  # a turn runs or waits to start
-        if reserve and not doc:
-            raise RouteAssignmentRefused("route-closed", route)
-        if doc and (not follow_up_owner_route(doc) or any(m.get("managed_sealed_batch_id") or (
-                reserve and m.get("dispatch_depth") != "1") for _s, m in mine)):
-            raise RouteAssignmentRefused("route-multistep", route)  # its completions could join a batch
-        try:  # `correct`'s own route check first: a generation it cannot read takes no later turn
-            closed = closed_outcome(Path(meta.get("owner_route_file") or meta.get("route_file")), doc) \
-                if not reserve and doc and verify_route(doc) else None
-        except (ValueError, KeyError, TypeError, OSError):
-            closed, doc = None, None  # an unreadable route, or another generation's closure
-        attempts, parents = {m["attempt_id"] for _s, m in mine}, {m.get("parent_sid", "") for _s, m in mine}
-        if not reserve and doc and (not closed or _unsettled(jobs, parents | {sender_sid}, route, attempts)):
-            raise RouteAssignmentRefused("route-finishing", route)  # its closure or a completion/notice is not in
-        if not reserve and (not closed or closed.get("autoclose") or closed.get("finish_pending") or status != "done"
-                or closed.get("terminal_gate_proven") is not True or not verdict_pass(meta)
-                or meta.get("parent_close_requested") == "1" or route_parent_close.row_requested(meta, jobs)):
-            raise RouteAssignmentRefused("route-closed", route)  # `correct` could not start its next turn
-        if not reserve and (owner_completion_state(jobs, status, meta).state not in {"complete", "not-applicable"} or (
-                meta.get("delivery_intent") == "1" and acknowledged_attempt_receipt(
-                    jobs, meta["attempt_id"], recipient_sid=sender_sid,
-                    parent_completion_delivery=meta.get("parent_completion_delivery", "")) is None)):
-            raise RouteAssignmentRefused("route-finishing", route)  # its completion is not settled and acknowledged
-        logical, before = {(_jobs_key(jobs), *route_identity(meta))}, set(parents)
-        for ledger in graph.ledger_rows.values():
-            for row in ledger:
-                if any(_lineage_identity_key(b) in logical for b in row.get("bindings") or ()):
-                    before.update((row.get("sid"), (_st()._handover_origin(row) or ("", ""))[1]))
-                    last = max(last, float(row.get("ts") or 0))
-        while grown := {target for _h, origin, target in graph.edges if origin in before} - before:
-            before |= grown  # a /clear successor of anyone who held it held it too
-        if receiver_sid in before:
-            raise RouteAssignmentRefused("route-held-before", route)
-        held[route] = binding_of(jobs, meta)
+        raise RouteAssignmentRefused(("receiver-not-live", ""))
+    context, latest = PeerReadContext(), registry_view(Path(jobs)).handover_latest()
+    held, last, refused = [], 0.0, []
+    with context.pinned_lineage():  # one observation judges every route: a ledger written meanwhile changes no answer
+        graph = _settled_lineage_graph(context)
+        for route in dict.fromkeys(routes):
+            try:
+                bindings, bound = _route_jobs(route, (sender_sid, sender_harness), receiver_sid, latest, graph,
+                                              jobs, context)
+            except RouteAssignmentRefused as exc:
+                refused.extend(exc.args)
+                continue
+            held, last = held + bindings, max(last, bound)
+    if refused:
+        raise RouteAssignmentRefused(*refused)
     if steward_check._session_liveness(receiver_harness, receiver_sid) != "live":
-        raise RouteAssignmentRefused("receiver-not-live")  # looked at last: right before the row is written
-    return list(held.values()), last
+        raise RouteAssignmentRefused(("receiver-not-live", ""))  # looked at last: right before the row is written
+    return held, last
 
 
 def record_route_assignment(sender_harness: str, sender_sid: str, receiver_harness: str,
                             receiver_sid: str, routes, *, jobs=None, request: str = "",
-                            now: Optional[float] = None, expected=None) -> dict:
+                            now: Optional[float] = None) -> dict:
     """Bind ``routes`` to the receiver: ``record_retire_handover`` without succession, one ``source=assign``
     row in its ledger, never taken back and no registry row rewritten. Completion, attention and
     start/correct/close follow the binding's holder; questions, requests, the steward flag and other
@@ -3407,17 +3436,16 @@ def record_route_assignment(sender_harness: str, sender_sid: str, receiver_harne
     jobs, st = jobs or _default_jobs(), _st()
     seat = _assignment_seat(receiver_harness, receiver_sid)
     if seat is None:
-        raise RouteAssignmentRefused("receiver-not-live")
+        raise RouteAssignmentRefused(("receiver-not-live", ""))
     args = (sender_harness, sender_sid, receiver_harness, receiver_sid, routes, jobs)
     # The lock order of record_retire_handover: destination -> lineage write -> source -> bindings.
     with st.seat_lock(seat.key), st.seat_lock(LINEAGE_WRITE_KEY), \
             source_session_mutex(sender_harness, sender_sid):
-        bindings, _last = check_route_assignment(*args, expected=expected)
+        bindings, _last = check_route_assignment(*args)
         with binding_mutexes(bindings):
-            # An effect that held a binding while this waited has settled; read everything again.
-            again, last = check_route_assignment(*args, expected=expected)
-            if again != bindings:
-                raise RouteAssignmentRefused("route-not-held")
+            # An effect that held a binding while this waited has settled; read everything again. A turn that
+            # started or ended meanwhile is the same job (route, hash, node) and moves with it.
+            bindings, last = check_route_assignment(*args)
             row = {"ts": max(st.now_epoch() if now is None else now, last + 0.001),  # after its last binding
                    "harness": receiver_harness, "sid": receiver_sid, "event": ROW_EVENT,
                    "from": {"harness": sender_harness, "sid": sender_sid}, "source": "assign",

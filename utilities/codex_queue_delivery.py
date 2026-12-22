@@ -1344,6 +1344,32 @@ def send_at_least_once(
     raise QueueDeliveryError("queue-add-unconfirmed", ambiguous=True)
 
 
+def take_back(path: Path, thread_id: str, client_message_id: str, *, timeout: float = 5.0,
+              session: DeliverySession | None = None) -> bool | None:
+    """Take one exact unread Hearting item out of a thread's queue before another thread is given it.
+
+    True: it is out. None: there is none to take, or this queue cannot be listed (a closed window's
+    thread), so sending stays at-least-once. False: it is there and stays, so that thread reads it.
+    A request whose outcome is unknown raises, and the next pass looks again.
+    """
+    try:
+        pending, item_id = _pending_item(
+            list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session)), client_message_id)
+    except QueueDeliveryError as exc:
+        if exc.ambiguous:
+            raise
+        return None
+    if not pending:
+        return None
+    try:
+        return bool(item_id) and delete_queue_item(path, thread_id, item_id, timeout=timeout,
+                                                   **_session_kwargs(session))
+    except QueueDeliveryError as exc:
+        if exc.ambiguous:
+            raise
+        return False
+
+
 def poll_owned_item(
     path: Path, *, thread_id: str, client_message_id: str, timeout: float = 5.0,
     session: DeliverySession | None = None,

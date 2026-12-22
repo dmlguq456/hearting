@@ -305,15 +305,6 @@ def load(request_id):
     return record if _valid_record(record, request_id) else None
 
 
-def reserved_route(record, *, include_assigned=False):
-    """A waiting route, or an assigned one whose send and notices are still due."""
-    route = record.get("route") if record else None
-    if isinstance(route, dict) and route.get("id") and (
-            record["state"] == "preparing" or (include_assigned and route.get("assigned_at"))):
-        return route
-    return None
-
-
 def _load_for_update(request_id):
     record = _read_json(_record_path(request_id))
     if not _valid_record(record, request_id):
@@ -1568,13 +1559,11 @@ def _age_pass(record, now):
 
 
 def maintain(now=None):
-    """Settle confirmations and discussion deadlines, age open requests, then prune.
-    Also returns waiting route request ids to repair the runner's discovery hints."""
+    """Settle confirmations and discussion deadlines, age open requests, then prune."""
     now = time.time() if now is None else now
     settled = 0
     reasked = 0
     expired = 0
-    reserved = []
     for request_id in sorted(_record_ids()):
         record = load(request_id)
         if record is not None and _needs_settlement(record, now):
@@ -1595,10 +1584,7 @@ def maintain(now=None):
             elif outcome == "expired":
                 expired += 1
                 record = load(request_id) or record
-        if reserved_route(record, include_assigned=True):
-            reserved.append(request_id)
-    return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved,
-            "reasked": reasked, "expired": expired}
+    return {"settled": settled, "pruned": len(prune(now)), "reasked": reasked, "expired": expired}
 
 
 def recipient_load(harness, sid):
