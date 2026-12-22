@@ -210,7 +210,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
             read_contexts.append(kwargs["read_context"])
             reconcile_depth[0] += 1
             try:
-                real_reconcile(current, duties, **kwargs)
+                return real_reconcile(current, duties, **kwargs)
             finally:
                 reconcile_depth[0] -= 1
 
