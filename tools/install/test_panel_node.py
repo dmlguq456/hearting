@@ -25,6 +25,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "i18n"))  # a case picked alone imports ui_text
 import distribution  # noqa: E402
 import fixture_env  # noqa: E402
 import installer  # noqa: E402
@@ -40,6 +41,17 @@ FAKE_NODE = (b"#!/bin/sh\ncase \"$1\" in\n--version) echo v24.19.0 ;;\n"
              b"esac\nexit 0\n")
 FAKE_NPM = b"#!/usr/bin/env node\n"
 KOREAN_OFF = "session shell: 패널 꺼짐 — Node가 없습니다."
+# A release from before the panel looked for Node beyond PATH: assets only.
+OLD_ENTRY = """import hashlib, os, subprocess
+from pathlib import Path
+def asset_key(node):
+    lock = (Path(__file__).parent / "package-lock.json").read_bytes()
+    abi = subprocess.check_output([node, "-p", "process.versions.modules"], timeout=5).strip()
+    return hashlib.sha256(lock + b"\\0" + abi).hexdigest()[:24]
+def asset_root(node):
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return cache / "hearting" / "session-shell" / asset_key(node)
+"""
 
 
 def _archive() -> bytes:
@@ -290,10 +302,56 @@ class NodelessHostTest(unittest.TestCase):
         old.write_text("#!/bin/sh\necho v22.1.0\n")
         self.assertEqual(entry.find_node(), str(old))
         old.write_text("#!/bin/sh\necho v12.22.9\n")
+        self.assertEqual(entry.find_node(probe=False), str(managed))  # a window before any record
         with self.network():
             self.activate()  # records the copy the panel was built with
-        self.assertEqual(entry.find_node(probe=False), str(managed))  # a window takes it, unprobed
+        with mock.patch.object(subprocess, "check_output", side_effect=AssertionError("a window probes no Node")):
+            self.assertEqual(entry.find_node(probe=False), str(managed))  # a window takes it, unprobed
         self.assertEqual(entry.MIN_NODE, node_runtime.MIN_NODE)
+
+    def test_a_broken_record_never_stops_a_window_and_is_rewritten(self):
+        folder = self.user_node("home/.local/bin")
+        self.interactive_install(folder)
+        record = session_shell_install._bin().parent / "node"
+        entry = session_shell_install._entry()
+        for broken in (b"/\n", b"/\0\0\n", b"\0" * 40):
+            with self.subTest(broken=broken):
+                record.write_bytes(broken)
+                self.assertEqual(entry.find_node(probe=False), str(folder / "node"))  # what a window runs
+                self.assertEqual(self.panel_check(), [])
+        with self.network():
+            self.activate()
+        self.assertEqual(self.fetched, [])
+        self.assertEqual(record.read_text(), f"{folder / 'node'}\n")
+
+    def test_a_node_without_npm_does_not_stand_in_for_one_that_can_build_the_panel(self):
+        folder = self.user_node("home/.local/bin")
+        # destructive-ok: reason=leave this case a node with no npm; boundary=one file this test wrote under its temporary HOME
+        (folder / "npm").unlink()
+        with self.network():
+            result = self.activate()
+        self.assertTrue(self.fetched, result["lines"])
+        self.assertTrue(self.wrapper().is_file(), result["lines"])
+        self.assertEqual(self.panel_check(), [])
+        self.assertEqual((folder / "node").read_bytes(), FAKE_NODE)  # the person's own stays
+
+    def test_enable_does_not_depend_on_an_older_agent_home(self):
+        folder = self.user_node("opt/node-24/bin")
+        older = self.root / "older"
+        shell = older / "utilities" / "session-shell"
+        shell.mkdir(parents=True)
+        for source in (ROOT / "utilities").iterdir():
+            if source.name != "session-shell":
+                (older / "utilities" / source.name).symlink_to(source)
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(ROOT / "utilities" / "session-shell" / name, shell / name)
+        (shell / "entry.py").write_text(OLD_ENTRY)
+        env = dict(os.environ, AGENT_HOME=str(older), PATH=f"{folder}{os.pathsep}{os.environ['PATH']}")
+        done = subprocess.run(["sh", str(ROOT / "tools/install/harness.sh"), "session", "shell", "enable"],
+                              env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "session shell: enabled"), done.stderr[-2000:])
+        record = session_shell_install._bin().parent / "node"
+        self.assertEqual(record.read_text(), f"{folder / 'node'}\n")
 
 
 if __name__ == "__main__":
