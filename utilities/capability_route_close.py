@@ -398,6 +398,50 @@ def _outcome_replay_matches(existing, *, route_id, route_hash,
             and existing.get("terminal_marker_digest") == terminal_marker_digest)
 
 
+_COMPLETION_AXES = ("terminal_commit_id", "terminal_owner_attempt_id", "producer_binding_digest",
+                    "terminal_marker_digest")
+
+
+def closes_same_results(outcome, gates, marker_digest):
+    """Whether a proven close that names no completion took the very results `marker_digest` settles.
+
+    A parent's own `close` may prove the terminal gate before the owner's completion is settled, so
+    its record has no completion to name. That is not another owner's close: the marker digest it
+    recorded for each terminal node says whose result it took. A digest that differs or is missing
+    stays a conflict. `gates` is the exact terminal observation of now."""
+    recorded = outcome.get("terminal_gates")
+    if (outcome.get("terminal_gate_proven") is not True or outcome.get("inline_finish_id") is not None
+            or any(outcome.get(axis) is not None for axis in _COMPLETION_AXES)
+            or not isinstance(recorded, dict) or set(recorded) != set(gates)
+            or terminal_gate_proven(gates) is not True):
+        return False
+    try:
+        if dispatch_terminal_commit.terminal_marker_digest(list(gates.values())) != marker_digest:
+            return False
+    except dispatch_terminal_commit.TerminalCommitError:
+        return False
+    # A group row is its arbitration, not a result; the plain close records no digest for it.
+    return all(isinstance(recorded[key], dict) and recorded[key].get("passed") is True
+               and (key.startswith("parallel_group:") or recorded[key].get("marker_digest") == row["marker_digest"])
+               for key, row in gates.items())
+
+
+def _name_settled_close(route, route_file, existing, raw, completion, *, jobs=None):
+    """The settlement of the results a parent already closed puts its own names on that closure.
+
+    Only the absent axes are added: when, by whom and with what summary the parent closed stay."""
+    gates = terminal_gate_observation(route, jobs=jobs, exact_terminal=True)
+    if not closes_same_results(existing, gates, completion["terminal_marker_digest"]):
+        return existing
+    target = outcome_path(route_file)
+    with _exclusive_lock(target.with_name(f".{Path(route_file).stem}.outcome.lock")):
+        if target.read_bytes() != raw:
+            return json.loads(target.read_text(encoding="utf-8"))  # named meanwhile; the replay rule judges it
+        named = {**existing, **completion}
+        atomic_write(target, named)
+    return named
+
+
 def _current_terminal_identity(route, gates, owner_attempt_id):
     """The terminal tuple the runtime holds now for one candidate owner (read-only).
 
@@ -663,7 +707,7 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
                 terminal_commit_id=None, expected_owner_attempt_id=None,
                 expected_producer_binding_digest=None, inline_finish_id=None,
                 expected_summary_digest=None, inline_commit=None, autoclose=None,
-                registry_current=None, record_parent_acceptance=False):
+                registry_current=None, record_parent_acceptance=False, closed_by_session=None):
     """Write the route's closure sidecar (or replay the one already written).
 
     `registry_current` is the closing reader's own catalog verdict: a caller that
@@ -673,6 +717,9 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
 
     The explicit parent close may record acceptance of an ended owner's result.
     The observed HEAD fallback is not an explicitly supplied result.
+
+    `closed_by_session` is the parent session that closed the route with its own command: it took
+    the result here, so a completion settled later is not brought to it again.
     """
     import route_parent_close
     if route_parent_close.intent(route, jobs):
@@ -745,6 +792,10 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
                 # A caller that names no identity claims none: the record is not consumed (the terminal gate
                 # is not proven yet, or the tuple it names is not for this caller) and nothing foreign is taken.
                 return existing, False
+        completion = dict(zip(_COMPLETION_AXES, (terminal_commit_id, expected_owner_attempt_id,
+                                                 expected_producer_binding_digest, expected_terminal_marker_digest)))
+        if None not in completion.values():
+            existing = _name_settled_close(route, route_file, existing, raw, completion, jobs=jobs)
         if not _outcome_replay_matches(existing, route_id=route["route_id"], route_hash=route["route_hash"],
                 terminal_commit_id=terminal_commit_id, owner_attempt_id=expected_owner_attempt_id,
                 producer_binding_digest=expected_producer_binding_digest,
@@ -781,6 +832,8 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
             and ((commit or "").strip() or (summary or "").strip())
             and route_parent_close.ended_owner_has_result(route, jobs=jobs)):
         outcome["reason"] = route_parent_close.ACCEPTED_BY_PARENT
+    if closed_by_session is not None:
+        outcome["closed_by_session"] = closed_by_session
     if expected_terminal_marker_digest is not None:
         outcome["terminal_marker_digest"]=expected_terminal_marker_digest
     if terminal_commit_id is not None:

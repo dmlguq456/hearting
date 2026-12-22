@@ -1951,25 +1951,14 @@ def _resources_for_close(value, jobs):
     return list(recorded.values())
 
 
-def settle_ended_attempt(route, *, jobs=None):
-    """Settle this route's attempt when it already ended, before its parent closes the route.
-
-    Closing ahead of that settlement left a closure naming no attempt, which the settlement then
-    met as another owner's: the completion never became a record and a `closure-blocked` notice
-    followed. Returns the attempt id, whose result the parent has once the close is done; None
-    when the latest attempt still runs (the close stops it) or cannot be read."""
-    jobs = jobs_path(jobs)
-    from dispatch_completion_join import ensure_completion_record
+def latest_attempt(route, *, jobs=None):
+    """The attempt whose result finishes this route: its latest one. None when it cannot be read."""
     try:
-        attempts = [(fields[1], meta["attempt_id"]) for fields, meta in _rows(jobs).values()
-                    if DC.finishes_route(meta)
-                    and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}]
-        if not attempts or attempts[-1][0] in OPEN:
-            return None
-        ensure_completion_record(jobs, attempts[-1][1], {})
-    except (OSError, ValueError, RuntimeError):
+        return next((meta["attempt_id"] for _fields, meta in reversed(_rows(jobs_path(jobs)).values())
+                     if DC.finishes_route(meta)
+                     and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}), None)
+    except (OSError, ValueError):
         return None
-    return attempts[-1][1]
 
 
 def close(route, path, *, jobs=None, stop_resources=False, summary=None, commit=None):

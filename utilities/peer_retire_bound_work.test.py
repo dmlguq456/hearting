@@ -369,7 +369,9 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assertEqual(self.ready(retiring=True, session_id=recipient, jobs=jobs).state, "pending")
         self.assertIsNotNone(completion.materialize_after_terminal_close(jobs, owner))
 
-    def test_retire_claim_cannot_publish_through_a_proven_legacy_close(self):
+    def test_retire_claim_cannot_publish_through_a_proven_close_of_another_result(self):
+        # A proven close that names no completion goes on when it took this same result
+        # (`parent_read_ack.test.py`); over another execution's result it is a conflict nobody waits for.
         fixture, _, route, path, jobs, owner, _, metadata = self.terminal_fixture()._settled(
             "codex", "owner-report.md")
         request = terminal.TerminalCommitRequest(path, owner, jobs, fixture.root)
@@ -381,6 +383,9 @@ class RetireBoundWorkTest(unittest.TestCase):
         self.assertTrue(written)
         self.assertTrue(outcome["terminal_gate_proven"])
         self.assertNotIn("terminal_commit_id", outcome)
+        for row in outcome["terminal_gates"].values():
+            row["marker_digest"] = "0" * 64
+        path.with_suffix(".outcome.json").write_text(json.dumps(outcome))
         retry = terminal.settle_terminal_commit(request)
         self.assertIn("route-close-outcome-conflict", retry.detail)
         state = terminal.owner_completion_state(jobs, "done", metadata)

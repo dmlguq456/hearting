@@ -564,8 +564,11 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
             sys.stderr.write(
                 f"replacement-duty-not-accepted attempt_id={attempt_id} reason={exc}\n"
             )
-        return materialize_pending_delivery(jobs, row.raw.split("\t"), on_reason=on_reason,
+        path = materialize_pending_delivery(jobs, row.raw.split("\t"), on_reason=on_reason,
                                             previous_reason=previous_reason)
+        if path is not None:
+            _ack_parent_closed(jobs, row)
+        return path
     except (JoinContractError, pending_delivery.PendingDeliveryError, OSError, ImportError) as exc:
         sys.stderr.write(
             f"delivery-persistence-refused attempt_id={attempt_id} reason={exc}\n"
@@ -753,6 +756,21 @@ def completion_delivery_finished(jobs: Path, metadata: dict) -> bool:
 PARENT_READ_ACTOR = "parent-read:"
 
 
+def parent_reader_session(environ=None) -> str | None:
+    """The parent session whose own command this process is, or None.
+
+    A dispatched worker inherits its parent's session id, a native sub-session reports to it, and
+    runtime code that runs a command reads the output for itself: none of them is the parent."""
+    from parent_next_directive import RUNTIME_READER_ENV
+    env = os.environ if environ is None else environ
+    if (env.get("AGENT_DISPATCH_CHILD") == "1" or env.get("AGENT_DISPATCH_ATTEMPT_ID")
+            or env.get(RUNTIME_READER_ENV) == "1"):
+        return None
+    from session_identity import identity
+    reader = identity(env)
+    return reader.session_id if reader.known and reader.session_id and not reader.native_session_id else None
+
+
 def acknowledge_parent_read(jobs: Path, attempt_ids, *, environ=None) -> list[str]:
     """Settle the completion delivery of each result the parent session just read itself.
 
@@ -763,54 +781,65 @@ def acknowledge_parent_read(jobs: Path, attempt_ids, *, environ=None) -> list[st
     result. A record that does not exist yet is made through `ensure_completion_record`
     first: otherwise it would appear, and be delivered, after the parent went on.
 
-    Only the session that answers for the attempt now is its reader. A dispatched
-    worker inherits that session's id, a native sub-session reports to it, and runtime
-    code that ran the command reads for itself: none of them is the parent reading,
-    and each leaves the delivery owed. Returns the acked delivery ids; never raises.
+    Only the session that answers for the attempt now is its reader; anyone else
+    (`parent_reader_session`) leaves the delivery owed. Returns the acked delivery
+    ids; never raises.
     """
-    from parent_next_directive import RUNTIME_READER_ENV
-    env = os.environ if environ is None else environ
-    if (env.get("AGENT_DISPATCH_CHILD") == "1" or env.get("AGENT_DISPATCH_ATTEMPT_ID")
-            or env.get(RUNTIME_READER_ENV) == "1"):
+    session_id = parent_reader_session(environ)
+    if session_id is None:
         return []
-    from session_identity import identity
-    reader = identity(env)
-    if not reader.known or not reader.session_id or reader.native_session_id:
-        return []
-    from route_authority import owns
     jobs = Path(jobs)
-    root = jobs.resolve(strict=False).parent
     acked = []
     for attempt_id in sorted({aid for aid in attempt_ids if aid}):
         try:
-            row = current_attempt_row(jobs, attempt_id)
-            if (row is None or row.status != "done" or terminal_conflict_pending(row.metadata)
-                    or owns(row.metadata, reader.session_id, jobs) is not True
-                    or ensure_completion_record(jobs, attempt_id, {}).path is None):
-                continue
-            storage, delivery_id = row.metadata["parent_sid"], row.metadata["delivery_id"]
-            record = pending_delivery.read(root, storage, delivery_id)
-            if record is not None and not record["claim_authority"]:
-                # Nobody took it yet. Take it as a carrier does (the ledger acks only a record
-                # that was claimed); a carrier that wins this race has it claimed all the same.
-                with suppress(pending_delivery.PendingDeliveryError):
-                    pending_delivery.claim(root, storage, delivery_id, lease_seconds=60.0,
-                                           claim_owner=f"{PARENT_READ_ACTOR}{os.getpid()}")
-                record = pending_delivery.read(root, storage, delivery_id)
-            if record is None or record["state"] not in pending_delivery.OPEN_STATES:
-                continue
-            settled = pending_delivery.ack_received(
-                root, storage, delivery_id,
-                expected_identity=pending_delivery.received_ack_identity(record, storage, delivery_id),
-                acked_by=PARENT_READ_ACTOR + reader.session_id)
-            if settled["state"] == "acked":
-                acked.append((storage, settled))
+            if ensure_completion_record(jobs, attempt_id, {}).path is not None:
+                acked += _ack_read(jobs, attempt_id, session_id)
         except Exception as exc:  # noqa: BLE001 -- an unproved read leaves the delivery owed
             _log_pending_delivery_refusal(jobs, attempt_id, f"{PARENT_READ_ACTOR}{exc}")
-    if acked:
-        from dispatch_session_sweep import retire_queue_copies
-        retire_queue_copies(root, reader.session_id, acked)
-    return [record["delivery_id"] for _storage, record in acked]
+    return acked
+
+
+def _ack_read(jobs: Path, attempt_id: str, session_id: str) -> list[str]:
+    """Ack this execution's existing record for the session that already has its result."""
+    from route_authority import owns
+    row = current_attempt_row(jobs, attempt_id)
+    if (row is None or row.status != "done" or terminal_conflict_pending(row.metadata)
+            or owns(row.metadata, session_id, jobs) is not True):
+        return []
+    root = jobs.resolve(strict=False).parent
+    storage, delivery_id = row.metadata["parent_sid"], row.metadata["delivery_id"]
+    record = pending_delivery.read(root, storage, delivery_id)
+    if record is not None and not record["claim_authority"]:
+        # Nobody took it yet. Take it as a carrier does (the ledger acks only a record
+        # that was claimed); a carrier that wins this race has it claimed all the same.
+        with suppress(pending_delivery.PendingDeliveryError):
+            pending_delivery.claim(root, storage, delivery_id, lease_seconds=60.0,
+                                   claim_owner=f"{PARENT_READ_ACTOR}{os.getpid()}")
+        record = pending_delivery.read(root, storage, delivery_id)
+    if record is None or record["state"] not in pending_delivery.OPEN_STATES:
+        return []
+    settled = pending_delivery.ack_received(
+        root, storage, delivery_id,
+        expected_identity=pending_delivery.received_ack_identity(record, storage, delivery_id),
+        acked_by=PARENT_READ_ACTOR + session_id)
+    if settled["state"] != "acked":
+        return []
+    from dispatch_session_sweep import retire_queue_copies
+    retire_queue_copies(root, session_id, [(storage, settled)])
+    return [delivery_id]
+
+
+def _ack_parent_closed(jobs: Path, row) -> None:
+    """A record made after its parent had closed the route holds a result that parent already took."""
+    if row.metadata.get("workflow_completion") != "runtime-v1":
+        return
+    try:
+        from dispatch_notice_state import route_obligation_outcome
+        session_id = (route_obligation_outcome(row.metadata, jobs) or {}).get("closed_by_session")
+        if session_id:
+            _ack_read(jobs, row.metadata["attempt_id"], session_id)
+    except Exception as exc:  # noqa: BLE001 -- an unproved read leaves the delivery owed
+        _log_pending_delivery_refusal(jobs, row.metadata.get("attempt_id", ""), f"{PARENT_READ_ACTOR}{exc}")
 
 
 _DEAD_RECIPIENT_ROW_FIELDS = (

@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
+import capability_route_close as CLOSURE  # noqa: E402
 import dispatch_completion_join as JOIN  # noqa: E402
 import dispatch_pending_delivery as PENDING  # noqa: E402
 import dispatch_supervision as SUPERVISION  # noqa: E402
@@ -68,12 +70,27 @@ def _build_owner(harness, kind, settled):
     built = SimpleNamespace(
         jobs=jobs, attempt=owner, meta=meta, route_file=route_file, artifacts=fixture.root,
         root=jobs.resolve().parent, environ=dict(os.environ), route_bytes=route_file.read_bytes(),
-        ledger=jobs.parent / "ledger-as-built")
+        ledger=jobs.parent / "ledger-as-built", unsettled=())
     if settled:
         shutil.copytree(built.root / "pending-delivery", built.ledger)
+    else:   # a close writes the route, the cycle and the registry: keep the whole state
+        kept = Path(tempfile.mkdtemp())
+        unittest.addModuleCleanup(_empty, kept)
+        built.unsettled = tuple((source, kept / str(index)) for index, source in enumerate(
+            sorted({built.root, Path(built.artifacts).resolve()})))
+        for source, copy in built.unsettled:
+            shutil.copytree(source, copy, symlinks=True)
     os.environ.clear()
     os.environ.update(before)
     return built
+
+
+def _empty(directory):
+    """Remove everything below, sealed (read-only) revisions included."""
+    for parent, _names, _files in os.walk(directory):
+        os.chmod(parent, 0o700)
+    for entry in Path(directory).iterdir():
+        shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
 
 
 class ParentReadFixture(unittest.TestCase):
@@ -88,6 +105,9 @@ class ParentReadFixture(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.jobs, self.attempt, self.meta = built.jobs, built.attempt, built.meta
         self.route_file, self.artifacts, self.root = str(built.route_file), built.artifacts, built.root
+        for source, copy in built.unsettled:
+            _empty(source)
+            shutil.copytree(copy, source, symlinks=True, dirs_exist_ok=True)
         built.route_file.write_bytes(built.route_bytes)
         if settled:
             shutil.rmtree(self.root / "pending-delivery", ignore_errors=True)
@@ -139,6 +159,14 @@ class ParentReadFixture(unittest.TestCase):
             if receipt.get("kind") == "supervision":
                 found.append(receipt["reason"])
         return sorted(found)
+
+    def assert_retired(self, delivery_id):
+        """A carrier that takes this stored notice finds it settled and does not send it."""
+        from dispatch_notice_state import keep_claim
+        identity = self.root, PARENT, delivery_id
+        claimed = PENDING.claim(*identity, claim_owner="carrier", lease_seconds=30, jobs=self.jobs)
+        self.assertFalse(keep_claim(*identity, claimed, "carrier", jobs=self.jobs))
+        self.assertEqual(PENDING.read(*identity)["state"], "rejected")
 
     # Each harness's carrier, run once as its runtime runs it. Returns what it sent.
     def carry(self, harness):
@@ -318,39 +346,113 @@ class ParentReadSettlesTheDeliveryTest(ParentReadFixture):
 
 
 class ParentCloseTest(ParentReadFixture):
+    """The parent closes the route before its owner's completion is settled (rt-302243e3, rt-49016c0a).
+
+    That closure names no completion. The settlement met it as another owner's: it stopped, no record
+    was made, and a `closure-blocked` notice could follow days later."""
+
+    AXES = ("terminal_commit_id", "terminal_owner_attempt_id", "producer_binding_digest", "terminal_marker_digest")
+
+    def outcome(self):
+        return json.loads(CLOSURE.outcome_path(self.route_file).read_text())
+
+    def close_first(self, **by):
+        """What the parent's `close` records when the completion cannot be settled at that moment."""
+        route = json.loads(Path(self.route_file).read_text())
+        closed, created = CLOSURE.close_route(route, self.route_file, None, "taken", jobs=self.jobs,
+                                              record_parent_acceptance=True, **by)
+        self.assertTrue(created and closed["terminal_gate_proven"], closed)
+        self.assertFalse(set(self.AXES) & set(closed))
+        return closed
+
+    def assert_converged(self, closed, notices=()):
+        """The one closure stays the parent's and now names the owner's completion too."""
+        named = self.outcome()
+        self.assertEqual({key: named[key] for key in closed}, closed)
+        self.assertEqual(set(named) - set(closed), set(self.AXES))
+        self.assertEqual(named["terminal_owner_attempt_id"], self.attempt)
+        self.assertEqual(self.state().state, "complete")
+        self.assertEqual(self.notices(), list(notices))
+
+    def state(self):
+        row = JOIN.exact_attempt_row(self.jobs, self.attempt)
+        return TERMINAL.owner_completion_state(self.jobs, row.status, row.metadata)
+
     def test_closing_a_finished_route_takes_its_result_instead_of_blocking_it(self):
-        # rt-302243e3: the parent closed the route before its settlement ran. The closure named no
-        # attempt, the settlement met it as another owner's, and a notice came fifteen days later.
+        for harness, kind in KINDS:
+            with self.subTest(parent=kind):
+                self.owner(harness, kind, settled=False)
+                self.read("close", self.env(harness))
+                record = self.record()
+                self.assertEqual((record["state"], record["acked_by"]), ("acked", "parent-read:" + PARENT))
+                closed = self.outcome()
+                self.assertEqual((closed["summary"], closed["closed_by_session"]), ("taken", PARENT))
+                self.assert_converged({key: value for key, value in closed.items() if key not in self.AXES})
+                self.assertEqual(self.carry(harness), [])
+
+    def test_a_completion_settled_after_the_parents_close_is_quiet(self):
         for harness, kind in KINDS:
             with self.subTest(parent=kind):
                 self.owner(harness, kind, settled=False)
                 live = SimpleNamespace(state="live", reason="attempt-process-group-live")
                 with mock.patch.object(TERMINAL.dispatch_contract, "attempt_process_quiescence",
-                                       return_value=live):   # not finished yet: nothing to take
+                                       return_value=live):   # not settled yet: the read leaves no ack behind
                     self.assertEqual(JOIN.acknowledge_parent_read(
                         self.jobs, {self.attempt}, environ=self.env(harness)), [])
                 self.assertIsNone(self.record())
-                shutil.rmtree(self.root / "pending-delivery", ignore_errors=True)
-                self.read("close", self.env(harness))
+                closed = self.close_first(closed_by_session=PARENT)
+                made = JOIN.ensure_completion_record(self.jobs, self.attempt, {})   # the waiting carrier's call
+                self.assertIsNotNone(made.path, made)
+                self.assert_converged(closed)
                 record = self.record()
                 self.assertEqual((record["state"], record["acked_by"]), ("acked", "parent-read:" + PARENT))
-                row = JOIN.exact_attempt_row(self.jobs, self.attempt)
-                self.assertEqual(TERMINAL.owner_completion_state(
-                    self.jobs, row.status, row.metadata).state, "complete")
                 self.assertEqual(self.carry(harness), [])
-                self.assertEqual(self.notices(), [])
+                print(f"measured closed-first parent={harness}: sends=0 acks=1 notices=0", flush=True)
 
-    def test_settling_before_a_close_is_not_yet_the_parents_read(self):
-        # A close that is then refused leaves the completion owed; a running owner is the close's to stop.
-        import route_parent_close
-        self.owner("claude", "claude-parent-runtime")
-        route = json.loads(Path(self.route_file).read_text())
-        self.drop_record()
-        self.assertEqual(route_parent_close.settle_ended_attempt(route, jobs=self.jobs), self.attempt)
+    def test_a_close_by_another_session_leaves_the_completion_owed(self):
+        self.owner("claude", "claude-parent-runtime", settled=False)
+        closed = self.close_first(closed_by_session="another-session")
+        self.assertIsNotNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+        self.assert_converged(closed)
         self.assertEqual(self.record()["state"], "pending")
-        running = {self.attempt: (["", "open"], self.meta)}
-        with mock.patch.object(route_parent_close, "_rows", return_value=running):
-            self.assertIsNone(route_parent_close.settle_ended_attempt(route, jobs=self.jobs))
+        self.assertEqual(len(self.carry("claude")), 1)
+
+    def test_a_settlement_an_earlier_release_refused_goes_on(self):
+        # rt-49016c0a: the settlement stopped at `claimed`, and the closure does not say who closed it.
+        for goes_on, sends in (("a carrier", 1), ("the parent's status", 0)):
+            with self.subTest(goes_on=goes_on):
+                self.owner("claude", "claude-parent-runtime", settled=False)
+                closed = self.close_first()
+                with mock.patch.object(CLOSURE, "closes_same_results", return_value=False):
+                    self.assertIsNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+                    self.assertEqual((self.state().state, self.state().reason),
+                                     ("blocked", "route-close-outcome-conflict"))
+                told, = (path.stem for path in (self.root / "pending-delivery").glob("*/*.json"))
+                self.assertEqual((self.state().state, self.state().reason), ("pending", "claimed"))
+                if sends:   # nobody is known to have read the result: it is brought once
+                    self.assertIsNotNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+                else:
+                    self.read("status", self.env("claude"))
+                self.assert_converged(closed, ["workflow-completion-pending"])   # the refusal's own, none new
+                self.assert_retired(told)
+                self.assertEqual(len(self.carry("claude")), sends)
+                self.assertEqual(self.carry("claude"), [])
+
+    def test_a_close_over_another_executions_result_still_stops_the_settlement(self):
+        self.owner("claude", "claude-parent-runtime", settled=False)
+        self.close_first(closed_by_session=PARENT)
+        path = CLOSURE.outcome_path(self.route_file)
+        for change in ({"marker_digest": "0" * 64}, {"marker_digest": None}):
+            with self.subTest(change=change):
+                other = self.outcome()
+                for row in other["terminal_gates"].values():
+                    row.update(change)
+                path.write_text(json.dumps(other))
+                self.assertIsNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+                self.assertEqual((self.state().state, self.state().reason),
+                                 ("blocked", "route-close-outcome-conflict"))
+                self.assertEqual(self.outcome(), other)
+                self.assertIsNone(self.record())
 
 
 class ClosureJudgedAgainTest(ParentReadFixture):
@@ -440,11 +542,7 @@ class ClosureJudgedAgainTest(ParentReadFixture):
                         self.jobs, {self.attempt}, reason="workflow-completion-pending")
                 self.finish("pruned")
                 Path(self.route_file).unlink()
-                from dispatch_notice_state import keep_claim
-                identity = self.root, PARENT, notice["delivery_id"]
-                claimed = PENDING.claim(*identity, claim_owner="carrier", lease_seconds=30, jobs=self.jobs)
-                self.assertFalse(keep_claim(*identity, claimed, "carrier", jobs=self.jobs))
-                self.assertEqual(PENDING.read(*identity)["state"], "rejected")
+                self.assert_retired(notice["delivery_id"])
 
 
 if __name__ == "__main__":

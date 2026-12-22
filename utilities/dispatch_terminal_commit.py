@@ -2573,7 +2573,7 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                 raise ValueError("terminal-checkpoint-invalid")
             facts["checkpoint"] = state.get("state")
             if facts["checkpoint"] == "claimed":
-                from capability_route_close import _outcome_replay_matches
+                from capability_route_close import _outcome_replay_matches, closes_same_results
                 from dispatch_notice_state import closed_outcome
                 route = json.loads(request.route_file.read_text())
                 outcome = closed_outcome(request.route_file, route)
@@ -2596,7 +2596,9 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                     facts["claimed_close_conflict"] = not _outcome_replay_matches(
                         outcome, **identity, terminal_commit_id=commit,
                         terminal_marker_digest=marker, producer_binding_digest=binding,
-                        allow_partial_history=True)
+                        allow_partial_history=True) and not closes_same_results(
+                            outcome, _route_module().terminal_gate_observation(
+                                route, jobs=request.jobs, exact_terminal=True), marker)
             elif facts["checkpoint"] == "route-closed":
                 # A deterministic finalize refusal whose recorded lineage
                 # evidence still holds is a proven-permanent block: the same

@@ -899,7 +899,11 @@ closed route's `status`, an exact-attempt harvest, and closing a finished route
 ack the one record the carriers deliver from, so the same completion does not
 arrive again after the parent went on. That reader is the session that answers
 for the attempt; a dispatched worker, a native sub-session and runtime code that
-runs `start` itself leave the delivery owed. Neither a missing harvest
+runs `start` itself leave the delivery owed. A parent may close the route before
+the owner's completion is settled: the settlement of those same terminal results
+adds its names to that closure and goes on, and the completion counts as read by
+the session that closed the route. A closure over another execution's result
+still stops the settlement. Neither a missing harvest
 command nor an unchanged worker row authorizes repeated model turns or owner
 termination. The common controller commits exact terminal evidence before
 delivering completion and retains unresolved closure, child recovery, and parent
