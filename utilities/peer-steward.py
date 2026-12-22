@@ -139,7 +139,7 @@ from peer_steward_status import (  # noqa: F401
 )
 from peer_steward_native import (  # noqa: F401
     _closed_registered_route_outcome, _FLUSH_MAX_ROWS,
-    _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _message_obligation_id,
+    _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _has_completion, _message_obligation_id,
     _native_continuation_message, _NATIVE_QUEUE_MESSAGE_LIMIT, _native_user_message_sources,
     native_agent, native_lifetime,
     _resume_native_receiving_turn, _settle_claude_native_dispatch_receipt,
@@ -6970,6 +6970,22 @@ def _sent_by_another_duty(record, owner, store, recipient):
             and transfer.get("state") in {"pending", "queued", "unverified"})
 
 
+def _gate_was_told(jobs, storage, row, record):
+    """Whether a session that held the job was already given this question, by its hook, courier, plugin or the runner:
+    a courier's own fence on the record says so for a Codex queue, and the native record of each such session for the
+    rest, which settles it. What cannot be looked up proves nothing."""
+    import dispatch_pending_delivery as pending
+    from dispatch_seat_handover import job_sessions
+    fence = pending.read_submission_fence(jobs.parent, storage, record["delivery_id"])
+    if fence and fence["state"] != "not-accepted":
+        return True
+    for harness, sid in job_sessions(row.metadata, jobs) if record.get("attempts") else ():
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RuntimeError):
+            if _has_completion(jobs.parent, storage, row, record, jobs, harness, sid):
+                return True
+    return False
+
+
 def _resume_registered_obligation(duty, store, *, read_context=None):
     """Wake an exact restored recipient through the existing durable peer courier."""
     intent = duty.get("intent") or {}
@@ -7239,6 +7255,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
         if not notice_id and row.status in {"open", "running"}:
             records, _ = addressed_records(jobs.parent, parent_completion(recipient_harness)["carrier"], recipient_sid)
+            # A question first: a notice this pass cannot send must not keep it waiting.
+            records = sorted(records, key=lambda r: not is_human_gate_record(r))
             record = next((r for r in records if row.attempt_id in (r.get("attempt_ids") or [])
                            and (is_human_gate_record(r) or
                                 r.get("receipt", {}).get("kind") == "supervision")), None)
@@ -7250,14 +7268,19 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 and _settle_claude_native_dispatch_receipt(
                     jobs.parent, storage_recipient, row, recipient_sid, record)):
             return
+        gate = is_human_gate_record(record)
+        if gate and _gate_was_told(jobs, storage_recipient, row, record):
+            return
         # Read-pass snapshots save parsing only. The exact identity and
         # recipient are read again immediately before claiming the delivery.
         fresh_row = fresh_recipient_row()
         if fresh_row is None:
             return
         row = fresh_row
-        if recipient_harness == "claude" and not notice_id and row.status == "done":
-            # A Claude completion is injected only through a resting shell. Anywhere
+        if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
+            return  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
+        if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
+            # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would
             # keep the turn's Stop and the next input from carrying it.
             import session_shell
@@ -7319,10 +7342,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                    for aid in attempt_ids])
             seed_notice = bool(notice_id and len(claimed_members) == 1
                                and member_id == delivery_id)
-            if stall_notice:
+            if stall_notice or is_human_gate_record(stored_member):
                 matching_rows = [candidate for candidate in matching_rows
                     if candidate is not None and candidate.status in {"open", "running"}
-                    and candidate.attempt_id == member_receipt.get("owner_attempt_id")]
+                    and (not stall_notice or candidate.attempt_id == member_receipt.get("owner_attempt_id"))]
             else:
                 matching_rows = [candidate for candidate in matching_rows
                     if candidate is not None and candidate.status == "done"
