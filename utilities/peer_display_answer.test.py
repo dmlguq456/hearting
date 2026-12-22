@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import human_wait_state as state  # noqa: E402
+import peer_obligations  # noqa: E402
 import work_intent  # noqa: E402
 
 SECRET_NOTE = "It answers a question asked as secret: use it, but do not repeat it in your replies or reports."
@@ -614,6 +615,55 @@ class QuestionAnswerLine(unittest.TestCase):
                          [row["text"], "the person's message"])
         self.assert_model_calls(result, body, row["text"])
         self.settled(signal, ref)
+
+    def typed_without_the_plugin(self, sid, *, display=True):
+        """An answer the shell window typed into OpenCode while the session ran without this plugin:
+        the text is in the conversation and no prompt callback received it (12-21 10:24)."""
+        self.f.display = display
+        signal, envelope = self.f.ask("opencode", sid, text="질문")
+        self.f.submit(envelope, "적용 (권장)")
+        calls, ref, row = self.f.courier(signal)
+        self.assertEqual((len(calls), row["state"], row["receipt"]), (1, "queued", "claude-pty-prompt-submitted"))
+        # A later pass had already set the unconfirmed transfer aside, as it did that day.
+        store = peer_obligations.ObligationStore(self.f.root)
+        duty = next(item for item in store.list(kinds={"run-notice"})
+                    if (item.get("observation") or {}).get("transfer_ref") == ref)
+        store.update(duty["id"], state="complete", delivery="handed-over", cleanup="complete")
+
+        def said(name, seconds):
+            return {"info": {"id": name, "role": "user", "sessionID": sid,
+                             "time": {"created": (row["handed_over_at"] + seconds) * 1000}},
+                    "parts": [{"type": "text", "text": calls[0]}]}
+        return signal, envelope, ref, said
+
+    def test_an_answer_typed_while_the_plugin_was_absent_is_received_from_the_conversation(self):
+        for host in ("v1", "v2"):
+            for display in (True, False):
+                with self.subTest(host=host, display=display):
+                    sid = "typed-%s-%s" % (host, "line" if display else "full")
+                    signal, envelope, ref, said = self.typed_without_the_plugin(sid, display=display)
+                    # The same line an hour earlier answered another question: it is not this one.
+                    out = self.f.opencode_plugin_session(sid, {
+                        "v2": host == "v2", "steps": ["idle", "tick"],
+                        "history": [said("earlier", -3600), said("typed", 0.2)]})
+                    self.assertEqual(self.f.peer._read_pending(ref)["state"], "received")
+                    self.assertEqual(self.source(signal)["completion"]["action_id"], "fixture-action")
+                    self.assertEqual(state._selected_entry(envelope)["state"], "applied")
+                    self.assertEqual(self.f.record(signal)["state"], "acked")
+                    # Nothing was sent or resumed: the conversation is as it was.
+                    self.assertEqual(out["calls"], {"prompt": 0, "promptAsync": 0})
+                    self.assertEqual([m["id"] for m in out["history"]], ["earlier", "typed"])
+
+    def test_a_line_from_before_the_hand_over_does_not_receive_a_typed_answer(self):
+        for host in ("v1", "v2"):
+            with self.subTest(host=host):
+                sid = "typed-before-" + host
+                signal, _envelope, ref, said = self.typed_without_the_plugin(sid)
+                out = self.f.opencode_plugin_session(sid, {
+                    "v2": host == "v2", "steps": ["idle", "tick"], "history": [said("earlier", -3600)]})
+                self.assertEqual(self.f.peer._read_pending(ref)["state"], "queued")
+                self.assertEqual(self.source(signal)["lifecycle"], "open")
+                self.assertEqual(out["calls"], {"prompt": 0, "promptAsync": 0})
 
     def test_a_failed_guidance_read_keeps_the_saved_guidance_and_holds_a_recovery_resume(self):
         # The reader fails right before a resume. A row the pass just saved keeps the guidance its
