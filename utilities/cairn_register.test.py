@@ -1510,13 +1510,17 @@ class OneWriterTests(CairnRegisterTests):
         a = self.start_show('--status', disk='py:' + (
             "real_parse = C._parse_record\nseen = []\n"
             "def parse(raw, rid):\n    seen.append(rid)\n"
-            "    if len(seen) == 2:\n        wait_for('b-calling')\n    return real_parse(raw, rid)\n"
+            "    if len(seen) == 2:\n        touch('a-listed'); wait_for('b-calling')\n    return real_parse(raw, rid)\n"
             "C._parse_record = parse\n"
             "real_write = C.Store.write\n"
             "def write(self, record, **kw):\n"
             "    if record.get('rebuilt'):\n        touch('a-rebuilding'); wait_for('b-done')\n"
             "    return real_write(self, record, **kw)\n"
             "C.Store.write = write"))
+        listed, deadline = self.base / 'flags' / 'a-listed', time.monotonic() + 30
+        while not listed.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(listed.exists(), 'A never listed the records')
         # B (the hand-over) calls only once A is making the record again from B's copy, and is received meanwhile.
         b = self.start_show(str(new / 'index.html'), disk='py:' + (
             "real_call = C.call\n"
