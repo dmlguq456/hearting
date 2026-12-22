@@ -1503,7 +1503,11 @@ class _LazyProcessTableScan:
     """A `ProcessTableScan` walked on first use, for a scope that may observe nothing.
 
     An observe-only pass that has no attempt to read (an idle runner pass) must not
-    walk every ``/proc`` entry just for having opened the scope."""
+    walk every ``/proc`` entry just for having opened the scope.
+
+    Such a pass also reads rows after its walk. Neither a process born since nor its
+    children can be in that walk, so it would read a running child as an ended
+    attempt; asking about one walks again."""
 
     def __init__(self):
         self._scan = None
@@ -1514,6 +1518,12 @@ class _LazyProcessTableScan:
         if self._scan is None:
             self._scan = scan_process_table()
         return getattr(self._scan, name)
+
+    def walk_again_for_births(self, starts):
+        taken = self.taken
+        if taken is not None and any(
+                value.isdigit() and taken <= int(value) <= _start_token_now() for value in starts):
+            self._scan = scan_process_table()
 
 
 @contextmanager
@@ -1528,11 +1538,10 @@ def process_table_scan_scope(*, fresh=False, lazy=False):
     with the same populated / unverifiable / empty verdict per attempt or group;
     the walk is dropped on exit, so the next pass reads ``/proc`` again. Only
     observe-only passes may hold this scope: a caller that waits for a process
-    to disappear must stay outside it (`process_table_scan_outside`). A walk
-    cannot speak for an attempt born after it, so asking about one walks again.
-    A nested scope joins the enclosing pass unless it asks for a fresh
-    observation between cleanup effects. ``lazy`` takes the walk on the first
-    observation instead of on entry, so a pass that observes nothing walks nothing.
+    to disappear must stay outside it (`process_table_scan_outside`). A nested
+    scope joins the enclosing pass unless it asks for a fresh observation between
+    cleanup effects. ``lazy`` takes the walk on the first observation instead of on
+    entry, so a pass that observes nothing walks nothing.
     """
 
     if not fresh and _PROCESS_TABLE_SCAN.get() is not None:
@@ -1560,16 +1569,11 @@ def process_table_scan_outside():
 
 
 def _walk_again_for_births(*starts: str) -> None:
-    """Replace the shared walk when one of these recorded starts is newer than it.
-
-    Neither that process nor its children can be in a walk taken before it was born,
-    so the old walk would read a running child as an ended attempt."""
+    """Before a shared observer walk answers for a process: see `_LazyProcessTableScan`."""
 
     scan = _PROCESS_TABLE_SCAN.get()
-    if scan is None or scan.taken is None:
-        return
-    if any(value.isdigit() and scan.taken <= int(value) <= _start_token_now() for value in starts):
-        _PROCESS_TABLE_SCAN.set(scan_process_table())
+    if isinstance(scan, _LazyProcessTableScan):
+        scan.walk_again_for_births(starts)
 
 
 def _tag_scan_authority(metadata: dict[str, str], host_complete: bool) -> bool:
