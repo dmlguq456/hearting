@@ -50,18 +50,67 @@ def _below_minimum(node):
         return True
 
 
-def find_node():
-    """The Node the panel is built and run with: PATH's, else the installer's own copy.
+def _data_home():
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
 
-    The installer's copy also replaces a PATH Node that is too old. Asset
-    preparation and window launch share this answer, so both use one ABI.
+
+def node_record():
+    """Where the install keeps the Node the panel's assets were last built with."""
+    return _data_home() / "hearting" / "session-shell" / "node"
+
+
+def _recorded_node():
+    try:
+        return node_record().read_text().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _nvm_version(node):
+    try:
+        return tuple(int(part) for part in node.parents[1].name.lstrip("v").split("."))
+    except ValueError:
+        return ()
+
+
+def _installed_nodes():
+    """The installer's own copy, then the usual per-user places."""
+    yield _data_home() / "hearting" / "node" / "current" / "bin" / "node"
+    yield Path(os.environ.get("HARNESS_BIN_DIR") or Path.home() / ".local" / "bin") / "node"
+    yield from sorted((Path.home() / ".nvm" / "versions" / "node").glob("*/bin/node"),
+                      key=_nvm_version, reverse=True)
+
+
+def _usable(node):
+    return bool(node) and os.access(node, os.X_OK) and not _below_minimum(str(node))
+
+
+def find_node():
+    """The Node the panel is built and run with, whatever PATH the caller has.
+
+    A caller's PATH is not the window's (`ssh host 'hearting verify'` misses
+    `~/.local/bin`), so the Node the assets were built with comes first, then
+    PATH's, then one already installed on this host. Asset preparation, status
+    and window launch share this answer, so all use one ABI. A PATH Node below
+    the floor is returned only when there is no other.
     """
-    node = shutil.which("node")
-    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    managed = data / "hearting" / "node" / "current" / "bin" / "node"
-    if managed.is_file() and (node is None or _below_minimum(node)):
-        return str(managed)
-    return node
+    recorded = _recorded_node()
+    if _usable(recorded):
+        return recorded
+    on_path = shutil.which("node")
+    if on_path and not _below_minimum(on_path):
+        return on_path
+    return next((str(node) for node in _installed_nodes() if _usable(node)), on_path)
+
+
+def real_node(node):
+    """``node`` past its links and version-manager shims, for the record."""
+    import subprocess
+    try:
+        real = subprocess.check_output([node, "-p", "process.execPath"], timeout=5, text=True).strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return node
+    return real if os.path.isabs(real) and os.access(real, os.X_OK) else node
 
 
 def asset_key(node):
@@ -189,7 +238,7 @@ def main(argv=None):
                    HEARTING_SHELL_TOKEN=os.urandom(32).hex(),
                    HEARTING_SHELL_PYTHON=sys.executable,
                    HEARTING_SHELL_LAYOUT=json.dumps(session_shell.display_policy(), separators=(",", ":")))
-        if node != shutil.which("node"):
+        if not shutil.which("node"):
             # Last on PATH: what the window already finds stays first.
             env["PATH"] = os.pathsep.join(p for p in (env.get("PATH"), os.path.dirname(node)) if p)
         try:

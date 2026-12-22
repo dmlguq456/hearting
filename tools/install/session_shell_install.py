@@ -143,6 +143,25 @@ def _runtime(module):
     return node, shutil.which("npm", path=path), dict(os.environ, PATH=path)
 
 
+def installed_node():
+    """A usable Node already on this host, on PATH or not, else None."""
+    module = _entry()
+    node = module.find_node()
+    return node if node and not module._below_minimum(node) else None
+
+
+def _record_node():
+    """Keep the Node the assets were just built with: a later caller's PATH may miss it."""
+    module = _entry()
+    node = module.find_node()
+    if not node:
+        return
+    path, payload = module.node_record(), (module.real_node(node) + "\n").encode()
+    before = safe_fs.capture_state(path, include_payload=True)
+    if before.kind != "file" or before.payload != payload:
+        _write(path, payload, expected=before)
+
+
 def _ready(target):
     try:
         return json.loads((target / "ready.json").read_text()) == {"key": target.name}
@@ -232,6 +251,7 @@ def ensure(*, dry_run=False, enabled=None, default_enabled=False, timeout=None):
             if before.kind != "file" or launcher.read_bytes() != data:
                 _write(launcher, data, 0o755, expected=before)
         profile = _profile(True)
+        _record_node()
         if seed_default:
             _write(client.policy_path(), b'{"enabled":true}\n', expected=policy_before)
     return {"status": "planned" if dry_run else "enabled", "changed": profile["changed"],
