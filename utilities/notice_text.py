@@ -30,6 +30,12 @@ def language() -> str:
         return "en"
 
 
+def languages() -> tuple[str, ...]:
+    """Every language, the declared one first: the order a reader tries sent wordings in."""
+    current = language()
+    return (current, *(other for other in LANGUAGES if other != current))
+
+
 def text(key: str, english: str, lang: str | None = None, /, **fields) -> str:
     """The message ``key`` in ``lang`` (default: the declared language)."""
     try:

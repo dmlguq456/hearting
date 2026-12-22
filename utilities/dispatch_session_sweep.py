@@ -134,7 +134,7 @@ def is_completion_record(record: object) -> bool:
     return receipt.get("kind") not in {"supervision", "notice", "human-gate"}
 
 
-def _bounded_receipt_text(record: dict) -> str:
+def _bounded_receipt_text(record: dict, lang: str | None = None) -> str:
     """One bounded line per pending record for `additionalContext`; never the
     receipt body, transcript, or artifact contents (SD-111 receipt policy).
 
@@ -150,7 +150,8 @@ def _bounded_receipt_text(record: dict) -> str:
         from dispatch_notice_state import NoticeReadContext
         context = record.get(NOTICE_CONTEXT_KEY)
         return render_text(receipt, continued=record.get(CONTINUED_KEY),
-            notice_context=context if isinstance(context, NoticeReadContext) else None) + _timestamp_note(record)
+            notice_context=context if isinstance(context, NoticeReadContext) else None,
+            lang=lang) + _timestamp_note(record)
     if receipt.get("kind") == "human-gate":
         return (f"delivery_id={record.get('delivery_id', '-')} route_id={receipt.get('route_id', '-')} "
                 f"route_file={receipt.get('route_file', '-')} attempt_id={receipt.get('owner_attempt_id', '-')} "
@@ -1649,7 +1650,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
     from dispatch_recipient_receipt import receipt_marker
 
     def bound_text(root, record):
-        text = _bounded_receipt_text(record)
+        text = _bounded_receipt_text(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text

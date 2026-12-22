@@ -555,7 +555,8 @@ def legacy_claude_receipt_bindings(root: str | Path, recipient_kind: str,
                 continue
             try:
                 from dispatch_session_sweep import _bounded_receipt_text
-                rendered = {_bounded_receipt_text(record)}
+                import notice_text
+                rendered = {_bounded_receipt_text(record, lang) for lang in notice_text.LANGUAGES}
                 if receipt.get("kind") == "supervision":
                     from dispatch_supervision import CONTINUED_KEY, continue_for_parent
                     try:
@@ -564,7 +565,8 @@ def legacy_claude_receipt_bindings(root: str | Path, recipient_kind: str,
                     except (OSError, RuntimeError, TypeError, ValueError):
                         continued = None
                     if continued:
-                        rendered.add(_bounded_receipt_text({**record, CONTINUED_KEY: continued}))
+                        rendered.update(_bounded_receipt_text({**record, CONTINUED_KEY: continued}, lang)
+                                        for lang in notice_text.LANGUAGES)
                 if any(value and value in text for value in rendered):
                     matches.append((storage, record))
             except (KeyError, TypeError, ValueError, RuntimeError):

@@ -3126,8 +3126,8 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
             return True
     tail = f" handover={handover}" if handover else ""
     identity = (duty.get("intent") or {}).get("identity") or {}
-    # A window with no name is told by its pane address, never "-".
-    named = retired_name if retired_name not in (None, "", "-") else identity.get("pane")
+    # A window with no name is told by its pane address; "-" only when no pane is known either.
+    named = retired_name if retired_name not in (None, "", "-") else identity.get("pane") or "-"
     body = _retire_text(
         "notice.retire.result",
         "[retire] {name} normal-exit{tail} — the retire you booked has completed; "

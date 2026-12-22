@@ -2870,6 +2870,12 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
                 # The next language books the same duty id; its result would otherwise reuse this row.
                 (peer_steward.peer_message._pending_dir() / (rows[0]["ref"] + ".json")).unlink()
                 store._record_path(duty["id"]).unlink()
+        with self.subTest("no name and no pane"), tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"XDG_STATE_HOME": root, "FLEET_NOW_LANG": "en"}):
+            store, duty = self.booking(predecessor="opencode", successor="claude")
+            requester = peer_steward._retire_result_requester(duty, duty["intent"]["identity"])
+            peer_steward._retain_retire_result(requester, {"id": duty["id"], "intent": {}}, None)
+            self.assertTrue(self._retire_pending_rows(duty["id"])[0]["text"].startswith("[retire] - normal-exit"))
 
     def test_booked_retire_result_announced_once_when_completion_reprocessed(self):
         store, duty = self.booking(predecessor="opencode", successor="claude")

@@ -521,10 +521,8 @@ def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) 
     """The body to send first, then every other wording an earlier send may carry."""
     from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
     import notice_text
-    current = notice_text.language()
-    languages = (current, *(lang for lang in notice_text.LANGUAGES if lang != current))
     return list(dict.fromkeys(native_batch_unit_body(root, storage_key, records, lang=lang, **options)
-                              for lang in languages for options in COMPLETION_MATCH_VARIANTS))
+                              for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS))
 
 
 def prior_followup_text(current: str) -> str | None:
