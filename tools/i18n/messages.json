@@ -1282,6 +1282,10 @@
    "en": "record: {path}",
    "ko": "기록: {path}"
   },
+  "discuss.full": {
+   "en": "the record is full, so nothing was written: {path}",
+   "ko": "기록이 가득 차서 아무것도 적지 않았습니다: {path}"
+  },
   "discuss.many": {
    "en": "more than one line starts with \"{line}\"; nothing was written:",
    "ko": "「{line}」로 시작하는 줄이 여럿이라 아무것도 적지 않았습니다:"
@@ -1301,6 +1305,10 @@
   "discuss.next.first": {
    "en": "next: go on with the talk, and write a line each time something is settled or left: hearting run discuss add decided|dissent|open|changed|basis \"<one line>\" --said \"<the person's words as said>\"",
    "ko": "다음: 대화를 이어 가며, 정해지거나 남은 것이 나올 때마다 한 줄씩 적으세요: hearting run discuss add decided|dissent|open|changed|basis \"<한 줄>\" --said \"<사용자 말씀 그대로>\""
+  },
+  "discuss.next.full": {
+   "en": "next: end this record (hearting run discuss end) and go on in a new one with what is left: hearting run discuss start \"<title>\"",
+   "ko": "다음: 이 기록을 끝내고(hearting run discuss end) 남은 것으로 새로 여세요: hearting run discuss start \"<제목>\""
   },
   "discuss.next.settle": {
    "en": "next: go on with the talk and add what is new. Once \"{line}\" is settled: hearting run discuss add decided \"<one line>\" --said \"<the person's words>\" --replaces \"{line}\" (when the person closes the talk: hearting run discuss end)",

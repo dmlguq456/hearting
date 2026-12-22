@@ -23,6 +23,7 @@ import os
 import re
 import stat
 import tempfile
+import textwrap
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ NAME = "DISCUSSION.md"
 KINDS = (("decided", True), ("dissent", False), ("open", False), ("changed", False), ("basis", False), ("roadmap", True))
 NUMBERED = {kind for kind, numbered in KINDS if numbered}
 LIMIT = 128 * 1024            # bytes of a record that is read
+ROOM = 8 * 1024               # of them, what a new line leaves free, so a full record can still be ended with its roadmap
 ENDED_SECONDS = 3600          # an ended discussion's box stays as long as a passed route result does
 _SESSION = re.compile(r"(claude|codex|opencode)/([A-Za-z0-9][A-Za-z0-9._:-]{0,199})\Z")
 _ITEM = re.compile(r"(?:[-*+]|\d{1,3}[.)])\s+(.*)\Z", re.S)
@@ -42,6 +44,10 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udf
 
 class Broken(ValueError):
     """The record cannot be read as one; the message says why in one word."""
+
+
+class Full(ValueError):
+    """The change would leave a record too large to be read back; nothing is written."""
 
 
 # -- where it is --------------------------------------------------------------------------------------------------
@@ -184,9 +190,8 @@ def parse(text):
     head, parts, fence = [], [], False
     for line in lines[end + 1:]:
         fence ^= line.lstrip().startswith(("```", "~~~"))
-        heading = None if fence else re.match(r"##\s+(.*?)\s*#*\s*\Z", line)
-        if heading:
-            parts.append({"heading": line, "kind": kind_of(heading.group(1)), "body": []})
+        if not fence and re.match(r"##\s+\S", line):
+            parts.append({"heading": line, "kind": kind_of(line[2:].strip().rstrip("#")), "body": []})
         else:
             (parts[-1]["body"] if parts else head).append(line)
     title = next((line[1:].strip() for line in head if re.match(r"#\s", line)), "")
@@ -293,12 +298,16 @@ def start(root, harness, sid, title, said=()):
 
 
 @contextlib.contextmanager
-def _editing(path):
-    """The record at ``path``, written back as it was changed (nothing is written where the change raised)."""
+def _editing(path, room=0):
+    """The record at ``path``, written back as it was changed (nothing is written where the change raised, or where it would leave
+    less than ``room`` of :data:`LIMIT`: :class:`Full`)."""
     with _writing():
         record = parse(_read(path, LIMIT))
         yield record
-        _write(path, _compose(record), stat.S_IMODE(os.stat(path).st_mode))
+        text = _compose(record)
+        if len(text.encode("utf-8")) > LIMIT - room:
+            raise Full("full")
+        _write(path, text, stat.S_IMODE(os.stat(path).st_mode))
 
 
 def resume(path, harness, sid):
@@ -329,8 +338,18 @@ def _put(record, part, blocks):
     part["body"] = [*lead, *gap, *lines, *(["\n"] if part is not record["parts"][-1] else [])]
 
 
-def _append(record, kind, entry):
-    """``entry`` after the last item of the part ``kind``, which is made in its own place where it does not stand yet."""
+def _kept(block):
+    """An item that is taken out, as the lines that stand under what took its place: whole, for the person's words on it, what was
+    proposed and what somebody wrote beneath it. Nothing where it said no more than its line."""
+    first, more = _ITEM.match(block[0].rstrip("\r\n")).group(1), textwrap.dedent("".join(block[1:])).rstrip().splitlines()
+    if not more and one_line(first, 4000).replace("**", "").rstrip(".。").strip() == _headline(block[0]):
+        return []
+    return ["    - %s\n" % first.strip(), *("      %s\n" % line if line.strip() else "\n" for line in more)]
+
+
+def _append(record, kind, entry, under=()):
+    """``entry`` (with the lines ``under`` it) after the last item of the part ``kind``, which is made in its own place where it does
+    not stand yet."""
     part = next((part for part in record["parts"] if part["kind"] == kind), None)
     if part is None:
         order = [key for key, _numbered in KINDS]
@@ -342,7 +361,7 @@ def _append(record, kind, entry):
             before.append("\n")
         part = {"heading": "## %s\n" % ui_text("discuss.part." + kind), "kind": kind, "body": []}
         record["parts"].insert(at, part)
-    blocks, new = _split(part["body"])[1], [entry]
+    blocks, new = _split(part["body"])[1], [entry, *under]
     last = max((at for at, block in enumerate(blocks) if _is_item(block)), default=-1)
     while last >= 0 and len(blocks[last]) > 1 and not blocks[last][-1].strip():
         new.append(blocks[last].pop())
@@ -360,10 +379,10 @@ class NoMatch(ValueError):
 def add(path, kind, line, *, said=(), proposed="", replaces=""):
     """One line under ``kind``. ``replaces`` (the first words of a line that stands) takes that line out: what was open or disputed
     is settled so, and a decision that another decision replaces is written under what changed too, with the words that changed
-    it. Answers the line taken out."""
+    it. The person's words on the line taken out stay, under what took its place (:func:`_kept`). Answers the line taken out."""
     first = lambda text: one_line(text).rstrip(".。").casefold()  # noqa: E731
-    replaced = ""
-    with _editing(path) as record:
+    replaced, kept = "", []
+    with _editing(path, ROOM) as record:
         if first(replaces or ""):
             found = [(part, at, words) for part in record["parts"] if part["kind"]
                      for at, words in _headlines(part) if first(words).startswith(first(replaces))]
@@ -372,10 +391,13 @@ def add(path, kind, line, *, said=(), proposed="", replaces=""):
             if len(found) != 1:
                 raise NoMatch([words for _part, _at, words in found])
             part, gone, replaced = found[0]
-            _put(record, part, [block for at, block in enumerate(_split(part["body"])[1]) if at != gone])
+            blocks = _split(part["body"])[1]
+            kept = _kept(blocks.pop(gone))
+            _put(record, part, blocks)
             if part["kind"] == "decided" and kind == "decided" and first(replaced) != first(line):
-                _append(record, "changed", _entry("changed", 0, "%s → %s" % (replaced, one_line(line).rstrip(".。")), said))
-        _append(record, kind, _entry(kind, 0, line, said, proposed))
+                _append(record, "changed", _entry("changed", 0, "%s → %s" % (replaced, one_line(line).rstrip(".。")), said), kept)
+                kept = []
+        _append(record, kind, _entry(kind, 0, line, said, proposed), kept)
     return replaced
 
 

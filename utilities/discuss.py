@@ -132,6 +132,10 @@ def change(harness, sid, args):
             print("  " + words)
         print(t("discuss.next.exact"))
         return 1
+    except R.Full:
+        print(t("discuss.full", path=path))
+        print(t("discuss.next.full"))
+        return 1
     except (OSError, ValueError) as exc:
         return _unread(path, exc)
     words = t("discuss.added", part=t("discuss.part." + args.kind))
