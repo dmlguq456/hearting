@@ -446,6 +446,63 @@ class MemTwoServerSyncTest(unittest.TestCase):
         )
         self.assertEqual(mem._resolved_blocked_map(unaware), {})
 
+    def test_removing_the_source_settles_a_blocked_supersession(self):
+        record_ids = []
+        for word in ("replaced", "replacing"):
+            added = self._mem("a", "add", "durable", "lesson", f"{word} durable lesson body")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        replaced, replacing = record_ids
+        self._sync("a")
+        self._sync("b")
+        self.assertEqual(self._mem("a", "reinforce", replaced).returncode, 0)
+        self.assertEqual(self._mem("b", "supersede", replaced, "--by", replacing).returncode, 0)
+        self._sync("a")
+        # The source is still active against the block's intent: that stays visible.
+        blocked = self._mem("b", "sync", "--json", remote=True)
+        self.assertEqual(blocked.returncode, 1, blocked.stderr + blocked.stdout)
+        self.assertEqual(json.loads(blocked.stdout)["reason"], "blocked-operations")
+        kept = [row for row in self._record_states("b") if row[0] == replacing]
+
+        self.assertEqual(self._mem("b", "delete", replaced).returncode, 0)
+        # The replacing record was never touched again, and nothing is left to do.
+        for name in "ba":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(self._record_states(name), kept)
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_blocked_supersession_needs_a_decision_only_on_its_source(self):
+        protocol = load_module("protocol_v2")
+
+        def operation(parents, kind, *mutations):
+            return SimpleNamespace(parents=tuple(parents), payload={
+                "kind": kind,
+                "mutations": [{"record_id": record, **({"edge": {}} if edge else {})}
+                              for record, edge in mutations]})
+
+        operations = {
+            "base": operation((), "put", ("r", False), ("s", False), ("kept", False)),
+            "by-1": operation(("base",), "supersede", ("r", True), ("kept", False)),
+            "by-2": operation(("base", "by-1"), "supersede", ("s", True), ("kept", False)),
+            "merge": operation(("base",), "merge", ("r", True), ("kept", False)),
+            "expire": operation(("by-1", "by-2", "merge"), "tombstone", ("r", False), ("s", False)),
+            "edit-kept": operation(("by-2",), "put", ("kept", False)),
+        }
+
+        def resolve(blocked, **frontiers):
+            return protocol.resolved_blocked_by(SimpleNamespace(
+                classification=SimpleNamespace(operations=operations),
+                accepted=tuple(operations), blocked=dict.fromkeys(blocked, object()),
+                frontiers={record: (head,) for record, head in frontiers.items()}))
+
+        chain = ("by-1", "by-2")
+        self.assertEqual(resolve(chain, r="expire", s="expire", kept="by-2"),
+                         {"by-1": "expire", "by-2": "expire"})
+        # An undecided source stays blocked, whatever happened to its target.
+        self.assertEqual(resolve(chain, r="by-1", s="by-2", kept="edit-kept"), {})
+        # A merge also rewrites the record it keeps, so that one still counts.
+        self.assertEqual(resolve(("merge",), r="expire", kept="merge"), {})
+
     def test_blocked_resolution_requires_every_final_maximal_head(self):
         mem = load_module("mem")
 
@@ -867,6 +924,41 @@ assert calls[0] >= 2, calls
         for name in "abc":
             self.assertEqual(self._sync(name)["status"], "remote-confirmed")
             self.assertEqual(self._rows(name), [])
+
+    def test_supersede_after_two_peers_deleted_the_record_keeps_exchange_open(self):
+        self.stores["c"] = self.root / "store-c"
+        self.exchanges["c"] = self.root / "exchange-c.git"
+        self.assertEqual(self._mem("c", "index", "--rebuild").returncode, 0)
+        self._activate_fresh("c")
+        record_ids = []
+        for word in ("alpha", "beta"):
+            added = self._mem("a", "add", "durable", "lesson", f"{word} durable lesson kept for a while")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            record_ids.append(self._written_id(added))
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        # Reading the records moves only this server's own access dates.
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        try:
+            connection.execute("UPDATE records SET last_accessed='2098-12-31'")
+            connection.commit()
+        finally:
+            connection.close()
+        for name in "bc":
+            for record_id in record_ids:
+                self.assertEqual(self._mem(name, "delete", record_id).returncode, 0)
+        self.assertEqual(self._sync("b")["status"], "remote-confirmed")
+        for name in "ca":
+            received = json.loads(self._mem(name, "sync", "--json", remote=True).stdout)
+            self.assertEqual(received["reason"], "blocked-operations")
+
+        replaced = self._mem("a", "supersede", record_ids[0], "--by", record_ids[1])
+        self.assertEqual(replaced.returncode, 0, replaced.stderr + replaced.stdout)
+        for name in "abc":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(
+                {row[0]: (row[2], row[4]) for row in self._record_states(name)},
+                {record_ids[0]: ("superseded", record_ids[1]), record_ids[1]: ("active", None)})
 
     def test_access_date_is_inherited_past_tombstones_only_for_live_records(self):
         base = load_module("mem")

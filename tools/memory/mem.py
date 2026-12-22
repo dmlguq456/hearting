@@ -5483,6 +5483,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
                 print(f"[supersede] refused preference origin downgrade: "
                       f"{new_origin or 'none'} cannot replace {old_origin}")
                 return False
+        prior_states = {record: _record_state(con, record) for record in (rid, by_rid)}
         con.execute(
             "UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
             (target, target, today(), rid))
@@ -5491,7 +5492,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         operation = _capture_v2_operation(
             con, "supersede", post_ids=[rid, by_rid],
             edges={rid: {"source": rid, "target": target, "scope": namespace}},
-            reason="supersede",
+            prior_states=prior_states, reason="supersede",
         )
         if before_commit is not None:
             before_commit(con, operation["op_id"])
