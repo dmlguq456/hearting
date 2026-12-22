@@ -76,7 +76,7 @@ def _append_self_instrumentation(
 
 
 DELIVER_LEASE_SECONDS = 120.0
-# The claim owner `dispatch-owner-rewake.py` leaves on a completion it sent; a reclaim clears it.
+# The claim owner `dispatch-owner-rewake.py` puts on a completion before it sends; a reclaim clears it.
 CLAUDE_WAKE_OWNER = "claude-async-rewake:"
 # Claude cancels a prompt hook at 10 s and then nothing reaches the turn or is acked,
 # so the same records come back on every prompt. Records not reached within this
@@ -784,7 +784,7 @@ def sweep_deliver(
     when the transcript already shows it received, but never claimed or carried here.
     The asyncRewake sends it; the turn's Stop and the next prompt carry what it did
     not deliver. ``defer_woken`` (a turn a Claude notification opened) keeps that rule for
-    the completions the asyncRewake already sent; one it never sent is carried here.
+    the completions the rewake hook has claimed, sent or not; one it has not is carried here.
     ``received_out`` collects the records the receipt observer showed
     received, so the caller can count them for the turn's follow-through (PG-44).
 

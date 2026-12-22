@@ -946,8 +946,9 @@ the transcript whether the turn is still running (its last message is a tool cal
 result) and then keeps that same rule, so a completion queued behind a long tool is not carried
 a second time by the prompts taken with it. A turn that a notification opens takes every
 notification that waited with it (two wakes behind a compaction, 2026-12-23), so on a
-notification's prompt the sweep leaves a completion the rewake already sent to that turn too;
-one the rewake never sent, and any completion owed at a typed prompt, it carries as before.
+notification's prompt the sweep leaves a completion the rewake hook has claimed to that turn too,
+whether or not its wake went out (a hook can die in between; the turn's `Stop` then carries it);
+one the hook has not claimed, and any completion owed at a typed prompt, it carries as before.
 The supplement is its `Stop`
 (`peer-message-record.py stop`): it carries every completion the transcript does not show
 received (the rewake was not armed, the queue dropped it, the hook died) and what a prompt
