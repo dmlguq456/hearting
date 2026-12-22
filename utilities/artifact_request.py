@@ -4,7 +4,9 @@ No request IDs or store: producer records retain a checked reference, and each
 logical execution retains the normal cycle controls and manifest history.
 """
 from functools import partial
+import os
 from pathlib import Path
+import stat
 
 import artifact_locator as locator
 import route_identity
@@ -142,6 +144,23 @@ def _execution_place(root, directory):
     """Both reads again: the place a begin's reuse check compares (`locator.iter_cycle_dirs`)."""
     return ("dir", tuple((path.name, inode) for path, inode in _execution_listing(root, directory)[1]
                          if _walked(path)))
+
+
+def has_execution_folder(directory):
+    """False only when `members` has nothing to yield or refuse here: no execution folder.
+
+    Two `lstat`s at most, no open. A link or a file on the way, or a look that
+    fails, answers True so `members` judges the folder as it always does.
+    """
+    container = Path(directory) / EXECUTIONS[0]
+    try:
+        if stat.S_ISDIR(os.lstat(container).st_mode):
+            os.lstat(container / EXECUTIONS[1])
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def members(root, directory, *, strict=True, include_deleted=False, _seen=None):

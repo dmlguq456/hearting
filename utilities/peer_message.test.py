@@ -5352,8 +5352,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "--kind", "codex"])
         self.assertEqual(code, 5, (lines, stderr))
-        self.assertTrue(lines[-1].startswith("started=true pane=w1:p2"), lines[-1])
-        self.assertIn("prompted=false reason=handoff-source-not-holder exit=5", lines[-1])
+        self.assertTrue(lines[-1].startswith("started=false pane=-"), lines[-1])  # no second window
+        self.assertEqual(self.start_calls, [])
+        self.assertIn("prompted=false reason=handoff-source-not-holder", lines[-1])
         self.assertIn("lineage=none", lines[-1])
         self.assertEqual(self._pending_handoffs(), [])
         self.assertEqual(self._pending_count(), 0)

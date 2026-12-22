@@ -83,6 +83,7 @@ class Near:
     workspace: Optional[str] = None
     same_tab: bool = False
     explicit_beside: bool = False
+    same_cell: bool = False
 
 
 @dataclass
@@ -1297,7 +1298,7 @@ def _tab_cell(surface, layout):
     return _empty_shell(surface, layout["panes"])
 
 
-def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside=False):
+def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside=False, same_cell=False):
     """``(action, target, direction)`` or None when the inventory cannot be trusted.
 
     Fill the reference tab, then the newest other tab of its workspace, then add a tab.
@@ -1311,6 +1312,8 @@ def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside
     is, splitting the reference pane itself rather than leak into another tab
     (12-13: a beside start landing in a fresh tab broke the same-place rule
     and cost a manual pane move).
+    ``same_cell`` (a seat handoff) always splits the reference pane, even past a
+    free cell: when that pane closes, the new one is left with exactly its cell.
     """
     if pane is None:
         panes = surface.panes(workspace)
@@ -1323,10 +1326,10 @@ def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside
     layout = surface.layout(pane)
     if layout is None:
         return None
-    found = _tab_cell(surface, layout)
+    found = None if same_cell else _tab_cell(surface, layout)
     if found:
         return found
-    if explicit_beside or (same_tab and len(layout["panes"]) < 4):
+    if same_cell or explicit_beside or (same_tab and len(layout["panes"]) < 4):
         rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == target_pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
@@ -1881,7 +1884,7 @@ def open_pane(argv=None, *, launch=None, title=None, labels=None, group="session
         return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
     with workspace_lock(surface, workspace):
         found = place(surface, near.pane, near.workspace, same_tab=near.same_tab,
-                      explicit_beside=near.explicit_beside)
+                      explicit_beside=near.explicit_beside, same_cell=near.same_cell)
         if found is None:
             return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
         action, target, direction = found

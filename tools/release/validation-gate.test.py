@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -194,6 +195,105 @@ class ReleaseGateTest(unittest.TestCase):
                 result = subprocess.run(["bash", "-e", "-c", script], cwd=directory,
                                         env=dict(env, RELEASE_HEAD=expected))
                 self.assertEqual(result.returncode, 0 if expected == actual else 1)
+
+
+class ProvenTreeAdmissionTest(unittest.TestCase):
+    """A tree a PR run validated in full needs no Checks call, though main's own run has not finished.
+
+    The gate runs as the admission job runs it, from a checkout of its own and with a `gh` that answers from a file.
+    """
+
+    RELEASE = "owner/repo/.github/workflows/release.yml"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "checkout"
+        release = self.root / "tools/release"
+        release.mkdir(parents=True)
+        for name in ("validation-gate.py", "ci_scope.py", "plan.py"):
+            shutil.copy(HERE / name, release / name)
+        self.answers, self.log = Path(temp.name) / "answers.json", Path(temp.name) / "gh.log"
+        gh = Path(temp.name) / "bin/gh"
+        gh.parent.mkdir()
+        gh.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+            import json, os, sys
+            with open(os.environ["GH_LOG"], "a") as log:
+                log.write(sys.argv[2] + "\\n")
+            for part, answer in json.load(open(os.environ["GH_ANSWERS"])).items():
+                if part in sys.argv[2]:
+                    print(json.dumps(answer))
+                    sys.exit(0)
+            sys.exit(1)
+            """))
+        gh.chmod(0o755)
+        self.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                        GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid",
+                        PATH=f"{gh.parent}{os.pathsep}{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1",
+                        GH_ANSWERS=str(self.answers), GH_LOG=str(self.log))
+        for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]):
+            subprocess.run(["git", "-C", str(self.root), *command], env=self.env, check=True)
+        self.head, self.tree = (self.git("rev-parse", rev) for rev in ("HEAD", "HEAD^{tree}"))
+        event = Path(temp.name) / "event.json"
+        event.write_text(json.dumps({"repository": REPO}))
+        self.env.update(GITHUB_EVENT_PATH=str(event), GITHUB_REPOSITORY="owner/repo", GITHUB_REPOSITORY_ID="42",
+                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=self.head, GH_TOKEN="fixture",
+                        GITHUB_REF="refs/heads/main", GITHUB_WORKFLOW_REF=f"{self.RELEASE}@refs/heads/main")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.root), *args], env=self.env, text=True).strip()
+
+    def required(self, *, artifact=None, run=None, env=None, answers=None):
+        """What the admission job prints; every case has main's own Checks still running."""
+        marker = {"name": f"validated-tree-{self.tree}", "expired": False, "workflow_run": {"id": 11}}
+        proof = {"repository": REPO, "head_repository": REPO, "path": ".github/workflows/checks.yml",
+                 "event": "pull_request", "status": "completed", "conclusion": "success"}
+        running = {"name": "Checks", "path": ".github/workflows/checks.yml", "event": "push", "head_branch": "main",
+                   "status": "in_progress", "conclusion": None, "head_sha": self.head,
+                   "head_commit": {"id": self.head}, "repository": REPO, "head_repository": REPO}
+        self.answers.write_text(json.dumps(answers if answers is not None else {
+            "actions/workflows/checks.yml/runs?": {"workflow_runs": [running]},
+            "actions/artifacts?": {"artifacts": [dict(marker, **(artifact or {}))]},
+            "actions/runs/11": dict(proof, **(run or {}))}))
+        self.log.write_text("")
+        result = subprocess.run([sys.executable, str(self.root / "tools/release/validation-gate.py")],
+                                env=dict(self.env, **(env or {})), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(output["head"], self.head)
+        return output["validation_required"]
+
+    def test_a_tree_a_pr_run_proved_is_admitted_before_mains_checks_finish(self):
+        self.assertEqual(self.required(), "false")
+        self.assertEqual([path.split("?")[0] for path in self.log.read_text().splitlines()],
+                         ["repos/owner/repo/actions/workflows/checks.yml/runs", "repos/owner/repo/actions/artifacts",
+                          "repos/owner/repo/actions/runs/11"])
+        self.assertIn(f"name=validated-tree-{self.tree}", self.log.read_text())
+
+    def test_any_doubt_about_the_tree_still_calls_checks(self):
+        self.assertEqual(self.required(), "false")      # the evidence each case below takes one thing from
+        cases = {
+            "another tree": {"artifact": {"name": "validated-tree-" + "0" * 40}},
+            "expired marker": {"artifact": {"expired": True}},
+            "failed PR run": {"run": {"conclusion": "failure"}},
+            "running PR run": {"run": {"status": "in_progress", "conclusion": None}},
+            "fork PR run": {"run": {"head_repository": {"full_name": "fork/repo", "id": 8}}},
+            "push run": {"run": {"event": "push"}},
+            "no marker": {"answers": {"actions/artifacts?": {"artifacts": []}}},
+            "no Actions API": {"answers": {}},
+            "no token": {"env": {"GH_TOKEN": ""}},
+            "another branch's workflow": {"env": {"GITHUB_WORKFLOW_REF": f"{self.RELEASE}@refs/heads/topic"}},
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.required(**case), "true")
+
+    def test_a_tag_never_reuses_a_proven_tree(self):
+        self.assertEqual(self.required(), "false")
+        self.assertEqual(self.required(env={"GITHUB_REF": "refs/tags/v1.2.3",
+                                            "GITHUB_WORKFLOW_REF": f"{self.RELEASE}@refs/tags/v1.2.3"}), "true")
+        self.assertEqual(self.log.read_text(), "")
 
 
 def job_block(workflow: str, name: str) -> str:

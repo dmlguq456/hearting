@@ -6,6 +6,7 @@ import threading
 import time
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import stat
@@ -409,6 +410,33 @@ def _display_command(argv, fd):
         return code, raw.decode("utf-8", errors="replace")
 
 
+def _linked_worktree_count(common):
+    """Linked worktrees registered in `common`, read from its `worktrees/` folder.
+
+    `git worktree list` visits every one of them, which costs thousands of NAS
+    requests in a repository with hundreds. None when only that listing can say:
+    any layout `tools/install/paths.py` cannot name with certainty (bare, separate
+    git dir, `core.worktree`) and anything unreadable. Like the listing, this
+    counts a deleted folder that `git worktree prune` has not dropped yet.
+    """
+    try:
+        spec = importlib.util.spec_from_file_location("display_install_paths", os.path.join(
+            os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "install", "paths.py"))
+        paths = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(paths)
+        if paths._checkout_of_common_dir(common) is None:
+            return None
+    except (ImportError, OSError):
+        return None
+    try:
+        with os.scandir(os.path.join(common, "worktrees")) as entries:
+            return sum(1 for entry in entries if entry.is_dir())
+    except FileNotFoundError:
+        return 0  # nothing was ever linked
+    except OSError:
+        return None
+
+
 def _observe_display_git(cwd, fd):
     fields = dict.fromkeys(_DISPLAY_FIELDS)
     def git(*args):
@@ -444,7 +472,9 @@ def _observe_display_git(cwd, fd):
     if len(lines) != 3 or not all(lines):
         return fields
     root, linked, common = lines
-    common = os.path.abspath(os.path.join(cwd, common))
+    # Unnormalized, so `..` in git's relative answer follows a symlinked cwd.
+    reached = os.path.join(cwd, common)
+    common = os.path.abspath(reached)
     fields.update(repo=1, root=root, gitdir=linked, common=common)
     try:
         with open(os.path.join(linked, "HEAD"), encoding="utf-8") as handle:
@@ -482,11 +512,14 @@ def _observe_display_git(cwd, fd):
                     next(entries, None)  # rename source is not another dirty path
         fields.update(dirty_tracked=tracked, untracked=untracked,
                       dirty_total=tracked + untracked, dirty=int(bool(tracked + untracked)))
-    code, text = git("worktree", "list", "--porcelain")
-    if code == 0:
-        count = sum(line.startswith("worktree ") for line in text.splitlines())
-        if count:
-            fields.update(worktree_count=count, extra_worktrees=count - 1)
+    extra = _linked_worktree_count(reached)
+    if extra is None:
+        code, text = git("worktree", "list", "--porcelain")
+        if code == 0:
+            count = sum(line.startswith("worktree ") for line in text.splitlines())
+            extra = count - 1 if count else None
+    if extra is not None:
+        fields.update(worktree_count=extra + 1, extra_worktrees=extra)
     code, text = git("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
     if code == 0 and text.strip().startswith("origin/"):
         fields["default_branch"] = text.strip()[len("origin/"):]

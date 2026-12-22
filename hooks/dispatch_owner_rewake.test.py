@@ -2670,32 +2670,48 @@ class CarrierOneClaimGateTest(unittest.TestCase):
         self.assertIn("systemMessage", stdout)
         self.assertEqual(calls, {"sleep": 2, "ask": 3})
 
-    def test_an_unapproved_result_lapses_the_arm_at_the_main_deadline_and_a_later_arm_wakes_once(self):
-        # No hook successor and no approval for a long while: the hook waits inside its one main
-        # deadline (no side limit), writes nothing, and lapses its arm with the reason it was
-        # waiting for. A later arm, once the result is approved, makes the one record and wakes once.
+    def test_an_unapproved_result_ends_the_hook_at_the_longest_step_and_its_duty_makes_the_one_record(self):
+        # No approval for a long while: the hook asks, backing off, and writes nothing. Once the
+        # creator has backed off to its longest step the hook ends its arm without a word, long
+        # before its main deadline, and no later call arms a second hook for the attempt. The duty
+        # it retained goes on asking and makes the one record once the result is approved.
         self._open_row()
         self.assertTrue(D.close_attempt_row(self.jobs, "att-owner-1", "completed-marker"))
         root = self.jobs.resolve(strict=False).parent
-        waiting = JOIN.RecordOutcome(None, "admission-pending", True)
         clock = iter(range(0, 100_000_000, 20))
         with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
-             mock.patch.object(rewake, "ensure_completion_record", return_value=waiting) as ask, \
+             mock.patch.dict(rewake.ensure_completion_record.__globals__,
+                             owner_delivery_admission=lambda *_row: "pending"), \
+             mock.patch.object(rewake, "ensure_completion_record", wraps=rewake.ensure_completion_record) as ask, \
              mock.patch.object(rewake.time, "sleep", side_effect=lambda _s: None), \
              mock.patch.object(rewake.time, "monotonic", side_effect=lambda: float(next(clock))), \
              mock.patch.dict(rewake.os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "3600"}):
             code, stdout, stderr = self._run_main()
-        self.assertEqual((code, stdout), (0, ""))
+        self.assertEqual((code, stdout, stderr), (0, "", ""))
         self.assertGreater(ask.call_count, 3)
         self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), [])
         exits = [json.loads(line) for path in self.root.rglob("*.exits.jsonl")
                  for line in path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(exits[-1]["reason"], "record-wait-timeout:admission-pending")
-        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY):
-            code, stdout, stderr = self._run_main()
-        self.assertEqual(code, 2)
-        self.assertIn("systemMessage", stdout)
-        self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
+        self.assertEqual(exits[-1]["reason"], "record-left-to-retained-duty")
+        arm = rewake._read_arm(rewake.arm_path(self.jobs, "att-owner-1"))
+        self.assertEqual((arm["state"], arm["arms"]), ("ended", 1))
+        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
+             mock.patch.object(rewake, "_observe_carrier", side_effect=AssertionError("must not arm again")):
+            self.assertEqual(self._run_main(), (0, "", ""))
+        spec = importlib.util.spec_from_file_location("retained_steward_test", ROOT / "utilities/peer-steward.py")
+        steward = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(steward)
+        import peer_address
+        store = rewake.peer_obligations.ObligationStore(self.root)
+        duty, = store.list(kinds={"registered-batch"})
+        self.assertEqual(duty["state"], "pending")
+        with mock.patch.dict(sys.modules, {"_retained_rewake": rewake}), \
+             mock.patch.object(peer_address, "presence", return_value="present"), \
+             mock.patch.object(steward, "_current_shell_binding", return_value=(None, "attachment-unavailable")):
+            for _pass in range(2):
+                steward._resume_registered_obligation(store.get(duty["id"]), store)
+        record, = (root / "pending-delivery").glob("*/*.json")
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["state"], "pending")
 
     def test_a_record_claimed_elsewhere_is_not_waited_for(self):
         self._open_row()
@@ -3032,15 +3048,17 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.assertEqual(self.launches[0][self.launches[0].index("--automatic-retry-of") + 1],
                          "att-owner-1")
         self.assertEqual(record["proof"]["death_kind"], "runtime")
-        # (iii) the successor's PASS wakes session-2 (exit 2), and the deferred
-        # old-seat record stays deferred, not claimed by this carrier.
+        # (iii) the successor's PASS wakes session-2 (exit 2), and the launch closed the
+        # old seat's failure notice, so nothing is left there to tell.
         self.assertEqual(code, 2, observation)
         self.assertIn("Hearting dispatch", stdout)
         self.assertEqual(holder["launch"].attempt_id, record["replacement_attempt_id"])
         self.assertEqual(holder["claim"].session_id, "session-2")
         finished = json.loads(self.finished[record["replacement_attempt_id"]].read_text())
         self.assertEqual(finished["state"], "sent-ambiguous")
-        self.assertEqual(json.loads(record_path.read_text())["state"], "pending")
+        closed = json.loads(record_path.read_text())
+        self.assertEqual((closed["state"], closed["expiry_reason"], closed["attempts"]),
+                         ("rejected", rewake.pending_delivery.REPLACEMENT_LAUNCHED, 0))
 
     def test_a_deferred_claim_that_did_not_launch_reaches_the_current_seat(self):
         """d2 (gap session): when the bound carrier's launch refuses non-conclusively the
@@ -3079,12 +3097,13 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         self.assertNotIn("was not launched", stdout)
         self.assertIn("whether it launched could not be read", stdout)
 
-    def test_a_deferred_claim_whose_successor_already_launched_keeps_the_silent_exit(self):
+    def test_a_carrier_whose_successor_already_launched_keeps_the_silent_exit(self):
         """Existing behavior kept: once the reserved successor crossed the launch fence,
-        the ordinary follow path owns the continuation, so the deferred record still
-        exits silently instead of announcing a reservation that is already launched."""
+        the ordinary follow path owns the continuation, so a carrier that did not follow
+        it exits silently instead of announcing a reservation that is already launched.
+        The launch closed the notice, so there is nothing to claim either."""
         self._write_runtime_owner(status="open")
-        self._supervisor_death()
+        record_path = self._supervisor_death()
         record = self._record()
         # The exact ordinary launch the bound carrier would perform.
         effective, owns = self.handed_to("session-2")
@@ -3104,7 +3123,9 @@ class RuntimeDeathSuccessorTest(CarrierOneClaimGateTest):
         with mock.patch.object(rewake, "follow_replacement", return_value=None), \
                 mock.patch.object(rewake, "_carrier_one_claim", side_effect=record_claim):
             code, observation, stdout, _stderr, _holder = self._carrier()
-        self.assertTrue(any(isinstance(win, rewake.ClaimDeferred) for win in wins), wins)
+        self.assertEqual(wins, [None])
+        self.assertEqual(json.loads(record_path.read_text())["expiry_reason"],
+                         rewake.pending_delivery.REPLACEMENT_LAUNCHED)
         self.assertEqual((code, stdout, len(self.launches)), (0, "", 1))
         self.assertEqual(observation["reason"], "completion-claim-unavailable")
         self.assertEqual(record["replacement_attempt_id"], launched["attempt_id"])
@@ -4025,6 +4046,16 @@ class GateCarrierTest(unittest.TestCase):
         with mock.patch.object(rewake, "current_attempt_row") as row:
             rewake._open_gate_pending(launch)
             row.assert_not_called()
+
+    def test_a_gate_claimed_before_a_reboot_is_due_at_once(self):
+        delivery_id = self._gate_record()
+        launch = self._launch()
+        with mock.patch.object(rewake.pending_delivery.time, "monotonic_ns",
+                               return_value=time.monotonic_ns() + 80 * 3600 * 10**9):
+            rewake.pending_delivery.claim(self.state, "session-gate", delivery_id,
+                                          claim_owner="session-sweep:x:1:1", lease_seconds=120.0)
+        self.assertTrue(rewake._open_gate_pending(launch))
+        self.assertEqual(rewake._gate_due_attempt([launch], {}), launch.attempt_id)
 
     def test_repeated_claim_failure_still_wakes_once_when_delivery_recovers(self):
         delivery_id = self._gate_record()
@@ -5978,6 +6009,10 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
                 if mode == 'current':
                     self.assertEqual(len(sent), 1)
                     self.assertTrue(all((d in sent[0]['message'] for d in ids)))
+                elif mode == 'already-away':
+                    # A sibling handed on before the batch was read is not in it: only the rest is sent.
+                    self.assertEqual([[d in item['message'] for d in ids] for item in sent], [[True, False]])
+                    self.assertEqual(pending.read(root, sid, ids[1])['state'], 'pending')
                 else:
                     self.assertEqual(sent, [], 'an expanded sibling batch must not send any member whose current recipient differs')
                     for index, did in enumerate(ids):
@@ -5991,7 +6026,7 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
     def test_current_batch_positive(self):
         self.case('current')
 
-    def test_already_reassigned_sibling_must_withhold_whole_batch(self):
+    def test_an_already_reassigned_sibling_is_left_out_and_the_rest_is_sent(self):
         self.case('already-away')
 
     def test_later_member_check_cannot_leave_first_member_authority_stale(self):
@@ -6090,6 +6125,19 @@ class ReopenedConversationWakeTest(CarrierOneClaimGateTest):
         self.assertEqual(rewake._read_arm(claim.path)["state"], "waiting")
         other = rewake._read_arm(rewake.arm_path(self.jobs, "att-owner-1"))
         self.assertEqual((other["state"], other["arms"]), ("lapsed", 2))
+
+    def test_a_replaced_owners_wait_goes_on_to_its_successor(self):
+        # The launch closes the source's failure notice; the wait that held the source still
+        # follows the replacement. Any other closed record ended with another carrier.
+        launch = rewake.Launch("att-owner-1", self.jobs, "session-1")
+        owing = {"delivery_id": "delivery-" + "a" * 32, "parent_sid": "session-1"}
+        for reason, expected in ((rewake.pending_delivery.REPLACEMENT_LAUNCHED, "due"),
+                                 ("replacement-consumed", "ended"), (None, "ended")):
+            with self.subTest(reason=reason), \
+                 mock.patch.object(rewake, "_delivery_owing_row", return_value=owing), \
+                 mock.patch.object(rewake.pending_delivery, "read",
+                                   return_value={"state": "rejected", "expiry_reason": reason}):
+                self.assertEqual(rewake._completion_due(launch), expected)
 
     def test_an_owner_gate_waiting_for_a_carrier_is_due(self):
         launches = [rewake.Launch("att-owner-1", self.jobs, "session-1"),

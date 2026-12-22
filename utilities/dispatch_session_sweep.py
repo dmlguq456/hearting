@@ -214,14 +214,19 @@ class AddressedRecords(list):
     ``complete=False`` means the pass time budget ran out. Delivery keeps what
     it reached and leaves the rest pending; nothing publishes a partial scan as
     a current inbox.
+
+    ``settle_only`` are the open records of the same scopes this session does not
+    hold now: it neither takes nor sends them, but a receipt in its own native
+    record still settles one it received before its route was handed on.
     """
 
-    __slots__ = ("complete", "stale_inbox")
+    __slots__ = ("complete", "stale_inbox", "settle_only")
 
     def __init__(self, items=(), *, complete: bool = True, stale_inbox: bool = False):
         super().__init__(items)
         self.complete = complete
         self.stale_inbox = stale_inbox
+        self.settle_only = list(getattr(items, "settle_only", ()))
 
 
 def _inbox_root(root: Path) -> Path:
@@ -307,7 +312,7 @@ def _read_addressed(
     """
     from dispatch_seat_handover import record_for_session
 
-    addressed: list[dict] = []
+    addressed = AddressedRecords()
     open_entries: list[tuple[str, str, int]] = []
     seen: set[tuple[str, str]] = set()
     count = 0
@@ -337,13 +342,12 @@ def _read_addressed(
             if mtime_ns is not None:
                 open_entries.append((storage_key, delivery_id, mtime_ns))
             try:
-                if not record_for_session(record, None, session=session_id, harness=harness,
-                                          storage_key=storage_key, jobs=record_jobs(root, record),
-                                          read_context=read_context):
-                    continue
+                holds = record_for_session(record, None, session=session_id, harness=harness,
+                                           storage_key=storage_key, jobs=record_jobs(root, record),
+                                           read_context=read_context)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-                continue
-            addressed.append({**record, STORAGE_KEY: storage_key})
+                holds = False
+            (addressed if holds else addressed.settle_only).append({**record, STORAGE_KEY: storage_key})
     return addressed, open_entries, count, complete
 
 
@@ -800,6 +804,7 @@ def sweep_deliver(
     addressed, entry_count = addressed_records(
         root, recipient_kind, session_id, read_context=discovery_context,
         deadline_ns=deadline_ns)
+    settle_only = addressed.settle_only
     addressed = [{**record, NOTICE_CONTEXT_KEY: notice_context} for record in addressed]
     from dispatch_recipient_receipt import settle_native_receipt
     harness = ("claude" if recipient_kind.startswith("claude") else
@@ -865,6 +870,21 @@ def sweep_deliver(
             pending_delivery.submission_fence_identity(record, session_id))
         return fence is None or fence.get("state") == "not-accepted"
 
+    def taken_by_registered_parent(record, storage_key):
+        """A Claude completion an earlier holder's carrier sent: its receipt may be in the registered parent's
+        transcript before that session's next pass. The runner asks the same before it sends one again."""
+        if (harness != "claude" or storage_key == session_id or not record.get("attempts")
+                or not is_completion_record(record)):
+            return False
+        try:
+            from dispatch_completion_join import current_attempt_row
+            from peer_steward_native import _settle_claude_native_dispatch_receipt
+            row = current_attempt_row(record_jobs(root, record), record["attempt_ids"][0])
+            return row is not None and _settle_claude_native_dispatch_receipt(
+                root, storage_key, row, session_id, record)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError):
+            return False
+
     def release_group(records, storage_key, claim_owner, identities):
         for member in records:
             member_id = member["delivery_id"]
@@ -880,6 +900,8 @@ def sweep_deliver(
             except (OSError, pending_delivery.PendingDeliveryError):
                 pass
 
+    for record in settle_only:
+        settle_observed(record)
     # The session's own records, then the records of a cleared predecessor at the same pane
     # that the seat handover bound to it. Those stay stored (and acked) under the registered
     # parent; only the receiving session differs.
@@ -919,6 +941,8 @@ def sweep_deliver(
             except pending_delivery.PendingDeliveryError:
                 continue
         elif state != "pending":
+            continue
+        if taken_by_registered_parent(current, storage_key):
             continue
         claim_owner = (
             f"session-sweep:{recipient_kind}:{os.getpid()}:{time.monotonic_ns()}"
@@ -1027,12 +1051,11 @@ def sweep_deliver(
                     member_id = member["delivery_id"]
                     try:
                         final = pending_delivery.read(root, storage_key, member_id)
-                        deadline = final.get("claim_deadline_ns") if final is not None else None
                         if (final is None or pending_delivery.received_ack_identity(
                                 final, storage_key, member_id) != group_identities[member_id]
                                 or final.get("state") != "claimed"
                                 or final.get("claim_owner") != claim_owner
-                                or type(deadline) is not int or deadline <= time.monotonic_ns()
+                                or not pending_delivery.claim_is_live(final)
                                 or not unsubmitted(final, storage_key)):
                             group_ok = False
                             break
@@ -2294,7 +2317,7 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
     for root in roots:
         records, _count = addressed_records(root, recipient_kind, session_id,
                                             read_context=read_context, deadline_ns=deadline_ns)
-        for record in records:
+        for record in (*records, *records.settle_only):
             delivery_id = record.get("delivery_id")
             if delivery_id in candidate_ids:
                 by_id.setdefault(delivery_id, []).append((root, record))
@@ -2310,10 +2333,10 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
                 try:
                     record = pending_delivery.read(root, storage, delivery_id)
                     if (record is None or record.get("state") != "acked"
-                            or (record.get("recipient_kind") != recipient_kind and storage == session_id)
-                            or not record_for_session(record, allowed, session=session_id,
-                                                      harness=harness,
-                                                      storage_key=storage, jobs=record_jobs(root, record), read_context=read_context)):
+                            or (record.get("recipient_kind") != recipient_kind if storage == session_id else
+                                not record_for_session(record, allowed, session=session_id, harness=harness,
+                                                       storage_key=storage, jobs=record_jobs(root, record),
+                                                       read_context=read_context))):
                         continue
                     by_id.setdefault(delivery_id, []).append(
                         (root, {**record, STORAGE_KEY: storage}))
@@ -2425,10 +2448,12 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
                     storage = seed.get(STORAGE_KEY) or session_id
                     by_storage.setdefault(storage, []).append(seed)
                 for storage, seeds in by_storage.items():
-                    codex_queue_delivery.retire_acked_completion(
-                        root, endpoint, session_id, seeds, storage,
-                        timeout=1.0, deadline=deadline, session=session,
-                    )
+                    # Its unread queue copy may still be in the thread that handed the work on.
+                    for thread in dict.fromkeys((session_id, storage)):
+                        codex_queue_delivery.retire_acked_completion(
+                            root, endpoint, thread, seeds, storage,
+                            timeout=1.0, deadline=deadline, session=session,
+                        )
         except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
             pass
     return acked
@@ -2571,8 +2596,7 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     if (not isinstance(record, dict) or record.get("state") not in pending_delivery.OPEN_STATES
                             or record.get("recipient_kind") != "claude-parent-runtime"):
                         continue
-                    if (record.get("state") == "claimed"
-                            and int(record.get("claim_deadline_ns") or 0) > time.monotonic_ns()):
+                    if record.get("state") == "claimed" and pending_delivery.claim_is_live(record):
                         continue  # a carrier holds it right now; its own send settles it
                     attempts = record.get("attempt_ids") or []
                     jobs = record_jobs(Path(root), record)
@@ -2968,15 +2992,12 @@ def main(argv: list[str] | None = None) -> int:
                     settled_count += int(outcome["settled"])
                 elif isinstance(requested, list):
                     fresh = pending_delivery.read(root, storage, delivery_id)
-                    claim_deadline_ns = (fresh.get("claim_deadline_ns")
-                                         if fresh is not None else None)
                     if (fresh is None
                             or pending_delivery.received_ack_identity(
                                 fresh, storage, delivery_id) != original_identity
                             or fresh.get("state") != "claimed"
                             or fresh.get("claim_owner") != original_owner
-                            or type(claim_deadline_ns) is not int
-                            or claim_deadline_ns <= time.monotonic_ns()):
+                            or not pending_delivery.claim_is_live(fresh)):
                         unknown_ids.add(delivery_id)
                         continue
                     try:

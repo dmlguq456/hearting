@@ -7426,9 +7426,13 @@ def _print_result(result: dict, as_json: bool, *, install_notice: bool = False) 
         print("activated: " + ", ".join(result["runtimes"]))
     for runtime, reason in result.get("skipped", {}).items():
         print(f"skipped: {runtime} ({reason})")
+    panel = []  # an off panel is the last thing this output says
     for line in result.get("report_lines", []):
         if isinstance(line, str):
-            print(line)
+            if "session shell: " in line:
+                panel.append(line)
+            else:
+                print(line)
     scheduler = result.get("auto_update")
     if scheduler:
         print(f"auto-update: {scheduler['status']} ({scheduler['kind']})")
@@ -7436,6 +7440,8 @@ def _print_result(result: dict, as_json: bool, *, install_notice: bool = False) 
         print(f"PATH: ensure {result['path_hint']} is on PATH")
     if install_notice and "claude" in (result.get("runtimes") or ()):
         print(PERMISSION_NOTICE)
+    for line in panel:
+        print(line)
 
 
 def build_parser() -> argparse.ArgumentParser:

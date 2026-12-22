@@ -4915,6 +4915,26 @@ def accept_reply_card(harness: str, sid: str, cwd: str, reply: str, *,
     return "reply-card=accepted " + line
 
 
+def _handoff_own_seat(args) -> int:
+    """``인계`` with no receiver: card, a successor in this window's own cell, and this window's
+    close once that successor accepts. A failed start leaves this session as it was."""
+    if args.text is None and not args.file and not sys.stdin.isatty():
+        args.text = sys.stdin.read()
+    caller, cwd = _hand_caller(args)
+    if args.file or sanitize_body(args.text or ""):
+        caller, line, cwd = _write_caller_card(args)
+        print(line)
+    if caller is None:
+        print("prompted=false reason=no-seat")
+        return 1
+    import session_tidy_runner as runner
+    line, code = runner.own_seat_handoff(caller, kind=args.kind, name=args.name)
+    if code == 0:
+        print(_enqueue_caller(caller, cwd, no_clear=True, no_continue=True)[0])
+    print(line)
+    return code
+
+
 def cmd_handoff(args) -> int:
     if is_worker():
         print("prompted=false reason=worker")
@@ -4936,10 +4956,10 @@ def cmd_handoff(args) -> int:
             source, kind=args.kind, target=args.target, name=args.name)
         print(line)
         return code
-    if args.kind is not None:
-        raise StateError("handoff-kind-requires-source")
     if args.target is None:
-        raise StateError("handoff-target-required")
+        return _handoff_own_seat(args)
+    if args.kind is not None:
+        raise StateError("handoff-kind-with-target")
     caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
     if caller is None:
         print("prompted=false reason=no-seat")
@@ -5153,17 +5173,21 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("--session-id")
     cancel.add_argument("--cwd")
     cancel.set_defaults(func=cmd_cancel)
-    handoff = sub.add_parser("handoff", help="deliver this seat's card to a peer session")
+    handoff = sub.add_parser("handoff", help="hand this seat to a new session in its own cell and close "
+                                             "this one after it accepts; with a target, deliver the card there")
     handoff.add_argument("target", nargs="?")
     handoff.add_argument("transfer_ref", nargs="?")
     handoff.add_argument("--from", dest="source", metavar="SESSION",
                          help="observed live session to transfer from (supervisor form)")
     handoff.add_argument("--kind", choices=HARNESSES,
-                         help="start a successor of this harness beside --from")
-    handoff.add_argument("--name", help="successor name for --kind (default <kind>-<sid8>)")
+                         help="harness of the new session (default: this session's own; needed with --from)")
+    handoff.add_argument("--name", help="name of the new session (default: the closed window's)")
     handoff.add_argument("--harness", choices=HARNESSES)
     handoff.add_argument("--session-id")
     handoff.add_argument("--cwd")
+    handoff.add_argument("--file")
+    handoff.add_argument("--text")
+    handoff.add_argument("--edit", action="store_true", help="as tidy --edit (card on stdin, --file or --text)")
     handoff.set_defaults(func=cmd_handoff)
     status = sub.add_parser("status", help="show state location and what is waiting")
     status.add_argument("--json", action="store_true")

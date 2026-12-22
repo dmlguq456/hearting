@@ -133,19 +133,7 @@ def _update_duty(args, duty_id, **changes):
 
 
 def _parent_proc_state(pid):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-    except FileNotFoundError:
-        return "gone", None
-    except (OSError, TypeError, ValueError):
-        return "unknown", None
-    try:
-        fields = raw[raw.rfind(")") + 2:].split()
-        if fields[0] in {"Z", "X"}:
-            return "gone", None
-        return "live", fields[19]
-    except (IndexError, ValueError):
-        return "unknown", None
+    return batch_obligations._proc_lifetime(pid)
 
 
 def capture_parent_lifetime(args):
@@ -471,8 +459,8 @@ class NoticeWatcher:
             # live lease. Sent-ambiguous is made eligible for the existing
             # gateway lookup/no-resend path, not for a blind second send.
             if record.get("state") in {"claimed", "sent-ambiguous"}:
-                deadline = record.get("claim_deadline_ns")
-                if type(deadline) is not int or time.monotonic_ns() < deadline:
+                if (type(record.get("claim_deadline_ns")) is not int
+                        or pending_delivery.claim_is_live(record)):
                     raise pending_delivery.PendingDeliveryError(
                         "pending-delivery-claim-refused", "lease-not-expired"
                     )
@@ -1492,15 +1480,22 @@ def _native_queue_delivery_once(
         body = bodies[0]
         turn_thread = target
         send_observed = False
-        consumed = None
+        consumed = moved = None
         if target != args.thread_id:
             consumed, body = consumed_by(args.thread_id, bodies)
+            if consumed is None:
+                # Accepted there but not read yet: it leaves that queue before it enters the new one.
+                moved = codex_queue_delivery.take_back(
+                    path, args.thread_id, unit_client_id, timeout=5.0, **transport)
         if consumed is not None:
-            # The item already reached the cleared window's thread before the handover.
+            # The item already reached the earlier holder's thread before the handover.
             result = {"status": "consumed", "turn_id": consumed.get("id"),
                       "turn_status": consumed.get("status")}
             turn_thread = args.thread_id
-        elif allow_enqueue:
+        elif moved is False:
+            # That thread took it at this very moment; the next pass finds it read there.
+            result, body = {"status": "queued"}, bodies[0]
+        elif allow_enqueue or moved:
             result, body = send_unit(unit_records, bodies)
             send_observed = (result.get("status") == "queued"
                              and not result.get("already_pending"))
@@ -1523,7 +1518,9 @@ def _native_queue_delivery_once(
             turn_id = result.get("turn_id")
             turn_status = result.get("turn_status")
             retained = bool(isinstance(turn_id, str) and turn_id and isinstance(turn_status, str))
-            if retained:
+            # The follow-through of a receiving turn is kept for the current recipient only; what an
+            # earlier holder read before it handed the work on is settled as read.
+            if retained and turn_thread == target:
                 from peer_obligations import retain_registered_completion
                 receiving_turn = {"thread_id": turn_thread, "turn_id": turn_id,
                                   "status": turn_status}

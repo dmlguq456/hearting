@@ -649,18 +649,21 @@ def _current_identity(sess, home, record, pane_claim=None):
         claims["tap:" + sid] = sid
     if sess.session_id:
         claims["session"] = sess.session_id
+    native_current = bool(record_sid and sess.proc_start and claimed_start is not None
+                          and procscan.same_start(str(claimed_start), str(sess.proc_start))
+                          and str((record or {}).get("pid")) == str(sess.pid))
     pane_sid, pane = None, None
     if (pane_claim and pane_claim.get("proc_start") == sess.proc_start
             and procscan.read_proc_start(sess.pid) == sess.proc_start):
-        if pane_claim.get("verdict") == "unobserved":
+        # A pane that could not be read now stays unknown. A Herdr version that has no such
+        # read never tells more, so there, as under tmux, Claude's own complete record decides.
+        if (pane_claim.get("verdict") == "unobserved"
+                and not (pane_claim.get("unsupported") and native_current)):
             return None, {"verdict": "unobserved", "claims": claims, "session_id": None,
                           "pid": sess.pid, "proc_start": sess.proc_start, "pane": None}
         pane_sid, pane = pane_claim.get("session_id"), pane_claim.get("pane")
         if pane_sid:
             claims["pane"] = pane_sid
-    native_current = bool(record_sid and sess.proc_start and claimed_start is not None
-                          and procscan.same_start(str(claimed_start), str(sess.proc_start))
-                          and str((record or {}).get("pid")) == str(sess.pid))
     cwd = (record or {}).get("cwd") if native_current else None
     cwd = cwd or sess.cwd
     successors = (_continued_sessions(home, cwd, claims.values())
@@ -725,7 +728,8 @@ def session_id_of_process(pid, home=None):
     bindings = {}
     observation = herdr.pane_evidence(selected, bindings=bindings) if panes is not None else None
     claims = pane_process_claims([sess], selected if panes is not None else None, bindings,
-                                 complete=observation is not None and getattr(observation, "complete", True))
+                                 complete=observation is not None and getattr(observation, "complete", True),
+                                 unsupported=herdr.observation_unsupported() if panes is None else None)
     return _current_identity(sess, home, record, claims.get(pid))[0]
 
 

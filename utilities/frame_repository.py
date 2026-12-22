@@ -8,6 +8,7 @@ import functools
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 _CURRENT = contextvars.ContextVar("approved_repository", default=None)
@@ -340,17 +341,26 @@ def current():
     return _CURRENT.get()
 
 
+def _descriptor_alias(fd, pid="self"):
+    """A path that reaches the open directory itself, whatever its name points at now.
+
+    None on macOS, which has no such path: work there starts from the real path, and the binding
+    checks that it still names the open directory (`verify`, `matches_open_directory`).
+    """
+    return None if sys.platform == "darwin" else f"/proc/{pid}/fd/{fd}"
+
+
 def execution_path(path):
     """An IO alias to the live directory; canonical labels stay in saved records."""
     binding = current()
-    if binding is None or "leaf" not in binding.fds:
+    if binding is None or "leaf" not in binding.fds or _descriptor_alias(binding.fds["leaf"]) is None:
         return str(path)
     try:
         relative = Path(os.path.abspath(path)).relative_to(binding.path)
     except ValueError:
         return str(path)
     # Other synchronous helpers can use this alias without inheriting our fd.
-    return str(Path(f"/proc/{os.getpid()}/fd/{binding.fds['leaf']}") / relative)
+    return str(Path(_descriptor_alias(binding.fds["leaf"], os.getpid())) / relative)
 
 
 def native_worktree(path):
@@ -373,7 +383,7 @@ def child_argv(argv):
     if binding and "leaf" in binding.fds and "--worktree" in values:
         index = values.index("--worktree") + 1
         if values[index] == str(binding.path):
-            values[index] = f"/proc/self/fd/{binding.fds['leaf']}"
+            values[index] = _descriptor_alias(binding.fds["leaf"]) or values[index]
     return values
 
 
@@ -413,7 +423,7 @@ def child_options(*, env=None, cwd=None, pass_fds=()):
         "fds": {"leaf": binding.fds["leaf"]}, "route_file": route_file}, separators=(",", ":"))
     options["env"] = child_env
     options["pass_fds"] = tuple(dict.fromkeys((*pass_fds, binding.fds["leaf"])))
-    options["cwd"] = (f"/proc/self/fd/{binding.fds['leaf']}" if cwd is None
+    options["cwd"] = ((_descriptor_alias(binding.fds["leaf"]) or str(binding.path)) if cwd is None
                       or execution_path(cwd) != str(cwd) else cwd)
     return options
 

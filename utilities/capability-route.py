@@ -1979,6 +1979,17 @@ def _route_autoclose(artifact_root, trigger, route=None):
         print(f"route_autoclose error={type(exc).__name__}",file=sys.stderr)
 
 
+def _held_elsewhere(route_id, jobs):
+    """Whether another session holds this handed-on route; the caller's answer is then printed."""
+    from work_start import handed_route_refusal
+    refusal=handed_route_refusal(route_id,jobs)
+    if refusal:
+        print(json.dumps(refusal))
+        from start_receipt import print_next_line
+        print_next_line(refusal)
+    return bool(refusal)
+
+
 @compose_command_snapshot
 def main():
     from dispatch_parent_completion import default_parent_harness
@@ -2505,6 +2516,8 @@ def main():
             given=found
         frame_path = resolve_route_argument(given, jobs)
         frame_raw = json.loads(frame_path.read_text()) if Path(frame_path).is_file() else None
+        if a.message_file and isinstance(frame_raw,dict) and _held_elsewhere(frame_raw.get("route_id"),jobs):
+            return 69
         if isinstance(frame_raw,dict) and frame_raw.get("capability")=="unit":
             # A unit route has no owner to answer: the text is the route's next turn (work_start.correct_unit_route).
             from work_start import correct_unit_route
@@ -2869,10 +2882,13 @@ def main():
     else:
         if a.command=="close":
             a.route=_close_route_argument(a)
+            import route_parent_close
+            # Before anything of it is stopped or written.
+            if _held_elsewhere(json.loads(Path(a.route).read_text()).get("route_id"),route_parent_close.jobs_path()):
+                return 69
             if getattr(a,"named_attempt",None):
                 # An attempt that is not its route's owner (a stage worker, one frame leg) is
                 # stopped alone; its route, owner and every other attempt keep running.
-                import route_parent_close
                 stopped=route_parent_close.stop_attempt(a.named_attempt)
                 if stopped is not None:
                     print(json.dumps(route_parent_close.explain_stop(stopped,UI_TEXT.translator()),sort_keys=True))

@@ -728,7 +728,9 @@ class OwnerPinChangeTest(unittest.TestCase):
         return {"HOME": str(base / "home"), "XDG_STATE_HOME": str(base / "xdg"),
                 "HARNESS_STATE_ROOT": str(base / "state"), "AGENT_PEER_LEDGER_ROOT": str(base / "peer"),
                 "AGENT_DISPATCH_JOBS": str(base / "state" / "jobs.log"), "HERDR_PANE_ID": "wB:p99",
-                "PATH": os.environ.get("PATH", "")}
+                "PATH": os.environ.get("PATH", ""),
+                # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+                "PYTHONPYCACHEPREFIX": sys.pycache_prefix or ""}
 
     def start_pin(self, values, *, caller=("codex", "codex-sid"), owner_parent="codex-sid", probed=None):
         router = _load("route_authority_capability_route", "utilities/capability-route.py")

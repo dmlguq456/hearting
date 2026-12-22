@@ -721,7 +721,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                  mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=batch_for), \
                  mock.patch("dispatch_notice_state.keep_claim", return_value=True), \
                  mock.patch("dispatch_supervision.continue_for_parent", return_value=None), \
-                 mock.patch.object(SWEEP, "addressed_records", return_value=([addressed], 24)), \
+                 mock.patch.object(SWEEP, "addressed_records", return_value=(SWEEP.AddressedRecords([addressed]), 24)), \
                  mock.patch.object(SWEEP, "_append_self_instrumentation"), \
                  mock.patch.object(SWEEP, "time", SimpleNamespace(
                      monotonic_ns=lambda: next(clock, clock_values[-1]))):
@@ -1276,6 +1276,23 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         )
         self.assertEqual(len(late), 1)
         self.assertEqual(late[0]["attempts"], 2)
+
+    def test_deliver_takes_over_a_claim_made_before_a_reboot_at_once(self):
+        # A carrier claims 30 s at 80 h of uptime and the host reboots. The next boot
+        # reads that deadline as 80 h away; the first sweep must not wait for it.
+        for kind, session in (("claude-parent-runtime", "sess-claude"), ("opencode-turn", "sess-opencode")):
+            for state in ("claimed", "sent-ambiguous"):
+                delivery_id = "delivery-" + ("a" if state == "claimed" else "b") * 32
+                with self.subTest(kind=kind, state=state):
+                    self._seed(session, recipient_kind=kind, delivery_id=delivery_id)
+                    with mock.patch.object(PD.time, "monotonic_ns",
+                                           return_value=time.monotonic_ns() + 80 * 3600 * 10**9):
+                        PD.claim(self.root, session, delivery_id, claim_owner="rewake:1", lease_seconds=30)
+                    if state == "sent-ambiguous":
+                        PD.mark_sent_ambiguous(self.root, session, delivery_id, claim_owner="rewake:1")
+                    delivered, _ = SWEEP.sweep_deliver(self.root, kind, session)
+                    self.assertEqual([row["delivery_id"] for row in delivered], [delivery_id])
+                    self.assertEqual(SWEEP.ack_delivered(self.root, session, delivered, acked_by="fixture"), 1)
 
     def test_deliver_ignores_foreign_session_and_foreign_recipient_kind(self):
         self._seed()
@@ -4741,6 +4758,7 @@ console.log(JSON.stringify({prompts, logs}));
                     record.pop("claim_deadline_ns", None)
                 else:
                     record["claim_deadline_ns"] = deadline
+                record["claimed_at_ns"] = now_ns - 2  # on the clock `settle_at` reads
                 path.write_text(json.dumps(record), encoding="utf-8")
                 result = self.settle_at(handed, now_ns)
                 if valid:
