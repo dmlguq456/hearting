@@ -14,8 +14,9 @@ Two stores with distinct roles:
 Restore never writes into a live Herdr state. It stages a fresh, previously absent
 root that holds an isolated Herdr config directory (default session), the staged
 payloads and an `attach.sh`. Native auto-resume stays off unless the operator
-asserts the source is fenced. Nothing here replays a command, copies credentials or
-transfers workflow state (route registries, attempts, resource jobs).
+asserts the source is fenced. A generation also holds the dispatch state (the attempt
+registry and the records a route is continued from); restore unpacks it below the new root,
+never over a live state root. Nothing here replays a command or copies credentials.
 
 Backup paths (`backup_path`: restricted store, record source) and runtime paths
 (`runtime_path`: Herdr state, native homes, cwd) are always reported separately.
@@ -27,7 +28,10 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import gzip
 import hashlib
+import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -38,9 +42,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
-BUNDLE_SCHEMA = "hearting.herdr-recovery-bundle/v1"
+BUNDLE_SCHEMA = "hearting.herdr-recovery-bundle/v2"
+BUNDLE_SCHEMA_V1 = "hearting.herdr-recovery-bundle/v1"      # read only: no dispatch state in it
 RECORD_SCHEMA = "hearting.herdr-recovery-record/v1"
 RECORD_TYPE = "herdr-recovery-record"
 STATE_VERSIONS = (3,)           # Herdr 0.6.6 `session.json` schema, proven by a real capture
@@ -57,6 +63,7 @@ DEFAULT_TRANSCRIPT_INTERVAL_MINUTES = 30  # full restricted generation (native c
 FETCH_TIMEOUT_SECONDS = 90
 CADENCE_FILE = "cadence.json"
 SOCKET_PATH_LIMIT = 100
+STATE_PACK_LIMIT = 32                     # more packs than this are merged into one (the largest stays)
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -742,6 +749,195 @@ def capture_payload(entry: dict, index: int, stage: Path, env) -> dict:
     return {"member": member, "relpath": candidates[0].relative_to(root).as_posix(), **info}
 
 
+# ---------------------------------------------------------------- dispatch state
+
+# What a route is continued from, below the per-user Hearting state root.
+STATE_TREES = ("dispatch", "human-waits")
+STATE_JOBS = "dispatch/jobs.log"
+# Never taken: worker homes and runtimes (they hold logins, and an owner that ended with its host is replaced by a
+# new conversation), and worker logs (a missing log reads as "no result", which is what a stopped host leaves).
+STATE_SKIP = frozenset(f"dispatch/{name}" for name in (
+    "homes", "logs", "opencode-runtime", "project-runtimes", "reusable-runtimes"))
+LOGIN_RE = re.compile(r"^(auth|\.?credentials?|\.netrc)(\.[A-Za-z0-9]+)?$|\.(pem|key)$", re.I)
+STATE_MEMBER_RE = r"state/(jobs\.log\.gz|index\.json\.gz|pack-\d{6}\.tar\.gz)"
+
+
+def _utility(name: str):
+    """A shared module of this same release (`utilities/`), imported on use."""
+    folder = str(Path(__file__).resolve().parents[2] / "utilities")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    return importlib.import_module(name)
+
+
+def state_root(env) -> Path:
+    """The per-user Hearting state root of ``env``, by the dispatch contract's own rule."""
+    try:
+        return _utility("dispatch_contract_roots").state_root(env)
+    except ValueError as exc:
+        raise RecoveryError("state-root-unresolved", str(exc)[:120]) from exc
+
+
+def _registry_marker(env) -> list:
+    """Size and mtime of the attempt registry: every launch, result and claim moves it."""
+    try:
+        st = os.stat(state_root(env) / STATE_JOBS)
+        return [st.st_size, st.st_mtime_ns]
+    except Exception:  # noqa: BLE001 -- no registry on this host is an ordinary answer
+        return []
+
+
+def _state_files(root: Path):
+    """``(relative path, stat)`` of every state file taken. Links, sockets, locks and logins are not."""
+    stack = [tree for tree in STATE_TREES if (root / tree).is_dir()]
+    while stack:
+        folder = stack.pop()
+        try:
+            entries = list(os.scandir(root / folder))
+        except FileNotFoundError:
+            continue                      # removed while walking
+        for entry in entries:
+            rel = f"{folder}/{entry.name}"
+            if rel in STATE_SKIP or rel == STATE_JOBS or entry.name.endswith(".lock") or LOGIN_RE.search(entry.name):
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(rel)
+                elif entry.is_file(follow_symlinks=False):
+                    yield rel, entry.stat(follow_symlinks=False)
+
+
+def _state_index(folder: Path) -> dict:
+    with gzip.open(folder / "state" / "index.json.gz", "rt", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _held_packs(previous, ns: Path) -> tuple[dict, dict]:
+    """``(index, packs)`` of the previous generation that this one can build on; empty when it holds none.
+
+    A pack is dropped, and what is still current in it packed again, once less than half of it is current."""
+    if not previous or previous[1]["schema"] != BUNDLE_SCHEMA or previous[1]["workflow_state"]["status"] != "captured":
+        return {}, {}
+    folder = ns / previous[0]
+    try:
+        index = _state_index(folder)
+        known = {m["path"]: m for m in previous[1]["members"]}
+        live: dict[str, int] = {}
+        for size, _mtime, _mode, pack in index["files"].values():
+            live[pack] = live.get(pack, 0) + size
+        packs = {name: known[f"state/{name}"] for name, raw in index["packs"].items() if live.get(name, 0) * 2 >= raw}
+        if len(packs) > STATE_PACK_LIMIT:
+            largest = max(packs, key=lambda name: index["packs"][name])
+            packs = {largest: packs[largest]}
+        packs = {name: item for name, item in packs.items() if _file_sha(folder / item["path"]) == item["sha256"]}
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, RecoveryError):
+        return {}, {}                     # unreadable there: this generation packs everything itself
+    return index, packs
+
+
+def _capture_state(stage: Path, ns: Path, previous, env) -> tuple[dict, list[dict]]:
+    """Save the dispatch state into ``stage/state``; returns ``(workflow_state, members)``.
+
+    Files that did not change since the previous generation stay in its packs, which are hard-linked; only new and
+    changed files are read and written into one new pack. The registry is opened first: a row is written after the
+    records it names, so every row saved here finds its records."""
+    root = state_root(env)
+    try:
+        jobs_fd, jobs_st = _open_regular(root / STATE_JOBS)
+    except RecoveryError:
+        return {"status": "not-captured", "reason": "no-registry"}, []
+    folder = stage / "state"
+    os.mkdir(folder, 0o700)
+    with os.fdopen(jobs_fd, "rb") as source, _private_gzip(folder / "jobs.log.gz") as out:
+        left = jobs_st.st_size
+        while left and (chunk := source.read(min(1 << 20, left))):
+            left -= len(chunk)
+            out.write(chunk)
+    index, packs = _held_packs(previous, ns)
+    held = index.get("files", {})
+    number = max((int(name[5:11]) for name in index.get("packs", {})), default=0) + 1
+    fresh, files, raw = f"pack-{number:06d}.tar.gz", {}, 0
+    with _private_gzip(folder / fresh) as stream, tarfile.open(fileobj=stream, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+        for rel, st in _state_files(root):
+            known = held.get(rel)
+            if known and known[3] in packs and known[:2] == [st.st_size, st.st_mtime_ns]:
+                files[rel] = known
+                continue
+            try:
+                fd, st = _open_regular(root / rel)
+            except RecoveryError as exc:
+                if isinstance(exc.__cause__, FileNotFoundError):
+                    continue              # removed meanwhile
+                raise
+            with os.fdopen(fd, "rb") as handle:
+                data = handle.read()
+            info = tarfile.TarInfo(rel)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+            files[rel] = [len(data), st.st_mtime_ns, stat.S_IMODE(st.st_mode), fresh]
+            raw += len(data)
+    for name, item in packs.items():
+        old, new = ns / previous[0] / item["path"], stage / item["path"]
+        try:
+            os.link(old, new)
+        except OSError:                   # a store without hard links holds its own copy
+            shutil.copyfile(old, new)
+            os.chmod(new, 0o600)
+    sizes = {**{name: index["packs"][name] for name in packs}, fresh: raw}
+    with _private_gzip(folder / "index.json.gz") as out:
+        out.write(canonical({"jobs": str(root / STATE_JOBS), "packs": sizes, "files": files}))
+    members = [{"path": f"state/{name}", "size": os.lstat(folder / name).st_size, "sha256": _file_sha(folder / name),
+                "role": "dispatch-state"} for name in ("jobs.log.gz", "index.json.gz", fresh)]
+    members += [{**item, "role": "dispatch-state"} for item in packs.values()]
+    _fsync_dir(folder)
+    return {"status": "captured", "files": len(files) + 1, "bytes": sum(f[0] for f in files.values()) + jobs_st.st_size,
+            "written_bytes": raw + jobs_st.st_size, "jobs": str(root / STATE_JOBS)}, members
+
+
+@contextlib.contextmanager
+def _private_gzip(path: Path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as out:
+            yield out
+        raw.flush()
+        os.fsync(raw.fileno())
+
+
+def _unpack_state(bundle: Path, target: Path) -> dict:
+    """Unpack a generation's dispatch state below ``target`` (a new Hearting state root); returns its index."""
+    index = _state_index(bundle)
+    files, done, made = index["files"], 0, set()
+
+    def place(rel: str, source, mode: int, mtime: int | None) -> None:
+        parts = rel.split("/")
+        if parts[0] not in STATE_TREES or len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
+            raise RecoveryError("bundle-unsafe", "dispatch state path")
+        dest = target.joinpath(*parts)
+        if dest.parent not in made:
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            made.add(dest.parent)
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(source, out, 1 << 20)
+        os.chmod(dest, mode & 0o700)
+        if mtime is not None:
+            os.utime(dest, ns=(mtime, mtime))
+
+    with gzip.open(bundle / "state" / "jobs.log.gz", "rb") as source:
+        place(STATE_JOBS, source, 0o600, None)
+    for name in sorted(index["packs"]):
+        with tarfile.open(bundle / "state" / name, mode="r|gz") as tar:
+            for member in tar:
+                known = files.get(member.name)
+                if known and known[3] == name and member.isreg():      # an older copy of a changed file is passed over
+                    place(member.name, tar.extractfile(member), known[2], known[1])
+                    done += 1
+    if done != len(files):
+        raise RecoveryError("restore-self-check-failed", "dispatch state files are missing from the packs")
+    return index
+
+
 # ---------------------------------------------------------------- backup root and namespaces
 
 def resolve_backup_root(flag, env) -> Path:
@@ -839,8 +1035,8 @@ def _file_sha(path: Path) -> str:
 
 
 def _validate_manifest(doc) -> None:
-    if not isinstance(doc, dict) or doc.get("schema") != BUNDLE_SCHEMA:
-        raise RecoveryError("unsupported-schema", "bundle manifest schema")
+    if not isinstance(doc, dict) or doc.get("schema") not in (BUNDLE_SCHEMA, BUNDLE_SCHEMA_V1):
+        raise RecoveryError("unsupported-schema", "bundle manifest schema (update Hearting on this host)")
     required = {"schema", "generation", "captured_at", "saved_at", "producer", "source", "state", "mapping",
                 "members", "complete", "workflow_state", "omissions", "dropped_fields"}
     if set(doc) != required:
@@ -853,7 +1049,9 @@ def _validate_manifest(doc) -> None:
     members = doc["members"]
     if not isinstance(members, list) or not members:
         raise RecoveryError("manifest-invalid", "members")
-    names = set()
+    names, allowed = set(), r"herdr/session\.json|conversations/\d{3}-(claude|codex|opencode)\.jsonl?"
+    if doc["schema"] == BUNDLE_SCHEMA:
+        allowed += "|" + STATE_MEMBER_RE
     for item in members:
         if (not isinstance(item, dict) or set(item) != {"path", "size", "sha256", "role"}
                 or not isinstance(item["path"], str) or not SHA_RE.fullmatch(str(item["sha256"]))
@@ -861,11 +1059,18 @@ def _validate_manifest(doc) -> None:
             raise RecoveryError("manifest-invalid", "member entry")
         rel = item["path"]
         if (rel in names or rel.startswith("/") or ".." in rel.split("/")
-                or not re.fullmatch(r"(herdr/session\.json|conversations/\d{3}-(claude|codex|opencode)\.jsonl?)", rel)):
+                or not re.fullmatch(allowed, rel)):
             raise RecoveryError("manifest-invalid", f"member path {rel[:40]}")
         names.add(rel)
     if "herdr/session.json" not in names:
         raise RecoveryError("manifest-invalid", "session.json member missing")
+    workflow = _workflow(doc)
+    if workflow.get("status") not in ("captured", "not-captured") or (workflow["status"] == "captured") != (
+            {"state/index.json.gz", "state/jobs.log.gz"} <= names):
+        raise RecoveryError("manifest-invalid", "dispatch state and its members disagree")
+    if workflow["status"] == "captured" and not (_clean_text(workflow.get("jobs"), 4096) and all(
+            isinstance(workflow.get(key), int) for key in ("files", "bytes", "written_bytes"))):
+        raise RecoveryError("manifest-invalid", "dispatch state facts")
     by_path = {m["path"]: m for m in members}
     referenced = [e["payload"]["member"] for e in doc["mapping"] if e.get("payload")]
     if len(referenced) != len(set(referenced)) or set(referenced) != {n for n in names if n.startswith("conversations/")}:
@@ -876,6 +1081,16 @@ def _validate_manifest(doc) -> None:
             item = by_path.get(payload["member"])
             if not item or item["size"] != payload["size"] or item["sha256"] != payload["sha256"]:
                 raise RecoveryError("manifest-invalid", "payload differs from its inventory entry")
+
+
+def _workflow(doc: dict) -> dict:
+    """The manifest's word on the dispatch state; a v1 generation never held any."""
+    value = doc.get("workflow_state")
+    if doc.get("schema") != BUNDLE_SCHEMA:
+        return {"status": "not-captured", "reason": "older-generation"}
+    if not isinstance(value, dict):
+        raise RecoveryError("manifest-invalid", "workflow_state")
+    return value
 
 
 def verify_bundle(path: Path, *, full=True) -> tuple[dict, str]:
@@ -1031,13 +1246,14 @@ def _cadence_save(ns: Path, data: dict) -> None:
 
 
 def transcript_fingerprint(mapping: list[dict], env) -> str | None:
-    """Cheap change marker for the conversation files the mapping points at (size and mtime, content unread).
+    """Cheap change marker for the conversation files the mapping points at and for the attempt registry (size and
+    mtime, content unread).
     ``None`` means it cannot be told cheaply (OpenCode is exported through its CLI, not read from a file), so a
     due full generation then always captures."""
     wanted = {(e["runtime"], e["native_id"]) for e in mapping if e["native_id"] and e["runtime"] in RUNTIMES}
     if any(runtime == "opencode" for runtime, _ in wanted):
         return None
-    roots, items = native_roots(env), []
+    roots, items = native_roots(env), [["dispatch", *_registry_marker(env)]]
     for runtime, native_id in sorted(wanted):
         for path in _find_files(runtime, roots[runtime], native_id):
             with contextlib.suppress(OSError):
@@ -1166,7 +1382,8 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         result = {**base, "status": "complete" if verified["complete"] else "partial", "exit": 0, "mode": "full",
                   "generation": gen, "backup_path": str(ns / gen), "saved_at": verified["saved_at"],
                   "captured_at": verified["captured_at"], "manifest_sha256": manifest_digest, "pruned": pruned,
-                  "summary": summarize(verified), "omissions": verified["omissions"], "record": None}
+                  "summary": summarize(verified), "omissions": verified["omissions"],
+                  "workflow_state": verified["workflow_state"], "record": None}
         if publish_record:
             try:
                 result["record"] = publish_record_for(verified, manifest_digest, f"{identity}/{endpoint}/{gen}", env, mem_cli,
@@ -1287,14 +1504,24 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
     for entry in mapping:
         if entry["status"] == "mapping-only" and "payload" in entry:
             entry.pop("payload")
+    if layout_only:
+        workflow = {"status": "not-captured", "reason": "skipped"}
+    else:
+        try:
+            workflow, state_members = _capture_state(stage, ns, previous, env)
+            members += state_members
+        except (OSError, RecoveryError) as exc:      # the conversations are still worth a generation
+            workflow = {"status": "not-captured", "reason": "state-unreadable", "detail": str(exc)[:160]}
+            # destructive-ok: reason=drop this call's own unfinished dispatch state copy; boundary=`state/` below this call's own `.stage-<hex>` directory only
+            shutil.rmtree(stage / "state", ignore_errors=True)
     doc = {"schema": BUNDLE_SCHEMA, "generation": _new_generation_name(when), "captured_at": _iso(when),
            "saved_at": _iso(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)),
            "producer": {**_host_facts(env), "hearting": "herdr-recovery/1"},
            "source": {"endpoint": endpoint, "method": source["method"], "state_version": state["version"],
                       "running": source.get("running") if isinstance(source.get("running"), bool) else None},
            "state": state, "mapping": mapping, "members": members, "omissions": omissions,
-           "dropped_fields": dropped[:32], "workflow_state": "workflow-state-not-transferred",
-           "complete": not omissions}
+           "dropped_fields": dropped[:32], "workflow_state": workflow,
+           "complete": not omissions and workflow.get("reason") != "state-unreadable"}
     data = canonical(doc) + b"\n"
     _write_private(stage / "manifest.json", data)
     _fsync_dir(stage)
@@ -1351,7 +1578,7 @@ def build_record(doc: dict, digest: str, pointer: str) -> bytes:
                           "runtime_versions": doc["producer"]["runtime_versions"]},
               "state": doc["state"], "mapping": mapping, "complete": doc["complete"],
               "pointer": {"store": pointer, "manifest_sha256": digest},
-              "workflow_state": "workflow-state-not-transferred"}
+              "workflow_state": "workflow-state-not-transferred"}       # the record alone never carries it
     _forbid(record)
     data = canonical(record)
     if len(data) > RECORD_MAX_BYTES:
@@ -1511,7 +1738,8 @@ def check_bundle(path, env, *, require_complete=False) -> dict:
     doc, digest = verify_bundle(Path(path), full=True)
     return {"status": _classify(doc), "exit": 1 if require_complete and not doc["complete"] else 0,
             "generation": doc["generation"], "backup_path": str(path), "manifest_sha256": digest,
-            "summary": summarize(doc), "findings": _compat(doc["state"], doc["mapping"], env),
+            "summary": summarize(doc), "findings": _compat(doc["state"], doc["mapping"], env, _workflow(doc)),
+            "workflow_state": _workflow(doc),
             "producer": doc["producer"], "captured_at": doc["captured_at"], "omissions": doc["omissions"],
             "ages": {"transcript_saved_age_minutes": _age_minutes(_parse_iso(doc["captured_at"]), _now())}}
 
@@ -1525,7 +1753,7 @@ def _classify(doc) -> str:
     return "partial" if s["resume_eligible"] else "layout-only"
 
 
-def _compat(state: dict, mapping: list[dict], env) -> list[dict]:
+def _compat(state: dict, mapping: list[dict], env, workflow: dict) -> list[dict]:
     """Per-host findings: what the destination lacks. Content is never read."""
     findings = []
     if not shutil.which("herdr", path=env.get("PATH")):
@@ -1541,8 +1769,9 @@ def _compat(state: dict, mapping: list[dict], env) -> list[dict]:
             for key, pane in tab["panes"].items():
                 if not os.path.isdir(pane["cwd"]):
                     findings.append({"code": "cwd-missing", "detail": f"{ws['id']}/{ti}/{key}: {pane['cwd']}"})
-    findings.append({"code": "workflow-state-not-transferred",
-                     "detail": "route registries, attempts and resource jobs are not part of a recovery"})
+    if workflow["status"] != "captured":
+        findings.append({"code": "workflow-state-not-transferred",
+                         "detail": f"this recovery holds no attempt registry or route records ({workflow.get('reason')})"})
     return findings
 
 
@@ -1581,7 +1810,7 @@ def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_
             "captured_at": doc["captured_at"], "age_minutes": round(age, 1), "max_age_minutes": max_age_minutes,
             "stale_basis": basis, "ages": ages, "remote": _own_remote(identity, endpoint, env, mem_cli, when),
             "complete": doc["complete"], "manifest_sha256": digest, "summary": summarize(doc),
-            "omissions": doc["omissions"]}
+            "omissions": doc["omissions"], "workflow_state": _workflow(doc)}
 
 
 def _own_remote(identity, endpoint, env, mem_cli, when) -> dict:
@@ -1619,7 +1848,7 @@ def _guard_target(into: Path, env, extra_roots=()) -> None:
     for root in [*live_state_roots(env), *extra_roots]:
         real = Path(os.path.realpath(root))
         if target == real or _inside(target, real) or _inside(real, target):
-            raise RecoveryError("target-live-state", f"{into}: overlaps a Herdr state root {real}")
+            raise RecoveryError("target-live-state", f"{into}: overlaps a live state root {real}")
     if len(str(target / "xdg-config" / "herdr" / "herdr.sock")) > SOCKET_PATH_LIMIT:
         raise RecoveryError("target-invalid", "path too long for a Herdr socket; choose a shorter --into")
 
@@ -1648,7 +1877,8 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
         doc, digest = verify_bundle(Path(bundle), full=True)
         return {"origin": "bundle", "doc": doc, "state": doc["state"], "mapping": doc["mapping"],
                 "bundle_dir": Path(bundle), "reason": None, "generation": doc["generation"],
-                "backup_path": str(bundle), "source": f"{doc['producer']['identity']}/{doc['source']['endpoint']}"}
+                "backup_path": str(bundle), "source": f"{doc['producer']['identity']}/{doc['source']['endpoint']}",
+                "workflow": _workflow(doc)}
     found = discover(env, mem_cli, backup_root=backup_root, now=now, fetch=fetch)
     wanted = [s for s in found["sources"] if record in (s["source"], s["source"].replace("/", ":"))]
     if not wanted:
@@ -1665,14 +1895,14 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
         if doc["source"] == wanted[0]["source"]:
             candidates.append(doc)
     doc = max(candidates, key=lambda d: (d["captured_at"], d["generation"]))
-    bundle_dir, reason = None, None
+    bundle_dir, reason, workflow = None, None, {"status": "not-captured", "reason": "bundle-unavailable"}
     state = wanted[0]["pointer"]
     if state["status"] == "bundle-reachable":
         root = resolve_backup_root(backup_root, env)
         try:
             manifest, digest = verify_bundle(root / doc["pointer"]["store"], full=True)
             if digest == doc["pointer"]["manifest_sha256"]:
-                bundle_dir = root / doc["pointer"]["store"]
+                bundle_dir, workflow = root / doc["pointer"]["store"], _workflow(manifest)
                 doc = {**doc, "mapping": _join_payloads(doc["mapping"], manifest["mapping"])}
             else:
                 reason = "bundle-mismatch"
@@ -1682,7 +1912,7 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False):
         reason = state.get("reason") or state["status"]
     return {"origin": "record", "doc": doc, "state": doc["state"], "mapping": doc["mapping"],
             "bundle_dir": bundle_dir, "reason": reason, "generation": doc["generation"],
-            "backup_path": str(bundle_dir) if bundle_dir else None, "source": doc["source"],
+            "backup_path": str(bundle_dir) if bundle_dir else None, "source": doc["source"], "workflow": workflow,
             "fetch": found.get("fetch")}
 
 
@@ -1717,14 +1947,14 @@ def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume
         raise RecoveryError("usage", "--enable-native-resume only applies with --apply", exit_code=64)
     view = _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=fetch)
     into = Path(into)
-    extra = ([Path(view["backup_path"])] if view["backup_path"] else []) + list(native_roots(env).values())
+    extra = ([Path(view["backup_path"])] if view["backup_path"] else []) + [*native_roots(env).values(), state_root(env)]
     _guard_target(into, env, extra)
     plan = _plan(view, env, enable_native_resume)
     result = {"status": "dry-run" if not apply else "staged", "exit": 0, "origin": view["origin"],
               "source": view["source"], "generation": view["generation"], "backup_path": view["backup_path"],
               "runtime_path": str(into), "native_resume": bool(enable_native_resume), "panes": plan["panes"],
               "findings": plan["findings"], "layout": summarize({"state": view["state"], "mapping": view["mapping"]}),
-              "attach": str(into / "attach.sh"), "conversation_reason": view["reason"],
+              "attach": str(into / "attach.sh"), "conversation_reason": view["reason"], "workflow_state": view["workflow"],
               "fetch": view.get("fetch") or {"status": "fetch-skipped"}}
     if not apply:
         return result
@@ -1735,7 +1965,7 @@ def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume
 def _plan(view, env, enable) -> dict:
     live = _live_ids(env)
     roots = native_roots(env)
-    panes, findings = [], _compat(view["state"], view["mapping"], env)
+    panes, findings = [], _compat(view["state"], view["mapping"], env, view["workflow"])
     for e in view["mapping"]:
         item = {"pane": f"{e['workspace']}/{e['tab']}/{e['pane']}", "runtime": e["runtime"], "native_id": e["native_id"],
                 "status": e["status"], "payload": "none", "reopen": None}
@@ -1810,16 +2040,21 @@ def _stage(into: Path, view, plan, env, enable, result) -> None:
                     if m["native_id"] is not None and m["runtime"] in RUNTIMES and with_ref(m)}:
             raise RecoveryError("restore-self-check-failed", "staged layout does not match the source")
         final = into
+        carried = view["workflow"]["status"] == "captured"
+        if carried:
+            _stage_state(view["bundle_dir"], work, env)
         script = ("#!/bin/sh\n# Generated by `hearting session recovery restore`. Starts an isolated Herdr for the recovered\n"
                   "# layout; live sessions and their state files are never touched.\n"
                   "for v in $(env | sed -n 's/^\\(HERDR_[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset \"$v\"; done\n"
-                  f"XDG_CONFIG_HOME={shlex.quote(str(final / 'xdg-config'))}\nexport XDG_CONFIG_HOME\nexec herdr \"$@\"\n")
+                  f"XDG_CONFIG_HOME={shlex.quote(str(final / 'xdg-config'))}\nexport XDG_CONFIG_HOME\n"
+                  + (f"unset HARNESS_STATE_ROOT AGENT_DISPATCH_JOBS\nXDG_STATE_HOME={shlex.quote(str(final / 'xdg-state'))}\n"
+                     "export XDG_STATE_HOME\n" if carried else "") + "exec herdr \"$@\"\n")
         _write_private(work / "attach.sh", script.encode())
         os.chmod(work / "attach.sh", 0o700)
         summary = {"schema": "hearting.herdr-recovery-restore/v1", "source": view["source"],
                    "generation": view["generation"], "origin": view["origin"], "native_resume": bool(enable),
                    "panes": plan["panes"], "findings": plan["findings"], "installed": installed,
-                   "workflow_state": "workflow-state-not-transferred"}
+                   "workflow_state": view["workflow"]}
         _write_private(work / "RESTORE.json", json.dumps(summary, indent=2).encode() + b"\n")
         # destructive-ok: reason=publish the finished isolated restore directory; boundary=this call's own private `work` directory renamed to the new `into` path, which was checked not to exist beforehand
         os.rename(work, final)
@@ -1830,13 +2065,27 @@ def _stage(into: Path, view, plan, env, enable, result) -> None:
         raise
 
 
+def _stage_state(bundle: Path, work: Path, env) -> None:
+    """The dispatch state below the new root: `attach.sh` points Hearting there, the live state root is not touched.
+    Every other state entry of this host stays visible through links, as with the config directory."""
+    live, home = state_root(env), work / "xdg-state"
+    root = home / "hearting"
+    root.mkdir(parents=True, mode=0o700)
+    _link_entries(Path(env.get("XDG_STATE_HOME") or Path(env.get("HOME") or Path.home()) / ".local" / "state"), home, {"hearting"})
+    _link_entries(live, root, set(STATE_TREES))
+    _unpack_state(bundle, root)
+
+
 def _link_siblings(cfg: Path, env) -> None:
     """Keep every other XDG config entry visible through symlinks so panes see their normal config."""
-    real = Path(env.get("XDG_CONFIG_HOME") or Path(env.get("HOME") or Path.home()) / ".config")
+    _link_entries(Path(env.get("XDG_CONFIG_HOME") or Path(env.get("HOME") or Path.home()) / ".config"), cfg, {"herdr"})
+
+
+def _link_entries(real: Path, into: Path, skip: set) -> None:
     with contextlib.suppress(OSError):
         for entry in os.scandir(real):
-            if entry.name != "herdr":
-                os.symlink(entry.path, cfg / entry.name)
+            if entry.name not in skip:
+                os.symlink(entry.path, into / entry.name)
 
 
 def _install(staged, plan, env, work, enable) -> list[dict]:
@@ -1989,6 +2238,10 @@ def render_lines(cmd: str, r: dict) -> list[str]:
                          + (f"  reopen: {p['reopen']}" if p.get("reopen") else ""))
     for f in r.get("findings", []):
         lines.append(f"  {f['code']}: {f['detail']}")
+    if (r.get("workflow_state") or {}).get("status") == "captured":
+        w = r["workflow_state"]
+        lines.append(f"  dispatch state: {w['files']} files, {w['bytes'] / 1e6:.0f} MB (registry {w['jobs']})"
+                     + (f"; {w['written_bytes'] / 1e6:.0f} MB new or changed" if cmd == "snapshot" else ""))
     if cmd == "restore" and r["status"] in ("dry-run", "staged"):
         if r["status"] == "dry-run":
             lines.append("  dry run: nothing was written; add --apply to build the isolated root")

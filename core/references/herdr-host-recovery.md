@@ -1,13 +1,14 @@
 # Herdr host recovery (snapshot, check, list, restore)
 
 When a host stops or freezes repeatedly, memory sync and shared project files carry neither the Herdr
-workspace layout nor the native conversations. `hearting session recovery` closes that gap with two stores
-that have different jobs, and never replays a command or transfers a live process.
+workspace layout, the native conversations, nor the dispatch state (the attempt registry and what a route is
+continued from). `hearting session recovery` closes that gap with two stores that have different jobs, and never
+replays a command or transfers a live process.
 
 | Store | Holds | Where | Moves by |
 |---|---|---|---|
 | **Portable record** (`hearting.herdr-recovery-record/v1`, at most 64 KiB) | workspace → tab → split layout, per-pane cwd, per-pane runtime → exact native resume ID → mapping status, per-pane conversation status, source facts, a content digest of that portable state, a pointer to the newest full generation (generation + manifest digest) and when that generation was saved | the private Hearting memory exchange, reserved type `herdr-recovery-record`, one record per `identity/endpoint`, replaced in place | `mem sync` (no new transport) |
-| **Generation bundle** | Herdr's saved `session.json` as captured, the original Claude/Codex conversation files, an OpenCode `export` per conversation, a manifest with size and SHA256 per member | the restricted backup root (`backup_path`) | the mounted private storage |
+| **Generation bundle** | Herdr's saved `session.json` as captured, the original Claude/Codex conversation files, an OpenCode `export` per conversation, the dispatch state, a manifest with size and SHA256 per member | the restricted backup root (`backup_path`) | the mounted private storage |
 
 The record is built from an explicit allowlist and rebuilds the layout and the native-ID mapping without reaching
 the source host or the restricted store. It never carries transcripts, terminal output or history, argv or
@@ -58,9 +59,17 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   (NUL bytes) is kept as it is and does not drop the conversation. `payload-incomplete` is left for a file without
   one complete conversation line. A changed conversation is stored whole again, so a very large one costs its full
   size in every kept generation; size the backup root and the retention for that.
-* **Workflow state is not transferred.** Route registries, attempts, receipts and resource jobs are not part of a
-  recovery; every check reports `workflow-state-not-transferred`. Reconcile an original route through the normal
-  resume path after the conversation is reopened.
+* **Dispatch state.** A generation holds `dispatch/` (the attempt registry `jobs.log`, launch inputs, completion
+  markers, claims, deliveries) and `human-waits/` of the Hearting state root. Left out: worker homes and runtimes
+  (they hold logins, and an owner that ended with its host is replaced by a new conversation), worker logs, lock
+  files and login files. Only files new or changed since the previous generation are read and written, into one new
+  pack; the earlier packs are hard-linked, and a pack that is mostly outdated is written again. `check` and `restore`
+  say how much is held (`dispatch state: …`) or report `workflow-state-not-transferred` with the reason
+  (`no-registry`, `skipped`, `state-unreadable`, `older-generation`, `bundle-unavailable`). A state that cannot be
+  read never costs the conversations: that generation is `partial`.
+* **Versions.** Generations are written as `hearting.herdr-recovery-bundle/v2`; `v1` generations are still read. A
+  host with an older Hearting refuses a v2 generation as `unsupported-schema`, so update every host that should be
+  able to take over.
 
 
 ## Save cadence (one shared policy, measured ages, no lag promise)
@@ -89,8 +98,8 @@ sees a save; every output reports **measured ages** instead.
 
 **Transcript cadence (full generation).** A full generation carries Herdr's raw state and the original conversation
 files. It has its own interval (`transcript-interval-minutes`) and is taken only when that interval has passed and
-something changed since the last one: the layout, or the size and mtime of a mapped Claude or Codex conversation
-file. OpenCode conversations are exported through its CLI, so there is no cheap marker; an active OpenCode pane
+something changed since the last one: the layout, the attempt registry, or the size and mtime of a mapped Claude or
+Codex conversation file. OpenCode conversations are exported through its CLI, so there is no cheap marker; an active OpenCode pane
 therefore forces a full generation every transcript interval, even when nothing changed (identical exports are
 deduplicated by hard link, so the extra generations cost little disk but do cost one export per interval). Because this interval bounds how much of a
 conversation is recoverable, report and plan from `transcript_saved_age_minutes`, not from the record age. A
@@ -147,7 +156,8 @@ Operating steps (all reversible):
 4. **Stage:** add `--apply`. It builds one new root that must not exist, never equals, sits inside or contains a
    Herdr state root, and is short enough for a Unix socket: an isolated Herdr config directory holding the rebuilt
    `session.json` (layout, focus, split geometry, cwd, native references), a minimal `config.toml` with
-   `resume_agents_on_restore = false`, the staged payloads under `native/`, `attach.sh`, and `RESTORE.json`. It
+   `resume_agents_on_restore = false`, the staged payloads under `native/`, the dispatch state under
+   `xdg-state/hearting/`, `attach.sh`, and `RESTORE.json`. The live state root of this host is never written. It
    copies no credentials, source config, hooks, terminal history or environment. Other config entries stay visible
    to panes through symlinks.
 5. **Open the recovered layout:** `NEW_ROOT/attach.sh` starts an isolated Herdr (it clears `HERDR_*` first); live

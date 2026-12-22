@@ -63,8 +63,6 @@ case "$1" in
 esac
 echo "LAUNCHED opencode $*" >> "$HEARTING_SENTINEL"; exit 0
 """
-
-
 def tree_state(root: Path) -> list:
     """Bytes-level picture of a tree (files by digest, links by target), for no-change assertions."""
     out = []
@@ -445,8 +443,8 @@ class SnapshotRestoreTests(Fixture):
 
     def restored_payload(self, snap, native_id=CLAUDE_ID):
         """The conversation as another host reads it: the dry run calls it ready and `--apply` stages these bytes."""
-        other = self.make_host(f"r{len(self.gens())}")
-        into = other["base"] / "restored"
+        other = self.make_host(str(len(self.gens())))
+        into = other["base"] / "r"
         dry = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), expect=0)
         self.assertEqual({p["native_id"]: p["payload"] for p in dry["panes"]}[native_id], "ready")
         self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=0)
@@ -758,6 +756,142 @@ class SnapshotRestoreTests(Fixture):
         identity = rec.snapshot_identity(env)
         self.assertRegex(identity, r"^[A-Za-z0-9_.-]+-[0-9a-f]{8}$")
         self.assertEqual(identity, rec.snapshot_identity(env))
+
+
+class DispatchStateTests(Fixture):
+    """The attempt registry and route records travel with a generation and unpack below the new root only."""
+
+    def setUp(self):
+        super().setUp()
+        self.install_conversations(self.host)
+        self.live = self.state_dir(self.host)
+        self.put("dispatch/jobs.log", "row-1\n")
+        self.put("dispatch/workflow/rt-1/state.json", '{"n": 1}')
+        self.put("dispatch/completion/rt-1/execute.json", '{"passed": true}')
+        self.put("human-waits/wait.json", '{"question": 1}')
+        for rel in ("dispatch/homes/w/auth.json", "dispatch/logs/a.log", "dispatch/execution-access/auth.json",
+                    "dispatch/project-runtimes/x"):
+            self.put(rel, AUTH_SENTINEL)
+        self.put("dispatch/jobs.log.lock", "")
+        self.put("other/keep.json", "{}")
+        (self.live / "dispatch" / "link.json").symlink_to(self.live / "dispatch" / "homes" / "w" / "auth.json")
+
+    @staticmethod
+    def state_dir(host):
+        return Path(host["env"]["XDG_STATE_HOME"]) / "hearting"
+
+    def put(self, rel, text):
+        path = self.live / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def unpacked(self, bundle, name):
+        """Restore on another host that has its own live state; returns the new root and that host."""
+        other = self.make_host(name)
+        mine = self.state_dir(other) / "dispatch" / "jobs.log"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the other host's own registry\n")
+        (self.state_dir(other) / "distribution.json").write_text("{}")
+        (Path(other["env"]["XDG_STATE_HOME"]) / "neighbour").mkdir()
+        before = tree_state(self.state_dir(other))
+        into = other["base"] / "restored"
+        dry = self.cli(other, "restore", "--bundle", str(bundle), "--into", str(into), expect=0)
+        self.assertEqual(dry["workflow_state"]["status"], "captured")
+        self.cli(other, "restore", "--bundle", str(bundle), "--into", str(into), "--apply", expect=0)
+        self.assertEqual(tree_state(self.state_dir(other)), before)
+        return into, other
+
+    @staticmethod
+    def files(root):
+        return {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+
+    def test_state_is_saved_checked_and_unpacked_below_the_new_root_only(self):
+        before = tree_state(self.live)
+        snap = self.snapshot()
+        self.assertEqual(tree_state(self.live), before)                   # the source is only read
+        self.assertEqual(snap["workflow_state"]["status"], "captured")
+        self.assertEqual(snap["workflow_state"]["files"], 4)
+        for checked in (self.cli(self.host, "check", "--bundle", snap["backup_path"], expect=0),
+                        self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)):
+            self.assertEqual(checked["workflow_state"]["jobs"], str(self.live / "dispatch" / "jobs.log"))
+            self.assertNotIn("workflow-state-not-transferred", {f["code"] for f in checked.get("findings", [])})
+            self.assertTrue(any("dispatch state: 4 files" in line for line in checked["lines"]))
+        into, other = self.unpacked(snap["backup_path"], "b")
+        root = into / "xdg-state" / "hearting"
+        self.assertEqual(self.files(root), {
+            "dispatch/jobs.log": "row-1\n", "dispatch/workflow/rt-1/state.json": '{"n": 1}',
+            "dispatch/completion/rt-1/execute.json": '{"passed": true}', "human-waits/wait.json": '{"question": 1}'})
+        self.assertEqual((root / "distribution.json").resolve(), self.state_dir(other) / "distribution.json")
+        self.assertTrue((into / "xdg-state" / "neighbour").is_symlink())
+        self.assertIn(f"XDG_STATE_HOME={into / 'xdg-state'}", (into / "attach.sh").read_text())
+        for path in Path(snap["backup_path"]).glob("state/*"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_later_generation_writes_only_what_changed(self):
+        first = Path(self.snapshot()["backup_path"])
+        self.put("dispatch/jobs.log", "row-1\nrow-2\n")
+        self.put("dispatch/workflow/rt-1/state.json", '{"n": 22}')
+        self.put("dispatch/workflow/rt-2/state.json", '{"n": 3}')
+        # destructive-ok: reason=a state record its owner removed between two generations; boundary=one fixture file under this test's temp root
+        (self.live / "human-waits" / "wait.json").unlink()
+        snap = self.snapshot()
+        second = Path(snap["backup_path"])
+        kept, fresh = "state/pack-000001.tar.gz", "state/pack-000002.tar.gz"
+        self.assertEqual((first / kept).stat().st_ino, (second / kept).stat().st_ino)
+        self.assertTrue((second / fresh).is_file())
+        self.assertEqual(snap["workflow_state"]["written_bytes"], len("row-1\nrow-2\n") + len('{"n": 22}') + len('{"n": 3}'))
+        root = self.unpacked(second, "b")[0] / "xdg-state" / "hearting"
+        self.assertEqual(self.files(root), {
+            "dispatch/jobs.log": "row-1\nrow-2\n", "dispatch/workflow/rt-1/state.json": '{"n": 22}',
+            "dispatch/workflow/rt-2/state.json": '{"n": 3}', "dispatch/completion/rt-1/execute.json": '{"passed": true}'})
+        # A pack damaged in the store is not built on again: the next generation packs those files itself.
+        (second / kept).write_bytes(bytes((second / kept).stat().st_size))
+        third = Path(self.snapshot()["backup_path"])
+        self.assertFalse((third / kept).exists())
+        self.assertEqual(self.files(self.unpacked(third, "c")[0] / "xdg-state" / "hearting"), self.files(root))
+
+    def test_packs_are_merged_before_they_pile_up(self):
+        with mock.patch.object(rec, "STATE_PACK_LIMIT", 3):
+            for n in range(8):
+                self.put(f"dispatch/workflow/rt-n{n}/state.json", "x" * (100 + n))
+                snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+                self.assertLessEqual(len(list(Path(snap["backup_path"]).glob("state/pack-*"))), 4)
+        self.assertEqual(snap["workflow_state"]["files"], 12)
+        rec._unpack_state(Path(snap["backup_path"]), self.root / "out")
+        self.assertEqual(len(self.files(self.root / "out")), 12)
+
+    def test_a_registry_change_alone_makes_the_next_generation_due(self):
+        # destructive-ok: reason=leave only panes whose conversations have a cheap marker; boundary=one fixture file under this test's temp root
+        (self.source_dir(self.host) / "session.json").unlink()
+        state = copy.deepcopy(self.state)
+        del state["workspaces"][1]["tabs"][0]["panes"]["1"]["agent_session"]           # the OpenCode pane
+        self.install_state(self.host, state)
+        tick = lambda minutes: rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]), cadence=True,  # noqa: E731
+                                            now=dt.datetime(2026, 12, 22, 3, minutes, tzinfo=dt.timezone.utc))["mode"]
+        self.assertEqual([tick(0), tick(31)], ["full", "unchanged"])
+        self.put("dispatch/jobs.log", "row-1\nrow-2\n")
+        self.assertEqual([tick(32), tick(33)], ["full", "unchanged"])
+
+    def test_an_unreadable_state_never_costs_the_conversations(self):
+        with mock.patch.object(rec, "_state_files", side_effect=PermissionError("state")):
+            snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+        self.assertEqual((snap["workflow_state"]["status"], snap["workflow_state"]["reason"]), ("not-captured", "state-unreadable"))
+        self.assertEqual((snap["status"], snap["summary"]["resume_eligible"]), ("partial", 3))
+        self.assertFalse((Path(snap["backup_path"]) / "state").exists())
+
+    def test_a_generation_from_before_the_state_was_saved_still_restores(self):
+        bundle = Path(self.snapshot(None, "--layout-only")["backup_path"])
+        manifest = self.manifest(bundle)
+        manifest.update(schema="hearting.herdr-recovery-bundle/v1", workflow_state="workflow-state-not-transferred")
+        (bundle / "manifest.json").write_text(json.dumps(manifest))
+        checked = self.cli(self.host, "check", "--bundle", str(bundle), expect=0)
+        self.assertEqual(checked["workflow_state"], {"status": "not-captured", "reason": "older-generation"})
+        self.assertIn("workflow-state-not-transferred", {f["code"] for f in checked["findings"]})
+        into = self.make_host("b")["base"] / "restored"
+        self.cli(self.host, "restore", "--bundle", str(bundle), "--into", str(into), "--apply", expect=0)
+        self.assertFalse((into / "xdg-state").exists())
+        self.assertNotIn("XDG_STATE_HOME", (into / "attach.sh").read_text())
 
 
 class RecordTests(Fixture):
