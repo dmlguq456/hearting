@@ -187,7 +187,9 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   checks.question_line=box(s).rows.map(l=>l.slice(box(s).left)).find(l=>l.includes('질문 본문'))||'';
   {const y=box(s).top+box(s).rows.findIndex(l=>l.includes('질문 본문'));checks.question_inverse=looks(y,0,cols).filter(c=>c.inverse).length;}
   await toSection('STATUS');s=await until(s=>!!box(s)&&box(s).title.includes('STATUS'),'back to the status popup');
-  s=await go('\x1b[D','MESSAGES','the MESSAGES popup by ← (round)');frames.messages=s;
+  s=await go('\x1b[D','MESSAGES','the MESSAGES popup by ← (round)');
+  // (12-22: a list; Enter opens the request chosen in place)
+  await key('\r',0);s=await until(s=>!!box(s)&&box(s).rows.some(l=>l.includes('이름')),'the request opened');frames.messages=s;
   checks.messages=box(s).rows.map(l=>l.slice(box(s).left));
   s=await go('\x1b[C','STATUS','the status popup by → (round)');
   await sleep(300);checks.reads_on_moves=reads()-r1;
@@ -380,7 +382,7 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         self.assertTrue(first and paged and back and paged[0] > first[0] and back[0] == first[0], checks['place'])
         self.assertEqual(checks['reads_on_moves'], 0, checks)
         # The MESSAGES popup: the request body's table aligned, its other lines as before.
-        messages = [line.split('│')[1] if line.startswith('│') else line for line in checks['messages']]
+        messages = [line[1:] if line.startswith('│') else line for line in checks['messages']]
         self.assertTrue(any('요청 본문 첫 줄' in line for line in messages), messages)
         self.assertTrue(any(re.search(r'이름 {2,}값', line) for line in messages), messages)
         self.assertFalse(any('|:--|' in line for line in messages), messages)
