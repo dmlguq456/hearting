@@ -2499,6 +2499,13 @@ def main():
             given=found
         frame_path = resolve_route_argument(given, jobs)
         frame_raw = json.loads(frame_path.read_text()) if Path(frame_path).is_file() else None
+        if a.message_file and isinstance(frame_raw,dict):
+            from work_start import handed_route_refusal
+            if refusal:=handed_route_refusal(frame_raw.get("route_id"),jobs):
+                print(json.dumps(refusal))
+                from start_receipt import print_next_line
+                print_next_line(refusal)
+                return 69
         if isinstance(frame_raw,dict) and frame_raw.get("capability")=="unit":
             # A unit route has no owner to answer: the text is the route's next turn (work_start.correct_unit_route).
             from work_start import correct_unit_route

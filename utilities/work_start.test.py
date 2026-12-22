@@ -398,7 +398,7 @@ class WorkStartTest(unittest.TestCase):
             return command[command.index(flag) + 1] if flag in command else fallback
         aid = value("--attempt-id")
         node = value("--route-node", "owner")
-        meta = {"attempt_id": aid, "parent_sid": "parent", "launch_started": "1",
+        meta = {"attempt_id": aid, "parent_sid": W.default_parent_session_id(), "launch_started": "1",
             "worker_type": "owner" if node == "owner" else "frame", "route_node": node,
             "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
             "owner_route_hash": self.route["route_hash"] if node == "owner" else "",
@@ -463,6 +463,29 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual(result["result"]["recovery_command"], "")
         self.assertEqual(result["result"]["marker"]["artifact"], "/exact/report.md")
         self.start(); self.assertEqual(len(self.calls), 3)
+
+    def test_a_handed_frame_pair_is_gone_on_with_by_its_receiver_alone(self):
+        """`request --route` moved the finished pair: the sender's start launches no owner, the receiver's does."""
+        import dispatch_seat_handover as handover
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(self.tmp.name) / "state")}):
+            self.start()
+            self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t").replace(
+                ",worker_type=frame", ",dispatch_depth=1,worker_type=frame"))
+            handover._append_transition_row(handover._assignment_seat("codex", "receiver"), {
+                "ts": 1.0, "harness": "codex", "sid": "receiver", "event": "handover", "source": "assign",
+                "from": {"harness": "codex", "sid": "parent"},
+                "bindings": [handover.binding_of(self.jobs, meta) for _status, meta in W._rows(self.jobs).values()]})
+            self.ready = self.released = True
+            refused = self.start()
+            self.assertEqual((refused["state"], refused["reason"]),
+                             ("needs-attention", "work-parent-recovery-required"), refused)
+            self.assertEqual(len(self.calls), 2)
+            # The legs of this fixture name no route file, so the replacement check of a finished leg is left out.
+            with mock.patch.object(W, "default_parent_session_id", return_value="receiver"), \
+                    mock.patch("dispatch_replacement.advance_batch", side_effect=lambda jobs, legs, **_: (legs, [], [])):
+                result = self.start()
+            self.assertEqual(result["state"], "completed", result)
+            self.assertEqual(len(self.calls), 3)
 
     def test_a_gate_released_without_intent_is_finished_by_the_plain_start_before_the_owner(self):
         self.start(); self.ready = self.released = True

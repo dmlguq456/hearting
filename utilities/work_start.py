@@ -734,6 +734,31 @@ def require_route_parent(meta, jobs, aid):
         raise DispatchContractError("work-parent-recovery-required", aid)
 
 
+def require_handed_holder(meta, jobs, aid):
+    """A route `request --route` handed on is its holder's alone: nobody else starts from its finished legs or
+    corrects its owner. A route nobody handed on stays open to both, as before."""
+    from dispatch_seat_handover import route_assigned
+    from peer_read_context import PeerReadContext
+    if route_assigned(meta, jobs, read_context=PeerReadContext(compact_lineage=True)):
+        require_route_parent(meta, jobs, aid)
+
+
+def handed_route_refusal(route_id, jobs):
+    """`correct`'s answer to a session that does not hold the route `request --route` handed on, else None."""
+    from dispatch_seat_handover import _effective, eligible_row, route_identity
+    for aid, (_status, meta) in _rows(jobs).items():
+        if route_identity(meta)[0] == route_id and eligible_row(meta):     # its jobs moved together: one answers for all
+            try:
+                require_handed_holder(meta, jobs, aid)
+            except DispatchContractError as exc:
+                return {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or "",
+                        "holder": ":".join(reversed(_effective(meta, jobs))),
+                        "next_step": "This route was handed to the session in `holder` (`request --route`); only that "
+                                     "session corrects it. Send it this text with `peer-steward request <holder>`."}
+            break
+    return None
+
+
 def _slot(route, node, rows, jobs=None, path=None):
     matches = [aid for aid, (_, meta) in rows.items()
                if ((node == "owner" and meta.get("worker_type") == "owner"
@@ -2933,6 +2958,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         attempts = set()
         # Validate every reused identity before starting any missing sibling.
         slots = [_slot(route, node["id"], rows, jobs) for node in frames]
+        for aid in slots:
+            if aid in rows:
+                require_handed_holder(rows[aid][1], jobs, aid)
         if any(aid not in rows for aid in slots):
             # Advisory and detached; the first leg's prompt waits for it at most PRIOR_ART_WAIT_SECONDS.
             _start_prior_art(route, request["text"])

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Route hand-off: `peer-steward request <session> --route <id>` hands a one-step route, running, passed
-or failed, to another live session of the same harness.
+"""Route hand-off: `peer-steward request <session> --route <id>` hands a route -- one step, a team route or its
+frame legs, running, resting, passed or failed -- to another live session of the same harness.
 
 Real seat ledgers, request records, route files, closure records and pending deliveries, with a
 synthetic registry, under a private root. Only the carrier's far end is replaced (who is calling,
@@ -44,18 +44,28 @@ _ROUTE_SPEC.loader.exec_module(capability_route)
 _TEMPLATE = {}
 
 
-def _template(root):
-    """One compiled solo route (`compose_route`, as `correct` reads them), made once per run."""
-    if not _TEMPLATE:
+_NESTED = {"parent_harness": "codex", "parent_transport": "headless", "parent_sandbox": "workspace-write",
+           "child_harness": "codex", "launch_authority": "conductor", "status": "supported", "probe_source": "fixture",
+           "probe_time": "2026-11-14T00:00:00Z", "failure_class": "", "checked_worktree": str(capability_route.ROOT.resolve()),
+           "failure_scope": "none", "codex_command": "ok", "retry_on_isolated_worktree": 0}
+
+
+def _template(root, shape="solo"):
+    """One compiled route per shape (`compose_route`, as `correct` reads them), made once per run: a solo
+    route, or a team route with its frame legs."""
+    if shape not in _TEMPLATE:
         candidates = [{"harness": h, "transport": "headless", "surface": "registered-headless", "status": "supported",
                        "probe_source": "fixture", "probe_time": "2026-11-14T00:00:00Z"} for h in ("claude", "codex", "opencode")]
-        _TEMPLATE.update(capability_route.compose_route(
-            capability="autopilot-code", capability_mode="dev", shape="solo", graph=None, slug="route-handover",
-            cwd=capability_route.ROOT, artifact_root=str(root), unassigned=True, dispatch_evidence=None,
+        team = shape == "team"
+        _TEMPLATE[shape] = capability_route.compose_route(
+            capability="autopilot-code", capability_mode="dev", shape=shape, slug="route-handover",
+            graph="frame,frame-alternative,plan,execute,report" if team else None,
+            cwd=capability_route.ROOT, artifact_root=str(root), unassigned=True,
+            dispatch_evidence={"tuples": [_NESTED]} if team else None,
             registered_headless_evidence={"candidates": candidates},
             selection_pins=capability_route._parse_selection_pins([], None), profile="deep",
-            work_request={"text": "template", "owner_harness": None}))
-    return dict(_TEMPLATE)
+            work_request={"text": "template", "owner_harness": None})
+    return dict(_TEMPLATE[shape])
 
 _SPEC = importlib.util.spec_from_file_location("peer_steward_route_handover_test", str(_HERE / "peer-steward.py"))
 peer_steward = importlib.util.module_from_spec(_SPEC)
@@ -63,7 +73,7 @@ sys.modules[_SPEC.name] = peer_steward
 _SPEC.loader.exec_module(peer_steward)
 peer_message = peer_steward.peer_message
 
-A, B, B2, C = "sid-aaaa-1111", "sid-bbbb-2222", "sid-bbbb-3333", "sid-cccc-4444"
+A, B, B2, C, D = "sid-aaaa-1111", "sid-bbbb-2222", "sid-bbbb-3333", "sid-cccc-4444", "sid-eeee-6666"
 OTHER_HARNESS = {"claude": "codex", "codex": "opencode", "opencode": "claude"}
 
 
@@ -88,7 +98,7 @@ class Cases:
         self.jobs.write_text("")
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.jobs)
         h = self.harness
-        self.sessions = {A: h, B: h, B2: h, C: h, "sid-dddd-5555": OTHER_HARNESS[h]}
+        self.sessions = {A: h, B: h, B2: h, C: h, D: h, "sid-dddd-5555": OTHER_HARNESS[h]}
         self.caller = A
         self.liveness = {}
         self.alias_ready = True
@@ -129,15 +139,13 @@ class Cases:
         return {"status": "queued", "reason": "native-queue-accepted"}
 
     # --- fixtures
-    def route(self, name, *, closed=True, nodes=1, cycle=None, basis=None, **outcome):
-        """A compiled solo route (one-shot unless ``nodes`` > 1) and, when ``closed``, its closure on a PASS.
+    def route(self, name, *, closed=True, shape="solo", cycle=None, basis=None, **outcome):
+        """A compiled route and, when ``closed``, its closure on a PASS.
 
         Tests name routes ``rt-<name>``; the real id is the hash form ``correct``'s route check needs, and
         ``hand``/``body_of`` translate between the two."""
-        doc = dict(_template(self.root), artifact_root=str(self.root / "artifacts"), work_request={
+        doc = dict(_template(self.root, shape), artifact_root=str(self.root / "artifacts"), work_request={
             "text": "의도: 로그인 오류 고치기\n\n- 사용자 원문: \"로그인이 안 돼요\"\n본문 " + name, "owner_harness": None})
-        if nodes > 1:
-            doc["nodes"] = [{"id": "frame"}, {"id": "frame-alternative"}]
         if cycle:
             doc["parent_cycle_id"] = cycle
         if basis == "absent":
@@ -191,16 +199,18 @@ class Cases:
     def refused(self, word, route, hint=None):
         return "request=- delivery=refused reason=%s route=%s%s" % (word, route, (" " + hint) if hint else "")
 
-    def receipt(self, attempt):
+    def receipt(self, attempt, success=False):
         child = dict(attempt_id=attempt, status="done", readiness="ready", harness=self.harness,
-                     required_action="inspect-done-failure", reason="terminal-failure-or-unclosed")
-        return dict(schema_version=2, state="delivered", parent_attempt_id="att-parent",
-                    job_registry=str(self.jobs), children=[child])
+                     required_action="advance-completed" if success else "inspect-done-failure",
+                     reason="completed" if success else "terminal-failure-or-unclosed")
+        return dict(schema_version=2, state="ready" if success else "delivered", parent_attempt_id="att-parent",
+                    job_registry=str(self.jobs), children=[child],
+                    **({"delivery_classification": "success"} if success else {}))
 
-    def intent(self, attempt):
+    def intent(self, attempt, success=False):
         """The row columns of a completion the runtime intends to publish for ``attempt``."""
         return {"delivery_intent": "1", "delivery_id": "delivery-" + attempt, "delivery_row_revision": "original",
-                "delivery_receipt_digest": pending._canonical_receipt_digest(self.receipt(attempt))}
+                "delivery_receipt_digest": pending._canonical_receipt_digest(self.receipt(attempt, success))}
 
     def acked_by(self, sid):
         return ("codex-native-prompt:" if self.harness == "codex" else "fixture-render:") + sid
@@ -222,10 +232,10 @@ class Cases:
         self.assertEqual(sorted(sessions.glob("*.jsonl")) if sessions.exists() else [], [])
         self.assertEqual(pr.session_requests(self.harness, A)["out"], [])
 
-    def completion(self, meta):
+    def completion(self, meta, success=False):
         """The completion record the runtime publishes for ``meta`` (its exact identity and receipt)."""
         import dispatch_completion_join as join
-        receipt = self.receipt(meta["attempt_id"])
+        receipt = self.receipt(meta["attempt_id"], success)
         route, node, parent = join.pending_record_identity(meta, self.jobs)
         return pending.create(root=self.jobs.parent, recipient_kind=parent_completion(self.harness)["carrier"],
                               recipient_key=meta["parent_sid"], delivery_id="delivery-" + meta["attempt_id"],
@@ -234,11 +244,53 @@ class Cases:
                               receipt=receipt, receipt_digest=pending._canonical_receipt_digest(receipt),
                               row_revisions={meta["attempt_id"]: "original"})
 
-    def finish(self, attempt, status="done"):
+    def finish(self, attempt, status="done", failure=None):
         """The registry row's own terminal edge, in place (one row per attempt, as the delivery reader needs)."""
         lines = self.jobs.read_text().splitlines()
-        self.jobs.write_text("".join((line.replace("\trunning\t", f"\t{status}\t", 1)
-                                      if "attempt_id=%s," % attempt in line else line) + "\n" for line in lines))
+        self.jobs.write_text("".join((line.replace("\trunning\t", f"\t{status}\t", 1).replace(
+            "failure_class=pass", "failure_class=" + (failure or "pass"))
+                                      if ",attempt_id=%s," % attempt in line else line) + "\n" for line in lines))
+
+    def team(self, name, *, stage="running", parent=A, cycle=None, **owner):
+        """A team route as the runtime registers it: its depth-1 owner and the stage below it."""
+        doc, path = self.route(name, closed=False, shape="team", cycle=cycle)
+        attempt = "att-" + name
+        meta = self.row(attempt, "rt-" + name, doc=doc, parent=parent, node="", registered_worker="1",
+                        owner_route_id=doc["route_id"], owner_route_hash=doc["route_hash"], owner_route_file=str(path),
+                        **{"status": "running", **self.intent(attempt, True), **owner})
+        self.row(attempt + "-execute", "rt-" + name, doc=doc, parent=parent, depth="2", worker="stage", node="execute",
+                 status=stage, parent_attempt_id=attempt, parent_completion_delivery="parent-runtime-supervised")
+        return meta
+
+    def ends(self, meta, failure=None):
+        """The attempt ends and the runtime publishes its completion."""
+        self.finish(meta["attempt_id"], failure=failure)
+        self.completion(meta, success=failure is None)
+
+    @contextlib.contextmanager
+    def held_by_another(self, refused=True):
+        """The body is refused as the work of another session's route (or, not ``refused``, simply runs)."""
+        if not refused:
+            yield
+            return
+        with self.assertRaises(ValueError) as caught:
+            yield
+        self.assertEqual(caught.exception.reason, "work-parent-recovery-required")
+
+    def only_holder_acts(self, meta, holder, *others):
+        """`start`, `correct`'s next turn, a correction to a running owner and `close`: the holder's alone."""
+        import route_parent_close
+        import work_start
+        for sid in (*others, holder):
+            with mock.patch.object(work_start, "_current_parent_session_id", return_value=sid), \
+                    mock.patch.object(route_authority, "default_parent_session_id", return_value=sid):
+                rows = route_parent_close._rows(self.jobs)
+                for act in (work_start.require_route_parent, work_start.require_handed_holder):
+                    with self.subTest(by=sid, act=act.__name__), self.held_by_another(sid != holder):
+                        act(meta, self.jobs, meta["attempt_id"])
+                with contextlib.nullcontext() if sid == holder else self.assertRaisesRegex(
+                        Exception, "parent-close-owner-not-owned"):
+                    route_parent_close._require_stopper(rows, meta["attempt_id"], self.jobs)
 
     def sweep(self, sid):
         with mock.patch("dispatch_notice_state.keep_claim", return_value=True):
@@ -271,8 +323,6 @@ class Cases:
     def test_a_route_moves_in_any_state_and_its_completion_goes_once_to_the_receiver(self):
         """Running, waiting for its closure, passed, failed or blocked: the same hand-off, and from then on the
         completion, `correct`'s next turn and `close` are the receiver's alone."""
-        import route_parent_close
-        import work_start
         cases = {"running": dict(status="running"), "settling": dict(closed=False), "passed": {},
                  "failed": dict(failure_class="fail"), "blocked": dict(failure_class="blocked"),
                  "failed-open": dict(failure_class="fail", closed=False),
@@ -293,18 +343,207 @@ class Cases:
                     self.completion(meta)
                 self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B), self.sweep(A)),
                                  ([], [meta["attempt_id"]], [], []))
-                for sid in (A, B):
-                    with mock.patch.object(work_start, "_current_parent_session_id", return_value=sid), \
-                            mock.patch.object(route_authority, "default_parent_session_id", return_value=sid):
-                        rows = route_parent_close._rows(self.jobs)
-                        if sid == A:
-                            with self.assertRaises(Exception):
-                                work_start.require_route_parent(meta, self.jobs, meta["attempt_id"])
-                            with self.assertRaisesRegex(Exception, "parent-close-owner-not-owned"):
-                                route_parent_close._require_stopper(rows, meta["attempt_id"], self.jobs)
-                        else:
-                            work_start.require_route_parent(meta, self.jobs, meta["attempt_id"])
-                            route_parent_close._require_stopper(rows, meta["attempt_id"], self.jobs)
+                self.only_holder_acts(meta, B, A)
+
+    def test_a_team_route_moves_whole_at_any_point_and_its_work_goes_on(self):
+        """A stage runs, the owner rests between stages, or the owner ended with its completion not yet taken:
+        the hand-off is one binding of the owner. No row changes, the stage stays its owner's, and the
+        completion or the BLOCKED notice reaches the receiver once."""
+        import dispatch_completion_join as join
+        import work_start
+        for stage in ("running", "done"):
+            for failure in (None, "blocked", "fail"):
+                for ended_first in (False, True):
+                    name = "%s-%s-%s" % (stage, failure, ended_first)
+                    with self.subTest(case=name):
+                        meta = self.team(name, stage=stage)
+                        attempt = meta["attempt_id"]
+                        if ended_first:
+                            self.ends(meta, failure)
+                        registry = self.jobs.read_bytes()
+                        worker = join.exact_attempt_row(self.jobs, attempt + "-execute").metadata
+                        rc, out = self.hand(B, "rt-" + name)
+                        self.assertEqual(rc, 0, out)
+                        self.assertEqual(self.jobs.read_bytes(), registry)
+                        self.assertEqual([b["attempt"] for b in self.ledger_rows(B)[-1]["bindings"]], [attempt])
+                        self.assertEqual((worker["parent_attempt_id"], self.holder(worker)), (attempt, A),
+                                         "the stage's registered identity is what its owner joins it by")
+                        self.assertEqual(self.holder(meta), B)
+                        doc = json.loads((self.root / "routes" / ("rt-%s.json" % name)).read_text())
+                        if not ended_first:
+                            rows = work_start._rows(self.jobs)
+                            with mock.patch.object(work_start, "_current_parent_session_id", return_value=A), \
+                                    self.held_by_another():
+                                work_start._slot(doc, "owner", rows, self.jobs)      # `start` of a running route
+                            with mock.patch.object(work_start, "_current_parent_session_id", return_value=B):
+                                self.assertEqual(work_start._slot(doc, "owner", rows, self.jobs), attempt)
+                        self.only_holder_acts(meta, B, A)
+                        if not ended_first:
+                            self.ends(meta, failure)
+                        self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B), self.sweep(A)),
+                                         ([], [attempt], [], []))
+
+    def test_a_replaced_owners_completion_goes_to_the_receiver_whoever_registered_it(self):
+        """The owner dies and its replacement starts around the hand-off: registered by the sender just before,
+        or by the receiver after, it is the same job and its completion is the receiver's."""
+        for name, parent, before in (("early", A, True), ("late", B, False)):
+            with self.subTest(replacement=name):
+                meta = self.team(name)
+                doc = json.loads((self.root / "routes" / ("rt-%s.json" % name)).read_text())
+
+                def replace():
+                    attempt = "att-%s-next" % name
+                    return self.row(attempt, "rt-" + name, doc=doc, parent=parent, node="", status="running",
+                                    registered_worker="1", launch_started="1",
+                                    replacement_original_attempt_id=meta["attempt_id"],
+                                    **self.intent(attempt, True))
+                self.finish(meta["attempt_id"], failure="runtime")
+                following = replace() if before else None
+                self.assertEqual(self.hand(B, "rt-" + name)[0], 0)
+                following = following or replace()
+                self.assertEqual(self.holder(following), B)
+                self.ends(following)
+                self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B)), ([], [following["attempt_id"]], []))
+
+    def test_routes_of_shared_cycles_split_over_sessions_each_reach_their_own_holder_once(self):
+        """Six routes of two parent cycles in three sessions, as asked for on 12-22: a batch is what one session
+        holds of a cycle now. It waits for its own members only and arrives once, together."""
+        one, two = "cyc_" + "1" * 32, "cyc_" + "2" * 32
+        routes = {name: self.team(name, cycle=cycle) for name, cycle in (
+            ("a1", one), ("a2", one), ("b1", one), ("c1", two), ("c2", two), ("d1", two))}
+        att = lambda *names: sorted("att-" + name for name in names)  # noqa: E731
+        self.assertEqual(self.hand(B, "rt-b1")[0], 0)
+        self.assertEqual(self.hand(C, "rt-c1", "rt-c2")[0], 0)
+        self.assertEqual(self.hand(D, "rt-d1")[0], 0)
+        everyone = lambda: tuple(self.sweep(sid) for sid in (A, B, C, D))  # noqa: E731
+        for name in ("a1", "b1", "c1"):
+            self.ends(routes[name])
+        self.assertEqual(everyone(), ([], att("b1"), [], []), "a1 waits for a2, c1 for c2; b1 for nobody")
+        self.ends(routes["c2"])
+        self.assertEqual(everyone(), ([], [], att("c1", "c2"), []))
+        self.ends(routes["a2"])                              # never handed: it arrives together, as before
+        self.assertEqual(everyone(), (att("a1", "a2"), [], [], []))
+        self.ends(routes["d1"], "blocked")
+        self.assertEqual(everyone(), ([], [], [], att("d1")))
+        self.assertEqual(everyone(), ([], [], [], []))
+
+    def test_a_batch_waits_while_its_lineage_cannot_be_read(self):
+        cycle = "cyc_" + "3" * 32
+        first, second = self.team("u1", cycle=cycle), self.team("u2", cycle=cycle)
+        self.ends(first), self.ends(second)
+        import dispatch_notice_state as notices
+        record = pending.read(self.jobs.parent, A, first["delivery_id"])
+        look = lambda: notices.resolve_delivery_batch(self.jobs, record, recipient_key=A,  # noqa: E731
+                                                      delivery_root=self.jobs.parent)
+        self.assertEqual((look()["held"], len(look()["delivery_ids"])), (False, 2))
+        with mock.patch.object(handover, "_pass_lineage_graph", side_effect=OSError("ledger")):
+            self.assertTrue(look()["held"])
+
+    def test_the_frame_pair_moves_together_and_arrives_at_once(self):
+        doc, _ = self.route("pair", closed=False, shape="team")
+        legs = [self.row("att-pair-" + node, "rt-pair", doc=doc, worker="frame", node=node, status="running",
+                         registered_worker="1", **self.intent("att-pair-" + node, True))
+                for node in ("frame", "frame-alternative")]
+        self.ends(legs[0])
+        self.assertEqual(self.hand(B, "rt-pair")[0], 0)
+        self.assertEqual([b["node"] for b in self.ledger_rows(B)[0]["bindings"]], ["frame", "frame-alternative"])
+        self.assertEqual((self.sweep(A), self.sweep(B)), ([], []), "the ended leg waits for its pair")
+        self.ends(legs[1])
+        self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B)),
+                         ([], sorted(leg["attempt_id"] for leg in legs), []))
+
+    def test_the_correct_command_takes_a_handed_routes_text_from_its_holder_only(self):
+        import dispatch_owner_input
+        import work_start
+        meta = self.team("text")
+        message = self.root / "message.md"
+        message.write_text("one more thing")
+        sent = []
+
+        def correct(sid):
+            out = io.StringIO()
+            with mock.patch.object(work_start, "_current_parent_session_id", return_value=sid), \
+                    mock.patch.object(dispatch_owner_input, "submit",
+                                      side_effect=lambda *a, **k: sent.append(sid) or {"state": "queued"}), \
+                    mock.patch.object(sys, "argv", ["capability-route.py", "correct", "--attempt-id", meta["attempt_id"],
+                                                    "--message-file", str(message), "--jobs", str(self.jobs)]), \
+                    contextlib.redirect_stdout(out):
+                code = capability_route.main()
+            return code, json.loads(out.getvalue().splitlines()[0])
+        self.assertEqual((correct(A)[0], correct(C)[0]), (0, 0), "an unhanded route still takes a relayed text")
+        self.assertEqual(self.hand(B, "rt-text")[0], 0)
+        code, refusal = correct(A)
+        self.assertEqual((code, refusal["state"], refusal["reason"], refusal["holder"]),
+                         (69, "not-admitted", "work-parent-recovery-required", self.harness + ":" + B))
+        self.assertEqual(correct(B)[0], 0)
+        self.assertEqual(sent, [A, C, B])
+
+    def test_a_unit_routes_leg_moves_like_any_other_job(self):
+        doc, _ = self.route("unit")
+        meta = self.row("att-unit", "rt-unit", doc=doc, worker="support", node="unit", capability="unit")
+        self.completion(meta)
+        self.assertEqual(self.hand(B, "rt-unit")[0], 0)
+        self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B)), ([], ["att-unit"], []))
+        self.only_holder_acts(meta, B, A)
+
+    def test_a_question_the_route_waits_on_is_asked_of_the_receiver(self):
+        """A human gate a stage raised and a blocked owner: both name the session that holds the route now, so the
+        person's answer continues it there."""
+        import human_gate_observation as gates
+        meta = self.team("asks")
+        doc = json.loads((self.root / "routes" / "rt-asks.json").read_text())
+        self.jobs.write_text(self.jobs.read_text().replace("now\t", "%d\t" % time.time()))
+        journal = self.jobs.parent / "workflow" / doc["route_id"] / "journal.jsonl"
+        journal.parent.mkdir(parents=True)
+        journal.write_text(json.dumps({"at": "2026-12-22T01:02:03Z", "route_id": doc["route_id"],
+                                       "route_hash": doc["route_hash"], "workflow_state": "BLOCKED_HUMAN_GATE",
+                                       "evidence": {"gate": "scope-change"}}) + "\n")
+
+        def asked(source):
+            with mock.patch.object(gates, "_WAIT_MEMO", type(gates._WAIT_MEMO)()):
+                found = gates.read_answer_waits(jobs_paths=[self.jobs], now=time.time() + 5)
+            return [(item["owner"]["session_id"], item["owner"]["harness"]) for item in found["items"]
+                    if (item["source"], item["route_id"]) == (source, doc["route_id"])]
+        self.assertEqual(asked("S2"), [(A, self.harness)])
+        self.assertEqual(self.hand(B, "rt-asks")[0], 0)
+        self.assertEqual(asked("S2"), [(B, self.harness)])
+        journal.unlink()
+        self.finish(meta["attempt_id"], failure="blocked,note=dead-worker-blocked")
+        self.assertEqual(asked("S3"), [(B, self.harness)])
+
+    def test_another_sessions_ledger_written_during_the_hand_off_refuses_nothing(self):
+        """12-22 14:17: a session that starts or folds its ledger while the lineage is read fails that one read.
+        It is read again, and one observation judges every route asked for."""
+        first, second = self.team("busy1"), self.team("busy2")
+        sessions, real, reads = st.state_root() / "sessions", handover._build_lineage_graph_uncached, []
+        sessions.mkdir(parents=True, exist_ok=True)
+
+        def another_session_starts(*args, **kwargs):
+            reads.append(1)
+            if len(reads) in (1, 2, 4):
+                (sessions / ("other%d.jsonl" % len(reads))).write_text("")
+            return real(*args, **kwargs)
+        with mock.patch.object(handover, "_build_lineage_graph_uncached", another_session_starts):
+            rc, out = self.hand(B, "rt-busy1", "rt-busy2")
+        self.assertEqual(rc, 0, out)
+        self.assertGreaterEqual(len(reads), 5)
+        self.assertEqual((self.holder(first), self.holder(second)), (B, B))
+        with mock.patch.object(handover, "_pass_lineage_graph", side_effect=OSError("lineage-directory-changed")):
+            rc, out = self.hand(C, "rt-busy1", who=B)
+        self.assertEqual((rc, out), (1, "request=- delivery=refused reason=handover-unrecorded route=rt-busy1 "
+                                        "detail=lineage-directory-changed"))
+
+    def test_every_refused_route_says_why_and_nothing_moves(self):
+        good = self.team("good")
+        self.team("foreign", parent=C)
+        self.team("stopped", stage="done", status="cancelled")
+        rc, out = self.hand(B, "rt-foreign", "rt-good", "rt-stopped")
+        self.assertEqual((rc, out.splitlines()), (1, [
+            self.refused("route-not-held", "rt-foreign", "hint=only the session that holds the route now can hand it over"),
+            self.refused("route-closed", "rt-stopped",
+                         "hint=this route cannot take a later request; start new work from the receiver")]))
+        self.assertEqual(self.holder(good), A)
+        self.nothing_written()
 
     def test_the_stewards_running_route_count_follows_the_holder(self):
         import dispatch_supervision as supervision
@@ -406,13 +645,6 @@ class Cases:
         self.row("att-legacy", "rt-legacy", doc=legacy)
         self.assertEqual(self.hand(B, "rt-legacy")[0], 0)
 
-    def test_frame_legs_alone_read_as_a_multistep_route(self):
-        frame, _ = self.route("legs", nodes=2)
-        self.row("att-legs-a", "rt-legs", doc=frame, worker="frame", node="frame")
-        self.row("att-legs-b", "rt-legs", doc=frame, worker="frame", node="frame-alternative")
-        self.assertEqual(self.hand(B, "rt-legs")[1].split(" hint=")[0], self.refused("route-multistep", "rt-legs"))
-        self.nothing_written()
-
     def test_a_turn_the_sender_starts_after_the_last_look_goes_once_to_the_receiver(self):
         """A known limit, pinned: started in the milliseconds after the last look, the turn's completion goes to
         the current holder once (sender 0, receiver 1, nothing twice)."""
@@ -457,18 +689,6 @@ class Cases:
         UC.submit(self.jobs, self.ids["rt-kept"], "a later request that waits for a seat")   # its turn has not started
         self.assertEqual(self.hand(B, "rt-kept")[0], 0)
         self.assertEqual(self.holder(meta), B)
-
-    def test_a_multistep_route_is_refused_by_its_kind(self):
-        hint = "hint=only a one-step route moves; leave it here or let the receiver start new work"
-        frame, _ = self.route("frame", nodes=2)
-        self.row("att-frame", "rt-frame", doc=frame)
-        cycle, _ = self.route("cycle", cycle="cycle-plan")
-        self.row("att-cycle", "rt-cycle", doc=cycle)
-        self.resting("sealed", managed_sealed_batch_id="batch-1", managed_sealed_attempt_ids="att-sealed")
-        for route in ("rt-frame", "rt-cycle", "rt-sealed"):
-            with self.subTest(route=route):
-                self.assertEqual(self.hand(B, route), (1, self.refused("route-multistep", route, hint)))
-        self.nothing_written()
 
     def test_a_route_with_no_later_turn_is_refused(self):
         hint = "hint=this route cannot take a later request; start new work from the receiver"
@@ -577,7 +797,7 @@ class Cases:
         meta = self.resting("r1")
         with mock.patch.object(handover, "_append_transition_row", side_effect=OSError("disk")):
             self.assertEqual(self.hand(B, "rt-r1"),
-                             (1, "request=- delivery=refused reason=handover-unrecorded route=rt-r1"))
+                             (1, "request=- delivery=refused reason=handover-unrecorded route=rt-r1 detail=disk"))
         self.assertEqual(self.holder(meta), A)
         self.nothing_written()
         with mock.patch.object(peer_message, "prepare_peer_message", side_effect=OSError("seal")):

@@ -448,19 +448,21 @@ def _route_refusal(me, recipient, routes):
 
 
 def _route_refused(exc, routes):
-    """The refusal line, ending with what to do instead (``hint=``, en/ko catalog) when there is one."""
+    """One refusal line per route that cannot move, each ending with what to do instead (``hint=``, en/ko
+    catalog) when there is one. An error that is no refusal says what it was (``detail=``)."""
     import dispatch_seat_handover as handover
-    if isinstance(exc, handover.RouteAssignmentRefused):
-        word, named = exc.args[0], exc.args[1:]
-    else:
+    if not isinstance(exc, handover.RouteAssignmentRefused):
         unreadable = isinstance(exc, (handover.RegistryUnreadable, TypeError))
-        word, named = ("registry-unreadable" if unreadable else "handover-unrecorded"), ()
-    try:
-        import work_intent
-        hint = {"hint": work_intent.ui_translator()("handover.refused." + word)}
-    except Exception:  # noqa: BLE001 - an error word has no entry; the line stands alone
-        hint = {}
-    return _refuse("request=-", word, 1, route=",".join(named or routes), **hint)
+        return _refuse("request=-", "registry-unreadable" if unreadable else "handover-unrecorded", 1,
+                       route=",".join(routes), detail=" ".join(str(exc).split()) or type(exc).__name__)
+    for word, route in exc.args:
+        try:
+            import work_intent
+            hint = {"hint": work_intent.ui_translator()("handover.refused." + word)}
+        except Exception:  # noqa: BLE001 - the line stands alone
+            hint = {}
+        _refuse("request=-", word, 1, route=route or ",".join(routes), **hint)
+    return 1
 
 
 def _recipient_ended(recipient):
