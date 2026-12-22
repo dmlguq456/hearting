@@ -918,7 +918,7 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions),MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
@@ -1088,7 +1088,61 @@ function listRows(t,entries,inner){
   return view.rows;
 }
 // 12-22: the messages popup's list as the panel's values are now, the opened ones with their rows.
-function messagesListing(t,inner=Math.max(1,t.width-4)){return panelView.messagesEntries({model:panelModel,columns:inner,cellWidth,open:t.items,configuration:displayConfiguration});}
+function messagesListing(t,inner=Math.max(1,t.width-4)){return panelView.messagesEntries({model:panelModel,columns:inner,cellWidth,open:t.items,configuration:displayConfiguration,past:pastList(t)});}
+// 12-22: the messages popup's past ones: what closed in the last seven days and does not stand in its list above any more. Read only as the
+// person gets there, a small answer each, one at a time, by the popup's own held backend: how many there are when the popup opens (and once more
+// when the panel says that changed, `requests_past`), the lines once unfolded (`PAST_ROWS` at a time), one's content once it is opened. A
+// drawing and a projection read nothing. `t.past`: `items` as read (null before), the lines and contents by id (null: could not be read),
+// `most` lines shown, `next` the first one `+N more` brings; `unread`: the last read did not come, and the next press asks again.
+const PAST_ROWS=30;
+function pastList(t){
+  const p=t.past,of=v=>Array.isArray(v)?v:[];if(!p||!panelModel.requests_past)return null;
+  const above=new Set([...of(panelModel.requests),...of(panelModel.discussions)].flatMap(r=>r?[r.id,r.discussion]:[]));
+  const items=p.items&&p.items.filter(i=>!above.has(i.id)&&p.rows[i.id]!==null);
+  return items&&!items.length?null:{...p,items,open:t.fold.has('past')};
+}
+function askPast(t){
+  const sign=panelModel.requests_past||'',p=t.past=t.past||{items:null,rows:{},whole:{},most:PAST_ROWS,next:0,sign:'',asking:false,unread:false};
+  if(!sign||p.asking||p.unread)return;
+  const columns=Math.max(20,Math.min(200,panelView.popupWidth(cols,'table')-4)),selected=selection,list=pastList(t),shown=list?.open?(list.items||[]).slice(0,p.most):[];
+  const lines=shown.filter(i=>p.rows[i.id]===undefined).slice(0,PAST_ROWS);
+  // (a body's drawn tables are of one width: at another it is read again)
+  const opened=shown.find(i=>t.items.has('i:past:'+i.id)&&(p.whole[i.id]===undefined||p.whole[i.id]?.body_parts&&p.whole[i.id].columns!==columns));
+  const [part,asked]=p.sign!==sign?['count',[]]:lines.length?['rows',lines]:opened?['detail',[opened]]:['',[]];
+  if(!part)return;
+  p.asking=true;
+  heldRead('MESSAGES',{kind:'past',part,columns,...(asked.length?{ids:asked.map(i=>i.of||i.id)}:{})},12000).then(result=>{
+    p.asking=false;
+    if(table!==t)return;
+    // (another session, or this one selected again: what was read is not carried over)
+    if(selected!==selection){t.past=null;askPast(t);queueDisplay();return;}
+    if(part==='count'){
+      p.sign=sign;
+      if(result?.ok&&Array.isArray(result.items)){
+        const was=new Map((p.items||[]).map(i=>[i.id,i.at]));p.items=result.items;
+        for(const i of p.items)if(was.get(i.id)!==i.at){delete p.rows[i.id];delete p.whole[i.id];}
+      }else if(!p.items){p.sign='';p.unread=true;}
+    }else if(part==='rows'){
+      if(result?.ok&&Array.isArray(result.rows))for(const i of asked)p.rows[i.id]=result.rows.find(r=>r.id===i.id)||null;
+      else p.unread=true;
+    }else p.whole[opened.id]=result?.ok&&result.item?{...result.item,columns}:null;
+    pastSettle(t);askPast(t);queueDisplay();
+  });
+}
+// Where the choice stands once lines came: the first one `+N more` brought; under the head just unfolded, as many lines as the popup has room for.
+function pastSettle(t){
+  const p=t.past,next=p.next&&pastList(t)?.items?.[p.next];
+  if(next&&p.rows[next.id]&&t.sel==='a:past'){t.sel='i:past:'+next.id;p.next=0;t.reveal=true;}
+  if(t.sel==='h:past'&&t.fold.has('past')){t.listing=messagesListing(t);t.scroll=statusList.layout(t.listing,t).at;t.reveal=true;}
+}
+// After a press on one of its lines: the head unfolded or folded, `+N more`, one opened or closed.
+function pastPress(t,key){
+  const p=t.past;if(!p||!/^[hia]:past(:|$)/.test(key))return;
+  p.unread=false;
+  if(key==='a:past'&&!p.next){p.next=p.most;p.most+=PAST_ROWS;}
+  const id=key.slice(7);if(p.whole[id]===null&&!t.items.has(key))delete p.whole[id];
+  pastSettle(t);askPast(t);
+}
 // 12-22: the MEM popup's list: the records read for it, or the panel's five while there are none. (Made again only when what it is made of
 // changed, as the board's entries: a drawing does not lay ninety records out again.)
 function memoryListing(t,inner=Math.max(1,t.width-4)){
@@ -1709,6 +1763,7 @@ function openPopup(name,open='',page=false){
   if(block.focused)block.leave();
   if(name==='MESSAGES'){
     blockAction('r');
+    askPast(table);
     messagesOpen(table,open);
   }
   else if(name==='SHELL'||name==='SCHEDULED'){}
@@ -1810,7 +1865,7 @@ function statusActivate(t,key){
   const did=statusList.press(t,statusList.layout(t.listing,t),key);
   if(did==='full')statusFull(t);
   else if(did==='link')boardLink(t,key);
-  else if(did){t.reveal=true;if(did==='item')askDetail(t,key);queueDisplay();}
+  else if(did){t.reveal=true;if(did==='item')askDetail(t,key);if(t.kind==='MESSAGES')pastPress(t,key);queueDisplay();}
 }
 // 11-21: an item of the backlog whose indented lines are not in the list answer (`lazy`, the titles being all the answer carries) has them asked for
 // when it is opened (`part: 'detail'`, one small read), and kept in `t.more` for the as long as the list stands. One ask per item at a time; an answer
@@ -2421,6 +2476,8 @@ async function projection() {
     const key=JSON.stringify([harness==='claude'?null:[data.footer,data.segments],data.lines,data.block,data.questions,data.help,data.native_footer,data.panel,
       harness==='codex'?[displayValues.model,displayValues.effort]:null,cols,expanded,currentDelivery,heldBytes,state,shownState(),upgradeNoteNow()]);
     if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
+    // (the messages popup's past ones: asked only when what is past changed, or a line or a content of them is still to read)
+    if(table?.kind==='MESSAGES')askPast(table);
   }finally{projecting=false;if(projectionPending)queueProjection();}
 }
 // Claude's statusline row may be blanked only while this visible panel paints
