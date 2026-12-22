@@ -190,7 +190,7 @@ from capability_route_compose import (  # noqa: F401
     _compose_default_children, _compose_default_jobs, _compose_default_owners,
     _compose_graph_order_violation, _compose_inputs, _compose_preparation_key,
     _compose_readiness, _compose_shared_spec_prds, _compose_spec_read_notice,
-    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins,
+    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins, _off_tier_pin_warnings,
     _frame_brief_finder, _frame_pin_rows, _inherited_selection_pins, _inherits_frame_worktree,
     _kept_dependencies, _leg_compose_kwargs, _leg_evidence, _main_session_only_models,
     _parse_selection_pins, _pin_change_probe, _record_access_change,
@@ -2405,7 +2405,7 @@ def main():
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
-        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings):
+        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings,*_off_tier_pin_warnings(route)):
             print(line,file=sys.stderr)
         _plan_for_card, _plan_source_for_card = a._route_chain_plan
         # Starting this route may create its campaign. Keep this invocation's

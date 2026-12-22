@@ -34,6 +34,8 @@ _HERDR_INTEGRATION_ID = re.compile(r"^(?:#|//)\s*HERDR_INTEGRATION_ID=(\S+)\s*$"
 _HISTORY_BEGIN = "# BEGIN hearting previous-conversation"
 _HISTORY_END = "# END hearting previous-conversation"
 _HISTORY_META = re.compile(r"(?m)^# HEARTING_HISTORY_META=(\{[^\n]+\})\n")
+AUTOSTART_UNIT = "hearting-herdr.service"
+_AUTOSTART_MARK = b"\nDescription=Start the Herdr server at boot (hearting)\n"
 
 
 def _history_path(env=None) -> Path:
@@ -47,15 +49,18 @@ def _history_path(env=None) -> Path:
     return config_home / "herdr" / "config.toml"
 
 
-def _herdr_executable(env, which=None) -> str | None:
+def _herdr_command(env, which=None) -> Path | None:
     which = shutil.which if which is None else which
     found = which("herdr", path=env.get("PATH"))
     if found:
-        return str(Path(found).expanduser().resolve())
+        return Path(found).expanduser().absolute()
     local = Path(env.get("HOME", str(Path.home()))) / ".local/bin/herdr"
-    if local.is_file() and os.access(local, os.X_OK):
-        return str(local.resolve())
-    return None
+    return local if local.is_file() and os.access(local, os.X_OK) else None
+
+
+def _herdr_executable(env, which=None) -> str | None:
+    found = _herdr_command(env, which)
+    return str(found.resolve()) if found else None
 
 
 def _has_history_binding(keys: dict) -> bool:
@@ -284,6 +289,153 @@ def restore_history_key(*, dry_run=False, env=None, runner=None, which=None) -> 
     except (OSError, UnicodeError, ValueError, tomllib.TOMLDecodeError, safe_fs.SafetyError,
             subprocess.SubprocessError) as exc:
         return {**result, "status": "preserved-modified", "detail": type(exc).__name__}
+
+
+def _systemctl(*arguments: str) -> tuple[bool, str]:
+    import distribution
+    return distribution._run_scheduler(["systemctl", "--user", *arguments])
+
+
+def _autostart_unavailable() -> str:
+    """Why this system cannot hold a user service, in one line; empty when it can."""
+    import distribution
+    if distribution.scheduler_kind() != "systemd-user":
+        return "this system has no systemd user manager"
+    ok, detail = _systemctl("show", "--property=Version")
+    return "" if ok else "no systemd user manager answers (" + detail.splitlines()[0] + ")"
+
+
+def _autostart_search_path(command: Path) -> str:
+    """PATH for Herdr and every window it opens: install locations, then the user manager's own.
+
+    Never the caller's. An agent session puts folders of its own first (its guarded
+    `rm`, a worker's home); in the unit they would reach every window after the
+    session is gone, and each session would write a different file. Each window's
+    shell startup adds the rest, as it does today.
+    """
+    import distribution
+    import session_shell_install
+    _, report = _systemctl("show-environment")
+    system = next((row[len("PATH="):] for row in report.splitlines() if row.startswith("PATH=/")),
+                  "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    installed = (session_shell_install._bin(), distribution.bin_dir(), command.parent)
+    return ":".join(dict.fromkeys([*map(str, installed), *system.split(":")]))
+
+
+def _autostart_body(command: Path, env) -> bytes:
+    """The unit that starts what a person's first `herdr` starts.
+
+    Every window and detached worker lives in this unit's cgroup, where the
+    defaults of a service are harsher than those of the login session Herdr
+    otherwise runs in. KillMode: stopping Herdr, or replacing it in place during
+    its own update, must not end the detached workers or the replacement. The
+    OOM lines: one worker killed for memory must not end every window, and the
+    windows are not the first to be picked.
+    """
+    import distribution
+    values = {"PATH": _autostart_search_path(command),
+              **{name: env[name] for name in ("XDG_CONFIG_HOME", "HERDR_CONFIG_PATH") if env.get(name)}}
+    environment = "".join(
+        distribution._systemd_environment_line(name, value) + "\n" for name, value in values.items())
+    return (
+        "[Unit]"
+        + _AUTOSTART_MARK.decode()
+        + "\n[Service]\n"
+        + environment
+        + f"ExecStart={distribution._systemd_quote(command)} server\n"
+        "KillMode=process\n"
+        "OOMPolicy=continue\n"
+        "OOMScoreAdjust=100\n"
+        "ManagedOOMPreference=omit\n"
+        "\n[Install]\n"
+        "WantedBy=default.target\n"
+    ).encode("utf-8")
+
+
+def _autostart_file():
+    """The unit's path, its captured state, and whether the file is someone else's."""
+    import distribution
+    path = distribution._systemd_paths()[0].with_name(AUTOSTART_UNIT)
+    before = safe_fs.capture_state(path, include_payload=True)
+    foreign = before.kind != "missing" and _AUTOSTART_MARK not in (before.payload or b"")
+    return path, before, foreign
+
+
+def _linger_note() -> str:
+    import distribution
+    ok, value = distribution._run_scheduler(
+        ["loginctl", "show-user", str(os.getuid()), "--property=Linger", "--value"])
+    return ("it waits for your first login; `loginctl enable-linger` removes that wait"
+            if ok and value == "no" else "")
+
+
+def autostart_status() -> dict:
+    result = {"path": "", "changed": False, "detail": ""}
+    try:
+        path, before, foreign = _autostart_file()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {**result, "status": "failed", "detail": str(exc)}
+    result["path"] = str(path)
+    if before.kind == "missing" or foreign:
+        return {**result, "status": "disabled"}
+    reason = _autostart_unavailable()
+    if reason:
+        return {**result, "status": "skipped", "detail": reason}
+    if not _systemctl("is-enabled", AUTOSTART_UNIT)[0]:
+        return {**result, "status": "disabled"}
+    return {**result, "status": "enabled", "detail": _linger_note()}
+
+
+def set_autostart(enabled: bool, *, dry_run=False, env=None, which=None) -> dict:
+    """Write and enable, or disable and remove, the one user service that runs `herdr server`.
+
+    Neither direction starts or stops a Herdr: the choice takes effect at the next boot.
+    """
+    env = os.environ if env is None else env
+    result = {"path": "", "changed": False, "detail": ""}
+    try:
+        path, before, foreign = _autostart_file()
+        result["path"] = str(path)
+        if not enabled and before.kind == "missing":
+            return {**result, "status": "disabled"}
+        if foreign:
+            return {**result, "status": "preserved-foreign", "detail": f"{path} is not Hearting's"}
+        reason = _autostart_unavailable()
+        if reason:
+            return {**result, "status": "skipped", "detail": reason}
+        auth = safe_fs.authority(path, owner="herdr-autostart", allowed_paths=(path,), expected=before)
+        if not enabled:
+            if dry_run:
+                return {**result, "status": "planned", "changed": True}
+            ok, detail = _systemctl("disable", AUTOSTART_UNIT)
+            if not ok:
+                return {**result, "status": "failed", "detail": detail}
+            if _systemctl("is-active", AUTOSTART_UNIT)[0]:
+                # A reload without the file would put a service's default stop rules
+                # on the Herdr, and every window, that runs from this unit now.
+                return {**result, "status": "disabled", "changed": True, "detail":
+                        "Herdr runs from it now, so the inert file stays; repeat after the next boot"}
+            safe_fs.remove_exact(auth)
+            _systemctl("daemon-reload")
+            return {**result, "status": "disabled", "changed": True}
+        command = _herdr_command(env, which)
+        if command is None:
+            return {**result, "status": "skipped", "detail": "herdr is not installed"}
+        body = _autostart_body(command, env)
+        if before.payload == body and _systemctl("is-enabled", AUTOSTART_UNIT)[0]:
+            return {**result, "status": "enabled", "detail": _linger_note()}
+        if dry_run:
+            return {**result, "status": "planned", "changed": True}
+        if before.payload != body:
+            safe_fs.atomic_write_bytes(auth, body, 0o644, create_parents=True)
+        for arguments in (("daemon-reload",), ("enable", AUTOSTART_UNIT)):
+            ok, detail = _systemctl(*arguments)
+            if not ok:
+                return {**result, "status": "failed", "changed": True, "detail": detail}
+        return {**result, "status": "enabled", "changed": True,
+                "detail": _linger_note() or "Herdr starts at the next boot"}
+    except (OSError, ValueError, RuntimeError) as exc:  # SafetyError, DistributionError included
+        return {**result, "status": "failed", "detail": str(exc)}
 
 
 def installed_by_herdr(path: Path, integration_id: str) -> bool:
