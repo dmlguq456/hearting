@@ -422,6 +422,10 @@
    "en": "close: {command}",
    "ko": "닫기: {command}"
   },
+  "backlog.notice.linked": {
+   "en": "backlog: \"{title}\" — linked to {ref} · ",
+   "ko": "backlog: \"{title}\" — {ref} 맡은 작업으로 이어 둠 · "
+  },
   "backlog.notice.named": {
    "en": "backlog: \"{title}\" — last memo mentions {ref} · ",
    "ko": "backlog: \"{title}\" — 마지막 메모가 {ref} 적음 · "
@@ -2349,6 +2353,26 @@
   "fleet.output.unreadable_because": {
    "en": "could not read · {reason}",
    "ko": "읽지 못함 · {reason}"
+  },
+  "fleet.overview.link_discussion": {
+   "en": "discuss",
+   "ko": "토론"
+  },
+  "fleet.overview.link_open": {
+   "en": "request",
+   "ko": "요청"
+  },
+  "fleet.overview.link_partial": {
+   "en": "partial",
+   "ko": "일부 답"
+  },
+  "fleet.overview.link_steward": {
+   "en": "steward",
+   "ko": "감독"
+  },
+  "fleet.overview.link_watched": {
+   "en": "watched",
+   "ko": "감독"
   },
   "fleet.overview.number_chip": {
    "en": "mismatch {count}",

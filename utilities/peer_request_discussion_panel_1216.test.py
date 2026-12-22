@@ -19,7 +19,11 @@
 9. the timeline of an ended discussion: a cancel or a refusal of a record's later (ordinary) revision is not its step, a record its opener
    revised keeps the answers its opening took, with no synthesis written and no conclusion there is no synthesis step, and the synthesis a
    new revision wrote stands at that revision, before a later cancel of the other record;
-10. `show` guides the opener's synthesis with its first line `결론: …` (in the person's language), a guide only.
+10. `show` guides the opener's synthesis with its first line `결론: …` (in the person's language), a guide only;
+11. the opener's follow-up that has not reached a session reads so in the opener's box, and no final answer is owed by that session
+    until it arrives;
+12. an automatic summary is stored as who and which step and read in the reader's language (box and `show`); an older record's
+    sentence is read as it stands.
 """
 
 import os
@@ -172,7 +176,7 @@ class DiscussionShown(requests.Fixture):
         rc, out = self.cli(A, "request", root, "A new direction for bee", "--rev", "v2")
         self.assertEqual(rc, 0, out)
         summary = pr.load(root)["discussion_pair"]["summary"]
-        self.assertTrue(summary.startswith("결론: Keep one retry\n"), summary)
+        self.assertEqual(summary["result"], ["Keep one retry"], summary)
         self.assertEqual(pr.load(second)["state"], "open")
         now = time.time()
         for who in (A, D):
@@ -367,6 +371,69 @@ class DiscussionShown(requests.Fixture):
                 rc, shown = self.show(A, root)
                 self.assertEqual(rc, 0, shown)
                 self.assertIn('next=%s %s "<%s>" --synthesis' % (pr.REQUEST_COMMAND, root, placeholder), shown.splitlines())
+
+    def test_11_an_undelivered_follow_up_reads_so_in_the_openers_box(self):
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.partial(second, D)
+        self.hold = True
+        rc, out = self.cli(A, "request", root, "what dee said")
+        self.assertEqual(rc, 0, out)
+        self.hold = False
+        ref, = pr.load(root)["revisions"][0]["followups"]
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+        views, watched = session_shell._request_views(A[0], A[1], time.time())
+        self.assertIn(str(pm._pending_path(ref)), watched)
+        box, = session_panel.discussion_rows(views, time.time(), tag_of, own=A)
+        bee, dee = box["members"]
+        self.assertEqual(bee["delivery"]["head"], session_panel.ui_text("peer.delivery.waiting"))
+        self.assertNotIn("delivery", dee)
+        # No final answer is owed by [bb] yet: the next turn is the opener's follow-up to [dd].
+        self.assertEqual(([e["tag"] for e in box["next"]["who"]], box["next"]["word"]), (["aa"], self.word("discussion_followup")))
+        self.assertTrue(self.ack(ref, B))
+        views, _ = session_shell._request_views(A[0], A[1], time.time())
+        box, = session_panel.discussion_rows(views, time.time(), tag_of, own=A)
+        self.assertNotIn("delivery", box["members"][0])
+        self.assertEqual(([e["tag"] for e in box["next"]["who"]], box["next"]["word"]), (["bb"], self.word("request_state_final")))
+
+    def test_12_an_automatic_summary_is_worded_in_the_readers_language(self):
+        root, second = self.open_pair()
+        self.partial(root, B)
+        rc, out = self.cli(A, "request", root, "--cancel")
+        self.assertEqual(rc, 0, out)
+        record = pr.load(root)
+        bee = pr._name(record["recipient"])
+        summary = record["discussion_pair"]["summary"]
+        self.assertEqual(summary, {"result": ["Keep one retry"], "evidence": [{"id": root, "n": 1}], "remaining": [
+            {"who": bee, "stage": "final"}, "Crash", {"who": pr._name(pr.load(second)["recipient"]), "stage": "final"}]})
+        for stored in (summary, record["cancel"]["summary"]):
+            self.assertIsInstance(stored, dict)
+        for lang, final, evidence, label in (("en", "final answer", "%s rev 1 report 1" % root, "dissent:"),
+                                             ("ko", "최종 답", "%s 판 1 답 1" % root, "남은 이견:")):
+            with self.subTest(lang=lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                (box,), _rows = self.boxes(A, time.time())
+                lines = {line["label"]: line["text"] for line in box["lines"]}
+                self.assertEqual(lines[label], "[bb] %s · Crash · [dd] %s" % (final, final))
+                self.assertEqual(lines[self.word("discussion_evidence")], evidence)
+                self.assertEqual(box["mark"], "✓")
+                self.assertNotIn("synthesis", box["popup"])
+                rc, shown = self.show(A, root)
+                self.assertIn("%s [%s] %s · Crash" % (label, bee, final), shown)
+                self.assertIn(evidence, shown)
+        # An older record holds the sentence itself: it is read as it stands, in any language.
+        old = "결론: Keep one retry\n남은 이견: [%s] 최종 답\n근거: %s 판 1 답 1" % (bee, root)
+        for rq in (root, second):
+            stored = pr.load(rq)
+            stored["cancel"]["summary"] = old
+            if rq == root:
+                stored["discussion_pair"]["summary"] = old
+            pr._store(stored)
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            (box,), _rows = self.boxes(A, time.time())
+            self.assertEqual([line["text"] for line in box["lines"]],
+                             ["Keep one retry", "[bb] 최종 답", "%s 판 1 답 1" % root])
+            rc, shown = self.show(A, root)
+            self.assertIn(old, shown)
 
     def test_2_the_notice_line_says_discussion_and_deadline(self):
         root, _second = self.open_pair()
