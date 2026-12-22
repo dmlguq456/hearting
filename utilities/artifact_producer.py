@@ -1235,6 +1235,13 @@ class _PrepareBeginIndex(Exception):
         self.reopen_event = reopen_event
 
 
+def open_empty_root(root: Path, allocator: Optional[artifact_identity.IdAllocator] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """The first writing into an artifact root with nothing in it opens it: a cycle's (`begin`), or a discussion's record (`discuss.py`)."""
+    alloc = allocator or artifact_identity.IdAllocator()
+    return activate(root, repository_id=alloc.allocate("repository"), artifact_root_id=alloc.allocate("artifact_root"),
+                    activation_kind="bootstrap-empty-root", adopt_existing_identity=True, now=now)
+
+
 def _begin_cycle_record_once(
     root: Path,
     *,
@@ -1304,12 +1311,7 @@ def _begin_cycle_record_once(
             raise ProducerError("producer-binding-required", "route-cycle-absent")
         # D-73: bootstrap-first identity. MUST stay above the admission lock at
         # :547 -- activate() acquires the same lock and would self-deadlock.
-        activate(root,
-                 repository_id=alloc.allocate("repository"),
-                 artifact_root_id=alloc.allocate("artifact_root"),
-                 activation_kind="bootstrap-empty-root",
-                 adopt_existing_identity=True,
-                 now=now)
+        open_empty_root(root, alloc, now=now)
     elif klass["state"] == "inactive-with-legacy":
         if not journal_requested:
             fallback = legacy_fallback_state(root, now=now, classification=klass)

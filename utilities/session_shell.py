@@ -2411,6 +2411,13 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["discussions"] = discussion_rows(request_views, time.time(), assigned_tag, own=(harness, read_sid)) if request_views else []
     if past := _past_sign(request_views, panel["requests"], panel["discussions"]):
         panel["requests_past"] = past
+    # 12-22: this session's discussion with the person, a box among the work tab's direction checks, and the record its press opens.
+    from fleet.discussion_record import box as talk_box, with_talk
+    talk, talk_paths = talk_box(harness, read_sid, time.time())
+    watched[:0] = talk_paths        # (first: the host watches the first 64)
+    if talk:
+        panel["directions"] = with_talk(panel["directions"], talk)
+        panel["directions_open"] += not talk["done"]
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
@@ -2990,7 +2997,7 @@ def _block_answer(binding, request):
 # 11-15 (popup design B): the routes popup is Fleet's own table, drawn by Fleet's own functions into a
 # grid of the popup's width; nothing here draws a table of its own. (The LAB and sessions popups went
 # with their panel sections, 11-15.)
-POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory", "past"})
+POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory", "past", "discussion"})
 PAST_ROWS = 30       # rows of the MESSAGES popup's past ones read at a time
 POPUP_ROWS = 160     # rows a table popup carries at most (the popup pages them with PgUp/PgDn)
 
@@ -3555,6 +3562,14 @@ def _panel_popup(binding, request):
         return _memory_popup(request)
     if kind == "past":
         return _past_popup(binding, request, columns, colors, no_color)
+    if kind == "discussion":
+        # 12-22: the record of this session's discussion with the person, read whole when its box is pressed.
+        from fleet import discussion_record
+        read_sid = _panel_read_target(harness, sid, binding["native_pid"], binding["native_start"])[0]
+        drawn = discussion_record.popup_rows(harness, read_sid, columns)
+        if drawn is None:
+            return {"ok": False, "reason": "no-discussion"}
+        return _drawn_answer(drawn, colors, no_color, kind=kind, page=False)
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
     held = _HELD_VIEW.get((harness, sid)) if request.get("reuse") is True else None
     if held is None:
@@ -3622,11 +3637,19 @@ def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_c
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or len(cwd) > 4096 or "\0" in cwd:
         return {"ok": False, "reason": "invalid-popup"}
     from fleet import work_basis
-    from fleet.explorer.grid import cell_width
     # The popup's inside can be narrower than the 20 columns a popup is asked for: the rows fit the inside.
     inside = request.get("basis_columns")
     width = min(columns, max(16, inside)) if type(inside) is int else columns
     drawn = work_basis.page(str(route.get("id") or ""), cwd=cwd, width=width, title=str(route.get("title") or ""))
+    return _drawn_answer(drawn, colors, no_color, POPUP_ROWS, kind=kind, routes=ids[:64], page=True, basis=True,
+                         read_at=int(read_at))
+
+
+def _drawn_answer(drawn, colors, no_color, most=None, **extra):
+    """``(text, key)`` rows as the host reads a popup's answer; the rows past what it carries (``most`` rows,
+    ``POPUP_ANSWER_BYTES``) end in one dim ``…``."""
+    from fleet.explorer.grid import cell_width
+    most = len(drawn) if most is None else most
     styles, index = [], {}
 
     def style(key):
@@ -3636,15 +3659,14 @@ def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_c
             styles[-1].pop("text", None)
         return index[key]
     runs = [[[text, style(key), cell_width(text)] for text, key in row if text] for row in drawn]
-    result = {"ok": True, "kind": kind, "rows": runs, "styles": styles, "hits": [], "routes": ids[:64], "page": True,
-              "basis": True, "read_at": int(read_at)}
+    result = {"ok": True, "rows": runs, "styles": styles, "hits": [], **extra}
 
     def weight(value):
         return len(json.dumps({"id": 0, **value}, ensure_ascii=False).encode())
-    if len(runs) <= POPUP_ROWS and weight(result) <= POPUP_ANSWER_BYTES:
+    if len(runs) <= most and weight(result) <= POPUP_ANSWER_BYTES:
         return result
     tail = [[["…", style("dim"), 1]]]
-    low, high = 0, min(len(runs), POPUP_ROWS)      # the most rows that fit with the `…` under them
+    low, high = 0, min(len(runs), most)      # the most rows that fit with the `…` under them
     while high - low > 1:
         middle = (low + high) // 2
         low, high = (middle, high) if weight({**result, "rows": runs[:middle] + tail}) <= POPUP_ANSWER_BYTES else (low, middle)

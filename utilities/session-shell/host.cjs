@@ -842,7 +842,9 @@ let routePopup=null;
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
 const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory'};
+// 12-22: DISCUSSION, the record of the discussion with the person, is no section of the ←→ cycle, as RESULTS is none: a press on its box
+// opens it. It is read when it opens and again when the record changed (`refreshPopups`).
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory',DISCUSSION:'discussion'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
 // (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
@@ -1049,7 +1051,7 @@ function tableTitle(kind){
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
   if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
-  if(kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
+  if(kind==='SHELL'||kind==='SCHEDULED'||kind==='DISCUSSION')return [dim(kind)];
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
@@ -1308,7 +1310,7 @@ function nowRows(t){
 function popupNow(){
   if(!popupShown())return null;
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
-  const names=table&&table.kind==='RESULTS'?[...sections(),'RESULTS']:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
+  const names=table&&(table.kind==='RESULTS'||table.kind==='DISCUSSION')?[...sections(),table.kind]:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
@@ -2449,15 +2451,17 @@ let popupKeys={};
 function refreshPopups(panel){
   const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label]),
     MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id))};
+  keys.DISCUSSION=JSON.stringify((Array.isArray(panel.directions)?panel.directions:[]).filter(d=>d?.kind==='talk').map(d=>[d.path,d.stamp]));
   const changed=name=>popupKeys[name]!==undefined&&popupKeys[name]!==keys[name];
   const route=table&&table.kind==='ROUTE'&&changed('ROUTE');
   // A standing NOW list reads again when this session's NOW changed (the read it holds is still the one shown).
   const now=table&&table.kind==='NOW'&&!table.page&&table.list&&changed('NOW');
   // (12-22: the MEM popup's list when the panel's own newest records changed)
   const mem=table&&table.kind==='MEM'&&changed('MEM');
+  const talk=table&&table.kind==='DISCUSSION'&&changed('DISCUSSION');
   // The key is in place before the reading it starts, so what it reads is kept under the key it stands for.
   popupKeys=keys;
-  if(route||now||mem)askTable();
+  if(route||now||mem||talk)askTable();
 }
 async function projection() {
   if(!sid||ended||relay||succeeding)return;if(projecting){projectionPending=true;return;}
@@ -2802,7 +2806,7 @@ function panelAction(action){
     const [,name,...rest]=action.split(':');
     // 12-18: RESULTS is no section of the ←→ cycle (the +N button opens it); it stands in the
     // sections line only while its own popup stands (popupNow).
-    if(SECTIONS.includes(name)||name==='RESULTS'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
+    if(SECTIONS.includes(name)||name==='RESULTS'||name==='DISCUSSION'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
   }
   queueDisplay();
 }

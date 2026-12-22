@@ -378,6 +378,17 @@ Examples of the same boundary:
 - **Full frame:** shared contracts, external API/schema changes, migrations,
   security or data risk, even when the edit is short.
 
+**Discussing a direction with the person** (12-22). The talk stays in the window, and
+`hearting run discuss` keeps its one record, `<artifact root>/research/<date>_<title>/DISCUSSION.md`:
+what is decided, disputed and still open, what changed and why, the grounds, and at the end
+the roadmap, with the person's words as said and the agent's proposals marked apart. It starts
+when the person asks for it, or says yes to one line offered once when their words set a
+direction rather than a task; with no answer, or when they simply go on talking, the offer is
+not made again and nothing starts. Every call prints the next step, so there is no procedure
+to remember. It is no route and adds no gate, approval or question: looking something up on
+the way is an ordinary unit, and work that follows from it opens as any other work does. The
+panel's work tab shows the record's counts, and a press opens it (`core/references/session-shell.md`).
+
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,
 which `--shape` still accepts) means an owner and separate stages. Shape omission starts a
