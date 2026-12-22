@@ -115,6 +115,11 @@ idle host with nothing new to save is not stale and a host whose ticker stopped 
 generation age. The check cannot detect a stopped ticker if it runs inside the ticker's own unit; run it from a
 separate unit (below).
 
+**Agents without an ID.** A pane whose agent runs without an `agent_session` has no ID to keep, so only its place is
+saved. `snapshot` and `check --latest` ask the running server and say so in one line with its Herdr version
+(`layout_only_agents` in `--json`); the exit code does not change. Hearting registers an ID when a session starts,
+resumes, clears or compacts, on Herdr 0.7.0 or later. An older Herdr cannot name a pane's process, so none is registered there.
+
 **Triggers.** Only the periodic fallback is wired. Herdr's own integration hook
 (`hooks/herdr-agent-state.sh`, Herdr-managed and overwritten on update) acts only at an agent's `SessionStart`: it
 never sees a split, a tab or a cwd change, and a per-session-start Python run is not cheap. Hearting's own hooks

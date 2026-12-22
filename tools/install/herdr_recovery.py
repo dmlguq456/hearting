@@ -1911,6 +1911,31 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--json", action="store_true")
 
 
+def _layout_only_agents(args, env) -> dict | None:
+    """Running agent panes that Herdr holds no conversation id for: a save keeps only their place.
+
+    The server that owns the saved state answers for itself. None when it did not answer, when every
+    agent pane has its id, or when the source is not this host's live Herdr."""
+    source = live = resolve_source(args.session, getattr(args, "source_root", None),
+                                   getattr(args, "session_json", None), env)
+    if source["method"].startswith("explicit"):
+        live = resolve_source(args.session, env={k: v for k, v in env.items() if k != "HEARTING_RECOVERY_SOURCE_ROOT"})
+        if os.path.realpath(source["session_dir"]) != os.path.realpath(live["session_dir"]):
+            return None
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    import herdr_observation
+    sock = live["socket_path"] or str(Path(live["session_dir"]) / "herdr.sock")
+    server = herdr_observation.server_version(sock, timeout=2)
+    panes = [p for p in (server and herdr_observation.server_panes(sock, timeout=2)) or () if p.get("agent")]
+    without = [f"{p['pane_id']} {p['agent']}" for p in panes if not p.get("agent_session")]
+    if not without:
+        return None
+    return {"panes": without, "agent_panes": len(panes), "herdr_version": server.version, "herdr_protocol": server.protocol,
+            "registration_supported": server.protocol >= herdr_observation.PANE_PROCESS_PROTOCOL}
+
+
 def run(args) -> dict:
     cmd = args.recovery_command
     operation = f"session recovery {cmd}"
@@ -1936,6 +1961,8 @@ def run(args) -> dict:
             result = restore(into=args.into, bundle=args.bundle, record=args.record, apply=args.apply,
                              enable_native_resume=args.enable_native_resume, source_fenced=args.source_fenced,
                              backup_root=args.backup_root, env=env, fetch=bool(args.record) and args.fetch)
+        if cmd == "snapshot" or cmd == "check" and args.latest:
+            result["layout_only_agents"] = _layout_only_agents(args, env)
     except RecoveryError as exc:
         result = {"status": exc.code, "exit": exc.exit_code, "detail": exc.detail}
     result["operation"] = operation
@@ -1968,6 +1995,8 @@ def render_lines(cmd: str, r: dict) -> list[str]:
         s = r["summary"]
         lines.append(f"  workspaces {s['workspaces']} tabs {s['tabs']} panes {s['panes']}; agent panes {s['agent_panes']}: "
                      f"resume-eligible {s['resume_eligible']}, mapping-only {s['mapping_only']}, invalid {s['mapping_invalid']}")
+    if r.get("layout_only_agents"):
+        lines.append(f"  {_layout_only_line(r['layout_only_agents'])}")
     if r.get("layout") and not r.get("summary"):
         s = r["layout"]
         lines.append(f"  workspaces {s['workspaces']} tabs {s['tabs']} panes {s['panes']}; agent panes {s['agent_panes']}")
@@ -1999,6 +2028,15 @@ def render_lines(cmd: str, r: dict) -> list[str]:
     if r.get("pruned"):
         lines.append(f"  pruned {len(r['pruned'])} older generation(s)")
     return lines
+
+
+def _layout_only_line(found: dict) -> str:
+    panes = found["panes"]
+    more = f" 외 {len(panes) - 6}개" if len(panes) > 6 else ""
+    why = ("번호는 그 대화를 시작하거나 다시 열 때(clear·compact 포함) 등록됩니다" if found["registration_supported"] else
+           "이 판에서는 번호를 등록할 수 없습니다(Herdr 0.7.0부터 됩니다)")
+    return (f"창 배치만 저장됨: 떠 있는 에이전트 창 {found['agent_panes']}개 중 {len(panes)}개({', '.join(panes[:6])}{more})는 "
+            f"대화를 이을 번호가 Herdr {found['herdr_version']}에 없습니다. {why}")
 
 
 def _remote_line(remote: dict) -> str:
