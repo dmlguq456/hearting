@@ -189,14 +189,15 @@ def _route_edges(root: Path) -> Mapping[Tuple[str, Any], List[Dict[str, Any]]]:
 
 
 def _lineage_children(root: Path, route_id: str, route_hash_value: str) -> List[Dict[str, Any]]:
-    """Every continuation whose sealed edge names ``route_id``/``route_hash_value`` as its source.
+    """Every continuation whose sealed edge names ``route_id``/``route_hash_value`` as its source and that goes
+    on in its cycle (a correction works in its own, `route_lineage.begins_own_cycle`).
 
     A listing-bound disposable index survives CLI processes. Only the selected
     sealed child files are parsed on a hit; missing/stale/corrupt indexes scan
     the original records and repair themselves."""
     return [copy.deepcopy(child)
             for child in _indexed_route_children(root, route_id, route_hash_value)
-            if not _closed_unexecuted_continuation(root, child)]
+            if not route_lineage.begins_own_cycle(child) and not _closed_unexecuted_continuation(root, child)]
 
 
 def _indexed_route_children(root: Path, route_id: str, route_hash_value: str):
@@ -348,7 +349,7 @@ def route_cycle_for(root: Path, route: Mapping[str, Any]) -> Optional[Dict[str, 
     begins a child cycle instead).
     """
     try:
-        lineage = route_lineage.verified_route_lineage(dict(route), artifact_root=root)
+        lineage = route_lineage.cycle_lineage(dict(route), artifact_root=root)
     except route_lineage.RouteLineageError as exc:
         raise ProducerError(exc.code, exc.detail) from exc
     nearness = {r.get("route_id"): index for index, r in enumerate(lineage)}  # [route, parent, ..., begin route]
@@ -392,7 +393,7 @@ def cycle_route_admission(root: Path, record: Mapping[str, Any], route: Mapping[
     read a manifest back; it changes nothing here.
     """
     try:
-        lineage = route_lineage.verified_route_lineage(dict(route), artifact_root=root)
+        lineage = route_lineage.cycle_lineage(dict(route), artifact_root=root)
     except route_lineage.RouteLineageError as exc:
         reason = "route-lineage-unverified"
         return Admission(False, reason, str(exc), [], _d120_next_action(reason))

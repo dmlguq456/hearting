@@ -718,7 +718,8 @@ stamp path in `core/HOOKS.md`.
   window), so a wave of starts arms one waiter per call, a filtered start
   receipt costs nothing while the row is open, any launcher prefix works, and
   a foreign command that merely mentions the utility cannot re-arm an attempt
-  already watched. A claim whose holder died (session restart, `--resume`),
+  already watched. A claim whose holder died (session restart, `--resume`, a
+  machine crash that left the record blank),
   lapsed (timeout, bridge error), or spent its wake on a gate record that has
   since closed is re-taken regardless of row age, even after the row ran to
   `done` (the wake is still owed); `ended` never is. An owner that finished

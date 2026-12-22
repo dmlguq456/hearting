@@ -10,17 +10,20 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
 import copy
 import datetime as dt
 import fcntl
 import hashlib
 import json
+import re
 import shutil
 import signal
 import sqlite3
 import subprocess
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -62,6 +65,16 @@ case "$1" in
 esac
 echo "LAUNCHED opencode $*" >> "$HEARTING_SENTINEL"; exit 0
 """
+FAKE_OPENCODE_V2 = r"""#!/bin/sh
+# v2: `export` and `import` exist only below `session`; an unknown word is a directory and prints the help.
+case "$1 $2" in
+  "--version ") echo "opencode v2.0.32"; exit 0;;
+  "service status") cat "$HEARTING_FAKE_OC_DIR/service"; exit 0;;
+  "session export") echo "EXPORT $*" >> "$HEARTING_SENTINEL"; for id in "$@"; do :; done; cat "$HEARTING_FAKE_OC_DIR/$id.json"; exit 0;;
+  "session import") echo "IMPORT $*" >> "$HEARTING_SENTINEL"; exit 0;;
+esac
+echo "DESCRIPTION"; exit 0
+"""
 
 
 def tree_state(root: Path) -> list:
@@ -85,6 +98,37 @@ def pane_node(n):
 
 def split(direction, ratio, first, second):
     return {"Split": {"direction": direction, "ratio": ratio, "first": first, "second": second}}
+
+
+_OPENED = None
+
+
+def _note_open(event, args):
+    if event == "open" and _OPENED is not None and isinstance(args[0], (str, bytes, os.PathLike)):
+        _OPENED.append((os.fsdecode(args[0]), args[1], args[2] or 0))
+
+
+sys.addaudithook(_note_open)
+
+
+@contextlib.contextmanager
+def store_reads(store: Path):
+    """``{path below the store: its size}`` of every store file opened for reading inside the block: an upper bound of
+    the bytes read from there. Opening is seen below every reader (`open`, `os.open`, `gzip`, `shutil`)."""
+    global _OPENED
+    _OPENED, seen = [], {}
+    try:
+        yield seen
+    finally:
+        opened, _OPENED = _OPENED, None
+        for name, mode, flags in opened:
+            path = Path(os.path.abspath(name))
+            writes_only = flags & os.O_ACCMODE == os.O_WRONLY and "+" not in (mode or "")
+            if path.is_relative_to(store) and not writes_only and not flags & os.O_DIRECTORY and path.name != ".lock":
+                parts = path.relative_to(store).parts       # <identity>/<endpoint>/<generation or stage>/<member>
+                member = "/".join(parts[3:]) or parts[-1]
+                final = next(iter(store.glob(f"*/*/gen-*/{member}")), path) if not path.exists() else path
+                seen[member] = seen.get(member, 0) + (final.stat().st_size if final.exists() else 0)
 
 
 class Fixture(unittest.TestCase):
@@ -431,23 +475,89 @@ class SnapshotRestoreTests(Fixture):
         target = claude / f"{CLAUDE_ID}.jsonl"
         target.write_text(json.dumps({"sessionId": "someone-else"}) + "\n")
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-id-mismatch")
-        target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + '\n{"truncated": ')
+        target.write_text('{"sessionId": "' + CLAUDE_ID)          # not one complete line yet
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-incomplete")
         # destructive-ok: reason=replace the fixture conversation with a symlink case; boundary=`target` conversation file inside this test's temp root
         target.unlink()
         target.symlink_to(self.root / "outside.jsonl")
         (self.root / "outside.jsonl").write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-unreadable")
-        with mock.patch.object(rec, "PAYLOAD_MAX_BYTES", 10):
-            # destructive-ok: reason=replace the fixture conversation with an oversize case; boundary=`target` conversation file inside this test's temp root
-            target.unlink()
-            target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
-            env = dict(self.host["env"])
-            result = rec.snapshot(backup_root=str(self.backup), env=env)
-        self.assertEqual({o["pane"]: o["reason"] for o in result["omissions"]}["1"], "payload-oversize")
         (Path(self.host["env"]["HEARTING_FAKE_OC_DIR"]) / f"{OPENCODE_ID}.json").write_text(json.dumps({"info": {"id": "ses_other"}}))
         omitted = {(o["pane"], o["reason"]) for o in self.snapshot()["omissions"]}
         self.assertIn(("1", "payload-id-mismatch"), omitted)          # the opencode pane (also pane "1")
+
+    def test_opencode_v2_conversations_are_exported_and_imported_below_session(self):
+        self.install_conversations(self.host)
+        self.script(self.host["base"] / "bin" / "opencode", FAKE_OPENCODE_V2)
+        service = Path(self.host["env"]["HEARTING_FAKE_OC_DIR"]) / "service"
+        for running, private in (("http://127.0.0.1:4096\n", ""), ("stopped\n", "--standalone ")):
+            service.write_text(running)
+            snap = self.snapshot()
+            self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})
+            self.assertIn(f"EXPORT session export {private}{OPENCODE_ID}", self.sentinel.read_text().splitlines())
+        other = self.make_host("b")
+        self.script(other["base"] / "bin" / "opencode", FAKE_OPENCODE_V2)
+        (Path(other["env"]["HEARTING_FAKE_OC_DIR"]) / "service").write_text("stopped\n")
+        self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(other["base"] / "r"), "--apply",
+                 "--enable-native-resume", "--source-fenced", expect=0)
+        imported = [line for line in self.sentinel.read_text().splitlines() if line.startswith("IMPORT")]
+        self.assertEqual(len(imported), 1)
+        self.assertIn(f"IMPORT session import --standalone --directory {self.cwd} ", imported[0])
+
+    def restored_payload(self, snap, native_id=CLAUDE_ID):
+        """The conversation as another host reads it: the dry run calls it ready and `--apply` stages these bytes."""
+        other = self.make_host(str(len(self.gens())))
+        into = other["base"] / "r"
+        dry = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), expect=0)
+        self.assertEqual({p["native_id"]: p["payload"] for p in dry["panes"]}[native_id], "ready")
+        self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=0)
+        return into / "native" / "claude" / "projects" / "-work-proj" / f"{native_id}.jsonl"
+
+    def test_a_conversation_larger_than_the_old_limit_is_captured_without_loading_it(self):
+        self.install_conversations(self.host)
+        target = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        line = json.dumps({"sessionId": CLAUDE_ID, "pad": "x" * (1 << 20)}).encode() + b"\n"
+        with open(target, "wb") as handle:
+            for _ in range(300):
+                handle.write(line)
+        self.assertGreater(target.stat().st_size, 300 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})       # only the conversation that never existed
+        self.assertLess(peak, 32 * 1024 * 1024)
+        self.assertEqual(self.restored_payload(snap).stat().st_size, target.stat().st_size)
+
+    def test_a_conversation_being_written_is_captured_up_to_its_last_complete_line(self):
+        self.install_conversations(self.host)
+        target = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        said = b"".join(json.dumps({"sessionId": CLAUDE_ID, "n": n}).encode() + b"\n" for n in range(3))
+        target.write_bytes(said + b'{"sessionId": "' + CLAUDE_ID.encode())        # the fourth line is half written
+        line = rec._Jsonl.line
+
+        def write_meanwhile(checker, data):
+            with open(target, "ab") as handle:                                     # ... and it grows while copied
+                handle.write(b"#")
+            line(checker, data)
+
+        with mock.patch.object(rec._Jsonl, "line", write_meanwhile):
+            snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+        self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})
+        self.assertEqual(self.restored_payload(snap).read_bytes(), said)
+        whole = said + json.dumps({"sessionId": CLAUDE_ID, "n": 3}).encode() + b"\n"
+        target.write_bytes(whole)
+        self.assertEqual(self.restored_payload(self.snapshot()).read_bytes(), whole)      # the next one catches up
+
+    def test_a_line_a_host_crash_left_unreadable_never_drops_the_conversation(self):
+        self.install_conversations(self.host)
+        target = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        said = json.dumps({"sessionId": CLAUDE_ID}).encode() + b"\n"
+        damaged = said + b"\0" * 2313 + b"\n" + said
+        target.write_bytes(damaged)
+        self.assertEqual(self.restored_payload(self.snapshot()).read_bytes(), damaged)    # kept as the runtime left it
 
     def test_missing_worktree_cwd_and_runtime_are_reported_not_hidden(self):
         self.install_conversations(self.host)
@@ -612,11 +722,11 @@ class SnapshotRestoreTests(Fixture):
         calls = []
         original = rec.capture_payload
 
-        def flaky(entry, index, stage, env_):
+        def flaky(entry, index, *rest):
             calls.append(index)
             if len(calls) == 2:
                 raise OSError("disk went away")
-            return original(entry, index, stage, env_)
+            return original(entry, index, *rest)
 
         with mock.patch.object(rec, "capture_payload", flaky):
             with self.assertRaises(OSError):
@@ -709,6 +819,240 @@ class SnapshotRestoreTests(Fixture):
         identity = rec.snapshot_identity(env)
         self.assertRegex(identity, r"^[A-Za-z0-9_.-]+-[0-9a-f]{8}$")
         self.assertEqual(identity, rec.snapshot_identity(env))
+
+
+class DispatchStateFixture(Fixture):
+    """A host with conversations and a small dispatch state."""
+
+    def setUp(self):
+        super().setUp()
+        self.install_conversations(self.host)
+        self.live = self.state_dir(self.host)
+        self.put("dispatch/jobs.log", "row-1\n")
+        self.put("dispatch/workflow/rt-1/state.json", '{"n": 1}')
+        self.put("dispatch/completion/rt-1/execute.json", '{"passed": true}')
+        self.put("human-waits/wait.json", '{"question": 1}')
+        for rel in ("dispatch/homes/w/auth.json", "dispatch/logs/a.log", "dispatch/execution-access/auth.json",
+                    "dispatch/project-runtimes/x"):
+            self.put(rel, AUTH_SENTINEL)
+        self.put("dispatch/jobs.log.lock", "")
+        self.put("other/keep.json", "{}")
+        (self.live / "dispatch" / "link.json").symlink_to(self.live / "dispatch" / "homes" / "w" / "auth.json")
+
+    @staticmethod
+    def state_dir(host):
+        return Path(host["env"]["XDG_STATE_HOME"]) / "hearting"
+
+    def put(self, rel, text):
+        path = self.live / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+
+class DispatchStateTests(DispatchStateFixture):
+    """The attempt registry and route records travel with a generation and unpack below the new root only."""
+
+    def unpacked(self, bundle, name):
+        """Restore on another host that has its own live state; returns the new root and that host."""
+        other = self.make_host(name)
+        mine = self.state_dir(other) / "dispatch" / "jobs.log"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("the other host's own registry\n")
+        (self.state_dir(other) / "distribution.json").write_text("{}")
+        (Path(other["env"]["XDG_STATE_HOME"]) / "neighbour").mkdir()
+        before = tree_state(self.state_dir(other))
+        into = other["base"] / "restored"
+        dry = self.cli(other, "restore", "--bundle", str(bundle), "--into", str(into), expect=0)
+        self.assertEqual(dry["workflow_state"]["status"], "captured")
+        self.cli(other, "restore", "--bundle", str(bundle), "--into", str(into), "--apply", expect=0)
+        self.assertEqual(tree_state(self.state_dir(other)), before)
+        return into, other
+
+    @staticmethod
+    def files(root):
+        return {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*")
+                if p.is_file() and not p.is_symlink() and p.name != "recovered-from.json"}
+
+    def test_state_is_saved_checked_and_unpacked_below_the_new_root_only(self):
+        before = tree_state(self.live)
+        snap = self.snapshot()
+        self.assertEqual(tree_state(self.live), before)                   # the source is only read
+        self.assertEqual(snap["workflow_state"]["status"], "captured")
+        self.assertEqual(snap["workflow_state"]["files"], 4)
+        for checked in (self.cli(self.host, "check", "--bundle", snap["backup_path"], expect=0),
+                        self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)):
+            self.assertEqual(checked["workflow_state"]["jobs"], str(self.live / "dispatch" / "jobs.log"))
+            self.assertNotIn("workflow-state-not-transferred", {f["code"] for f in checked.get("findings", [])})
+            self.assertTrue(any("dispatch state: 4 files" in line for line in checked["lines"]))
+        into, other = self.unpacked(snap["backup_path"], "b")
+        root = into / "xdg-state" / "hearting"
+        self.assertEqual(self.files(root), {
+            "dispatch/jobs.log": "row-1\n", "dispatch/workflow/rt-1/state.json": '{"n": 1}',
+            "dispatch/completion/rt-1/execute.json": '{"passed": true}', "human-waits/wait.json": '{"question": 1}'})
+        source, = json.loads((root / "dispatch" / "recovered-from.json").read_text())["sources"]
+        self.assertEqual((source["jobs"], source["fenced"]), (str(self.live / "dispatch" / "jobs.log"), False))
+        self.assertEqual((root / "distribution.json").resolve(), self.state_dir(other) / "distribution.json")
+        self.assertTrue((into / "xdg-state" / "neighbour").is_symlink())
+        self.assertIn(f"XDG_STATE_HOME={into / 'xdg-state'}", (into / "attach.sh").read_text())
+        for path in Path(snap["backup_path"]).glob("state/*"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_later_generation_writes_only_what_changed(self):
+        first = Path(self.snapshot()["backup_path"])
+        self.put("dispatch/jobs.log", "row-1\nrow-2\n")
+        self.put("dispatch/workflow/rt-1/state.json", '{"n": 22}')
+        self.put("dispatch/workflow/rt-2/state.json", '{"n": 3}')
+        # destructive-ok: reason=a state record its owner removed between two generations; boundary=one fixture file under this test's temp root
+        (self.live / "human-waits" / "wait.json").unlink()
+        snap = self.snapshot()
+        second = Path(snap["backup_path"])
+        kept, fresh = "state/pack-000001.tar.gz", "state/pack-000002.tar.gz"
+        self.assertEqual((first / kept).stat().st_ino, (second / kept).stat().st_ino)
+        self.assertTrue((second / fresh).is_file())
+        self.assertEqual(snap["workflow_state"]["written_bytes"], len("row-1\nrow-2\n") + len('{"n": 22}') + len('{"n": 3}'))
+        root = self.unpacked(second, "b")[0] / "xdg-state" / "hearting"
+        self.assertEqual(self.files(root), {
+            "dispatch/jobs.log": "row-1\nrow-2\n", "dispatch/workflow/rt-1/state.json": '{"n": 22}',
+            "dispatch/workflow/rt-2/state.json": '{"n": 3}', "dispatch/completion/rt-1/execute.json": '{"passed": true}'})
+        # A pack damaged in the store is found by the check that reads every file back. Without the generations that
+        # share it, the next one packs those files from this host again.
+        (second / kept).write_bytes(bytes((second / kept).stat().st_size))
+        for generation in (first, second):
+            self.assertEqual(self.cli(self.host, "check", "--bundle", str(generation), expect=1)["status"], "bundle-corrupt")
+            # destructive-ok: reason=a person removes a generation the full check refused; boundary=one fixture generation directory under this test's temp root
+            shutil.rmtree(generation)
+        third = Path(self.snapshot()["backup_path"])
+        self.assertEqual(self.files(self.unpacked(third, "c")[0] / "xdg-state" / "hearting"), self.files(root))
+
+    def test_a_store_without_hard_links_is_written_again_and_never_read(self):
+        env = dict(self.host["env"])
+        rec.snapshot(backup_root=str(self.backup), env=env)
+        with mock.patch.object(rec.os, "link", side_effect=OSError("not supported")), store_reads(self.backup) as read:
+            again = rec.snapshot(backup_root=str(self.backup), env=env)
+        self.assertEqual(set(read), {"manifest.json", "cadence.json", "state/index.json.gz"})
+        rec.verify_bundle(Path(again["backup_path"]), full=True)
+
+    def test_a_row_still_being_appended_and_backup_login_names_are_left_out(self):
+        self.put("dispatch/jobs.log", "row-1\nrow-2\nrow-3 half")
+        for name in ("auth.json.bak", ".credentials.json.tmp-1a2b", ".env", ".env.local", "token.json", "tokens.json~", "host.pem.old"):
+            self.put(f"dispatch/execution-access/{name}", AUTH_SENTINEL)
+        for name in ("author.json", "tokenizer.json", "environment.json"):            # names that only begin alike
+            self.put(f"dispatch/execution-access/{name}", "{}")
+        snap = self.snapshot()
+        root = self.unpacked(snap["backup_path"], "b")[0] / "xdg-state" / "hearting"
+        self.assertEqual((root / "dispatch" / "jobs.log").read_text(), "row-1\nrow-2\n")
+        self.assertEqual(sorted(p.name for p in (root / "dispatch" / "execution-access").iterdir()),
+                         ["author.json", "environment.json", "tokenizer.json"])
+
+    def test_packs_are_merged_before_they_pile_up(self):
+        with mock.patch.object(rec, "STATE_PACK_LIMIT", 3):
+            for n in range(8):
+                self.put(f"dispatch/workflow/rt-n{n}/state.json", "x" * (100 + n))
+                snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+                self.assertLessEqual(len(list(Path(snap["backup_path"]).glob("state/pack-*"))), 4)
+        self.assertEqual(snap["workflow_state"]["files"], 12)
+        rec._unpack_state(Path(snap["backup_path"]), self.root / "out")
+        self.assertEqual(len(self.files(self.root / "out")), 12)
+
+    def test_a_registry_change_alone_makes_the_next_generation_due(self):
+        # destructive-ok: reason=leave only panes whose conversations have a cheap marker; boundary=one fixture file under this test's temp root
+        (self.source_dir(self.host) / "session.json").unlink()
+        state = copy.deepcopy(self.state)
+        del state["workspaces"][1]["tabs"][0]["panes"]["1"]["agent_session"]           # the OpenCode pane
+        self.install_state(self.host, state)
+        tick = lambda minutes: rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]), cadence=True,  # noqa: E731
+                                            now=dt.datetime(2026, 12, 22, 3, minutes, tzinfo=dt.timezone.utc))["mode"]
+        self.assertEqual([tick(0), tick(31)], ["full", "unchanged"])
+        self.put("dispatch/jobs.log", "row-1\nrow-2\n")
+        self.assertEqual([tick(32), tick(33)], ["full", "unchanged"])
+
+    def test_an_unreadable_state_never_costs_the_conversations(self):
+        with mock.patch.object(rec, "_state_files", side_effect=PermissionError("state")):
+            snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+        self.assertEqual((snap["workflow_state"]["status"], snap["workflow_state"]["reason"]), ("not-captured", "state-unreadable"))
+        self.assertEqual((snap["status"], snap["summary"]["resume_eligible"]), ("partial", 3))
+        self.assertFalse((Path(snap["backup_path"]) / "state").exists())
+
+    def test_a_generation_from_before_the_state_was_saved_still_restores(self):
+        bundle = Path(self.snapshot(None, "--layout-only")["backup_path"])
+        manifest = self.manifest(bundle)
+        manifest.update(schema="hearting.herdr-recovery-bundle/v1", workflow_state="workflow-state-not-transferred")
+        (bundle / "manifest.json").write_text(json.dumps(manifest))
+        checked = self.cli(self.host, "check", "--bundle", str(bundle), expect=0)
+        self.assertEqual(checked["workflow_state"], {"status": "not-captured", "reason": "older-generation"})
+        self.assertIn("workflow-state-not-transferred", {f["code"] for f in checked["findings"]})
+        into = self.make_host("b")["base"] / "restored"
+        self.cli(self.host, "restore", "--bundle", str(bundle), "--into", str(into), "--apply", expect=0)
+        self.assertFalse((into / "xdg-state").exists())
+        self.assertNotIn("XDG_STATE_HOME", (into / "attach.sh").read_text())
+
+
+class StoreReadTests(DispatchStateFixture):
+    """The store can be slow to read: only a person's `check --bundle` and a restore read what a generation holds."""
+
+    SMALL = {"manifest.json", "cadence.json"}
+    HELD = re.compile(r"conversations/|state/pack-|state/jobs")
+
+    def setUp(self):
+        super().setUp()
+        self.env = dict(self.host["env"])
+        self.claude = Path(self.env["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        with open(self.claude, "ab") as handle:
+            handle.write((json.dumps({"sessionId": CLAUDE_ID, "pad": "x" * 4096}).encode() + b"\n") * 512)
+        self.put("dispatch/workflow/rt-1/big.json", os.urandom(1 << 19).hex())
+
+    def save(self):
+        with store_reads(self.backup) as read:
+            snap = rec.snapshot(backup_root=str(self.backup), env=self.env)
+        return Path(snap["backup_path"]), read
+
+    def held_bytes(self, bundle):
+        return sum(m["size"] for m in self.manifest(bundle)["members"])
+
+    def test_a_save_reads_no_conversation_and_no_pack_back(self):
+        first, read = self.save()
+        self.assertEqual(set(read), self.SMALL)                              # its own manifest, to check the inventory and sizes
+        self.assertLess(sum(read.values()), self.held_bytes(first) / 100)
+        rec.verify_bundle(first, full=True)                                  # what was counted while writing is right
+        second, read = self.save()
+        self.assertEqual({name for name in read if self.HELD.match(name)}, set())
+        self.assertEqual(set(read), self.SMALL | {"state/index.json.gz"})
+        # Nothing changed: every conversation and the earlier pack are the very same files.
+        self.assertEqual(len(list(first.glob("conversations/*"))), 3)
+        for old in (*first.glob("conversations/*"), first / "state" / "pack-000001.tar.gz"):
+            self.assertEqual(old.stat().st_ino, (second / old.relative_to(first)).stat().st_ino)
+        with open(self.claude, "ab") as handle:                              # one conversation grows a little
+            handle.write(json.dumps({"sessionId": CLAUDE_ID}).encode() + b"\n")
+        third, read = self.save()
+        self.assertEqual({name for name in read if self.HELD.match(name)}, set())
+        same = {p.name for p in second.glob("conversations/*") if p.stat().st_ino == (third / "conversations" / p.name).stat().st_ino}
+        self.assertEqual(same, {"001-codex.jsonl", "002-opencode.json"})
+        self.assertEqual((third / "conversations" / "000-claude.jsonl").read_bytes(), self.claude.read_bytes())
+        rec.verify_bundle(third, full=True)
+
+    def test_the_scheduled_check_reads_the_manifest_and_a_persons_check_reads_everything(self):
+        bundle, _ = self.save()
+        with store_reads(self.backup) as read:
+            latest = rec.check_latest(backup_root=str(self.backup), env=self.env)
+        self.assertEqual((latest["exit"], set(read)), (0, self.SMALL))
+        self.assertLess(sum(read.values()), self.held_bytes(bundle) / 100)
+        with store_reads(self.backup) as read:
+            rec.check_bundle(bundle, self.env)
+        self.assertGreaterEqual(sum(read.values()), self.held_bytes(bundle))
+        with store_reads(self.backup) as read:
+            rec.restore(into=str(self.make_host("b")["base"] / "r"), bundle=str(bundle), env=self.env)
+        self.assertGreaterEqual(sum(read.values()), self.held_bytes(bundle))
+        # A file cut short is seen by its size, one changed in place by the check that reads it.
+        held = bundle / "conversations" / "000-claude.jsonl"
+        whole = held.read_bytes()
+        held.write_bytes(whole[:-1] + b"#")
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["exit"], 0)
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.check_bundle(bundle, self.env)
+        self.assertEqual(ctx.exception.code, "bundle-corrupt")
+        held.write_bytes(whole[:-1])
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["status"], "no-verified-generation")
 
 
 class RecordTests(Fixture):
