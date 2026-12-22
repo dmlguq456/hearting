@@ -445,6 +445,47 @@ class StallDeliveryLoopTest(unittest.TestCase):
         with mock.patch.object(supervision, "_attempt_human_wait", return_value=False):
             self.assertTrue(supervision.has_unowned_stall_observation(self.jobs))
 
+    def test_a_seat_handed_over_after_the_send_check_is_read_again_before_a_stall_notice(self):
+        # The runner's pass answers from one lineage observation; this last question may not.
+        import dispatch_recipient_receipt as receipts
+        import dispatch_seat_handover as handover
+        import session_tidy
+        from peer_read_context import PeerReadContext
+
+        with mock.patch.dict(os.environ, {"AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state"),
+                                          "XDG_STATE_HOME": str(self.root / "xdg-state")}), \
+             mock.patch.object(dispatch_contract, "attempt_execution_observation",
+                return_value=dispatch_contract.AttemptExecutionObservation("absent", "carrier-only")):
+            metadata, _carrier, record, duty = self._materialize_stall("codex")
+            store = peer_obligations.ObligationStore(self.jobs.parent)
+            owner = {**metadata, "dispatch_depth": "1", "worker_type": "owner"}
+            self.jobs.write_text(self.jobs.read_text(encoding="utf-8").replace(
+                "dispatch_depth=2", "dispatch_depth=1").replace("worker_type=stage", "worker_type=owner"),
+                encoding="utf-8")
+            send_current = receipts.claimed_send_current
+
+            def checked_then_handed_over(*args, **kwargs):
+                answer = send_current(*args, **kwargs)
+                self.assertTrue(answer)
+                session_tidy._append_ledger_entry(session_tidy.Seat("pane", "stall-seat"), {
+                    "event": "handover", "source": "retire", "harness": "codex", "sid": "next-session",
+                    "from": {"harness": "codex", "sid": self.parent}, "ts": 1,
+                    "bindings": [handover.binding_of(self.jobs, owner)]})
+                return answer
+
+            context = PeerReadContext(registry_append_only=True)
+            with context.pinned_lineage(), \
+                 mock.patch.object(supervision, "_attempt_human_wait", return_value=False), \
+                 mock.patch("peer_address.presence", return_value="present"), \
+                 mock.patch.object(receipts, "claimed_send_current",
+                                   side_effect=checked_then_handed_over) as checked, \
+                 mock.patch.object(peer_steward, "cmd_prompt", return_value=1) as send:
+                peer_steward._resume_registered_obligation(duty, store, read_context=context)
+            checked.assert_called_once()
+            send.assert_not_called()
+            self.assertEqual(handover.effective_parent(owner, self.jobs), "next-session")
+            self.assertEqual(pending.read(self.jobs.parent, self.parent, record["delivery_id"])["state"], "pending")
+
     def test_recovery_after_claim_is_rechecked_before_any_parent_send(self):
         import dispatch_pending_delivery as queue
         metadata, _carrier, record, duty = self._materialize_stall("codex")

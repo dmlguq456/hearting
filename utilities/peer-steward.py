@@ -3503,6 +3503,9 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
     _HERDR_SESSION = None if server == "default" else server
     try:
         _retire_cutover(duty)
+        if read_context is not None:
+            # The cutover may have just moved this seat's work: read that, not the pass's lineage.
+            read_context.invalidate_lineage_graph()
         subject = _retire_subject_state(duty)
         if subject == "gone":
             _complete_gone_retire(store, duty)
@@ -7470,8 +7473,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                                      read_context=read_context)
                     if (not notice_is_current(member["record"]) or latest_row is None
                             or latest_row.status not in {"open", "running"}
-                            or effective_parent(latest_row.metadata, jobs,
-                                                read_context=read_context) != recipient_sid):
+                            or effective_parent(latest_row.metadata, jobs) != recipient_sid):
                         for pending_member in transfer_members:
                             pending.release_claim(jobs.parent, storage_recipient,
                                 pending_member["delivery_id"], claim_owner=claim_owner)
@@ -8075,7 +8077,10 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
 
     ``between_duties`` runs after each non-notice duty, so the runner can hand
     a notice accepted meanwhile to its courier instead of the next pass.
+    Returns the ids of the retire duties it ran; one it left (an older runner
+    holds ``runner.lock``) is not among them.
     """
+    ran_retires = set()
     if duties is None:
         duties = _runner_duties(store, store.list())
     retry_state = {} if retry_state is None else retry_state
@@ -8129,6 +8134,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
             elif kind == "retire":
                 with peer_obligations.legacy_runner_lock(store) as acquired:
                     if acquired:
+                        ran_retires.add(duty_id)
                         _resume_retire_obligation(
                             duty, store, read_context=read_context,
                             persist_followup=True, runner_lock_held=True)
@@ -8168,6 +8174,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     attempts + 1)
             else:
                 retry_state.pop(duty_id, None)
+    return ran_retires
 
 
 # A group that sends nothing on its turn (its recipient away, its transfer still
@@ -9437,13 +9444,17 @@ def cmd_obligation_runner(args):
                 retry_state=duty_retry_state, notice_selection=notice_selection,
                 runner_incarnation=runner_incarnation)
 
-        with _shared_revision_pass(), _steward_relation_pass():
-            _reconcile_obligations(store, duties, read_context=read_context,
-                                   retry_state=duty_retry_state,
-                                   notice_selection=notice_selection,
-                                   runner_incarnation=runner_incarnation,
-                                   settlement_context=settlement_context,
-                                   between_duties=deliver_new_notices)
+        # One lineage observation serves every duty of this pass (each registered duty otherwise
+        # re-stats every seat ledger). A seat handed over meanwhile is seen by the next pass; the
+        # checks right before a send read lineage without this context.
+        with _shared_revision_pass(), _steward_relation_pass(), read_context.pinned_lineage():
+            ran_retires = _reconcile_obligations(
+                store, duties, read_context=read_context,
+                retry_state=duty_retry_state,
+                notice_selection=notice_selection,
+                runner_incarnation=runner_incarnation,
+                settlement_context=settlement_context,
+                between_duties=deliver_new_notices)
         if service_current:
             retired_for_exec.clear()
             peer_obligations.exec_service_runner(
@@ -9460,7 +9471,7 @@ def cmd_obligation_runner(args):
             _reconcile_external_obligations(
                 store, service_current=service_current, snapshot=external_snapshot,
                 settlement_context=settlement_context,
-                handled=frozenset(duty["id"] for duty in duties))
+                handled=ran_retires)
         _release_freed_memory(min_interval=0.0)
         with contextlib.suppress(Exception):
             settlement_context.checkpoint_settled_proofs(min_interval=0.0)
