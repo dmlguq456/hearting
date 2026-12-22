@@ -333,6 +333,46 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertIn("retired=true reason=normal-exit", output)
         self.assertEqual(self.actions.count(("close", self.pane)), 1)
 
+    def test_a_booked_retire_on_a_stale_card_tells_its_requester_once_and_keeps_waiting(self):
+        # 2026-12-18: a late completion reached the predecessor after acceptance,
+        # so the booked retire waited for days on a card that could not turn current.
+        row, source = self.accept_card("first card")
+        duty_id = row["acceptance"]["retire_id"]
+        self.record_new_source_input(source)
+
+        def held_rows():
+            messages = peer.peer_message
+            rows = [messages._read_pending(path.stem) for path in messages._pending_dir().glob("*.json")]
+            return [r for r in rows if r and any(
+                str(ref).startswith("peer-retire-held:" + duty_id) for ref in r.get("refs") or ())]
+
+        def runner_pass():
+            with mock.patch.object(peer, "_session_ended", return_value=False), \
+                 mock.patch.object(peer, "_schedule_message_obligation"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                peer._resume_retire_obligation(self.store.get(duty_id), self.store)
+            return self.store.get(duty_id)
+
+        duty = runner_pass()
+        self.assertEqual((duty["state"], duty["observation"]["reason"]),
+                         ("pending", "handoff-context-new-input"))
+        told, = held_rows()
+        self.assertEqual(told["to"]["session_id"], "next-session")
+        again = runner_pass()
+        self.assertEqual(again["revision"], duty["revision"])  # An unchanged wait is not rewritten.
+        self.assertEqual(len(held_rows()), 1)
+        # Another wait in between does not report the card again.
+        with mock.patch.object(peer, "_pane_readiness", return_value=SimpleNamespace(
+                state="pending", reason="agent-working", blockers=())):
+            self.assertEqual(runner_pass()["observation"]["reason"], "agent-working")
+        self.assertEqual(runner_pass()["observation"]["reason"], "handoff-context-new-input")
+        self.assertEqual(len(held_rows()), 1)
+        self.assertEqual(self.actions, [])
+
+        self.accept_card("updated card includes the new instruction")
+        self.assertEqual(runner_pass()["state"], "complete")
+        self.assertEqual(self.actions.count(("close", self.pane)), 1)
+
     def book_ordinary_retire(self, *, target=None):
         self.screen_reason = "draft"
         with mock.patch.object(peer, "_current_session_identity", return_value=("next-session", "codex")), \

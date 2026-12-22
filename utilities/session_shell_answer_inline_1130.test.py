@@ -205,7 +205,7 @@ for(const width of [50,36]){
  assert(!rows.some(r=>/^│ │ [→←✓✕] |─ request ─|\+\d|REQUESTS|╭─/.test(r)),label);
  const tabRow=rows.findIndex(r=>/(작업|Work).*(소통|Talk).*(기록|Records)/.test(r));assert(tabRow>0,label);
  // (12-02: the rule under the tab row presses as the tab row does)
- assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow&&h.row!==tabRow+1),[],label);
+ assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests$|popup:MESSAGES)/.test(h.action)&&h.row!==tabRow&&h.row!==tabRow+1),[],label);
  for(const r of rows)assert.equal(cells(r),width,label);
  // The requests tab holds all twelve in a box of its own, no zone rule, `12 REQUESTS` for its title.
  const all=rowsOf(draw({width,tab:'requests',model:{requests:twelve}}));
@@ -264,7 +264,7 @@ for(const n of [1,2,3]){
 for(const n of [1,2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v),tabRow=rows.findIndex(r=>/(작업|Work).*(소통|Talk).*(기록|Records)/.test(r));
  assert(rule<0&&body.length===0&&tabRow>0,rows.join('\n'));
  assert(!rows.some(r=>/^│ │ [→←✓✕] |─ request ─|\+\d/.test(r)),rows.join('\n'));
- assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow&&h.row!==tabRow+1),[],rows.join('\n'));}
+ assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests$|popup:MESSAGES)/.test(h.action)&&h.row!==tabRow&&h.row!==tabRow+1),[],rows.join('\n'));}
 // Bottom, four: three and `+1`.
 {const v=draw({side:false,model:{requests:twelve.slice(0,4)}}),{rows,rule,body}=rowsOf(v);assert.equal(body.length,3,rows.join('\n'));assert(/ \+1 ─ │ │$/.test(rows[rule]),rows.join('\n'));}
 """)
@@ -283,7 +283,8 @@ for(const width of [50,36])for(let h=14;h<=70;h++){
  if(brule)assert(/\+9 ─ │ │$/.test(brule),width+'x'+h+' bottom\n'+b.join('\n'));
 }
 // The MESSAGES popup reads every one of them whole, as before.
-const popup=view.messagesBody({model:{...base,requests:twelve},columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?str(r):String(r)).join('\n');
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const popup=opened({model:{...base,requests:twelve},columns:72,cellWidth:cells}).map(str).join('\n');
 for(const id of ['[a1]','[b1]','[a4]','[aa]'])assert(popup.includes(id),id+'\n'+popup);
 """)
 

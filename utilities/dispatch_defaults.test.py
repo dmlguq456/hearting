@@ -377,7 +377,7 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
         config = self.config()
         config["allocation"]["owner_order"] = ["claude", "opencode", "codex"]
         config["harnesses"]["enabled"] = ["claude", "opencode"]
-        # W1: a band naming a disabled harness; W2: a harness in two bands.
+        # A band naming a disconnected harness is no finding; W2: a harness in two bands.
         config["profiles"]["deep"]["primary"] = ["claude", "codex"]
         config["profiles"]["deep"]["relief"] = ["claude"]
         # W5: a profile holding no enabled harness at all.
@@ -385,19 +385,16 @@ class DispatchDefaultsV3Tests(unittest.TestCase):
             "primary": ["codex"], "relief": [], "last_resort": [],
             "promote_relief_below": 0,
         }
-        # W6: affinity / depth_affinity / harness_weights naming a disabled harness.
+        # Affinity / depth_affinity / harness_weights naming it are kept rows too.
         config["capabilities"] = {"autopilot-code": {"execute": "codex"}}
         config["allocation"]["depth_affinity"] = {"owner": "codex", "worker": "claude"}
         config["allocation"]["harness_weights"] = {"codex": 0.5, "opencode": 0.3}
         self.assertEqual(D.validate(config, capmap), [])
         warnings = D.policy_warnings(config)
         joined = "\n".join(warnings)
-        self.assertIn("profiles.deep.primary names disabled harness 'codex': ignored", joined)
         self.assertIn("repeats 'claude' in primary and relief", joined)
         self.assertIn("profiles.mini holds no enabled harness", joined)
-        self.assertIn("affinity autopilot-code.execute targets disabled harness 'codex'", joined)
-        self.assertIn("allocation.depth_affinity.owner names disabled harness 'codex'", joined)
-        self.assertIn("allocation.harness_weights.codex names a disabled harness", joined)
+        self.assertNotIn("codex", joined)
         normalized = D.normalize_policy(config)
         self.assertEqual(normalized["profiles"]["deep"]["primary"], ["claude"])
         self.assertEqual(normalized["profiles"]["deep"]["relief"], [])

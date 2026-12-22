@@ -5,6 +5,7 @@ checks. This module provides the shared read-only runner and check builders.
 """
 
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -37,8 +38,10 @@ def check_cmd(check_id, argv, must_match=None, cwd=None):
 
     def _check():
         try:
+            # `python3` here means the Python this check runs on, not whatever PATH has first.
+            command = [sys.executable, *argv[1:]] if argv[0] == "python3" else argv
             result = subprocess.run(
-                argv, capture_output=True, text=True, cwd=cwd, timeout=60,
+                command, capture_output=True, text=True, cwd=cwd, timeout=60,
             )
         except FileNotFoundError as exc:
             return {"id": check_id, "ok": False, "detail": f"execution failed: {exc}"}
