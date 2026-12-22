@@ -35,7 +35,10 @@ MAX_CLASSIFY_BYTES = 256 * 1024 * 1024
 # Operations at or below this size use the compact bitset reachability
 # accelerator.  It is a tranche threshold, not a retention or protocol cap.
 MAX_FOLD_OPERATIONS = 4096
-MAX_FOLD_WORK = 50_000_000
+# A guard against hostile input, not a size the shared history may reach: a host
+# that hits it can neither send nor receive. Hosts that kept deleting the same
+# records concurrently took one real history of 16,500 operations to 48 million.
+MAX_FOLD_WORK = 400_000_000
 MAX_RESOLUTION_WORK = 10_000_000
 UINT64_MAX = (1 << 64) - 1
 
