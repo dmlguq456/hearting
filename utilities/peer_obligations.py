@@ -3921,6 +3921,22 @@ class ObligationStore:
             os.close(fd)
             self._invalidate_list_record(duty_id)
 
+    def forget_transfer(self, duty_id: str, ref: str) -> None:
+        """Drop the sent message ``ref`` from the duty as it stands now, unless it names another by now."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if record is None or (record.get("observation") or {}).get("transfer_ref") != ref:
+                return
+            del record["observation"]["transfer_ref"]
+            record["revision"] = int(record.get("revision", 0)) + 1
+            record["updated_at"] = time.time()
+            self._write_record(path, record)
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
     def bind_retire_handoff(self, duty_id: str, ref: str) -> dict | None:
         """Attach an accepted card without changing a retire's identity or phase."""
         path = self._record_path(duty_id)

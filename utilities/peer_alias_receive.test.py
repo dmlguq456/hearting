@@ -587,15 +587,21 @@ console.log(JSON.stringify(output));'''
             pm.emit_peer_context(sender, "PostToolUse", stream=stream)
             self.assertEqual(stream.getvalue(), "")
 
-    def test_sender_notice_includes_accepted_but_unreceived_and_ambiguous_transfers(self):
+    def test_sender_notice_skips_handed_over_rows_and_keeps_unconfirmed_writes(self):
         for state in ("queued", "unverified"):
             sender = dict(self.sender, session_id="sender-" + state)
             text, ref = self.deferred(sender=sender, old=True)
             with pm.pending_lock(ref):
                 pm._save_pending(dict(pm._read_pending(ref), state=state))
+            self.assertIn("handed_over_at", pm._read_pending(ref))
             output = io.StringIO()
             pm.emit_peer_context(sender, "PostToolUse", stream=output)
-            self.assertIn(ref[:8], output.getvalue())
+            # `queued`: the recipient's native I/O took it. `unverified`: nobody knows that it did.
+            if state == "queued":
+                self.assertEqual(output.getvalue(), "")
+                self.assertNotIn("sender_notice_at", pm._read_pending(ref))
+            else:
+                self.assertIn(ref[:8], output.getvalue())
             self.assertEqual(pm._read_pending(ref)["state"], state)
             self.assertEqual(pm._read_pending(ref)["text"], text)
             output = io.StringIO()

@@ -180,6 +180,56 @@ class SeveralQuestionsTest(unittest.TestCase):
             self.assertEqual((code, err.strip()), (2, "questions: question-not-in-this-session"))
         self.assertEqual(self.source(other)["lifecycle"], "open")
 
+    def test_close_takes_an_ownerless_question_and_records_who_closed_it(self):
+        # The real command, in its own process, with the asker's end proved by its own
+        # session-end receipt: no liveness or lineage answer is faked.
+        asker = "0100000f-0000-7000-8000-000000000041"
+        successor = "0100000f-0000-7000-8000-000000000042"
+
+        def ask(sid, text):
+            return self.f.ask("codex", sid, text=text)[0]
+
+        def end(sid):
+            path = self.f.peer.steward_marker_path("codex", sid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"harness": "codex", "session_id": sid,
+                                        "session_end": {"reason": "exit", "at": time.time()}}))
+
+        def close(item_id, **identity):
+            env = dict(os.environ, HOME=str(self.f.root), **identity)
+            result = subprocess.run([sys.executable, str(ROOT / "utilities" / "questions.py"), "close", item_id],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+        by_session, by_person = ask(asker, "Ownerless, a session closes it"), ask(asker, "Ownerless, a person does")
+        other = {"CODEX_THREAD_ID": "0100000f-0000-7000-8000-000000000043"}
+        refused = (2, "", "questions: question-not-in-this-session")
+        # The asker is not proved ended: nobody else closes its question.
+        self.assertEqual(close(by_session["id"], **other), refused)
+        self.assertEqual(close(by_session["id"]), (2, "", "questions: question-caller-unknown"))
+        end(asker)
+        # A worker still cannot.
+        self.assertEqual(close(by_session["id"], AGENT_DISPATCH_CHILD="1", **other),
+                         (2, "", "questions: question-caller-is-worker"))
+        self.assertEqual(self.source(by_session)["lifecycle"], "open")   # nothing closed by itself
+        self.assertEqual(close(by_session["id"], **other),
+                         (0, "questions: %s cancelled" % by_session["id"], ""))
+        self.assertEqual(close(by_person["id"]), (0, "questions: %s cancelled" % by_person["id"], ""))
+        closed = self.source(by_session)["closed"]
+        self.assertEqual((closed["actor"], closed["harness"], closed["session_id"]),
+                         ("session", "codex", other["CODEX_THREAD_ID"]))
+        self.assertEqual(self.source(by_person)["closed"]["actor"], "person")
+        self.assertEqual(waits.closed_question(by_person["id"])["status"], "cancelled")
+
+        # A successor that has not ended keeps the question; once it ends too, it can go.
+        handed = ask(asker, "Handed over")
+        tidy._append_ledger_entry(self.f.seat("codex", asker), dict(
+            event="succession", source="tidy-clear", harness="codex",
+            **{"from": asker}, sid=successor, ts=time.time()))
+        self.assertEqual(close(handed["id"], **other), refused)
+        end(successor)
+        self.assertEqual(close(handed["id"], **other)[0], 0)
+
     def test_list_panel_popup_and_fleet_count_every_question(self):
         for count in (0, 1, 2, 3, 5, 10):
             with self.subTest(count=count):

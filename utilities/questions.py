@@ -15,7 +15,9 @@ that summary with the recommendation to its person through its own native questi
 surface; it never answers on the person's behalf.
 
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
-id closes, every other question and draft stays.
+id closes, every other question and draft stays. A question whose asking session ended with no
+live successor (ownerless) can also be closed by another session or by a person at a shell; who
+closed it stays on its record. Nothing closes by itself.
 
 ``hearting run questions ask TEXT --choice A --choice B --multi`` lets several be chosen
 (12-11): ``answer ID --choice 1 --choice 3`` sends them, as the panel's popup and Fleet do,
@@ -559,11 +561,31 @@ def _recorder():
         return None
 
 
-def _close(args):
-    """Withdraw one of this session's own questions by its full id; every other stays open."""
+def _withdraw(item_id):
+    """Close this session's own question, or an ownerless one for any session or a person.
+
+    Anything else keeps the refusal the caller got before: a worker, an ambiguous caller, or a
+    question whose asker or successor may still take an answer."""
+    from dispatch_parent_completion import interactive_parent_identity
     try:
         harness, sid, seat = _caller()
-        result = HWS.close_message(harness, sid, seat.key, args.id)
+        closed_by = {"actor": "session", "harness": harness, "session_id": sid}
+        return HWS.close_message(harness, sid, seat.key, item_id)
+    except ValueError as exc:
+        if str(exc) == "question-caller-unknown" and not any(interactive_parent_identity()):
+            closed_by = {"actor": "person"}
+        elif str(exc) != "question-not-in-this-session":
+            raise
+        result = HWS.close_ownerless_message(item_id, closed_by)
+        if result is None:
+            raise
+        return result
+
+
+def _close(args):
+    """Withdraw one question by its full id; every other stays open."""
+    try:
+        result = _withdraw(args.id)
     except (OSError, ValueError, RuntimeError) as exc:
         print("questions: " + str(exc), file=sys.stderr)
         return 2
@@ -635,7 +657,7 @@ def main(argv=None):
     answer = sub.add_parser("answer", allow_abbrev=False,
                             help="send the person's chosen answer the existing way")
     close = sub.add_parser("close", allow_abbrev=False,
-                           help="withdraw one of this session's own questions (only that id)")
+                           help="withdraw one of this session's own questions, or an ownerless one (only that id)")
     close.add_argument("id", help="the full question id")
     close.add_argument("--json", action="store_true")
     for target, default in ((parser, False), (listing, argparse.SUPPRESS)):

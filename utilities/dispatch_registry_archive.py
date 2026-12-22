@@ -30,7 +30,8 @@ attempt-log retention, at most once every DUE_SECONDS.
 
 Readers that decide from a row's absence find moved rows: a replay of a closed route or a
 correction puts its rows back (`restore`), route and attempt ids, and whether a continuation
-ran, resolve through `archived_rows`, and a registration whose preparation spanned a move
+ran, resolve through `archived_rows`, the review history of a continued route takes its
+earlier generations from `moved_rows`, and a registration whose preparation spanned a move
 does not count the moved rows as a change (`moved_only`).
 `python3 dispatch_registry_archive.py restore [--id <route or attempt id>]` puts archived
 rows back into the registry in time order; a later pass moves rows that still qualify again.
@@ -550,6 +551,28 @@ def archived_rows(jobs, needle: str = "", *, needles=(), unreadable=None):
     return found
 
 
+def _last_versions(archived) -> dict:
+    """Archived rows by attempt, each as its last archived version (they come oldest first)."""
+    latest = {}
+    for raw in archived:
+        latest[_attempt_of(raw) or raw] = raw
+    return latest
+
+
+def _registered_at(raw: str) -> str:
+    return raw.split("\t", 1)[0]
+
+
+def moved_rows(jobs, lines, routes) -> list:
+    """The archived rows of those `routes` (ids) that no live registry line in `lines` names, in
+    time order, each attempt once: the history a reader puts before the live lines. A group moves
+    whole, so a route some live line names has no row here and the archive is then not read."""
+    missing = [route for route in routes if route and not any(f"={route}" in line for line in reversed(lines))]
+    if not missing:
+        return []
+    return sorted(_last_versions(archived_rows(jobs, needles=missing)).values(), key=_registered_at)
+
+
 def restore(jobs, needle: str = "") -> int:
     """Put archived rows back into the registry in time order; returns how many came back.
 
@@ -573,9 +596,7 @@ def restore(jobs, needle: str = "") -> int:
             ids = grown
     else:
         archived = archived_rows(jobs, unreadable=unreadable)
-    latest = {}
-    for raw in archived:   # oldest first: a later version of an attempt replaces an earlier one
-        latest[_attempt_of(raw) or raw] = raw
+    latest = _last_versions(archived)
     if not latest:
         if unreadable:
             raise OSError("registry-archive-unreadable")
@@ -589,7 +610,7 @@ def restore(jobs, needle: str = "") -> int:
         present = set(lines)
         live = {_attempt_of(line) for line in lines} - {""}
         back = sorted((raw for key, raw in latest.items() if raw not in present and key not in live),
-                      key=lambda raw: raw.split("\t", 1)[0])
+                      key=_registered_at)
         if not back:
             return 0
         merged, position = [], 0

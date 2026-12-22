@@ -478,6 +478,46 @@ class PeerMessageTest(_TmpRootMixin, unittest.TestCase):
                          ("cancelled", None, "acknowledged"))
         self.assertEqual(latest["observation"]["receiver_receipt"]["ref"], ref)
 
+    def test_an_ended_recipient_with_a_successor_is_refused_without_a_process_walk(self):
+        import dispatch_seat_handover as handover
+        import peer_obligations
+        import peer_steward_native as native
+        path = mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools"), *sys.path])
+        path.start()
+        self.addCleanup(path.stop)
+        from fleet.collectors import steward
+
+        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
+        recipient = {"harness": "codex", "session_id": "ended-session", "name": "worker"}
+        _text, ref = peer_message.prepare_peer_message(
+            "[request] for a session that ended", sender, recipient, defer=True)
+        pending = peer_message._read_pending(ref)
+        store = peer_obligations.ObligationStore()
+        identity = {"server": "default", "pane": "", "harness": "codex", "session_id": "ended-session"}
+        duty = store.create("message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": pending["body_sha256"], "from": sender, "to": pending["to"]})
+        evidence = {"kind": "recipient-session-ended", "server": "default", "harness": "codex",
+                    "session_id": "ended-session", "lifetime": "ended",
+                    "recipient_binding": peer_message.pending_delivery_binding(pending, include_acked=True)}
+        # (lineage, end proof) -> (answer, whether the end proof is read)
+        cases = (("successor", "ended", "changed", False),
+                 ("ambiguous", "ended", "unknown", False),
+                 ("self", "live", "unknown", True),
+                 ("self", "unknown", "unknown", True),
+                 ("self", "ended", "cancelled", True))
+        for disposition, lifetime, answer, walked in cases:
+            with self.subTest(lineage=disposition, lifetime=lifetime), \
+                 mock.patch.object(handover, "lineage_graph", return_value={}), \
+                 mock.patch.object(handover, "_chain_end", return_value=("next-session", disposition)), \
+                 mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                 mock.patch.object(native, "native_lifetime", return_value=lifetime) as proof:
+                self.assertEqual(peer_message.cancel_message_obligation(
+                    ref, duty_id=duty["id"], expected_revision=duty["revision"],
+                    identity=identity, message=pending, evidence=evidence), answer)
+                self.assertEqual(proof.called, walked)
+                self.assertEqual(store.get(duty["id"])["state"],
+                                 "cancelled" if answer == "cancelled" else "pending")
+
     def test_path_layout(self):
         self._record()
         path = self._ledger_file()

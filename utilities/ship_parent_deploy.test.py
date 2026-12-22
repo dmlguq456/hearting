@@ -80,12 +80,18 @@ class ParentDeployTest(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
         # Native identity resolution itself is real, and used for all three harnesses.
-        env = patch.dict(os.environ, {"CODEX_THREAD_ID": "parent"}, clear=True)
+        env = self.only_caller(CODEX_THREAD_ID="parent")
         env.start()
         self.addCleanup(env.stop)
         host = patch.object(S, "pid_namespace_evidence", return_value={"lifecycle_selector_source": "host-like"})
         host.start()
         self.addCleanup(host.stop)
+
+    def only_caller(self, **variables):
+        """This caller's identity alone, with state still inside the test's folder: a bare
+        ``clear=True`` reads the developer's live seat ledgers while other sessions write them."""
+        return patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+                                       **variables}, clear=True)
 
     def prepared(self):
         return Path(S.prepare(self.jobs, "owner", self.command)["request"])
@@ -120,7 +126,7 @@ class ParentDeployTest(unittest.TestCase):
     def test_notice_unavailable_returns_blocked_handoff_for_all_parents(self):
         for harness, variable in (("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"),
                                   ("opencode", "OPENCODE_SESSION_ID")):
-            with self.subTest(harness=harness), patch.dict(os.environ, {variable: "parent"}, clear=True), \
+            with self.subTest(harness=harness), self.only_caller(**{variable: "parent"}), \
                  patch("session_notice.notify", return_value=None):
                 self.meta["parent_harness"] = harness
                 result = S.prepare(self.jobs, "owner", self.command)
@@ -188,7 +194,7 @@ class ParentDeployTest(unittest.TestCase):
         import fcntl
         for harness, variable in (("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"),
                                   ("opencode", "OPENCODE_SESSION_ID")):
-            with self.subTest(harness=harness), patch.dict(os.environ, {variable: "parent"}, clear=True):
+            with self.subTest(harness=harness), self.only_caller(**{variable: "parent"}):
                 self.meta["parent_harness"] = harness
                 request = self.prepared()
                 value = S.read(request)
@@ -300,7 +306,7 @@ class ParentDeployTest(unittest.TestCase):
 
     def test_all_native_harnesses_apply_same_parent_boundary(self):
         for harness, variable in [("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID"), ("opencode", "OPENCODE_SESSION_ID")]:
-            with self.subTest(harness=harness), patch.dict(os.environ, {variable: "parent"}, clear=True):
+            with self.subTest(harness=harness), self.only_caller(**{variable: "parent"}):
                 self.meta["parent_harness"] = harness
                 self.assertEqual(S.parent(self.meta, self.jobs)["harness"], harness)
                 with patch.dict(os.environ, {"AGENT_DISPATCH_CHILD": "1"}):
@@ -309,13 +315,36 @@ class ParentDeployTest(unittest.TestCase):
 
     def test_wrong_parent_or_unknown_host_cannot_prepare_or_run(self):
         request = self.prepared()
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": "foreign"}, clear=True):
+        with self.only_caller(CODEX_THREAD_ID="foreign"):
             with self.assertRaisesRegex(ValueError, "actual-parent-required"):
                 S.run(request)
         with patch.object(S, "pid_namespace_evidence", return_value={"lifecycle_selector_source": "pid1-class"}):
             with self.assertRaisesRegex(ValueError, "host-unverified"):
                 S.run(request)
         self.assertFalse(self.counter.exists())
+
+    def test_a_first_lineage_read_that_fails_is_judged_by_the_second(self):
+        # A ledger that changed under the read is not an answer; the second read is, both ways.
+        import dispatch_seat_handover as handover
+        read = handover._readable_lineage_signature
+
+        def first_read_fails():
+            failures = [OSError("lineage-directory-changed")]
+
+            def observe(directory):
+                if failures:
+                    raise failures.pop()
+                return read(directory)
+            return patch.object(handover, "_readable_lineage_signature", side_effect=observe)
+
+        with first_read_fails():
+            holder = handover.resolve_recipient("job-holder", metadata=self.meta, jobs=self.jobs)
+        self.assertEqual((holder.state, holder.session_id), ("no-handover", "parent"))
+        with first_read_fails():
+            self.assertEqual(S.parent(self.meta, self.jobs)["session_id"], "parent")
+        with self.only_caller(CODEX_THREAD_ID="foreign"), first_read_fails():
+            with self.assertRaisesRegex(ValueError, "parent-deploy-actual-parent-required"):
+                S.parent(self.meta, self.jobs)
 
     def test_unreadable_seat_lineage_waits_for_the_same_command_without_running(self):
         # Whether this session is the owner's current parent is unknown: prepare, run and the
@@ -393,7 +422,7 @@ class ParentDeployTest(unittest.TestCase):
     def test_common_admission_binds_real_parent_identity_in_all_harnesses(self):
         self.decider.side_effect = self.real_decide
         for harness, variable in [("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID"), ("opencode", "OPENCODE_SESSION_ID")]:
-            with self.subTest(harness=harness), patch.dict(os.environ, {variable: "parent"}, clear=True):
+            with self.subTest(harness=harness), self.only_caller(**{variable: "parent"}):
                 self.meta["parent_harness"] = harness
                 self.owner_row()
                 with patch("route_parent_close.owner_continuation_processes", return_value=(
@@ -548,7 +577,7 @@ class ParentDeployTest(unittest.TestCase):
             self.assertEqual(checked["reviews"][node], self.proof[node])
         for harness, variable in [("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID"),
                                   ("opencode", "OPENCODE_SESSION_ID")]:
-            with self.subTest(harness=harness), patch.dict(os.environ, {variable: "parent"}, clear=True):
+            with self.subTest(harness=harness), self.only_caller(**{variable: "parent"}):
                 self.meta["parent_harness"] = harness
                 self.assertEqual(S.run(request, check=True)["reviews"], checked["reviews"])
         self.meta["parent_harness"] = "codex"

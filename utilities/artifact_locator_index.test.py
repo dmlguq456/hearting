@@ -684,6 +684,112 @@ class OutOfBandHealingTest(F.ProducerTestBase, IndexEquivalenceMixin):
             self.assertIsNone(loc.parse_index_markdown(corrupt))
 
 
+class ScanReadsTest(F.ProducerTestBase, IndexEquivalenceMixin):
+    """What one scan opens on a slow share, and what it still refuses.
+
+    A begin scans the whole root and its own campaign. Neither opens the same small file twice,
+    and leaving a file unopened changes no answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.activate()
+
+    _sealed_cycle = OutOfBandHealingTest._sealed_cycle
+
+    def _open_cycle(self, slug, key):
+        _route, route_file = self.route(slug=slug, gate_source=slug)
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code",
+                         intensity="direct", campaign_key=key)
+        self.write_output(result)
+        return result
+
+    def _opened(self, act):
+        """`act()`'s answer and the name of every small file it read, in order."""
+        names, real = [], Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            names.append(path.name)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            return act(), names
+
+    def test_folders_without_identity_do_not_reopen_the_campaign_s_records(self):
+        cycles = [self._sealed_cycle(f"reads-{i}", "reads") for i in range(3)]
+        cycles.append(self._open_cycle("reads-open", "reads"))
+        lost = self._open_cycle("reads-lost", "reads")   # its marker is gone: its record's locator still finds it
+        (Path(lost["cycle_dir"]) / loc.CYCLE_BINDING).unlink()
+        cycles.append(lost)
+        campaign = Path(lost["cycle_dir"]).parent
+        plain = loc.scan_campaign(self.root, campaign)
+        for name in ("2026-01-01_by-hand", "2026-01-02_by-hand", "2026-12-31_by-hand"):
+            (campaign / name / "artifacts").mkdir(parents=True)
+            (campaign / name / "artifacts/verdict.md").write_text("kept\n", encoding="utf-8")
+        rows, names = self._opened(lambda: loc.scan_campaign(self.root, campaign))
+        self.assertEqual(rows, plain)   # the hand-made folders are nobody's cycle and take nobody's row
+        self.assertEqual({row["cycle_id"] for row in cycles} | {lost["campaign_id"]}, set(rows))
+        self.assertEqual({row["cycle_id"]: names.count(f"{row['cycle_id']}.json") for row in cycles},
+                         {row["cycle_id"]: 1 for row in cycles})
+        self.assertEqual(names.count(loc.CYCLE_BINDING), len(cycles) - 1)
+
+    def test_the_layout_scan_opens_no_record_and_each_marker_once(self):
+        cycles = [self._sealed_cycle(f"layout-{i}", f"layout-{i % 2}") for i in range(3)]
+        cycles.append(self._open_cycle("layout-open", "layout-0"))
+        scan, names = self._opened(lambda: P._scan_layout(self.root))
+        self.assertEqual(scan.cycles, {row["cycle_id"]: Path(row["cycle_dir"]) for row in cycles})
+        self.assertTrue(scan.complete, scan.blockers)
+        self.assertEqual([name for name in names if name.startswith("cyc_")], [])
+        self.assertEqual(names.count(loc.CYCLE_BINDING), len(cycles))
+        # The same answer as when every folder is opened to look for an execution.
+        import artifact_request
+        with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
+            self.assertEqual(P._scan_layout(self.root), scan)
+
+    def test_a_damaged_marker_stops_a_reconcile_before_anything_is_recorded(self):
+        # The campaign's index refuses a damaged marker. A hand-made change beside one, once recorded, would
+        # leave the index at the old place for good: the next look finds record and folder in agreement.
+        def rename(folder):
+            folder.rename(folder.with_name("renamed-" + folder.name))
+
+        for act in (rename, shutil.rmtree):
+            for beside in (True, False):   # in the damaged marker's campaign, and in another
+                with self.subTest(act=act.__name__, beside=beside):
+                    tag = f"{act.__name__}-{beside}".lower()
+                    damaged = self._sealed_cycle(f"damaged-{tag}", f"damaged-{tag}")
+                    changed = self._sealed_cycle(f"changed-{tag}", f"{'damaged' if beside else 'other'}-{tag}")
+                    marker = Path(damaged["cycle_dir"]) / loc.CYCLE_BINDING
+                    whole = marker.read_bytes()
+                    marker.write_text("{", encoding="utf-8")
+                    act(Path(changed["cycle_dir"]))
+                    kept = [P.cycle_record_path(self.root, changed["cycle_id"]), adm._index_path(self.root),
+                            self.root / "campaigns/INDEX.json", self.root / "campaigns/INDEX.md"]
+                    before = [path.read_bytes() for path in kept]
+                    for _look in range(2):
+                        out = P.reconcile_root(self.root)
+                        self.assertEqual((out["status"], out.get("reason")), ("skipped", "LocatorError"), out)
+                        self.assertIn(loc.CYCLE_BINDING, out["detail"])
+                        self.assertEqual([path.read_bytes() for path in kept], before)
+                    marker.write_bytes(whole)   # the change is found once the marker reads again
+                    self.assertEqual(P.reconcile_root(self.root)["status"], "reconciled")
+                    self.assert_index_matches_full_rebuild(tag)
+
+    def test_a_damaged_marker_is_refused_by_the_index_only_where_it_names_the_cycle(self):
+        cycle = self._sealed_cycle("marker-0", "marker")
+        folder = Path(cycle["cycle_dir"])
+        plain = loc.scan_campaign(self.root, folder.parent)
+        (folder / loc.CYCLE_BINDING).write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(loc.LocatorError, "locator-cycle-binding-invalid"):
+            loc.scan_campaign(self.root, folder.parent)
+        # An old `cycles/<id>` folder is named by its manifest; its marker was never its identity.
+        legacy = folder.parent / "cycles" / cycle["cycle_id"]
+        legacy.parent.mkdir()
+        folder.rename(legacy)
+        rows = loc.scan_campaign(self.root, legacy.parents[1])
+        self.assertEqual(rows.pop(cycle["cycle_id"]), {**plain.pop(cycle["cycle_id"]),
+                                                       "path": legacy.relative_to(self.root).as_posix()})
+        self.assertEqual(rows, plain)
+
+
 class ConcurrentSealTest(F.ProducerTestBase, IndexEquivalenceMixin):
     """Two real Python processes, real flock. Local disk only -- this proves
     the in-process/inter-process serialization discipline, not NFS NLM

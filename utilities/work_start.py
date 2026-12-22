@@ -697,11 +697,11 @@ def _rows(jobs):
     return rows
 
 
-# A correction whose route has no live row while its archived rows cannot be read: the text stays with the caller.
+# A start or correction whose route has no live row while its archived rows cannot be read: a text stays with the caller.
 ARCHIVE_UNREAD = {"reason": "registry-archive-unreadable", "next_action": "same-command",
                   "retry_when": "The dispatch registry and its archive can be read.",
-                  "next_step": "Retain the correction and run the same command again; whether this route already "
-                               "started its worker is unknown, so nothing was kept or started."}
+                  "next_step": "Run the same command again, with the same correction if there is one; whether this "
+                               "route has a registered worker is unknown, so nothing was kept or started."}
 
 
 def _restore_archived_route(jobs, route_id):
@@ -711,8 +711,8 @@ def _restore_archived_route(jobs, route_id):
     replay (the owner row, its completion proof, a framed decision's legs) reads the live
     registry, so they come back first. A route any live row still names was never moved.
 
-    False when the registry or its archive could not be read, or the lock stayed busy: a replay
-    reports what it finds, but a missing row then does not mean the route never started."""
+    False when the registry or its archive could not be read, or the lock stayed busy: a missing
+    row then does not mean the route has no worker, and the caller answers `ARCHIVE_UNREAD`."""
     try:
         if f"={route_id}".encode() not in Path(jobs).read_bytes():
             from dispatch_registry_archive import restore
@@ -2814,7 +2814,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 "next_step": "This route was closed automatically after it sat unused; run parent_next_command "
                              "to compose the same work again."}
     if closed:
-        _restore_archived_route(jobs, route["route_id"])
+        known = _restore_archived_route(jobs, route["route_id"])
         if closed.get("finish_pending"):
             return {**result, "state": "needs-attention", "reason": "finish-pending",
                     "required_action": "resume-inline-finish", "outcome": closed}
@@ -2831,6 +2831,8 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         owner = closed.get("terminal_owner_attempt_id")
         rows = _rows(jobs)
         if owner and owner not in rows:
+            if not known:
+                return {**result, "state": "needs-attention", "outcome": closed, **ARCHIVE_UNREAD}
             raise ValueError("closed-route-owner-missing")
         publication = None
         delivery = []
@@ -3325,17 +3327,6 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                        "its files kept) and no owner runs again.")
                     + " Do not recompose the route."}
     if replacement.get("state") == "needs-attention":
-        if (not wait and replacement.get("reason") == "handover-unreadable"
-                and str(replacement.get("detail", "")).endswith("readable again on a second look")
-                and result.get("owner_started") and status in {"open", "running"}):
-            # The first read failed, the wait's own second read confirms the handover, and this
-            # same owner already started and is still live: that answer is running, not an alarm.
-            directive, reason, _ = parent_next(metadata.get("parent_completion_delivery", ""), aid, agent_home=ROOT)
-            return {**result, "state": "running", "parent_next": directive, "parent_next_reason": reason,
-                    "parent_next_command": resume + " --wait" if directive == "bounded-wait" else "",
-                    "next_step": "You are the parent session; the owner runs as a separate attempt. Do not kill, "
-                        "replace, or redo its work inline. Follow parent_next: end-turn means yield; "
-                        "bounded-wait means run parent_next_command once."}
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
@@ -3788,17 +3779,16 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
     team route continues as a new route from its making stage (`_correct_team_route`).
 
     Returns `(exit_code, receipt)`, or None when the route is not closed that way (its owner is still running,
-    settling or waiting for an answer): the owner input path then answers as before."""
+    settling or waiting for an answer, or it never had one): the owner input path then answers as before."""
     if text is None:
         return None
     from dispatch_notice_state import closed_outcome
     closed = closed_outcome(Path(path), route)
-    if closed:
-        _restore_archived_route(jobs, route["route_id"])
+    known = not closed or _restore_archived_route(jobs, route["route_id"])
     rows = _rows(jobs)
     turns = UC.chain(rows, route["route_id"], UC.OWNER)
     if not turns:
-        return None
+        return None if known else (69, {"state": "not-admitted", "route_id": route["route_id"], **ARCHIVE_UNREAD})
     reopened = not closed and UC.ready_to_continue(jobs, route, path, UC.OWNER, rows) is not None
     if not closed and not reopened:
         return None

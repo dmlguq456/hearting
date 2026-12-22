@@ -212,6 +212,19 @@ class SelectionAndLosslessTest(Fixture):
         self.assertTrue(W._restore_archived_route(self.jobs, "rt-00000000000000a1"))
         self.assertIn(moved, self.live())
 
+    def test_moved_rows_are_the_history_of_routes_no_live_line_names(self):
+        first, later = row("att-a1", days_ago=40), row("att-a2", days_ago=30)
+        marked = first + ",parent_completion_harvested=1"
+        keep = row("att-c1", days_ago=0, status="open", route="rt-00000000000000c3")
+        A._archive(self.root, self.jobs, [later, first], NOW)
+        A._archive(self.root, self.jobs, [marked], NOW)           # restored, marked and moved again
+        routes = {"rt-00000000000000a1", "rt-00000000000000c3", None}
+        self.assertEqual(A.moved_rows(self.jobs, [keep], routes), [marked, later])   # once each, in time order
+        with mock.patch.object(A, "archived_rows") as read:
+            self.assertEqual(A.moved_rows(self.jobs, [later, keep], routes), [])     # a live line names each route
+            self.assertEqual(A.moved_rows(self.jobs, [keep], [None]), [])
+        read.assert_not_called()
+
     def test_a_day_old_claim_temp_is_removed_and_nothing_else(self):
         self.write(list(self.registry().values()))
         def make(name, age_s, data=b"x" * 10):

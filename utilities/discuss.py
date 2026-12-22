@@ -126,12 +126,14 @@ def _other(request):
 
 
 def _to_backlog(found):
-    """The one backlog command that keeps an ended discussion's roadmap for later, or "" (no roadmap, or a job names this record already).
+    """The one backlog command that keeps an ended discussion's roadmap for later, or "" (no roadmap, or a job holds it already).
 
     It is printed, never run (12-23, the first discussion held here): a job for each roadmap line would only cut the list finer, and which
-    job is meant is read here, not guessed by the agent. The open job under this very title takes the record's place as a note, and is
-    ready where it waited for this talk; without one the whole discussion is one new job. (`backlog add` under an open title would make a
-    second job in most places.) Two jobs of that title leave it to the person."""
+    job is meant is read here, not guessed by the agent: the open job that names this record, whatever the talk is called, else the one
+    under this very title. It takes the record's place and the roadmap as a note, once, and is ready only under this title, where it
+    waited for this talk and the talk left nothing disputed or open (the line is followed as printed, and a job may name a record it did
+    not wait for). Without such a job the whole discussion is one new job. (`backlog add` under an open title would make a second job in
+    most places.) Where more than one could be meant it is left to the person."""
     import backlog
     if not found["items"]["roadmap"]:
         return ""
@@ -141,14 +143,19 @@ def _to_backlog(found):
     except (OSError, SystemExit):
         return ""
     lines = raw.decode("utf-8", "surrogateescape").splitlines(keepends=True)
-    same = ["".join(lines[start:end]) for start, end in backlog._job_blocks(lines) if lines[start][2:].strip() == title]
+    jobs = [(lines[start][2:].strip(), "".join(lines[start:end])) for start, end in backlog._job_blocks(lines)]
     place = os.path.relpath(found["path"], root)
-    if len(same) > 1 or any(place in block for block in same):
+    note = t("discuss.backlog_note", path=place, roadmap=" · ".join(found["items"]["roadmap"]))
+    named = [job for job in jobs if place in job[1]]
+    same = named or [job for job in jobs if job[0] == title]
+    if len(named) > 1 or same and (note in same[0][1] or [job[0] for job in jobs].count(same[0][0]) > 1):
         return ""
-    note = shlex.quote(t("discuss.backlog_note", path=place, roadmap=" · ".join(found["items"]["roadmap"])))
+    note = shlex.quote(note)
+    last = found["rounds"][-1] if found["rounds"] else None
+    left = found["items"]["dissent"] or found["items"]["open"] or last and (last["dissent"] or not last["result"])
     if same:
-        waits = re.search(r"(?m)^  state:\s*discuss\s*$", same[0])
-        return "hearting run backlog " + ("state %s ready --note %s" if waits else "note %s %s") % (shlex.quote(title), note)
+        ready = same[0][0] == title and not left and re.search(r"(?m)^  state:\s*discuss\s*$", same[0][1])
+        return "hearting run backlog " + ("state %s ready --note %s" if ready else "note %s %s") % (shlex.quote(same[0][0]), note)
     said = next((line.strip()[1:-1] for line in R.parse(found["text"])["head"] if re.fullmatch(r'"[^\n]+"', line.strip())), "")
     return "hearting run backlog add %s%s --note %s" % (shlex.quote(title), " --source " + shlex.quote(said) if said else "", note)
 

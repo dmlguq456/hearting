@@ -2438,7 +2438,9 @@ def _lineage_rows(route, jobs) -> dict[str, list[tuple[str, dict]]]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except (OSError, TypeError):
         return rows
-    for index, line in enumerate(lines):
+    from dispatch_registry_archive import moved_rows
+    moved = moved_rows(path, lines, identities)   # generations closed long ago, before every live row
+    for index, line in enumerate([*moved, *lines], -len(moved)):
         fields = line.split("\t")
         if len(fields) != 6:
             continue
