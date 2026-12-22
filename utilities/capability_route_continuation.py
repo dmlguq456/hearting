@@ -19,6 +19,7 @@ from typing import NamedTuple
 from hearting_gates import note_same_work_drift
 import route_identity as ROUTE_IDENTITY
 import owner_write_advisory as OWNER_WRITE_ADVISORY
+from dispatch_attempt_policy import withdrawn_review_pass
 from dispatch_contract import (
     DispatchContractError, PARENT_TRANSPORT_BY_DISPATCH_DEPTH, WRAPPER_PARENT_SANDBOXES,
     attempt_process_quiescence, completion_marker_is_current, completion_attempt_readiness,
@@ -1325,6 +1326,10 @@ def _marker_identity_row(route, node, node_id, gate, *, jobs=None, exact_termina
             lines = registry_lines
         if completion_conflict_attempt(marker, lines):
             return {"passed": False, "reason": "terminal-evidence-conflict"}
+        attempt = str(marker.get("attempt_id") or "")
+        if attempt and any(meta.get("attempt_id") == attempt and withdrawn_review_pass(meta) for meta in (
+                parse_registry_metadata(line.split("\t")[-1]) for line in lines if attempt in line)):
+            return {"passed": False, "reason": "marker-attempt-not-terminal"}
     if exact_terminal:
         if jobs is None or not completion_marker_is_current(route, node, path, marker, jobs=jobs):
             return {"passed": False, "reason": "completion-marker-not-current"}
