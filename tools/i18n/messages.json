@@ -5299,8 +5299,8 @@
    "ko": "입력창에 쓰던 글이 있습니다. 그 창에서 글을 보내거나 지운 뒤 같은 retire를 다시 부르세요"
   },
   "retire.wait.draft-unknown": {
-   "en": "it is not known whether the input box is empty; close any popup or menu over it, then run the same retire again",
-   "ko": "입력창이 비어 있는지 알 수 없습니다. 그 위의 팝업·메뉴를 닫은 뒤 같은 retire를 다시 부르세요"
+   "en": "it is not known whether the input box is empty; in that window press Esc to close any menu, type one letter and clear it with one Ctrl-C, and this retire goes on by itself",
+   "ko": "입력창이 비어 있는지 알 수 없습니다. 그 창에서 Esc로 메뉴를 닫고, 글자 하나를 친 뒤 Ctrl-C를 한 번 눌러 지우면 저절로 이어집니다"
   },
   "retire.wait.exit": {
    "en": "the exit was already requested and its result is not confirmed yet; run the same retire again shortly to read it",

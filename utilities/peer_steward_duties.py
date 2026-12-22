@@ -1133,15 +1133,22 @@ def _claude_suggestion(cells):
     return all(cell[1] or not cell[0].strip() for cell in rest[1:])
 
 
-def _draft_state(harness, lines, *, first_input=False, touched=False):
+def _draft_state(harness, lines, *, first_input=False, touched=False, caret=None, doubt=""):
     """`empty` | `nonempty` | `unknown` for the input box of one harness's visible screen.
 
     Only a layout read for that harness decides `empty`; a box that cannot be located, or text
     below the marker that could be a second draft line, a popup or a footer, is `unknown` --
-    never `empty` (clearing over a draft destroys it). `touched` (the host saw
-    keys typed after the last submitted turn, designer A 2026-12-14) demotes the
-    two layout-guess empties -- Claude's closing rule line and Codex's arrow-only
-    box -- to `unknown`: a draft row can look exactly like either."""
+    never `empty` (clearing over a draft destroys it).
+
+    A shell host adds what it knows. ``touched``: keys were typed after the last submitted turn
+    (designer A 2026-12-14), and a draft of blanks, or one whose row mimics the closing rule, can
+    look exactly like an empty box; then the screen has to prove it empty: the harness's own faint
+    placeholder, drawn only in an empty box, or ``caret`` (column, row) on the first cell of a one-row
+    box, since it stands after everything typed. ``doubt`` is why the caret may stand before a text
+    instead (`session-shell/composer-keys.cjs`): `moved` over a text that shows, `blanks` that would
+    not, or `odd`, a key whose effect is unknown (Claude's Ctrl-S puts a draft away and shows an
+    empty box). With ``touched`` and no caret (an older host, a caret elsewhere) nothing is proved."""
+    proved, placeholder = doubt in ("", "moved"), doubt != "odd"
     if harness == "claude":
         idx = next((i for i in range(len(lines) - 1, -1, -1)
                     if _marker_remainder(lines[i], "\u276f") is not None), None)
@@ -1150,12 +1157,25 @@ def _draft_state(harness, lines, *, first_input=False, touched=False):
         body, bright = _marker_remainder(lines[idx], "\u276f")
         if bright and not _claude_suggestion(lines[idx]):
             return "nonempty"
-        for cells in lines[idx + 1:]:
-            if _RULE_LINE.match(_plain(cells)):
-                # the faint remainder, if any, is Claude's own suggestion
-                return "unknown" if touched else "empty"
+        margin = _marker_column(lines[idx])
+        for at, cells in enumerate(lines[idx + 1:], idx + 1):
+            # The closing rule starts at the marker's column; a draft's own row is indented past it.
+            if _RULE_LINE.match(_plain(cells)) and _marker_column(cells) <= margin:
+                break
             if _plain(cells).strip():
                 return "nonempty"       # a second draft line before the box closes
+        else:
+            return "unknown"
+        if at > idx + 1:
+            return "nonempty"           # an empty box is one row: these are a draft's blank lines
+        first = _caret_at(caret, idx, margin + 2)
+        if first is False:
+            return "nonempty"           # blanks before the caret
+        if placeholder and not touched:
+            return "empty"              # the faint remainder, if any, is Claude's own suggestion
+        # The suggestion's own first letter is bright under the cursor, as a typed one would be.
+        if first and (placeholder if body and not bright else proved and not (body and doubt)):
+            return "empty"
         return "unknown"
     if harness == "codex":
         idx = next((i for i in range(len(lines) - 1, -1, -1)
@@ -1170,9 +1190,13 @@ def _draft_state(harness, lines, *, first_input=False, touched=False):
         if first_input and (not body or idx + 1 == len(lines)):
             return "unknown"
         below = lines[idx + 1] if idx + 1 < len(lines) else []
-        if not _plain(below).strip():
-            return "unknown" if touched else "empty"
-        return "unknown"
+        if _plain(below).strip():
+            return "unknown"
+        if placeholder and not touched:
+            return "empty"
+        if not body and caret is not None and caret[1] >= idx:
+            return "nonempty"           # keys were typed and no placeholder shows: blanks
+        return "empty" if body and placeholder and _caret_at(caret, idx, _marker_column(lines[idx]) + 2) else "unknown"
     if harness == "opencode":
         block, end = [], None
         for i in range(len(lines) - 1, -1, -1):
@@ -1190,10 +1214,34 @@ def _draft_state(harness, lines, *, first_input=False, touched=False):
         # to the right behind a wide gap and is not the draft.
         typed = " ".join(filter(None, (_opencode_left_text(body) for body in block[:-1])))
         typed = "".join(typed.split())
-        if not typed or typed.lower().startswith(_OPENCODE_HOME_PLACEHOLDER):
+        if typed and not typed.lower().startswith(_OPENCODE_HOME_PLACEHOLDER):
+            return "nonempty"
+        # A blank margin row, one row of text, a blank margin row, the agent line: more rows are a
+        # draft's own line breaks. The caret is OpenCode's focus too: a dialog takes it or hides it.
+        top, first = end - len(block) + 1, None
+        if caret is not None and top <= caret[1] < end:
+            first = len(block) <= 4 and _caret_at(caret, top + min(1, len(block) - 2),
+                                                  _marker_column(lines[end]) + 3)
+            if not first:
+                return "nonempty"
+        if placeholder and not touched:
             return "empty"
-        return "nonempty"
+        # In shell mode (`!`) the box is empty and an Enter runs a command. Typed text can read as
+        # the home route's placeholder, which is not faint here: only an unmoved caret tells.
+        if block[-1].split()[:1] == ["Shell"]:
+            return "unknown"
+        return "empty" if first and proved and not (typed and doubt) else "unknown"
     return "unknown"
+
+
+def _marker_column(cells):
+    text = _plain(cells)
+    return len(text) - len(text.lstrip())
+
+
+def _caret_at(caret, row, column):
+    """True on that cell, False elsewhere on that row, None on another row or with no caret."""
+    return None if caret is None or caret[1] != row else caret[0] == column
 
 
 def _opencode_left_text(body):
@@ -1204,12 +1252,12 @@ def _opencode_left_text(body):
     return re.split(r" {6,}", rest, maxsplit=1)[0].strip()
 
 
-def _screen_ready(harness, lines, *, first_input=False, touched=False):
+def _screen_ready(harness, lines, *, first_input=False, touched=False, caret=None, doubt=""):
     """None when the visible screen shows no selection/permission form and an empty input box,
-    else the reason (`form-open`, `draft`, `draft-unknown`)."""
+    else the reason (`form-open`, `draft`, `draft-unknown`); the last three as in `_draft_state`."""
     if _blocking_screen(harness, lines):
         return "form-open"
-    draft = _draft_state(harness, lines, first_input=first_input, touched=touched)
+    draft = _draft_state(harness, lines, first_input=first_input, touched=touched, caret=caret, doubt=doubt)
     if draft == "nonempty":
         return "draft"
     if draft != "empty":

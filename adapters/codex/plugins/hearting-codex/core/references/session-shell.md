@@ -105,9 +105,20 @@ they change nothing on screen, so after their two quiet seconds the reading alon
 them (11-16: a window kept messages for hours after an Esc). Keys that may have typed, or
 brought a past prompt or a suggestion back (Up, Down, Right, End), and the native has not
 painted after (an unechoed CSI u key) wait for its next paint or
-submitted turn; a focus report is no key and restarts no quiet time. OpenCode's keys always
-wait for the next submitted turn: its focus can leave the composer while the composer still
-reads empty (a dialog such as `/models` over the transcript, its terminal pane). For
+submitted turn; a focus report is no key and restarts no quiet time.
+
+What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`
+and Esc, or a draft and Ctrl-C, left an empty box "maybe a draft" until the window's next prompt,
+and a retire and four messages waited for it). In all three harnesses that is the caret on the
+first cell of a one-row box, since it stands after everything typed, or the native's own faint
+placeholder, which only an empty box shows. So the clearing key need not be known. A caret that was
+moved back (Left, Home, Up, a click) may stand before blanks that do not show; the host keeps only
+that from the keys (`composer-keys.cjs`), and such a box, a row or more of blanks, or a box after a
+key of unknown effect (Claude's Ctrl-S puts the draft away and shows an empty box, until a turn gives
+it back) stays unproven. An Enter on blanks alone and Ctrl-J submit nothing in any of the three, so
+neither ends that doubt. OpenCode's focus can leave the composer while the composer still reads
+empty (a dialog such as `/models` over the transcript, its terminal pane): there every key and click
+since the last submitted turn needs the caret in the composer. For
 delivery a Claude session record that says `shell` (the turn ended while a background shell
 it started still runs) is at rest as `idle` is; tidy and Fleet read that record as before.
 A start or selection (a resume picker's Enter, `/clear`,
@@ -115,7 +126,7 @@ OpenCode's plugin reload), or OpenCode's return to its home route (`/new`: its d
 counts the bytes up to the last Enter as submitted, as delivery readiness does; keys after
 that Enter are settled as above. A window with no selected session (OpenCode on its home
 route) reads its own composer only to take its first input (the host asks nothing else about
-input there), so a click or keys after that Enter keep it waiting for the next submitted turn;
+input there), by the same caret after a click or keys;
 OpenCode's plugin reload (deselect, then select of the
 same session, no keys between) keeps an open popup. The owner starts the successor from the same installed path. The old host stops
 reading, withdraws its binding and writes a private seed: the native screen

@@ -76,7 +76,9 @@ def dialog_screen():
     size=os.get_terminal_size(0)
     path=os.path.join(root,'utilities','fixtures','opencode-2.0.32-dialogs',os.environ.get('ARI_DIALOG_SCREEN','models-120x50.txt'))
     rows=open(path,encoding='utf-8').read().rstrip('\n').split('\n')[-size.lines:]
-    return '\r\n'.join(row[:size.columns-1] for row in rows)
+    # Its search line takes the caret from the composer, as the real dialog's does.
+    at=next((n for n,row in enumerate(rows) if 'Search' in row),0)
+    return '\r\n'.join(row[:size.columns-1] for row in rows)+'\x1b[%d;%dH'%(at+1,rows[at].find('Search')+1)
 sized=None
 def fill():
     # `ARI_NATIVE_FILL=dense`: every row above the composer filled to the width, as a busy transcript
@@ -95,6 +97,7 @@ def fill():
           else '\x1b[2m'+('dim transcript '*size.columns)[:size.columns]+'\x1b[22m' for n in range(size.lines-5)]
     return ''.join(row+'\r\n' for row in rows)
 def paint(draft=''):
+    # The caret stays right after the draft, as in the three real composers (`\x1b7` ... `\x1b8`).
     if menu and harness=='opencode':
         print('\x1b[2J\x1b[H'+dialog_screen(),end='',flush=True);return
     if menu:
@@ -106,17 +109,18 @@ def paint(draft=''):
     elif harness=='claude':
         # `ARI_NATIVE_SUGGEST`: Claude's dim suggestion in an empty composer (not a draft).
         hint=os.environ.get('ARI_NATIVE_SUGGEST','') if not draft else ''
-        box='\u276f '+draft+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'
+        box='\u276f '+draft+'\x1b7'+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'+'\x1b8'
     elif harness=='codex':
-        box='\u203a '+draft+'\r\n\r\n'
+        hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+        box='\u203a '+draft+'\x1b7'+hint+'\r\n\r\n'+'\x1b8'
         if os.environ.get('ARI_CODEX_MODEL'):
             hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
-            box=f'\x1b[{os.get_terminal_size().lines-2};1H› {draft}{hint}\r\n\r\n  {sid}'
+            box=f'\x1b[{os.get_terminal_size().lines-2};1H› {draft}\x1b7{hint}\r\n\r\n  {sid}\x1b8'
         elif os.environ.get('ARI_CODEX_AGENTS'):
             hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
             help_row='  ← for agents · ? for shortcuts' if not draft else ''
-            box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}{hint}\r\n\r\n  {sid}\r\n{help_row}'
-    else:box='\u2503  '+draft+'\r\n\u2503  Build  synthetic-model\r\n'
+            box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}\x1b7{hint}\r\n\r\n  {sid}\r\n{help_row}\x1b8'
+    else:box='\u2503  '+draft+'\x1b7\r\n\u2503  Build  synthetic-model\r\n\x1b8'
     prefix='\x1b[2J\x1b[H'+fill()
     if os.environ.get('ARI_CODEX_MODEL') and last.startswith('• '):
         at=os.get_terminal_size().lines-4-last.count('\n')
@@ -185,6 +189,8 @@ while True:
             # A lone Esc (its own key, not the start of a sequence) dismisses an open menu.
             buffer=''
             if menu:close_menu('MENU_DISMISSED')
+            # `ARI_NATIVE_ESC_CLEARS`: Esc empties the composer, as Claude's does (`?`, a draft).
+            elif draft and os.environ.get('ARI_NATIVE_ESC_CLEARS'):draft='';paint()
             continue
         if menu:
             char,buffer=buffer[0],buffer[1:]
