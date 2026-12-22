@@ -1,4 +1,9 @@
-"""Bounded-memory directory bundle selection, descriptor, and tree verification."""
+"""Bounded-memory directory bundle selection, descriptor, and tree verification.
+
+A raw tree a person approved for deletion in place leaves a marker beside the descriptors,
+`<name>.retired.json` (§47 D-137): the tree's sealed numbers, the list of the files it had, and
+the files that were kept.  This module only reads it; nothing here deletes raw data or writes one.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +21,11 @@ ALGORITHM = "sha256-canonical-leaf-list/v1"
 MEDIA_TYPE = "application/vnd.hearting.directory-bundle+json"
 CHUNK_BYTES = 1024 * 1024
 MAX_DESCRIPTOR_BYTES = 64 * 1024
+DESCRIPTOR_DIRECTORY = "artifacts/_internal/directory-bundles"
+RETIRED_SCHEMA = "hearting-retired-bundle/v1"
+RETIRED_SUFFIX = ".retired.json"
+MAX_RETIRED_BYTES = 8 * 1024 * 1024
+MAX_FILE_LIST_BYTES = 256 * 1024 * 1024
 
 
 class DirectoryBundleError(ValueError):
@@ -40,6 +50,27 @@ class Tree:
     body: Mapping[str, Any]
     descriptor: bytes
     descriptor_digest: str
+
+
+@dataclass(frozen=True)
+class Retired:
+    """One tree deleted in place after approval, as its marker tells it.
+
+    `files` is the whole tree before the deletion (path below `directory` -> digest, size); `kept` are the
+    ones that stay.  `body` is the marker itself, with the words written for people."""
+    locator: str
+    file_list: str
+    directory: str
+    body: Mapping[str, Any]
+    files: Mapping[str, Tuple[str, int]]
+    kept: frozenset
+
+    def deleted(self, rel: str) -> Tuple[str, int] | None:
+        """(digest, size) of a cycle-relative path the marker says is gone, else None."""
+        if not rel.startswith(self.directory + "/"):
+            return None
+        inner = rel[len(self.directory) + 1:]
+        return None if inner in self.kept else self.files.get(inner)
 
 
 def _identity(st: os.stat_result) -> Tuple[int, int, int, int, int]:
@@ -125,6 +156,10 @@ def validate_body(body: Any) -> None:
             or path.rsplit("/", 1)[-1] != "raw-results"
             or not artifact_manifest.validate_locator_path(path).ok):
         raise DirectoryBundleError("descriptor-directory-invalid", str(path))
+    _validate_totals(body)
+
+
+def _validate_totals(body: Mapping[str, Any]) -> None:
     if isinstance(body["file_count"], bool) or not isinstance(body["file_count"], int) or body["file_count"] <= 0:
         raise DirectoryBundleError("descriptor-file-count-invalid")
     if isinstance(body["total_bytes"], bool) or not isinstance(body["total_bytes"], int) or body["total_bytes"] < 0:
@@ -325,7 +360,7 @@ def scan_tree(cycle_root: Path, directory: str) -> Tree:
     if not leaves:
         raise DirectoryBundleError("tree-empty", directory)
     leaves.sort(key=lambda leaf: leaf.path.encode("utf-8"))
-    tree_digest = "sha256:" + hashlib.sha256(_canonical([[x.path, x.digest, x.size] for x in leaves])).hexdigest()
+    tree_digest = _tree_digest((x.path, x.digest, x.size) for x in leaves)
     body = {"schema": SCHEMA, "directory": {"kind": "cycle-relative", "path": directory},
             "file_count": len(leaves), "total_bytes": sum(x.size for x in leaves),
             "tree_digest": tree_digest, "digest_algorithm": ALGORITHM}
@@ -378,40 +413,241 @@ def scan_inventory(cycle_root: Path, directory: str):
         os.close(root_fd)
 
 
-def verify_coverage(cycle_root: Path, descriptor_path: str, row: Mapping[str, Any]) -> Tuple[str, ...]:
-    if row.get("media_type") != MEDIA_TYPE:
-        raise DirectoryBundleError("bundle-media-type-invalid", descriptor_path)
+def _tree_digest(rows: Iterable[Tuple[str, str, int]]) -> str:
+    ordered = sorted(rows, key=lambda row: row[0].encode("utf-8"))
+    return "sha256:" + hashlib.sha256(_canonical([list(row) for row in ordered])).hexdigest()
+
+
+def _read_payload(cycle_root: Path, rel: str, limit: int, name: str) -> bytes:
+    """Bytes of one regular file below the cycle, no link followed; `name` leads the error codes."""
     root_fd = _open_directory_chain(Path(cycle_root))
     try:
-        parent_rel, leaf_name = descriptor_path.rsplit("/", 1)
+        parent_rel, leaf_name = rel.rsplit("/", 1)
         parent_fd = _open_relative_directory(root_fd, parent_rel)
         st = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
         if not stat.S_ISREG(st.st_mode):
-            raise DirectoryBundleError("bundle-descriptor-not-regular", descriptor_path)
-        if st.st_size > MAX_DESCRIPTOR_BYTES:
-            raise DirectoryBundleError("bundle-descriptor-size-limit", descriptor_path)
+            raise DirectoryBundleError(name + "-not-regular", rel)
+        if st.st_size > limit:
+            raise DirectoryBundleError(name + "-size-limit", rel)
         fd = os.open(leaf_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
                      getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
         with os.fdopen(fd, "rb") as stream:
-            data = stream.read(MAX_DESCRIPTOR_BYTES + 1)
-        if len(data) > MAX_DESCRIPTOR_BYTES:
-            raise DirectoryBundleError("bundle-descriptor-size-limit", descriptor_path)
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise DirectoryBundleError(name + "-size-limit", rel)
+        return data
     except OSError as exc:
-        raise DirectoryBundleError("bundle-descriptor-unreadable", descriptor_path, str(exc)) from exc
+        raise DirectoryBundleError(name + "-unreadable", rel, str(exc)) from exc
     finally:
         os.close(root_fd)
         if 'parent_fd' in locals(): os.close(parent_fd)
+
+
+def verify_coverage(cycle_root: Path, descriptor_path: str, row: Mapping[str, Any]) -> Tuple[str, ...]:
+    """The files on disk a sealed bundle covers; raises when tree and descriptor disagree.
+
+    A tree deleted after approval passes on its marker instead, and covers the files that were kept."""
+    if row.get("media_type") != MEDIA_TYPE:
+        raise DirectoryBundleError("bundle-media-type-invalid", descriptor_path)
+    data = _read_payload(cycle_root, descriptor_path, MAX_DESCRIPTOR_BYTES, "bundle-descriptor")
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
-    if st.st_size != row.get("byte_size") or digest != row.get("content_digest"):
+    if len(data) != row.get("byte_size") or digest != row.get("content_digest"):
         raise DirectoryBundleError("bundle-descriptor-revision-mismatch", descriptor_path)
     body = parse_descriptor(data)
-    selected = select_outermost(Path(cycle_root) / "artifacts")
-    if body["directory"]["path"] not in selected:
-        raise DirectoryBundleError("descriptor-directory-not-selected", body["directory"]["path"])
-    tree = scan_tree(cycle_root, body["directory"]["path"])
-    if tree.body != body:
-        raise DirectoryBundleError("bundle-tree-mismatch", body["directory"]["path"])
-    return tuple(f"{body['directory']['path']}/{leaf.path}" for leaf in tree.leaves)
+    directory = body["directory"]["path"]
+    try:
+        if directory not in select_outermost(Path(cycle_root) / "artifacts"):
+            raise DirectoryBundleError("descriptor-directory-not-selected", directory)
+        tree = scan_tree(cycle_root, directory)
+        if tree.body != body:
+            raise DirectoryBundleError("bundle-tree-mismatch", directory)
+        return tuple(f"{directory}/{leaf.path}" for leaf in tree.leaves)
+    except DirectoryBundleError:
+        marker = marker_naming(cycle_root, directory)
+        if marker is None:
+            raise
+        return verify_retired(cycle_root, read_retired(cycle_root, marker), body)
+
+
+# ---------------------------------------------------------------- trees deleted in place after approval
+
+def retired_markers(cycle_root: Path) -> Tuple[str, ...]:
+    """Locators of the retirement markers of a cycle, whatever they say."""
+    try:
+        names = os.listdir(Path(cycle_root) / DESCRIPTOR_DIRECTORY)
+    except OSError:
+        return ()
+    return tuple(f"{DESCRIPTOR_DIRECTORY}/{name}" for name in sorted(names) if name.endswith(RETIRED_SUFFIX))
+
+
+def _marker_body(cycle_root: Path, locator: str) -> Dict[str, Any]:
+    data = _read_payload(cycle_root, locator, MAX_RETIRED_BYTES, "retired-marker")
+    try:
+        body = json.loads(data.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise DirectoryBundleError("retired-marker-invalid", locator, str(exc)) from exc
+    if not isinstance(body, dict):
+        raise DirectoryBundleError("retired-marker-invalid", locator, "not a JSON object")
+    return body
+
+
+def _marked_directory(body: Mapping[str, Any]) -> str | None:
+    directory = body.get("directory")
+    path = directory.get("path") if isinstance(directory, dict) else None
+    return path if isinstance(path, str) else None
+
+
+def marker_naming(cycle_root: Path, directory: str) -> str | None:
+    """Locator of the marker that names this tree, right or wrong about it; None when there is none."""
+    for locator in retired_markers(cycle_root):
+        try:
+            if _marked_directory(_marker_body(cycle_root, locator)) == directory:
+                return locator
+        except DirectoryBundleError:
+            continue
+    return None
+
+
+def read_retired(cycle_root: Path, locator: str) -> Retired:
+    """A marker that agrees with its own file list, or the reason it does not."""
+    body = _marker_body(cycle_root, locator)
+
+    def wrong(detail: str) -> DirectoryBundleError:
+        return DirectoryBundleError("retired-marker-invalid", locator, detail)
+
+    if body.get("schema") != RETIRED_SCHEMA:
+        raise wrong(f"schema is not {RETIRED_SCHEMA}")
+    if body.get("digest_algorithm") != ALGORITHM:
+        raise wrong(f"digest_algorithm is not {ALGORITHM}")
+    directory = _marked_directory(body)
+    if (directory is None or body["directory"].get("kind") != "cycle-relative"
+            or not directory.startswith(("artifacts/", "_internal/"))
+            or not artifact_manifest.validate_locator_path(directory).ok):
+        raise wrong("directory is not a folder of the cycle payload")
+    try:
+        _validate_totals(body)
+    except (KeyError, DirectoryBundleError) as exc:
+        raise wrong(f"file_count, total_bytes or tree_digest: {exc}") from exc
+    listed = body.get("file_list")
+    if not isinstance(listed, dict) or not isinstance(listed.get("path"), str) or not isinstance(listed.get("sha256"), str):
+        raise wrong("file_list needs path and sha256")
+    if not artifact_manifest.validate_locator_path(listed["path"]).ok:
+        raise wrong("file_list path is not cycle-relative")
+    data = _read_payload(cycle_root, listed["path"], MAX_FILE_LIST_BYTES, "retired-file-list")
+    if hashlib.sha256(data).hexdigest() != listed["sha256"].split(":")[-1]:
+        raise DirectoryBundleError("retired-file-list-changed", listed["path"], "its SHA-256 is not the marker's")
+    files = _listed_files(directory, listed["path"], data)
+    if (len(files) != body["file_count"] or sum(size for _digest, size in files.values()) != body["total_bytes"]
+            or _tree_digest((path, digest, size) for path, (digest, size) in files.items()) != body["tree_digest"]):
+        raise wrong("file_count, total_bytes and tree_digest are not the file list's")
+    kept = body.get("kept")
+    if not isinstance(kept, list) or not all(isinstance(path, str) for path in kept):
+        raise wrong("kept is not a list of paths")
+    inner = frozenset(_below(directory, path) for path in kept)
+    strangers = sorted(inner - files.keys())
+    if strangers:
+        raise wrong(f"kept file is not in the file list: {strangers[0]}")
+    return Retired(locator, listed["path"], directory, body, files, inner)
+
+
+def _below(directory: str, path: str) -> str:
+    """A listed path as one below the tree; people write it from the cycle as well."""
+    return path[len(directory) + 1:] if path.startswith(directory + "/") else path
+
+
+def _listed_files(directory: str, locator: str, data: bytes) -> Dict[str, Tuple[str, int]]:
+    """`path TAB bytes TAB SHA-256` lines; one heading line is allowed."""
+    files: Dict[str, Tuple[str, int]] = {}
+    try:
+        lines = data.decode("utf-8").split("\n")
+    except UnicodeError as exc:
+        raise DirectoryBundleError("retired-file-list-invalid", locator, str(exc)) from exc
+    for number, line in enumerate(lines, 1):
+        if not line:
+            continue
+        cells = line.rstrip("\r").split("\t")
+        digest = cells[2].split(":")[-1] if len(cells) == 3 else ""
+        if len(cells) == 3 and cells[1].isdecimal() and len(digest) == 64 and not set(digest) - set("0123456789abcdef"):
+            path = _below(directory, cells[0])
+            if path in files:
+                raise DirectoryBundleError("retired-file-list-invalid", locator, f"line {number}: {path} is listed twice")
+            files[path] = ("sha256:" + digest, int(cells[1]))
+        elif number > 1:
+            raise DirectoryBundleError("retired-file-list-invalid", locator, f"line {number} is not path, bytes, SHA-256")
+    return files
+
+
+def disagreement(retired: Retired, body: Mapping[str, Any]) -> str | None:
+    """The first sealed number a marker has differently from the bundle's descriptor, else None."""
+    return next((key for key in ("directory", "file_count", "total_bytes", "tree_digest", "digest_algorithm")
+                 if retired.body[key] != body[key]), None)
+
+
+def verify_retired(cycle_root: Path, retired: Retired, body: Mapping[str, Any]) -> Tuple[str, ...]:
+    """The kept files of a tree deleted after approval: the marker is this bundle's, and they are all that is left."""
+    key = disagreement(retired, body)
+    if key:
+        raise DirectoryBundleError("retired-marker-mismatch", retired.locator, f"{key} is not the sealed bundle's")
+    left: Dict[str, Tuple[str, int]] = {}
+    if _on_disk(cycle_root, retired.directory):
+        try:
+            left = {leaf.path: (leaf.digest, leaf.size) for leaf in scan_tree(cycle_root, retired.directory).leaves}
+        except DirectoryBundleError as exc:
+            if exc.code != "tree-empty":
+                raise
+    for path in sorted(retired.kept | left.keys()):
+        full = f"{retired.directory}/{path}"
+        if path not in left:
+            raise DirectoryBundleError("retired-kept-file-missing", full)
+        if path not in retired.kept:
+            raise DirectoryBundleError("retired-file-not-in-kept", full, "still there, and the marker does not say so")
+        if left[path] != retired.files[path]:
+            raise DirectoryBundleError("retired-kept-file-changed", full)
+    return tuple(f"{retired.directory}/{path}" for path in sorted(left, key=lambda path: path.encode("utf-8")))
+
+
+def _on_disk(cycle_root: Path, rel: str) -> os.stat_result | None:
+    """`lstat` of a cycle path; None only when it is not there."""
+    try:
+        return os.lstat(Path(cycle_root) / rel)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def retired_places(cycle_root: Path, retired: Retired) -> Dict[str, Tuple[int, ...] | None] | None:
+    """The folders left of a deleted tree with their `lstat` identity (None: no folder), hashing nothing.
+
+    None as the whole answer when a file the marker calls deleted is still there: the deletion is not over."""
+    first = _on_disk(cycle_root, retired.directory)
+    if first is None:
+        return {retired.directory: None}
+    if not stat.S_ISDIR(first.st_mode):
+        return None                     # a link to the data somewhere else is not a deletion
+    places: Dict[str, Tuple[int, ...] | None] = {}
+    pending = [retired.directory]
+    try:
+        while pending:
+            rel = pending.pop()
+            places[rel] = _identity(os.lstat(Path(cycle_root) / rel))
+            with os.scandir(Path(cycle_root) / rel) as entries:
+                for entry in entries:
+                    path = f"{rel}/{entry.name}"
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif retired.deleted(path) is not None:
+                        return None
+    except FileNotFoundError:
+        return None                     # it is being deleted right now
+    return places
+
+
+def places_hold(cycle_root: Path, places: Mapping[str, Tuple[int, ...] | None]) -> bool:
+    """With `lstat` only: are the folders still what `retired_places` saw?"""
+    for rel, seen in places.items():
+        now = _on_disk(cycle_root, rel)
+        if (None if now is None else _identity(now)) != seen:
+            return False
+    return True
 
 
 def copy_file_streaming(source: Path, destination: Path, *, expected_digest: str | None = None,

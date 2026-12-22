@@ -91,7 +91,8 @@ def _refresh_history_lines(root: Path, record: Mapping[str, Any], directory: Pat
                            changes: Mapping[str, Sequence[str]], *, trigger: str,
                            excluded_roots: Sequence[str] = (),
                            now: float) -> List[Dict[str, Any]]:
-    """One `make_event` argument set for each file added, changed or removed since the close.
+    """One `make_event` argument set for each file added, changed or removed since the close, and one for
+    each tree deleted in place after approval, whose files, marker and file list have none of their own.
 
     File content is only ever a digest and a size.  The IDs come from the cycle, the
     new document and the file, and the time is fixed here, so a line that is built again
@@ -104,8 +105,22 @@ def _refresh_history_lines(root: Path, record: Mapping[str, Any], directory: Pat
     actor = _history_actor("rule")
     cycle_rel = Path(os.path.relpath(str(directory), str(root))).as_posix()
     lines: List[Dict[str, Any]] = []
+    told: set = set()
+    for tree in changes.get("retired", []):
+        marker = new_rows[tree["marker"]]
+        told |= {tree["marker"], tree["file_list"]}
+        lines.append({
+            "kind": "artifact", "target_type": "artifact", "target_id": marker["artifact_id"],
+            "target_path": f"{cycle_rel}/{tree['path']}", "operation": "delete", "field": tree["path"],
+            "before": {"digest": tree["tree_digest"], "bytes": tree["bytes"]},
+            "after": {"value": {"retired": tree["marker"], "files": tree["files"], "kept": tree["kept"]}},
+            "reason": trigger, "transaction_id": transaction_id,
+            "event_id": _history_id("hevt", "retired", cycle_id, revision_id, tree["path"]),
+            "now": now, **actor})
     for operation, key in (("add", "added"), ("update", "modified"), ("delete", "removed")):
         for rel in changes.get(key, []):
+            if rel in told:
+                continue
             before, after = old_rows.get(rel), new_rows.get(rel)
             target = after or before
             if target is None:

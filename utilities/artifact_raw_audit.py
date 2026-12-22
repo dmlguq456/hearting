@@ -34,6 +34,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+import artifact_directory_bundle
 import artifact_nofollow
 
 SCHEMA = "hearting-raw-audit/v1"
@@ -1035,10 +1036,38 @@ def _declared_outputs(root: str, cycle_rel: Tuple[str, ...]) -> Tuple[List[str],
     return declared, unresolved
 
 
+def _retirement(cycle: Path, locator: str, sealed: Mapping[str, Mapping[str, Any]]
+                ) -> Tuple[Dict[str, Any], Optional[artifact_directory_bundle.Retired]]:
+    """What a marker of a tree deleted after approval says, with `problem` when it cannot be taken at its word,
+    and the marker itself when it can.  The kept files are looked for but not hashed, as nothing is hashed here."""
+    said: Dict[str, Any] = {"marker": locator, "problem": None}
+    try:
+        retired = artifact_directory_bundle.read_retired(cycle, locator)
+    except artifact_directory_bundle.DirectoryBundleError as exc:
+        return {**said, "problem": f"표지를 믿을 수 없음({exc.detail})"}, None
+    body = retired.body
+    said.update({key: body.get(key) for key in ("reason", "deleted_on", "approval", "rebuild", "deleted_with")},
+                kept=len(retired.kept), deleted_files=len(retired.files) - len(retired.kept),
+                deleted_bytes=sum(size for path, (_sha, size) in retired.files.items() if path not in retired.kept))
+    key = artifact_directory_bundle.disagreement(retired, sealed[retired.directory]) if retired.directory in sealed else None
+    missing = next((path for path in sorted(retired.kept) if not os.path.lexists(cycle / retired.directory / path)), None)
+    if key:
+        said["problem"] = f"표지가 묶음과 안 맞음({key})"
+    elif missing:
+        said["problem"] = f"남긴 파일이 없음({missing})"
+    elif artifact_directory_bundle.retired_places(cycle, retired) is None:
+        said["problem"] = "표지는 있으나 지울 파일이 아직 남음"
+    return said, None if said["problem"] else retired
+
+
 def _described_bundles(root: str, cycle_rel: Tuple[str, ...]) -> List[Dict[str, Any]]:
-    """Folders of a cycle that a descriptor file seals as one bundle: path below the root, digest, files, bytes."""
-    folder = Path(root, *cycle_rel, "artifacts", "_internal", "directory-bundles")
+    """Folders of a cycle that a descriptor file seals as one bundle, or a marker says are deleted: path below the
+    root, digest, files, bytes; `retirement` says what a marker says, `retired` is one that holds."""
+    cycle = Path(root, *cycle_rel)
+    folder = cycle / artifact_directory_bundle.DESCRIPTOR_DIRECTORY
     found = []
+    sealed: Dict[str, Mapping[str, Any]] = {}
+    marked: List[Tuple[str, str]] = []
     try:
         names = sorted(os.listdir(folder))
     except OSError:
@@ -1049,10 +1078,39 @@ def _described_bundles(root: str, cycle_rel: Tuple[str, ...]) -> List[Dict[str, 
             path = (body.get("directory") or {}).get("path")
         except (OSError, ValueError, AttributeError):
             continue
-        if isinstance(path, str):
-            found.append({"path": "/".join((*cycle_rel, path.strip("/"))), "hash": body.get("tree_digest"),
-                          "files": body.get("file_count"), "bytes": body.get("total_bytes")})
+        if not isinstance(path, str):
+            continue
+        if name.endswith(artifact_directory_bundle.RETIRED_SUFFIX):
+            marked.append((f"{artifact_directory_bundle.DESCRIPTOR_DIRECTORY}/{name}", path))
+            continue
+        sealed[path] = {key: body.get(key) for key in ("directory", "file_count", "total_bytes", "tree_digest", "digest_algorithm")}
+        found.append({"path": "/".join((*cycle_rel, path.strip("/"))), "hash": body.get("tree_digest"),
+                      "files": body.get("file_count"), "bytes": body.get("total_bytes")})
+    for locator, path in marked:
+        said, retired = _retirement(cycle, locator, sealed)
+        place = "/".join((*cycle_rel, path.strip("/")))
+        line = next((bundle for bundle in found if bundle["path"] == place), None)
+        if line is None:
+            whole = retired.body if retired else {}
+            line = {"path": place, "hash": whole.get("tree_digest"), "files": whole.get("file_count"),
+                    "bytes": whole.get("total_bytes")}
+            found.append(line)
+        line["retirement"], line["retired"] = said, retired
     return found
+
+
+def _is_deleted(cand: Mapping[str, Any], rel: str, described: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a scanned candidate is, or still counts, files a marker says were deleted after approval."""
+    for bundle in described:
+        retired = bundle.get("retired")
+        if retired is None or not (rel + "/").startswith(bundle["path"] + "/"):
+            continue
+        inner = rel[len(bundle["path"]) + 1:]
+        if cand["type"] == "file":
+            return inner in retired.files and inner not in retired.kept
+        kept = sum(1 for path in retired.kept if not inner or path.startswith(inner + "/"))
+        return int(cand.get("files") or 0) > kept     # a group scanned after the deletion holds kept files only
+    return False
 
 
 def destination_for(db_root: str, project: str, physical_name: str, rel: str) -> Tuple[str, str]:
@@ -1069,8 +1127,9 @@ def destination_for(db_root: str, project: str, physical_name: str, rel: str) ->
     return os.path.join(base, "legacy", physical_name, *parts), "legacy"
 
 
-MOVE_LIST_RULES = 3   # 2: a group row's member list leaves out report examples a same-cycle report names
+MOVE_LIST_RULES = 4   # 2: a group row's member list leaves out report examples a same-cycle report names
 #                       3: whole path or hash for `referenced`, readers in other cycles, what lets each hold go
+#                       4: files a marker says were deleted after approval have no row, their bundle says so
 
 
 _HOLD_RELEASE = {
@@ -1085,7 +1144,7 @@ _HOLD_RELEASE = {
 _UNREAD_HOLDS = frozenset({"not-hashed", "changing", "unreadable", "member-list-unreadable"})
 _BUNDLE_HOLDS = frozenset({"active-run", "unclosed", "raw-results-bundle", "referenced", "read-by-other-cycle"})
 STATE_LABEL = {"has-readers": "읽는 쪽 있음", "no-readers": "읽는 쪽 없음", "unclosed": "닫히지 않음",
-               "active": "쓰는 중", "unknown": "읽는 쪽 모름"}
+               "active": "쓰는 중", "unknown": "읽는 쪽 모름", "retired": "물러남"}
 RELEASE_LABEL = {"approve": "읽는 쪽 없음(승인 후보)", "ask-together": "읽는 쪽과 함께 물음", "close-cycle": "사이클을 닫거나 버린 뒤",
                  "keep": "입력 · 배포본이라 남김", "wait": "쓰는 중이거나 해시가 빠짐", "unknown": "읽는 쪽 모름"}
 
@@ -1093,12 +1152,15 @@ RELEASE_LABEL = {"approve": "읽는 쪽 없음(승인 후보)", "ask-together": 
 def _scanned_text(scan_dirs_gz: Path, scan_roots: Sequence[str], wanted: Iterable[str],
                   th: Thresholds) -> Dict[str, Dict[str, Any]]:
     """Per wanted root: folders the scan found text in, and the size of each raw-results or checkpoint tree."""
-    found = {root: {"folders": [], "trees": {}, "sample_folders": 0} for root in wanted}
+    found = {root: {"folders": [], "trees": {}, "sample_folders": 0, "described": []} for root in wanted}
     for root, row in _scan_dir_rows(scan_dirs_gz, scan_roots):
         slot = found.get(root)
         if slot is None:
             continue
         parts = row["rel"].split("/")
+        cycle = cycle_dir_of(parts)
+        if cycle and "/".join(parts[len(cycle):]) == artifact_directory_bundle.DESCRIPTOR_DIRECTORY:
+            slot["described"].append(cycle)
         tree = _raw_tree_of(parts)
         if tree and row["files"]:
             size = slot["trees"].setdefault(tree, {"files": 0, "bytes": 0, "releases": False})
@@ -1106,7 +1168,7 @@ def _scanned_text(scan_dirs_gz: Path, scan_roots: Sequence[str], wanted: Iterabl
             size["bytes"] += row["bytes"]
             size["releases"] = size["releases"] or "releases" in parts
         texts = sum(row["ext"].get(suffix, (0, 0))[0] for suffix in READER_SUFFIXES)
-        if texts and cycle_dir_of(parts):
+        if texts and cycle:
             if texts > th.group_files:
                 slot["sample_folders"] += 1     # that many files of one kind in one folder are samples, not records
             else:
@@ -1133,7 +1195,7 @@ def _chains(bundles: Mapping[str, Mapping[str, Any]], links: Mapping[str, Iterab
         return path
 
     def joins(path: str) -> bool:
-        return not bundles[path]["input"] and not _is_whole_cycle(path)
+        return not bundles[path]["input"] and not _is_whole_cycle(path) and bundles[path]["state"] != "retired"
 
     for path, namers in links.items():
         for namer in namers:
@@ -1147,6 +1209,14 @@ def _chains(bundles: Mapping[str, Mapping[str, Any]], links: Mapping[str, Iterab
 
 def _bundle_release(item: Mapping[str, Any], chain: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
     """(kind, one line) of what lets go of a bundle."""
+    marker = item["retirement"] or {}
+    if item["state"] == "retired":
+        line = (f"물러남: {marker['deleted_on'] or '날짜 안 적힘'}에 승인받아 지움(까닭 {marker['reason'] or '안 적힘'}), "
+                f"파일 {marker['deleted_files']:,}개 {_fmt_bytes(marker['deleted_bytes'])}")
+        return "retired", line + (f", 남긴 파일 {marker['kept']:,}개" if marker["kept"] else "")
+    if marker:
+        kind, line = _bundle_release({**item, "retirement": None}, chain)
+        return kind, f"{marker['problem']}, 맞추면 물러남으로 봄; {line}"
     readers = len(item["readers"] or ())
     scattered = _is_whole_cycle(f"{item['cycle'] or ''}/{item['path']}".strip("/"))
     if item["state"] == "active":
@@ -1177,12 +1247,16 @@ def _bundle_release(item: Mapping[str, Any], chain: Optional[Mapping[str, Any]])
 
 def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, Mapping[str, Any]]],
                    scan_dirs_gz: Path, scan_roots: Sequence[str], th: Thresholds, now: float,
-                   described: Callable[[str, Tuple[str, ...]], List[Dict[str, Any]]]) -> Dict[str, Any]:
+                   described: Callable[[str, Tuple[str, ...]], List[Dict[str, Any]]],
+                   deleted_in: Iterable[Tuple[str, Tuple[str, ...]]] = ()) -> Dict[str, Any]:
     """One line per bundle, and `bundle`, `readers` and `release` on every row; only the output says it.
 
     `places` holds (root, path below it, candidate) of each row.  Nothing is hashed; bundles are placed by cycle
-    and the path below it, so a line stays right when the report folder moves."""
-    wanted = list(dict.fromkeys(root for root, _rel, _cand in places))
+    and the path below it, so a line stays right when the report folder moves.  `deleted_in` are the (root, cycle)
+    of candidates that have no row because a marker says they were deleted after approval."""
+    wanted = list(dict.fromkeys([root for root, _rel, _cand in places] + [root for root, _cycle in deleted_in]
+                                + list(scan_roots)))
+    with_rows = {root for root, _rel, _cand in places}
     problem: Optional[str] = None
     try:
         scanned = _scanned_text(scan_dirs_gz, scan_roots, wanted, th)
@@ -1194,7 +1268,11 @@ def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, 
     owner: Dict[int, Dict[str, Any]] = {}
     for root in wanted:
         label = "/".join(root.split("/")[-2:])
-        text = scanned.get(root) or {"folders": [], "trees": {}, "sample_folders": 0}
+        text = scanned.get(root) or {"folders": [], "trees": {}, "sample_folders": 0, "described": []}
+        marked = [bundle["path"] for cycle in dict.fromkeys(text["described"] + [c for r, c in deleted_in if r == root])
+                  for bundle in described(root, cycle) if bundle.get("retirement")]
+        if root not in with_rows and not marked:
+            continue
         mine = [index for index, place in enumerate(places) if place[0] == root]
         bundles: Dict[str, Dict[str, Any]] = {}
         hashes: Dict[str, set] = {}
@@ -1209,7 +1287,8 @@ def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, 
                     "root": label, "cycle": "/".join(cycle) if cycle else None,
                     "path": "/".join(path.split("/")[len(cycle or ()):]), "bundle_hash": body.get("hash"),
                     "files": body.get("files", tree.get("files")), "bytes": body.get("bytes", tree.get("bytes")),
-                    "rows": 0, "row_bytes": 0, "releases": bool(tree.get("releases")), "active": False}
+                    "rows": 0, "row_bytes": 0, "releases": bool(tree.get("releases")), "active": False,
+                    "retirement": body.get("retirement")}
             return bundles[path]
 
         for index in mine:
@@ -1226,14 +1305,14 @@ def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, 
                 wrote[name] = max(wrote.get(name, 0.0), cand["mtime_ns"] / 1e9)
             if cand["type"] == "file" and row["sha256"]:
                 hashes.setdefault(row["sha256"], set()).add(path)
-        for path in text["trees"]:
-            if path.endswith("raw-results"):
+        for path in (*text["trees"], *marked):
+            if path.endswith("raw-results") or path in marked:
                 bundle(path)            # a small raw-results has no candidate row but may still be what others read
         for path, item in bundles.items():
             if item["bundle_hash"]:
                 hashes.setdefault(item["bundle_hash"].split(":")[-1], set()).add(path)
         readers = _Readers(root, bundles, hashes)
-        if not problem:
+        if not problem and root in with_rows:
             readers.coverage["sample_folders_skipped"] = text["sample_folders"]
             readers.read(text["folders"])
             coverage.append({"root": label, **readers.coverage})
@@ -1246,7 +1325,7 @@ def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, 
 
         for path, item in bundles.items():
             named = sorted(readers.found.get(path, {}).values(), key=lambda e: (-e["count"], e["cycle"]))
-            item["readers"] = None if problem else named
+            item["readers"] = None if problem or root not in with_rows else named
             item["input"] = sum(1 for e in named if e["config"])
             item["open_readers"] = sum(1 for e in named if not is_closed(e["cycle"]))
             item["cycle_mentions"] = len(readers.cycle_only.get(item["cycle"] or "", ()))
@@ -1263,6 +1342,8 @@ def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, 
                 item["active"] = item["active"] or now - last <= th.recent_seconds
             if item.pop("active"):
                 item["state"] = "active"
+            if item["retirement"] and not item["retirement"]["problem"]:
+                item["state"] = "retired"
         for members in _chains(bundles, readers.links):
             chains.append({"root": label, "bundles": [f"{bundles[m]['cycle'] or ''}/{bundles[m]['path']}".strip("/") for m in members],
                            "bytes": sum(bundles[m]["bytes"] or 0 for m in members), "members": [bundles[m] for m in members]})
@@ -1278,7 +1359,7 @@ def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, 
         item["release_kind"], item["release"] = _bundle_release(item, by_id.get(item["chain"]))
     for index, item in owner.items():
         _release_row(rows[index], places[index][1], item)
-    items.sort(key=lambda i: (-(i["bytes"] or 0), i["root"], i["cycle"] or "", i["path"]))
+    items.sort(key=lambda i: (i["state"] == "retired", -(i["bytes"] or 0), i["root"], i["cycle"] or "", i["path"]))
     return {"bundles": items, "chains": chains, "coverage": coverage, "problem": problem}
 
 
@@ -1295,6 +1376,8 @@ def _release_row(row: Dict[str, Any], rel: str, item: Mapping[str, Any]) -> None
     if not row["hold"]:
         return
     kind, line = item["release_kind"], item["release"]
+    if item["state"] == "retired":
+        kind, line = "keep", "물러난 묶음에서 남기기로 한 파일이라 그대로 둠"
     if "releases" in rel.split("/"):
         kind, line = "keep", "배포본(releases/)이라 남김"
     if kind in ("approve", "ask-together") and _UNREAD_HOLDS & set(row["hold"]):
@@ -1394,7 +1477,10 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
     A group row's members never include a report example a same-cycle report names (the scanner's own rule); the
     members taken out are counted in the row's `protected_excluded`, and a group left with no member has no row
     and is only counted in `summary.protected_excluded`.  `lists_dir` is where a filtered member list is written
-    (default: beside the list it was made from)."""
+    (default: beside the list it was made from).
+
+    A candidate of an older scan that was deleted after approval has no row: its bundle's line says `retired`,
+    and `summary.retired` counts it."""
     th = thresholds or Thresholds.defaults()
     db = os.path.abspath(os.fspath(db_root))
     by_root = {os.path.abspath(g["physical"]): g for g in groups}
@@ -1408,6 +1494,8 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
     refs: Dict[str, _References] = {}
     fds: Dict[str, int] = {}
     excluded_groups: List[Dict[str, Any]] = []
+    retired = {"rows": 0, "bytes": 0}
+    deleted_in: Dict[Tuple[str, Tuple[str, ...]], bool] = {}
 
     def refs_for(root_path: str) -> _References:
         if root_path not in fds:
@@ -1426,6 +1514,12 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
             group = by_root.get(root, {"project": project_of(root)})
             rel = cand["rel"]
             parts = tuple(p for p in rel.split("/") if p)
+            cycle_rel = cycle_dir_of(parts, cand["type"] == "group")
+            if cycle_rel and _is_deleted(cand, rel, described(root, cycle_rel)):
+                retired["rows"] += 1
+                retired["bytes"] += int(cand.get("bytes") or 0)
+                deleted_in[(root, cycle_rel)] = True
+                continue
             dest, layout = destination_for(db, group["project"], os.path.basename(root), rel)
             hold: List[str] = []
             result = hashed.get(cand["id"] + "\0" + root)
@@ -1504,7 +1598,7 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
     report = _bundle_report(rows, places, Path(candidates_gz).with_name("scan-dirs.jsonl.gz"),
                             scan_roots if scan_roots is not None else [os.path.abspath(g["physical"]) for g in groups
                                                                        if not g.get("error")],
-                            th, time.time() if now is None else now, described)
+                            th, time.time() if now is None else now, described, list(deleted_in))
     movable = [r for r in rows if not r["hold"]]
     return {"schema": SCHEMA, "rows": rows, "bundles": report["bundles"], "chains": report["chains"],
             "readers_read": {"coverage": report["coverage"], "problem": report["problem"]},
@@ -1512,7 +1606,7 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                         "held_by_release": _release_totals(rows),
                         "movable_bytes": sum(r["bytes"] or 0 for r in movable),
                         "held_bytes": sum(r["bytes"] or 0 for r in rows if r["hold"]),
-                        "unresolved_routes": unresolved_routes,
+                        "unresolved_routes": unresolved_routes, "retired": retired,
                         "protected_excluded": {"groups": len(excluded_groups),
                                               "files": sum(g["files"] for g in excluded_groups),
                                               "bytes": sum(g["bytes"] for g in excluded_groups),
@@ -2832,7 +2926,7 @@ def _render_byte_reconcile(rec: Mapping[str, Any]) -> List[str]:
             table.append((label, slot["items"], _signed(slot["bytes"]),
                           f"활성 실행 보류 {slot['active_run_items']}개, {_signed(slot['active_run_bytes'])}"))
     cw, rw = rec["candidates_without_row"], rec["rows_without_candidate"]
-    table.append(("후보는 있으나 행 없음", cw["count"], _signed(cw["bytes"]), "묶음의 구성원이 모두 보호 구성원이거나 없어진 경우 등"))
+    table.append(("후보는 있으나 행 없음", cw["count"], _signed(cw["bytes"]), "묶음의 구성원이 모두 보호 구성원이거나 물러난 묶음에 든 경우 등"))
     table.append(("행은 있으나 후보 없음", rw["count"], _signed(rw["bytes"]), ""))
     out += _table(["항목", "개수", "바이트", "비고"], table)
     out += ["", f"- 항목 합: {_signed(rec['explained_bytes'])}"]
@@ -2883,12 +2977,18 @@ def _render_bundles(summary: Mapping[str, Any]) -> List[str]:
     bundles, chains, read = summary["bundles"], summary["chains"], summary["readers_read"]
     out = ["## 묶음마다 누가 읽고 무엇이 되면 풀리나", "",
            "있는 곳은 사이클과 그 아래 경로다(기록 폴더를 통째로 옮겨도 같다). 읽는 쪽은 같은 기록 폴더의 다른 사이클 글이 "
-           "경로나 해시로 부른 것이고, 글에 흔적이 없는 읽기는 나오지 않는다. 지울지는 묶음을 보고 사람이 정한다.", ""]
+           "경로나 해시로 부른 것이고, 글에 흔적이 없는 읽기는 나오지 않는다. 지울지는 묶음을 보고 사람이 정한다. "
+           f"승인받아 지운 묶음은 그 사이클의 `{artifact_directory_bundle.DESCRIPTOR_DIRECTORY}/raw-results"
+           f"{artifact_directory_bundle.RETIRED_SUFFIX}` 표지로 알아보고 「물러남」으로 적는다(파일과 크기는 지우기 전 값).", ""]
     if read["problem"]:
         out += [f"- **읽는 쪽을 찾지 못함**: {read['problem']}", ""]
     for row in read["coverage"]:
         out.append(f"- {row['root']}: 글 {row['files']:,}개({_fmt_bytes(row['bytes'])})를 읽음. 앞부분만 읽은 큰 글 "
                    f"{row['head_only_files']}개, 건너뛴 표본 폴더 {row['sample_folders_skipped']}개, 못 읽음 {row['unreadable']}개")
+    gone = [b["retirement"] for b in bundles if b["state"] == "retired"]
+    if gone:
+        out.append(f"- 물러난 묶음 {len(gone)}개: 승인받아 지운 파일 {sum(g['deleted_files'] for g in gone):,}개, "
+                   f"{_fmt_bytes(sum(g['deleted_bytes'] for g in gone))}")
     if chains:
         out += ["", "### 서로 읽는 덩어리", ""]
         out += _table(["덩어리", "크기", "묶음 수", "묶음"],
