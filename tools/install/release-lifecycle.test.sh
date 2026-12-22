@@ -808,7 +808,9 @@ export HARNESS_BIN_DIR HARNESS_RELEASE_INDEX_URL
 VENDOR_BIN="$INTEGRATION/vendor-bin"
 mkdir -p "$VENDOR_BIN"
 printf '%s\n' '#!/bin/sh' '[ "$*" != "login status" ] || echo "Logged in using ChatGPT"' 'exit 0' > "$VENDOR_BIN/codex"
-chmod +x "$VENDOR_BIN/codex"
+# A stand-in Herdr, so a first install has one to connect and never asks this computer's own.
+printf '%s\n' '#!/bin/sh' '[ "$1" != --version ] || echo "herdr 0.9.5"' > "$VENDOR_BIN/herdr"
+chmod +x "$VENDOR_BIN/codex" "$VENDOR_BIN/herdr"
 PATH="$VENDOR_BIN:$PATH"
 export PATH
 
@@ -925,8 +927,10 @@ assert installed["status"] == "installed"
 assert installed["version"] == "v0.0.0-integration"
 assert state["repository"] == "example/harness"
 assert set(installed["runtimes"]) == {"claude", "codex", "opencode"}
-# Of the runtimes just installed, the new policy file connects the one that is signed in.
-assert any(line.endswith(": codex") for line in installed["report_lines"]), installed["report_lines"]
+# Of the runtimes just installed, the new policy file connects the one that is signed in; Herdr comes along.
+assert any(line.endswith(": codex, herdr") for line in installed["report_lines"]), installed["report_lines"]
+assert "# BEGIN hearting previous-conversation" in open(os.path.join(os.environ["XDG_CONFIG_HOME"], "herdr/config.toml")).read()
+assert not os.path.exists(os.path.join(os.environ["XDG_CONFIG_HOME"], "systemd/user/hearting-herdr.service"))  # no scheduler here
 policy = open(os.path.join(os.environ["XDG_CONFIG_HOME"], "hearting/dispatch-defaults.yaml")).read()
 assert "  enabled: [codex]\n" in policy, policy
 assert doctor["exit"] == 0

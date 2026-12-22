@@ -1,13 +1,17 @@
-"""`hearting connect` / `hearting disconnect`: which agent CLIs Hearting may give work to.
+"""`hearting connect` / `hearting disconnect`: which agent CLIs Hearting may give work to, and Herdr.
 
 Connected means one thing, the existing `harnesses.enabled` list. Installed and signed in are
 readings, not settings: `probe` asks the CLIs, and no login value is read. Runtime activation
 asks none, so a first install narrows its new policy file here, after activation (`first`).
+
+Herdr has a line of its own under the table. Connected there means Hearting's previous-conversation
+key is in Herdr's settings; connecting also has Herdr start at boot.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,6 +20,8 @@ import sys
 import unicodedata
 
 import dispatch_settings
+import fleet_config
+import herdr_integration
 import routing_config
 
 RUNTIMES = routing_config.RUNTIMES
@@ -23,7 +29,8 @@ LOGIN = {"claude": "claude auth login", "codex": "codex login", "opencode": "ope
 # One tint per harness that reads on a dark and on a light terminal; the marks use the terminal's own colors.
 TINT = {"claude": "38;5;173", "codex": "38;5;104", "opencode": "38;5;67"}
 GOOD, BAD, DIM, BOLD = "32", "31", "2", "1"
-COLUMNS = (12, 14, 10)
+COLUMNS = (12, 14, 12)   # both tables, so their columns stand under each other
+HERDR_INSTALL = "curl -fsSL https://herdr.dev/install.sh | sh"
 
 
 def _signed_in(name: str):
@@ -159,20 +166,26 @@ def _hint(row, t):
     return None if row["files"] else t("connect.hint.files", name=name)
 
 
+def _head(keys, t, paint) -> str:
+    head = [t(f"connect.head.{key}") for key in keys]
+    return paint("  " + "".join(map(_pad, head, COLUMNS)) + t("connect.head.connected"), DIM)
+
+
+def _line(row, name, mark, t, paint) -> str:
+    _name, version, third = COLUMNS
+    installed = (paint("✓", GOOD) + paint(_pad(" " + row["version"], version - 1), DIM) if row["installed"]
+                 else paint(_pad("— " + t("connect.absent"), version), DIM))
+    state = (paint("● " + t("connect.on"), GOOD) if row["connected"]
+             else paint("○ " + t("connect.off") if row["installed"] else "—", DIM))
+    return "  " + name + installed + mark + " " * (third - 1) + state
+
+
 def table(items, t, paint) -> list[str]:
-    head = [t(f"connect.head.{key}") for key in ("harness", "installed", "signed_in")]
-    lines = [paint("  " + "".join(map(_pad, head, COLUMNS)) + t("connect.head.connected"), DIM)]
+    lines = [_head(("harness", "installed", "signed_in"), t, paint)]
     for row in items:
-        name, version, login = COLUMNS
-        if row["installed"]:
-            cells = (paint("✓", GOOD) + paint(_pad(" " + row["version"], version - 1), DIM)
-                     + {True: paint("✓", GOOD), False: paint("✕", BAD)}.get(row["signed_in"], paint("?", DIM))
-                     + " " * (login - 1))
-        else:
-            cells = paint(_pad("— " + t("connect.absent"), version) + _pad("—", login), DIM)
-        state = (paint("● " + t("connect.on"), GOOD) if row["connected"]
-                 else paint("○ " + t("connect.off") if row["installed"] else "—", DIM))
-        lines.append("  " + paint(_pad(row["harness"], name), TINT[row["harness"]]) + cells + state)
+        mark = (paint("—", DIM) if not row["installed"] else
+                {True: paint("✓", GOOD), False: paint("✕", BAD)}.get(row["signed_in"], paint("?", DIM)))
+        lines.append(_line(row, paint(_pad(row["harness"], COLUMNS[0]), TINT[row["harness"]]), mark, t, paint))
     return lines + [paint("  " + hint, DIM) for hint in (_hint(row, t) for row in items) if hint]
 
 
@@ -183,8 +196,9 @@ def status(files, *, color=False) -> dict:
         enabled = connected()
     except Exception as exc:  # noqa: BLE001 -- an unreadable policy is named, not guessed at
         return _result("connect status", None, "failed", 1, [t("connect.unreadable", reason=str(exc))])
-    items = rows(seen, enabled, files)
-    return {**_result("connect status", None, "ok", 0, table(items, t, paint)), "harnesses": items}
+    items, herdr = rows(seen, enabled, files), herdr_state()
+    lines = [*table(items, t, paint), *herdr_table(herdr, _herdr_hints(herdr, t), t, paint)]
+    return {**_result("connect status", None, "ok", 0, lines), "harnesses": items, "herdr": herdr}
 
 
 def _result(operation, name, state, code, lines, **more) -> dict:
@@ -308,16 +322,151 @@ def disconnect(name: str, *, color=False) -> dict:
                    ["  " + title + "  →  " + t("disconnect.done", name=name)], save=saved)
 
 
-def first(targets, files, *, color=False) -> dict:
-    """End a first install: of the runtimes just installed, connect the ones signed in. With none
-    confirmed the new file stays as it was made, so an install never waits on a login."""
+def herdr_state() -> dict:
+    """What is here of Herdr, read only: its command, its start at boot (None: this computer cannot
+    hold one, or it cannot be read) and Hearting's key in its settings."""
+    command = herdr_integration._herdr_command(os.environ)
+    boot = herdr_integration.autostart_status()["status"]
+    if boot == "disabled" and (command is None or herdr_integration._autostart_unavailable()):
+        boot = "unavailable"
+    return {"name": "herdr", "installed": command is not None,
+            "version": _version(str(command)) if command else "",
+            "autostart": {"enabled": True, "disabled": False}.get(boot),
+            "connected": herdr_integration.history_key_available()}
+
+
+def _herdr_hints(row, t) -> list[str]:
+    if not row["installed"]:
+        return [t("connect.herdr.absent"), t("connect.herdr.install", command=HERDR_INSTALL),
+                t("connect.herdr.then")]
+    if not row["connected"]:
+        return [t("connect.hint.ready", name="herdr")]
+    return [t("connect.herdr.boot_off")] if row["autostart"] is False else []
+
+
+def herdr_table(row, hints, t, paint) -> list[str]:
+    mark = {True: paint("✓", GOOD), False: paint("○", DIM)}.get(row["autostart"], paint("—", DIM))
+    return ["", _head(("windows", "installed", "autostart"), t, paint),
+            _line(row, _pad("herdr", COLUMNS[0]), mark, t, paint), *(paint("  " + hint, DIM) for hint in hints)]
+
+
+def _herdr_missing(row, key, boot, t) -> list[str]:
+    """One line for each part that could not be put in place, with why."""
+    lines = []
+    if not row["connected"]:
+        reason = " ".join(filter(None, (key["status"], key.get("detail"))))
+        why = {"skipped-conflict": "taken", "skipped-launcher": "launcher"}.get(reason, "failed")
+        path = key.get("path") or Path.home() / ".local/bin/hearting"   # only the launcher case names no file
+        lines.append(t(f"connect.herdr.key_{why}", path=path, reason=reason))
+    if boot["status"] == "skipped":
+        lines.append(t("connect.herdr.no_boot"))
+    elif boot["status"] == "preserved-foreign":
+        lines.append(t("connect.herdr.boot_taken", path=boot["path"]))
+    elif boot["status"] != "enabled":
+        lines.append(t("connect.herdr.boot_failed", reason=boot["detail"]))
+    return lines
+
+
+def connect_herdr(hang_key, *, color=False) -> dict:
+    """Put Hearting's key in Herdr's settings (``hang_key``) and have Herdr start at boot.
+
+    What cannot be put in place is said and the rest still is. No Herdr is started or stopped.
+    """
+    t, paint = translator(), painter(color)
+    if herdr_integration._herdr_command(os.environ) is None:
+        return _result("connect", "herdr", "blocked", 3, [
+            "  herdr  " + t("connect.herdr.blocked"),
+            paint("  " + t("connect.herdr.install", command=HERDR_INSTALL), DIM)], reason="not-installed")
+    try:
+        fleet_config.set_herdr_disconnected(False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _result("connect", "herdr", "failed", 1, ["  herdr  " + t("connect.failed", reason=str(exc))])
+    key, boot = hang_key(), herdr_integration.set_autostart(True)
+    row = herdr_state()
+    missing = _herdr_missing(row, key, boot, t)
+    marks = " · ".join(f"{t(name)} {mark}" for name, mark in (
+        ("connect.head.installed", paint("✓", GOOD)),
+        ("connect.herdr.key", paint("✓", GOOD) if row["connected"] else paint("✕", BAD)),
+        ("connect.head.autostart", {True: paint("✓", GOOD), False: paint("✕", BAD)}.get(
+            row["autostart"], paint("—", DIM)))))
+    state = paint(t("connect.on"), GOOD) if row["connected"] else paint(t("connect.off"), DIM)
+    lines, status = [f"  herdr  {marks}  →  {state}"], "connected" if row["connected"] else "partial"
+    if row["connected"] and not key["changed"] and not boot["changed"]:
+        lines, status = ["  herdr  " + t("connect.already")], "unchanged"
+    elif not missing:
+        missing = [t("connect.herdr.done"), t("connect.herdr.now")]
+    if "enable-linger" in boot["detail"]:
+        missing.append(t("connect.herdr.linger"))
+    return _result("connect", "herdr", status, 0 if row["connected"] else 3,
+                   lines + [paint("  " + line, DIM) for line in missing],
+                   herdr=row, history_key=key, autostart=boot)
+
+
+def disconnect_herdr(*, color=False) -> dict:
+    """Take back the key and the start at boot, and keep that choice for later installs and updates."""
+    t, paint = translator(), painter(color)
+    try:
+        fleet_config.set_herdr_disconnected(True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _result("disconnect", "herdr", "failed", 1, ["  herdr  " + t("connect.failed", reason=str(exc))])
+    key, boot = herdr_integration.restore_history_key(), herdr_integration.set_autostart(False)
+    left = []
+    try:
+        if herdr_integration._HISTORY_BEGIN.encode() in Path(key["path"]).read_bytes():
+            left.append(t("disconnect.herdr.key_left", path=key["path"],
+                          reason=" ".join(filter(None, (key["status"], key.get("detail"))))))
+    except OSError:
+        pass
+    if boot["status"] in ("skipped", "failed"):
+        left.append(t("disconnect.herdr.boot_left", reason=boot["detail"]))
+    took = ("both" if key["changed"] and boot["changed"] else
+            "key" if key["changed"] else "autostart" if boot["changed"] else "")
+    took = took and t(f"disconnect.herdr.took_{took}")
+    if left:
+        state, lines = "failed", ["  herdr  " + took] * bool(took) + ["  herdr  " + line for line in left]
+    elif took:
+        state, lines = "disconnected", ["  herdr  →  " + t("disconnect.herdr.done", took=took),
+                                        paint("  " + t("disconnect.herdr.kept"), DIM)]
+    else:
+        state, lines = "unchanged", ["  herdr  " + t("disconnect.already")]
+    if boot["changed"] and Path(boot["path"]).exists():   # this very Herdr runs from it (`set_autostart`)
+        lines.append(paint("  " + t("disconnect.herdr.file_stays"), DIM))
+    return _result("disconnect", "herdr", state, 1 if left else 0, lines,
+                   herdr=herdr_state(), history_key=key, autostart=boot)
+
+
+def _first_herdr(hang_key, t, paint):
+    """Herdr's part of a first install: `(its row, its lines, whether it was connected now)`.
+
+    Without ``hang_key`` (Hearting was here before) it is only shown. Nothing here fails an install.
+    """
+    try:
+        row = herdr_state()
+        if not row["installed"]:
+            return row, herdr_table(row, [], t, paint), False
+        if hang_key is None or fleet_config.herdr_disconnected():
+            return row, herdr_table(row, _herdr_hints(row, t), t, paint), False
+        key, boot = hang_key(), herdr_integration.set_autostart(True)
+        row = herdr_state()
+        return row, herdr_table(row, _herdr_missing(row, key, boot, t), t, paint), row["connected"]
+    except Exception:  # noqa: BLE001
+        return None, [], False
+
+
+def first(targets, files, *, hang_key=None, color=False) -> dict:
+    """End a first install: of the runtimes just installed, connect the ones signed in, and Herdr
+    when it is here. With no sign-in confirmed the new file stays as it was made, so an install
+    never waits on a login."""
     t, paint = translator(), painter(color)
     seen = probe()
     confirmed = [name for name in RUNTIMES if name in targets and seen[name]["signed_in"]]
     if confirmed:
         dispatch_settings.set_sections({"harnesses": {"enabled": confirmed}}, label="harnesses")
     enabled = connected()
-    said = t("connect.first.confirmed" if confirmed else "connect.first.unconfirmed", names=", ".join(enabled))
+    herdr, herdr_lines, herdr_now = _first_herdr(hang_key, t, paint)
+    names = [*enabled, *["herdr"] * bool(confirmed and herdr_now)]   # the other sentence is about signing in
+    said = t("connect.first.confirmed" if confirmed else "connect.first.unconfirmed", names=", ".join(names))
     items = rows(seen, enabled, files)
     return _result("connect first", None, "ok", 0, [
-        *table(items, t, paint), "  " + said, paint("  " + t("connect.first.change"), DIM)], harnesses=items)
+        *table(items, t, paint), *herdr_lines, "  " + said, paint("  " + t("connect.first.change"), DIM)],
+        harnesses=items, herdr=herdr)
