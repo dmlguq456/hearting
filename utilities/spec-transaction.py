@@ -46,11 +46,18 @@ def writes_spec(scopes) -> bool:
 
 
 def scope_refusal(route: dict, node_id: str) -> dict:
-    """Say which nodes may write. The source-line drift note printed beside a refusal is not its cause."""
+    """Say which node may write and who can run it: a worker bound to another node cannot."""
     writers = [node["id"] for node in route.get("nodes") or () if writes_spec(node.get("write_scope"))]
-    fix = "run it with --node " + " or --node ".join(writers) if writers else "no node of this route may write it"
+    fix = "no node of this route may write it"
+    if writers:
+        fix = "run it with --node " + " or --node ".join(writers)
+        bound = os.environ.get("AGENT_ROUTE_NODE")
+        if bound and bound not in writers:
+            fix = (f"this worker is bound to node {bound}, so the route owner runs it with --node "
+                   + " or --node ".join(writers))
     return {"status": "blocked", "reason": "route-node-scope-mismatch", "route_id": route.get("route_id"),
-            "node_id": node_id, "detail": f"node {node_id} has no spec/ write scope; {fix}"}
+            "node_id": node_id, "detail": f"node {node_id} has no spec/ write scope; {fix}. "
+                                          "Any 'gate-off' line is a notice, not the cause of this refusal."}
 
 
 def select_seed_reference(artifact: Path, receipt: dict | None, *, reference_id: str | None = None,

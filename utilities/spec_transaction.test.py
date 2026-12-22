@@ -870,6 +870,37 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertTrue(files["a/prd.md"].endswith(b"winner\n"))
   self.assertEqual(files["b/prd.md"],b"# B\nbefore\n")
 
+ def test_prd_update_after_execute_is_the_owners_with_execute_node(self):
+  # A code route's report stage cannot write spec/. Once execute is done the unbound owner
+  # still can, through --node execute; a worker bound to the report node cannot.
+  self._shared_v1()
+  gate={"spec_read":{"satisfied":True,"source":"fixture"},"drift_verdict":"within-spec","workflow_mode":"tracked","artifact_guard":{"satisfied":True,"source":"fixture"}}
+  route=R.compile_route("autopilot-code","dev","standard",self.repo,self.artifact,predicates=[],transport="headless",tracking="tracked",tracked_gate_evidence=gate,dispatch_evidence=dispatch(self.repo))
+  route_file=Path(self.L.admit_runtime_route(self.artifact,route).route_file)
+  begun=self.P.begin(self.artifact,route_file=route_file,capability="autopilot-code",intensity="standard")
+  execute=next(n for n in route["nodes"] if n["id"]=="execute")
+  evidence=Path(begun["cycle_dir"])/"artifacts/dev_logs/execute.md"; evidence.parent.mkdir(parents=True,exist_ok=True); evidence.write_text("done\n")
+  R.write_completion_marker(route,execute,"execute",evidence,attempt_id="att-execute",
+    attempt_metadata={"attempt_schema_version":2,"dispatch_depth":2,"transport":"headless",
+                      "execution_surface":"registered-headless","registered_worker":"1",
+                      "fallback_hop":"same-harness-headless"})
+  code="import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('after execute\\n')"
+  def run(node,bound):
+   env={**HERMETIC_ENV,**begun["env"],"AGENT_ROUTE_FILE":str(route_file),"AGENT_ROUTE_ID":route["route_id"],"AGENT_ROUTE_NODE":bound}
+   result=subprocess.run([sys.executable,str(ROOT/"utilities/spec-transaction.py"),"run","--artifact-root",str(self.artifact),"--worktree",str(self.repo),"--route",str(route_file),"--node",node,"--",sys.executable,"-c",code],text=True,capture_output=True,env=env)
+   return result,json.loads(result.stdout.splitlines()[-1])
+  for bound,expected in (("","run it with --node execute"),("report","the route owner runs it with --node execute")):
+   with self.subTest(refused_report_node_bound_to=bound):
+    result,row=run("report",bound)
+    self.assertEqual((result.returncode,row["reason"]),(65,"route-node-scope-mismatch"),result.stdout+result.stderr)
+    self.assertIn(expected,row["detail"])
+    self.assertIn("'gate-off' line is a notice",row["detail"])
+  result,row=run("execute","report")
+  self.assertEqual((result.returncode,row["reason"]),(65,"route-node-mismatch"),result.stdout+result.stderr)
+  result,_row=run("execute","")
+  self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+  self.assertEqual((Path(begun["cycle_dir"])/"artifacts/spec/prd.md").read_text(),"after execute\n")
+
  def test_code_one_shot_route_id_and_absolute_path_work_from_a_shell(self):
   base=self._shared_components()
   for variant in ("route-id","absolute-path"):
