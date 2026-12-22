@@ -3424,6 +3424,40 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(completed["observation"]["terminal_followup"], "complete")
         self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
 
+    def test_a_runner_pass_advances_each_retire_once(self):
+        class PassDone(Exception):
+            pass
+
+        store, first, _identity = self.completed_duty()
+        store, second, _identity = self.completed_duty()
+        ids = sorted([first["id"], second["id"]])
+        self.assertEqual(sorted(row["id"] for row in store.list()), ids)
+        advanced = []
+
+        def resume(duty, _store, **options):
+            advanced.append((duty["id"], bool(options.get("persist_followup"))))
+
+        lock_path = store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME
+        with lock_path.open("w") as lock, \
+             mock.patch.object(peer_steward, "_resume_retire_obligation", side_effect=resume), \
+             mock.patch.object(peer_steward, "_runner_readiness_loop"), \
+             patch_split(peer_steward, "_external_obligation_snapshot", return_value={}), \
+             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
+             mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
+             mock.patch.object(peer_steward, "_runner_maintenance_pass", side_effect=PassDone):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(PassDone):
+                peer_steward.cmd_obligation_runner(SimpleNamespace(
+                    state_root=self.tmp_root, lock_fd=lock.fileno()))
+            self.assertEqual(sorted(advanced), [(duty_id, True) for duty_id in ids])
+            # The recovery step leaves out only what the duty loop ran, and on its own nothing.
+            advanced.clear()
+            peer_steward._reconcile_external_obligations(store, handled={first["id"]})
+            self.assertEqual(advanced, [(second["id"], False)])
+            advanced.clear()
+            peer_steward._reconcile_external_obligations(store)
+            self.assertEqual(sorted(advanced), [(duty_id, False) for duty_id in ids])
+
 
 class AcceptedHandoffRunnerSelectionTest(_TmpRootMixin, unittest.TestCase):
     def test_exact_accepted_handoff_replay_keeps_notice_and_steward_duties(self):
