@@ -1331,6 +1331,11 @@ class CadenceTests(ExchangeFixture):
         writer.execute("BEGIN IMMEDIATE")
         busy = self.tick(60)
         self.assertEqual((busy["status"], busy["exit"], busy["record"]["status"]), ("record-deferred", 0, "memory-busy"))
+        # A full generation whose record waits does not count as a save that covers the source, however short its interval.
+        claude_file = next(Path(self.host["env"]["CLAUDE_CONFIG_DIR"]).rglob(f"{CLAUDE_ID}.jsonl"))
+        claude_file.write_text(claude_file.read_text() + json.dumps({"type": "assistant", "sessionId": CLAUDE_ID, "message": "n"}) + "\n")
+        full = self.tick(6 * 60, transcript_interval_minutes=5)
+        self.assertEqual((full["mode"], full["status"], full["exit"], len(self.gens())), ("full", "record-deferred", 0, 2))
         self.assertEqual((self.mem("a", "recovery-records").stdout, self.ops()), (good_record, ops))
         checked = rec.check_latest(backup_root=str(self.backup), env=self.with_store(self.host, "a"), max_age_minutes=10,
                                    now=self.t0 + dt.timedelta(minutes=12))
@@ -1340,7 +1345,25 @@ class CadenceTests(ExchangeFixture):
         self.assertEqual((by_hand["status"], by_hand["exit"], by_hand["record"]["status"]),
                          ("record-publish-failed", 1, "memory-busy"))
         writer.execute("ROLLBACK")
-        self.assertEqual((self.tick(120)["status"], self.ops()), ("record-published", ops + 1))
+        self.assertEqual((self.tick(13 * 60)["status"], self.ops()), ("record-published", ops + 1))
+
+    def test_scheduled_commands_leave_the_failed_upload_notice_for_a_person(self):
+        """The notice is said once, on the stderr of a memory command; nobody sees that of the commands run here."""
+        self.without_opencode()
+        state_file = self.root / "store-a" / ".exchange-state.json"
+        failed = json.dumps({"failure_notice": {"reason": "push-retry-exhausted", "at": time.time()}})
+        env = self.with_store(self.host, "a")
+        for name, command in (("a tick that writes the record", lambda: self.tick(0)["record"]["status"]),
+                              ("a tick with nothing new", lambda: self.tick(60)["status"]),
+                              ("check", lambda: rec.check_latest(backup_root=str(self.backup), env=env)["exit"]),
+                              ("list", lambda: rec.discover(env, fetch=True)["fetch"]["status"]),
+                              ("the record reader alone", lambda: self.mem("a", "recovery-records").returncode)):
+            with self.subTest(name):
+                state_file.write_text(failed)
+                self.assertIn(command(), ("published", "unchanged", 0, "fetch-not-configured"))
+                self.assertIn("failure_notice", json.loads(state_file.read_text()))
+        self.assertIn("last background exchange failed: push-retry-exhausted", self.mem("a", "recall", "anything").stderr)
+        self.assertNotIn("failure_notice", json.loads(state_file.read_text()))
 
     # -- policy and the public command ---------------------------------------------------------
 

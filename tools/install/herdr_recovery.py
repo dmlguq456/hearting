@@ -1153,6 +1153,7 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         _fsync_dir(ns)
         verified, manifest_digest = verify_bundle(ns / gen, full=False)
         pruned = _prune(ns, policy["keep_recent"], policy["keep_daily"])
+        last_check = cs.get("checked_at")
         cs = {**cs, "full_generation": gen, "full_digest": portable_digest(verified["state"], verified["mapping"]),
               "full_fingerprint": fingerprint, "full_at": verified["captured_at"], "checked_at": _iso(when)}
         _cadence_save(ns, cs)
@@ -1169,6 +1170,9 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
                 _cadence_save(ns, cs)
             except RecoveryError as exc:
                 result.update(_unpublished(exc, cadence))
+                if result["status"] == "record-deferred":     # a record that keeps waiting must go stale, not look checked
+                    cs = {**cs, "checked_at": last_check}
+                    _cadence_save(ns, cs)
         result["ages"] = _ages(cs, (gen, verified), when)
         return result
 

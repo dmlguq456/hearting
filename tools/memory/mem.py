@@ -12068,10 +12068,12 @@ def _cli_main():
     # A failed background exchange is reported once, by the next command a
     # person or agent runs. Hook-driven reads (candidates, inject, recall-gate)
     # and the runtime's worker-start read (bootstrap-context) stay silent:
-    # nobody sees their stderr, so they must not use the notice up.
+    # nobody sees their stderr, so they must not use the notice up. The same
+    # holds for every command the recovery tool runs (MEM_EXCHANGE_SCOPE).
     no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
-    if not no_touch_read and args.cmd not in (
-            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates"):
+    if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
+            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
+            "recovery-records"):
         _exchange_consume_notice()
     probe_deadline = None
     if args.cmd == "candidates":
