@@ -27,7 +27,7 @@ import time
 from typing import Iterator, Mapping
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
 import process_row
-from process_row import same_start
+from process_row import process_namespace_identity, same_start
 
 from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, ARTIFACT_PROOF_RECEIPT,
@@ -353,21 +353,6 @@ def pidfd_open(pid: int, flags: int = 0) -> int:
         os.close(fd)
         raise
     return fd
-
-
-def process_namespace_identity(pid: int | str = "self") -> str | None:
-    """Return the PID namespace inode without treating an unreadable link as absence.
-
-    macOS has one process table, so every process there is in the one namespace.
-    """
-
-    if _macos():
-        present = pid == "self" or process_row.observed(int(pid))[0] != "missing"
-        return process_row.MACOS_PID_NAMESPACE if present else None
-    try:
-        return os.readlink(f"/proc/{pid}/ns/pid")
-    except OSError:
-        return None
 
 
 LAUNCH_CGROUP_METADATA_KEYS = ("launch_cgroup_b64", "launch_cgroup_ns")
@@ -1549,7 +1534,7 @@ def _tag_scan_authority(metadata: dict[str, str], host_complete: bool) -> bool:
 
 def _tagged_descendants_from_scan(
     scan: ProcessTableScan, metadata: dict[str, str], attempt_id: str,
-    *, host_complete: bool = False, preserved=frozenset(),
+    *, host_complete: bool = False, preserved=frozenset(), told=frozenset(),
 ) -> ProcessGroupObservation:
     if scan.error:
         return ProcessGroupObservation("unverifiable", reason=scan.error)
@@ -1569,7 +1554,7 @@ def _tagged_descendants_from_scan(
     cgroups = dict(scan.tag_access_cgroups)
     ancestors = dict(scan.tag_access_ancestors)
     blocking = [(pid, reason) for pid, start, reason in scan.tag_access_errors
-                if pid not in excluded_pids and not _denied_process_outside_attempt(
+                if pid not in excluded_pids and (pid, start) not in told and not _denied_process_outside_attempt(
                     start, metadata, host_complete=host_complete,
                     cgroup=cgroups.get((pid, start), ""), ancestor=ancestors.get((pid, start)))]
     if blocking:
@@ -1858,7 +1843,7 @@ def _denied_process_outside_attempt(
 
 
 def attempt_tagged_descendants(
-    metadata: dict[str, str], *, host_complete: bool = False, preserved=frozenset()
+    metadata: dict[str, str], *, host_complete: bool = False, preserved=frozenset(), told=frozenset()
 ) -> ProcessGroupObservation:
     """Find live processes still tagged with this attempt, whatever group they left.
 
@@ -1884,6 +1869,8 @@ def attempt_tagged_descendants(
     ``preserved`` excludes only already classified exact PID/start positives;
     the existing completeness and denied-environment checks still prove absence.
     Whole-attempt callers leave it empty.
+    ``told`` (macOS) names exact members of this attempt's own process group: the group
+    already says whose they are, so an unread environment among them leaves nothing unknown.
     """
 
     attempt_id = metadata.get("attempt_id", "")
@@ -1896,7 +1883,7 @@ def attempt_tagged_descendants(
         # Batch observer pass (`process_table_scan_scope`): same verdict, one
         # walk shared by every attempt of the pass instead of one per call.
         return _tagged_descendants_from_scan(
-            scan, metadata, attempt_id, host_complete=host_complete, preserved=preserved
+            scan, metadata, attempt_id, host_complete=host_complete, preserved=preserved, told=told
         )
     tag = f"{ATTEMPT_DESCENDANT_ENV}={attempt_id}".encode()
     # SD-OPEN-47 (H7-b): a child's liveness is its own process set. The

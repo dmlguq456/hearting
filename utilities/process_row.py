@@ -688,6 +688,19 @@ MACOS_PID_NAMESPACE_NUMBER = 0
 MACOS_PID_NAMESPACE = f"pid:[{MACOS_PID_NAMESPACE_NUMBER}]"
 
 
+def process_namespace_identity(pid: int | str = "self") -> str | None:
+    """Return the PID namespace inode without treating an unreadable link as absence.
+
+    macOS has one process table, so every process there is in the one namespace.
+    """
+    if sys.platform == "darwin":
+        return MACOS_PID_NAMESPACE if pid == "self" or observed(int(pid))[0] != "missing" else None
+    try:
+        return os.readlink(f"/proc/{pid}/ns/pid")
+    except OSError:
+        return None
+
+
 def observed(pid: int) -> tuple[str, dict | None]:
     """macOS: ``(visibility, row)``: ``present`` with its row (a zombie's too), ``missing``, or
     ``inaccessible`` for a process that is there and shows nothing (another user's).
