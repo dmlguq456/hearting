@@ -375,6 +375,38 @@ def fleet_settings_apply(updates, environ=None, *, committed=None):
     return fleet_settings_values(environ)
 
 
+def panel_harness_settings(updates=None):
+    """The settings window's connections, through `hearting connect`'s own functions: a read asks the CLIs
+    once, a save connects or disconnects by name. What may be connected, and the words for what may not,
+    are theirs."""
+    _fleet_settings_module()      # puts tools/install on the path
+    import harness_connect
+    import installer
+    if updates is None:
+        found = harness_connect.readings(installer.installed_runtimes("global"))
+        return {"ok": bool(found), "harnesses": found}
+    if (not isinstance(updates, dict) or not updates or set(updates) - set(harness_connect.RUNTIMES)
+            or any(type(on) is not bool for on in updates.values())):
+        raise ValueError("invalid harness settings")
+    saved, said = [], {}
+    # Connections first: the last one connected may go once another is in.
+    for name in sorted(updates, key=lambda name: not updates[name]):
+        try:
+            result = installer.connect_harness(name) if updates[name] else harness_connect.disconnect(name)
+        except Exception as exc:  # noqa: BLE001 -- one harness that failed never hides what the others came to
+            result = {"exit": 1, "lines": [name, harness_connect.translator()("connect.failed", reason=str(exc))]}
+        if result["exit"]:
+            said[name] = " ".join(" ".join(result["lines"]).split())
+        else:
+            saved.append(name)
+    answer = {"ok": not said, "saved": saved, "said": said}
+    try:      # the list as it is now, and the places a connection brought
+        answer.update(fleet=fleet_settings_values(), policy=allocation_panel_data())
+    except Exception:  # noqa: BLE001 -- what was saved stands without them
+        pass
+    return answer
+
+
 def _model_controls(data):
     """Only Fleet's selectable model values cross the shell backend pipe."""
     from fleet.explorer import follow, models
@@ -3516,7 +3548,7 @@ def _backend_operation(request: dict) -> dict:
     op = request.get("op")
     binding = request.get("binding") or {}
     if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings",
-              "allocation-policy", "model-settings"}:
+              "harness-settings", "allocation-policy", "model-settings"}:
         # Local display preferences need no SID, but still only our live parent.
         host = process(binding.get("host_pid"))
         if not host or host["pid"] != os.getppid() or host["start"] != binding.get("host_start"):
@@ -3559,6 +3591,8 @@ def _backend_operation(request: dict) -> dict:
             return {"ok": True, "panel": panel}
         if op == "model-settings":
             return panel_model_settings(request["settings"] if request.get("action") == "write" else None)
+        if op == "harness-settings":
+            return panel_harness_settings(request["settings"] if request.get("action") == "write" else None)
         if op == "fleet-settings":
             committed = {}
             try:

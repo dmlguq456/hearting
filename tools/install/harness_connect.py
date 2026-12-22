@@ -144,19 +144,27 @@ def rows(seen: dict, enabled, files) -> list[dict]:
             for name in RUNTIMES]
 
 
-def _hint(row, t):
-    """The one line a row needs, or None: what stands between this CLI and getting work."""
-    name = row["harness"]
-    fields = {"name": name, "login": LOGIN[name]}
+def obstacle(row):
+    """What stands between this CLI and getting work: its ``connect.hint.*`` name, or None."""
     if not row["installed"]:
-        return t("connect.hint.absent", **fields) if row["connected"] else None
+        return "absent"
     if row["signed_in"] is None:
-        return t("connect.hint.unknown", name=name)
+        return "unknown"
     if not row["signed_in"]:
-        return t("connect.hint.login_connected" if row["connected"] else "connect.hint.login", **fields)
+        return "login"
     if not row["connected"]:
-        return t("connect.hint.ready", name=name)
-    return None if row["files"] else t("connect.hint.files", name=name)
+        return "ready"
+    return None if row["files"] else "files"
+
+
+def _hint(row, t):
+    """The one line a row needs, or None."""
+    name, why = row["harness"], obstacle(row)
+    if why is None or why == "absent" and not row["connected"]:
+        return None
+    if why == "login" and row["connected"]:
+        why = "login_connected"
+    return t(f"connect.hint.{why}", name=name, login=LOGIN[name])
 
 
 def table(items, t, paint) -> list[str]:
@@ -185,6 +193,18 @@ def status(files, *, color=False) -> dict:
         return _result("connect status", None, "failed", 1, [t("connect.unreadable", reason=str(exc))])
     items = rows(seen, enabled, files)
     return {**_result("connect status", None, "ok", 0, table(items, t, paint)), "harnesses": items}
+
+
+def readings(files) -> dict:
+    """`status` for the panel's settings window: each CLI's row, its obstacle and the line for it.
+    The table has no line for a CLI that is neither here nor connected; `connect` would say one."""
+    t, found = translator(), {}
+    for row in status(files).get("harnesses", ()):
+        name, why = row["harness"], obstacle(row)
+        login = LOGIN[name]
+        hint = _hint(row, t) or (t("connect.blocked.install", name=name, login=login) if why == "absent" else None)
+        found[name] = {**row, "why": why, "hint": hint, "login": login}
+    return found
 
 
 def _result(operation, name, state, code, lines, **more) -> dict:

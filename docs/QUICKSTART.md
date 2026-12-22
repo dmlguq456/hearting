@@ -50,7 +50,7 @@ apply in OpenCode too; the same section says how to turn that off.
 The first install connects the agent CLIs that are installed and signed in, and
 prints them. To add or drop one later, sign in to it and run
 `hearting connect codex`, or `hearting disconnect codex`; `hearting connect` alone
-shows all three.
+shows all three. The panel does the same: **⚙** → **Harness**.
 
 `runtime doctor` names an optional piece that is missing, such as PyYAML or
 herdr, and what does not work without it. A herdr line does not matter for this
