@@ -60,10 +60,12 @@ def node_record():
 
 
 def _recorded_node():
+    """The recorded path while it names a file: a damaged record never stops a window."""
     try:
-        return node_record().read_text().strip()
+        node = node_record().read_text().strip()
     except (OSError, ValueError):
         return ""
+    return node if os.path.isabs(node) and os.path.isfile(node) else ""
 
 
 def _nvm_version(node):
@@ -73,9 +75,13 @@ def _nvm_version(node):
         return ()
 
 
+def _managed_node():
+    return _data_home() / "hearting" / "node" / "current" / "bin" / "node"
+
+
 def _installed_nodes():
     """The installer's own copy, then the usual per-user places."""
-    yield _data_home() / "hearting" / "node" / "current" / "bin" / "node"
+    yield _managed_node()
     yield Path(os.environ.get("HARNESS_BIN_DIR") or Path.home() / ".local" / "bin") / "node"
     yield from sorted((Path.home() / ".nvm" / "versions" / "node").glob("*/bin/node"),
                       key=_nvm_version, reverse=True)
@@ -91,7 +97,9 @@ def find_node(probe=True):
     the floor is returned only when there is no other.
 
     A window opens with ``probe=False``: no Node is started just to read its
-    version, and the record only ever holds one that met the floor.
+    version, and the record only ever holds one that met the floor. Only while
+    there is no record and the installer's copy exists is PATH's version read,
+    so an old PATH Node does not take the panel from that copy.
     """
     def usable(node):
         return bool(node) and os.access(node, os.X_OK) and not (probe and _below_minimum(str(node)))
@@ -100,7 +108,7 @@ def find_node(probe=True):
     if usable(recorded):
         return recorded
     on_path = shutil.which("node")
-    if on_path and not (probe and _below_minimum(on_path)):
+    if on_path and not ((probe or _managed_node().is_file()) and _below_minimum(on_path)):
         return on_path
     return next((str(node) for node in _installed_nodes() if usable(node)), on_path)
 
