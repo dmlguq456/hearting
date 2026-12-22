@@ -4389,6 +4389,17 @@ def _conflicting_retire_rows(view, attempt):
     return len({record.fields for record in view.completion_attempt_records(attempt)}) > 1
 
 
+def _retire_answering_row(view, metadata):
+    """The row whose holder answers for this one. A stage answers to its owner and goes where the
+    owner goes, though its own row keeps the session both were launched for. Without one readable
+    owner row of that same session, its own row decides."""
+    attempt = metadata.get("parent_attempt_id") if metadata.get("dispatch_depth") == "2" else ""
+    if not attempt or _conflicting_retire_rows(view, attempt):
+        return metadata
+    _status, owner = view.handover_attempt(attempt) or ("", {})
+    return owner if owner.get("parent_sid") == metadata.get("parent_sid") else metadata
+
+
 def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         jobs: str | Path | None = None,
                         execution_attempt_ids: tuple[str, ...] = (),
@@ -4573,14 +4584,15 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
         executor = (metadata.get("attempt_id") in execution_attempt_ids
                     and metadata.get("harness") == harness)
         if include_parent:
-            parent_owned = seat_owns(metadata, session_id, jobs_path,
+            answering = _retire_answering_row(view, metadata) if retiring else metadata
+            parent_owned = seat_owns(answering, session_id, jobs_path,
                                      read_context=read_context)
             if parent_owned is None and not executor:
                 # Whose work this is cannot be read now: neither this session's nor
                 # another's, so the observation is unknown, as for an unreadable registry.
                 return (), "unknown"
             parent_harness = effective_parent_harness(
-                metadata, jobs_path, read_context=read_context)
+                answering, jobs_path, read_context=read_context)
         else:
             parent_owned = False
             parent_harness = ""
