@@ -28,6 +28,7 @@ _SCRUB = {
     "TMP",
     "TEMP",
     "HARNESS_BIN_DIR",
+    "HARNESS_NO_NODE_INSTALL",
     "HARNESS_STATE_ROOT",
     "AGENT_DISPATCH_JOBS",
     "AGENT_ARTIFACT_ROOT",
@@ -183,6 +184,8 @@ def build_environment(
         "CLAUDE_CODE_TMPDIR": str(temp),
         "TMUX_TMPDIR": str(temp),
         "HARNESS_BIN_DIR": str(codex_home / ".harness" / "bin"),
+        # A fixture activation never downloads Node from the network.
+        "HARNESS_NO_NODE_INSTALL": "1",
         "HARNESS_STATE_ROOT": str(state / "hearting"),
         "AGENT_DISPATCH_JOBS": str(state / "hearting" / "dispatch" / "jobs.log"),
         "AGENT_ARTIFACT_ROOT": str(root / "artifacts"),

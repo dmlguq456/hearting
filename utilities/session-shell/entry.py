@@ -38,6 +38,32 @@ def interactive(harness, args):
     return module.should_manage(args)
 
 
+MIN_NODE = (20, 9, 0)  # the installer's floor (tools/install/node_runtime.py)
+
+
+def _below_minimum(node):
+    import subprocess
+    try:
+        text = subprocess.check_output([node, "--version"], timeout=5, text=True)
+        return tuple(int(part) for part in text.strip().lstrip("v").split("-")[0].split(".")) < MIN_NODE
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True
+
+
+def find_node():
+    """The Node the panel is built and run with: PATH's, else the installer's own copy.
+
+    The installer's copy also replaces a PATH Node that is too old. Asset
+    preparation and window launch share this answer, so both use one ABI.
+    """
+    node = shutil.which("node")
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    managed = data / "hearting" / "node" / "current" / "bin" / "node"
+    if managed.is_file() and (node is None or _below_minimum(node)):
+        return str(managed)
+    return node
+
+
 def asset_key(node):
     import hashlib
     import subprocess
@@ -136,7 +162,7 @@ def main(argv=None):
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()
-    node = shutil.which("node")
+    node = find_node()
     if not node:
         original()
     # The launcher owns the PTY. A display worker only borrows its descriptor.
@@ -163,6 +189,9 @@ def main(argv=None):
                    HEARTING_SHELL_TOKEN=os.urandom(32).hex(),
                    HEARTING_SHELL_PYTHON=sys.executable,
                    HEARTING_SHELL_LAYOUT=json.dumps(session_shell.display_policy(), separators=(",", ":")))
+        if node != shutil.which("node"):
+            # Last on PATH: what the window already finds stays first.
+            env["PATH"] = os.pathsep.join(p for p in (env.get("PATH"), os.path.dirname(node)) if p)
         try:
             return pty_owner.run(harness, command, wrapped_command(harness, command), node,
                                  Path(__file__).with_name("host.cjs"), env, directory)
