@@ -947,6 +947,35 @@ class DispatchDefaultsV4Tests(unittest.TestCase):
         self.assertEqual(D.user_config_path({"XDG_CONFIG_HOME": "/cfg"}),
                          "/cfg/hearting/dispatch-defaults.yaml")
 
+    def test_a_worker_reads_the_named_files_and_saves_none_of_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chosen, usual = root / "chosen.yaml", root / "cfg/hearting/dispatch-defaults.yaml"
+            private = root / "worker/runtime/config/hearting/dispatch-defaults.yaml"
+            for path in (chosen, usual):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("person\n", encoding="utf-8")
+            named = {"XDG_CONFIG_HOME": str(root / "cfg"), "HEARTING_WORKER_HOME": str(root / "worker"),
+                     D.USER_CONFIG_SOURCES_ENV: json.dumps([str(chosen), str(usual)])}
+            unnamed = {key: value for key, value in named.items() if key != D.USER_CONFIG_SOURCES_ENV}
+            alias = root / "alias.yaml"
+            alias.symlink_to(chosen)
+            for env in (named, unnamed, {**named, D.USER_CONFIG_SOURCES_ENV: "not json"}):
+                for path in (usual, *((chosen, alias) if env is named else ())):
+                    self.assertEqual(D.save_path(path, env), str(private))
+            self.assertEqual(D.default_config_path(named), str(chosen))
+            self.assertEqual(D.default_config_path(unnamed), str(usual))
+            chosen.unlink()
+            self.assertEqual(D.default_config_path(named), str(usual))
+            private.parent.mkdir(parents=True)
+            private.write_text("worker\n", encoding="utf-8")
+            self.assertEqual(D.default_config_path(named), str(private))
+            self.assertEqual(D.user_config_sources(named), [str(chosen), str(usual)])
+            elsewhere = root / "elsewhere/hearting/dispatch-defaults.yaml"
+            self.assertEqual(D.save_path(elsewhere, named), str(elsewhere))
+            person = {key: value for key, value in named.items() if key != "HEARTING_WORKER_HOME"}
+            self.assertEqual(D.save_path(usual, person), str(usual))
+
     def test_v4_config_validates_and_still_answers_v3_shaped_queries(self):
         config = self.v4_config()
         self.assertEqual(D.validate(config, self.capmap), [])

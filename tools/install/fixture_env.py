@@ -43,10 +43,11 @@ _SCRUB = {
     # dispatch-defaults and compute-hosts files (and the Claude secure-storage
     # dir) so a worker whose HOME/XDG are masked still reads them; left in a
     # fixture env they override the fixture's own XDG paths and point writes
-    # at the real user files (2026-12-17: DISPATCH_DEFAULTS_CONFIG clobbered
-    # ~/.config/hearting/dispatch-defaults.yaml). Removing each lets its
-    # reader fall back under the fixture's XDG/HOME above.
+    # at the real user files (2026-12-17: DISPATCH_DEFAULTS_CONFIG, then the
+    # name of that pin, clobbered ~/.config/hearting/dispatch-defaults.yaml).
+    # Removing each lets its reader fall back under the fixture's XDG/HOME above.
     "DISPATCH_DEFAULTS_CONFIG",
+    "HEARTING_USER_DISPATCH_DEFAULTS",
     "COMPUTE_HOSTS_CONFIG",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
     # Harness homes and OpenCode/Codex data locations the launcher or the
