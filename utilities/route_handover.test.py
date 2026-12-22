@@ -473,7 +473,7 @@ class Cases:
     def test_a_route_with_no_later_turn_is_refused(self):
         hint = "hint=this route cannot take a later request; start new work from the receiver"
         cases = {"auto": dict(outcome={"autoclose": True}), "gate": dict(outcome={"terminal_gate_proven": False}),
-                 "stopped": dict(row={"status": "cancelled"}),
+                 "stopped": dict(outcome={"closed": False}, row={"note": "fleet-kill", "failure_class": "cancelled"}),
                  "stopping": dict(outcome={"closed": False}, row={"status": "running", "parent_close_requested": "1"})}
         for name, case in cases.items():
             doc, _ = self.route(name, **case.get("outcome", {}))

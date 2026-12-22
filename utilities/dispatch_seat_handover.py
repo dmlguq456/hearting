@@ -3302,6 +3302,7 @@ def check_route_assignment(sender_harness: str, sender_sid: str, receiver_harnes
     import steward_check
     import unit_continue as UC
     from capability_route_verify import verify_route
+    from dispatch_attempt_policy import committed_outcome
     from dispatch_notice_state import closed_outcome
     from dispatch_registry_cache import registry_view
     from peer_read_context import PeerReadContext
@@ -3330,7 +3331,7 @@ def check_route_assignment(sender_harness: str, sender_sid: str, receiver_harnes
         except (ValueError, KeyError, TypeError, OSError):
             closed = None
         if (closed is None or closed.get("autoclose") or closed.get("terminal_gate_proven", True) is not True
-                or status in {"cancelled", "killed"} or route_parent_close.row_requested(meta, jobs)):
+                or committed_outcome(status, meta) == "cancelled" or route_parent_close.row_requested(meta, jobs)):
             raise RouteAssignmentRefused("route-closed", route)
         logical, before = {(_jobs_key(jobs), *route_identity(meta))}, {m.get("parent_sid", "") for m in mine}
         for ledger in graph.ledger_rows.values():
