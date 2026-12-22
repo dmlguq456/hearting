@@ -1502,6 +1502,10 @@
    "en": "next: go on with the talk. When nothing is left, read the decisions back and, once the person agrees: hearting run discuss end --roadmap \"<one line>\"",
    "ko": "다음: 대화를 이어 가세요. 더 나눌 것이 없으면 정해진 것을 읽어 드리고, 맞다고 하시면: hearting run discuss end --roadmap \"<할 일 한 줄>\""
   },
+  "discuss.next.concluded": {
+   "en": "next: tell the person what round {n} came to. When they say more: hearting run discuss say \"<their words as said>\" · what they decide: hearting run discuss add decided \"<one line>\" --said \"<their words as said>\"",
+   "ko": "다음: {n}차에서 나온 것을 사용자에게 알려 드리세요. 이어서 말씀하시면: hearting run discuss say \"<말씀 그대로>\" · 사용자가 정하신 것은: hearting run discuss add decided \"<한 줄>\" --said \"<말씀 그대로>\""
+  },
   "discuss.next.ended": {
    "en": "next: give the person the record's path; the first roadmap line starts as any other work does. To go on discussing: hearting run discuss start --file \"{path}\"",
    "ko": "다음: 기록의 자리를 사용자에게 알려 드리세요. 로드맵의 첫 일은 여느 작업처럼 엽니다. 논의를 이어 가려면: hearting run discuss start --file \"{path}\""
@@ -1518,6 +1522,18 @@
    "en": "next: end this record (hearting run discuss end) and go on in a new one with what is left: hearting run discuss start \"<title>\"",
    "ko": "다음: 이 기록을 끝내고(hearting run discuss end) 남은 것으로 새로 여세요: hearting run discuss start \"<제목>\""
   },
+  "discuss.next.refused": {
+   "en": "next: put right what the line above names and run it again; a round is a discussion between two sessions that this session opens (hearting run discuss round <session> \"<what to ask>\")",
+   "ko": "다음: 위 줄에 적힌 까닭을 바로잡고 다시 하세요. 한 회차는 이 세션이 여는, 두 세션의 토론입니다 (hearting run discuss round <세션> \"<물을 것>\")"
+  },
+  "discuss.next.round": {
+   "en": "next: when these words call for more discussion: hearting run discuss round {session} \"<what to ask>\" (round {n}: the earlier conclusions and the person's words go along by themselves)",
+   "ko": "다음: 이 말씀으로 더 토론할 것이 있으면: hearting run discuss round {session} \"<물을 것>\" ({n}차: 앞 결론과 말씀은 저절로 함께 갑니다)"
+  },
+  "discuss.next.running": {
+   "en": "next: when the other session answers, read round {n} with hearting run peer-steward show {request} and go on as it prints. When the person says something meanwhile: hearting run discuss say \"<their words as said>\"",
+   "ko": "다음: 상대의 답이 오면 {n}차를 hearting run peer-steward show {request} 로 읽고 거기 적힌 대로 이어 가세요. 그 사이 사용자가 말씀하시면: hearting run discuss say \"<말씀 그대로>\""
+  },
   "discuss.next.settle": {
    "en": "next: go on with the talk and add what is new. Once \"{line}\" is settled: hearting run discuss add decided \"<one line>\" --said \"<the person's words>\" --replaces \"{line}\" (when the person closes the talk: hearting run discuss end)",
    "ko": "다음: 대화를 이어 가며 새로 나온 것은 add로 적으세요. 「{line}」, 이것이 풀리면: hearting run discuss add decided \"<한 줄>\" --said \"<사용자 말씀>\" --replaces \"{line}\" (논의를 마치자고 하시면: hearting run discuss end)"
@@ -1525,6 +1541,10 @@
   "discuss.next.start": {
    "en": "next: only when the person wants it: hearting run discuss start \"<title>\" --said \"<the words that opened it>\" (to go on with a record: start --file \"<record>\")",
    "ko": "다음: 사용자가 원하실 때만: hearting run discuss start \"<제목>\" --said \"<논의를 연 말씀>\" (있던 기록을 이어 가려면: start --file \"<기록>\")"
+  },
+  "discuss.next.unnamed": {
+   "en": "next: if this discussion is a round of \"{title}\": hearting run discuss round {request}",
+   "ko": "다음: 이 토론이 「{title}」의 한 회차라면: hearting run discuss round {request}"
   },
   "discuss.next.unread": {
    "en": "next: put back the record's first lines (---, discussion:, session:, ---), or open a new one: hearting run discuss start \"<title>\"",
@@ -1549,6 +1569,34 @@
   "discuss.note": {
    "en": "Words in double quotes are the person's own, as said; what follows \"Proposed:\" is the agent's.",
    "ko": "큰따옴표 안은 사용자의 말씀 그대로이고, 「제안:」 뒤는 에이전트가 낸 것입니다."
+  },
+  "discuss.opening.again": {
+   "en": "Let us look at this again with what stands below.",
+   "ko": "앞에서 나온 것과 아래 말씀을 놓고 다시 봅시다."
+  },
+  "discuss.opening.head": {
+   "en": "--- what this topic holds so far (taken from its record) ---",
+   "ko": "--- 이 주제에서 지금까지 나온 것 (토의 기록에서 옮김) ---"
+  },
+  "discuss.opening.record": {
+   "en": "record: {path}",
+   "ko": "기록: {path}"
+  },
+  "discuss.opening.said": {
+   "en": "The person's words ({time}):",
+   "ko": "사용자 말씀 ({time}):"
+  },
+  "discuss.opening.said_first": {
+   "en": "The person's words that opened the topic:",
+   "ko": "이 주제를 연 사용자 말씀:"
+  },
+  "discuss.opening.take_up": {
+   "en": "The person's words above are as said; take them up in your answer.",
+   "ko": "위 사용자 말씀은 원문 그대로입니다. 답에서 이 말씀을 다뤄 주세요."
+  },
+  "discuss.opening.topic": {
+   "en": "topic: {title} (this is round {n})",
+   "ko": "주제: {title} (이번이 {n}차)"
   },
   "discuss.other": {
    "en": "an open record of this project: {path}",
@@ -1594,6 +1642,114 @@
    "en": "the discussion goes on here",
    "ko": "논의를 이 세션에서 이어 갑니다"
   },
+  "discuss.round": {
+   "en": "round {n}",
+   "ko": "{n}차"
+  },
+  "discuss.round.basis": {
+   "en": "grounds",
+   "ko": "근거"
+  },
+  "discuss.round.dissent": {
+   "en": "disputed",
+   "ko": "이견"
+  },
+  "discuss.round.end.cancelled": {
+   "en": "cancelled",
+   "ko": "취소됨"
+  },
+  "discuss.round.end.deadline": {
+   "en": "deadline passed",
+   "ko": "마감이 지남"
+  },
+  "discuss.round.end.rejected": {
+   "en": "declined",
+   "ko": "거절"
+  },
+  "discuss.round.end.revised": {
+   "en": "became another request",
+   "ko": "다른 요청으로 바뀜"
+  },
+  "discuss.round.nothing": {
+   "en": "none",
+   "ko": "없음"
+  },
+  "discuss.round.result": {
+   "en": "conclusion",
+   "ko": "결론"
+  },
+  "discuss.round.said": {
+   "en": "the person's words",
+   "ko": "사용자 말씀"
+  },
+  "discuss.round.session": {
+   "en": "session",
+   "ko": "세션"
+  },
+  "discuss.round.steps": {
+   "en": "what was said",
+   "ko": "오간 말"
+  },
+  "discuss.round.unsettled": {
+   "en": "ended without a conclusion",
+   "ko": "결론 없이 끝남"
+  },
+  "discuss.round.until": {
+   "en": "until {time}",
+   "ko": "마감 {time}"
+  },
+  "discuss.round.waiting": {
+   "en": "not opened yet",
+   "ko": "아직 열지 않음"
+  },
+  "discuss.round.when": {
+   "en": "when",
+   "ko": "때"
+  },
+  "discuss.round.who": {
+   "en": "between",
+   "ko": "참여"
+  },
+  "discuss.round_carried": {
+   "en": "carried along by itself: rounds before {rounds} · disputed {dissent} · open {open} · the person's words {said}",
+   "ko": "저절로 함께 보낸 것: 앞 회차 {rounds} · 이견 {dissent} · 열린 것 {open} · 사용자 말씀 {said}"
+  },
+  "discuss.round_empty": {
+   "en": "the record holds nothing to send yet; say what to ask",
+   "ko": "기록에 함께 보낼 것이 아직 없습니다. 물을 것을 적어 주세요"
+  },
+  "discuss.round_joined": {
+   "en": "{request} is round {n} of this topic",
+   "ko": "{request}를 이 주제의 {n}차로 이었습니다"
+  },
+  "discuss.round_not": {
+   "en": "{request} cannot be a round of this topic ({why})",
+   "ko": "{request}는 이 주제의 회차로 이을 수 없습니다 ({why})"
+  },
+  "discuss.round_opened": {
+   "en": "round {n} opened: {request}",
+   "ko": "{n}차를 열었습니다: {request}"
+  },
+  "discuss.round_running": {
+   "en": "round {n} is still on: {request}",
+   "ko": "{n}차가 아직 돌고 있습니다: {request}"
+  },
+  "discuss.said_nothing": {
+   "en": "no words were given; nothing was written",
+   "ko": "말씀이 비어 있어 아무것도 적지 않았습니다"
+  },
+  "discuss.said_round": {
+   "en": "the words went into round {n} · {state}",
+   "ko": "말씀을 {n}차에 넣었습니다 · {state}"
+  },
+  "discuss.said_unsent": {
+   "en": "the words could not be sent to the other session ({why})",
+   "ko": "상대에게 말씀을 보내지 못했습니다 ({why})"
+  },
+  "discuss.said_waiting": {
+   "en": "the words are kept as said; round {n} carries them when it opens",
+   "ko": "말씀을 그대로 적었습니다. {n}차를 열 때 함께 전합니다"
+  },
   "discuss.started": {
    "en": "discussion record opened",
    "ko": "논의 기록을 열었습니다"
@@ -1601,6 +1757,10 @@
   "discuss.unread": {
    "en": "the record cannot be read ({why}): {path}",
    "ko": "기록을 읽지 못했습니다 ({why}): {path}"
+  },
+  "discuss.unwritten": {
+   "en": "the record could not be written now; the next command or the end of the round writes it: {path}",
+   "ko": "기록 파일에는 지금 쓰지 못했습니다. 다음 명령이나 회차의 끝에서 다시 씁니다: {path}"
   },
   "discuss.worker": {
    "en": "discuss: a worker has no person to discuss with; put it in the report instead",
@@ -3486,6 +3646,10 @@
    "en": "conclusion:",
    "ko": "결론:"
   },
+  "fleet.session_panel.discussion_said": {
+   "en": "the person's words",
+   "ko": "사용자 말씀"
+  },
   "fleet.session_panel.discussion_synthesis": {
    "en": "synthesis",
    "ko": "종합"
@@ -4093,6 +4257,10 @@
   "fleet.session_panel.popup_board_line": {
    "en": "Enter put in · Esc stop · ←→ between letters · up to {cells} cells",
    "ko": "Enter 넣기 · Esc 그만 · ←→ 글자 사이 · {cells}칸까지"
+  },
+  "fleet.session_panel.popup_discussion": {
+   "en": "Enter open or close every ▸",
+   "ko": "Enter ▸ 모두 펼치기 · 접기"
   },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
@@ -4702,6 +4870,10 @@
    "en": "Work",
    "ko": "작업"
   },
+  "fleet.session_panel.talk_both": {
+   "en": "both have it ✓",
+   "ko": "둘 다 받음 ✓"
+  },
   "fleet.session_panel.talk_decided": {
    "en": "decided {n}:",
    "ko": "정해진 것 {n}:"
@@ -4710,17 +4882,81 @@
    "en": "disputed {n}",
    "ko": "이견 {n}"
   },
+  "fleet.session_panel.talk_go_on": {
+   "en": "say more and round {n} follows",
+   "ko": "말씀하시면 {n}차로 이어집니다"
+  },
+  "fleet.session_panel.talk_next": {
+   "en": "next",
+   "ko": "다음"
+  },
+  "fleet.session_panel.talk_on": {
+   "en": "running",
+   "ko": "도는 중"
+  },
   "fleet.session_panel.talk_open": {
    "en": "open {n}:",
    "ko": "열린 것 {n}:"
+  },
+  "fleet.session_panel.talk_put": {
+   "en": "→ put into round {n}",
+   "ko": "→ {n}차에 넣음"
+  },
+  "fleet.session_panel.talk_quote": {
+   "en": "“{text}”",
+   "ko": "「{text}」"
+  },
+  "fleet.session_panel.talk_result": {
+   "en": "round {n} conclusion",
+   "ko": "{n}차 결론"
   },
   "fleet.session_panel.talk_roadmap": {
    "en": "roadmap:",
    "ko": "로드맵:"
   },
+  "fleet.session_panel.talk_round": {
+   "en": "round {n}",
+   "ko": "{n}차"
+  },
+  "fleet.session_panel.talk_running": {
+   "en": "round {n} · running",
+   "ko": "{n}차 · 도는 중"
+  },
+  "fleet.session_panel.talk_said": {
+   "en": "my words",
+   "ko": "내 말씀"
+  },
+  "fleet.session_panel.talk_since": {
+   "en": "since {time}",
+   "ko": "{time}에 시작"
+  },
+  "fleet.session_panel.talk_so_far": {
+   "en": "so far",
+   "ko": "지금까지"
+  },
+  "fleet.session_panel.talk_turn": {
+   "en": "to answer",
+   "ko": "답할 차례"
+  },
+  "fleet.session_panel.talk_unsettled": {
+   "en": "round {n}, no conclusion",
+   "ko": "{n}차 결론 없음"
+  },
   "fleet.session_panel.talk_untitled": {
    "en": "discussion",
    "ko": "논의"
+  },
+  "fleet.session_panel.talk_unwritten": {
+   "en": "its conclusion is not written yet",
+   "ko": "결론이 아직 적히지 않음"
+  },
+  "fleet.session_panel.talk_waits": {
+   "en": "→ goes along when round {n} opens",
+   "ko": "→ {n}차를 열 때 함께 전함"
+  },
+  "fleet.session_panel.talk_whole": {
+   "en": "the whole record as written",
+   "ko": "기록 글 전체"
   },
   "fleet.session_panel.test_none": {
    "en": "Tests ?",

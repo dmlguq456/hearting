@@ -1787,7 +1787,7 @@ PAST_SECONDS = 7 * 86400      # how long a closed request stays one this window 
 def _request_deliveries(peer, record, watched, *more):
     """The pending rows of a request's own messages (its revisions, its answers, the cancel notice and ``more`` refs), by ref."""
     refs = [revision["transfer_ref"] for revision in record["revisions"]]
-    refs += [r.get("transfer_ref") for r in record["reports"]]
+    refs += [r.get("transfer_ref") for r in [*record["reports"], *(record.get("said") or ())]]
     refs.append((record.get("cancel") or {}).get("notice_ref"))
     refs += [ref for ref in more if ref not in refs]
     rows = {}
@@ -1877,6 +1877,14 @@ def _add_discussion_groups(peer_request, views, watched, now):
                 view["group"] = records
             for item in records:
                 watched[str(peer_request._record_path(item["id"]))] = None
+
+
+def _topic_rounds(views, discussions):
+    """What this session's request records tell of a topic's rounds (``discussion_rounds.live``), None where it has none (12-22)."""
+    if not any(view.get("side") == "out" and view["record"].get("topic") for view in views or ()):
+        return None
+    import discussion_rounds
+    return discussion_rounds.live(views, discussions)
 
 
 def _request_views(harness, sid, now, errors=None, *, read_context=None):
@@ -2412,9 +2420,13 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if past := _past_sign(request_views, panel["requests"], panel["discussions"]):
         panel["requests_past"] = past
     # 12-22: this session's discussion with the person, a box among the work tab's direction checks, and the record its press opens.
+    # (a discussion that is a round of it stands in that box alone: `topic` on its request row, and no box of its own in the requests tab)
     from fleet.discussion_record import box as talk_box, with_talk
-    talk, talk_paths = talk_box(harness, read_sid, time.time())
+    talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]))
     watched[:0] = talk_paths        # (first: the host watches the first 64)
+    if talk and talk.get("rounds"):
+        panel["discussions"] = [row for row in panel["discussions"] if row["id"] not in talk["rounds"]]
+        panel["requests"] = [{**row, "topic": True} if row.get("discussion") in talk["rounds"] else row for row in panel["requests"]]
     if talk:
         panel["directions"] = with_talk(panel["directions"], talk)
         panel["directions_open"] += not talk["done"]
@@ -3566,10 +3578,18 @@ def _panel_popup(binding, request):
         # 12-22: the record of this session's discussion with the person, read whole when its box is pressed.
         from fleet import discussion_record
         read_sid = _panel_read_target(harness, sid, binding["native_pid"], binding["native_start"])[0]
-        drawn = discussion_record.popup_rows(harness, read_sid, columns)
+        # (12-22: with rounds, what the request records of this session tell of them now; `open` names what is unfolded)
+        opened, live = request.get("open"), None
+        if discussion_record.pointed(harness, read_sid):
+            import time
+            from fleet.session_panel import discussion_rows
+            from fleet.session_tags import assigned_tag
+            views = _request_views(harness, read_sid, time.time())[0]
+            live = _topic_rounds(views, discussion_rows(views, time.time(), assigned_tag, own=(harness, read_sid)))
+        drawn = discussion_record.popup_rows(harness, read_sid, columns, live, opened if isinstance(opened, str) and len(opened) <= 64 else "")
         if drawn is None:
             return {"ok": False, "reason": "no-discussion"}
-        return _drawn_answer(drawn, colors, no_color, kind=kind, page=False)
+        return _drawn_answer(drawn[0], colors, no_color, kind=kind, page=False, hits=drawn[1])
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
     held = _HELD_VIEW.get((harness, sid)) if request.get("reuse") is True else None
     if held is None:

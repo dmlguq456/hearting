@@ -425,9 +425,10 @@ let roomed={};
 // ended, a three-session discussion its opener ended with a new revision, is an ordinary request again: it stands in REQUESTS, as the
 // tab's count to answer counts it.)
 const discussionsOf=model=>(Array.isArray(model.discussions)?model.discussions:[]).filter(d=>d&&typeof d==='object'&&typeof d.id==='string'&&d.id);
+// (12-22: a discussion that is a round of this session's topic, `topic`, stands in the work tab's box of that topic alone.)
 const withoutDiscussions=(requests,discussions)=>{const boxed=new Set(discussions.map(d=>d.id)),ended=new Set(discussions.filter(d=>d.done===true).map(d=>d.id));
-  return (Array.isArray(requests)?requests:[]).filter(q=>!(q&&typeof q==='object'&&typeof q.discussion==='string'&&boxed.has(q.discussion)
-    &&!(ended.has(q.discussion)&&(q.state==='open'||q.state==='partial'))));};
+  return (Array.isArray(requests)?requests:[]).filter(q=>!(q&&typeof q==='object'&&typeof q.discussion==='string'&&(q.topic===true||boxed.has(q.discussion)
+    &&!(ended.has(q.discussion)&&(q.state==='open'||q.state==='partial')))));};
 // 12-16 (the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고"): the direction checks of this session's framed routes
 // the backend words (`directions`, `direction_rows`), one DISCUSSION box each at the top of the work tab. A route whose box is drawn is left
 // out of the route rows (its `frame → ??` line would say the same thing twice); the route counts follow. A box short of rows does not stand,
@@ -1979,7 +1980,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // 11-16: beside the native area its rows read as a route's (`requestForms`, the one drawing of them).
         // (12-22: it stands chosen and open there: `request:<id>`; a discussion's own row, where no box draws it, opens on its discussion.)
         const own=withoutDiscussions([q],discussionsOf(unfiltered)).length?'request:'+q.id:'discussion:'+q.discussion;
-        const key='popup:MESSAGES:'+own,f=requestForms(q,{text,measure,width:inner,arrow:'zone_request'});
+        const key=q.topic===true?'popup:DISCUSSION':'popup:MESSAGES:'+own,f=requestForms(q,{text,measure,width:inner,arrow:'zone_request'});
         routeRows.push({zone:'request',parts:f.one,two:side,head:f.head,titled:f.titled,
           action:key,kind:q.kind||'request-out',request:true});
       }
@@ -2223,8 +2224,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     }).map(row=>[pad(1),...row]);
     const messageTotal=messages.length;
     // 12-22 (the person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데"): where the requests tab holds nothing to press and something closed in the last
-    // seven days (`requests_past`), the head stands alone with that word, for a press to open the popup that lists it.
-    const pastOnly=!!view.requestsBox&&!messageTotal&&!!model.requests_past&&!(view.discussions||[]).length&&!(Array.isArray(model.requests)&&model.requests.length);
+    // seven days (`requests_past`), the head stands alone with that word, for a press to open the popup that lists it. (A round of a topic is
+    // in the work tab's box: it is nothing to press here.)
+    const pastOnly=!!view.requestsBox&&!messageTotal&&!!model.requests_past&&!(view.discussions||[]).length&&!withoutDiscussions(model.requests,[]).length;
     const messagesHead=n=>{const hidden=messageTotal-Math.min(n,messageTotal);return sectionHead([],side?'MESSAGES':'messages',hidden>0?[text('+'+hidden,'loc_repo')]:pastOnly?[text(model.labels?.requests_past||'Past','loc_repo')]:[]);};
     // The newest messages (in their order, the newest last).
     const messageRows=n=>n>0?messages.slice(-n).flatMap((m,i,shown)=>side?messageRowsOf(m,shown.length-1-i<msgTwo):messageOne?[messageLine(m)]:[messageTop(m),messageBody(m)]):[];
@@ -2438,6 +2440,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const directionRowsOf=(d,room)=>{
       const done=d.done===true,mark=clean(d.mark).trim()||(done?'✓':'⇄'),out=[];
       out.push({kind:'title',parts:[text(mark,done?'lvl_g':'zone_request'),text(' '),...cut([{...text(clean(d.title).trim()||d.id,'loc_repo'),bold:true}],Math.max(0,room-2))]});
+      // 12-22: a topic with rounds between sessions: its rows as the backend worded them, each part `[text, key]` (`discussion_record._round_rows`).
+      if(d.kind==='talk'&&Array.isArray(d.rows)){
+        for(const r of d.rows){
+          const parts=(Array.isArray(r.parts)?r.parts:[]).map(([t,k])=>text(clean(t),k||undefined)),over=size(parts)-room;
+          // (short of cells the spaces a row hangs under the words by go before its own words do: `→ 2차에 넣음 · 둘 다 받음 ✓`)
+          if(over>0&&parts[1])parts[1].text=parts[1].text.replace(/^ +/,s=>s.slice(Math.min(s.length,over)));
+          out.push({kind:r.kind,parts:cut(parts,room)});
+        }
+        return out;
+      }
       // (12-22: a discussion's lines stand while it is open too: `정해진 것 N:` · `이견 N` · `열린 것 N:`, and `로드맵:` once it ended.)
       if(!done&&d.kind!=='talk'){
         const meta=d.meta&&typeof d.meta==='object'?d.meta:{},word=clean(meta.text).trim(),time=clean(meta.elapsed).trim();
@@ -2501,7 +2513,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         // `popup:MESSAGES:discussion:<id>`, 12-16.)
         const direction=d.kind==='direction'||d.kind==='talk',boxAct=direction?directionAction(d):'popup:MESSAGES:discussion:'+d.id;
         const head=[...(i?[]:[text(String(discussions.length),'loc_repo'),text(' ')]),{...text('DISCUSSION','dim'),role:'title'}];
-        const word=direction&&d.done!==true?(directionWaitHere(d)?clean(d.need).trim():''):clean(d.note).trim();
+        const word=direction&&d.kind!=='talk'&&d.done!==true?(directionWaitHere(d)?clean(d.need).trim():''):clean(d.note).trim();
         const note=word?[text(word,d.done===true?'lvl_g':'lvl_y')]:[];
         block.push({...boxTop(head,key,{action:boxAct,note,arrow:true}),groups:['discussion']});
         for(const r of discBoxRows(d))block.push(boxRow({parts:r.parts,action:r.action||boxAct},key));

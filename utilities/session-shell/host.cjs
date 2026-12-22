@@ -937,7 +937,7 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list((m.requests||[]).filter(q=>q?.topic!==true))||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
@@ -1006,7 +1006,9 @@ function tableGuide(kind){
     // (the document read whole has the keys every popup has: its Esc goes back to the list, and Enter does too)
     // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End); 11-29 adds `o` (topic).
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
-    :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
+    :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open')
+    // (12-22: a topic with rounds has folds; a record without any keeps the keys every popup has)
+    :kind==='DISCUSSION'&&(table?.hits||[]).length?label('popup_discussion','Enter open or close every ▸'):'';
   if(kind==='RESULTS')return [label('popup_results_keys','↑↓ move · Enter/x close · a close all')];
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
   // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has.
@@ -1851,6 +1853,7 @@ function moveRow(delta){
 function enterRow(){
   const t=table;if(!t)return;
   if(t.kind==='RESULTS'){resultsCloseSel(t);return;}
+  if(t.kind==='DISCUSSION'){if((t.hits||[]).length)discussionFold(t,t.open==='all'?'':'all');return;}
   if(t.kind==='NOW'){enterNow(t);return;}
   if(listed(t.kind)&&t.listing){if(t.screen==='full'||t.screen==='link')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
   // (A popup opened on a route's page has not followed the unfolded row yet: back at the table it does.)
@@ -1863,6 +1866,12 @@ function enterRow(){
     }
     askTable();
   }
+}
+// 12-22: what is unfolded in the discussion's popup (`1,doc`; Enter: `all`, then none), drawn by the backend with it open or shut.
+function discussionFold(t,open){t.open=open;askTable();}
+function discussionPress(t,key){
+  const shown=t.open==='all'?(t.hits||[]).map(h=>h.action[1]):String(t.open||'').split(',').filter(Boolean);
+  discussionFold(t,(shown.includes(key)?shown.filter(k=>k!==key):[...shown,key]).join(','));
 }
 // A route page's work basis (`e`, or a press on its line) and back: what each worker's kept input held, beside what memory
 // says now. Read only when opened (never kept for the next opening); the page comes back as it stood.
@@ -2451,7 +2460,7 @@ let popupKeys={};
 function refreshPopups(panel){
   const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label]),
     MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id))};
-  keys.DISCUSSION=JSON.stringify((Array.isArray(panel.directions)?panel.directions:[]).filter(d=>d?.kind==='talk').map(d=>[d.path,d.stamp]));
+  keys.DISCUSSION=JSON.stringify((Array.isArray(panel.directions)?panel.directions:[]).filter(d=>d?.kind==='talk').map(d=>[d.path,d.stamp,d.rows]));
   const changed=name=>popupKeys[name]!==undefined&&popupKeys[name]!==keys[name];
   const route=table&&table.kind==='ROUTE'&&changed('ROUTE');
   // A standing NOW list reads again when this session's NOW changed (the read it holds is still the one shown).
@@ -2939,6 +2948,7 @@ function popupMouse(code,x,y,release){
     const [verb,second]=target.action;
     if(table.kind==='ROUTE'&&verb==='route'&&second){if(table.open===second)enterRow();else{table.open=second;table.page=false;table.follow=true;askTable();}}
     else if(verb==='basis'&&second===table.open)enterBasis(table);
+    else if(table.kind==='DISCUSSION'&&verb==='fold'&&second)discussionPress(table,second);
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
     else if(verb==='dismiss-result'&&second)resultsDismiss([second]);
