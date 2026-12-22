@@ -190,7 +190,7 @@ from capability_route_compose import (  # noqa: F401
     _compose_default_children, _compose_default_jobs, _compose_default_owners,
     _compose_graph_order_violation, _compose_inputs, _compose_preparation_key,
     _compose_readiness, _compose_shared_spec_prds, _compose_spec_read_notice,
-    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins,
+    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins, _off_tier_pin_warnings,
     _frame_brief_finder, _frame_pin_rows, _inherited_selection_pins, _inherits_frame_worktree,
     _kept_dependencies, _leg_compose_kwargs, _leg_evidence, _main_session_only_models,
     _parse_selection_pins, _pin_change_probe, _record_access_change,
@@ -590,9 +590,13 @@ def build_continuation_route(
     source_route,*,resume_from_node,requested_boundary,reason,
     artifact_root,lineage_operation="resume",thread_id=None,new_thread_id=None,
     forked_from_id=None,last_turn_id=None,ephemeral=False,
-    partial_group=None,dispatch_evidence=None,
+    partial_group=None,dispatch_evidence=None,correction=None,
 ):
-    """Generate one official route suffix without invoking the generic compiler."""
+    """Generate one official route suffix without invoking the generic compiler.
+
+    `correction` ({"work_request", "parent_cycle_id"}) makes it a later request on work that closed PASS, not
+    the rest of unfinished work: the suffix carries that request and works in a cycle of its own, a child of
+    the closed one, so the earlier report and reviews stay as they were written."""
     source_nodes=source_route.get("nodes") or []
     node_ids=[str(node.get("id")) for node in source_nodes]
     requested_blocker=(
@@ -665,7 +669,7 @@ def build_continuation_route(
             "to_continuation_id":continuation_id,
             "reason":reason,
         }),
-        "operation":"continuation",
+        "operation":"continuation" if correction is None else ROUTE_LINEAGE.CORRECTION,
         "from_route_id":source_route.get("route_id"),
         "from_route_hash":source_route.get("route_hash"),
         "to_continuation_id":continuation_id,
@@ -773,6 +777,8 @@ def build_continuation_route(
     pins=ROUTE_AUTHORITY.selection_pin_rows(source_route)
     if pins:
         route["selection_pins"]={"contract_version":SELECTION_PIN_CONTRACT_VERSION,**pins}
+    if correction is not None:
+        route.update({key:json.loads(json.dumps(value)) for key,value in correction.items() if value})
     route.update(result)
     if route.get("profile_selection_contract_version") in (1, *PROFILE.SHARED_ONE_SHOT_CONTRACTS):
         retained = {node["id"] for node in route_nodes} | {"__owner__"}
@@ -2399,7 +2405,7 @@ def main():
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
-        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings):
+        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings,*_off_tier_pin_warnings(route)):
             print(line,file=sys.stderr)
         _plan_for_card, _plan_source_for_card = a._route_chain_plan
         # Starting this route may create its campaign. Keep this invocation's
@@ -2509,11 +2515,20 @@ def main():
             print_next_line(result)
             return code
         if isinstance(frame_raw,dict) and a.message_file and not ROUTE_PLAN.is_framed_route(frame_raw):
-            # A closed one-shot route its owner finished PASS takes the text as its next owner turn
-            # (work_start.correct_owner_route); any other state keeps the owner input path below.
-            from work_start import correct_owner_route
+            # A closed route its owner finished PASS takes the text as its next owner turn, or a team route as
+            # a new route from its making stage (work_start.correct_owner_route); any other state keeps the
+            # owner input path below.
+            from work_start import correct_owner_route, corrected_as
             try:
                 verified=verify_route(frame_raw)
+                newest=corrected_as(verified,message,a.request_id)
+                if newest["route_id"]!=verified["route_id"]:
+                    # An earlier correction already continued this route: the text belongs to that newer route.
+                    print(f"route_followed={newest['route_id']} from={verified['route_id']}",file=sys.stderr)
+                    given=newest["route_id"]
+                    frame_path=canonical_route_path(newest["artifact_root"],given)
+                    frame_raw=newest
+                    verified=verify_route(newest)
             except (ValueError, KeyError, TypeError, OSError):
                 verified=None   # an unverifiable record keeps the owner input path, which reports it
             taken=(correct_owner_route(verified,frame_path,jobs,message,a.request_id)

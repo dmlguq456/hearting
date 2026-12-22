@@ -299,6 +299,8 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
     def test_malformed_legacy_bindings_remain_uncached_and_same_bytes_recover(self):
         meta, record, seat, row = self.legacy_handoff("legacy-malformed")
         path = tidy._ledger_path(seat)
+        # Each mocked read is as long as its stat says, so the row itself is judged, not a cut one.
+        path.write_bytes(path.read_bytes().rstrip(b"\n") + b" " * 64 + b"\n")
         before = self.snapshot(path)
         malformed = [dict(row, bindings=value) for value in (None, [], {}, "bad", [None])]
         for key in ("jobs", "route", "hash", "node"):
@@ -313,7 +315,8 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
             context = PeerReadContext()
             handover._LINEAGE_GRAPH_CACHE.clear()
             with self.subTest(row=bad), mock.patch.object(tidy, "read_bytes", side_effect=lambda candidate:
-                    (json.dumps(bad) + "\n").encode() if candidate == path else real_read(candidate)):
+                    json.dumps(bad).encode().ljust(len(before[0]) - 1) + b"\n" if candidate == path
+                    else real_read(candidate)):
                 self.assertIsNone(handover.record_recipient(record, "legacy-malformed-A", harness="claude",
                                                             read_context=context))
                 self.assertEqual(handover.effective_parent(meta, self.jobs_path, read_context=context), "")
@@ -1486,10 +1489,14 @@ class BindingScopeDiscoveryTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertEqual(self.candidates(jobs, "manual-C"), [])
         path = tidy._ledger_path(hidden)
         original = path.read_bytes()
-        for failure in ("partial", "corrupt", "unreadable"):
+        # A write that stopped part-way loses only itself; every whole row is still read.
+        path.write_bytes(original + b'{"event":')
+        handover._LINEAGE_GRAPH_CACHE.clear()
+        self.assertEqual(len(self.candidates(jobs, holder)), 13)
+        for failure in ("corrupt", "unreadable"):
             with self.subTest(failure=failure), contextlib.ExitStack() as stack:
-                if failure in {"partial", "corrupt"}:
-                    path.write_bytes(original + (b'{"event":' if failure == "partial" else b'{bad}\n'))
+                if failure == "corrupt":
+                    path.write_bytes(original + b'{bad}\n')
                 else:
                     real_open = os.open
                     def open_file(candidate, *args, **kwargs):

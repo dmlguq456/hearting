@@ -35,8 +35,8 @@ resolve_source_root() {
     if accepted=$(is_harness_source_root "$AGENT_HOME" 2>/dev/null); then printf '%s\n' "$accepted"; return 0; fi
   fi
   record=${CODEX_HOME:-${HOME:-}/.codex}/.harness/activation.json
-  if [ -f "$record" ] && command -v python3 >/dev/null 2>&1; then
-    if activation_candidate=$(python3 - "$record" codex 2>/dev/null <<'PY'
+  if [ -f "$record" ] && command -v "${HEARTING_PYTHON:-python3}" >/dev/null 2>&1; then
+    if activation_candidate=$("${HEARTING_PYTHON:-python3}" - "$record" codex 2>/dev/null <<'PY'
 import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as h: data=json.load(h)
 if data.get("runtime") != sys.argv[2]: raise SystemExit(1)
@@ -233,9 +233,9 @@ doctor() {
     printf 'runtime_cli=unavailable\n'
   fi
 
-  doctor_check generated-projections python3 "$ROOT/tools/generate.py" --check || rc=1
+  doctor_check generated-projections "${HEARTING_PYTHON:-python3}" "$ROOT/tools/generate.py" --check || rc=1
   doctor_check native-subagents "$0" subagent-info --check || rc=1
-  doctor_check hook-bridges python3 -c 'import pathlib, sys; [compile(pathlib.Path(p).read_text(encoding="utf-8"), p, "exec") for p in sys.argv[1:]]' \
+  doctor_check hook-bridges "${HEARTING_PYTHON:-python3}" -c 'import pathlib, sys; [compile(pathlib.Path(p).read_text(encoding="utf-8"), p, "exec") for p in sys.argv[1:]]' \
     "$ROOT/adapters/codex/hooks/sessionstart-lifecycle.py" \
     "$ROOT/adapters/codex/hooks/sessionend-lifecycle.py" \
     "$ROOT/adapters/codex/hooks/stop-lifecycle.py" \
@@ -245,9 +245,9 @@ doctor() {
     "$ROOT/adapters/codex/hooks/posttooluse-design-check.py" \
     "$ROOT/adapters/codex/hooks/posttooluse-read-marker.py" \
     "$ROOT/adapters/codex/hooks/worker-state-compact.py" || rc=1
-  doctor_check token-budget python3 "$ROOT/utilities/token-budget.py" \
+  doctor_check token-budget "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/token-budget.py" \
     --adapter portable --active-context-tokens 1 --context-window 100 --format json || rc=1
-  doctor_check token-budget-experiment python3 "$ROOT/utilities/token-budget-experiment.py" --help || rc=1
+  doctor_check token-budget-experiment "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/token-budget-experiment.py" --help || rc=1
   doctor_check adaptation-boundary doctor_boundary || rc=1
   if [ "$runtime_check" -eq 1 ]; then
     if [ "$require_hook_trust" -eq 1 ]; then
@@ -313,17 +313,17 @@ case "$cmd" in
     # SD-165: `--graph` tokens, including `capability:stage` parts, pass through unmodified.
     # SD-164: so do `--shape framed` with its hints and `--route-plan <record>#<i>`.
     shift
-    AGENT_HOME="$AGENT_ROOT" exec python3 "$ROOT/utilities/capability-route.py" compose "$@"
+    AGENT_HOME="$AGENT_ROOT" exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/capability-route.py" compose "$@"
     ;;
   stages)
     # SD-165: the part catalog a graph is assembled from; same output on every adapter.
     shift
-    AGENT_HOME="$AGENT_ROOT" exec python3 "$ROOT/utilities/capability-route.py" stages "$@"
+    AGENT_HOME="$AGENT_ROOT" exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/capability-route.py" stages "$@"
     ;;
   route)
     if [ "${2:-}" = "--capability" ]; then
       shift
-      AGENT_HOME="$AGENT_ROOT" exec python3 "$ROOT/utilities/capability-route.py" compile "$@"
+      AGENT_HOME="$AGENT_ROOT" exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/capability-route.py" compile "$@"
     fi
     [ "$#" -ge 2 ] || { echo "codex preflight: route requires a capability name" >&2; exit 64; }
     name=$2
@@ -341,7 +341,7 @@ case "$cmd" in
     # reminder text (silent outside a standard+ conductor's code stage).
     set -- --skill "$name"
     [ -z "$intensity" ] || set -- "$@" --intensity "$intensity"
-    sh "$ROOT/hooks/stage-dispatch-reminder.sh" "$@" 2>/dev/null | python3 -c '
+    sh "$ROOT/hooks/stage-dispatch-reminder.sh" "$@" 2>/dev/null | "${HEARTING_PYTHON:-python3}" -c '
 import json, sys
 text = sys.stdin.read().strip()
 if text:
@@ -360,11 +360,11 @@ if text:
     ;;
   worker-route)
     shift
-    exec python3 "$ROOT/utilities/worker-route-guard.py" validate "$@"
+    exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/worker-route-guard.py" validate "$@"
     ;;
   dispatch-node)
     shift
-    exec python3 "$ROOT/utilities/dispatch-node.py" --adapter codex "$@"
+    exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-node.py" --adapter codex "$@"
     ;;
   capability|skill)
     [ "$#" -ge 2 ] || { echo "codex preflight: $cmd requires a capability name" >&2; exit 64; }
@@ -417,12 +417,12 @@ if text:
     # cwd is intentionally not a rollout selection key: exact session id only.
     # Unknown/degraded signals return success and emit no hook directive.
     : "$cwd"
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/token-budget.py" \
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/token-budget.py" \
       --adapter codex --session-id "$sid" --format "$format"
     ;;
   memory)
     cwd=${2:-$PWD}
-    (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/tools/memory/mem.py" inject)
+    (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/tools/memory/mem.py" inject)
     ;;
   candidates)
     [ "$#" -ge 4 ] || { echo "codex preflight: candidates requires prompt, cwd, and session-id" >&2; exit 64; }
@@ -446,7 +446,7 @@ if text:
     cwd=$2
     shift 2
     (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" MEM_RECALL_RUNTIME=codex \
-      python3 "$ROOT/tools/memory/mem.py" recall-gate "$@")
+      "${HEARTING_PYTHON:-python3}" "$ROOT/tools/memory/mem.py" recall-gate "$@")
     ;;
   briefing)
     cwd=${2:-$PWD}
@@ -484,7 +484,7 @@ EOF
     ;;
   interactive-main-recovery)
     shift
-    exec python3 "$ROOT/utilities/interactive-main-recovery.py" "$@"
+    exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/interactive-main-recovery.py" "$@"
     ;;
   managed-entry)
     shift
@@ -629,11 +629,11 @@ EOF
     ;;
   nested-headless)
     shift
-    python3 "$ROOT/utilities/nested-dispatch-eligibility.py" "$@"
+    "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/nested-dispatch-eligibility.py" "$@"
     ;;
   dispatch-readiness)
     shift
-    python3 "$ROOT/utilities/dispatch-readiness.py" "$@"
+    "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-readiness.py" "$@"
     ;;
   dispatch-wait)
     shift
@@ -650,7 +650,7 @@ EOF
     if [ "$#" -gt 0 ] && [ "${1#--}" = "$1" ]; then jobs=$1; shift; fi
     current_jobs=$(mktemp)
     trap 'rm -f "$current_jobs"' EXIT
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-registry.py" liveness --jobs "$jobs" "$@" > "$current_jobs" || exit $?
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-registry.py" liveness --jobs "$jobs" "$@" > "$current_jobs" || exit $?
     AGENT_HOME="$AGENT_ROOT" "$ROOT/adapters/codex/bin/dispatch-liveness.py" "$current_jobs"
     ;;
   harvest)
@@ -659,7 +659,7 @@ EOF
     ;;
   worktree-cleanup)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/worktree-cleanup.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/worktree-cleanup.py" "$@"
     ;;
   dispatch)
     shift
@@ -667,31 +667,31 @@ EOF
     ;;
   dispatch-owner)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-owner.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-owner.py" "$@"
     ;;
   dispatch-chain)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/stage-dispatch-fallback.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/stage-dispatch-fallback.py" "$@"
     ;;
   dispatch-session-chain)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/stage-session-chain.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/stage-session-chain.py" "$@"
     ;;
   dispatch-batch)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-batch.py" "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-batch.py" "$@"
     ;;
   stage-heartbeat)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-progress.py" heartbeat "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-progress.py" heartbeat "$@"
     ;;
   dispatch-current)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-registry.py" current "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-registry.py" current "$@"
     ;;
   dispatch-reconcile)
     shift
-    AGENT_HOME="$AGENT_ROOT" python3 "$ROOT/utilities/dispatch-registry.py" reconcile "$@"
+    AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/dispatch-registry.py" reconcile "$@"
     ;;
   qa-policy)
     [ "$#" -ge 2 ] || { echo "codex preflight: qa-policy requires a QA level" >&2; exit 64; }

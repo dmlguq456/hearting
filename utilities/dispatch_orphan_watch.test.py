@@ -820,14 +820,62 @@ class SettlingSupervisorExitNoticeTest(unittest.TestCase):
         self.assertGreaterEqual(notices[0], SETTLING_NOTICE_SECONDS)
         self.assertLess(notices[0], SETTLING_NOTICE_SECONDS + max(self.sleeps))
 
-    def test_a_real_loss_or_running_process_is_noticed_at_once(self):
+    def test_a_result_whose_processes_still_drain_waits_like_any_settlement(self):
+        """2026-12-20..22: 27 of 30 PASS Claude owners got this warning 3-18 s after their own end
+        because a process of the attempt was still leaving; so did owners that handed over a
+        FAIL or BLOCKED, whose completion notice says it. One that stays is noticed once."""
+        from dispatch_completion_join import SETTLING_NOTICE_SECONDS
+        results = {"pass": {}, "fail": {"failure_class": "fail", "note": "dead-worker-fail"},
+                   "blocked": {"failure_class": "blocked", "note": "dead-worker-blocked"}}
+        for name, extra in results.items():
+            with self.subTest(result=name):
+                self.write("done", **extra)
+                self.assertEqual(self.finish("live", "attempt-descendant-live", settled_after=30), (True, [], 1))
+                finished, notices, removed = self.finish("live", "attempt-descendant-live")
+                self.assertEqual((finished, len(notices), removed), (False, 1, 0))
+                self.assertGreaterEqual(notices[0], SETTLING_NOTICE_SECONDS)
+
+    def test_only_what_is_still_owed_decides_how_the_owner_ended(self):
+        """2026-12-22 13:20 (rt-db5898b9225acbd4): a PASS owner whose reviews had blocked and were
+        answered got "needs attention" at once, eight minutes before its completion."""
+        import dispatch_contract as contract
+        import dispatch_supervision
+        from split_module_fixture import patch_split
+        base = "attempt_schema_version=2,dispatch_depth={},worker_type={},attempt_id={},{}"
+        owner = base.format(1, "owner", "att-life", "workflow_completion=runtime-v1,"
+                            "failure_class=pass,note=completed-supervisor")
+        review = base.format(2, "review", "att-kid", "parent_attempt_id=att-life,note={}")
+
+        def finish(review_note, review_state):
+            self.jobs.write_text("".join(f"2026-12-22T00:00:00Z\tdone\t/r\t/w\tx\t{meta}\n" for meta in (
+                owner, review.format(review_note))), encoding="utf-8")
+            start, notices = self.now[0], []
+
+            def observed(_status, meta, **_kwargs):
+                child = meta["attempt_id"] == "att-kid"
+                live = review_state == "live" if child else self.now[0] - start < 20
+                return SimpleNamespace(process_state="live" if live else "quiescent",
+                                       process_reason="attempt-descendant-live" if live else "drained")
+
+            with patch_split(contract, "observed_attempt_liveness", side_effect=observed), \
+                    mock.patch("dispatch_notice_state.route_obligation_closed", return_value=False), \
+                    mock.patch("dispatch_terminal_commit.owner_completion_pending", return_value=False), \
+                    mock.patch.object(dispatch_supervision, "materialize",
+                                      side_effect=lambda *a, **k: notices.append(self.now[0] - start)), \
+                    mock.patch.object(self.watch, "_remove_supervisor_state"):
+                return self.watch._finish_recovery(self.args, clock=self.clock, sleep=self.sleep), notices
+
+        self.assertEqual(finish("completed-review-blocking", "quiescent"), (True, []))
+        # A child that died without a result and still runs is a real loss: at once, as before.
+        self.assertEqual(finish("dead-runtime", "live"), (False, [0.0]))
+
+    def test_a_real_loss_is_noticed_at_once(self):
         cases = {
             "no-terminal-signal": ("open", {"failure_class": "", "note": ""}, "unverifiable",
                                    "post-exit-receipt-incomplete"),
             "owner-alive-supervisor-gone": ("open", {"failure_class": "", "note": ""}, "live", "process-alive"),
-            "failed-owner": ("done", {"failure_class": "fail", "note": "dead-runtime"}, "unverifiable",
+            "dead-owner": ("done", {"failure_class": "fail", "note": "dead-runtime"}, "unverifiable",
                              "post-exit-receipt-incomplete"),
-            "pass-with-running-process": ("done", {}, "live", "attempt-descendant-live"),
             "pass-other-unknown": ("done", {}, "unverifiable", "process-boot-unverifiable"),
         }
         for name, (status, extra, state, reason) in cases.items():

@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-from .collectors.procscan import read_environ, read_proc_start  # noqa: F401  (re-export)
+from .collectors.procscan import _stat_fields, read_environ, read_proc_start  # noqa: F401  (re-export)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "utilities"))
@@ -114,9 +114,7 @@ def _ancestors(pid, max_depth=16):
     cur = pid
     for _ in range(max_depth):
         try:
-            with open("/proc/%d/stat" % cur) as f:
-                data = f.read()
-            cur = int(data[data.rindex(")") + 1:].split()[1])   # field 4 = ppid
+            cur = int(_stat_fields(cur)[1])
         except (OSError, ValueError, IndexError):
             break
         if cur <= 1 or cur in out:

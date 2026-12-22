@@ -1813,7 +1813,7 @@ class ObligationStoreTest(unittest.TestCase):
                             path.write_text(json.dumps(raw))
                         # A real unavailable global graph is irrelevant to a historical exact receipt.
                         ledger = session_tidy.state_root() / "sessions" / (suffix + ".jsonl")
-                        ledger.parent.mkdir(parents=True, exist_ok=True); ledger.write_text("{")
+                        ledger.parent.mkdir(parents=True, exist_ok=True); ledger.write_text("{bad}\n")
                         with mock.patch.object(pending, "ack_received", side_effect=OSError("ACK write unavailable")):
                             self.assertEqual(peer.receive_peer_message(wire, recipient), 0)
                         received = peer._read_pending(ref)
@@ -4340,7 +4340,7 @@ class CanonicalNoticeJoinTest(unittest.TestCase):
                     seal = peer._transfer_path(ref).read_bytes()
                     self.edge("claude", sid, sid + "-next")
                     bad = session_tidy.state_root() / "sessions" / (sid + "-unknown.jsonl")
-                    bad.parent.mkdir(parents=True, exist_ok=True); bad.write_text("{")
+                    bad.parent.mkdir(parents=True, exist_ok=True); bad.write_text("{bad}\n")
                     for record in records:
                         path = pending.record_path(self.root, sid, record["delivery_id"])
                         raw = json.loads(path.read_text()); raw.update(claim_owner="new-owner", claim_deadline_ns=1)

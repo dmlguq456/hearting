@@ -116,7 +116,7 @@ for(const c of golden.cases){
   return {rows:at.map(i=>rows[i]),hits:hs.filter(h=>keep[h[0]]).map(h=>[at.indexOf(h[0]),...h.slice(1)])};};
  const unzone=(rows,hs)=>{const keep=rows.map(r=>!zoneRule(r)),at=keep.map((k,i)=>k?i:-1).filter(i=>i>=0);
   return {rows:at.map(i=>rows[i]),hits:hs.filter(h=>keep[h[0]]).map(h=>[at.indexOf(h[0]),...h.slice(1)])};};
- const mine=(rows,hs)=>{const own=new Set(hs.filter(h=>h[3]==='popup:MESSAGES'||h[3]==='tab:requests').map(h=>h[0]));
+ const mine=(rows,hs)=>{const own=new Set(hs.filter(h=>h[3].startsWith('popup:MESSAGES')||h[3]==='tab:requests').map(h=>h[0]));
   const keep=rows.map((r,i)=>i>0&&i<rows.length-1&&!own.has(i)&&!txt(r.map(([t])=>({text:t}))).includes('├'));
   const at=keep.map((k,i)=>k?i:-1).filter(i=>i>=0);
   return {rows:at.map(i=>rows[i]),hits:hs.filter(h=>keep[h[0]]).map(h=>[at.indexOf(h[0]),...h.slice(1)])};};
@@ -172,13 +172,13 @@ for(const [side,width,height] of [[true,40,60],[true,54,46],[false,120,20]]){
   const rule=s=>/^│ │ ─ (?:direct|dispatch|request) ─+(?: \+\d+ ─)? │ │$/.test(s),requestAt=rows.findIndex(s=>/^│ │ ─ request ─+(?: \+\d+ ─)? │ │$/.test(s));
   if(rule(rows[i])){assert.deepEqual(a,/\+\d+ ─ │ │$/.test(rows[i])?['tab:requests']:[],i+label);continue;}
   assert.equal(a.length,1,i+label);
-  if(requestAt>=0&&i>requestAt)assert.equal(a[0],'popup:MESSAGES',i+label);
+  if(requestAt>=0&&i>requestAt)assert.match(a[0],/^popup:MESSAGES:request:rq-/,i+label);   // (12-22: on that request)
   else assert(['popup:ROUTE:rt-1111111111111111','popup:ROUTE:rt-2222222222222222'].includes(a[0]),i+' '+a[0]+label);
  }
  // Each route's rows, from its first to its last (the workers' box with it), open that route.
  const first=id=>v.hits.find(h=>h.action==='popup:ROUTE:'+id).row,last=id=>v.hits.filter(h=>h.action==='popup:ROUTE:'+id).at(-1).row;
  assert(first('rt-1111111111111111')===b.a+(side?1:2)&&last('rt-1111111111111111')<first('rt-2222222222222222'),label);   // (12-02: beside the native area the first route's row is right under the zone box's top line, no rule between)
- assert.equal(v.hits.filter(h=>/^(popup:MESSAGES|tab:requests)$/.test(h.action)&&h.row>b.a&&h.row<b.b).length>=2,!side,label);   // (12-02: the requests are below the native area's only)
+ assert.equal(v.hits.filter(h=>/^(popup:MESSAGES|tab:requests$)/.test(h.action)&&h.row>b.a&&h.row<b.b).length>=2,!side,label);   // (12-02: the requests are below the native area's only)
  assert(rows.slice(b.a+1,b.b).filter(s=>/^│ │ [→←✓✕] \[/.test(s)).length===(side?0:2),label);   // 12-02: no request beside the native area (the requests tab's), two below it
  // Nothing opens in place any more.
  assert(!v.hits.some(h=>/^(route|request|message|read)[:-]|^route$/.test(h.action)),JSON.stringify(v.hits));
@@ -247,7 +247,7 @@ for(const [side,width,height] of [[true,40,60],[true,32,46],[false,120,20]]){
  const rules=rows.slice(b.a+1,b.b).filter(s=>/^│ │ ─ request ─+(?: \+1 ─)? │ │$/.test(s)).length;
  assert.equal(rules,side?0:1,label);
  assert(!rows.slice(b.a+1,b.b).some(s=>/^│ │ ─ request ─+ \+\d+ ─ │ │$/.test(s)),label);
- if(side)assert(!rows.some(s=>/─ request ─|^│ MESSAGES|\+\d+ ─/.test(s))&&!v.hits.some(h=>h.action==='popup:MESSAGES'||h.action==='tab:requests'&&h.row>=b.a&&h.row<=b.b),label);
+ if(side)assert(!rows.some(s=>/─ request ─|^│ MESSAGES|\+\d+ ─/.test(s))&&!v.hits.some(h=>h.action.startsWith('popup:MESSAGES')||h.action==='tab:requests'&&h.row>=b.a&&h.row<=b.b),label);
  // The request rows stand in the box, once each (`← [e7] 검토 요청…`, `→ [52] frames…`): below the native area the two, beside it none.
  const inBox=rows.slice(b.a+1,b.b).filter(requestRow),outside=[...rows.slice(0,b.a),...rows.slice(b.b+1)].filter(requestRow);
  assert(inBox.length===(side?0:2)&&outside.length===0,label);
@@ -263,11 +263,12 @@ for(const [width,height] of [[40,60],[32,46]]){
  assert.equal(rows.filter(requestRow).length,2,label);
  checkMessages(rows,m,true,label);
 }
-const body=pv.messagesBody({model:scene,columns:72}).map(txt);
+const opened=o=>pv.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const body=opened({model:scene,columns:72}).map(txt);
 const first=body.findIndex(s=>s.includes('검토 요청: 팝업 바탕')),msg=body.findIndex(s=>s.includes('[e1]'));
-assert(first===0&&body.some(s=>s.includes('본문 첫 줄'))&&msg>first,body.join('\n'));
+assert(first===1&&/^답할 것 1 ─|^To answer 1 ─/.test(body[0])&&body.some(s=>s.includes('본문 첫 줄'))&&msg>first,body.join('\n'));
 // 11-27: the popup's head of the received request leads with the received arrow, its title on the same row.
-assert(/^← \[e7\] /.test(body[first])&&body[first].includes('검토 요청: 팝업 바탕'),body.join('\n'));
+assert(/^  ← \[e7\] /.test(body[first])&&body[first].includes('검토 요청: 팝업 바탕'),body.join('\n'));
 """)
 
     def test_every_height_and_width_keeps_its_rows_inside_the_panel(self):
@@ -296,7 +297,7 @@ for(const side of [true,false])for(let height=8;height<=60;height+=side?1:4)for(
   // Inside the box every row is the box's own (its side lines), and a press there opens a popup of its routes or requests.
   // 12-02 (the work tab's boxes): beside the native area a press in the box is a route's (the work tab has no request: no MESSAGES, no `tab:requests` press in the middle).
   for(let i=b.a+1;i<b.b;i++){assert(/^│ (│ .* │|├─+┤) │$/.test(rows[i]),i+'\n'+label);
-   for(const h of v.hits.filter(h=>h.row===i))assert((side?/^popup:ROUTE:rt-/:/^(popup:(ROUTE:rt-|MESSAGES$)|tab:requests$)/).test(h.action),h.action+'\n'+label);}
+   for(const h of v.hits.filter(h=>h.row===i))assert((side?/^popup:ROUTE:rt-/:/^(popup:(ROUTE:rt-|MESSAGES:request:rq-)|tab:requests$)/).test(h.action),h.action+'\n'+label);}
   const shown=new Set(v.hits.filter(h=>h.row>b.a&&h.row<b.b).map(h=>h.action).filter(a=>a.startsWith('popup:ROUTE:'))).size;
   const hidden=(rows.slice(b.a,b.b+1).join('').match(/[↑↓] (\d+) more(?= ─| ·)/g)||[]).reduce((n,m)=>n+Number(m.match(/\d+/)[0]),0);
   // 12-01 (the tabs): beside the native area the request zone keeps one request; the others are counted by a `+N` on the zone's rule (or on the border where the rule is gone).
@@ -336,7 +337,8 @@ const table=[[{text:'STATE',dim:true},{text:'  ROUTE  ',foreground:-1},{text:'AG
  [{text:'✕',foreground:217,bold:true},{text:' 휠 입력 시험 '},{text:'54m',foreground:242},{text:' code ',dim:true,bold:true}],
  [{text:'⠋',foreground:230},{text:' 팝업 바탕 ',foreground:253},{text:'claude',foreground:116},{text:'cc',foreground:209},{text:' 대기',foreground:150,dim:true}]];
 const question=[[{text:'◑ ',role:'accent'},{text:'route 상자를 이대로 둘까요?'}],[{text:'  '},{text:'▸',foreground:116,bold:true},{text:' 1 네',foreground:253,bold:true}],[{text:'    2 아니오',dim:true}],[{text:'↑↓ · Enter 보내기 · Esc 닫기',dim:true}]];
-const messages=pv.messagesBody({model:{styles,requests:[{id:'rq-a',glyph:'←',who:'[e7]',title:'검토 요청',status:'열림',details:[['전달','전달됨','dim']],body:['본문']}],
+const opened=o=>pv.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const messages=opened({model:{styles,requests:[{id:'rq-a',glyph:'←',who:'[e7]',title:'검토 요청',status:'열림',details:[['전달','전달됨','dim']],body:['본문']}],
  messages:[{way:'←',who:'[e1]',harness:'claude',when:'08:10',text:'CI 통과'}]},columns:60});
 const gray=f=>Number.isInteger(f)&&f>=232&&f<=255;
 for(const [name,body,kind] of [['question',question,'text'],['table',table,'table'],['messages',messages,'text']])

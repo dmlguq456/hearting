@@ -117,6 +117,7 @@ shared-utility-deferred	gpu_execution_sandbox.py
 shared-utility-deferred	prd_readability.py
 shared-utility-deferred	prior-art.py
 shared-utility-deferred	process_row.py
+shared-utility-deferred	prompt_recall_query.py
 shared-utility-deferred	questions.py
 shared-utility-deferred	recovery_evidence.py
 shared-utility-deferred	recovery_history.py
@@ -155,6 +156,7 @@ shared-utility-deferred	unit_continue.py
 shared-utility-deferred	review_dialogue.py
 shared-utility-deferred	frame_critique.py
 shared-utility-deferred	unit_ephemeral.py
+shared-utility-deferred	select-python.sh
 shared-utility-deferred	start_receipt.py
 shared-utility-deferred	recipient_lifetime.py
 shared-utility-deferred	verification_runtime.py

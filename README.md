@@ -132,18 +132,18 @@ the machine and every worker Hearting dispatched from them: whether each one is
 running, stuck, or waiting for you.
 
 <p align="center">
-  <img src="docs/fleet/overview.png" alt="Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] runs the Test run for [4f] with 31 of 40 suites passing, and [9c] waits for an answer; below, the two open routes with their stage lines, staged 2/4 execute and staged 2/4 eval-asr." width="100%">
+  <img src="docs/fleet/overview.png" alt="Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] owes [4f] the rest of a half-answered request, [d1] supervises [e8] right under it, and [9c] waits for an answer; below, the two open routes with their stage lines, staged 2/4 execute and staged 2/4 eval-asr." width="100%">
 </p>
 <p align="center"><sub>Fleet's OVERVIEW at the same moment: every session on the machine, by project.</sub></p>
 
 | Screen | What it tells you |
 |---|---|
-| **OVERVIEW** | Every session, grouped by project, with each project's open requests, questions waiting for you, and latest result. Each session shows runtime, model, context left, what it is doing now, and its age; expand it for your last input and the messages it received. |
+| **OVERVIEW** | Every session, grouped by project, with each project's open requests, questions waiting for you, and latest result. Each session shows runtime, model, context left, what it is doing now, and its age. A supervised session stands under its supervisor, and `LINK` names the most pressing open relation: `→` a request it waits on, `←` one it owes, `⚑` a session it watches, with `+N` for the rest (a narrow window leaves `LINK` out first). Expand a session for your last input and the messages it received. |
 | **ROUTES** | Each request: who does it now and where it stands (`code(quick)` when its owner does it alone, or `code(standard) · staged 3/7: execute` for one worker per stage), with the workers running under it. |
 | **QUESTIONS** | Every agent waiting for your answer or approval, since when, and how to answer. Answer from Fleet when the runtime offers a reply path; otherwise Fleet points you to the session. |
 | **RESOURCES** | CPU, memory, and per-GPU use on this machine and any configured hosts, with the session that owns each GPU process. |
 | **PEERS** | The sessions linked by messages, requests, supervision, or a handover, and the newest link of each kind. |
-| **Others** | HISTORY, MEMORY, MODELS · SYSTEM. Select a project for its status, open work, routes, and results. |
+| **Others** | HISTORY; MODELS · MEMORY · SYSTEM on the last row of the left column. RESOURCES opens from its block above that row, and **Tab** walks through every screen. Select a project for its status, open work, routes, and results. |
 
 <table>
   <tr>
@@ -279,6 +279,7 @@ this on small demo files with measured times.
 ```bash
 hearting runtime status --runtime all   # active release, freshness, and whether a session must restart
 hearting update                         # stage and verify a release, switch, roll back on failure
+hearting connect                        # which agent CLIs get work: installed, signed in, connected
 hearting config status                  # every user-owned config file and its state
 hearting session shell status           # whether new terminals open with the panel
 hearting session recovery list           # saved Herdr layouts other hosts published (restore: see core/references/herdr-host-recovery.md)

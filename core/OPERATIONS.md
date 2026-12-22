@@ -357,7 +357,9 @@ prose is not read), a Claude subagent transcript that grows while the worker wai
 tool command that started after the last event and still runs, for at most as long as one
 command may (the 50-minute headless command ceiling); a command that outlives it is quiet
 and the advisory names its program; the same advisory may identify an exact terminal result whose
-existing route settlement or completion marker remains pending. Normal long
+existing route settlement or completion marker remains pending, once nobody live is left to take
+it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
+within the same two windows. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
@@ -1512,7 +1514,10 @@ retained completion controllers.
 Confirmed session handover follows the unique tidy lineage, while the signed notice stays
 under the registered parent's storage key. Incomplete lineage observation leaves
 current authority unresolved and is retried without changing the ledger; exact
-historical receipts still settle their original delivery. Fleet joins the current
+historical receipts still settle their original delivery. A seat-ledger record that a
+stopped machine left torn (zero bytes, or cut off part-way) is dropped alone and the
+records around it are read; any other damage leaves the lineage unresolved.
+Fleet joins the current
 recipient's harness and session together, and incomplete pending observations
 leave its absence count unknown. A run notice that names only the
 session that launched the run follows that session's seat the same way: the
@@ -1808,8 +1813,15 @@ parent cycle) that its owner closed PASS takes a later request the same way: `co
 (`turn`, `continues_attempt_id`; a turn that is not admitted puts the closure back); the earlier turn, its report
 and records stay as they are and read as settled, the text is kept once (`already-asked` when it already ran), and
 another caller is refused. A stopped route takes no later request; a BLOCKED or FAIL route keeps its answer through
-the owner input path above. A route with review nodes keeps its review records and takes the new request as a new
-route. A shared Codex owner home drops session files no owner holds an hour after their last write.
+the owner input path above. A shared Codex owner home drops session files no owner holds an hour after their last
+write.
+
+A `team` route with an `execute` stage that closed PASS takes the same command. The closed route stays as it is; the
+request runs as one new route from `execute` with a fresh owner, in its own cycle under the closed one: the plan and
+its review are reused, the correction reaches the owner and every stage, and implementation review, test and report
+run again. The receipt names the new route (`continues_route_id` is the closed one). The same text is one route, and a
+later text sent to either route goes to the newest one. A leg of an approved plan, a `solo` route with a review and a
+team route without `execute` keep their records and take the new request as a new route.
 
 When a unit or owner resumes, Hearting compares preferences against the latest preserved delivery of each
 record in that session. A resumed input can show that nothing changed only if its dispatch facts reach the
@@ -3407,6 +3419,11 @@ compares that original lifetime before sending input. A proven-dead or reused
 agent PID completes the obligation as `target-already-gone`, without input,
 pane closure or handover to a later process in the same pane. Unreadable birth
 evidence remains unknown; a later observation cannot supply a missing original.
+The booked requester receives one result line for this end as for a normal exit.
+While a retire waits, the duty records the reason, rewritten only when it changes,
+and closing as already gone keeps it. A wait on a handoff card that the retiring
+session's later input or card has passed cannot clear by itself: the requester is
+told once for that card, and the retire stays booked for a new accepted handoff.
 Resumed retirement determines self-target from its recorded requester's session
 and pane identity. A cancelled request is terminal history:
 a new explicit request for the same lifetime accepts a fresh duty while retaining
@@ -3692,7 +3709,7 @@ pending row; nothing is guessed.
 |---|---|---|---|
 | Claude | The prompt stores/reuses a ref bound to sender, recipient session and body digest. With a session-shell attachment the host takes it (`status` → `inject`) only while its own screen shows an idle, empty, unfocused input; otherwise the existing hook context carries it, mid-turn included. | The exact receiving callback acknowledges the bound ref. Context output alone is not receipt. | An already armed exact owner/watch `asyncRewake` hook wakes on exit 2. Draft, question, approval, busy or unknown stays pending for the shell host's next idle input or the next native callback. |
 | Codex | The exact thread queue accepts one sealed ref and returns its `client_message_id`; an active turn takes it as a steer. An interrupted thread restarts only from its shell host's idle, empty, unfocused input. | The exact message in the bound thread history confirms consumption. | Uses the existing queue and hook path; no transcript inference. Without a shell attachment an interrupted thread stays queued. |
-| OpenCode | With a session-shell attachment the host takes it as for Claude. The plugin's idle callback may also take its own pending row through the current client; the existing `rpc_claim` lets exactly one side send. | Only an error-free completed assistant message whose `parentID` is that ID in the same SID marks it received. | `promptAsync` continues the plugin-persisted message by ID. Busy, question, permission, child, ambiguous history or SID change cannot consume it. |
+| OpenCode | With a session-shell attachment the host takes it as for Claude. The plugin's idle callback may also take its own pending row through the current client; the existing `rpc_claim` lets exactly one side send. | Only an error-free completed assistant message whose `parentID` is that ID in the same SID marks it received. A row the host typed is received by that prompt's own callback; if the plugin was not running then, by the one message with the typed text after its hand-over, once the plugin is back. | `promptAsync` continues the plugin-persisted message by ID. Busy, question, permission, child, ambiguous history or SID change cannot consume it. |
 
 A Claude or OpenCode window outside the session shell receives no typed input
 from Hearting: its pending row is read at that session's next native callback
@@ -4002,8 +4019,12 @@ number and transfer ref are fixed in it before the message is sealed, and when a
 stops after the seal, the next list, `show`, `report` or runner pass completes the record
 from that seal; a message with no seal stays listed as not confirmed on both sides.
 
-When the person asks two existing sessions to discuss a point, the requesting model
-opens `request <address> --discussion`. The receiver can `report <rq-id> --rev 1`
+The requesting model opens a discussion, `request <address> --discussion`, when the
+person asks two existing sessions to discuss a point, and on its own when a design or
+direction question is still open, the other session shares the context, and what is needed
+is a conclusion with the remaining disagreement rather than one side's verdict. Checking
+work already made against its source material or criteria is a plain `request`.
+The receiver can `report <rq-id> --rev 1`
 with a final answer, or use `--partial` once. After the partial answer has an exact
 receipt, `show` gives the requester its one `request <rq-id>` follow-up. The receiver
 can then give the final answer after receiving it. The final body includes a conclusion,
@@ -4167,7 +4188,7 @@ actually recover a detached-watch receipt on its next turn, with no wake carrier
 receipts at `spec/stage-dispatch/_internal/research/peer-session-probe/P-<n>.md`; no
 adapter claims a working Codex-steward or OpenCode realization until its receipt exists.
 
-The typed handoff producer seals its exact `session_tidy.py handoff accept <ref>`
+The typed handoff producer seals its exact `hearting run session_tidy handoff accept <ref>`
 command in the transmitted body, including a long card's bounded envelope and
 complete-source path. Receiver guidance is advisory. The receiver reads the
 complete source and referenced documents before using that supplied command;

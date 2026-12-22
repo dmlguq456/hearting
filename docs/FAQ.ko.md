@@ -99,7 +99,9 @@ campaign의 하루 일지(`journals/YYYY-MM-DD.md`)에 모입니다.
 
 Python 3.11 이상과 그 인터프리터용 PyYAML(`python3 -m pip install --user pyyaml`
 또는 `python3-yaml` 같은 OS 패키지)이 필요합니다. `python3`가 3.11보다 낮으면
-설치기가 분명한 메시지와 함께 멈춥니다. PyYAML은 설치하지 않으며, 빠져 있으면
+설치기가 분명한 메시지와 함께 멈춥니다. 설치한 뒤에는 PATH의 첫 `python3`가 더 낮아도
+`hearting`과 훅이 다른 자리의 3.11 이상을 찾아 쓰고, 없으면 그 까닭을 한 줄로 알려
+줍니다. PyYAML은 설치하지 않으며, 빠져 있으면
 `hearting runtime doctor`가 알려 줍니다. PyYAML이 없으면 계획 단계로 시작하는 일은
 계획 전에 멈추고, 한 번에 끝나는 direct 수정은 그대로 돕니다.
 

@@ -5,7 +5,8 @@ Every unit's worker text carries the route field's fundamentals from `roles/fiel
 a unit whose `## 참고` keys sections by field (`### 참고 — <field>`) keeps the common reference and
 that field's sections only. An unknown field (None) renders the body as written, as before; `other`
 carries no fundamentals. The three harnesses share the one render, in a stage's bootstrap and in a
-unit route's first instruction.
+unit route's first instruction. An owner that makes the route's work itself has no unit text: its first
+instruction carries the same fundamentals after four lines on keeping what exists.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -360,6 +361,109 @@ def _adapter(harness):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+KEEP_EXISTING = """\
+- Keep what works. Behavior, screens and output that work today stay as they are unless the task says to change them.
+- Before building something new, find what already does it and extend that.
+- When the task needs an existing behavior or look removed or changed, name each one in your report under \
+`Removed or changed`; nothing disappears silently.
+- A choice the person has not made keeps its current value; a new option goes behind a switch, never in as the default.
+"""
+
+
+class MakerOwnerTextTest(unittest.TestCase):
+    """The owner that makes a route's work itself gets the keep-what-exists lines and its field's fundamentals."""
+
+    ONE_SHOT = {"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner", "dispatch_depth": 1,
+                "terminal": True, "depends_on": [], "outputs": []}
+    REVIEW = {"id": "impl-review", "kind": "review-worker", "unit": "qa/code-review", "dispatch_depth": 2,
+              "depends_on": ["one-shot"], "outputs": ["review.md"]}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def route(self, *nodes, **extra):
+        return {"route_id": "rt-maker", "route_hash": "sha256:" + "a" * 64, "capability": "autopilot-code",
+                "capability_mode": "dev", "cwd": str(self.tmp), "artifact_root": str(self.tmp / "reports"),
+                "effective_intensity": "quick", "human_gates": [], "human_gate_bindings": [],
+                "nodes": list(nodes or (self.ONE_SHOT,)), **extra}
+
+    def owner(self, route, *, bound=True):
+        path = self.tmp / "route.json"
+        path.write_text(json.dumps(route), encoding="utf-8")
+        return argparse.Namespace(worker_type="owner", route_node=None, route_file=None if bound else str(path),
+                                  owner_route_binding=argparse.Namespace(route_file=str(path)) if bound else None)
+
+    def text(self, route, **kw):
+        return W.owner_route_steps_prompt(self.owner(route, **kw), {})
+
+    @staticmethod
+    def fundamentals(field):
+        return (f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):\n"
+                + "".join(f"- {line}\n" for line in W.field_fundamentals(ROOT, field)))
+
+    def test_a_solo_owner_gets_the_four_lines_and_its_fields_fundamentals(self):
+        for field in ("plan", "design", "code", "lab", "research", "docs", "admin"):
+            for bound in (True, False):
+                with self.subTest(field=field, bound=bound):
+                    text = self.text(self.route(field=field), bound=bound)
+                    self.assertTrue(text.endswith(KEEP_EXISTING + self.fundamentals(field) + "\n"), text)
+                    self.assertEqual(text.count("Keep what works."), 1)
+        code = self.text(self.route(field="code"))
+        for line in ("A change that makes things better is approved.", "Change in small pieces.",
+                     "Tests come with the change.", "A review after an incident does not blame."):
+            self.assertIn(f"\n- {line}\n", code)
+
+    def test_no_field_leaves_the_four_lines_alone(self):
+        for extra in ({"field": None}, {"field": "other"}, {"field": "Bad Value"}, {"field": "no-such-page"},
+                      {"capability": "no-such-kind"}):
+            with self.subTest(extra):
+                text = self.text(self.route(**extra))
+                self.assertTrue(text.endswith(KEEP_EXISTING + "\n"), text)
+                self.assertNotIn("Fundamentals of this route's field", text)
+        # sealed before fields existed: the recipe's default field, as a unit reads it
+        self.assertIn(self.fundamentals("code"), self.text(self.route()))
+
+    def test_every_solo_owner_gets_them_whatever_else_its_steps_say(self):
+        with_transaction = dict(self.ONE_SHOT, write_scope=["source-scoped", "spec/**"])
+        for name, route in (("nothing else to say", self.route(field="design", capability="autopilot-design")),
+                            ("a spec transaction", self.route(with_transaction, field="design")),
+                            ("a review it starts", self.route(self.ONE_SHOT, self.REVIEW, field="design")),
+                            ("both", self.route(with_transaction, self.REVIEW, field="design"))):
+            with self.subTest(name):
+                text = self.text(route)
+                self.assertEqual(text.count(KEEP_EXISTING + self.fundamentals("design")), 1, text)
+                self.assertEqual("spec-transaction.py run" in text, name in ("a spec transaction", "both"), text)
+                self.assertEqual("stage-dispatch-fallback.py" in text, name in ("a review it starts", "both"), text)
+
+    def test_the_owner_of_a_team_route_and_a_stage_worker_get_neither(self):
+        stage = {"id": "execute", "kind": "pipeline-stage", "unit": "dev/refactor", "dispatch_depth": 2,
+                 "depends_on": [], "outputs": ["dev_logs/**"]}
+        team = self.text(self.route(stage, field="code"))
+        self.assertIn("Route steps (sealed route", team)
+        for text in (team, W.owner_route_steps_prompt(
+                argparse.Namespace(**{**vars(self.owner(self.route(field="code"))), "worker_type": "stage"}), {})):
+            self.assertNotIn("Keep what works.", text)
+            self.assertNotIn("Fundamentals of this route's field", text)
+
+    def test_the_added_text_stays_short(self):
+        for field in ("plan", "design", "code", "lab", "research", "docs", "admin", None):
+            with self.subTest(field):
+                text = W.maker_owner_prompt(self.route(field=field))
+                self.assertLessEqual(len(text.strip().splitlines()), 14, text)
+                self.assertLess(len(text.encode("utf-8")), 2600, text)
+
+    def test_the_first_instruction_is_one_text_across_the_harnesses(self):
+        adapters = {harness: _adapter(harness)._ADAPTER for harness in ("claude", "codex", "opencode")}
+        for field in ("code", "design", None):
+            args = self.owner(self.route(field=field))
+            texts = {harness: h.assignment_prompt(args, "Fix it.", {}) for harness, h in adapters.items()}
+            self.assertEqual(len(set(texts.values())), 1, field)
+            self.assertTrue(texts["claude"].startswith("Assignment:\nFix it."))
+            self.assertEqual(texts["claude"].count(KEEP_EXISTING + (self.fundamentals(field) if field else "")), 1)
 
 
 class ThreeHarnessRenderTest(unittest.TestCase):

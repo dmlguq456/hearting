@@ -1201,6 +1201,26 @@ def _doer_activity(job, tool, live, now=None):
     return out
 
 
+_NOW_ROLE = {"owner": "owner", "review": "reviewer", "frame": "frame", "support": "unit"}
+
+
+def _now_target(rid, title, job, node=None, step=None, unit_route=False):
+    """The attempt a route row names, as ``지금 보기`` opens it, or None when the row names none."""
+    from .now_view import Target
+    node = node or {}
+    attempt = _text(_get(job, "attempt_id")) or _text(node.get("attempt_id"))
+    harness = _text(_get(job, "harness")) or _text(node.get("harness"))
+    if attempt is None or harness not in ("claude", "codex", "opencode"):
+        return None
+    role = _NOW_ROLE.get(_text(_get(job, "worker_type")), "worker")
+    model = _model_pair(_get(job, "resolved_model", "model") or node.get("model"), harness)
+    elapsed = _get(job, "elapsed_min")
+    return Target(rid, attempt, "unit" if unit_route and role == "worker" else role, harness,
+                  model[0] if model else "", _effort(_get(job, "effort") or node.get("effort")) or "",
+                  _text(_get(job, "route_node")) or _text(node.get("id")) or "", step or "", title or "",
+                  _dur(elapsed if elapsed is not None else node.get("elapsed_min")) or "")
+
+
 def _route_records(snapshot, session_rows, session_index, resolver, now):
     collected = _collect_routes(snapshot)
     resources = _records(_get(snapshot, "resources", default=()))
@@ -1465,6 +1485,16 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
                 route["owner_note_target"] = target
         if worker_context_index is not None:
             route["worker_context_index"] = worker_context_index
+        # Each attempt a row of this route names, once: the running owner, the shown worker, the others.
+        place = {node.get("id"): f"{index}/{total}" for index, node in enumerate(view_nodes, 1)} if total > 1 else {}
+        shown_job = selected_worker if selected_worker is not None else (worker_node or {}).get("job")
+        shown_target = (_now_target(rid, title, shown_job, worker_node, place.get(worker_stage), short == "unit")
+                        if worker and worker[0] != "resource" else None)
+        found = [_now_target(rid, title, runner) if owner_open else None, shown_target,
+                 *(_now_target(rid, title, job, None, place.get(_text(_get(job, "route_node")))) for job in context_jobs)]
+        route["now_views"] = tuple({item.attempt: item for item in reversed(found) if item is not None}.values())[::-1]
+        if shown_target is not None:
+            route["worker_attempt"] = shown_target.attempt
         doer_job = (selected_worker if worker_context_index is not None
                     else context_jobs[0] if len(context_jobs) == 1 else None)
         doer = _route_doer(doer_job, owner, dead, now)
@@ -2326,6 +2356,7 @@ def _peer_session_views(session_rows, session_index, now, snapshot):
             other = record.get("recipient" if request.get("side") == "out" else "requester") or {}
             request["harness"] = other.get("harness") if other.get("harness") in HARNESSES else ""
             request["opened"] = when_text(_num(record.get("created")), now)
+            request["since"] = _num(record.get("updated")) or 0       # what ``age`` counts from
             request["state_text"] = request_state_text(record, now)
         if messages or requests:
             views[row["tag"]] = {"messages": messages, "requests": requests}

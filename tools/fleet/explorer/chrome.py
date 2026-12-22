@@ -4,6 +4,7 @@ import math
 from collections.abc import Mapping
 from ..config import ui_text
 from .grid import CellGrid, cell_width, clip_cells
+from .state import MENU_VIEWS, UTILITY_VIEWS
 from .tables import ROUTE_WORD, answer_wait_word, answer_waits, repo_label, route_count_label, route_tally
 from .style import steward_flag_key
 from ..palette import harness_spin
@@ -740,8 +741,7 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
         grid.fill(0, width, height - 2, " ")
     x = 1
     legend = [("↑↓", "move"), ("←→", "focus"), ("PgUp/Dn·Home/End·wheel", "scroll"),
-              ("⏎", "pane"), ("Tab", "view"), ("/", "filter"),
-              ("u", "usage"), ("F", "feed"), ("q", "quit")]
+              ("⏎", "pane"), ("Tab", "view"), ("u", "usage"), ("q", "quit")]
     overlay = state.question_overlay if isinstance(state.question_overlay, Mapping) else {}
     if state.view == "QUESTIONS" and state.scope == "-" and overlay.get("editing"):
         from .state import _question_secret, _question_text_draft
@@ -788,6 +788,27 @@ def _faint_rule(grid, y, width):
         grid.put(xx, y, "┈", "line")
 
 
+def _draw_utility_row(grid, state, y, width, page_scope):
+    """``MODELS · MEMORY · SYSTEM  ›``: the settings and machine views, one row at the column's foot.
+
+    Each name opens its view; the ``›`` (and the blank before it) goes on to the next of the three."""
+    selected = state.view if state.view in UTILITY_VIEWS and not page_scope else None
+    grid.fill(0, width, y, " ")
+    x = 1
+    for view in UTILITY_VIEWS:
+        if x > 1:
+            grid.put(x - 2, y, "·", "dim", limit=width - 1)
+        tint = 236 if view == selected else None
+        if tint:
+            grid.fill(x - 1, x + len(view) + 1, y, " ", tint=tint)
+        grid.add_hit(y, x - 1, x + len(view) + 1, ("tab", view))
+        grid.put(x, y, view, "head" if tint else "dim", tint=tint, limit=width - 1)
+        x += len(view) + 3
+    after = UTILITY_VIEWS[(UTILITY_VIEWS.index(selected) + 1) % len(UTILITY_VIEWS)] if selected else UTILITY_VIEWS[0]
+    grid.add_hit(y, x - 2, width, ("tab", after))
+    grid.put(width - 2, y, "›", "dim", limit=width - 1)
+
+
 def draw_explorer(grid: CellGrid, vm, state):
     lit = bool(getattr(grid, "beat", 1))  # retain the phase across the tree viewport wrapper
     width, height = min(NAV_WIDTH, grid.cols), grid.rows - 3
@@ -801,10 +822,9 @@ def draw_explorer(grid: CellGrid, vm, state):
     counts = {"PEERS": peer_count,
               "ROUTES": route_count_label(vm.routes, word="", mark_text="?"),
               "QUESTIONS": question_count, "HISTORY": len(vm.seats or ())}
-    views = ("OVERVIEW", "PEERS", "ROUTES", "QUESTIONS", "HISTORY", "COMPUTE")
+    page_scope = getattr(state, "scope", "-") != "-"
     y = 6 if getattr(state, "usage_open", False) else 4
-    for view in views:
-        page_scope = getattr(state, "scope", "-") != "-"
+    for view in MENU_VIEWS:
         selected = not page_scope and getattr(state, "view", "OVERVIEW") == view
         grid.add_hit(y, 0, width, ("tab", view))
         if selected:
@@ -812,7 +832,7 @@ def draw_explorer(grid: CellGrid, vm, state):
         key = "head" if selected else "loc_repo" if page_scope and view == "OVERVIEW" else "soft"
         grid.put(1, y, _view_label(view), key, tint=236 if selected else None,
                  limit=width - 1)
-        count = counts.get(view, len(vm.compute or ()) if view == "COMPUTE" else 0)
+        count = counts.get(view, 0)
         if view == "QUESTIONS" and count is None:
             shown_count, count_key = "?", "dim"
         elif view == "QUESTIONS":
@@ -823,8 +843,7 @@ def draw_explorer(grid: CellGrid, vm, state):
             # The known count and the routes-not-known mark (``route_tally``), as every place reads it.
             shown_count, count_key = (count, "dim") if count != "0" else (None, "dim")
         elif count:
-            count_key = "dim"
-            shown_count = f"{count}/{count}" if view == "COMPUTE" else str(count)
+            shown_count, count_key = str(count), "dim"
         else:
             shown_count = None
         if view != "OVERVIEW" and shown_count is not None:
@@ -835,30 +854,15 @@ def draw_explorer(grid: CellGrid, vm, state):
                 glyph, key, _tint = grid.cells[y][xx]
                 grid.cells[y][xx] = (glyph, key, 236)
         y += 1
-    x = 1
-    page_open = getattr(state, "scope", "-") != "-"
-    for view in ("MEMORY", "MODELS", "SYSTEM"):
-        left, right = x - 1, x + len(view) + 1
-        grid.add_hit(y, left, right, ("tab", view))
-        selected = not page_open and state.view == view
-        if selected:
-            grid.fill(left, right, y, " ", tint=236)
-        grid.put(x, y, view, "head" if selected else "soft", tint=236 if selected else None,
-                 limit=width - 1)
-        if selected:
-            for xx in range(left, right):
-                glyph, key, _tint = grid.cells[y][xx]
-                grid.cells[y][xx] = (glyph, key, 236)
-        x += len(view) + 3
-    y += 1
+    views_end = y
     sessions = tuple(vm.sessions or ())
     hosts = tuple(vm.compute or ())
     shown_hosts = hosts[:5]
     footer_start = max(0, grid.rows - 4)
-    compute_rows = 2 + len(shown_hosts)
-    compute_y = max(0, footer_start - compute_rows)
-    # r14's blank row between the utility tabs and the SESSIONS band carries one faint
-    # rule, so the fixed menu reads apart from the scrolling session tree.
+    utility_y = max(0, footer_start - 1)
+    compute_y = max(0, utility_y - 2 - len(shown_hosts))
+    # One faint rule between the VIEWS list and the SESSIONS band, so the fixed menu
+    # reads apart from the scrolling session tree.
     if y < compute_y:
         _faint_rule(grid, y, width)
     y += 1
@@ -1070,28 +1074,27 @@ def draw_explorer(grid: CellGrid, vm, state):
         if tree_offset < tree_max:                  # more session rows wait below the viewport
             grid.put(width - 9, rule_y, " ↓ more ", "dim", limit=width - 1)
 
-    # The whole COMPUTE summary is anchored above the shared footer. The menu tab
-    # remains in the VIEWS list; this compact block is a separate destination.
-    if compute_y < footer_start:
-        grid.add_hit(compute_y, 0, width, ("root", "COMPUTE"))
-        for hit_y in range(compute_y + 1, footer_start):
+    # The whole COMPUTE summary is anchored near the shared footer; a press anywhere on the
+    # block opens the RESOURCES view, which has no row of its own in the VIEWS list.
+    if compute_y < utility_y:
+        for hit_y in range(compute_y, utility_y):
             grid.add_hit(hit_y, 0, width, ("root", "COMPUTE"))
-        grid.fill(0, width, compute_y, " ", "dim", tint=234)
-        grid.put(1, compute_y, "RESOURCES ",
-                 "head" if state.view == "COMPUTE" and getattr(state, "scope", "-") == "-" else "title_dim",
-                 tint=234)
+        lit_box = state.view == "COMPUTE" and not page_scope
+        band = 236 if lit_box else 234
+        grid.fill(0, width, compute_y, " ", "dim", tint=band)
+        grid.put(1, compute_y, "RESOURCES ", "head" if lit_box else "title_dim", tint=band)
         compute_count = f"{len(hosts)}/{len(hosts)}"
-        grid.put(width - 1 - len(compute_count), compute_y, compute_count, "dim", tint=234,
+        grid.put(width - 1 - len(compute_count), compute_y, compute_count, "dim", tint=band,
                  limit=width - 1)
-        grid.put(width - 5, compute_y, " ", None, tint=234)
-        grid.put(width - 1, compute_y, " ", None, tint=234)
+        grid.put(width - 5, compute_y, " ", None, tint=band)
+        grid.put(width - 1, compute_y, " ", None, tint=band)
         grid.put(14, compute_y + 1, "cpu", "dim")
         grid.put(20, compute_y + 1, "gpu0", "dim")
         grid.put(27, compute_y + 1, "gpu1", "dim")
         host_labels = tuple(vm.hosts or ())
         for offset, host in enumerate(shown_hosts):
             row_y = compute_y + 2 + offset
-            if row_y >= footer_start:
+            if row_y >= utility_y:
                 break
             _name, base, cpu, _memory, _disk, gpus = (tuple(host) + (None,) * 6)[:6]
             gpus = tuple(gpus or ())
@@ -1118,5 +1121,7 @@ def draw_explorer(grid: CellGrid, vm, state):
                     grid.put(gx, row_y, f" {pct:2d}%", key)
                 if gpu_index == 0:
                     grid.put(gx + 5, row_y, "●", "spin" if gpu_state == "working" else "idle")
+    if utility_y >= views_end:                # a window this short keeps the VIEWS rows; Tab still reaches the three
+        _draw_utility_row(grid, state, utility_y, width, page_scope)
     return (0, tree_top, width, tree_bottom, tree_offset, tree_max,
             tree_total, tree_visible, tree_indices)

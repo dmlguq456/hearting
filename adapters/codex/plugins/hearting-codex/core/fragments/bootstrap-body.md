@@ -92,8 +92,8 @@ To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
 that message in the receiving window: write a few lines, keep the detail in a
 file and give its path.
-When the person asks you to discuss with an existing session, use `hearting run
-peer-steward request <name-or-pane> --discussion`, not a review unit.
+For open design/direction questions with context-sharing peers, or if asked:
+`hearting run peer-steward request <name-or-pane> --discussion`; not for checks.
 
 ## Finishing work (Tracked-Workflow Continuation)
 
@@ -140,7 +140,11 @@ Portable behavior contract = `roles/response-policy.md`.
   PR text follow the repository's.
 - **Answer first, bounded** — lead with the answer, about five unrequested lines
   unless depth is asked or the turn closes material work; say only usable
-  results, needed decisions, failures, risks.
+  results, needed decisions, failures, risks. When a deliverable goes to the
+  person for confirmation, hand over a few key lines and a figure, and keep the
+  long body in the record. That is the length of the handover summary, not a
+  reason to cut a deliverable the person asked to have in detail or the rationale
+  and detail they supplied.
 - **Plain address** — plain words over harness jargon, no unexpanded internal
   terms or numbers; a field's own terms stay as the field writes them, never a
   coined translation; name other sessions by Fleet tag and pane (SID if needed),
