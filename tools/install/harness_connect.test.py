@@ -23,9 +23,9 @@ import installer
 import routing_config
 
 ALL = ("claude", "codex", "opencode")
-VERSION = {"claude": "2.1.80 (Claude Code)", "codex": "codex-cli 0.48.0", "opencode": "opencode v2.0.32"}
+VERSION = {"claude": "2.1.80 (Claude Code)", "codex": "codex-cli 0.48.0", "opencode": "1.4.2"}
 SIGNED = {"claude": """echo '{"loggedIn": true}'""", "codex": "echo 'Logged in using ChatGPT'",
-          "opencode": "printf 'go  api  stored\\n'"}
+          "opencode": "echo '\u25cf  go api'"}   # (OpenCode 1; for 2 the check reads its login table and calls nothing)
 OUT = {"claude": """echo '{"loggedIn": false}'; exit 1""", "codex": "echo 'Not logged in'; exit 1",
        "opencode": "echo 'No credentials'"}
 
@@ -40,6 +40,7 @@ class ConnectTest(unittest.TestCase):
         self.bin.mkdir()
         env.update(PATH=f"{self.bin}:/usr/bin:/bin", FLEET_NOW_LANG="ko")
         env.pop("DISPATCH_DEFAULTS_CONFIG", None)
+        env.pop("OPENCODE_RUNTIME_VERSION", None)
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
