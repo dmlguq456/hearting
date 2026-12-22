@@ -4973,12 +4973,6 @@ def cmd_status(args):
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
         for line in _memory_delivery_lines(payload.get("memory_delivery") or []):
             print(line)
-    if closed_complete and registry_path is not None:
-        # The parent that reads a finished route here has its result; no carrier brings it again.
-        sys.stdout.flush()
-        from dispatch_completion_join import acknowledge_parent_read
-        acknowledge_parent_read(registry_path, {
-            outcome.get("terminal_owner_attempt_id") or owner.get("attempt_id")})
     return 0
 
 

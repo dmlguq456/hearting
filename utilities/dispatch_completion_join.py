@@ -775,11 +775,11 @@ def parent_reader_session(environ=None) -> str | None:
 def acknowledge_parent_read(jobs: Path, attempt_ids, *, environ=None) -> list[str]:
     """Settle the completion delivery of each result the parent session just read itself.
 
-    A parent that reads a finished result through its own command (`start` on the
-    route, a closed route's `status`, the exact `harvest`) or closes that route has
-    received it, so the one record every carrier delivers from is acked here and no
-    carrier brings the same result again. The command calls this after it printed the
-    result. A record that does not exist yet is made through `ensure_completion_record`
+    A parent whose own command printed a finished result (`start` on the route, an
+    exact `harvest` with its verdict) or that closed the route has received it, so the
+    one record every carrier delivers from is acked here and no carrier brings the same
+    result again. Only a command that printed the result calls this, after printing it:
+    one that shows just that the work ended (`status`) leaves the delivery owed. A record that does not exist yet is made through `ensure_completion_record`
     first: otherwise it would appear, and be delivered, after the parent went on.
 
     Only the session that answers for the attempt now is its reader; anyone else

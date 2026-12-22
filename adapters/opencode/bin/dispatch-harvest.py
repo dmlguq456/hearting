@@ -18,7 +18,6 @@ from dispatch_contract import (DispatchContractError, close_attempt_row,
                                resolve_dispatch_state_root,
                                validate_attempt_metadata)  # noqa: E402
 from dispatch_completion_join import (  # noqa: E402
-    acknowledge_parent_read,
     materialize_after_terminal_close,
     harvest_open_attempt,
     route_completion_evidence,
@@ -230,10 +229,6 @@ def main(argv: list[str]) -> int:
         guidance = continuation_followup_for_row(parse_registry_metadata(pipe), jobs)
         if guidance:
             print(f"continuation_followup={guidance}")
-    if args.attempt_id and rows:
-        # The parent that harvests one exact result has it; no carrier brings it again.
-        sys.stdout.flush()
-        acknowledge_parent_read(jobs, {args.attempt_id})
     return 0
 
 

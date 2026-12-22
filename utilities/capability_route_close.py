@@ -718,8 +718,9 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
     The explicit parent close may record acceptance of an ended owner's result.
     The observed HEAD fallback is not an explicitly supplied result.
 
-    `closed_by_session` is the parent session that closed the route with its own command: it took
-    the result here, so a completion settled later is not brought to it again.
+    `closed_by_session` is the parent session that closed the route with its own command. It is kept
+    for a proven close only: that session took the result here, so a completion settled later is not
+    brought to it again. An unproven close took none.
     """
     import route_parent_close
     if route_parent_close.intent(route, jobs):
@@ -832,7 +833,7 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
             and ((commit or "").strip() or (summary or "").strip())
             and route_parent_close.ended_owner_has_result(route, jobs=jobs)):
         outcome["reason"] = route_parent_close.ACCEPTED_BY_PARENT
-    if closed_by_session is not None:
+    if closed_by_session is not None and outcome["terminal_gate_proven"] is True:
         outcome["closed_by_session"] = closed_by_session
     if expected_terminal_marker_digest is not None:
         outcome["terminal_marker_digest"]=expected_terminal_marker_digest

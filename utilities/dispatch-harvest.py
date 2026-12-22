@@ -398,8 +398,9 @@ def main(argv: list[str], surface: Surface = SHARED) -> int:
             print("reason=native-stop-receipt-not-delivered")
             return 70
         print("parent_completion_receipt=consumed")
-    if args.attempt_id and rows:
-        # The parent that harvests one exact result has it; no carrier brings it again.
+    if (terminal_results.get(args.attempt_id) or {}).get("state") == "valid":
+        # The verdict and artifact were printed above: the parent has this result, no carrier brings
+        # it again. A row printed without them says only that the work ended.
         sys.stdout.flush()
         acknowledge_parent_read(jobs, {args.attempt_id})
     return 0

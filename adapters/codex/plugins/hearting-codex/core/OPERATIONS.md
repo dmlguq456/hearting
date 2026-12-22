@@ -894,10 +894,12 @@ restart reuses that committed payload and identity. The receiving runtime
 acknowledges the exact receipt after its turn completes; a different receipt
 cannot be consumed by a stale turn. A supervised owner's harvest inspects or
 reconciles the worker record and does not acknowledge notification delivery. A
-parent session's own read does: the `start` receipt that carries a result, a
-closed route's `status`, an exact-attempt harvest, and closing a finished route
-ack the one record the carriers deliver from, so the same completion does not
-arrive again after the parent went on. That reader is the session that answers
+parent session's own read does, where the command printed the result: the `start`
+receipt that carries it, an exact-attempt harvest that prints its verdict and
+artifact, and closing a finished route ack the one record the carriers deliver
+from, so the same completion does not arrive again after the parent went on.
+`status`, and a harvest that prints only the registry row, show that the work
+ended and not its result, so the delivery stays owed. That reader is the session that answers
 for the attempt; a dispatched worker, a native sub-session and runtime code that
 runs `start` itself leave the delivery owed. A parent may close the route before
 the owner's completion is settled: the settlement of those same terminal results

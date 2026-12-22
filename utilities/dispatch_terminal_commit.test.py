@@ -3862,7 +3862,7 @@ class CarrierRecordApprovalTest(unittest.TestCase):
                         fallback_hop="same-harness-headless", failure_class="pass",
                         note="completed-supervisor", launch_outcome="reaped-before-publish",
                         launch_claimed="1", parent_sid="fixture-parent",
-                        parent_completion_delivery=kind)
+                        artifact_root=str(fixture.root), parent_completion_delivery=kind)
             fields[5] = ",".join(f"{k}={v}" for k, v in meta.items())
             lines[index] = "\t".join(fields)
         jobs.write_text("\n".join(lines) + "\n")

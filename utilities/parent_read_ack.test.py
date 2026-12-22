@@ -133,7 +133,7 @@ class ParentReadFixture(unittest.TestCase):
         return done.stdout
 
     def read(self, way, env):
-        """The parent reads the result through one of its existing commands."""
+        """The parent runs one of its existing commands; returns what it printed."""
         route = ["--route", self.route_file]
         jobs = ["--jobs", str(self.jobs)]
         if way == "status":
@@ -143,10 +143,11 @@ class ParentReadFixture(unittest.TestCase):
             out = self.command("utilities/capability-route.py", "start", *route, *jobs, env=env)
             self.assertEqual(json.loads(out.splitlines()[-1])["state"], "completed", out[-800:])
         elif way == "close":
-            self.command("utilities/capability-route.py", "close", *route, "--summary", "taken", env=env)
+            out = self.command("utilities/capability-route.py", "close", *route, "--summary", "taken", env=env)
         else:
             out = self.command(way, *jobs, "--attempt-id", self.attempt, "--status", "all", env=env)
             self.assertIn("job_status=done", out)
+        return out
 
     def record(self):
         return PENDING.read(self.root, PARENT, self.meta["delivery_id"])
@@ -227,13 +228,35 @@ class ParentReadSettlesTheDeliveryTest(ParentReadFixture):
         self.assertEqual(after["timestamp_provenance"]["observed_send_count"], 0)
         print(f"measured parent={harness}: sends=0 acks=1 by={after['acked_by']}", flush=True)
 
-    def test_after_the_parents_status_no_carrier_brings_the_result_again(self):
+    def assert_owed_once(self, harness):
+        """The parent saw that the work ended, not its result: the completion still comes, once."""
+        record = self.record()
+        self.assertEqual((record["state"], record.get("acked_by")), ("pending", None))
+        self.assertEqual(len(self.carry(harness)), 1)
+        self.assertEqual(self.carry(harness), [])
+        print(f"measured no-result-shown parent={harness}: record=pending sends=1", flush=True)
+
+    def test_a_status_of_a_finished_route_leaves_the_result_owed(self):
         for harness, kind in KINDS:
             with self.subTest(parent=kind):
                 self.owner(harness, kind)
-                self.assertEqual(self.record()["state"], "pending")
                 self.read("status", self.env(harness))
-                self.assert_read_once(harness)
+                self.assert_owed_once(harness)
+
+    def test_a_harvest_that_prints_no_verdict_leaves_the_result_owed(self):
+        # Neither command inspects an OpenCode worker's result: only its registry row is printed.
+        for command in ("adapters/opencode/bin/dispatch-harvest.py", "utilities/dispatch-harvest.py"):
+            with self.subTest(command=command):
+                self.owner("opencode", "opencode-turn")
+                self.assertNotIn("terminal_verdict=", self.read(command, self.env("opencode")))
+                self.assert_owed_once("opencode")
+        with self.subTest(result="unreadable"):
+            self.owner("claude", "claude-parent-runtime")
+            log = Path(self.meta["log_file"])
+            aside = log.rename(log.with_suffix(".aside"))
+            self.addCleanup(aside.rename, log)
+            self.assertIn("terminal_verdict=-", self.read("utilities/dispatch-harvest.py", self.env("claude")))
+            self.assertEqual(self.record()["state"], "pending")
 
     def test_after_the_parents_start_no_carrier_brings_the_result_again(self):
         for harness, kind in KINDS:
@@ -243,13 +266,15 @@ class ParentReadSettlesTheDeliveryTest(ParentReadFixture):
                 self.assert_read_once(harness)
 
     def test_after_the_parents_harvest_no_carrier_brings_the_result_again(self):
-        ways = {"claude": "utilities/dispatch-harvest.py", "codex": "adapters/codex/bin/dispatch-harvest.py",
-                "opencode": "adapters/opencode/bin/dispatch-harvest.py"}
+        ways = {"claude": "utilities/dispatch-harvest.py", "codex": "adapters/codex/bin/dispatch-harvest.py"}
         for harness, kind in KINDS:
-            with self.subTest(parent=kind):
-                self.owner(harness, kind)
-                self.read(ways[harness], self.env(harness))
-                self.assert_read_once(harness)
+            if harness in ways:
+                with self.subTest(parent=kind):
+                    self.owner(harness, kind)
+                    out = self.read(ways[harness], self.env(harness))
+                    self.assertIn("terminal_verdict=PASS", out)
+                    self.assertNotIn("artifact_path_b64=-", out)
+                    self.assert_read_once(harness)
 
     def test_a_result_nobody_read_is_still_brought_once(self):
         for harness, kind in KINDS:
@@ -271,7 +296,7 @@ class ParentReadSettlesTheDeliveryTest(ParentReadFixture):
         import session_identity
         self.owner("claude", "claude-parent-runtime")
         # A dispatched worker inherits the session id of the parent that launched it.
-        self.read("status", self.env("claude", AGENT_DISPATCH_CHILD="1"))
+        self.read("start", self.env("claude", AGENT_DISPATCH_CHILD="1"))
         self.assertEqual(self.record()["state"], "pending")
         for reader, env in {
                 "another session": self.env("claude", session="another-session"),
@@ -417,9 +442,27 @@ class ParentCloseTest(ParentReadFixture):
         self.assertEqual(self.record()["state"], "pending")
         self.assertEqual(len(self.carry("claude")), 1)
 
+    def test_a_close_before_the_result_was_proven_leaves_a_later_completion_owed(self):
+        self.owner("claude", "claude-parent-runtime", settled=False)
+        route = json.loads(Path(self.route_file).read_text())
+        markers = list(CLOSURE.completion_dir(route["route_id"], jobs=self.jobs).glob("*.json"))
+        self.assertTrue(markers)
+        for marker in markers:
+            marker.rename(marker.with_suffix(".aside"))
+        self.read("close", self.env("claude"))
+        self.assertIs(self.outcome()["terminal_gate_proven"], False)
+        for marker in markers:
+            marker.with_suffix(".aside").rename(marker)
+        self.assertIsNotNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+        promoted = self.outcome()
+        self.assertIs(promoted["terminal_gate_proven"], True)
+        self.assertNotIn("closed_by_session", promoted)
+        self.assertEqual(self.record()["state"], "pending")
+        self.assertEqual(len(self.carry("claude")), 1)
+
     def test_a_settlement_an_earlier_release_refused_goes_on(self):
         # rt-49016c0a: the settlement stopped at `claimed`, and the closure does not say who closed it.
-        for goes_on, sends in (("a carrier", 1), ("the parent's status", 0)):
+        for goes_on, sends in (("a carrier", 1), ("the parent's harvest", 0)):
             with self.subTest(goes_on=goes_on):
                 self.owner("claude", "claude-parent-runtime", settled=False)
                 closed = self.close_first()
@@ -432,7 +475,7 @@ class ParentCloseTest(ParentReadFixture):
                 if sends:   # nobody is known to have read the result: it is brought once
                     self.assertIsNotNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
                 else:
-                    self.read("status", self.env("claude"))
+                    self.read("utilities/dispatch-harvest.py", self.env("claude"))
                 self.assert_converged(closed, ["workflow-completion-pending"])   # the refusal's own, none new
                 self.assert_retired(told)
                 self.assertEqual(len(self.carry("claude")), sends)
