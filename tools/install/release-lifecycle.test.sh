@@ -807,7 +807,7 @@ export HARNESS_BIN_DIR HARNESS_RELEASE_INDEX_URL
 # duplicated launcher implementation inside distribution.py.
 VENDOR_BIN="$INTEGRATION/vendor-bin"
 mkdir -p "$VENDOR_BIN"
-printf '%s\n' '#!/bin/sh' 'exit 0' > "$VENDOR_BIN/codex"
+printf '%s\n' '#!/bin/sh' '[ "$*" != "login status" ] || echo "Logged in using ChatGPT"' 'exit 0' > "$VENDOR_BIN/codex"
 chmod +x "$VENDOR_BIN/codex"
 PATH="$VENDOR_BIN:$PATH"
 export PATH
@@ -925,6 +925,10 @@ assert installed["status"] == "installed"
 assert installed["version"] == "v0.0.0-integration"
 assert state["repository"] == "example/harness"
 assert set(installed["runtimes"]) == {"claude", "codex", "opencode"}
+# Of the runtimes just installed, the new policy file connects the one that is signed in.
+assert any(line.endswith(": codex") for line in installed["report_lines"]), installed["report_lines"]
+policy = open(os.path.join(os.environ["XDG_CONFIG_HOME"], "hearting/dispatch-defaults.yaml")).read()
+assert "  enabled: [codex]\n" in policy, policy
 assert doctor["exit"] == 0
 assert updated["release"]["status"] == "up-to-date"
 

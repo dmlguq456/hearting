@@ -33,6 +33,7 @@ import extensions
 import distribution
 import codex_launcher
 import routing_config
+import harness_connect
 import report_bundle_config
 import memory_sync_config
 import compute_hosts_config
@@ -153,6 +154,16 @@ def build_parser():
         help="Remove runtime-owned files; a full global uninstall also removes managed Fleet commands",
     )
     p_uninstall.add_argument("target", nargs="?", choices=[*RUNTIMES, "all"], default=None)
+
+    # Which agent CLIs Hearting may give work to: `harnesses.enabled`, by name.
+    p_connect = sub.add_parser(
+        "connect", help="Show each agent CLI's install, sign-in and connection, or connect one")
+    p_connect.add_argument("harness", nargs="?", choices=RUNTIMES)
+    p_connect.add_argument("--first", nargs="+", choices=RUNTIMES, help=argparse.SUPPRESS)  # the release installer's last step
+    p_connect.add_argument("--json", action="store_true")
+    p_disconnect = sub.add_parser("disconnect", help="Stop giving new work to one agent CLI")
+    p_disconnect.add_argument("harness", choices=RUNTIMES)
+    p_disconnect.add_argument("--json", action="store_true")
 
     # Memory exchange policy: one portable file every adapter reads, plus the
     # one-shot join that turns a fresh store into a member of that exchange.
@@ -572,6 +583,12 @@ def cmd_install(args):
         lines.extend("  " + line for line in user_config.lines(user_config_rows))
 
     exit_code = EXIT_BLOCKED if any_blocked else EXIT_FAIL if bootstrap_failed else EXIT_OK
+    if not any_blocked and routing["status"] == "created":
+        try:
+            lines.extend(harness_connect.first(
+                runtimes, {*installed_runtimes("global"), *runtimes}, color=_color(args))["lines"])
+        except Exception as exc:  # noqa: BLE001 -- never a reason for an install to fail
+            lines.append(f"harness connection: unchanged ({exc})")
     if exit_code == EXIT_OK:
         entrance = _ui_text("install.entrance")
         if entrance:
@@ -1761,6 +1778,28 @@ def cmd_auto_update(args):
     }
 
 
+def _color(args) -> bool:
+    return not getattr(args, "json", False) and sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def cmd_connect(args):
+    files = installed_runtimes("global")
+    if args.first:
+        return harness_connect.first(args.first, files, color=_color(args))
+    if args.harness is None:
+        return harness_connect.status(files, color=_color(args))
+
+    def activate(runtime):
+        return cmd_runtime(build_parser().parse_args(
+            ["runtime", "activate", "--runtime", runtime, "--mode", "packaged"]))
+
+    return harness_connect.connect(args.harness, files, activate, color=_color(args))
+
+
+def cmd_disconnect(args):
+    return harness_connect.disconnect(args.harness, color=_color(args))
+
+
 def cmd_config(args):
     """Read-only view of the user-owned configuration registry."""
     rows = user_config.with_model_follow(user_config.status())
@@ -1913,6 +1952,8 @@ COMMANDS = {
     "install": cmd_install,
     "memory": cmd_memory,
     "config": cmd_config,
+    "connect": cmd_connect,
+    "disconnect": cmd_disconnect,
     "session": cmd_session,
     "verify": cmd_verify,
     "update": cmd_update,

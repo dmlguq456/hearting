@@ -1528,6 +1528,29 @@ def _activate_release(root: Path, runtimes: Iterable[str]) -> dict:
     }
 
 
+def _first_connection(root: Path, activation: dict) -> list[str]:
+    """Connect what is signed in after a first install, and the table that says so.
+
+    Only for a policy file this activation made. Activation asks no runtime CLI, so the sign-in
+    check runs here; if it cannot, the file stays as made and nothing is said.
+    """
+    report = activation.get("report")
+    rows = report.get("runtimes") if isinstance(report, dict) else None
+    made = [row["routing_config"].get("status") for row in (rows if isinstance(rows, list) else [report])
+            if isinstance(row, dict) and isinstance(row.get("routing_config"), dict)]
+    if "created" not in made:
+        return []
+    try:
+        done = subprocess.run(
+            ["sh", str(root / "tools/install/harness.sh"), "connect", "--first", *activation["runtimes"], "--json"],
+            env={**os.environ, "AGENT_HOME": str(root)}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=90)
+        lines = json.loads(done.stdout)["lines"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return []
+    return [line for line in lines if isinstance(line, str)] if isinstance(lines, list) else []
+
+
 def _model_follow_lines_of(report) -> list[str]:
     """The `model follow:` lines of a `runtime activate|refresh --json` report (a failed one
     keeps them in its `lines`), without a duplicate."""
@@ -6470,6 +6493,8 @@ def _install_or_update(
                 file=sys.stderr,
             )
         preserved, report_lines = _activation_report_lines(activation.get("report"))
+        if bootstrap:
+            report_lines += _first_connection(target, activation)
         return {
             "status": "installed" if previous_state is None else "updated",
             "version": release["version"],
