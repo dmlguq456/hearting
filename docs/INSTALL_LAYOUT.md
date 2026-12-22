@@ -384,6 +384,8 @@ Change this single value to `ko`/`Korean` or `en`/`English` to set the language
 of both the title and NOW (`FLEET_NOW_LANG` still wins). Korean/Japanese/Chinese titles use at
 most 20 characters, English titles at most 40 characters and 3–6 words.
 Absent or invalid preferences use `auto`; `harness config status` reports the file.
+`hearting disconnect herdr` adds `"herdr": "disconnected"` to it, so a later install or
+update does not put the previous-conversation key back; `hearting connect herdr` removes it.
 The same selection also chooses the language of screen text kept in the shared
 catalog `tools/i18n/messages.json` (English unless Korean is declared); no
 separate language setting exists.

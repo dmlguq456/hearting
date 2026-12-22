@@ -1901,7 +1901,8 @@ holds its lock. Missing, unreadable or corrupt state, an unavailable reader or a
 exhausted namespace leaves the number absent. Native suffixes and session-id hashes
 are allocator inputs only. No user input or flag is needed.
 
-Merge with `hearting run merge-line <PR>`. Sessions and worktrees for the same
+Merge with `hearting run merge-line <PR> [<PR> …]`; PRs named in one call are
+validated as one batch. Sessions and worktrees for the same
 GitHub repository share one user-state FIFO `flock`. A lone PR retains the
 existing latest-base/head-CI path. Multiple waiting PRs are merged in order into
 an isolated integration branch and tested together through a temporary PR. Only
@@ -3301,11 +3302,11 @@ typing it keeps the pane and prints its reuse command, which adopts the runtime
 without typing. `peer-steward retire` takes a tmux pane or that name and sends
 the same one normal exit action through the same guarded input, then waits
 through the bounded runtime-record wait for the original shell. OpenCode on
-tmux has no turn record, so retire types nothing into it there. `watch` stays
-Herdr-only: its observer is built on Herdr's event stream. tmux pane ids are
-unique per server only, so a pane travels as `%N@<socket>`: a bare `%N` given
-to `peer-steward prompt` or `wait` means the caller's own server, and a seat key
-includes the server. cmux's
+tmux has no turn record, so retire types nothing into it there. `watch` takes a
+tmux pane too: its observer reads the runtime's own session record, not Herdr's
+events. tmux pane ids are unique per server only, so a pane travels as
+`%N@<socket>`: a bare `%N` given to `peer-steward prompt`, `wait` or `watch` means
+the caller's own server, and a seat key includes the server. cmux's
 documented API reports no surface process or terminal, so Hearting does not
 type into cmux surfaces.
 
