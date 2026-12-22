@@ -511,9 +511,9 @@ class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
                     report.write_text("corrected\n", encoding="utf-8")
                 elif step == 1:
                     from harness_behavior_cases_subagent_redirect import SEAM_AGENT, spawn_call
-                    # A model of its own keeps the call native (Hearting takes only what a brief can carry).
-                    extra = {"model": "haiku"} if run.harness == "claude" else None
-                    return Reply(shell=spawn_call(SEAM_AGENT[run.harness], cell.SUB, extra=extra))
+                    # A built-in agent Hearting's subagent hook leaves native (`native_subagent_redirect.NAMES`).
+                    agent = "claude" if run.harness == "claude" else SEAM_AGENT[run.harness]
+                    return Reply(shell=spawn_call(agent, cell.SUB))
                 elif step == 2:
                     return Reply(shell=cell.gate(run, "second") + f"; mkdir -p {shlex.quote(str(Path(target).parent))} && "
                                  f"echo corrected > {shlex.quote(target)}")
@@ -526,6 +526,9 @@ class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
     def prepare(self, run):
         super().prepare(run)
         (run.home.root / "correct.md").write_text(self.TEXT + "\n", encoding="utf-8")
+        if run.harness == "claude":   # the Agent tool takes a model alias, not the fixture's own id
+            shipped = (_base().SOURCE / "adapters/claude/config/models.conf").read_text(encoding="utf-8")
+            run.home.env["CLAUDE_NATIVE_SUBAGENT_MODEL"] = re.search(r"(?m)^CFG_TIER_LIGHT_MODEL=(\S+)", shipped).group(1)
 
     def correct(self, run, attempt, *message):
         """The real `correct` command as another session sends it; without a message file it only reads."""
