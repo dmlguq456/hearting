@@ -123,7 +123,8 @@ def _observe_retired(directory: Path, document: Mapping[str, Any]) -> List[_Reti
 
     Found by name and not through the walk, so a refresh that runs out of its budget before it reaches
     the marker does not take the deleted files for files that vanished.  A marker that is wrong about
-    itself or about the sealed bundle is an ordinary file, and its tree is read as before."""
+    itself or about the sealed bundle, or names a folder nothing was sealed in, is an ordinary file, and
+    its tree is read as before."""
     found: List[_RetiredTree] = []
     declared = {row.get("locator", {}).get("path"): row
                 for row in document.get("artifact_revisions", []) or [] if isinstance(row, dict)}
@@ -132,17 +133,20 @@ def _observe_retired(directory: Path, document: Mapping[str, Any]) -> List[_Reti
             marker = _file_fact(directory, locator)
             retired = artifact_directory_bundle.read_retired(directory, locator)
             tree = _RetiredTree(retired, None, (marker, _file_fact(directory, retired.file_list)))
-            if (all((declared.get(rel) or {}).get("content_digest") == digest for rel, digest, _size, _fp in tree.facts)
-                    and not any(tree.deleted_row(rel, row) for rel, row in declared.items())):
+            sealed = any(tree.deleted_row(rel, row) for rel, row in declared.items())
+            if not sealed and all((declared.get(rel) or {}).get("content_digest") == digest
+                                  for rel, digest, _size, _fp in tree.facts):
                 continue                # said already
             for rel, row in declared.items():
                 if row.get("media_type") != artifact_directory_bundle.MEDIA_TYPE:
                     continue
                 body = artifact_directory_bundle.parse_descriptor((directory / rel).read_bytes())
-                if (body["directory"]["path"] == retired.directory
-                        and artifact_directory_bundle.disagreement(retired, body)):
-                    raise ProducerError("retired-marker-mismatch", locator)
-            found.append(replace(tree, places=artifact_directory_bundle.retired_places(directory, retired)))
+                if body["directory"]["path"] == retired.directory:
+                    if artifact_directory_bundle.disagreement(retired, body):
+                        raise ProducerError("retired-marker-mismatch", locator)
+                    sealed = True
+            if sealed:
+                found.append(replace(tree, places=artifact_directory_bundle.retired_places(directory, retired)))
         except (artifact_directory_bundle.DirectoryBundleError, ProducerError, OSError):
             continue
     return sorted(found, key=lambda tree: (-len(tree.retired.directory), tree.retired.locator))

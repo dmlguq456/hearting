@@ -1039,7 +1039,8 @@ def _declared_outputs(root: str, cycle_rel: Tuple[str, ...]) -> Tuple[List[str],
 def _retirement(cycle: Path, locator: str, sealed: Mapping[str, Mapping[str, Any]]
                 ) -> Tuple[Dict[str, Any], Optional[artifact_directory_bundle.Retired]]:
     """What a marker of a tree deleted after approval says, with `problem` when it cannot be taken at its word,
-    and the marker itself when it can.  The kept files are looked for but not hashed, as nothing is hashed here."""
+    and the marker itself when something is sealed in the folder it names.  The kept files are looked for but not
+    hashed, as nothing is hashed here."""
     said: Dict[str, Any] = {"marker": locator, "problem": None}
     try:
         retired = artifact_directory_bundle.read_retired(cycle, locator)
@@ -1049,6 +1050,9 @@ def _retirement(cycle: Path, locator: str, sealed: Mapping[str, Mapping[str, Any
     said.update({key: body.get(key) for key in ("reason", "deleted_on", "approval", "rebuild", "deleted_with")},
                 kept=len(retired.kept), deleted_files=len(retired.files) - len(retired.kept),
                 deleted_bytes=sum(size for path, (_sha, size) in retired.files.items() if path not in retired.kept))
+    if retired.directory not in sealed and not artifact_directory_bundle.ever_recorded(
+            retired, _read_json(cycle / "manifest.json") or {}):
+        return {**said, "problem": f"표지가 가리키는 폴더에 봉인된 기록이 없음({retired.directory})"}, None
     key = artifact_directory_bundle.disagreement(retired, sealed[retired.directory]) if retired.directory in sealed else None
     missing = next((path for path in sorted(retired.kept) if not os.path.lexists(cycle / retired.directory / path)), None)
     if key:
@@ -1057,22 +1061,24 @@ def _retirement(cycle: Path, locator: str, sealed: Mapping[str, Mapping[str, Any
         said["problem"] = f"남긴 파일이 없음({missing})"
     elif artifact_directory_bundle.retired_places(cycle, retired) is None:
         said["problem"] = "표지는 있으나 지울 파일이 아직 남음"
-    return said, None if said["problem"] else retired
+    return said, retired
 
 
 def _described_bundles(root: str, cycle_rel: Tuple[str, ...]) -> List[Dict[str, Any]]:
     """Folders of a cycle that a descriptor file seals as one bundle, or a marker says are deleted: path below the
-    root, digest, files, bytes; `retirement` says what a marker says, `retired` is one that holds."""
+    root, digest, files, bytes; `retirement` says what a marker says, `retired` is one that holds.  A marker that
+    names no such folder is a line at its own path, so its reason is seen and no folder is judged by it."""
     cycle = Path(root, *cycle_rel)
     folder = cycle / artifact_directory_bundle.DESCRIPTOR_DIRECTORY
     found = []
     sealed: Dict[str, Mapping[str, Any]] = {}
-    marked: List[Tuple[str, str]] = []
     try:
         names = sorted(os.listdir(folder))
     except OSError:
         return found
     for name in names:
+        if name.endswith(artifact_directory_bundle.RETIRED_SUFFIX):
+            continue
         try:
             body = json.loads((folder / name).read_text(encoding="utf-8"))
             path = (body.get("directory") or {}).get("path")
@@ -1080,22 +1086,20 @@ def _described_bundles(root: str, cycle_rel: Tuple[str, ...]) -> List[Dict[str, 
             continue
         if not isinstance(path, str):
             continue
-        if name.endswith(artifact_directory_bundle.RETIRED_SUFFIX):
-            marked.append((f"{artifact_directory_bundle.DESCRIPTOR_DIRECTORY}/{name}", path))
-            continue
         sealed[path] = {key: body.get(key) for key in ("directory", "file_count", "total_bytes", "tree_digest", "digest_algorithm")}
         found.append({"path": "/".join((*cycle_rel, path.strip("/"))), "hash": body.get("tree_digest"),
                       "files": body.get("file_count"), "bytes": body.get("total_bytes")})
-    for locator, path in marked:
+    for locator in artifact_directory_bundle.retired_markers(cycle):
         said, retired = _retirement(cycle, locator, sealed)
-        place = "/".join((*cycle_rel, path.strip("/")))
+        named = retired.directory if retired else artifact_directory_bundle.marked_directory(cycle, locator)
+        place = "/".join((*cycle_rel, named if retired or named in sealed else locator))
         line = next((bundle for bundle in found if bundle["path"] == place), None)
         if line is None:
-            whole = retired.body if retired else {}
+            whole = retired.body if retired and not said["problem"] else {}
             line = {"path": place, "hash": whole.get("tree_digest"), "files": whole.get("file_count"),
                     "bytes": whole.get("total_bytes")}
             found.append(line)
-        line["retirement"], line["retired"] = said, retired
+        line["retirement"], line["retired"] = said, None if said["problem"] else retired
     return found
 
 
@@ -1214,6 +1218,8 @@ def _bundle_release(item: Mapping[str, Any], chain: Optional[Mapping[str, Any]])
         line = (f"물러남: {marker['deleted_on'] or '날짜 안 적힘'}에 승인받아 지움(까닭 {marker['reason'] or '안 적힘'}), "
                 f"파일 {marker['deleted_files']:,}개 {_fmt_bytes(marker['deleted_bytes'])}")
         return "retired", line + (f", 남긴 파일 {marker['kept']:,}개" if marker["kept"] else "")
+    if marker and item["path"] == marker["marker"]:
+        return "unknown", f"{marker['problem']}, 맞추면 물러남으로 봄"
     if marker:
         kind, line = _bundle_release({**item, "retirement": None}, chain)
         return kind, f"{marker['problem']}, 맞추면 물러남으로 봄; {line}"

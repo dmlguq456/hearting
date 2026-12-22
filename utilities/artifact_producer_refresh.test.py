@@ -17,6 +17,7 @@ from unittest import mock
 import artifact_directory_bundle as B
 import artifact_lifecycle as L
 import artifact_producer as P
+import artifact_raw_audit as A
 from split_module_fixture import patch_split
 
 spec = importlib.util.spec_from_file_location(
@@ -92,6 +93,12 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
     def refresh(self, **kwargs):
         return P.refresh_cycle(self.root, self.cycle_id, **{"trigger": "explicit", **kwargs})
 
+    def audited(self):
+        """The folders of the cycle the raw data audit calls retired."""
+        parts = self.cycle.relative_to(self.root).parts
+        return [line["path"].removeprefix("/".join(parts) + "/") for line in A._described_bundles(str(self.root), parts)
+                if line.get("retired")]
+
     def chunks(self):
         return [name for name in self.FILES if name.startswith("chunks/")]
 
@@ -104,6 +111,7 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
                     self.closed(bundled=bundled)
                     self.mark()
                     shutil.rmtree(self.cycle / RAW)
+                    self.assertEqual(self.audited(), [RAW])       # by the rows, still there
                     if publish == "refresh":
                         self.assertEqual(self.refresh()["status"], "emitted")
                     else:
@@ -118,6 +126,7 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
                     self.assertTrue({MARKER, LISTING, "artifacts/reports/final_report.md"} <= rows.keys())
                     self.assertEqual(B.DESCRIPTOR_DIRECTORY + "/raw-results.json" in rows, bundled)
                     self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), ())
+                    self.assertEqual(self.audited(), [RAW])       # and by what is left once they have gone
                     # Nothing more to say the next time, by either way in.
                     self.assertEqual(self.refresh()["status"], "unchanged")
                     self.assertFalse(P.finalize(self.root, cycle_id=self.cycle_id)["refreshed"])
@@ -204,6 +213,52 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
             if result["status"] == "unchanged" and result["complete"]:
                 break
         self.assertEqual(self.lines(), [("delete", RAW)])
+
+    def test_a_list_path_without_its_folder_stops_nothing_else_of_the_cycle(self):
+        for bundled in (True, False):
+            with self.subTest(bundled=bundled):
+                self.doCleanups()
+                self.setUp()
+                self.closed(bundled=bundled)
+                self.mark()
+                body = json.loads((self.cycle / MARKER).read_text(encoding="utf-8"))
+                body["file_list"]["path"] = LISTING.rsplit("/", 1)[1]
+                (self.cycle / MARKER).write_text(json.dumps(body), encoding="utf-8")
+                (self.cycle / "artifacts/reports/new.md").write_bytes(b"new\n")
+                self.assertEqual(self.refresh()["status"], "emitted")
+                self.assertEqual(self.lines(), [("add", LISTING), ("add", MARKER), ("add", "artifacts/reports/new.md")])
+                (self.cycle / "artifacts/reports/new.md").write_bytes(b"newer\n")
+                again = P.finalize(self.root, cycle_id=self.cycle_id)
+                self.assertEqual((again["refreshed"], again.get("deferred")), (True, None))
+                self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), ())
+                # Deleted on that marker all the same, the check says which file is wrong.
+                self.delete()
+                self.refresh()
+                self.assertNotIn(("delete", RAW), self.lines())
+                if bundled:
+                    self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), (f"retired-marker-invalid:{MARKER}",))
+
+    def test_a_marker_of_a_folder_with_nothing_sealed_in_it_retires_nothing(self):
+        for bundled in (True, False):
+            with self.subTest(bundled=bundled):
+                self.doCleanups()
+                self.setUp()
+                self.closed(bundled=bundled)
+                for folder in ("artifacts/reports", "artifacts/raw-result", RAW + "/chunks"):
+                    self.mark(directory={"kind": "cycle-relative", "path": folder})
+                    result = self.refresh()
+                    self.assertEqual((result.get("retiring"), result["changes"].get("retired")), (None, None), folder)
+                    self.assertEqual(self.audited(), [], folder)
+                    self.assertFalse(P.finalize(self.root, cycle_id=self.cycle_id)["refreshed"])
+                self.assertEqual({operation for operation, _path in self.lines()}, {"add", "update"})
+                self.assertEqual({path for _operation, path in self.lines()}, {MARKER, LISTING})
+                # The marker put right: it is understood before anything is deleted, and one line follows.
+                self.mark()
+                self.assertEqual(P.finalize(self.root, cycle_id=self.cycle_id)["retiring"], [RAW])
+                before = self.lines()
+                self.delete()
+                self.refresh()
+                self.assertEqual(self.lines(), sorted([*before, ("delete", RAW)]))
 
     def test_without_a_marker_or_with_a_wrong_one_every_file_is_a_line_as_before(self):
         deleted = sorted(("delete", f"{RAW}/{name}") for name in self.FILES)

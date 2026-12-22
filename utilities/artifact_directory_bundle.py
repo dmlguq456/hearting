@@ -491,21 +491,24 @@ def _marker_body(cycle_root: Path, locator: str) -> Dict[str, Any]:
     return body
 
 
-def _marked_directory(body: Mapping[str, Any]) -> str | None:
+def _directory_in(body: Mapping[str, Any]) -> str | None:
     directory = body.get("directory")
     path = directory.get("path") if isinstance(directory, dict) else None
     return path if isinstance(path, str) else None
 
 
+def marked_directory(cycle_root: Path, locator: str) -> str | None:
+    """The folder a marker names, right or wrong about it; None when it names none that can be read."""
+    try:
+        return _directory_in(_marker_body(cycle_root, locator))
+    except DirectoryBundleError:
+        return None
+
+
 def marker_naming(cycle_root: Path, directory: str) -> str | None:
     """Locator of the marker that names this tree, right or wrong about it; None when there is none."""
-    for locator in retired_markers(cycle_root):
-        try:
-            if _marked_directory(_marker_body(cycle_root, locator)) == directory:
-                return locator
-        except DirectoryBundleError:
-            continue
-    return None
+    return next((locator for locator in retired_markers(cycle_root)
+                 if marked_directory(cycle_root, locator) == directory), None)
 
 
 def read_retired(cycle_root: Path, locator: str) -> Retired:
@@ -519,10 +522,8 @@ def read_retired(cycle_root: Path, locator: str) -> Retired:
         raise wrong(f"schema is not {RETIRED_SCHEMA}")
     if body.get("digest_algorithm") != ALGORITHM:
         raise wrong(f"digest_algorithm is not {ALGORITHM}")
-    directory = _marked_directory(body)
-    if (directory is None or body["directory"].get("kind") != "cycle-relative"
-            or not directory.startswith(("artifacts/", "_internal/"))
-            or not artifact_manifest.validate_locator_path(directory).ok):
+    directory = _directory_in(body)
+    if directory is None or body["directory"].get("kind") != "cycle-relative" or not _in_payload(directory):
         raise wrong("directory is not a folder of the cycle payload")
     try:
         _validate_totals(body)
@@ -531,8 +532,8 @@ def read_retired(cycle_root: Path, locator: str) -> Retired:
     listed = body.get("file_list")
     if not isinstance(listed, dict) or not isinstance(listed.get("path"), str) or not isinstance(listed.get("sha256"), str):
         raise wrong("file_list needs path and sha256")
-    if not artifact_manifest.validate_locator_path(listed["path"]).ok:
-        raise wrong("file_list path is not cycle-relative")
+    if not _in_payload(listed["path"]):
+        raise wrong("file_list path is not the whole path from the cycle, artifacts/...")
     data = _read_payload(cycle_root, listed["path"], MAX_FILE_LIST_BYTES, "retired-file-list")
     if hashlib.sha256(data).hexdigest() != listed["sha256"].split(":")[-1]:
         raise DirectoryBundleError("retired-file-list-changed", listed["path"], "its SHA-256 is not the marker's")
@@ -548,6 +549,10 @@ def read_retired(cycle_root: Path, locator: str) -> Retired:
     if strangers:
         raise wrong(f"kept file is not in the file list: {strangers[0]}")
     return Retired(locator, listed["path"], directory, body, files, inner)
+
+
+def _in_payload(path: str) -> bool:
+    return path.startswith(("artifacts/", "_internal/")) and artifact_manifest.validate_locator_path(path).ok
 
 
 def _below(directory: str, path: str) -> str:
@@ -569,12 +574,30 @@ def _listed_files(directory: str, locator: str, data: bytes) -> Dict[str, Tuple[
         digest = cells[2].split(":")[-1] if len(cells) == 3 else ""
         if len(cells) == 3 and cells[1].isdecimal() and len(digest) == 64 and not set(digest) - set("0123456789abcdef"):
             path = _below(directory, cells[0])
+            if {"", ".", ".."} & set(path.split("/")):      # it would never be found on disk, deleted or not
+                raise DirectoryBundleError("retired-file-list-invalid", locator, f"line {number} is not a path below the folder")
             if path in files:
                 raise DirectoryBundleError("retired-file-list-invalid", locator, f"line {number}: {path} is listed twice")
             files[path] = ("sha256:" + digest, int(cells[1]))
         elif number > 1:
             raise DirectoryBundleError("retired-file-list-invalid", locator, f"line {number} is not path, bytes, SHA-256")
     return files
+
+
+def ever_recorded(retired: Retired, document: Mapping[str, Any]) -> bool:
+    """Whether a cycle's manifest has, or had, a file the marker calls deleted: the same path with the same bytes.
+
+    A row leaves with its file and its recording event stays, so the answer is the same before and after the
+    tree is retired.  Without it, or a descriptor of the same folder, a marker is about nothing sealed there."""
+    rows = document.get("artifact_revisions") or []
+    if any(retired.deleted(row.get("locator", {}).get("path", "")) == (row.get("content_digest"), row.get("byte_size"))
+           for row in rows):
+        return True
+    for event in document.get("events") or []:
+        gone = retired.deleted(event.get("payload", {}).get("locator") or "")
+        if gone is not None and gone[0] == event.get("provenance", {}).get("source_digest"):
+            return True
+    return False
 
 
 def disagreement(retired: Retired, body: Mapping[str, Any]) -> str | None:

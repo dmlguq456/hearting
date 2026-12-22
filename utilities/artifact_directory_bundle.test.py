@@ -335,6 +335,32 @@ class RetiredBundleTests(unittest.TestCase):
             self.mark(rows=bad)
             self.assertEqual(self.refused(), "retired-file-list-invalid")
 
+    def test_a_path_written_wrong_makes_the_marker_wrong_and_raises_nothing_else(self):
+        """A person writes the marker: whatever a path looks like, the answer is a reason and never another error."""
+        shapes = ["", "/", ".", "..", "x", "raw-results.retired.files.tsv", "/" + self.MARKER, "artifacts", "artifacts/",
+                  "artifacts/raw-results/", "artifacts//raw-results", "artifacts/../x", "./artifacts/x", "a\\b", "a\0b", None, 3, []]
+        self.delete()
+        for shape in shapes:
+            for field, changed in (("file_list", {"file_list": {"path": shape, "sha256": "0" * 64}}),
+                                   ("directory", {"directory": {"kind": "cycle-relative", "path": shape}}),
+                                   ("kept", {"kept": [shape]})):
+                with self.subTest(field=field, shape=shape):
+                    self.mark(**changed)
+                    with self.assertRaises(B.DirectoryBundleError) as caught:
+                        B.read_retired(self.root, self.MARKER)
+                    self.assertEqual(caught.exception.code, "retired-marker-invalid")
+                    self.assertTrue(self.refused())
+        good = [(leaf.path, leaf.digest, leaf.size) for leaf in self.tree.leaves]
+        for shape in ("", "/chunks/a.npz", "./chunks/a.npz", "../a.npz", "chunks/../a.npz", "chunks/a.npz/", "chunks//a.npz",
+                      "artifacts/raw-results/"):
+            with self.subTest(field="a line of the list", shape=shape):
+                rows = [(shape, *good[0][1:]), *good[1:]]       # the marker's numbers agree with the wrong list
+                self.mark(rows=[f"{path}\t{size}\t{digest[7:]}" for path, digest, size in rows],
+                          tree_digest=B._tree_digest((B._below("artifacts/raw-results", path), *rest) for path, *rest in rows))
+                with self.assertRaises(B.DirectoryBundleError) as caught:
+                    B.read_retired(self.root, self.MARKER)
+                self.assertEqual(caught.exception.code, "retired-file-list-invalid")
+
     def test_a_link_in_place_of_the_tree_is_not_a_deletion(self):
         self.mark()
         self.raw.rename(self.root / "moved")
