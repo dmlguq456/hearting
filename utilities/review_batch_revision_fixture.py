@@ -74,7 +74,10 @@ class RevisionBatchFixture(unittest.TestCase):
             # Normal title work must use the fixture provider too, rather than
             # probing/calling host runtimes before reaching the fake Claude.
             "FLEET_TITLE_PROVIDER": "claude",
-            "PYTHONDONTWRITEBYTECODE": "1",
+            # The suite's own bytecode folder, removed with it: without it every
+            # process of the route compiled each module it imports again.
+            **({"PYTHONPYCACHEPREFIX": os.environ["PYTHONPYCACHEPREFIX"]}
+               if os.environ.get("PYTHONPYCACHEPREFIX") else {"PYTHONDONTWRITEBYTECODE": "1"}),
         }
         for command in (["init", "-q"], ["config", "user.email", "fixture@example.com"],
                         ["config", "user.name", "Fixture"]):

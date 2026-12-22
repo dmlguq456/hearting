@@ -3496,6 +3496,23 @@ class ShardCliFixture(RunTestsFixtureBase):
         result = run_runner(args + (extra or []))
         return result, out
 
+    def test_a_shard_stores_the_fresh_checkouts_file_times_and_a_picked_run_does_not(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=Fixture", "-c", "user.email=f@example.invalid"]
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (["init", "-q"], ["add", "a.test.py"], ["commit", "-q", "-m", "a"]):
+            subprocess.run(git + args, check=True, env=env)
+        index = self.root / ".git" / "index"
+        # Git compares whole seconds: put the file and the index in the same past one.
+        same = time.time() - 60
+        for path in (self.root / "a.test.py", index):
+            os.utime(path, (same, same))
+        self.assertEqual(run_runner(self.base_args() + ["--select", "a.test.py"]).returncode, 0)
+        self.assertEqual(int(index.stat().st_mtime), int(same))
+        result, _ = self.run_shard(1, 3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(int(index.stat().st_mtime), int(same))
+        self.assertFalse(index.with_name("index.lock").exists())
+
     def write_census(self, extra=None):
         census = self.root / "out" / "census-suite-list.tsv"
         census.parent.mkdir(parents=True, exist_ok=True)
