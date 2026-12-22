@@ -1629,6 +1629,25 @@ class Received(Native):
                 for meta in (first, second):
                     self.assertEqual((self.runner(meta), self.kept(meta)), ([], "acked"))
 
+    def test_the_runners_message_still_unread_leaves_a_codex_window_that_hands_on(self):
+        """A -> X -> C, or over a session of A's own harness: the runner's message waits in a Codex window's queue while
+        its turn hands the route on. The next session is given the completion once and that window none."""
+        from dispatch_recipient_receipt import receipt_marker
+        codex = next(sid for sid in (B, X, Y) if self.sessions[sid] == "codex")
+        meta = self.finished("onward")
+        self.assertEqual(self.hand(codex, "rt-onward")[0], 0)
+        record = pending.claim(self.jobs.parent, A, meta["delivery_id"], claim_owner="retained-rewake:x", lease_seconds=30.0)
+        pending.mark_sent_ambiguous(self.jobs.parent, A, meta["delivery_id"], claim_owner="retained-rewake:x")
+        text = "%s\n%s\n\n(runtime-from: runtime [?] Hearting runtime ; ref=%s)" % (
+            sweep_module.COMPLETION_DELIVERY_HEADER, receipt_marker(record, A), "a" * 32)
+        self._app_server(None, "thread/queue/add", {"threadId": codex, "clientUserMessageId": "delivery-peer-" + "a" * 32,
+                                                    "input": [{"type": "text", "text": text}]})
+        self.assertEqual(self.hand(C, "rt-onward", who=codex)[0], 0)
+        self.assertEqual((self.queue[codex], self.kept(meta)), ([], "sent-ambiguous"))
+        self.lease_ends()
+        self.assertIn(meta["delivery_id"], self.next(C))
+        self.assertEqual((self.next(C), self.next(codex)), ("", ""))
+
     def test_two_duties_for_one_completion_send_it_once(self):
         """The launching window's hook left the runner a duty and the hand-off left another. A receiver in a long turn
         has not read the first one's message when its lease ends: the other duty does not send a second. The runner's
