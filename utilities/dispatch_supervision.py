@@ -39,6 +39,8 @@ KIND = "supervision"
 REASONS = frozenset({"owner-input-undelivered", "no-progress", "attempt-stalled", "process-unverifiable", "join-deadline", "supervisor-exited", "join-observer-failed", "terminal-evidence-conflict", "workflow-completion-pending", "closure-blocked", "watch-deadline", "receiver-unavailable", "answer-awaiting-parent", "parent-session-ended", UNIT_CAPACITY_PAUSE})
 # Notices that only say "still waiting / cannot classify": confirmed execution is not a reason to ask anyone.
 CONFIRMED_WAIT_REASONS = frozenset({"join-deadline", "process-unverifiable"})
+# Notices a closure judgement writes about a completed execution.
+CLOSURE_REASONS = frozenset({"workflow-completion-pending", "closure-blocked"})
 # Another session answered a BLOCKED owner; only the route's parent launches the continuation.
 ANSWER_AWAITING_PARENT = "answer-awaiting-parent"
 
@@ -1555,7 +1557,8 @@ def _pending(rows: dict, attempts: list[str], jobs: Path, reason=None, *, notice
         # because the workflow ledger is still flushing; closure-blocked remains
         # a distinct reason and does not take this branch.
         if meta.get("workflow_completion") == "runtime-v1":
-            if not route_closed:
+            from dispatch_completion_join import completion_delivery_finished
+            if not route_closed and not completion_delivery_finished(jobs, meta):
                 if notice_context is not None:
                     notice_context.owner_completion(jobs, status, meta)
                     completion = {"job_registry": str(jobs), "recipient_thread_id": meta.get("parent_sid"),
@@ -1634,6 +1637,11 @@ def materialize(jobs: Path, attempts: set[str], *, reason: str,
         raise SupervisionError("supervision-reason-invalid")
     jobs = jobs.resolve()
     rows = _rows(jobs, attempts)
+    if reason in CLOSURE_REASONS:
+        # Closure judged again after the completion was delivered is not news.
+        from dispatch_completion_join import completion_delivery_finished
+        attempts = {aid for aid in attempts
+                    if aid not in rows or not completion_delivery_finished(jobs, rows[aid][1])}
     groups: dict[str, list[str]] = {}
     for aid in sorted(attempts):
         groups.setdefault(_root(rows, aid), []).append(aid)
