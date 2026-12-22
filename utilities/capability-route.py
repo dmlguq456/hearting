@@ -2664,8 +2664,10 @@ def main():
         result={**result, **compose_observations(route)}
         from start_receipt import stdout_result
         print(json.dumps(stdout_result(result),ensure_ascii=False))
-        from start_receipt import print_next_line
+        from start_receipt import acknowledge_read, print_next_line
         print_next_line(result, jobs=jobs)
+        sys.stdout.flush()
+        acknowledge_read(result, jobs)
         return 0
     if a.command=="compile":
         spec_read=(compose_spec_read(a.cwd,a.artifact_root,None) if a.spec_read is None else
@@ -2985,12 +2987,14 @@ def main():
                 return
             if legs:
                 print("stopped_attempts="+",".join(legs["stopped_attempts"]),file=sys.stderr)
+            from dispatch_completion_join import acknowledge_parent_read, parent_reader_session
             outcome=route_parent_close.close(route, a.route, stop_resources=a.stop_resources,
                                             summary=a.summary, commit=a.commit)
             if outcome is None:
                 outcome,created=close_route(route,a.route,a.commit,a.summary,allow_unproven=True,
                                             registry_current=route["_registry_current"],
-                                            record_parent_acceptance=True)
+                                            record_parent_acceptance=True,
+                                            closed_by_session=parent_reader_session())
                 if outcome.get("terminal_gate_proven") is not True:
                     # No running owner to stop: the owner had ended without a PASS. The unproven closure
                     # ends the ledger and the cycle as stopping a running owner does; the same close run
@@ -3009,7 +3013,9 @@ def main():
                     outcome=route_parent_close.explain_pending(outcome,UI_TEXT.translator())
                 print(json.dumps(outcome,sort_keys=True))
                 return
-            print(json.dumps(outcome,sort_keys=True))
+            print(json.dumps(outcome,sort_keys=True),flush=True)
+            # Closed: the parent went on from this ended attempt, so no carrier brings it later.
+            acknowledge_parent_read(route_parent_close.jobs_path(),{route_parent_close.latest_attempt(route)})
             if not created: print("capability-route: route already closed",file=sys.stderr)
             if outcome.get("review_independence_degraded"):
                 print(

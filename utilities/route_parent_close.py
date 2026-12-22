@@ -1993,6 +1993,16 @@ def _resources_for_close(value, jobs):
     return list(recorded.values())
 
 
+def latest_attempt(route, *, jobs=None):
+    """The attempt whose result finishes this route: its latest one. None when it cannot be read."""
+    try:
+        return next((meta["attempt_id"] for _fields, meta in reversed(_rows(jobs_path(jobs)).values())
+                     if DC.finishes_route(meta)
+                     and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}), None)
+    except (OSError, ValueError):
+        return None
+
+
 def close(route, path, *, jobs=None, stop_resources=False, summary=None, commit=None):
     value = request(route, path, jobs=jobs, stop_resources=stop_resources, summary=summary, commit=commit)
     return continue_close(value, jobs=jobs) if value else None
