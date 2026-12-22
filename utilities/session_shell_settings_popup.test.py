@@ -566,6 +566,12 @@ async function write(op,settings){
  bkey('\t');assert.equal(big.sceneOpen,true);assert.equal(big.sceneReturn,'editor');
  assert(bplain().includes('마지막 장면 비교 줄입니다'));
  const kept=big.policyDraft;bkey(esc);assert.equal(big.sceneOpen,false);assert.equal(big.policyOpen,true);assert.equal(big.policyDraft,kept);
+ // 12-22: PgDn pressed past the end stops there, so one PgUp moves back at once (each press used to have to be undone); so does PgUp at the top.
+ bplain();for(let i=0;i<6;i++){bkey('\x1b[6~');bplain();}
+ const bottom=bplain();assert(bottom.includes('장면 8개 · 달라짐'));
+ bkey('\x1b[5~');assert.notEqual(bplain(),bottom,'one PgUp leaves the last page');
+ for(let i=0;i<6;i++){bkey('\x1b[5~');bplain();}
+ const top=bplain();assert(top.includes('긴 문장 1 입니다.'));bkey('\x1b[6~');assert.notEqual(bplain(),top);
 
  // Real host input, including split UTF-8, paste delimiters and a read from a dismissed opening.
  const src=fs.readFileSync(dir+'/host.cjs','utf8'),readers=[],writes=[];
