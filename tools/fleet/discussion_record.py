@@ -581,7 +581,8 @@ def write_round(path, facts, wait=None):
     twice it stands once, and words or lines somebody else put there stay.
 
     ``carried`` are the keys of the waiting words its opening took along, ``said`` the words put into it while it ran, and ``missed``
-    (once it ended) the keys of those the other session never received: they wait for the next round, unless one holds them already."""
+    (once it ended) the keys of those that never went to the other session: they wait for the next round, unless one holds them already,
+    and come back here when one did go after all."""
     with _editing(path, wait=wait) as record:
         rounds = [part for part in record["parts"] if part["round"]]
         mine = next((part for part in rounds if part["round"]["request"] == facts["request"]), None)
@@ -598,7 +599,8 @@ def write_round(path, facts, wait=None):
         waiting = next((part for part in rounds if part["round"]["request"] is None), None)
         held = {key(word) for part in rounds if part is not mine and part is not waiting for word in _words_of(part)}
         words, kept = _words_of(mine), _words_of(waiting) if waiting else []
-        words += [word for word in kept if key(word) in facts["carried"] and key(word) not in facts["missed"]]
+        its = facts["carried"] | {key(word) for word in facts["said"]}
+        words += [word for word in kept if key(word) in its and key(word) not in facts["missed"]]
         kept = [word for word in kept if key(word) not in {key(word) for word in words}]
         for word in facts["said"]:
             if key(word) not in held | {key(other) for other in [*words, *kept]}:
@@ -685,8 +687,9 @@ def _told(found, live=None):
     key = lambda word: word_key(word["at"], word["text"])  # noqa: E731
     for request, now in live.items():
         was = rounds.get(request) or {"n": now["n"], "said": []}
-        said = was["said"] + [word for word in kept if key(word) in now["carried"] and key(word) not in now["missed"]]
-        have = {key(word) for word in [*said, *kept]}
+        its = now["carried"] | {key(word) for word in now["said"]}
+        said = was["said"] + [word for word in kept if key(word) in its and key(word) not in now["missed"]]
+        have = {key(word) for word in [*said, *kept, *(word for one in rounds.values() if one is not was for word in one["said"])]}
         said += [word for word in now["said"] if key(word) not in have and key(word) not in now["missed"]]
         kept = [word for word in kept if key(word) not in {key(word) for word in said}]
         rounds[request] = {**now, "n": was["n"], "said": sorted(said, key=lambda word: word["at"] or 0)}

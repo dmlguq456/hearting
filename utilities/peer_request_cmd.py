@@ -811,7 +811,7 @@ def say(steward, me, request_id, words):
         sent.append(ref)
 
     _rc, _outcome, _ref, _via, why = _send(
-        steward, _label(steward, recipient), words, recipient, pr.request_seal(request_id, 1, "said"),
+        steward, _label(steward, recipient), words, recipient, pr.request_seal(request_id, 1, pr._SAID_SEAL),
         pr.render_line(record, "said", words=words),
         [pr.ref_for(request_id, 1, "said"), "peer-request-seq:%d" % reserved["n"]], commit, ref=reserved["ref"])
     if not sent:

@@ -5357,7 +5357,7 @@ def _request_receiver_guidance(text, recipient):
                 "Report this revision with `%s` (final), `%s` (more to come) or `%s`. "
                 "A report closes only this request and is not approval, release or an answer to a user question."
                 % (request_id, seal["revision"], show, cmds["final"], cmds["partial"], cmds["reject"]))
-    if seal["role"] == "said":
+    if peer_request.is_said(request_id, ref):
         return ("The person's own words, put into peer discussion %s that you are in. Read them as said, with the turns so far, with "
                 "`%s`, and take them up in your next answer there. They take no turn, close nothing and approve no work or release; do "
                 "not answer them separately."

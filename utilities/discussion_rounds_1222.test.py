@@ -4,8 +4,8 @@
 
 1. the second round's opening carries the first's conclusion, what is disputed and open, and the words said since, by itself;
 2. words said while a round runs use no turn and move no deadline, and both sessions' `show` has them by time;
-3. whether the other session has them is its receipt's word, before and after;
-4. a round that ends at its deadline, by a cancel or a refusal is written so, with no conclusion made up, and words that never arrived go on
+3. whether the other session has them is its receipt's word, before and after; each saying is sent to it once, whenever it is read;
+4. a round that ends at its deadline, by a cancel or a refusal is written so, with no conclusion made up, and words that never went out go on
    to the next round;
 5. a discussion opened without a record becomes the first round, running or ended; one its opener did not name is none, whoever's record is open;
 6. a document that cannot be written stops nothing of the discussion and is written later; one end settled twice is written once;
@@ -225,7 +225,9 @@ class Rounds(Topic):
             at = [shown.index(words) for words in ("--- revision 1 ", SAID, "큰 파일은 다른", "--- report 1 ", "그림은 어떻게 하지?",
                                                    "--- followup 1 ", "--- report 2 ")]
             self.assertEqual(at, sorted(at), shown)
-        self.assertEqual([word["text"] for word in self.rounds()[1]["said"]], [], "not received: they are not said to have been in it")
+        self.assertEqual([word["text"] for word in self.rounds()[1]["said"]], [SAID, "큰 파일은 다른 데 둬도 돼", "그림은 어떻게 하지?"],
+                         "in the other session's own queue: read there, not sent again")
+        self.assertNotIn(SAID, self.opening(self.opened("bee", "한 번 더")))
 
     def test_3_received_is_the_receipts_word(self):
         self.first()
@@ -250,6 +252,49 @@ class Rounds(Topic):
         self.final_after_followup(rq)
         self.assertEqual([word["text"] for word in self.rounds()[1]["said"]], [SAID])
 
+    def test_3_each_saying_goes_to_the_other_session_once(self):
+        self.first()
+        rq = self.opened("bee", "다시 봅시다")
+        self.receive(rq)
+        self.hold = True                                # (still here when the round ends: being handed over at that very moment)
+        self.discuss("say", SAID)
+        self.hold = False
+        self.final(rq, GITHUB)
+        ref = pr.load(rq)["said"][0]["transfer_ref"]
+        self.assertEqual([(one["n"], one["request"], [word["text"] for word in one["said"]]) for one in self.rounds() if one["n"] > 1],
+                         [(2, rq, []), (3, None, [SAID])])
+        with pm.pending_lock(ref):
+            pm._save_pending(dict(pm._read_pending(ref), state="queued"))
+        body = self.opening(self.opened("bee", "한 번 더"))
+        self.assertNotIn(SAID, body, "its letter did go: the next opening does not carry it a second time")
+        self.assertEqual([(one["n"], [word["text"] for word in one["said"]]) for one in self.rounds() if one["n"] > 1], [(2, [SAID]), (3, [])])
+        # Its delivery row is not kept for ever: what was found gone stays gone.
+        with mock.patch.object(pm, "_read_pending", return_value=None):
+            pr.mark_topic(rq, noted=None)
+            self.discuss()
+        self.assertEqual([(one["n"], [word["text"] for word in one["said"]]) for one in self.rounds() if one["n"] > 1], [(2, [SAID]), (3, [])])
+
+    def test_3_an_older_release_leaves_the_letter_alone(self):
+        self.first()
+        rq = self.opened("bee", "다시 봅시다")
+        self.discuss("say", SAID)
+        ref = pr.load(rq)["said"][0]["transfer_ref"]
+        # (v4.128's roles: a letter sealed under another one is moved to `quarantine` by any send of a process still on it)
+        self.assertIn(pm._read_transfer_record(ref)["request"]["role"], ("request", "followup", "report", "late-report", "cancel"))
+        self.assertTrue(pr.is_said(rq, ref))
+        self.assertFalse(pr.is_said(rq, pr.load(rq)["revisions"][0]["transfer_ref"]))
+
+    def test_3_a_command_stopped_before_it_sent_is_sent_when_said_again(self):
+        self.first()
+        rq = self.opened("bee", "다시 봅시다")
+        with mock.patch.object(pc, "_send", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.discuss("say", SAID)
+        self.assertEqual(pr.load(rq).get("said"), None)
+        sent = len(self.sent)
+        self.assertEqual(self.discuss("say", SAID)[0], "말씀을 2차에 넣었습니다 · [c2] 전달됨")
+        record = pr.load(rq)
+        self.assertEqual((len(self.sent) - sent, [word["text"] for word in record["said"]], record["sending"]), (1, [SAID], []))
+
     def final_after_followup(self, rq):
         self.assertEqual(self.request(A, rq, "더 있습니까?")[0], 0)
         self.assertTrue(self.ack(pr.load(rq)["revisions"][0]["followups"][0], B))
@@ -259,14 +304,15 @@ class Rounds(Topic):
         self.discuss("start", "주제")
         rq = self.opened("bee", "어떻습니까?")
         self.partial(rq, remaining="비용")
-        self.discuss("say", SAID)                       # (sent, not received before the end)
+        self.hold = True                                # (not handed over before the end, nor is the next opening)
+        self.discuss("say", SAID)
         pr.maintain(pr.load(rq)["discussion_deadline"])
         self.assertEqual(pr.load(rq)["state"], "cancelled")
         one, waiting = self.rounds()
         self.assertEqual((one["result"], one["unsettled"], one["dissent"]), ("", "마감이 지남", "비용"))
         self.assertIn("[c2] 일부 답 · 기록은 작아서 GitHub로 충분합니다", one["steps"][1])
         self.assertEqual((one["said"], waiting["n"], waiting["request"], [word["text"] for word in waiting["said"]]), ([], 2, None, [SAID]))
-        self.assertTrue(pm._request_withdrawn(dict(pm._read_pending(pr.load(rq)["said"][0]["transfer_ref"]), state="pending")))
+        self.assertTrue(pm._request_withdrawn(pm._read_pending(pr.load(rq)["said"][0]["transfer_ref"])))
         second = self.opened("bee", "이어서 봅시다")
         body = self.opening(second)
         self.assertIn("1차: 결론 없이 끝남 · 마감이 지남\n- ", body)
@@ -274,6 +320,7 @@ class Rounds(Topic):
         self.assertEqual(self.cli(A, "request", second, "--cancel", "--reason", "다르게 봄")[0], 0)
         self.assertEqual([(one["n"], one["unsettled"]) for one in self.rounds() if one["request"]], [(1, "마감이 지남"), (2, "취소됨: 다르게 봄")])
         self.assertEqual([word["text"] for word in self.rounds()[-1]["said"]], [SAID], "the opening never arrived: its words wait again")
+        self.hold = False
         third = self.opened("bee", "한 번 더")
         self.receive(third)
         self.assertEqual(self.report(B, third, rev=1, reject="지금은 못 봅니다")[0], 0)
@@ -518,7 +565,8 @@ class ThePanel(Topic):
         rq = self.opened("bee", "1차 결론과 위 말씀을 놓고 다시 봅시다")
         self.partial(rq)
         rows, hits = self.popup()
-        said = [re.sub(r"\d\d:\d\d", "HH:MM", row.rstrip(" ─")) for row in rows]
+        # (near midnight the deadline is another day's: its date stands before the time)
+        said = [re.sub(r"(?:\d{4}-\d\d-\d\d )?\d\d:\d\d", "HH:MM", row.rstrip(" ─")) for row in rows]
         self.assertEqual(said[0], "⇄ 산출물을 어디에 남길까")
         self.assertRegex(rows[1], r"\A\[83\] ─ \[c2\]  \d\d-\d\d \d\d:\d\d에 시작 · 2차 도는 중\Z")
         at = said.index("2차 · 도는 중 · 마감 HH:MM")

@@ -65,7 +65,10 @@ _OPEN_STATES = ("open", "partial")
 _CLOSED_STATES = ("final", "rejected", "cancelled")
 _STATES = ("preparing",) + _OPEN_STATES + _CLOSED_STATES
 _REVISION_STATES = ("current", "superseded", "cancelled")
-_ROLES = ("request", "followup", "report", "late-report", "cancel", "said")
+_ROLES = ("request", "followup", "report", "late-report", "cancel")
+# The person's words put into a discussion (12-22) are sealed under the read-only role every release knows: a process still on an older
+# one moves a letter under a role it does not know out of the way, unsent, whenever it sends anything. Their ref and record say `said`.
+_SAID_SEAL = "cancel"
 _EVENT_LIMIT = 32
 _MAX_RECORD_BYTES = 256 * 1024
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
@@ -114,7 +117,6 @@ _ROLE_KIND = {
     "report": ("report", True),
     "late-report": ("report", True),
     "cancel": ("notice", True),
-    "said": ("notice", True),        # the person's words put into a discussion: read, never owed an answer of their own
 }
 # Longest prefix first: `[요청 답`, `[요청 취소` and `[요청 말씀` begin with `[요청 `.
 _PREFIX_KIND = (
@@ -1072,14 +1074,25 @@ def reserve_said(request_id, words, *, digest):
         record = _settled_for_update(request_id)
         if (record["state"] not in _OPEN_STATES or not discussion_revision(record, 1) or _latest_revision(record)[0] != 1):
             raise ValueError("request-closed")
+        # (words whose command stopped before they were sealed never went: said again, they are sent)
+        record["sending"] = [e for e in _sending(record) if not (
+            e.get("what") == "said" and e.get("digest") == digest and _sealed(request_id, e) is False)]
         said = [*(record.get("said") or ()), *_sending(record, "said")]
         if said and said[-1].get("digest") == digest and (
                 "transfer_ref" not in said[-1] or (record["events"] or [{}])[-1].get("event") == "said"):
             return record, dict(said[-1], reused=True, ref=said[-1].get("transfer_ref") or said[-1]["ref"])
-        entry = _reservation(record, "said", "said", 1, max([item["n"] for item in said] + [0]) + 1,
+        entry = _reservation(record, "said", _SAID_SEAL, 1, max([item["n"] for item in said] + [0]) + 1,
                              text=clean(words, 200), digest=digest)
         _store(record)
         return record, entry
+
+
+def is_said(request_id, ref):
+    """Whether the sealed message ``ref`` is the person's words put into this discussion (its seal alone reads as a notice)."""
+    with contextlib.suppress(OSError, ValueError):
+        record = load(request_id) or {}
+        return any(ref in (word.get("transfer_ref"), word.get("ref")) for word in [*(record.get("said") or ()), *_sending(record, "said")])
+    return False
 
 
 class ReportRecipientChanged(ValueError):
@@ -1405,7 +1418,7 @@ def parse_ref(ref):
         return None
     parts = ref.split(":")
     if (len(parts) != 4 or not _ID.fullmatch(parts[1]) or not parts[2].isdigit()
-            or parts[3] not in _ROLES):
+            or parts[3] not in (*_ROLES, "said")):
         return None
     return {"id": parts[1], "revision": int(parts[2]), "role": parts[3]}
 
