@@ -8704,10 +8704,8 @@ def _runner_maintenance_pass(store):
     # The Stop header reads this file; publish before the cleanup duties so a
     # long reconcile backlog cannot starve it for hours.
     try:
-        observed = inbox._read_json(inbox.edge_generation_path(root))
-        edge = observed if isinstance(observed, dict) else {}
         result["steward_relations"] = _publish_steward_relations(
-            root, expected_root_identity=identity, edge_state=edge)
+            root, expected_root_identity=identity)
     except (OSError, ValueError, TypeError, RuntimeError):
         pass
     try:
@@ -8738,10 +8736,6 @@ def _runner_maintenance_pass(store):
                 request_counts = peer_request.maintain()
                 result["peer_requests_settled"] = request_counts["settled"]
                 result["peer_requests_pruned"] = request_counts["pruned"]
-                if missing := set(request_counts["reserved"]) - set(edge.get("reserved_requests", ())):
-                    inbox.bump_edge_generation(root, expected_root_identity=identity, edit=lambda state:
-                        state.update(reserved_requests=sorted(missing.union(state.get("reserved_requests", ())))))
-                    edge["reserved_requests"] = sorted(missing.union(edge.get("reserved_requests", ())))
             except (OSError, ValueError, ImportError):
                 pass
             peer_obligations.write_runner_duty_state(
@@ -8752,27 +8746,6 @@ def _runner_maintenance_pass(store):
                     "locks_removed": counts.get("locks_removed", 0)},
                 expected_root_identity=identity)
     except (OSError, ValueError, RuntimeError):
-        pass
-    try:
-        if ids := edge.get("reserved_requests"):
-            import peer_request_cmd
-            from dispatch_seat_handover import latest_rows
-
-            jobs = root / "jobs.log"
-            latest = latest_rows(jobs)
-            settled = set()
-            for rid in ids:
-                if time.monotonic_ns() >= deadline_ns:
-                    break
-                try:
-                    if peer_request_cmd.resolve_reservation(sys.modules[__name__], jobs, latest, rid):
-                        settled.add(rid)
-                except Exception:  # noqa: BLE001 - keep this hint for a later pass
-                    continue
-            if settled:
-                inbox.bump_edge_generation(root, expected_root_identity=identity, edit=lambda state:
-                    state.update(reserved_requests=[rid for rid in state.get("reserved_requests", []) if rid not in settled]))
-    except (OSError, ValueError, TypeError, RuntimeError):
         pass
     try:
         result["peer_index"] = _publish_peer_indexes(

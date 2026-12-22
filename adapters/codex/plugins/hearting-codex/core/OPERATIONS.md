@@ -3026,7 +3026,7 @@ The default remains off; Codex keeps native queue delivery.
 | Who talks with the user? | any dispatch depth 0 session: main, peer or steward (elsewhere also "supervisor"). |
 | Who runs the route? | its dispatch depth 1 `owner`, which coordinates dispatch depth 2 stages. |
 | Who keeps the owner alive and carries its input and results? | the runtime supervisor, a process rather than a session (§5.10a, §5.12). |
-| Who receives the result now? | the single `effective_parent`: the registered parent, or the last confirmed same-seat successor after a handover, or the session a `request --route` handed that resting route to (its next turns register there). |
+| Who receives the result now? | the single `effective_parent`: the registered parent, or the last confirmed same-seat successor after a handover, or the session a `request --route` handed that route to (its next turns register there). |
 | Who only observes? | a `watch` holder (Fleet ⚑ shows the steward relation); observation settles no stage result (S3). |
 | Who approves? | the person; the session that received the answer writes the release/approval record (S5). |
 | Who may perform parent-only route actions? | `route_authority.owns`: only the current `effective_parent` (the registered parent before handover); sending `correct` is not parent-only (§5.10a). |
@@ -3962,12 +3962,10 @@ Request lines print these as `hearting run peer-steward …`; where `hearting` i
 the sender holds to that session: their completions, attention notices and
 `start`/`correct`/`close` move to the receiver, the sender keeps its questions, requests,
 steward flag and every other route, and the runtime appends each handed route's recorded
-facts to the body. A route is handed over after a round has ended and its result was read:
-only a one-step route its holder could `correct` now moves (closed on a PASS, nothing
-running, waiting to start or still being delivered), and only to a session proven live on the
-same harness that has not held it. A running route that meets the other requirements returns
-`delivery=reserved`. The handover runs after the round ends on PASS and the old session
-acknowledges the settled result. Use `request <rq-id> --cancel` to withdraw the reservation.
+facts to the body. A one-step route moves at once whether its round is running, passed,
+failed or blocked, and only to a session proven live on the same harness that has not held
+it. A completion the sender already took is not delivered to the receiver again. A route that was
+stopped, closed without its proof, closed automatically or cannot be read stays where it is.
 Refusals end with `hint=` when there is advice to show. When the route moved but the request
 could not be sent, the line ends
 `note=undelivered` (send the text again with a plain `request`) or `note=queued ref=<ref>`

@@ -809,7 +809,7 @@ def _open_work(harness: str, session_id: str, observation=None,
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
     # it comes back as the route's own completion. A finished route's unreceived result and
     # a record with no running route, or one that also names a finished route or a route
-    # neither this session nor one of its targets launched, stay open work. Work named by a
+    # neither this session nor one of its targets holds, stay open work. Work named by a
     # peer request this session sent and still open is the recipient's until its final
     # report, unless that recipient has ended.
     parents = {session_id, *launchers} - {None, ""}
@@ -848,7 +848,7 @@ def _sent_open_requests(request_ids, harness, session_id, observation=None) -> s
 
 
 def _running_routes(route_ids, session_ids) -> set:
-    """Which of these route ids one of ``session_ids`` launched and still have a live worker,
+    """Which of these route ids one of ``session_ids`` holds now and still have a live worker,
     from the existing dispatch observer."""
     import dispatch_supervision
     import session_notice
@@ -1006,8 +1006,7 @@ def _lab_summary(observation: dict, notified) -> tuple[str, str, dict]:
 def _preboot_unfinished(session_id):
     """``(interrupted, unknown)`` among this session's own open attempts.
 
-    Only attempts parented by this session count (the same parent rule
-    `open_route_count` uses): another steward's interrupted work is not offered
+    Only attempts registered under this session count: another steward's interrupted work is not offered
     here, and its mere presence must not keep every check awake. Interrupted
     means the retained governor identity proves a previous kernel boot
     (`previous_boot_evidence`, the same proof quiescence settles on). An open

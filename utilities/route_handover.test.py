@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Route hand-off: `peer-steward request <session> --route <id>` hands a resting one-step route
-(its round ended and its result settled) to another live session of the same harness.
+"""Route hand-off: `peer-steward request <session> --route <id>` hands a one-step route, running, passed
+or failed, to another live session of the same harness.
 
 Real seat ledgers, request records, route files, closure records and pending deliveries, with a
 synthetic registry, under a private root. Only the carrier's far end is replaced (who is calling,
@@ -65,8 +65,6 @@ peer_message = peer_steward.peer_message
 
 A, B, B2, C = "sid-aaaa-1111", "sid-bbbb-2222", "sid-bbbb-3333", "sid-cccc-4444"
 OTHER_HARNESS = {"claude": "codex", "codex": "opencode", "opencode": "claude"}
-RUNNING_HINT = "hint=hand it over after this round ends and you have read its result"
-FINISHING_HINT = "hint=its result is still being settled or delivered; hand it over once it has arrived"
 
 
 class Cases:
@@ -224,12 +222,6 @@ class Cases:
         self.assertEqual(sorted(sessions.glob("*.jsonl")) if sessions.exists() else [], [])
         self.assertEqual(pr.session_requests(self.harness, A)["out"], [])
 
-    def waiting(self, name, **record):
-        directory = pending.record_directory(self.jobs.parent, A)
-        directory.mkdir(parents=True, exist_ok=True)
-        record["route_id"] = self.ids.get(record.get("route_id"), record.get("route_id"))
-        (directory / ("delivery-%s.json" % name)).write_text(json.dumps(record))
-
     def completion(self, meta):
         """The completion record the runtime publishes for ``meta`` (its exact identity and receipt)."""
         import dispatch_completion_join as join
@@ -253,15 +245,9 @@ class Cases:
             claimed, _count = sweep_module.sweep_deliver(self.jobs.parent, parent_completion(self.harness)["carrier"], sid)
         return sorted(a for record in claimed for a in record["attempt_ids"])
 
-    def reserve_running(self, name="run", *, target=B, body="pass this on", ack=False, failure="pass"):
-        doc, _ = self.route(name)
-        attempt = "att-" + name
-        meta = self.row(attempt, "rt-" + name, doc=doc, status="running", failure_class=failure,
-                        **(self.intent(attempt) if ack else {}))
-        rc, out = self.hand(target, "rt-" + name, text=body)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("delivery=reserved", out)
-        return out.split()[0].split("=")[1], meta, doc
+    def running(self, name, **row):
+        doc, _path = self.route(name, closed=False)
+        return self.row("att-" + name, "rt-" + name, doc=doc, status="running", **row)
 
     def maintenance(self, *, history_due=False):
         store = peer_obligations.ObligationStore(self.jobs.parent)
@@ -272,13 +258,6 @@ class Cases:
         with mock.patch.object(peer_steward, "_publish_lineage_rows_duty"):
             peer_steward._runner_maintenance_pass(store)
 
-    def acknowledge(self, meta):
-        attempt = meta["attempt_id"]
-        self.completion(meta)
-        self.assertEqual(self.sweep(A), [attempt])
-        sweep_module.ack_delivered(self.jobs.parent, A, [pending.read(self.jobs.parent, A, "delivery-" + attempt)],
-                                   acked_by=self.acked_by(A))
-
     def test_stage_leg_is_eligible_for_seat_handover(self):
         # A stage unit's leg is a depth-1 route-bound row like any other: when
         # the seat moves mid-route the successor must inherit its wake.
@@ -288,309 +267,88 @@ class Cases:
         self.assertTrue(handover.eligible_row(meta), meta)
         self.assertIn("stage", handover.WORKER_TYPES)
 
-    def test_reservation_fires_once_after_exact_ack(self):
-        request_id, meta, _ = self.reserve_running(ack=True)
-        self.finish(meta["attempt_id"])
-        self.maintenance()
-        self.assertEqual((self.ledger_rows(B), self.notices), ([], []))
-        self.acknowledge(meta)
-        self.maintenance()
-        self.maintenance()
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
-        self.assertIn("route rt-run · autopilot-code · done · stage one-shot", self.body_of(request_id))
-        self.assertEqual((self.sweep(A), self.sweep(B)), ([], []))
-        self.assertEqual([(h, sid) for h, sid, _ in self.notices], [(self.harness, A)])
-        self.assertIn("handed over", self.notices[0][2]["text"])
-
-    def test_reservation_drops_an_ended_recipient_once(self):
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        self.liveness[B] = "ended"
-        for _ in range(2):
-            self.maintenance()
-        self.assertEqual(self.ledger_rows(B), [])
-        self.assertEqual(self.holder(meta), A)
-        self.assertIsNone(pr.load(request_id))
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("session that is running now", self.notices[0][2]["text"])
-
-    def test_reservation_follows_a_confirmed_clear(self):
-        request_id, meta, _ = self.reserve_running()
-        with mock.patch.object(handover, "session_successor", side_effect=lambda sid, **k: (
-                (B2, self.harness) if sid == B else ("", ""))):
-            self.liveness[B] = "ended"
-            self.finish(meta["attempt_id"])
-            self.maintenance()
-        self.assertEqual(self.ledger_rows(B), [])
-        self.assertEqual(self.holder(meta), B2)
-        self.assertEqual(self.ledger_rows(B2)[-1]["request"], request_id)
-        ref = pr.load(request_id)["revisions"][0]["transfer_ref"]
-        self.assertEqual(peer_message._read_pending(ref)["to"]["session_id"], B2)
-
-    def test_cancelled_reservation_is_inert_and_can_be_replaced(self):
-        request_id, meta, doc = self.reserve_running()
-        self.assertEqual(self.hand(request_id, cancel=True), (0, f"request={request_id} state=cancelled notice=not-needed"))
-        self.finish(meta["attempt_id"])
-        with mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
-            self.maintenance()
-            send.assert_not_called()
-        self.assertEqual((self.ledger_rows(B), self.notices), ([], []))
-        self.assertEqual(self.holder(meta), A)
-        self.assertEqual(pr.load(request_id)["state"], "cancelled")
-        self.assertEqual(pr.load(request_id)["revisions"], [])
-        self.row("att-next", "rt-run", doc=doc, status="running")
-        self.assertIn("delivery=reserved", self.hand(C, "rt-run")[1])
-
-    def test_reservation_cancel_after_assign_notifies_both_sessions(self):
-        import peer_request_cmd
-
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        send_request = peer_request_cmd._send_handed_request
-        cancelled = []
-
-        def cancel_before_seal(*args, **kwargs):
-            cancelled.append(self.hand(request_id, cancel=True))
-            return send_request(*args, **kwargs)
-
-        with mock.patch.object(peer_request_cmd, "_send_handed_request", cancel_before_seal), \
-                mock.patch.object(peer_request_cmd, "_send", wraps=peer_request_cmd._send) as send:
-            self.maintenance()
-            self.maintenance()
-        self.assertEqual(cancelled, [(0, f"request={request_id} state=cancelled notice=not-needed")])
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
-        cancels = [call.args[3] for call in send.call_args_list if call.args[4]["role"] == "cancel"]
-        self.assertEqual(cancels, [{"harness": self.harness, "session_id": B}])
-        record = pr.load(request_id)
-        self.assertEqual(record["state"], "cancelled")
-        self.assertTrue(record["cancel"]["notice_ref"])
-        self.assertEqual(peer_message._read_pending(record["revisions"][0]["transfer_ref"])["state"], "pending")
-        self.assertNotIn("route", record)
-        self.assertEqual([(h, sid) for h, sid, _ in self.notices], [(self.harness, A)])
-        self.assertIn("Cancellation arrived after the handover", self.notices[0][2]["text"])
-        self.assertIn("[bb]", self.notices[0][2]["text"])
-        self.assertNotIn("was handed over", self.notices[0][2]["text"])
-
-    def test_reservation_recovers_assign_before_store(self):
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        store, failed = pr._store, []
-
-        def fail_after_assign(record):
-            if record["id"] == request_id and self.ledger_rows(B) and not failed:
-                failed.append(record["id"])
-                raise OSError("fixture: assign recorded but request store failed")
-            return store(record)
-
-        with mock.patch.object(pr, "_store", fail_after_assign), \
-                mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
-            self.maintenance()
-            self.maintenance()
-            self.maintenance()
-        self.assertEqual(failed, [request_id])
-        send.assert_not_called()
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("was handed over", self.notices[0][2]["text"])
-        self.assertIn("note=undelivered", self.notices[0][2]["text"])
-        self.assertIsNone(pr.load(request_id))
-
-    def test_reservation_recovers_cancellation_after_failed_store(self):
-        import peer_request_cmd
-
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        with mock.patch.object(pr, "_store", side_effect=OSError("store unavailable")):
-            self.maintenance()
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual(self.hand(request_id, cancel=True), (0, f"request={request_id} state=cancelled notice=not-needed"))
-        with mock.patch.object(peer_request_cmd, "_send", wraps=peer_request_cmd._send) as send:
-            self.maintenance()
-            self.maintenance()
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[3], {"harness": self.harness, "session_id": B})
-        self.assertEqual(send.call_args.args[4]["role"], "cancel")
-        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("Cancellation arrived after the handover", self.notices[0][2]["text"])
-        self.assertNotIn("route", pr.load(request_id))
-
-    def test_reservation_resumes_sending_after_interrupted_store(self):
-        import peer_request_cmd
-
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        with mock.patch.object(peer_request_cmd, "_send_handed_request", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self.maintenance()
-        self.assertEqual(self.holder(meta), B)
-        with mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
-            self.maintenance()
-            self.maintenance()
-        send.assert_called_once()
-        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
-        record = pr.load(request_id)
-        self.assertEqual(record["state"], "open")
-        self.assertNotIn("route", record)
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("was handed over", self.notices[0][2]["text"])
-
-    def test_reservation_finishes_the_notice_after_sending(self):
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        with mock.patch.object(peer_steward, "cmd_prompt", wraps=peer_steward.cmd_prompt) as send:
-            with mock.patch.object(session_notice, "notify", side_effect=OSError("notice unavailable")):
-                self.maintenance()
-            self.maintenance(history_due=True)
-            self.maintenance()
-        send.assert_called_once()
-        self.assertEqual([row["request"] for row in self.ledger_rows(B) if row["source"] == "assign"], [request_id])
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("was handed over", self.notices[0][2]["text"])
-        self.assertNotIn("route", pr.load(request_id))
-
-    def test_reservation_failure_does_not_skip_the_next_request(self):
-        first, _, _ = self.reserve_running("one")
-        second, meta, _ = self.reserve_running("two", target=C)
-        record = pr.load(first)
-        record["route"]["reserved_at"] -= 2 * 3600
-        pr._store(record)
-        self.finish(meta["attempt_id"])
-        notice = session_notice.notify
-
-        def first_notice_fails(harness, sid, **kwargs):
-            if kwargs["key"].startswith(f"handover:{first}:"):
-                raise ValueError("notice-key-identity-conflict")
-            return notice(harness, sid, **kwargs)
-
-        with mock.patch.object(session_notice, "notify", first_notice_fails):
-            self.maintenance()
-        self.assertEqual(pr.load(first)["state"], "preparing")
-        self.assertEqual(self.holder(meta), C)
-        self.assertEqual([row["request"] for row in self.ledger_rows(C) if row["source"] == "assign"], [second])
-
-    def test_reservation_waits_through_transient_assignment_errors(self):
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        errors = (OSError("lock busy"), handover.RegistryUnreadable("registry read"), TypeError("registry changed"))
-        with mock.patch.object(handover, "record_route_assignment", side_effect=errors):
-            for error in errors:
-                with self.subTest(error=type(error).__name__):
-                    self.maintenance()
-                    self.assertIsNotNone(pr.reserved_route(pr.load(request_id)))
-                    self.assertEqual((self.ledger_rows(B), self.notices), ([], []))
-        self.maintenance()
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("was handed over", self.notices[0][2]["text"])
-
-    def test_reservation_refuses_a_stopped_owner_without_waiting_for_closure(self):
-        for status in ("killed", "cancelled", "failed"):
-            with self.subTest(status=status):
-                request_id, meta, _ = self.reserve_running(status)
-                self.finish(meta["attempt_id"], status)
-                (self.root / "routes" / f"rt-{status}.outcome.json").unlink()
-                self.maintenance()
-                self.maintenance()
-                self.assertEqual(self.holder(meta), A)
-                self.assertIsNone(pr.load(request_id))
-                notices = [data["text"] for _, _, data in self.notices if request_id in data["key"]]
-                self.assertEqual(len(notices), 1)
-                self.assertIn("Could not hand over", notices[0])
-                self.assertIn("cannot take a later request", notices[0])
-        self.assertEqual(self.ledger_rows(B), [])
-
-    def test_reservation_found_again_after_an_old_writer_clears_the_hint(self):
-        request_id, meta, _ = self.reserve_running(ack=True)
-        path = inbox.edge_generation_path(self.jobs.parent)
-        inbox._atomic_write_json(path, {"schema": inbox.EDGE_GENERATION_SCHEMA, "generation": 1})
-        self.finish(meta["attempt_id"])
-        self.acknowledge(meta)
-        self.maintenance()
-        self.assertEqual((self.ledger_rows(B), self.notices), ([], []))
-        self.maintenance(history_due=True)
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual([row["request"] for row in self.ledger_rows(B)], [request_id])
-        self.assertEqual(len(self.notices), 1)
-
-    def test_reservation_send_exception_does_not_retry_a_committed_assignment(self):
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        with mock.patch.object(peer_steward, "cmd_prompt", side_effect=RuntimeError("fixture send failed")) as send:
-            self.maintenance()
-            self.maintenance(history_due=True)
-        send.assert_called_once()
-        self.assertEqual(self.holder(meta), B)
-        self.assertEqual([row["request"] for row in self.ledger_rows(B)], [request_id])
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("handed over", self.notices[0][2]["text"])
-        self.assertIn("note=undelivered", self.notices[0][2]["text"])
-        self.assertIsNone(pr.reserved_route(pr.load(request_id)))
-
-    def test_reservation_waits_through_a_later_owner_turn(self):
-        request_id, meta, doc = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        other = self.row("att-next", "rt-run", doc=doc, status="running", **self.intent("att-next"))
-        self.maintenance()
-        self.assertEqual(pr.load(request_id)["state"], "preparing")
-        self.assertEqual((self.ledger_rows(B), self.notices), ([], []))
-        self.finish(other["attempt_id"])
-        self.acknowledge(other)
-        self.maintenance()
-        self.assertEqual(self.holder(other), B)
-        self.assertEqual(len(self.notices), 1)
-
-    def test_reservation_refuses_a_failed_turn(self):
-        request_id, meta, _ = self.reserve_running(failure="fail")
-        self.finish(meta["attempt_id"])
-        self.maintenance()
-        self.assertIsNone(pr.load(request_id))
-        self.assertEqual(self.ledger_rows(B), [])
-        self.assertEqual(len(self.notices), 1)
-        self.assertIn("cannot take a later request", self.notices[0][2]["text"])
-
-    def test_reservation_leaves_legacy_preparing_requests_alone(self):
-        request_id, meta, _ = self.reserve_running()
-        legacy, _ = pr.open_request({"harness": self.harness, "session_id": A},
-                                    {"harness": self.harness, "session_id": B}, title="legacy")
-        self.finish(meta["attempt_id"])
-        self.maintenance()
-        self.assertEqual(pr.load(legacy["id"]), legacy)
-        self.assertEqual([row["request"] for row in self.ledger_rows(B)], [request_id])
-
-    def test_duplicate_reservation_and_stale_concurrent_reservation(self):
-        request_id, meta, _ = self.reserve_running()
-        self.assertIn("reason=route-reserved", self.hand(C, "rt-run")[1])
-        original = pr.reserved_route
-        # Model an old writer that did not see the first reservation.
-        with mock.patch.object(pr, "reserved_route", side_effect=lambda record: (
-                None if record and record["id"] == request_id else original(record))):
-            rc, out = self.hand(C, "rt-run")
-        self.assertEqual(rc, 0, out)
-        other = out.split()[0].split("=")[1]
-        self.finish(meta["attempt_id"])
-        self.maintenance()
-        rows = [row for sid in (B, C) for row in self.ledger_rows(sid) if row["source"] == "assign"]
-        self.assertEqual(len(rows), 1)
-        winner = rows[0]["request"]
-        self.assertEqual(pr.load(winner)["state"], "open")
-        self.assertIsNone(pr.load(other if winner == request_id else request_id))
-
-    def test_reservation_is_cancelled_if_abort_cannot_drop_it(self):
-        request_id, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        self.liveness[B] = "ended"
-        with mock.patch.object(pr, "abort", return_value=False) as abort:
-            for _ in range(2):
-                self.maintenance()
-        self.assertEqual(abort.call_count, 1)
-        self.assertEqual(pr.load(request_id)["state"], "cancelled")
-        self.assertEqual(len(self.notices), 1)
-
     # --- the hand-off
+    def test_a_route_moves_in_any_state_and_its_completion_goes_once_to_the_receiver(self):
+        """Running, waiting for its closure, passed, failed or blocked: the same hand-off, and from then on the
+        completion, `correct`'s next turn and `close` are the receiver's alone."""
+        import route_parent_close
+        import work_start
+        cases = {"running": dict(status="running"), "settling": dict(closed=False), "passed": {},
+                 "failed": dict(failure_class="fail"), "blocked": dict(failure_class="blocked"),
+                 "failed-open": dict(failure_class="fail", closed=False),
+                 "blocked-open": dict(failure_class="blocked", closed=False)}
+        for name, case in cases.items():
+            with self.subTest(state=name):
+                case = dict(case)
+                doc, path = self.route(name, closed=case.pop("closed", name != "running"))
+                meta = self.row("att-" + name, "rt-" + name, doc=doc, **case)
+                if name != "running":
+                    self.completion(meta)          # published for the sender, not taken yet
+                rc, out = self.hand(B, "rt-" + name)
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("delivery=reserved", out)
+                self.assertEqual(self.holder(meta), B)
+                if name == "running":
+                    self.finish(meta["attempt_id"])
+                    self.completion(meta)
+                self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B), self.sweep(A)),
+                                 ([], [meta["attempt_id"]], [], []))
+                for sid in (A, B):
+                    with mock.patch.object(work_start, "_current_parent_session_id", return_value=sid), \
+                            mock.patch.object(route_authority, "default_parent_session_id", return_value=sid):
+                        rows = route_parent_close._rows(self.jobs)
+                        if sid == A:
+                            with self.assertRaises(Exception):
+                                work_start.require_route_parent(meta, self.jobs, meta["attempt_id"])
+                            with self.assertRaisesRegex(Exception, "parent-close-owner-not-owned"):
+                                route_parent_close._require_stopper(rows, meta["attempt_id"], self.jobs)
+                        else:
+                            work_start.require_route_parent(meta, self.jobs, meta["attempt_id"])
+                            route_parent_close._require_stopper(rows, meta["attempt_id"], self.jobs)
+
+    def test_the_stewards_running_route_count_follows_the_holder(self):
+        import dispatch_supervision as supervision
+        from dispatch_registry_cache import registry_view
+        self.running("kept")
+        meta = self.running("moved")
+        ids = {self.ids["rt-kept"], self.ids["rt-moved"]}
+
+        def seen(sid):
+            with mock.patch.object(supervision, "update_attempt_stall_observation", return_value={"state": "active"}):
+                running = supervision.running_route_ids(self.jobs, ids, sid)
+            return supervision.open_route_count(registry_view(self.jobs), sid), {self.named(route) for route in running}
+        self.assertEqual((seen(A), seen(B)), ((2, {"rt-kept", "rt-moved"}), (0, set())))
+        self.assertEqual(self.hand(B, "rt-moved")[0], 0)
+        self.assertEqual((seen(A), seen(B)), ((1, {"rt-kept"}), (1, {"rt-moved"})))
+        self.finish(meta["attempt_id"])
+        self.assertEqual((seen(A), seen(B)), ((1, {"rt-kept"}), (0, set())))
+        with mock.patch.object(handover, "_pass_lineage_graph", side_effect=OSError("ledger")):
+            self.assertEqual(seen(B), (None, set()), "an unreadable lineage is not shown as none")
+
+    def test_an_old_reservation_record_is_inert(self):
+        """A request an earlier release left waiting (``delivery=reserved``): the runner's pass, the listing and
+        the cancel read it as any request that was never sealed, and nothing moves by itself."""
+        meta = self.running("old")
+        record, _entry = pr.open_request({"harness": self.harness, "session_id": A},
+                                         {"harness": self.harness, "session_id": B}, title="old")
+        rq = record["id"]
+        record["route"] = dict(id=meta["route_id"], route_hash=meta["route_hash"], node="one-shot", body="pass this on",
+                               reserved_at=time.time(), others={})
+        pr._store(record)
+        path = inbox.edge_generation_path(self.jobs.parent)
+        inbox._atomic_write_json(path, {"schema": inbox.EDGE_GENERATION_SCHEMA, "generation": 7, "reserved_requests": [rq]})
+        self.finish(meta["attempt_id"])
+        self.assertEqual(pr.maintain()["pruned"], 0)
+        self.maintenance(history_due=True)
+        self.assertEqual((self.holder(meta), self.ledger_rows(B), self.notices), (A, [], []))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            peer_steward.cmd_show(argparse.Namespace(rq=None, all=False, rev=None, report=None))
+        self.assertIn(rq + " unconfirmed", out.getvalue())
+        self.assertEqual(self.hand(B, "rt-old")[0], 0, "the route moves by a new request")
+        self.assertEqual(json.loads(path.read_text()), {"schema": inbox.EDGE_GENERATION_SCHEMA, "generation": 8})
+        self.assertEqual(self.hand(rq, cancel=True), (0, f"request={rq} state=cancelled notice=not-needed"))
+
     def test_a_resting_route_moves_and_everything_else_stays(self):
         h = self.harness
         first, second, other = self.resting("r1"), self.resting("r2"), self.resting("other")
@@ -618,26 +376,25 @@ class Cases:
                       "[의도] 로그인 오류 고치기\n사용자 원문: \"로그인이 안 돼요\"\n마지막 완료 요약: 없음\n"
                       "이제 [bb]가 받음: 완료 · 주의 알림 · start/correct/close", self.body_of(request_id))
 
-    def test_a_completion_the_sender_already_received_is_not_received_again(self):
-        meta = self.resting("r1", **self.intent("att-r1"))
-        # Intended but not published yet: not resting.
-        self.assertEqual(self.hand(B, "rt-r1")[1], self.refused("route-finishing", "rt-r1", FINISHING_HINT))
-        self.nothing_written()
-        self.completion(meta)
-        self.assertEqual(self.sweep(A), ["att-r1"])       # claimed by the sender, not yet acknowledged
-        self.assertEqual(self.hand(B, "rt-r1")[1], self.refused("route-finishing", "rt-r1", FINISHING_HINT))
-        sweep_module.ack_delivered(self.jobs.parent, A, [pending.read(self.jobs.parent, A, "delivery-att-r1")],
-                                   acked_by=self.acked_by(A))
-        self.assertEqual(self.hand(B, "rt-r1")[0], 0)
-        self.assertEqual((self.sweep(B), self.sweep(A)), ([], []), "a received completion goes to nobody again")
+    def test_a_completion_the_sender_already_took_is_not_received_again(self):
+        for acked_first in (False, True):
+            with self.subTest(acked_first=acked_first):
+                name = "acked" if acked_first else "claimed"
+                attempt = "att-" + name
+                self.completion(self.resting(name, **self.intent(attempt)))
+                self.assertEqual(self.sweep(A), [attempt])       # claimed by the sender
 
-    def test_a_terminal_settlement_still_in_progress_is_not_resting(self):
-        import dispatch_terminal_commit as terminal
-        self.resting("r1")
-        state = terminal.CompletionState("pending", "route-closed")   # closure recorded, settlement not done
-        with mock.patch.object(terminal, "owner_completion_state", return_value=state):
-            self.assertEqual(self.hand(B, "rt-r1")[1], self.refused("route-finishing", "rt-r1", FINISHING_HINT))
-        self.nothing_written()
+                def ack():
+                    return sweep_module.ack_delivered(self.jobs.parent, A, [
+                        pending.read(self.jobs.parent, A, "delivery-" + attempt)], acked_by=self.acked_by(A))
+                if acked_first:
+                    ack()
+                self.assertEqual(self.hand(B, "rt-" + name)[0], 0)
+                self.assertEqual((self.sweep(B), self.sweep(A)), ([], []))
+                if not acked_first:
+                    ack()                                        # the sender's late acknowledgement still settles it
+                self.assertEqual(pending.read(self.jobs.parent, A, "delivery-" + attempt)["state"], "acked")
+                self.assertEqual((self.sweep(B), self.sweep(A)), ([], []), "a received completion goes to nobody again")
 
     def test_a_route_correct_cannot_read_is_refused_and_a_legacy_one_moves(self):
         newer, _ = self.route("newer", basis=100)          # a basis_version newer than this reader
@@ -687,7 +444,6 @@ class Cases:
         doc = json.loads((self.root / "routes" / "rt-r1.json").read_text())
         nxt = self.row("att-r1-turn2", "rt-r1", doc=doc, parent=B, status="running")  # the turn B's `correct` starts
         self.assertEqual(self.holder(nxt), B)
-        self.assertIn("delivery=reserved", self.hand(C, "rt-r1", who=B)[1])
         self.finish("att-r1-turn2")
         self.completion(nxt)
         self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B)), ([], ["att-r1-turn2"], []))
@@ -695,29 +451,12 @@ class Cases:
             "session_id": B, "harness": h, "attempt_id": "att-r1-turn2"}, jobs=self.jobs)
         self.assertEqual((question.session_id, question.harness), (B, h))
 
-    def test_reservation_keeps_the_running_route_and_accepts_a_waiting_turn(self):
+    def test_a_request_kept_for_a_later_turn_moves_with_its_route(self):
         import unit_continue as UC
-        self.resting("stage")
-        self.row("att-stage-2", "rt-stage", depth="2", worker="stage", node="execute", status="open")
-        self.assertIn("reason=route-multistep", self.hand(B, "rt-stage")[1])
-        self.nothing_written()
-        request_id, meta, _doc = self.reserve_running(body="한" * 1000, ack=True)
-        record = pr.load(request_id)
-        self.assertEqual(record["state"], "preparing")
-        route = record["route"]
-        self.assertEqual((route["id"], route["route_hash"], route["node"]),
-                         (meta["route_id"], meta["route_hash"], meta["route_node"]))
-        self.assertGreater(route["reserved_at"], 0)
-        self.assertEqual(len(route["body"].encode()), 2046)
-        self.assertEqual(record["revisions"], [])
-        self.assertEqual(self.ledger_rows(B), [])
-        self.assertEqual(self.holder(meta), A)
-        self.finish(meta["attempt_id"])
-        self.completion(meta)
-        self.assertEqual((self.sweep(B), self.sweep(A)), ([], [meta["attempt_id"]]))
-        self.resting("kept")
-        UC.submit(self.jobs, self.ids["rt-kept"], "a later request that waits for a seat")   # kept, its turn not started
-        self.assertIn("delivery=reserved", self.hand(B, "rt-kept")[1])
+        meta = self.resting("kept")
+        UC.submit(self.jobs, self.ids["rt-kept"], "a later request that waits for a seat")   # its turn has not started
+        self.assertEqual(self.hand(B, "rt-kept")[0], 0)
+        self.assertEqual(self.holder(meta), B)
 
     def test_a_multistep_route_is_refused_by_its_kind(self):
         hint = "hint=only a one-step route moves; leave it here or let the receiver start new work"
@@ -731,10 +470,11 @@ class Cases:
                 self.assertEqual(self.hand(B, route), (1, self.refused("route-multistep", route, hint)))
         self.nothing_written()
 
-    def test_a_route_its_holder_could_not_continue_is_refused(self):
+    def test_a_route_with_no_later_turn_is_refused(self):
         hint = "hint=this route cannot take a later request; start new work from the receiver"
-        cases = {"fail": dict(row={"failure_class": "fail"}), "auto": dict(outcome={"autoclose": True}),
-                 "gate": dict(outcome={"terminal_gate_proven": False}), "stopped": dict(row={"status": "cancelled"})}
+        cases = {"auto": dict(outcome={"autoclose": True}), "gate": dict(outcome={"terminal_gate_proven": False}),
+                 "stopped": dict(row={"status": "cancelled"}),
+                 "stopping": dict(outcome={"closed": False}, row={"status": "running", "parent_close_requested": "1"})}
         for name, case in cases.items():
             doc, _ = self.route(name, **case.get("outcome", {}))
             self.row("att-" + name, "rt-" + name, doc=doc, **case.get("row", {}))
@@ -744,48 +484,33 @@ class Cases:
         foreign, path = self.route("foreign")
         self.row("att-foreign", "rt-foreign", doc=foreign)
         path.write_text(json.dumps(dict(foreign, work_request={"text": "changed after sealing"})))
-        for route in ("rt-fail", "rt-auto", "rt-gate", "rt-stopped", "rt-array", "rt-foreign"):
+        for route in ("rt-auto", "rt-gate", "rt-stopped", "rt-stopping", "rt-array", "rt-foreign"):
             with self.subTest(route=route):
                 self.assertEqual(self.hand(B, route), (1, self.refused("route-closed", route, hint)))
-        settling, _ = self.route("settling", closed=False)
-        self.row("att-settling", "rt-settling", doc=settling)
-        self.assertEqual(self.hand(B, "rt-settling")[1], self.refused("route-finishing", "rt-settling", FINISHING_HINT))
         self.nothing_written()
 
-    def test_an_unsettled_completion_or_notice_keeps_the_route(self):
-        self.resting("r1")
-        for name, record in (("completion", {"state": "pending", "route_id": "rt-other", "attempt_ids": ["att-r1"]}),
-                             ("attention", {"state": "claimed", "route_id": "rt-r1", "attempt_ids": []}),
-                             ("notice", {"state": "sent-ambiguous", "route_id": "route-free", "attempt_ids": [],
-                                         "lineage": ["x:" + json.dumps({"attempt_id": "att-r1"})]})):
-            with self.subTest(waiting=name):
-                self.waiting(name, **record)
-                self.assertEqual(self.hand(B, "rt-r1")[1], self.refused("route-finishing", "rt-r1", FINISHING_HINT))
-                self.waiting(name, **dict(record, state="acked"))
-        self.nothing_written()
-        self.assertEqual(self.hand(B, "rt-r1")[0], 0)
-
-    def test_the_second_reviews_races_are_refused_at_hand_off(self):
+    def test_what_changes_during_the_hand_off_is_read_again_before_the_write(self):
         meta = self.resting("r1")
         doc = json.loads((self.root / "routes" / "rt-r1.json").read_text())
-        # The sender starts the next turn between the last look and the write: the look under the locks sees it.
-        real = handover.binding_mutexes
+        # The sender starts the next turn between the last look and the write: it moves with its route.
+        real, started = handover.binding_mutexes, []
 
         @contextlib.contextmanager
         def turn_starts(bindings, **kwargs):
-            self.row("att-r1-next", "rt-r1", doc=doc, status="running")
+            started.append(self.row("att-r1-next", "rt-r1", doc=doc, status="running"))
             with real(bindings, **kwargs):
                 yield
         with mock.patch.object(handover, "binding_mutexes", turn_starts):
-            self.assertEqual(self.hand(B, "rt-r1")[1], self.refused("route-running", "rt-r1", RUNNING_HINT))
-        self.assertEqual(self.holder(meta), A)
+            self.assertEqual(self.hand(B, "rt-r1")[0], 0)
+        self.assertEqual((self.holder(meta), self.holder(started[0])), (B, B))
+        before = len(pr.session_requests(self.harness, A)["out"]), len(self.ledger_rows(B))
         # The receiver ends between the first look and the write: the look right before the write refuses.
         self.resting("r2")
         looks = iter(["live", "live"])
         self.liveness[B] = lambda: next(looks, "ended")
         self.assertEqual(self.hand(B, "rt-r2")[1], self.refused(
             "receiver-not-live", "rt-r2", "hint=hand it to a session that is running now"))
-        self.nothing_written()
+        self.assertEqual((len(pr.session_requests(self.harness, A)["out"]), len(self.ledger_rows(B))), before)
         # It ends while the last check is still reading the route's closure: liveness is looked at after that.
         import dispatch_notice_state
         self.resting("r3")
@@ -800,7 +525,7 @@ class Cases:
         with mock.patch.object(dispatch_notice_state, "closed_outcome", closure_read):
             self.assertEqual(self.hand(B, "rt-r3")[1].split(" hint=")[0], self.refused("receiver-not-live", "rt-r3"))
         self.assertEqual(len(reads), 3)
-        self.nothing_written()
+        self.assertEqual((len(pr.session_requests(self.harness, A)["out"]), len(self.ledger_rows(B))), before)
 
     def test_refusals_send_and_record_nothing(self):
         held = self.resting("r1")
