@@ -604,7 +604,9 @@ class SnapshotRestoreTests(Fixture):
 
     def live_herdr(self, version, protocol, panes):
         """This host's own Herdr server, answering ``ping`` and ``pane.list`` on its private socket."""
-        sock = tempfile.mkdtemp(prefix="hrec-", dir="/tmp") + "/s"
+        short = tempfile.TemporaryDirectory(prefix="hrec-", dir="/tmp")     # a Unix socket path has a length limit
+        self.addCleanup(short.cleanup)
+        sock = short.name + "/s"
         listing = self.root / "sessions.json"
         listing.write_text(json.dumps({"sessions": [{"name": "default", "running": True, "socket_path": sock,
                                                      "session_dir": str(self.source_dir(self.host))}]}))
@@ -630,7 +632,6 @@ class SnapshotRestoreTests(Fixture):
             with contextlib.suppress(OSError):
                 listener.shutdown(socket.SHUT_RDWR)
             listener.close()
-            shutil.rmtree(os.path.dirname(sock))
         self.addCleanup(close)
 
     def test_running_agents_without_a_conversation_id_are_said_in_one_line(self):
