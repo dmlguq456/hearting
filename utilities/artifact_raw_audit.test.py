@@ -485,6 +485,190 @@ class MoveListTests(PipelineFixture):
         self.assertEqual({p.name for p in (self.tmp / "out").iterdir()}, {"raw", "report"})
 
 
+class ReaderTests(Fixture):
+    """Who reads a bundle, and what lets each held row go."""
+
+    CAMP = "campaigns/camp"
+    TH = A.Thresholds(large_file_bytes=2000, group_files=4, group_bytes=10 ** 9)
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.zoo / "ProjA" / ".claude_reports"
+
+    def cycle(self, name, files=(), *, closed=True, raw=0):
+        for rel, text in dict(files).items():
+            self.put(self.root, f"{self.CAMP}/{name}/{rel}", text.encode() if isinstance(text, str) else text)
+        for i in range(raw):
+            self.put(self.root, f"{self.CAMP}/{name}/artifacts/raw-results/m{i}.mat", b"MATLAB 5.0 MAT-file" + bytes([i]))
+        if closed:
+            self.put(self.root, f"{self.CAMP}/{name}/manifest.json", b"{}")
+
+    def audit(self, now=FAR_FUTURE, root=None):
+        root = root or self.root
+        A.scan([root], self.raw_out, self.report_out, self.TH, now=now)
+        (self.raw_out / "hashes.jsonl.gz").unlink(missing_ok=True)
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz", thresholds=self.TH)
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, self.TH, now=now)
+        self.assertEqual([r["source"] for r in result["rows"] if r["hold"] and not r["release"]], [])
+        self.assertEqual([r["source"] for r in result["rows"] if not r["hold"] and r["release"]], [])
+        return result
+
+    def bundle(self, result, cycle, path="artifacts/raw-results"):
+        found = [b for b in result["bundles"] if (b["cycle"], b["path"]) == (f"{self.CAMP}/{cycle}", path)]
+        self.assertEqual(len(found), 1, [(b["cycle"], b["path"]) for b in result["bundles"]])
+        return found[0]
+
+    def row(self, result, end):
+        return next(r for r in result["rows"] if r["source"].endswith(end))
+
+    def test_referenced_needs_the_whole_path_or_the_hash(self):
+        big = b"w" * 3000
+        cases = {"see best.npz for it": False, "see other/best.npz": False, "x/data/run/best.npz": False,
+                 "../2026-01-02_other/artifacts/data/run/best.npz": False, "data/run/best.npz.bak": False,
+                 "[a](data/run/best.npz).": True, "./data/run/best.npz": True,
+                 "/any/2026-01-01_c/artifacts/data/run/best.npz": True, hashlib.sha256(big).hexdigest(): True}
+        for text, held in cases.items():
+            with self.subTest(text=text):
+                self.cycle("2026-01-01_c", {"artifacts/data/run/best.npz": big, "artifacts/REPORT.md": text})
+                self.assertEqual(self.row(self.audit(), "best.npz")["hold"], ["referenced"] if held else [])
+
+    def test_a_one_word_folder_name_in_a_sentence_is_not_a_reference(self):
+        files = {f"artifacts/logs/r{i}.wav": wav_bytes() for i in range(5)}
+        self.cycle("2026-01-01_c", {**files, "artifacts/REPORT.md": "the logs are kept"})
+        self.assertEqual(self.row(self.audit(), "/logs")["hold"], [])
+        self.cycle("2026-01-01_c", {"artifacts/REPORT.md": "kept in logs/ for now"})
+        self.assertEqual(self.row(self.audit(), "/logs")["hold"], ["referenced"])
+
+    def test_other_cycles_that_name_a_bundle_are_its_readers_with_count_and_hash(self):
+        self.cycle("2026-01-01_src", {"artifacts/REPORT.md": "own mention raw-results/m0.mat"}, raw=5)
+        self.cycle("2026-01-02_next", {"artifacts/reuse.json": json.dumps(
+            [{"path": f"/nas/x/{self.CAMP}/2026-01-01_src/artifacts/raw-results/m{i}.mat", "sha256": f"{i}" * 64}
+             for i in range(3)])})
+        self.cycle("2026-01-03_link", {"artifacts/REPORT.md": "[m](../../2026-01-01_src/artifacts/raw-results/m1.mat)"})
+        self.cycle("2026-01-04_none", {"artifacts/REPORT.md": "m1.mat of an earlier run"})
+        result = self.audit()
+        row = self.row(result, "raw-results")
+        self.assertEqual(row["readers"], [{"cycle": f"{self.CAMP}/2026-01-02_next", "count": 3, "with_hash": 3},
+                                          {"cycle": f"{self.CAMP}/2026-01-03_link", "count": 1, "with_hash": 0}])
+        self.assertIn("read-by-other-cycle", row["hold"])
+        self.assertEqual(row["release_kind"], "ask-together")
+        self.assertIn("읽는 사이클 2개", row["release"])
+        self.assertEqual(self.bundle(result, "2026-01-01_src")["state"], "has-readers")
+
+    def test_a_movable_file_that_another_cycle_reads_is_held_and_one_nobody_reads_is_not(self):
+        self.cycle("2026-01-01_src", {"artifacts/a/one.npz": b"a" * 3000, "artifacts/b/two.npz": b"b" * 3000})
+        self.cycle("2026-01-02_next", {"artifacts/n.md": f"{self.CAMP}/2026-01-01_src/artifacts/a/one.npz"})
+        result = self.audit()
+        self.assertEqual(self.row(result, "one.npz")["hold"], ["read-by-other-cycle"])
+        self.assertEqual((self.row(result, "two.npz")["hold"], self.row(result, "two.npz")["readers"]), ([], []))
+        self.assertEqual(result["summary"]["movable_bytes"] + result["summary"]["held_bytes"], 6000)
+
+    def test_a_hash_without_a_path_is_a_reader_unless_the_reader_holds_its_own_copy(self):
+        big = b"w" * 3000
+        note = {"artifacts/n.md": f"input {hashlib.sha256(big).hexdigest()}"}
+        self.cycle("2026-01-01_src", {"artifacts/a/one.npz": big})
+        self.cycle("2026-01-02_hash", note)
+        self.cycle("2026-01-03_copy", {**note, "artifacts/a/copy.npz": big})
+        readers = self.row(self.audit(), "one.npz")["readers"]
+        self.assertEqual(readers, [{"cycle": f"{self.CAMP}/2026-01-02_hash", "count": 1, "with_hash": 1}])
+
+    def test_bundles_that_read_each_other_are_one_set_and_an_input_named_by_configs_stays(self):
+        src = f"{self.CAMP}/2026-01-01_src/artifacts/raw-results"
+        prep = f"{self.CAMP}/2026-01-01_prep/artifacts/raw-results"
+        self.cycle("2026-01-01_src", raw=5)
+        self.cycle("2026-01-01_prep", raw=5)
+        self.cycle("2026-01-02_mid", {"artifacts/raw-results/reuse.json": f'"{src}/m0.mat" "{prep}/m1.mat"'}, raw=5)
+        self.cycle("2026-01-03_end", {"artifacts/raw-results/reuse.json":
+                                      f'"{self.CAMP}/2026-01-02_mid/artifacts/raw-results/m0.mat"',
+                                      "artifacts/train.yaml": f"rows: {prep}/m0.mat"}, raw=5)
+        self.cycle("2026-01-04_alone", raw=5)
+        result = self.audit()
+        self.assertEqual([c["bundles"] for c in result["chains"]],
+                         [[f"{self.CAMP}/{name}/artifacts/raw-results"
+                           for name in ("2026-01-01_src", "2026-01-02_mid", "2026-01-03_end")]])
+        chain = result["chains"][0]["id"]
+        self.assertEqual([self.bundle(result, n)["chain"] for n in ("2026-01-01_src", "2026-01-03_end", "2026-01-01_prep")],
+                         [chain, chain, None])
+        self.assertEqual(self.bundle(result, "2026-01-03_end")["release_kind"], "ask-together")
+        self.assertEqual(self.bundle(result, "2026-01-01_prep")["release_kind"], "keep")
+        self.assertEqual(self.bundle(result, "2026-01-01_prep")["state"], "has-readers")
+        alone = self.bundle(result, "2026-01-04_alone")
+        self.assertEqual((alone["state"], alone["release"]), ("no-readers", "읽는 쪽 없음: 묶음 승인 후보"))
+
+    def test_a_cycle_without_a_manifest_is_unclosed_with_its_age_and_active_only_while_written(self):
+        self.cycle("2026-01-01_open", closed=False, raw=5)
+        written = time.time()
+        row = self.row(self.audit(now=written + 9.5 * 86400), "raw-results")
+        self.assertEqual(row["hold"], ["raw-results-bundle", "unclosed"])
+        self.assertEqual(row["release_kind"], "close-cycle")
+        self.assertIn("닫히지 않음(9일째)", row["release"])
+        row = self.row(self.audit(now=written), "raw-results")
+        self.assertIn("active-run", row["hold"])
+        self.assertNotIn("unclosed", row["hold"])
+        self.assertEqual(row["release_kind"], "wait")
+
+    def test_a_bundle_line_has_the_descriptor_values_and_a_place_that_survives_a_move(self):
+        digest = "sha256:" + "ab" * 32
+        self.cycle("2026-01-01_src", {"artifacts/_internal/directory-bundles/raw.json": json.dumps(
+            {"directory": {"kind": "cycle-relative", "path": "artifacts/raw-results"}, "tree_digest": digest,
+             "file_count": 7, "total_bytes": 99})}, raw=5)
+        self.cycle("2026-01-02_plain", raw=5)
+        self.cycle("2026-01-03_hash", {"artifacts/n.md": f"bundle {'ab' * 32}"})
+        result = self.audit()
+        line = self.bundle(result, "2026-01-01_src")
+        self.assertEqual((line["bundle_hash"], line["files"], line["bytes"]), (digest, 7, 99))
+        self.assertEqual([r["cycle"] for r in line["readers"]], [f"{self.CAMP}/2026-01-03_hash"])
+        plain = self.bundle(result, "2026-01-02_plain")
+        self.assertEqual((plain["bundle_hash"], plain["files"], plain["bytes"]), (None, 5, 100))
+        self.assertNotIn(str(self.tmp), json.dumps([result["bundles"], result["chains"]]))
+        moved = self.tmp / "elsewhere" / "ProjA" / ".claude_reports"
+        moved.parent.mkdir(parents=True)
+        self.root.rename(moved)
+        self.assertEqual(self.audit(root=moved)["bundles"], result["bundles"])
+
+    def test_a_release_stays_and_a_campaign_wide_leftover_means_only_its_listed_files(self):
+        self.cycle("2026-01-01_rel", {f"artifacts/raw-results/releases/v{i}.mat": b"MATLAB" for i in range(5)})
+        row = self.row(self.audit(), "releases")
+        self.assertEqual((row["release_kind"], row["release"]), ("keep", "배포본(releases/)이라 남김"))
+        for i in range(5):
+            self.cycle(f"2026-02-0{i + 1}_small", {"artifacts/x.wav": wav_bytes(), "artifacts/raw-results/y.wav": wav_bytes()})
+        row = self.row(self.audit(), "/camp")
+        self.assertEqual(row["bundle"], {"cycle": None, "path": self.CAMP})
+        self.assertIn("폴더째가 아니라", row["release"])
+
+    def test_only_the_head_of_a_large_text_is_read_and_the_output_counts_it(self):
+        path = f"{self.CAMP}/2026-01-01_src/artifacts/raw-results/m0.mat"
+        self.cycle("2026-01-01_src", raw=5)
+        self.cycle("2026-01-02_head", {"artifacts/raw-results/list.json": f'"{path}"' + " " * 400})
+        self.cycle("2026-01-03_tail", {"artifacts/raw-results/list.json": " " * 400 + f'"{path}"'})
+        with mock.patch.object(A, "READER_RAW_FILE_BYTES", 300):
+            result = self.audit()
+        self.assertEqual([r["cycle"] for r in self.bundle(result, "2026-01-01_src")["readers"]],
+                         [f"{self.CAMP}/2026-01-02_head"])
+        self.assertEqual(result["readers_read"]["coverage"][0]["head_only_files"], 2)
+
+    def test_without_the_scan_the_readers_are_unknown_never_none(self):
+        self.cycle("2026-01-01_src", raw=5)
+        self.audit()
+        (self.raw_out / "scan-dirs.jsonl.gz").unlink()
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([self.root]), self.db, self.TH, now=FAR_FUTURE)
+        self.assertTrue(result["readers_read"]["problem"])
+        self.assertIsNone(result["rows"][0]["readers"])
+        self.assertEqual(result["rows"][0]["release_kind"], "unknown")
+
+    def test_finding_readers_hashes_nothing_and_changes_nothing(self):
+        self.cycle("2026-01-01_src", raw=5)
+        self.cycle("2026-01-02_next", {"artifacts/n.md": f"{self.CAMP}/2026-01-01_src/artifacts/raw-results/m0.mat"})
+        self.audit()
+        before = tree_state(self.zoo)
+        with mock.patch.object(A, "hash_file", side_effect=AssertionError("hash_file")):
+            A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                        A.alias_map([self.root]), self.db, self.TH, now=FAR_FUTURE)
+        self.assertEqual(tree_state(self.zoo), before)
+
+
 class ProtectedMemberTests(Fixture):
     """A report example a same-cycle report names is no candidate; it is no group member either."""
 
@@ -954,6 +1138,16 @@ class InventoryTests(RemoteFixture):
         md = (self.report_out / "move-list.md").read_text(encoding="utf-8")
         for needle in ("원격 보존 위험", "90일", "사용자 확인이 먼저", "이동·삭제하지 않았다", "같은 파일시스템", "SHA256"):
             self.assertIn(needle, md)
+        # every held row says what lets it go, in the rows, in the counts and in the text
+        held = [m for m in moves if m["hold"]]
+        self.assertTrue(held and all(m["release"] and m["release_kind"] for m in held))
+        self.assertEqual(sum(slot["rows"] for slot in ml["held_by_release"].values()), ml["held_rows"])
+        self.assertEqual(sum(slot["bytes"] for slot in ml["held_by_release"].values()), ml["held_bytes"])
+        self.assertIsNone(summary["readers_read"]["problem"])
+        self.assertTrue(summary["bundles"])
+        self.assertIn("## 묶음마다 누가 읽고 무엇이 되면 풀리나", md)
+        self.assertEqual(md.count("- 풀리는 조건: "), len(held))
+        self.assertIn("보류가 풀리는 조건별: ", text)
         # raw index lists every raw file with a matching SHA256
         index = json.loads((self.report_out / "raw-index.json").read_text(encoding="utf-8"))
         listed = {f["path"]: f for f in index["files"]}
