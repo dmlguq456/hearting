@@ -3810,6 +3810,30 @@
    "en": "rejected",
    "ko": "거절"
   },
+  "fleet.session_panel.request_row_answered": {
+   "en": "answered",
+   "ko": "답함"
+  },
+  "fleet.session_panel.request_row_mine": {
+   "en": "My answer",
+   "ko": "내 답"
+  },
+  "fleet.session_panel.request_row_open": {
+   "en": "to answer",
+   "ko": "답할 것"
+  },
+  "fleet.session_panel.request_row_partial": {
+   "en": "partly answered",
+   "ko": "일부 답함"
+  },
+  "fleet.session_panel.request_row_replied": {
+   "en": "replied",
+   "ko": "답 옴"
+  },
+  "fleet.session_panel.request_row_theirs": {
+   "en": "Answer",
+   "ko": "답"
+  },
   "fleet.session_panel.request_state_cancelled": {
    "en": "cancelled",
    "ko": "취소됨"
@@ -3841,6 +3865,22 @@
   "fleet.session_panel.request_unseen_answer": {
    "en": "answer {state}",
    "ko": "답 {state}"
+  },
+  "fleet.session_panel.requests_answer": {
+   "en": "To answer",
+   "ko": "답할 것"
+  },
+  "fleet.session_panel.requests_done": {
+   "en": "Done",
+   "ko": "끝난 것"
+  },
+  "fleet.session_panel.requests_messages": {
+   "en": "Messages",
+   "ko": "메시지"
+  },
+  "fleet.session_panel.requests_wait": {
+   "en": "Waiting",
+   "ko": "기다리는 것"
   },
   "fleet.session_panel.resources_in_use": {
    "en": "in use",

@@ -1947,6 +1947,11 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         "popup_status",
         # 11-26: the BACKLOG board's keys (scheme A: k/a/d group, t state, / find, Home/End); 11-29 adds o (topic).
         "popup_backlog",
+        # 12-22: the MESSAGES popup's list: its groups, a request's state as this session reads it, whose the latest answer is, and the
+        # labels its `details` rows carry (the popup tells the rows apart by them).
+        *("requests_" + name for name in ("answer", "wait", "done", "messages")),
+        *("request_row_" + name for name in ("open", "partial", "answered", "replied", "mine", "theirs")),
+        *("request_label_" + name for name in ("revision", "delivery", "work", "last", "reports")),
         # 11-15 (panel polish 1): the action under a question to answer here.
         "answer_action",
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
