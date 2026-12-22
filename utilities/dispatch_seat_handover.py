@@ -3282,6 +3282,28 @@ def route_assigned(meta: dict, jobs, *, read_context=None) -> bool:
                for rows in ledgers for row in rows)
 
 
+def route_job(rows, route_id: str):
+    """One depth-1 job of a route, or None. A hand-off moves them all together, so any answers for the route.
+    ``rows`` maps an attempt to ``(status, metadata)`` in registry order."""
+    return next((meta for _status, meta in rows.values()
+                 if eligible_row(meta) and route_identity(meta)[0] == route_id), None)
+
+
+def holder_environment(meta, jobs, environ=None) -> dict:
+    """The environment of a command the runtime runs for this job later: a timer, a watcher. It was armed by
+    whoever held the job then; the command acts for the session that holds it now. A job that never moved, or a
+    lineage that cannot be read, keeps the environment it was armed with."""
+    env = dict(os.environ if environ is None else environ)
+    holder = resolve_recipient("job-holder", metadata=meta, jobs=jobs) if meta else None
+    if holder is None or holder.state != "confirmed":
+        return env
+    from harness_capabilities import CARRIER_ENV, parent_completion
+    from session_route_resume import child_env
+    if env.get(CARRIER_ENV):
+        env[CARRIER_ENV] = "%s:%s" % (parent_completion(holder.harness)["carrier"], holder.session_id)
+    return child_env(holder.harness, holder.session_id, env)
+
+
 def route_document(meta: dict):
     """The route file a row names, only when it is that exact route (id and real hash), else None."""
     from route_identity import route_hash

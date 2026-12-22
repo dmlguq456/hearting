@@ -3966,7 +3966,9 @@ and the runtime appends each handed route's recorded facts to the body. A route 
 moves at once and whole, its owner and its frame legs together, whether a step is running,
 the owner rests between steps, or it passed, failed or was blocked; running work is not
 interrupted, stage workers stay with their owner, and a replacement of the owner reports to
-the receiver. It moves only to a session proven live on the same harness that has not held
+the receiver. From then on anyone else's `start`, `correct` or `close` changes nothing and names
+the holder, whatever became of the owner; what the runtime starts later on its own (a usage-limit
+resume, a lost owner's continuation) starts and reports as the holder at that time. It moves only to a session proven live on the same harness that has not held
 it. Completions that arrive together (one parent cycle, a frame pair) do so per session:
 each session receives together what it holds of them now, and waits only for that. A
 completion the sender already received is not delivered to the receiver again: the sender still

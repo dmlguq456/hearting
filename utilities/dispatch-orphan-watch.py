@@ -286,11 +286,13 @@ def recover_waiting_continuation(args) -> bool | None:
     if outcome not in {"closed", "already-terminal"}:
         materialize(Path(args.jobs), {args.attempt_id}, reason="supervisor-exited")
         return False
+    from dispatch_seat_handover import holder_environment
     from parent_next_directive import entrypoint
     result = subprocess.run([
         sys.executable, entrypoint(args.agent_home, "utilities/capability-route.py"),
         "start", "--route", binding.route_file, "--jobs", str(args.jobs),
-    ], text=True, capture_output=True, check=False, timeout=300)
+    ], text=True, capture_output=True, check=False, timeout=300,
+        env=holder_environment(current, args.jobs))   # this watcher was started under the session that launched it
     receipts = []
     for line in result.stdout.splitlines():
         try:
