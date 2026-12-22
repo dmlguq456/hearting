@@ -18,6 +18,19 @@
   | DB records with `type=preference`, the cross-project user-preference source of truth | durable/global | `analyze-user` → `mem add durable preference` → background exchange after the write; workers receive relevant preferences read-only through `bootstrap-context` |
 
 - **Remote convergence:** Git carries only deterministic immutable v2 operations under `protocol/v2/ops/<prefix>/<op_id>.json`. It never carries a live database, WAL, mutable append log, or correctness-bearing dump. The logical shared state is the pure fold of the complete validated operation set; arrival order, Git topology, batch order, and wall clock are not semantic precedence. Routine synchronization uses a private dedicated exchange path outside every project tree and local configuration root, disables repository hooks and attributes/filter behavior, and stages only allowlisted protocol objects. The home directory is not itself such a project tree even when a session was opened there: it is an ancestor of every default runtime path, so counting it would exclude the shipped exchange location from itself and leave no usable default. Its descendants remain eligible, and a home that genuinely is synchronized needs an explicit exchange path outside it. It never runs from that checkout as an agent instruction-discovery directory and never creates or edits project rules, skills, hooks, settings, ignores, or attributes. Access recency is server-local: reading a record moves its local `last_accessed` and authors no operation, so an operation's prior and post state carry the value that record's own lineage already states rather than the live row's. Digesting the live row instead made a destructive operation's prior evidence unmatchable for any record anyone had read since it was last written, blocking that operation permanently and stalling the whole store's convergence (2026-08-21 field failure).
+- **Project name:** a project is named by its Git remote; a repository without
+  one, by the `.claude-project-id` label at its root; a folder outside Git, by
+  the closest `.claude-project-id` at or above it; and only then by its path.
+  The label travels inside the folder, so a synchronized copy is the same
+  project on every device and at every path. Repositories inside a labelled
+  folder keep their own names. A person decides to label a folder outside Git;
+  no command creates that label. `reattribute --folder` lists the memories
+  still stored under the folder's path names, `--apply` moves them through the
+  same `rekey` as a repository rename, and `reattribute --undo` moves them
+  back. Move only after every device that shares the memory can read folder
+  labels: an older release keeps computing the path name, so it stops seeing
+  moved records and stores new ones under the old name. The order is in
+  `tools/memory/README.md` ("Folder labels").
 - **Repository rename:** foreground `mem sync`, the existing `reattribute`
   command, and eligible routine exchange follow a GitHub rename only when the
   old and current remotes resolve to the same numeric repository ID and the

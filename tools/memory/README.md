@@ -105,11 +105,41 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `delete <id> [--force]` | User-initiated single-record deletion. Pending records require prior consumption or explicit `--force`. |
 | `graduate <id> [--to durable]` | Move a whitelisted working record to durable. |
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
+| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them). See "Folder labels". |
+| `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
 | `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
 | `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch. `--classification-only` removes only this project's classification rows of the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
+
+## Folder labels
+
+A folder outside Git is named by the closest `.claude-project-id` at or above it, so the same folder synchronized to
+another device, at another path, is the same project there. Without a label its name is its path on that device, as
+before. A Git repository keeps its own name (remote, or the label at its own root) even inside a labelled folder.
+
+- **Label a folder:** put one line in `<folder>/.claude-project-id` with a name no other project uses, for example
+  `seminar-2f81`. No command does this for you. Subfolders follow it; a subfolder with its own label is its own project.
+- **Do not label a home folder.** Every unlabelled folder below it would become one project, and devices that share the
+  home folder's path name today would split.
+- **Copying a labelled folder** copies its name: the copy is the same project, since a synchronized copy and a new
+  project started from a copy look alike. To make the copy a separate project, delete its label or write a new name.
+
+Labelling alone hides the memories stored under the path name until they are moved (steps 2 to 5), so do not leave a long
+gap between the steps:
+
+1. Update every device that shares the memory to a release that reads folder labels. An older release still computes the
+   path name: it stops seeing moved records, and keeps storing new ones under the old name.
+2. Label the folder on one device and wait until the synchronized copies on the others have the file.
+3. Run `mem sync` on every device, so no unsent change is left under an old name.
+4. In the folder on one device, run `mem reattribute --folder`, read the list, then run it again with `--apply`.
+5. Run `mem sync` there, then on the others. On a device whose copy had its own path name, repeat step 4: only that
+   device can tell which folder the name belonged to. Running it again later also collects anything stored late.
+
+To go back, run the printed `mem reattribute --undo …`, `mem sync` on every device, and delete the label. A folder that
+gains a Git remote after it was labelled is named by the remote; keep the label file and run the same `--folder` command
+there to bring its memories along.
 
 ## Herdr recovery record
 

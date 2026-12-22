@@ -194,6 +194,32 @@ def _seed_marker(marker):
     return val
 
 
+def _folder_label(folder):
+    """The text of ``folder``'s own ``.claude-project-id``, or ''."""
+    try:
+        return (folder / ".claude-project-id").read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _folder_label_above(cwd):
+    """The label of the closest labelled folder at or above ``cwd`` outside git, or ''.
+
+    A repository git gave no answer for keeps its path name instead of taking
+    an outer folder's label. An empty ``.git`` directory is not a repository.
+    """
+    try:
+        here = Path(cwd).resolve()
+        for folder in (here, *here.parents):
+            if (folder / ".git").is_file() or (folder / ".git" / "HEAD").exists():
+                return ""
+            if os.path.lexists(folder / ".claude-project-id"):
+                return _folder_label(folder)
+    except Exception:
+        pass
+    return ""
+
+
 def _decode_enc_cwd(enc):
     """Resolve an encoded cwd to an existing absolute path, or return None."""
     if not enc or not enc.startswith("-"):
@@ -839,9 +865,9 @@ def _logical_project_namespace(con, serving_project):
         if payload["provenance"]["source"] == serving_project:
             logical.add(row[0])
             identities.append(row[2])
-    if len(logical) > 1:
-        raise sync_v2.SyncInvariantError("serving project has conflicting repository identities")
-    return next(iter(logical), serving_project), sorted(identities)
+    # Several old names may have moved to one address. The fold treats them as
+    # one project, so any of them serves; the smallest keeps the choice stable.
+    return min(logical, default=serving_project), sorted(identities)
 
 
 # ---------- write gate · dedup ----------
@@ -1423,6 +1449,36 @@ def _emit_reattribute_result(result, json_output):
                      "undone", "already-undone")
 
 
+def _emit_folder_move(result, json_output):
+    """Print one `reattribute --folder` outcome; True unless it was refused or put off."""
+    state, moves = result["state"], result["migrations"]
+    if json_output:
+        print(json.dumps(result, sort_keys=True, ensure_ascii=False))
+    elif state == "refused":
+        sys.stderr.write(f"[reattribute] refused: {result['reason']} ({result['folder']})\n")
+        if result["reason"] == "no-one-line-folder-label":
+            sys.stderr.write("  put one line with a name no other project uses in "
+                             "<folder>/.claude-project-id first\n")
+        for name, reason in result.get("refused", {}).items():
+            sys.stderr.write(f"  {name}: {reason}\n")
+    else:
+        print(f"[reattribute] {result['folder']} → {result['to']}")
+        for item in moves:
+            note = f" ({item['reason']})" if item.get("reason") else ""
+            print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}")
+        if state == "no-op":
+            print("  nothing to move")
+        elif state == "planned":
+            print("  nothing was changed. Move them with --apply once every device that shares this memory "
+                  "reads folder labels; an older release stops seeing moved records.")
+        elif state == "deferred":
+            print("  run `mem sync`, then the same command again for the names not moved")
+        undo = [item["migration_id"] for item in moves if item["state"] == "applied"]
+        if undo:
+            print("  undo: mem reattribute --undo " + " ".join(undo))
+    return state not in ("refused", "deferred")
+
+
 def _github_repository(key):
     """Read repository identity through the user's existing gh authentication."""
     match = re.fullmatch(r"git:github\.com/([^/]+)/([^/]+)", key or "")
@@ -1455,6 +1511,15 @@ def _repository_rename_evidence(old, current, current_repository=None):
 
 _REPOSITORY_REKEY_FORMAT = "repository-rekey-v1"
 _REPOSITORY_REKEY_EVIDENCE = re.compile(r"^github-repository-id:[1-9][0-9]*$")
+_FOLDER_LABEL_EVIDENCE = re.compile(r"folder-label:([^\x00-\x1f\x7f]+)")
+
+
+def _rekey_evidence_holds(old, current, evidence):
+    """A repository ID covers two GitHub addresses; a folder label must name one side."""
+    if _REPOSITORY_REKEY_EVIDENCE.fullmatch(evidence):
+        return old.startswith("git:github.com/") and current.startswith("git:github.com/")
+    label = _FOLDER_LABEL_EVIDENCE.fullmatch(evidence)
+    return label is not None and "id:" + label.group(1) in (old, current)
 
 
 def _repository_rekey_reason(metadata):
@@ -1484,12 +1549,10 @@ def _repository_rekey_metadata(payload):
             or not isinstance(metadata.get("migration_id"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", metadata["migration_id"])
             or not isinstance(metadata.get("old"), str)
-            or not metadata["old"].startswith("git:github.com/")
             or not isinstance(metadata.get("current"), str)
-            or not metadata["current"].startswith("git:github.com/")
             or metadata["old"] == metadata["current"]
             or not isinstance(metadata.get("evidence"), str)
-            or not _REPOSITORY_REKEY_EVIDENCE.fullmatch(metadata["evidence"])
+            or not _rekey_evidence_holds(metadata["old"], metadata["current"], metadata["evidence"])
             or not isinstance(metadata.get("backup_sha256"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", metadata["backup_sha256"])):
         return None
