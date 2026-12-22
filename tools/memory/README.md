@@ -126,7 +126,7 @@ before. A Git repository keeps its own name (remote, or the label at its own roo
 - **Copying a labelled folder** copies its name: the copy is the same project, since a synchronized copy and a new
   project started from a copy look alike. To make the copy a separate project, delete its label or write a new name.
 
-**Update every device first.** An older release (up to v4.125.2, any without `mem reattribute --folder`) that receives a
+**Update every device first.** An older release (any without `mem reattribute --folder`) that receives a
 move can stop its whole memory exchange: once two or more old names were gathered under one label, `mem sync` there can
 end with `serving project has conflicting repository identities`, and nothing is sent or received for any project until
 that device is updated. It also stops seeing the moved records and keeps storing new ones under the old name. The command

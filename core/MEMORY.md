@@ -30,8 +30,8 @@
   back. A path name that also fits a folder of another project is listed as an
   overlap and moves only when `--from` names it. **Moving is safe only once
   every device that shares the memory runs a release with this command.** An
-  older one (up to v4.125.2) that receives a move can stop its memory exchange
-  for every project, not only this one; it also stops seeing the moved records
+  older one that receives a move can stop its memory exchange for every
+  project, not only this one; it also stops seeing the moved records
   and stores new ones under the old name. The order is in
   `tools/memory/README.md` ("Folder labels").
 - **Repository rename:** foreground `mem sync`, the existing `reattribute`

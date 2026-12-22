@@ -1453,7 +1453,7 @@ def _emit_reattribute_result(result, json_output):
 
 _FOLDER_MOVE_WARNING = (
     "every device that shares this memory must already run a release that has this command; "
-    "on an older one (up to v4.125.2), receiving a move can stop its memory exchange for every project")
+    "on an older one, receiving a move can stop its memory exchange for every project")
 
 
 def _emit_folder_move(result, json_output):
