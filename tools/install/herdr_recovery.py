@@ -463,9 +463,10 @@ def normalize_state(raw, *, strict=False):
         if not isinstance(scope, str) or not re.fullmatch(r"[A-Za-z]{1,32}", scope):
             raise RecoveryError("inconsistent-state", "agent_panel_scope")
         state["agent_panel_scope"] = scope
-    if "sidebar_width" in raw:
+    # Recent Herdr versions serialize unset sidebar preferences as null.
+    if "sidebar_width" in raw and (strict or raw["sidebar_width"] is not None):
         state["sidebar_width"] = _int(raw["sidebar_width"], "sidebar_width", 0, 1000)
-    if "sidebar_section_split" in raw:
+    if "sidebar_section_split" in raw and (strict or raw["sidebar_section_split"] is not None):
         split = raw["sidebar_section_split"]
         if isinstance(split, bool) or not isinstance(split, (int, float)) or not 0 <= split <= 1:
             raise RecoveryError("inconsistent-state", "sidebar_section_split")

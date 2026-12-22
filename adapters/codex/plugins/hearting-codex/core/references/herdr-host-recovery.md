@@ -34,7 +34,8 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   --json` > the XDG default (`$XDG_CONFIG_HOME/herdr`, named sessions under `sessions/NAME`). `HERDR_CONFIG_PATH`
   alone does not relocate Herdr's state. Reading is read-only: the live server's state is never moved, locked or
   written, and Herdr 0.6.6 schema `version 3` is the only schema read; any other version is refused as
-  `unsupported-schema`.
+  `unsupported-schema`. An unset sidebar width or divider position may be saved as `null`. Recovery
+  omits those optional preferences from its portable state and Herdr uses its defaults on restore.
 * **Backup root.** `--backup-root`, else `HEARTING_RECOVERY_BACKUP_ROOT`; nothing else is guessed. Unset is
   `backup-root-unresolved`, a missing mount `backup-root-unavailable` (both exit 3), a repository or report tree, or
   a root not owned by you or writable by others, `backup-root-insecure`. Each generation lives in
