@@ -139,7 +139,7 @@ from peer_steward_status import (  # noqa: F401
 )
 from peer_steward_native import (  # noqa: F401
     _closed_registered_route_outcome, _FLUSH_MAX_ROWS,
-    _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _message_obligation_id,
+    _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _has_completion, _message_obligation_id,
     _native_continuation_message, _NATIVE_QUEUE_MESSAGE_LIMIT, _native_user_message_sources,
     native_agent, native_lifetime,
     _resume_native_receiving_turn, _settle_claude_native_dispatch_receipt,
@@ -3503,6 +3503,9 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
     _HERDR_SESSION = None if server == "default" else server
     try:
         _retire_cutover(duty)
+        if read_context is not None:
+            # The cutover may have just moved this seat's work: read that, not the pass's lineage.
+            read_context.invalidate_lineage_graph()
         subject = _retire_subject_state(duty)
         if subject == "gone":
             _complete_gone_retire(store, duty)
@@ -6984,6 +6987,22 @@ def _sent_by_another_duty(record, owner, store, recipient):
             and transfer.get("state") in {"pending", "queued", "unverified"})
 
 
+def _gate_was_told(jobs, storage, row, record):
+    """Whether a session that held the job was already given this question, by its hook, courier, plugin or the runner:
+    a courier's own fence on the record says so for a Codex queue, and the native record of each such session for the
+    rest, which settles it. What cannot be looked up proves nothing."""
+    import dispatch_pending_delivery as pending
+    from dispatch_seat_handover import job_sessions
+    fence = pending.read_submission_fence(jobs.parent, storage, record["delivery_id"])
+    if fence and fence["state"] != "not-accepted":
+        return True
+    for harness, sid in job_sessions(row.metadata, jobs) if record.get("attempts") else ():
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RuntimeError):
+            if _has_completion(jobs.parent, storage, row, record, jobs, harness, sid):
+                return True
+    return False
+
+
 def _resume_registered_obligation(duty, store, *, read_context=None):
     """Wake an exact restored recipient through the existing durable peer courier."""
     intent = duty.get("intent") or {}
@@ -7253,6 +7272,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
         if not notice_id and row.status in {"open", "running"}:
             records, _ = addressed_records(jobs.parent, parent_completion(recipient_harness)["carrier"], recipient_sid)
+            # A question first: a notice this pass cannot send must not keep it waiting.
+            records = sorted(records, key=lambda r: not is_human_gate_record(r))
             record = next((r for r in records if row.attempt_id in (r.get("attempt_ids") or [])
                            and (is_human_gate_record(r) or
                                 r.get("receipt", {}).get("kind") == "supervision")), None)
@@ -7264,14 +7285,19 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                 and _settle_claude_native_dispatch_receipt(
                     jobs.parent, storage_recipient, row, recipient_sid, record)):
             return
+        gate = is_human_gate_record(record)
+        if gate and _gate_was_told(jobs, storage_recipient, row, record):
+            return
         # Read-pass snapshots save parsing only. The exact identity and
         # recipient are read again immediately before claiming the delivery.
         fresh_row = fresh_recipient_row()
         if fresh_row is None:
             return
         row = fresh_row
-        if recipient_harness == "claude" and not notice_id and row.status == "done":
-            # A Claude completion is injected only through a resting shell. Anywhere
+        if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
+            return  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
+        if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
+            # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would
             # keep the turn's Stop and the next input from carrying it.
             import session_shell
@@ -7333,10 +7359,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                    for aid in attempt_ids])
             seed_notice = bool(notice_id and len(claimed_members) == 1
                                and member_id == delivery_id)
-            if stall_notice:
+            if stall_notice or is_human_gate_record(stored_member):
                 matching_rows = [candidate for candidate in matching_rows
                     if candidate is not None and candidate.status in {"open", "running"}
-                    and candidate.attempt_id == member_receipt.get("owner_attempt_id")]
+                    and (not stall_notice or candidate.attempt_id == member_receipt.get("owner_attempt_id"))]
             else:
                 matching_rows = [candidate for candidate in matching_rows
                     if candidate is not None and candidate.status == "done"
@@ -7447,8 +7473,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                                                      read_context=read_context)
                     if (not notice_is_current(member["record"]) or latest_row is None
                             or latest_row.status not in {"open", "running"}
-                            or effective_parent(latest_row.metadata, jobs,
-                                                read_context=read_context) != recipient_sid):
+                            or effective_parent(latest_row.metadata, jobs) != recipient_sid):
                         for pending_member in transfer_members:
                             pending.release_claim(jobs.parent, storage_recipient,
                                 pending_member["delivery_id"], claim_owner=claim_owner)
@@ -8052,7 +8077,10 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
 
     ``between_duties`` runs after each non-notice duty, so the runner can hand
     a notice accepted meanwhile to its courier instead of the next pass.
+    Returns the ids of the retire duties it ran; one it left (an older runner
+    holds ``runner.lock``) is not among them.
     """
+    ran_retires = set()
     if duties is None:
         duties = _runner_duties(store, store.list())
     retry_state = {} if retry_state is None else retry_state
@@ -8106,6 +8134,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
             elif kind == "retire":
                 with peer_obligations.legacy_runner_lock(store) as acquired:
                     if acquired:
+                        ran_retires.add(duty_id)
                         _resume_retire_obligation(
                             duty, store, read_context=read_context,
                             persist_followup=True, runner_lock_held=True)
@@ -8145,6 +8174,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     attempts + 1)
             else:
                 retry_state.pop(duty_id, None)
+    return ran_retires
 
 
 # A group that sends nothing on its turn (its recipient away, its transfer still
@@ -9414,13 +9444,17 @@ def cmd_obligation_runner(args):
                 retry_state=duty_retry_state, notice_selection=notice_selection,
                 runner_incarnation=runner_incarnation)
 
-        with _shared_revision_pass(), _steward_relation_pass():
-            _reconcile_obligations(store, duties, read_context=read_context,
-                                   retry_state=duty_retry_state,
-                                   notice_selection=notice_selection,
-                                   runner_incarnation=runner_incarnation,
-                                   settlement_context=settlement_context,
-                                   between_duties=deliver_new_notices)
+        # One lineage observation serves every duty of this pass (each registered duty otherwise
+        # re-stats every seat ledger). A seat handed over meanwhile is seen by the next pass; the
+        # checks right before a send read lineage without this context.
+        with _shared_revision_pass(), _steward_relation_pass(), read_context.pinned_lineage():
+            ran_retires = _reconcile_obligations(
+                store, duties, read_context=read_context,
+                retry_state=duty_retry_state,
+                notice_selection=notice_selection,
+                runner_incarnation=runner_incarnation,
+                settlement_context=settlement_context,
+                between_duties=deliver_new_notices)
         if service_current:
             retired_for_exec.clear()
             peer_obligations.exec_service_runner(
@@ -9437,7 +9471,7 @@ def cmd_obligation_runner(args):
             _reconcile_external_obligations(
                 store, service_current=service_current, snapshot=external_snapshot,
                 settlement_context=settlement_context,
-                handled=frozenset(duty["id"] for duty in duties))
+                handled=ran_retires)
         _release_freed_memory(min_interval=0.0)
         with contextlib.suppress(Exception):
             settlement_context.checkpoint_settled_proofs(min_interval=0.0)

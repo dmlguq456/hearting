@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import contextlib
+import dataclasses
 import importlib.util
 import errno
 import io
@@ -243,6 +244,26 @@ class RunnerWaitSignalTest(unittest.TestCase):
         self._readiness_rounds(observe, rounds=1)
         self.assertEqual(answers, ["live", "live"])
         self.assertEqual(walks_seen, [1, 1], "one new walk each, only for the newer attempt")
+
+    def test_an_attempt_started_in_the_walks_own_clock_tick_is_read_again(self):
+        # An equal start tick cannot say which came first, so the walk may not call the
+        # attempt ended: its child may have been born after /proc was listed.
+        import dispatch_contract_process as proc
+        older = self._ended_attempt_row("att-older")
+        with proc.process_table_scan_scope(lazy=True):
+            proc.attempt_process_quiescence(older)                   # takes the shared walk
+            leader = subprocess.Popen(
+                ["sh", "-c", "sleep 30 &"], start_new_session=True,
+                env={**os.environ, contract.ATTEMPT_DESCENDANT_ENV: "att-same-tick"})
+            row = self._attempt_row(leader.pid, "att-same-tick")
+            leader.wait()                                            # only the child remains
+            shared = proc._PROCESS_TABLE_SCAN.get()
+            shared._scan = dataclasses.replace(shared._scan, taken=int(row["pid_start"]))
+            try:
+                self.assertEqual(proc.attempt_process_quiescence(row).state, "live")
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(leader.pid, signal.SIGKILL)
 
     def test_cleanup_reached_from_an_observer_pass_reads_processes_itself(self):
         # A join inside the readiness round runs parent-close recovery and a lost watcher's

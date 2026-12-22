@@ -239,6 +239,30 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         return ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n"
                 "<system-reminder>\n" + text + "\n</system-reminder>")
 
+    BACKGROUND_TASK = ("<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
+                       "<summary>Background command \"build\" completed</summary>\n</task-notification>")
+
+    def queued(self, *notes):
+        """Claude Code queues these behind a tool, the conversation is compacted, and the turn that
+        follows takes all of them at once (the rows of 2026-12-23 00:20-00:23, in their order)."""
+        self.tool_returned()
+        self.transcript(*({"type": "queue-operation", "operation": "enqueue", "content": note} for note in notes),
+                        {"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"},
+                        {"type": "user", "isCompactSummary": True, "message": {"content": "The summary so far."}},
+                        *({"type": "queue-operation", "operation": "dequeue"} for _note in notes))
+
+    def taken(self, note):
+        """Claude Code puts one notification into the turn: the prompt hook runs first, then the
+        transcript shows the notification. Returns everything the model reads for it."""
+        context = self.prompt(note)
+        self.transcript({"type": "user", "origin": {"kind": "task-notification", "producer": "session-task"},
+                         "promptSource": "system", "turnOrigin": "task_notification",
+                         "message": {"content": note}})
+        return [note, context]
+
+    def times_received(self, read):
+        return sum(self.meta["delivery_id"] in text for text in read)
+
     def lease_expired(self):
         """The rewake's claim lease has run out, as it does behind any longer tool call."""
         ahead = self.records()[0]["claim_deadline_ns"] - time.monotonic_ns() + 1
@@ -318,6 +342,63 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         with self.lease_expired():
             self.assertIn(self.meta["delivery_id"], self.prompt("어떻게 됐어?"))
         self.assertEqual(self.records()[0]["state"], "acked")
+
+    def check_a_wake_taken_with_another_notification_is_read_once(self, opener):
+        self.tool_running()
+        code, body = self.carry()
+        self.assertEqual(code, 2)
+        wake = self.notification(body)
+        self.queued(opener, wake)
+        with self.lease_expired():
+            read = [*self.taken(opener), *self.taken(wake), self.stop()]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_a_wake_taken_behind_another_runs_wake_is_not_carried_by_that_ones_prompt(self):
+        # 2026-12-23 00:23: two wakes waited out a compaction. The turn took both, and the first
+        # one's prompt hook read the second as lost and carried its completion too.
+        self.check_a_wake_taken_with_another_notification_is_read_once(
+            self.notification("another run's completion"))
+
+    def test_a_wake_taken_behind_a_background_tasks_notification_is_not_carried_by_its_prompt(self):
+        self.check_a_wake_taken_with_another_notification_is_read_once(self.BACKGROUND_TASK)
+
+    def test_a_wake_lost_from_a_turn_another_notification_opened_is_made_up_by_its_stop(self):
+        self.tool_running()
+        self.assertEqual(self.carry()[0], 2)
+        self.queued(self.BACKGROUND_TASK)
+        with self.lease_expired():
+            read = self.taken(self.BACKGROUND_TASK)
+            self.assertEqual(self.times_received(read), 0)
+            read.append(self.stop())
+        self.assertEqual(self.times_received(read), 1)
+
+    def test_a_wake_lost_with_the_session_is_carried_by_the_sweep_of_the_next_typed_prompt(self):
+        # The turn fails and the session is gone with its queue. What opens the resumed one is a
+        # notification whose turn fails before any Stop too; the person's next prompt still gets
+        # the completion, once.
+        failed = {"type": "assistant", "isApiErrorMessage": True,
+                  "message": {"content": [{"type": "text", "text": "API Error"}]}}
+        self.tool_running()
+        code, body = self.carry()
+        self.assertEqual(code, 2)
+        self.transcript({"type": "queue-operation", "operation": "enqueue", "content": self.notification(body)})
+        self.tool_returned()
+        self.transcript(failed)
+        with self.lease_expired():
+            read = self.taken(self.BACKGROUND_TASK)
+            self.transcript(failed)
+            self.assertEqual(self.times_received(read), 0)
+            read += [self.prompt("어떻게 됐어?"), self.prompt("그다음 말")]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual(self.records()[0]["state"], "acked")
+        self.assertTrue(self.records()[0]["acked_by"].startswith("session-sweep:"))
+
+    def test_a_completion_no_wake_was_sent_for_is_still_carried_by_a_notifications_prompt(self):
+        self.assertEqual(self.wait(), ("ready", "terminal-quiescent"))
+        self.assertEqual(self.records()[0]["state"], "pending")
+        self.assertEqual(self.times_received(self.taken(self.BACKGROUND_TASK)), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def test_a_person_who_goes_on_first_gets_the_completion_and_the_hook_stays_silent(self):
         self.transcript({"type": "assistant", "message": {"content": [{"type": "text", "text": "기다립니다."}]}})
