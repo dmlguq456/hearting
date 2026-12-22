@@ -14,7 +14,7 @@ import shutil
 import stat
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_identity
@@ -1192,6 +1192,7 @@ def _scan_layout(root: Path) -> _LayoutScan:
     `scan.blockers` names each entry that did so, with its path from the root and the reason."""
     scan = _LayoutScan({}, {}, {}, set(), True)
     unknown: List[Tuple[int, str, str, Path]] = []  # the folders with no ID, settled once the folders are all read
+    damaged: Set[Path] = set()  # the folders whose `.cycle.json` cannot be read
     base = Path(root) / "campaigns"
     try:
         names = sorted(os.listdir(str(base)))
@@ -1248,7 +1249,7 @@ def _scan_layout(root: Path) -> _LayoutScan:
             if child == "cycles":
                 scan.block(root, path, "old-cycles-layout")  # moves are not judged from it
                 continue
-            cycle_id = _folder_cycle_id(path)
+            cycle_id = _folder_cycle_id(path, damaged=damaged)
             if cycle_id is None:
                 unknown.append((len(scan.blockers), campaign_id, child, path))
                 scan.block(root, path, "not-a-cycle")
@@ -1262,6 +1263,11 @@ def _scan_layout(root: Path) -> _LayoutScan:
             scan.cycles[cycle_id] = path
             scan.folder_campaign[cycle_id] = campaign_id
             import artifact_request
+            # Most cycles hold no execution: their marker and record are not opened again to learn that. A damaged
+            # marker still goes to `members`, whose refusal ends the scan before a hand-made change is recorded
+            # that the campaign's index, which refuses that marker too, could not follow.
+            if path not in damaged and not artifact_request.has_execution_folder(path):
+                continue
             for member in artifact_request.members(root, path):
                 member_id = member.name
                 if member_id in scan.cycles or member_id in scan.duplicates:
