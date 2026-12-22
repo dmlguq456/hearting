@@ -95,6 +95,7 @@ def _delivery_heads() -> tuple[str, ...]:
     import dispatch_session_sweep as sweep
     import dispatch_supervision
     import human_gate_receipt
+    import notice_text
     headers = (sweep.GATE_DELIVERY_HEADER, sweep.NOTICE_DELIVERY_HEADER,
                sweep.COMPLETION_DELIVERY_HEADER, sweep._PREVIOUS_GATE_DELIVERY_HEADER,
                sweep._SHIPPED_V440_GATE_DELIVERY_HEADER,
@@ -102,7 +103,9 @@ def _delivery_heads() -> tuple[str, ...]:
                sweep._SHIPPED_COMPLETION_DELIVERY_HEADER, sweep._SHIPPED_NOTICE_DELIVERY_HEADER,
                sweep._LEGACY_COMPLETION_DELIVERY_HEADER, sweep.OVERFLOW_HEADER,
                "AGENT_HARNESS_COMPLETION_V1", human_gate_receipt.NATIVE_HEAD)
-    return tuple(header + "\n" for header in headers) + (dispatch_supervision.NEEDS_ATTENTION_HEAD,)
+    headers += sweep.delivery_header_forms()
+    return tuple(header + "\n" for header in headers) + notice_text.forms(
+        "notice.header.supervision_attention", dispatch_supervision.NEEDS_ATTENTION_HEAD)
 
 
 def _bound_record(delivery_id: str, digest: str, storage_recipient: str, roots) -> dict | None:
@@ -552,7 +555,8 @@ def legacy_claude_receipt_bindings(root: str | Path, recipient_kind: str,
                 continue
             try:
                 from dispatch_session_sweep import _bounded_receipt_text
-                rendered = {_bounded_receipt_text(record)}
+                import notice_text
+                rendered = {_bounded_receipt_text(record, lang) for lang in notice_text.LANGUAGES}
                 if receipt.get("kind") == "supervision":
                     from dispatch_supervision import CONTINUED_KEY, continue_for_parent
                     try:
@@ -561,7 +565,8 @@ def legacy_claude_receipt_bindings(root: str | Path, recipient_kind: str,
                     except (OSError, RuntimeError, TypeError, ValueError):
                         continued = None
                     if continued:
-                        rendered.add(_bounded_receipt_text({**record, CONTINUED_KEY: continued}))
+                        rendered.update(_bounded_receipt_text({**record, CONTINUED_KEY: continued}, lang)
+                                        for lang in notice_text.LANGUAGES)
                 if any(value and value in text for value in rendered):
                     matches.append((storage, record))
             except (KeyError, TypeError, ValueError, RuntimeError):

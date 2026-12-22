@@ -692,6 +692,15 @@ STEWARD_STEPS = (
 )
 
 
+def _notice_header_heads(sweep) -> tuple[str, ...]:
+    """How the notice header line starts, in every language the measured tree can word it."""
+    try:
+        import notice_text
+    except ImportError:  # a tree from before notices followed the declared language
+        return ("Hearting notice",)
+    return ("Hearting notice", *notice_text.forms("notice.header.notice", sweep.NOTICE_DELIVERY_HEADER))
+
+
 def _steward(scenario: Scenario) -> dict:
     """The periodic steward check, through the tree's own `steward_check` and notice carrier."""
     import peer_obligations
@@ -735,7 +744,8 @@ def _steward(scenario: Scenario) -> dict:
                 sweep.ack_delivered(scenario.state, sid, records_out, acked_by="fixture-steward")
                 duty = store.get(SC.duty_id(harness, sid))
                 SC.advance(duty, store, now=due + 100)
-            header = next((line for line in text.splitlines() if line.startswith("Hearting notice")), "")
+            header = next((line for line in text.splitlines()
+                           if line.startswith(_notice_header_heads(sweep))), "")
             steps.append({"step": index, "label": label, "woke": bool(text), "chars": len(text),
                           "fixed_header_chars": len(header), "text": text})
     return {"steps": steps, "wakes": sum(step["woke"] for step in steps),

@@ -29,24 +29,28 @@ def gateway_delivery_id(receipt: dict) -> str:
     return codec(receipt).gateway_delivery_id(receipt)
 
 
-def context(receipt: dict, delivery_id: str) -> dict:
-    return codec(receipt).context(receipt, delivery_id)
+def context(receipt: dict, delivery_id: str, lang: str | None = None) -> dict:
+    # Only a supervision notice is worded at render time; the others carry their stored words.
+    options = {"lang": lang} if lang and receipt.get("kind") == "supervision" else {}
+    return codec(receipt).context(receipt, delivery_id, **options)
 
 
 class NativeTextError(ValueError):
     """The notice codec's native context does not name exactly one text value."""
 
 
-def native_text(receipt: dict) -> str:
+def native_text(receipt: dict, lang: str | None = None) -> str:
     """The text a native queue carries for one notice, before its receipt marker.
 
     One rendering for the producer and for a reader that asks whether a prompt is
-    exactly that notice; it depends only on the stored receipt.
+    exactly that notice; it depends only on the stored receipt and ``lang``
+    (default: the declared language). A reader matching sent text takes every
+    language: the sender may have had another one.
     """
     if receipt.get("kind") == "notice":
         import session_notice
         return session_notice.render_text(receipt)
-    additional = context(receipt, gateway_delivery_id(receipt)).get("additionalContext")
+    additional = context(receipt, gateway_delivery_id(receipt), lang).get("additionalContext")
     values = [value.get("value") for value in additional.values()
               if isinstance(value, dict) and isinstance(value.get("value"), str)] \
         if isinstance(additional, dict) else []
