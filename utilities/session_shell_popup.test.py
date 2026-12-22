@@ -253,7 +253,8 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
         if(c&&c.isBgRGB()){found='#'+c.getBgColor().toString(16).padStart(6,'0');break;}}}checks.strip_bg=found;}
     await key('\x1d',0);frames.popup=await until(has('p 패널 펼치기'),'the popup naming `p`');
     await key('p',0);frames.opened=await until(s=>has('REPO')(s)&&!box(s),'the panel opened by `p`');
-    await key('\x1d',0);await until(s=>!!box(s),'the popup again');await key('r',0);frames.read=await until(s=>has('✉')(s)&&has('MESSAGES')(s),'the messages popup');
+    await key('\x1d',0);await until(s=>!!box(s),'the popup again');await key('r',0);frames.messages=await until(has('╭─ MESSAGES'),'the messages popup');
+    await key('r',0);frames.read=await until(s=>has('✉')(s)&&has('MESSAGES')(s),'the deliveries read');
     await key('\x1b',0);frames.closed=await until(s=>has('REPO')(s)&&!box(s),'the popup closed');
     fs.writeFileSync(cfg.result,JSON.stringify({frames,checks}));return;
   }
@@ -555,13 +556,14 @@ class SessionShellPopupTest(unittest.TestCase):
         frames = self.popup(harness, 'empty')['frames']
         # Folded at 90 columns, with no question waiting Ctrl+] opens a popup whose keys name `p`; `p`
         # opens the panel (the keyboard's way to unfold it, 11-15) and closes the popup; `r` is the
-        # messages' popup; the panel stays open after it.
+        # messages' popup, and there the reading of the deliveries' own records (12-22: not before it is pressed); the panel stays open after it.
         folded, popup, opened = ('\n'.join(frames[name]) for name in ('folded', 'popup', 'opened'))
         self.assertNotIn('REPO', folded)
         self.assertIn('p 패널 펼치기', popup)
         self.assertNotIn('REPO', popup)
         self.assertIn('REPO', opened)
         self.assertNotIn('╭─ ', opened)
+        self.assertNotIn('✉', '\n'.join(frames['messages']))
         read = '\n'.join(frames['read'])
         self.assertIn('✉', read)
         self.assertIn('MESSAGES', read)

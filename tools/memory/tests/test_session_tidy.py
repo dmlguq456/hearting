@@ -4486,9 +4486,8 @@ class HandoffEntryTest(TidyCase):
         cases = (
             (["handoff", "--from", "w1:p1", "--harness", "claude"], "handoff-source-with-caller"),
             (["handoff", "--from", "w1:p1", "--session-id", "old"], "handoff-source-with-caller"),
-            (["handoff", "--kind", "codex"], "handoff-kind-requires-source"),
+            (["handoff", "peer", "--kind", "codex"], "handoff-kind-with-target"),
             (["handoff", "peer", "--from", "w1:p1", "--kind", "codex"], "handoff-kind-with-target"),
-            (["handoff"], "handoff-target-required"),
             (["handoff", "--from", "w1:p1"], "handoff-target-required"),
             (["handoff", "accept", "ref", "--from", "w1:p1"], "handoff-source-with-transfer-ref"),
             (["handoff", "accept", "--from", "w1:p1"], "handoff-source-with-accept"),

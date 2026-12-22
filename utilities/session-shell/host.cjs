@@ -72,6 +72,7 @@ const settingsPopup=require('./settings-popup.cjs');
 const statusList=require('./status-list.cjs');
 const backlogBoard=require('./backlog-board.cjs');
 const boardLine=require('./board-line.cjs');
+const composerKeys=require('./composer-keys.cjs');
 let displayConfiguration={...panelView.defaults};
 try{displayConfiguration=JSON.parse(process.env.HEARTING_SHELL_LAYOUT||'{}');}catch{}
 // Spec rule 49 (d): a window too narrow for the open panel starts with it folded.
@@ -260,6 +261,9 @@ let pick = null, pressed = null;
 // The screen revision the native had painted when its last native-bound byte arrived, and when
 // (monotonic ms) it arrived. A successor counts from its own start: it knows no earlier key's time.
 let keyRevision = -1, keyAt = performance.now();
+// The same revision for the last key that moved `typed`: a key that types nothing (an Esc pressed
+// again over a box the first one emptied) owes no paint of its own.
+let typedRevision = -1;
 // The input frontier after the last byte that may have put a character into the composer (text, a
 // paste, an Enter, a key whose meaning the native decides). Bytes after it are keys and reports that
 // cannot (QUIET_KEY): once they are quiet, an empty composer on screen needs no repaint after them.
@@ -270,6 +274,16 @@ let typed = 0;
 // it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
 // deciding whether the native owes a repaint (R2 review: one frontier served both before).
 let edited = 0;
+// What those keys may have left there that an empty-looking box does not show (`composer-keys.cjs`).
+let composer = composerKeys();
+// The native's caret, for the screen reading that proves such a box empty, and what makes it doubtful.
+// Codex and OpenCode show their caret only where the keys go (an OpenCode dialog takes it or hides
+// it); Claude parks a hidden one in its composer, focused or not.
+function composerCaret() {
+  if(harness!=='claude'&&!cursorVisible)return {};
+  const buffer=terminal.buffer.active;
+  return {caret:[buffer.cursorX,buffer.baseY+buffer.cursorY-buffer.viewportY],caretDoubt:composer.doubt()};
+}
 // True while every key since the last printable one is a delete key (Backspace,
 // Delete, Ctrl-U): the person erased the draft, so a layout read of the painted
 // screen may be believed again (designer A, 2026-12-14). A boolean over key
@@ -277,8 +291,8 @@ let edited = 0;
 let eraseStreak = false;
 // The frontier of the last mouse report the native read (a click's press or release: QUIET_KEY,
 // so `typed` does not move for it). A click can move OpenCode's focus to a dialog or its terminal
-// pane while the composer still reads empty, so its quiet settle below excludes a mouse report
-// taken after the last submitted turn; that turn's frontier passing it clears the exclusion.
+// pane while the composer still reads empty, so after one only its caret in the composer proves
+// that box empty (`composerTouched`).
 let moused = 0;
 // Why the last reading kept the window from taking a message (`status().hold`): what this host
 // knows, for the sender's record (`peer-message` pending row `held`). Empty while it takes one.
@@ -297,6 +311,8 @@ const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // native repaints its old screen before the keys' own. Only compared at a reading that comes anyway
 // (a courier pass's status, an idle transition); nothing waits for it.
 const KEY_QUIET_MS = 2000;
+// A terminal sends an Alt or cursor key's bytes together; an Esc followed later than this is one key.
+const LONE_ESC_MS = 100;
 let last = [], nativeLast = [], nativeGap = [], footer = '', footerSegments = [], footerLast = '\0', panelRows = [], panelLines = [], projectionKey = '';
 let sourceError, fleetView,blockCursor;
 const deliveries = new Map(), calls = new Map(), watchers = new Map(), displayVTs = new Set(), retireKeys = new Set();
@@ -513,7 +529,8 @@ function readAction(extra,operation='action',own=false) {
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
     // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save;
     // 12-10: and its line step, the same)
-    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='steward'||
+    // (12-22: so is the settings window's one look at the agent CLIs: each CLI's own check ends by itself, and the window never waits on it)
+    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='harness-settings'||operation==='steward'||
       operation==='board'&&(extra.step==='save'||extra.step==='line');
     const timer=writing?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
@@ -1766,7 +1783,7 @@ function openPopup(name,open='',page=false){
   if(name==='ROUTE'&&!table.loaded)Object.assign(table,routeFirst(table)||{});
   if(block.focused)block.leave();
   if(name==='MESSAGES'){
-    blockAction('r');
+    // (12-22: the deliveries' own records, `peer-message ref=…`, are read under the list by `r` alone: each message says its delivery already)
     askPast(table);
     messagesOpen(table,open);
   }
@@ -2622,18 +2639,16 @@ async function refreshReadiness() {
   // seen empty that cannot have typed into it (`typed` has not moved: a lone
   // Esc, cursor keys, a click, the terminal's own replies) owe no repaint: they
   // change nothing on screen, so waiting for one waited for the next prompt
-  // (11-16, the same window after an Esc). OpenCode's typed keys still wait for the next
-  // submitted turn: its focus can leave the composer while the composer still
-  // reads empty (a dialog over the transcript, its terminal pane). Untyped keys settle there
-  // too, once quiet and the readiness reading below rechecks empty, except a mouse report taken
-  // after the last submitted turn (`moused` past `submitted`): a click can move that focus while
-  // the composer still reads empty, and a dialog's or pane's screen can read ready (see above).
+  // (11-16, the same window after an Esc). OpenCode's focus can leave the composer while the
+  // composer still reads empty (a dialog over the transcript, its terminal pane): after a typed
+  // key or a click its reading needs the caret in the composer (`composerCaret`), so its keys
+  // settle as the other harnesses' do (12-22: a window whose draft was cleared by hand could
+  // not be retired until its next turn).
   // NOTE: OpenCode peer rows no longer enter by this screen inject (`deliver_pending` leaves them to
   // the plugin path), so this settle reading is not used by the OpenCode peer path.
   const inputSettled=nativeEpoch===0||(submitted>=0&&submitted===nativeEpoch);
   const untyped=typed<=Math.max(submitted,0);
-  const mouseAfterSubmit=moused>Math.max(submitted,0);
-  const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&(harness!=='opencode'||(untyped&&!mouseAfterSubmit))&&performance.now()-keyAt>=KEY_QUIET_MS;
+  const painted=!inputSettled&&(screenRevision>typedRevision||untyped)&&performance.now()-keyAt>=KEY_QUIET_MS;
   const loneEscape=keyTail==='\x1b'&&!paste;
   // A preselect pane (no SID yet) reads its composer through this same path: the
   // reading's own refusal keeps it not empty, so a draft typed just before a
@@ -2644,23 +2659,27 @@ async function refreshReadiness() {
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
   const result=await source('readiness',{screen:screenSnapshot(),state,
     // Designer A: keys typed after the last submitted turn or the person's
-    // own Enter, not ending in a delete-only streak, mean the box may hold a
-    // draft the layout read cannot tell from empty (a draft row that mimics
-    // the closing rule). An Enter that ran a local command (`/model`) starts
-    // no turn, yet it emptied the box all the same.
-    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak,
+    // own Enter mean the box may hold a draft the layout read cannot tell from
+    // empty (a draft row that mimics the closing rule); then the caret has to
+    // prove it empty. An Enter that ran a local command (`/model`) starts
+    // no turn, yet it emptied the box all the same. OpenCode's can also have
+    // opened a dialog over it, as a click can: only a turn ends its doubt.
+    composerTouched:harness==='opencode'?Math.max(edited,moused)>Math.max(submitted,0):edited>Math.max(submitted,lastEnter,0),
+    ...composerCaret(),
     ...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
-  if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);if(loneEscape)keyTail='';}
+  if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);composer.emptied();if(loneEscape)keyTail='';}
   if(empty&&state!=='idle'){state='idle';queueDisplay();queueProjection();}
   return result.ok===true||result.reason==='screen-large'?'':'unavailable';
 }
 function observeInput(data, pickerKeys=false) {
   // All keys invalidate an in-flight observation, but only native-bound bytes
   // can leave an unsubmitted native draft. Block/Fleet keys have no such bytes.
-  epoch+=data.length;empty=false;const before=nativeEpoch;
+  epoch+=data.length;empty=false;const before=nativeEpoch,typedBefore=typed;
+  // An Esc that stood alone was its own key: what the person types later is text, not its Alt key.
+  if(keyTail==='\x1b'&&!paste&&performance.now()-keyAt>=LONE_ESC_MS)keyTail='';
   for(let offset=0;offset<data.length;offset++) {
     nativeEpoch++;
     const c=String.fromCharCode(data[offset]);
@@ -2670,8 +2689,8 @@ function observeInput(data, pickerKeys=false) {
     // Escape that starts no ST, or another control byte, ends it unfinished (as
     // typed) and is read as the key it is: a paste's start, an Enter.
     if(/^\x1b[\]P_]/.test(keyTail)){
-      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;keyTail='\x1b';}
-      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;keyTail='';}
+      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;composer.odd();keyTail='\x1b';}
+      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;composer.odd();keyTail='';}
     }
     if(keyTail){
       // An Escape after a lone Escape: that one was its own key.
@@ -2682,18 +2701,31 @@ function observeInput(data, pickerKeys=false) {
       // observation epoch above, including split reports; pasted bytes count.
       if(!paste&&(keyTail==='\x1b[I'||keyTail==='\x1b[O')){nativeEpoch-=keyTail.length;keyTail='';}
       else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=edited=nativeEpoch;eraseStreak=false;}
-      else if(keyTail==='\x1b[3~'){eraseStreak=true;keyTail='';}
+      else if(keyTail==='\x1b[3~'){eraseStreak=true;composer.escape(keyTail);keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
-      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}keyTail='';}
-      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;keyTail='';}
+      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){
+        if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;
+        else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}
+        else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}
+        else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}
+        composer.escape(keyTail,QUIET_KEY.test(keyTail));keyTail='';
+      }
+      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;composer.odd();keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else if(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')typed=nativeEpoch; // Ctrl-A/E/B/F: caret only, never a draft edit
-    else {typed=edited=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n')){lastEnter=nativeEpoch;stoppedAt=0;}}
+    else if(!paste&&(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')){typed=nativeEpoch;composer.byte(data[offset]);} // Ctrl-A/E/B/F: caret only, never a draft edit
+    else {
+      typed=edited=nativeEpoch;eraseStreak=c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17';
+      if(!paste&&(c==='\r'||c==='\n'))stoppedAt=0;
+      // An Enter took what shows (a turn, a local command, a menu's choice). On blanks alone it does
+      // nothing, and Ctrl-J starts a new line in all three: neither empties the composer.
+      if(paste||c!=='\r')composer.byte(data[offset],paste);else if(composer.enter())lastEnter=nativeEpoch;
+    }
     if(paste){typed=edited=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
   if(nativeEpoch!==before||keyTail){keyRevision=screenRevision;keyAt=performance.now();}
+  if(typed!==typedBefore)typedRevision=screenRevision;
 }
 function observeReport(data){epoch+=data.length;empty=false;}
 function openSettings(){
@@ -2708,6 +2740,8 @@ function openSettings(){
   }
   source('fleet-settings',{action:'read'}).then(result=>show('fleet',result));
   readAction({action:'read'},'model-settings',true).then(result=>show('models',result),()=>show('models',null));
+  // Install and sign-in are asked of the agent CLIs once per opening.
+  readAction({action:'read'},'harness-settings',true).then(result=>show('harnesses',result),()=>show('harnesses',null));
 }
 async function applySettings(){
   const current=settings;if(!current||current.saving)return;
@@ -3351,7 +3385,7 @@ async function request(req) {
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;queueDisplay();queueProjection();
+  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;composer.emptied();queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter
@@ -3640,7 +3674,7 @@ function buildSeed() {
   const limit=Math.min(8*1024*1024,Number(process.env.HEARTING_SHELL_SEED_LIMIT)||8*1024*1024);
   const captured=succession.capture(terminal,{scrollback:true});
   const seed={schema:succession.SCHEMA,harness,sid,native:{pid:native.pid,start:native.start},rootNative:{pid:rootNative.pid,start:rootNative.start},
-    sequence,selection,state,stoppedAt,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
+    sequence,selection,state,stoppedAt,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,composer:composer.seed(),cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
     ...(harness==='codex'?{codexChoiceAt,codexFooterKey,codexNoticeKey}:{}),
@@ -3760,7 +3794,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;composer=composerKeys(seed.composer??(edited>Math.max(submitted,lastEnter,0)?{}:undefined));cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;

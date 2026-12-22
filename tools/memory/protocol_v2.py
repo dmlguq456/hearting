@@ -1720,8 +1720,12 @@ def resolved_blocked_by(
     resolved: dict[str, str] = {}
     for blocked_op_id in sorted(blocked_ids):
         blocked_op = operations[blocked_op_id]
+        # A supersession changes only its source. It restates its target as it
+        # already was, so blocking it leaves nothing to decide there.
+        supersession = blocked_op.payload.get("kind") == "supersede"
         record_ids = {
             mutation["record_id"] for mutation in blocked_op.payload["mutations"]
+            if not supersession or "edge" in mutation
         }
         # Each affected record must have one sole head: an accepted, unblocked
         # later decision on that record that observed the blocked operation.

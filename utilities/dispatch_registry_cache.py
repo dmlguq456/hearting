@@ -311,6 +311,22 @@ class RegistryRecord:
         return dict(self._handover_pairs or _handover_metadata(self.fields[5]))
 
 
+def open_parent_leg(status: str, metadata) -> bool:
+    """An open launched depth-1 row that is not an owner (unit, review, frame) and has a parent to tell."""
+    return (status in _LIVE_STATUSES and metadata.get("launch_started") == "1"
+            and metadata.get("registered_worker") == "1" and metadata.get("dispatch_depth") == "1"
+            and metadata.get("worker_type") not in (None, "", "owner")
+            and bool(metadata.get("parent_sid")) and bool(metadata.get("parent_completion_delivery")))
+
+
+def owes_runner_settlement(status: str, metadata) -> bool:
+    """Whether the runner settles this row once its execution ended: a supervised owner, whose
+    finished row can still owe its workflow, or an open leg that has no supervisor to settle it."""
+    if metadata.get("worker_type") == "owner":
+        return metadata.get("launch_started") == "1" and metadata.get("supervisor_lease") == "flock-v1"
+    return open_parent_leg(status, metadata)
+
+
 class _RegistrySegment:
     """One run of consecutive rows (a chunk of a full read, or one append batch) and its indexes."""
 
@@ -423,9 +439,7 @@ class _RegistrySegment:
             for alias in {completion_meta.get(key) for key in
                           ("route_id", "route_hash", "owner_route_id", "owner_route_hash")} - {None, ""}:
                 completion_by_route_alias.setdefault(alias, []).append(record)
-            if (completion_meta.get("worker_type") == "owner"
-                    and completion_meta.get("launch_started") == "1"
-                    and completion_meta.get("supervisor_lease") == "flock-v1"):
+            if owes_runner_settlement(fields[1], completion_meta):
                 settlement_owners.append(record)
             if completion_meta.get("worker_type") == "owner":
                 observation_owners.append(record)
@@ -1073,10 +1087,7 @@ class RegistryView:
         """Return the latest current row only when it still names a settlement owner."""
         record, _error = self.completion_attempt(attempt_id)
         if record is not None:
-            metadata = record.completion_metadata()
-            if (metadata.get("worker_type") == "owner"
-                    and metadata.get("launch_started") == "1"
-                    and metadata.get("supervisor_lease") == "flock-v1"):
+            if owes_runner_settlement(record.status, record.completion_metadata()):
                 return record
         # Compatibility rows without attempt_schema_version are still
         # settlement candidates; their small active set is resolved here.

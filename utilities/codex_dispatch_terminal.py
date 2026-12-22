@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 from collections.abc import Mapping
@@ -523,18 +524,36 @@ def _common_git_dir(worktree: Path) -> str | None:
     return common if not result.returncode and os.path.isabs(common) else None
 
 
-def _primary_worktree(worktree: Path) -> Path | None:
-    """The repository's main worktree, asked of `git worktree list` once per repository.
+def _plain_checkout(common: str) -> Path | None:
+    """The main worktree a plain `<checkout>/.git` common directory names, else None."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "terminal_install_paths", ROOT / "tools" / "install" / "paths.py")
+        paths = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(paths)
+        primary = paths._checkout_of_common_dir(common)
+        return primary.resolve(strict=True) if primary is not None else None
+    except (ImportError, OSError, RuntimeError):
+        return None
 
-    That listing visits every linked worktree (0.6 s on a NAS repository with
-    many of them) and one status pass inspects several attempts of the same
-    repository; the common git directory names the repository cheaply. The
-    main worktree of a common directory does not move while it stays there.
-    Only an answer is kept: a failure is asked again next time.
+
+def _primary_worktree(worktree: Path) -> Path | None:
+    """The repository's main worktree, found once per repository.
+
+    A plain `<checkout>/.git` layout names it by itself. Only another layout asks
+    `git worktree list`, which visits every linked worktree (0.6 s on a NAS
+    repository with many of them); one status pass inspects several attempts of
+    the same repository, and the common git directory names that repository
+    cheaply. The main worktree of a common directory does not move while it
+    stays there. Only an answer is kept: a failure is asked again next time.
     """
     common = _common_git_dir(worktree)
     if common is not None and common in _PRIMARY_WORKTREES:
         return _PRIMARY_WORKTREES[common]
+    primary = _plain_checkout(common) if common is not None else None
+    if primary is not None:
+        _PRIMARY_WORKTREES[common] = primary
+        return primary
     try:
         result = subprocess.run(
             ["git", "-C", str(worktree), "worktree", "list", "--porcelain"],

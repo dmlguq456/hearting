@@ -55,6 +55,7 @@ LAUNCH_CONFIRM_DEFAULT = 45.0
 DIRECT_TIMEOUT_UNSTARTED_REASON = "direct-timeout-proven-never-started"
 
 from dispatch_contract import (  # noqa: E402
+    process_start_ticks,
     PRELAUNCH_PROCESS_BLOCK_REASONS,
     ROUTE_STATE_REFUSAL_REASONS,
     DispatchContractError,
@@ -1511,12 +1512,7 @@ def native_child_proof(args: argparse.Namespace, route: dict, node: dict) -> tup
                     and meta.get("route_node") == node["id"]
                     and valid_native_axes(meta)
                     and meta.get("pid", "").isdigit() and meta.get("pid_start")):
-                pid = int(meta["pid"])
-                try:
-                    actual = (Path("/proc") / str(pid) / "stat").read_text().split()[21]
-                except (OSError, IndexError):
-                    continue
-                if actual == meta["pid_start"]:
+                if process_start_ticks(int(meta["pid"])) == meta["pid_start"]:
                     return "registry-exact-pid", args.native_attempt_id
     if args.native_artifact:
         path = args.native_artifact.resolve()

@@ -181,6 +181,8 @@ class LifecycleBindingTest(unittest.TestCase):
             "AGENT_RUNTIME_ROOT": str(self.a),
             "PYTHONPATH": os.pathsep.join((str(self.a / "utilities"), str(self.external_python))),
             "PATH": os.environ.get("PATH", ""),
+            # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+            "PYTHONPYCACHEPREFIX": sys.pycache_prefix or "",
         }
 
     def _point_current(self, target):

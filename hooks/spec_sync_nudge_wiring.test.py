@@ -38,8 +38,7 @@ def clean_env(home: Path, **updates):
                 "AGENT_DISPATCH_DEPTH", "AGENT_SESSION_ROLE", "OPENCODE_DISPATCH_SLUG"):
         env.pop(key, None)
     env.update({"AGENT_HOME": str(ROOT), "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-                "XDG_DATA_HOME": str(home / ".data"), "XDG_STATE_HOME": str(home / ".state"),
-                "PYTHONDONTWRITEBYTECODE": "1"})
+                "XDG_DATA_HOME": str(home / ".data"), "XDG_STATE_HOME": str(home / ".state")})
     env.update({key: str(value) for key, value in updates.items()})
     return env
 

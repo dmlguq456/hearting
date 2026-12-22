@@ -222,27 +222,37 @@ def resolve_delivery_batch(jobs: Path, record: dict, *, recipient_key: str = "",
                 siblings.append((fields, meta))
         if not any(meta.get("attempt_id") == seed for _, meta in siblings):
             return None
+        def answer(delivery_ids=(), *, held, outstanding):
+            return {"key": key, "delivery_ids": tuple(sorted(set(delivery_ids))),
+                    "attempt_ids": tuple(sorted(meta.get("attempt_id", "") for _, meta in siblings)),
+                    "member_delivery_ids": tuple(sorted({
+                        meta["delivery_id"] for fields, meta in siblings if meta.get("delivery_id")
+                        and (fields[1] in {"open", "running"}
+                             or committed_outcome(fields[1], meta) == "succeeded")})),
+                    "registry_path": str(jobs), "registry_signature": signature,
+                    "seed_identity": (record.get("delivery_id"), record.get("receipt_digest"),
+                                      tuple(record.get("attempt_ids") or ()),
+                                      record.get("recipient_digest")),
+                    "held": len(siblings) > 1 and held,
+                    "outstanding_attempt_ids": tuple(sorted(set(outstanding)))}
+        if len(siblings) > 1:
+            # The registered parent names where the records are stored; the current holder reads them.
+            # A route handed to another session is no longer in the batch its sender receives.
+            from dispatch_seat_handover import _effective
+            from peer_read_context import PeerReadContext
+            context = PeerReadContext(compact_lineage=True)
+            with context.pinned_lineage():
+                holder = _effective(seed_meta, jobs, read_context=context)
+                if not holder[0]:  # an unreadable lineage: nobody can take the record yet, alone or together
+                    return answer(held=True, outstanding=(seed,))
+                siblings = [(fields, meta) for fields, meta in siblings
+                            if _effective(meta, jobs, read_context=context) == holder]
         for fields, meta in siblings:
             if fields[1] not in {"open", "running"}:
                 continue
             process = attempt_process_quiescence(meta)
             if process.state in {"live", "unverifiable"}:
-                return {"key": key, "delivery_ids": (),
-                        "attempt_ids": tuple(sorted(row.get("attempt_id", "")
-                                                     for _, row in siblings)),
-                        "member_delivery_ids": tuple(sorted({row.get("delivery_id", "")
-                                                               for row_fields, row in siblings
-                                                               if row.get("delivery_id")
-                                                               and (row_fields[1] in {"open", "running"}
-                                                                    or committed_outcome(
-                                                                        row_fields[1], row)
-                                                                    == "succeeded")})),
-                        "registry_path": str(jobs), "registry_signature": signature,
-                        "seed_identity": (record.get("delivery_id"), record.get("receipt_digest"),
-                                          tuple(record.get("attempt_ids") or ()),
-                                          record.get("recipient_digest")),
-                        "held": len(siblings) > 1,
-                        "outstanding_attempt_ids": (meta.get("attempt_id", ""),)}
+                return answer(held=True, outstanding=(meta.get("attempt_id", ""),))
         outstanding = []
         delivery_ids = []
         now_mono_ns = time.monotonic_ns() if now_ns is None else now_ns
@@ -280,21 +290,7 @@ def resolve_delivery_batch(jobs: Path, record: dict, *, recipient_key: str = "",
                 continue
             elif fields[1] not in {"done", "killed", "cancelled"}:
                 return None
-        return {"key": key, "delivery_ids": tuple(sorted(set(delivery_ids))),
-                "attempt_ids": tuple(sorted(meta.get("attempt_id", "") for _, meta in siblings)),
-                "member_delivery_ids": tuple(sorted({meta.get("delivery_id", "")
-                                                       for row_fields, meta in siblings
-                                                       if meta.get("delivery_id")
-                                                       and (row_fields[1] in {"open", "running"}
-                                                            or committed_outcome(
-                                                                row_fields[1], meta)
-                                                            == "succeeded")})),
-                "registry_path": str(jobs), "registry_signature": signature,
-                "seed_identity": (record.get("delivery_id"), record.get("receipt_digest"),
-                                  tuple(record.get("attempt_ids") or ()),
-                                  record.get("recipient_digest")),
-                "held": len(siblings) > 1 and bool(outstanding),
-                "outstanding_attempt_ids": tuple(sorted(set(outstanding)))}
+        return answer(delivery_ids, held=bool(outstanding), outstanding=outstanding)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return None
 

@@ -1403,6 +1403,12 @@ def replacement_parent_matches(source, candidate, jobs, *, lineage=False) -> boo
         return False
     if candidate.get('parent_sid') == source.get('parent_sid'):
         return True
+    if source.get('dispatch_depth') == '2' and jobs and candidate.get('parent_attempt_id'):
+        # A stage's session is the one its owner registered with. That owner is proven above; after a
+        # hand-off its replacement registers the session that holds the route now.
+        from dispatch_completion_join import current_attempt_row
+        owner = current_attempt_row(Path(jobs), candidate['parent_attempt_id'])
+        return owner is not None and owner.metadata.get('parent_sid') == candidate.get('parent_sid')
     if source.get('dispatch_depth') != '1':
         return False
     if require_known(owns(source, candidate.get('parent_sid'), jobs), source, jobs):

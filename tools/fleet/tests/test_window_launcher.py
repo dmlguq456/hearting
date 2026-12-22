@@ -76,6 +76,26 @@ class FleetWindowTest(unittest.TestCase):
         self.assertEqual(call[7:], ["--filter", "two words", "it's"])
         self.assertIn("opened in tmux pane %5", result.stderr)
 
+    def test_an_older_python3_first_on_path_is_passed_over(self):
+        old, new = self.root / "old", self.root / "new"
+        for folder in (old, new):
+            folder.mkdir()
+        (old / "python3").write_text("#!/bin/sh\necho 'the older python3 ran' >&2\nexit 1\n", encoding="utf-8")
+        (old / "python3").chmod(0o700)
+        self.python.rename(new / "python3")
+        env = {key: value for key, value in os.environ.items() if key not in (*_SURFACE_ENV, "FLEET_PYTHON")}
+        env.update(CALL_LOG=str(self.log), PANE_JSON=json.dumps({"surface": "tmux", "pane": "%5", "notes": []}),
+                   PATH=f"{old}:{new}:/usr/bin:/bin", PYTHONDONTWRITEBYTECODE="1")
+        for flags, kind in ((("--once",), "direct"), (("--window",), "pane")):
+            with self.subTest(kind):
+                self.log.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(SCRIPT), *flags], env=env,
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual((result.returncode, self.kinds()), (0, [kind]), result.stderr)
+                self.assertNotIn("the older python3 ran", result.stderr)
+        # The pane gets the interpreter by path: its own PATH can name the older one again.
+        self.assertEqual(self.calls()[0][5], str(new / "python3"))
+
     def test_no_surface_or_failed_open_runs_in_the_current_terminal(self):
         for payload, code in (({"surface": "none", "pane": None, "notes": ["no-surface"]}, 0),
                               ({"surface": "herdr", "pane": None, "notes": ["pane-split-failed"]}, 1)):

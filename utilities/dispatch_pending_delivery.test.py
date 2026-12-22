@@ -142,34 +142,34 @@ class CreateTest(IsolatedRootMixin, unittest.TestCase):
         kwargs.update(overrides)
         return kwargs, PD.create(**kwargs)
 
-    def test_original_failure_is_deferred_until_successor_real_ack(self):
+    def test_failure_notice_ends_only_when_launched_successors_owe_the_result(self):
         import dispatch_replacement as replacement
         self.root.mkdir(parents=True, exist_ok=True)
         jobs = self.root / "jobs.log"
         jobs.write_text("fixture")
         receipt = _receipt(job_registry=str(jobs))
-        kwargs, original = self._create(receipt=receipt, attempt_ids=["att-old"])
-        target_receipt = _receipt(job_registry=str(jobs), children=[{"attempt_id": "att-new"}])
-        target_kwargs, target = self._create(receipt=target_receipt, attempt_ids=["att-new"], delivery_id="delivery-new")
-        rows = {"att-new": ([], {"parent_sid": "sess-abc", "delivery_id": "delivery-new"})}
         edge = {"original_attempt_id": "att-old", "replacement_attempt_id": "att-new"}
-        with unittest.mock.patch.object(replacement, "effective_attempts", side_effect=lambda jobs, attempts:
-                ({"att-new"}, [edge]) if attempts == {"att-old"} else (attempts, [])), \
-             unittest.mock.patch.object(replacement, "_rows", return_value=rows):
-            for expected in ("pending", "sent-ambiguous"):
-                if expected == "sent-ambiguous":
-                    PD.claim(self.root, "sess-abc", "delivery-new", claim_owner="test", lease_seconds=30)
-                    PD.mark_sent_ambiguous(self.root, "sess-abc", "delivery-new", claim_owner="test")
+        owes = {"parent_sid": "sess-abc", "parent_completion_delivery": "claude-parent-runtime"}
+        # attempts of the notice, their current executions, the successor's row, the outcome
+        cases = (
+            ("successor-owes-nothing", ["att-old"], {"att-new"}, {"parent_sid": "sess-abc"}, "pending"),
+            ("a-member-was-not-replaced", ["att-ok", "att-old"], {"att-new", "att-ok"}, owes, "pending"),
+            ("replaced", ["att-old"], {"att-new"}, owes, "rejected"),
+        )
+        for index, (name, attempts, effective, row, state) in enumerate(cases):
+            with self.subTest(name), \
+                 unittest.mock.patch.object(replacement, "effective_attempts", return_value=(effective, [edge])), \
+                 unittest.mock.patch.object(replacement, "_rows", return_value={
+                     "att-new": ([], row), "att-ok": ([], owes)}):
+                delivery_id = "delivery-" + str(index) * 32
+                _, original = self._create(receipt=receipt, attempt_ids=attempts, delivery_id=delivery_id)
                 with self.assertRaises(PD.PendingDeliveryError):
-                    PD.claim(self.root, "sess-abc", kwargs["delivery_id"], claim_owner="sweep", lease_seconds=30)
-                self.assertEqual(PD.read(self.root, "sess-abc", kwargs["delivery_id"])["state"], "pending")
-            PD.ack(self.root, "sess-abc", "delivery-new", acked_by="recipient-inference")
-            with self.assertRaises(PD.PendingDeliveryError):
-                PD.claim(self.root, "sess-abc", kwargs["delivery_id"], claim_owner="sweep", lease_seconds=30)
-        retired = PD.read(self.root, "sess-abc", kwargs["delivery_id"])
-        self.assertEqual((retired["state"], retired["expiry_reason"]), ("rejected", "replacement-consumed"))
-        self.assertIsNone(retired["acked_at_ns"])
-        self.assertEqual(retired["receipt"], original["receipt"])
+                    PD.claim(self.root, "sess-abc", delivery_id, claim_owner="sweep", lease_seconds=30)
+                stored = PD.read(self.root, "sess-abc", delivery_id)
+                self.assertEqual((stored["state"], stored["expiry_reason"]),
+                                 (state, PD.REPLACEMENT_LAUNCHED if state == "rejected" else None))
+                self.assertIsNone(stored["acked_at_ns"])
+                self.assertEqual(stored["receipt"], original["receipt"])
 
     def test_blank_registry_uses_only_valid_carrier_context_without_rewriting_receipt(self):
         import dispatch_replacement as replacement
@@ -1208,6 +1208,48 @@ class ClaimCasTest(IsolatedRootMixin, unittest.TestCase):
         )
         self.assertEqual(reclaimed["state"], "pending")
         self.assertIsNone(reclaimed["claim_owner"])
+
+    def _claim_before_a_reboot(self, *, uptime_hours=80.6):
+        """Claim at a long uptime; the returned clock is the next boot's, one hour in."""
+        hour = 3600 * 10**9
+        with unittest.mock.patch.object(PD.time, "monotonic_ns", return_value=int(uptime_hours * hour)):
+            claimed = PD.claim(self.root, "sess-claim", self.kwargs["delivery_id"],
+                               claim_owner="carrier-1", lease_seconds=30)
+            self.assertTrue(PD.claim_is_live(claimed))
+        return claimed, unittest.mock.patch.object(PD.time, "monotonic_ns", return_value=hour)
+
+    def test_a_claim_made_before_a_reboot_is_over_and_the_next_carrier_takes_it(self):
+        did = self.kwargs["delivery_id"]
+        for state in ("claimed", "sent-ambiguous"):
+            with self.subTest(state=state):
+                claimed, rebooted = self._claim_before_a_reboot()
+                with rebooted:
+                    if state == "sent-ambiguous":
+                        PD.mark_sent_ambiguous(self.root, "sess-claim", did, claim_owner="carrier-1")
+                    self.assertGreater(claimed["claim_deadline_ns"], PD.time.monotonic_ns())
+                    self.assertFalse(PD.claim_is_live(PD.read(self.root, "sess-claim", did)))
+                    PD.reclaim(self.root, "sess-claim", did, now_ns=PD.time.monotonic_ns())
+                    again = PD.claim(self.root, "sess-claim", did, claim_owner="carrier-2", lease_seconds=30)
+                    self.assertTrue(PD.claim_is_live(again))
+                    PD.reclaim(self.root, "sess-claim", did, now_ns=again["claim_deadline_ns"])
+
+    def test_a_claim_made_after_the_callers_clock_reading_is_not_taken_for_an_earlier_boot(self):
+        before = time.monotonic_ns()
+        PD.claim(self.root, "sess-claim", self.kwargs["delivery_id"], claim_owner="carrier-1",
+                 lease_seconds=30)
+        with self.assertRaisesRegex(PD.PendingDeliveryError, "lease-not-expired"):
+            PD.reclaim(self.root, "sess-claim", self.kwargs["delivery_id"], now_ns=before)
+
+    def test_a_renewal_after_a_reboot_starts_a_lease_on_this_boots_clock(self):
+        did = self.kwargs["delivery_id"]
+        claimed, rebooted = self._claim_before_a_reboot()
+        identity = PD.received_ack_identity(claimed, "sess-claim", did)
+        with rebooted:
+            renewed = PD.renew_unsubmitted_claim(
+                self.root, "sess-claim", did, claim_owner="carrier-1", expected_identity=identity,
+                target_session="sess-claim", lease_seconds=30)
+            self.assertTrue(PD.claim_is_live(renewed))
+            self.assertEqual(renewed["claim_deadline_ns"], PD.time.monotonic_ns() + 30 * 10**9)
 
     def test_expired_claims_do_not_cancel_delivery_after_old_eight_attempt_limit(self):
         deadline = None

@@ -61,6 +61,16 @@ def _root():
     return done.stdout.strip()
 
 
+def _open_root(root):
+    """An artifact folder with nothing in it yet is opened as the first registered work opens it: a record written there before that
+    would make it read as an old one, and no registered work would start in the project any more."""
+    import artifact_producer
+    with contextlib.suppress(OSError, artifact_producer.ProducerError):      # (what keeps it shut is said by the work that needs it open)
+        if artifact_producer.classify_root(Path(root))["state"] == "inactive-empty":
+            artifact_producer.open_empty_root(Path(root))
+    return root
+
+
 def _steward():
     """The peer-steward module, whose sealed messages and carriers a round and the person's words use."""
     name = "peer_steward_discuss"
@@ -310,7 +320,7 @@ def start(harness, sid, args):
             return _unread(path, exc)
         return _said(t("discuss.resumed"), path, caller=(harness, sid))
     if not args.round:
-        return _said(t("discuss.started"), R.start(_root(), harness, sid, args.title, args.said))
+        return _said(t("discuss.started"), R.start(_open_root(_root()), harness, sid, args.title, args.said))
     # A discussion opened without a record becomes its first round, and the words said now go into it (into the next, once it ended).
     import discussion_rounds
     found, why = discussion_rounds.join(args.round, "", 1, (harness, sid))
@@ -318,7 +328,7 @@ def start(harness, sid, args):
         print(t("discuss.round_not", request=args.round, why=why))
         print(t("discuss.next.refused"))
         return 1
-    path = R.start(_root(), harness, sid, args.title)
+    path = R.start(_open_root(_root()), harness, sid, args.title)
     print(t("discuss.started"))
     said = [words for words in map(R.exact, args.said) if words]
     code = _join((harness, sid), path, args.round, 1, last=not said)

@@ -351,6 +351,12 @@ class Opening(Case):
         self.assertTrue(out["top"].startswith("▶ ← [c2]"), out["top"])
         self.assertTrue(out["next"].startswith("▶ ← [d4]"), out["next"])               # ↓ goes to the next request wherever the reading is
 
+    def test_10b_the_deliveries_own_records_are_read_by_their_key_alone(self):
+        out = self.host(r"""
+          const h=host();out.read=[];h.c.blockAction=k=>out.read.push(k);
+          h.open();h.open('request:rq-000001');out.opened=[...out.read];h.key('r');""")
+        self.assertEqual((out["opened"], out["read"]), ([], ["r"]))
+
     def test_11_an_answer_that_comes_keeps_the_request_chosen_and_open(self):
         later = requests()
         later[1] = request("rq-000002", "in", "final", 0, title="CI 실패 고치기", other="d4", body="CI가 떨어졌습니다.",

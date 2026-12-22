@@ -2223,7 +2223,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return [[...lead,...body,pad(inner-size([...lead,...body,...time])),...time],...(rest?[[pad(2),...cut([text(rest,'loc_repo')],inner-2)]]:[])];
     }).map(row=>[pad(1),...row]);
     const messageTotal=messages.length;
-    const messagesHead=n=>{const hidden=messageTotal-Math.min(n,messageTotal);return sectionHead([],side?'MESSAGES':'messages',hidden>0?[text('+'+hidden,'loc_repo')]:[]);};
+    // 12-22 (the person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데"): where the requests tab holds nothing to press and something closed in the last
+    // seven days (`requests_past`), the head stands alone with that word, for a press to open the popup that lists it. (A round of a topic is
+    // in the work tab's box: it is nothing to press here.)
+    const pastOnly=!!view.requestsBox&&!messageTotal&&!!model.requests_past&&!(view.discussions||[]).length&&!withoutDiscussions(model.requests,[]).length;
+    const messagesHead=n=>{const hidden=messageTotal-Math.min(n,messageTotal);return sectionHead([],side?'MESSAGES':'messages',hidden>0?[text('+'+hidden,'loc_repo')]:pastOnly?[text(model.labels?.requests_past||'Past','loc_repo')]:[]);};
     // The newest messages (in their order, the newest last).
     const messageRows=n=>n>0?messages.slice(-n).flatMap((m,i,shown)=>side?messageRowsOf(m,shown.length-1-i<msgTwo):messageOne?[messageLine(m)]:[messageTop(m),messageBody(m)]):[];
     // MEM (spec rule 46; 11-16, v4.36.4's two rows restored, the person: "메모리도 메시지랑 같은 맥락이야"): the
@@ -2537,7 +2541,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'BACKLOG',on:!!recordBacklog,max:recordItems.length,head:()=>listHeadOf({name:'BACKLOG',doc:recordBacklog},false),
         rows:n=>{const shown=recordItems.slice(0,n),days=Math.max(5,...shown.map(x=>dayOf(x).length));return shown.map(item=>backlogLine(item,days));},
         action:'popup:BACKLOG',rowAction:i=>'popup:BACKLOG'+(typeof recordItems[i]?.key==='string'&&recordItems[i].key?':'+recordItems[i].key:'')},
-      {name:'MESSAGES',on:messageTotal>0,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
+      {name:'MESSAGES',on:messageTotal>0||pastOnly,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     // The discussion box count and optional rows give way in the ladder below.

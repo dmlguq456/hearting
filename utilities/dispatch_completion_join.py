@@ -110,6 +110,7 @@ from dispatch_contract import (  # noqa: E402
     observed_attempt_liveness,
     parse_registry_metadata,
     process_identity_disposition,
+    process_start_ticks,
     launched_attempt_identity,
     reap_watcher_state,
     reconcile_attempt_terminal,
@@ -2841,10 +2842,9 @@ def _append_supervisor_transition(
     """Append the exact outer process and phase edge for later diagnosis."""
 
     try:
-        stat_fields = (Path("/proc") / str(os.getpid()) / "stat").read_text(
-            encoding="utf-8"
-        )
-        process_start = stat_fields[stat_fields.rfind(")") + 2 :].split()[19]
+        process_start = process_start_ticks(os.getpid())
+        if not process_start:
+            raise OSError("own start unread")
         event = {
             "schema_version": 1,
             "parent_attempt_id": parent_attempt_id,
@@ -5137,11 +5137,16 @@ def _join_snapshot(
 
 
 def _settle_lost_watcher(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
-    """Take the last step of an open detached attempt whose post-exit watcher ended before
-    its receipt, as that watcher would: close it, and close a repeated refusal typed.
+    """Settle an open detached attempt whose post-exit watcher ended before its receipt.
     Any other row is left to its live watcher or a recovering join, unwritten."""
     if row.status not in OPEN_STATES or reap_watcher_state(row.metadata) != "lost":
         return {"attempt_id": row.attempt_id, "closed": False, "reason": "terminal-commit-pending"}
+    return settle_unwatched_attempt(jobs, row, previous)
+
+
+def settle_unwatched_attempt(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
+    """Take the last step of an attempt nobody watches any more, as its post-exit watcher
+    would: close it, and close a repeated refusal typed. The caller proved the watcher gone."""
     outcome = settle_finished_attempt(jobs, row, previous)
     if outcome.get("closed") is False and str(outcome.get("reason") or "").startswith("completion-"):
         outcome = settle_finished_attempt(jobs, row, (False, outcome["reason"]))

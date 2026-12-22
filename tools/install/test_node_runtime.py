@@ -84,7 +84,7 @@ class InstallTest(unittest.TestCase):
                 return shasums
             raise AssertionError(url)
 
-        def download(url, destination, expected):
+        def download(url, destination, expected, deadline=None):
             import hashlib as h
             actual = h.sha256(archive_bytes).hexdigest()
             if actual != expected:
@@ -133,6 +133,20 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(
                 link.resolve(), (root / "v24.19.0" / "bin" / "node").resolve()
             )
+
+    def test_installed_copy_off_path_is_reused_without_network(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            with ExitStack() as stack:
+                self._run_install(stack, tmp)
+                node_runtime._fetch_bytes.reset_mock()
+                # destructive-ok: reason=drop the exposed link to show reuse restores it; boundary=one link under this test's temporary directory
+                (tmp / "bin" / "node").unlink()
+                result = node_runtime.ensure_node()
+                node_runtime._fetch_bytes.assert_not_called()
+            self.assertEqual(result["status"], "ok", result["detail"])
+            self.assertIn("reusing managed node v24.19.0", result["detail"])
+            self.assertTrue((tmp / "bin" / "node").is_symlink())
 
     def test_checksum_mismatch_degrades_to_warning_and_installs_nothing(self):
         with tempfile.TemporaryDirectory() as tmp_str:
