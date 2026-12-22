@@ -1944,6 +1944,33 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 grid.add_hit(row + 1, x, right, action)
                 return row + 1
 
+            from . import now_view
+            now_word = now_view.word("action")
+            now_width = cell_width(now_word)
+
+            def now_target(attempt):
+                # Only Fleet's own ROUTES list opens the window (the shell's popup draws this table too).
+                return (now_view.target_in(route, attempt)
+                        if state.view == "ROUTES" and hasattr(state, "now_view") else None)
+
+            def put_action(start, row, word, hit_action):
+                """One action word of this row; a ``▶`` in the gap before it when ↑↓ chose it."""
+                end = grid.put(start, row, word, "hdr_key", limit=right)
+                if (hit_action[0], hit_action[1].attempt) == getattr(state, "row_action", ()):
+                    grid.put(start - 1, row, "▶", "soft", tint=236)
+                grid.add_hit(row, start, end, hit_action)
+                grid.hits.insert(0, grid.hits.pop())   # before the row's own hit, which folds it
+
+            def put_now(target, row, cursor, end):
+                """``지금 보기`` after what the row says, or on a row of its own; returns the row it ended on."""
+                if target is None:
+                    return row
+                if cursor + 2 + now_width > end:
+                    row, cursor = next_row(row), x + cols["title"]
+                    _tint_row(grid, row, x - 1, right, 236)
+                put_action(cursor + 2, row, now_word, ("now-view.open", target))
+                return row
+
             grid.fill(x - 1, right, y, " ", tint=236)
             grid.add_hit(y, x, right, action)
             detail_x = x + cols["title"]
@@ -1960,15 +1987,25 @@ def draw_routes(grid, vm, state, x=34, y=3):
             note_status = owner_note.status(note_receipt)
             button_width = cell_width(note_button)
             note_count = bool(note_button) + len(note_status)
-            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if note_count else owner_words),
+            # The owner's own row carries it; a one-shot route's worker row is the same attempt and does not repeat it.
+            owner_now = next((item for item in now_view.targets(route) if item.role == "owner"
+                              and route.get("activity") == "running" and now_target(item.attempt)), None)
+            owner_line = bool(note_count or owner_now)
+            cursor, y = _put_wrapped(grid, cursor, y, kind_parts + ([] if owner_line else owner_words),
                                      right, detail_x + 2, next_row)
-            note_start = None
-            if note_count:
+            note_start = now_start = None
+            if owner_line:
                 # The receipt can grow without moving the action to a different row.
                 label = "└ owner "
                 text_width = button_width + sum(cell_width(text) for text, _key in note_status)
                 note_gap = 1 if detail_x + len(label) + text_width + 2 * note_count > right else 2
                 note_width = text_width + note_gap * note_count
+                # Beside the note where the owner's model and effort stay whole; otherwise on the row below.
+                beside = owner_now is not None and (
+                    right - detail_x - len(label) - note_width - note_gap - now_width
+                    >= sum(_seg_width(text) for text, _key in _owner_parts(route)))
+                if beside:
+                    note_width += note_gap + now_width
                 _tint_row(grid, y, x - 1, right, 236)
                 y += 1
                 grid.fill(x - 1, right, y, " ", tint=236)
@@ -1977,10 +2014,12 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 if note_button and cursor + note_gap + button_width <= right:
                     note_start = cursor + note_gap
                     cursor = note_start + button_width
-                    grid.add_hit(y, note_start, cursor, ("owner-note.open", note_target))
                 for word, key in note_status:
                     cursor = grid.put(cursor + note_gap, y, _clip(word, right - cursor - note_gap),
                                       key, limit=right)
+                if beside:
+                    now_start = cursor + note_gap
+                    cursor = now_start + now_width
                 grid.add_hit(y, x, right, action)
             # The folded row shows the live doer's context; the owner's own stays here (on a
             # line of its own when the kind line has no room left for it).
@@ -1989,7 +2028,11 @@ def draw_routes(grid, vm, state, x=34, y=3):
                 _draw_owner_context(grid, cursor + 2, y, route, right)
             _tint_row(grid, y, x - 1, right, 236)
             if note_start is not None:
-                grid.put(note_start, y, note_button, "hdr_key", limit=right)
+                put_action(note_start, y, note_button, ("owner-note.open", note_target))
+            if now_start is not None:
+                put_action(now_start, y, now_word, ("now-view.open", owner_now))
+            elif owner_now is not None:
+                y = put_now(owner_now, y, right, right)
             y += 1
             extra = [] if owner_context or not _owner_context_width(route) else [None]
             # What the folded row left out or cut (title, MODEL, context, open tool, sub-agents),
@@ -2095,7 +2138,14 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     text = _clip(text, max(0, worker_owner_limit - cursor))
                 grid.put(cursor, y, text, style, limit=worker_owner_limit)
                 cursor += sum(cell_width(char) for char in str(text))
-            cursor = x + cols["prog"]
+            worker_now = now_target(route.get("worker_attempt"))
+            if worker_now is not None and owner_now is not None and worker_now.attempt == owner_now.attempt:
+                worker_now = None
+            # The gap before the state gives ``지금 보기`` its room after it.
+            state_width = sum(cell_width(str(text)) for text, _style in (worker[2] if len(worker) > 2 else ()))
+            state_start = min(x + cols["prog"], worker_progress_end - state_width - 2 - now_width)
+            now_beside = worker_now is not None and state_start >= min(cursor, worker_owner_limit) + 2
+            cursor = state_start if now_beside else x + cols["prog"]
             for text, style in (worker[2] if len(worker) > 2 else ()):
                 if "running" in str(text):
                     # A clipped initial is neither a readable state nor a blink target.
@@ -2106,7 +2156,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
                         style = (hue, 0, 1)
                 grid.put(cursor, y, text, style, limit=worker_progress_end)
                 cursor += sum(cell_width(char) for char in str(text))
-            _put_route_card(grid, cursor, worker_progress_end, y, route)
+            state_end = cursor
+            _put_route_card(grid, cursor + (2 + now_width if now_beside else 0), worker_progress_end, y, route)
             if inline_context:
                 if slim:
                     grid.put(context_x, y, context_text, "dim", limit=progress_end)
@@ -2116,6 +2167,10 @@ def draw_routes(grid, vm, state, x=34, y=3):
             if link:
                 grid.put(x + use - 6, y, "open ›", "accent")
             _tint_row(grid, y, x - 1, right, 236)
+            # A narrow row has the context on the row below it; the action goes there with it.
+            context_below = body_context is not None and not inline_context
+            if now_beside or not context_below:
+                y = put_now(worker_now, y, state_end if now_beside else right, right)
             y += 1
             if reason_rest:
                 grid.fill(x - 1, right, y, " ", tint=236)
@@ -2148,7 +2203,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     age = _clip(called_age(item), cols["age_w"])
                     grid.put(x + use - _seg_width(age), y, age, "dim")
                     _tint_row(grid, y, x - 1, right, 236)
-                    y += 1
+                    y = put_now(now_target(item.get("attempt")), y, x + cols["prog"] + _seg_width(state_word),
+                                age_edge - 1) + 1
                 return y
             # Each worker's row (and its context row) has the units that worker called right under it; units called by an
             # attempt no row here carries (the owner, or a worker not listed) stand after the last row.
@@ -2165,7 +2221,9 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     # At the smallest widths keep the metric as a continuation,
                     # without presenting the same worker's identity a second time.
                     grid.add_hit(y, x, right, action)
-                    grid.put(route_start, y, context_text, "dim", limit=x + use)
+                    context_end = grid.put(route_start, y, context_text, "dim", limit=x + use)
+                    if not now_beside:
+                        y = put_now(worker_now, y, context_end, right)
                     y = put_called(y + 1, own_calls)
             for index, worker_context in enumerate(worker_contexts):
                 if body_context is not None and index == context_index:
@@ -2187,6 +2245,8 @@ def draw_routes(grid, vm, state, x=34, y=3):
                     grid.put(x + cols["prog"], y, f"{word} ·" if pct is None else f"{word} {pct}%",
                              "dim", limit=age_edge)
                 _tint_row(grid, y, x - 1, right, 236)
+                y = put_now(now_target(worker_context.get("attempt")), y,
+                            x + cols["prog"] + (_seg_width("CONTEXT 100%") if slim else -2), age_edge - 1)
                 y = put_called(y + 1, own_calls)
             y = put_called(y, called_lines(route, besides=carried))
             if is_open and y < bottom:

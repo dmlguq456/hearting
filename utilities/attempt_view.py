@@ -17,6 +17,7 @@ from typing import NamedTuple
 class Line(NamedTuple):
     kind: str
     text: str
+    call: str = ""             # the native id of the tool call this line belongs to
 
 
 class Source(NamedTuple):
@@ -26,6 +27,8 @@ class Source(NamedTuple):
     session_id: str | None = None
     label: str = ""
 
+
+NO_OUTPUT = "(no output)"               # a finished tool call that returned nothing still says it finished
 
 # Optional read budget (Fleet's raw-output pane); the standalone command reads without one.
 TAIL_BYTES = 64 * 1024
@@ -180,7 +183,7 @@ class Cursor:
                     region = stream.read(self.start - want)
                     if first != b"\n":
                         cut = region.find(b"\n")
-                        if 0 <= cut < len(region):
+                        if 0 <= cut < len(region) - 1:     # (its last byte always ends the record before `start`)
                             want, region = want + cut + 1, region[cut + 1:]
                         else:                       # one record longer than the budget: take it whole
                             floor = max(0, self.start - MAX_RECORD_BYTES)
@@ -350,30 +353,31 @@ def format_record(harness: str, record: object) -> list[Line]:
         label = event if event in known else f"event {event}"
         return [Line("supervisor", sanitize(f"supervisor: {label}"))]
     result: list[Line] = []
-    def add(label, value, category):
+    def add(label, value, category, call=""):
         if value is not None and value != "":
             if isinstance(value, (dict, list)):
                 value = _compact(value)
-            result.append(Line(category, sanitize(f"{label}: {value}")))
-    def add_tool_input(name, value):
+            result.append(Line(category, sanitize(f"{label}: {value}"), str(call or "")))
+    def add_tool_input(name, value, call=""):
+        call = str(call or "")
         label = "tool " + str(name)
         if not isinstance(value, dict):
-            add(label, value, "tool")
+            add(label, value, "tool", call)
             return
         is_shell = str(name).casefold() == "bash"
         command = value.get("command") if is_shell else None
         if command is not None:
-            result.append(Line("tool", sanitize(f"{label}:\n{command}")))
+            result.append(Line("tool", sanitize(f"{label}:\n{command}"), call))
         else:
-            result.append(Line("tool", sanitize(label + ":")))
+            result.append(Line("tool", sanitize(label + ":"), call))
         for key, argument in value.items():
             if is_shell and key == "command":
                 continue
             if isinstance(argument, str) and "\n" in argument:
-                result.append(Line("tool", sanitize(f"{key}:\n{argument}")))
+                result.append(Line("tool", sanitize(f"{key}:\n{argument}"), call))
             else:
                 rendered = argument if isinstance(argument, str) else _compact(argument)
-                result.append(Line("tool", sanitize(f"{key}: {rendered}")))
+                result.append(Line("tool", sanitize(f"{key}: {rendered}"), call))
     if kind == "notice":
         add("notice", record.get("text") or record.get("reason"), "notice")
     elif harness == "claude":
@@ -397,14 +401,16 @@ def format_record(harness: str, record: object) -> list[Line]:
                     if ptype == "text": add("assistant" if kind == "assistant" else "user", part.get("text"), "message" if kind == "assistant" else "prompt")
                     elif ptype == "thinking": add("thinking", part.get("thinking"), "thinking")
                     elif ptype == "tool_use":
-                        add_tool_input(part.get("name", ""), part.get("input"))
-                    elif ptype == "tool_result": add("tool output", part.get("content"), "output")
+                        add_tool_input(part.get("name", ""), part.get("input"), part.get("id"))
+                    elif ptype == "tool_result":
+                        add("tool output", part.get("content") or NO_OUTPUT, "output", part.get("tool_use_id"))
                     elif ptype == "attachment": add("attachment", part.get("type") or "unknown", "attachment")
                     else: add(str(ptype or "content"), part, "unknown")
         elif kind == "result": add("result", record, "result")
     elif harness == "codex":
         item = record.get("item") if isinstance(record.get("item"), dict) else record
         itype = str(item.get("type") or kind)
+        call = item.get("id")
         if kind in ("error", "turn.failed") or itype == "error":
             message = (record.get("message") or record.get("error") or record.get("reason")
                        or item.get("message") or item.get("error") or item.get("text"))
@@ -414,10 +420,10 @@ def format_record(harness: str, record: object) -> list[Line]:
             if not result:
                 add("userMessage", "본문 없음", "prompt")
         elif itype in ("command_execution", "commandExecution"):
-            add("command", item.get("command") or item.get("cmd"), "tool")
-            add("output", item.get("aggregated_output") or item.get("aggregatedOutput") or item.get("output"), "output")
+            add("command", item.get("command") or item.get("cmd"), "tool", call)
+            add("output", item.get("aggregated_output") or item.get("aggregatedOutput") or item.get("output"), "output", call)
             exit_code = item.get("exit_code") if item.get("exit_code") is not None else item.get("exitCode")
-            add("exit", exit_code, "result")
+            add("exit", exit_code, "result", call)
         elif itype in ("reasoning",):
             add("reasoning", item.get("text"), "thinking")
         elif itype in ("file_change", "fileChange"):
@@ -429,13 +435,13 @@ def format_record(harness: str, record: object) -> list[Line]:
                                 or change.get("new_path") or change.get("old_path"))
                         kind_name = (change.get("kind") or change.get("type") or change.get("change_type")
                                      or change.get("status"))
-                        add("file change", " ".join(str(x) for x in (kind_name, path) if x), "result")
+                        add("file change", " ".join(str(x) for x in (kind_name, path) if x), "result", call)
                     else:
-                        add("file change", change, "result")
+                        add("file change", change, "result", call)
             else:
-                add("file change", item.get("text") or item.get("id") or "change recorded", "result")
+                add("file change", item.get("text") or item.get("id") or "change recorded", "result", call)
         elif itype in ("web_search", "webSearch"):
-            add("web search", item.get("query") or item.get("search_query") or item.get("searchQuery") or item.get("text"), "tool")
+            add("web search", item.get("query") or item.get("search_query") or item.get("searchQuery") or item.get("text"), "tool", call)
         elif kind in ("thread.started", "turn.started", "turn.completed"):
             add(kind, record.get("thread_id") or record.get("turn_id") or record.get("status") or "", "result")
             if not result: result.append(Line("result", kind))
@@ -451,7 +457,7 @@ def format_record(harness: str, record: object) -> list[Line]:
             }[itype]
             fields = [f"{key}={_compact(item[key])[:100]}" for key in keys if item.get(key) is not None]
             detail = " ".join(fields)[:240] if fields else "recorded"
-            add(itype, detail, "result")
+            add(itype, detail, "result", call)
         elif "text" in item:
             add(itype, item.get("text"), "message")
     elif harness == "opencode":
@@ -462,18 +468,21 @@ def format_record(harness: str, record: object) -> list[Line]:
         elif kind in ("tool_use", "tool"):
             state = part.get("state") if isinstance(part.get("state"), dict) else part
             name = part.get("name") or part.get("tool") or ""
+            call = part.get("callID") or part.get("id")
             status = state.get("status")
             tool_input = state.get("input")
             if tool_input is not None:
-                add_tool_input(name, tool_input)
+                add_tool_input(name, tool_input, call)
             elif status is not None:
-                result.append(Line("result", sanitize(f"tool {name} {status}")))
+                result.append(Line("result", sanitize(f"tool {name} {status}"), str(call or "")))
             output = state.get("output") or state.get("error")
+            if not output and tool_input is not None and status in ("completed", "error"):
+                output = NO_OUTPUT
             if isinstance(output, dict): output = output.get("message") or output.get("text") or _compact(output)
             if isinstance(output, list):
                 output = "\n".join(str(block.get("text", "")) for block in output
                                     if isinstance(block, dict) and block.get("type") == "text")
-            add("output", output, "output")
+            add("output", output, "output", call)
         elif kind in ("step_start", "step-start"):
             pass
         elif kind in ("step_finish", "step-finish"):
@@ -698,6 +707,15 @@ def _find_attempt(attempt):
     return None
 
 
+def attempt_row(attempt):
+    """``(status, cwd, metadata)`` of the newest registry row of exactly this attempt, else None."""
+    found = _find_attempt(attempt)
+    if not found or found[2].get("attempt_id") != attempt:
+        return None
+    _root, fields, meta = found
+    return fields[1], meta.get("cwd") or fields[3], meta
+
+
 def _attempt_prefix_matches(attempt):
     found = {}
     for root in _dispatch_roots():
@@ -842,7 +860,7 @@ def normalize_opencode_db_row(row, generation):
                                    "callID": part.get("callID") or part.get("id"),
                                    "state": {"status": state.get("status"),
                                              "input": state.get("input", part.get("input")),
-                                             "output": output,
+                                             "output": output, "time": state.get("time") or part.get("time"),
                                              "error": state.get("error") if output is None else None}})
 
     if generation == "v1":
