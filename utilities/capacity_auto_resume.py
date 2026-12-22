@@ -6,7 +6,8 @@ A `start` that stops because the owner's harness is at a usage limit returns
 time and run `resume_command` itself; nothing woke it. `arm()` now leaves one
 record per route and reset time and starts one detached process that sleeps
 until then and runs the same `start` once, from the parent's own environment,
-so the resumed owner is the parent's as before.
+so the resumed owner is the parent's as before. A route handed on meanwhile is
+started as, and reported to, the session that holds it when the time comes.
 
 An owner whose launch did not start (`resume-later`: the admission lock stayed
 busy, or the launcher closed the row before spawning) is the same kind of pause:
@@ -465,8 +466,10 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
     from parent_next_directive import RUNTIME_READER_ENV, entrypoint
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "start",
             "--route", record["route_file"], "--jobs", record["jobs"]]
+    # Armed by whoever held the route then; it starts, and is told, as whoever holds it now.
+    env = _holder_environment(record)
     done = call(argv, text=True, capture_output=True, check=False,
-                env={**os.environ, RUNTIME_READER_ENV: "1"})
+                env={**env, RUNTIME_READER_ENV: "1"})
     lines = [line for line in (done.stdout or "").splitlines() if line.strip()]
     try:
         receipt = json.loads(lines[-1]) if lines else {}
@@ -491,18 +494,27 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
         record["unit_attempt_id"] = receipt["unit_attempt_id"]
     _write(path, record)
     if not quiet:
-        _notify(record, receipt, capped=capped and not early)
+        _notify(record, receipt, capped=capped and not early, env=env)
     return 0
 
 
-def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
+def _holder_environment(record: dict) -> dict:
+    try:
+        from dispatch_seat_handover import holder_environment, latest_rows, route_job
+        rows = latest_rows(Path(record["jobs"]))
+        return holder_environment(route_job(rows, record.get("route_id")), Path(record["jobs"]))
+    except Exception:  # noqa: BLE001 -- a hand-off that cannot be read leaves the resume as it was armed
+        return dict(os.environ)
+
+
+def _notify(record: dict, receipt: dict, capped: bool = False, env=None) -> None:
     """One notice to the session that owns the route; a resume that paused again says so, and
     one whose `start` failed or left no receipt carries the command to run it again."""
     try:
         from parent_next_directive import resume_command
         from session_identity import identity
         from session_notice import CAPACITY_SETTLING_SUBJECT, notify
-        caller = identity()
+        caller = identity(env)
         if not caller.known or not caller.session_id:
             return
         state = receipt.get("state") or "unknown"

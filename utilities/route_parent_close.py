@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 
 import dispatch_contract as DC
+import process_row
 import workflow_state as WS
 from dispatch_attempt_policy import readable_result
 from dispatch_registry_cache import registry_view
@@ -730,10 +731,30 @@ def _compute():
 
 
 def _namespace_authoritative(run):
-    try:
-        return run.get("pid_namespace", os.readlink("/proc/self/ns/pid")) == os.readlink("/proc/self/ns/pid")
-    except OSError:
-        return False
+    current = DC.process_namespace_identity()
+    return current is not None and run.get("pid_namespace", current) == current
+
+
+def _own_processes():
+    """``(pid, start, parent)`` of each live process; OSError or ValueError when one cannot be read."""
+    if sys.platform == "darwin":
+        listed = process_row.pids()
+        if listed is None:
+            raise OSError("process list unread")
+        for pid in listed:
+            found = process_row.row(pid)  # another user's process is never one of ours
+            if found is not None and found["state"] != "Z":
+                yield pid, found["start"], found["parent"]
+        return
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            tail = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
+            if tail[0] != "Z":
+                yield int(entry.name), tail[19], int(tail[1])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
 
 
 def _branch(run, seeds=()):
@@ -757,27 +778,20 @@ def _branch(run, seeds=()):
     if visible == "present" and actual == start and state != "Z":
         selected.add((pid, start))
     children = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            tail = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-            if tail[0] != "Z":
-                children.append((int(entry.name), tail[19], int(tail[1])))
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except (OSError, ValueError, IndexError):
-            return selected, False
-        if run.get("run_id") and run.get("_registry"):
+    try:
+        for child, start, parent in _own_processes():
+            children.append((child, start, parent))
+            if not (run.get("run_id") and run.get("_registry")):
+                continue
             try:
-                env = (entry / "environ").read_bytes().split(b"\0")
-                if (b"HEARTING_RESOURCE_RUN_ID=" + run["run_id"].encode() in env
-                        and b"HEARTING_RESOURCE_REGISTRY=" + run["_registry"].encode() in env):
-                    selected.add((int(entry.name), tail[19]))
+                env = DC.process_environ(child)
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
-            except OSError:
-                return selected, False
+            if (b"HEARTING_RESOURCE_RUN_ID=" + run["run_id"].encode() in env
+                    and b"HEARTING_RESOURCE_REGISTRY=" + run["_registry"].encode() in env):
+                selected.add((child, start))
+    except (OSError, ValueError, IndexError):
+        return selected, False
     while True:
         descendants = {(p, s) for p, s, parent in children if parent in {p for p, _ in selected}}
         if descendants <= selected:
@@ -829,32 +843,39 @@ def _workflow_processes(route, ledger, seeds=()):
               if row.get("route_id") == route["route_id"]}
     if not claims:
         return selected, True
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
+    listed = (process_row.pids() if sys.platform == "darwin" else
+              [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit()])
+    if listed is None:
+        return selected, False
+    for pid in listed:
         parent = None
         try:
-            if entry.stat().st_uid != os.getuid():
-                continue
-            tail = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-            parent = int(tail[1])
-            env = dict(item.split(b"=", 1) for item in (entry / "environ").read_bytes().split(b"\0")
-                       if b"=" in item)
+            if sys.platform == "darwin":
+                found = process_row.row(pid)
+                if found is None:
+                    continue  # another user's process, or one that ended
+                parent = found["parent"]
+            else:
+                entry = Path("/proc") / str(pid)
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                parent = int((entry / "stat").read_text().rsplit(") ", 1)[1].split()[1])
+            env = dict(item.split(b"=", 1) for item in DC.process_environ(pid) if b"=" in item)
             key = env.get(b"AGENT_WORKFLOW_CLAIM", b"").decode(errors="replace")
             claim = claims.get(key)
             if (claim and env.get(b"AGENT_WORKFLOW_ROUTE_ID") == route["route_id"].encode()
                     and env.get(b"AGENT_WORKFLOW_NODE") == str(claim["successor"]).encode()):
-                visible, birth, state = DC.process_observation(int(entry.name))
+                visible, birth, state = DC.process_observation(pid)
                 if visible == "inaccessible":
                     return selected, False
                 if visible == "present" and state != "Z":
-                    selected.add((int(entry.name), birth))
+                    selected.add((pid, birth))
         except (FileNotFoundError, ProcessLookupError):
             continue
         except (OSError, ValueError, KeyError):
             # Unrelated same-user processes need not expose their environment.
             # Unreadability inside the exact captured branch remains pending.
-            if int(entry.name) in {p for p, _ in selected} or (
+            if pid in {p for p, _ in selected} or (
                     parent in {p for p, _ in selected}):
                 return selected, False
             continue
@@ -927,7 +948,7 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
     observed = group.state != "unverifiable" and tagged.state != "unverifiable"
     for pid, start in sorted(members, reverse=True):
         try:
-            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            env = DC.process_environ(pid)
         except FileNotFoundError:
             continue
         except OSError:
@@ -1144,7 +1165,7 @@ def _non_resource_targets(meta, identity, candidates):
         if not start.isdigit() or int(start) < expected_start:
             continue
         try:
-            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            env = DC.process_environ(pid)
         except FileNotFoundError:
             continue
         except OSError:

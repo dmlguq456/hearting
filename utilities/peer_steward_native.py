@@ -483,8 +483,13 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
             settle_native_receipt,
         )
         for session_id in sessions:
-            transcript, _reason = resolve_session_transcript(
+            transcript, reason = resolve_session_transcript(
                 session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home)
+            if transcript is None and reason is None:
+                # The transcript stays in the folder the session started in; a route it launched
+                # from a worktree names that worktree instead.
+                from tidy_transcripts import locate_transcript
+                transcript = locate_transcript("claude", session_id)
             if transcript is None:
                 continue
             evidence = claude_transcript_evidence(

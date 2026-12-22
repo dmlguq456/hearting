@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from artifact_producer import ProducerError, prepare_review_output_binding
+import dispatch_contract
 from dispatch_contract import (
     REPLICA_RESERVATION_ROW_KEYS, STANDARD_PLUS_INTENSITIES, SUPERVISOR_LEASE_KIND,
     DispatchContractError, diff_attribution_lines,
@@ -490,10 +491,7 @@ def prepare_review_output_request(args) -> None:
 
 
 def process_start_ticks(pid: int) -> str:
-    try:
-        return (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8").split()[21]
-    except (OSError, IndexError):
-        return ""
+    return dispatch_contract.process_start_ticks(pid) or ""
 
 
 def seed_launch_heartbeat(args: argparse.Namespace, jobs: Path, pid: int, start: str) -> str:

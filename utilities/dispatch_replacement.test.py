@@ -2181,6 +2181,17 @@ class ReplacementTest(unittest.TestCase):
             R.route_authority.require_replacement_parent(self.jobs,rows,child,current_session=lambda: '')
         self.assertEqual(refused.exception.reason,'replacement-parent-identity-unproven')
 
+    def test_a_stages_replacement_follows_its_owners_new_session(self):
+        # A stage registers its owner's session. After a hand-off the owner's replacement registers the
+        # receiver, so the stage it continues names another session than the attempt it replaces.
+        child, candidate, _=self._sr_child_retry_after_clear()
+        child={**child,'parent_sid':self.meta['parent_sid']}
+        matches=lambda **changes: R.route_authority.replacement_parent_matches(
+            child,{**candidate,'parent_sid':'successor',**changes},self.jobs,lineage=True)
+        self.assertTrue(matches())
+        self.assertFalse(matches(parent_sid='someone-else'))
+        self.assertFalse(matches(parent_attempt_id='att-unrelated'))
+
     def test_sr_child_retry_rejects_foreign_route_node_parent_and_non_owner(self):
         child, candidate, successor=self._sr_child_retry()
         for changes in ({'parent_attempt_id':'att-unrelated'}, {'route_id':'rt-other'},

@@ -49,7 +49,7 @@ import session_shell_install
 from drivers import get_driver, RUNTIMES
 
 
-def _ui_text(key):
+def _ui_text(key, *, declared=False):
     """One line from the shared catalog; English fallback when it is unavailable."""
     try:
         catalog = Path(__file__).resolve().parents[1] / "i18n"
@@ -57,7 +57,7 @@ def _ui_text(key):
             sys.path.insert(0, str(catalog))
         import ui_text
 
-        return ui_text.text(key)
+        return ui_text.translator()(key) if declared else ui_text.text(key)
     except Exception:  # a missing catalog never blocks an install
         return None
 
@@ -462,9 +462,27 @@ def _ensure_routing(targets, *, dry_run=False):
     return routing_config.ensure({*installed_runtimes("global"), *targets}, dry_run=dry_run)
 
 
-def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False):
+def _panel_off():
+    """``(reason, sentence)`` when an enabled panel would not open, else None. Never raises."""
     try:
-        result = session_shell_install.ensure(dry_run=dry_run, default_enabled=default_enabled)
+        reason = session_shell_install.panel_gap()
+    except Exception:  # a display observation never blocks an install
+        return None
+    if reason is None:
+        return None
+    words = _ui_text("session_shell.panel_off_" + reason, declared=True)
+    return reason, words or f"panel off ({reason})"
+
+
+def _panel_off_line():
+    off = _panel_off()
+    return "session shell: " + off[1] if off else None
+
+
+def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeout=None):
+    try:
+        result = session_shell_install.ensure(
+            dry_run=dry_run, default_enabled=default_enabled, timeout=timeout)
         lines.append("session shell: " + result["status"])
     except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError,
             codex_launcher.CodexLauncherError) as exc:
@@ -595,8 +613,9 @@ def cmd_install(args):
             )
 
     # A blocked install never seeds the new-install default; existing choices refresh as before.
-    _ensure_session_shell(lines, dry_run=args.dry_run, default_enabled=first_install and not any_blocked)
+    # Node first: the panel's assets are built with it.
     environment = [node_runtime.ensure_node(dry_run=args.dry_run)]
+    _ensure_session_shell(lines, dry_run=args.dry_run, default_enabled=first_install and not any_blocked)
     environment.extend(host_probes.run())
     for probe in environment:
         lines.append(f"environment: {probe['id']} -> {probe['status']} ({probe['detail']})")
@@ -619,6 +638,9 @@ def cmd_install(args):
         entrance = _ui_text("install.entrance")
         if entrance:
             lines.append(entrance)
+    panel = None if args.dry_run else _panel_off_line()
+    if panel:
+        lines.append(panel)
     return {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": checks,
             "drift": [], "exit": exit_code, "lines": lines, "environment": environment,
             "user_config": user_config_rows}
@@ -721,6 +743,10 @@ def cmd_verify(args):
         ok = ok and smoke_ok
     elif not launcher_skipped:
         ok = False
+    panel = _panel_off() if args.scope == "global" else None
+    if panel:
+        all_checks.append({"id": "session-shell.panel", "ok": False, "detail": panel[1]})
+        ok = False
     lines = [("✓" if c["ok"] else "✗") + f" {c['id']} {c['detail']}" for c in all_checks]
     return {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,
             "drift": [], "exit": EXIT_OK if ok else EXIT_VERIFY_FAIL, "lines": lines}
@@ -811,6 +837,9 @@ def cmd_update(args):
                            if line.strip()), "launchctl failed")
             lines.append(f"auto-update: the daily check could not be registered again ({detail[:200]}); "
                          "next: run hearting auto-update enable")
+        panel = _panel_off_line()
+        if panel:  # said once, at the end (an activation's notice carries it too)
+            lines = [line for line in lines if not line.endswith(panel)] + [panel]
         checks = [{"id": "update.release", "ok": True,
                    "detail": f"{result['status']} {result['version']}"}]
         skipped_hints = {}
@@ -1414,6 +1443,8 @@ def _runtime_emit_shape(command, reports, exit_code, lines):
 
 
 def cmd_runtime(args):
+    # A release activation runs under its caller's 300-second limit.
+    started = time.monotonic()
     first_install = args.runtime_command == "activate" and _new_global_install(args.scope)
     targets = _runtime_targets(args.runtime, args.runtime_command, args.scope)
     reports = []
@@ -1674,7 +1705,19 @@ def cmd_runtime(args):
         except Exception as exc:
             mem_result = {"action": "failed", "detail": str(exc)}
         lines.append(f"bootstrap: mem-store -> {mem_result['action']} ({mem_result['detail']})")
-        _ensure_session_shell(lines, default_enabled=first_install)
+        # Node first: the panel's assets are built with it.
+        node = node_runtime.ensure_node(deadline=started + 150)
+        node_line = f"environment: {node['id']} -> {node['status']} ({node['detail']})"
+        lines.append(node_line)
+        _ensure_session_shell(lines, default_enabled=first_install,
+                              timeout=max(30, started + 270 - time.monotonic()))
+        panel = _panel_off_line()
+        if panel:
+            lines.append(panel)
+        # A release's installer and updater print only an activation's notices.
+        said = ([node_line] if node["status"] != "ok" else []) + ([panel] if panel else [])
+        if said and reports:
+            reports[0]["notices"] = [*reports[0].get("notices", []), *said]
 
     return _runtime_emit_shape(args.runtime_command, reports, exit_code, lines)
 
@@ -1942,8 +1985,13 @@ def cmd_session(args):
                 result = {"status": "enabled" if enabled else reason, "changed": False}
             else:
                 result = session_shell_install.set_enabled(args.action == "enable", dry_run=args.dry_run)
+            line = "session shell: " + result["status"]
+            off = _panel_off() if args.action == "status" else None
+            if off:
+                result["panel"] = off[0]
+                line = "session shell: " + off[1]
             return {"operation": operation, "session_shell": result, "checks": [], "drift": [],
-                    "exit": EXIT_OK, "lines": ["session shell: " + result["status"]]}
+                    "exit": EXIT_OK, "lines": [line]}
         except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
             return {"operation": operation, "checks": [], "drift": [], "exit": EXIT_FAIL,
                     "lines": ["session shell: " + str(exc)]}

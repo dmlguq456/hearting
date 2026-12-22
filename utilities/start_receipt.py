@@ -231,11 +231,11 @@ def next_line(receipt, parented=None):
 
 
 def _parented(receipt, jobs):
-    """Open routes the launching session parents, or None.
+    """Open routes the launching session holds, or None.
 
     Counted only from the registry generation this launch already read while it is still
-    current, with the parent its own row names: nothing is read again and no identity is
-    looked up for it, so anything else leaves the line as it was."""
+    current, with the parent its own row names: the registry is not read again and no identity
+    is looked up for it, so anything else leaves the line as it was."""
     if (jobs is None or not isinstance(receipt, dict) or receipt.get("parent_next") != "end-turn"
             or (receipt.get("auto_resume") or {}).get("resume_at")):
         return None

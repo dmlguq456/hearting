@@ -12,6 +12,9 @@ The scope's memory is measured as proportional set size so shared pages count
 once, with resident size used where PSS cannot be read. The --memory-budget SIZE
 option replaces the default ceiling with an approved value, and the lease prints
 the scope's peak on exit.
+
+macOS has no child subreaper. A detached process goes to launchd there, and the
+scope tag alone finds it.
 """
 
 from __future__ import annotations
@@ -35,8 +38,10 @@ import time
 from dispatch_contract import (
     dispatch_state_root,
     parse_registry_metadata,
+    process_environ,
     process_launch_identity,
 )
+import process_row
 
 
 def exact_attempt(jobs: Path, attempt_id: str) -> tuple[str, dict[str, str]] | None:
@@ -191,6 +196,12 @@ def become_subreaper() -> bool:
 
 def _read_process_stat(pid: int) -> tuple[bytes, int, int, int]:
     """Return (state, ppid, resident bytes, start ticks) for one PID."""
+    if sys.platform == "darwin":
+        visibility, found = process_row.observed(pid)
+        if found is None:
+            raise FileNotFoundError(pid) if visibility == "missing" else PermissionError(pid)
+        return (found["state"].encode(), found["parent"], process_row.resident_bytes(pid) or 0,
+                int(found["start"]))
     fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
     if len(fields) <= 21:
         raise ValueError("incomplete proc stat")
@@ -201,11 +212,15 @@ def _read_process_stat(pid: int) -> tuple[bytes, int, int, int]:
 def process_snapshot() -> dict[int, tuple[bytes, int, int, int]]:
     """pid -> (state, ppid, resident bytes, start ticks) for readable processes."""
     snapshot: dict[int, tuple[bytes, int, int, int]] = {}
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
+    if sys.platform == "darwin":
+        listed = process_row.pids()
+        if listed is None:
+            raise OSError("process list unread")
+    else:
+        listed = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    for pid in listed:
         try:
-            snapshot[int(name)] = _read_process_stat(int(name))
+            snapshot[pid] = _read_process_stat(pid)
         except (OSError, IndexError, ValueError):
             continue
     return snapshot
@@ -239,7 +254,7 @@ def measure_scope(table: dict[int, tuple[int, int]], pids: set[int]) -> tuple[in
     for pid in pids:
         value = pss_bytes(pid)
         if value is None:
-            if pid not in table or not os.path.exists(f"/proc/{pid}/stat"):
+            if pid not in table or sys.platform != "darwin" and not os.path.exists(f"/proc/{pid}/stat"):
                 continue
             value = table[pid][1]
             fallbacks += 1
@@ -310,7 +325,7 @@ def scope_pids(table: dict[int, tuple[int, int]], scope: str | None) -> set[int]
             if pid in found or pid == own:
                 continue
             try:
-                if marker in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                if marker in process_environ(pid):
                     found.add(pid)
             except OSError:
                 continue
@@ -320,6 +335,8 @@ def scope_pids(table: dict[int, tuple[int, int]], scope: str | None) -> set[int]
 
 def _process_children(pid: int) -> set[int]:
     """Read children from proc task files, including children with unreadable stat."""
+    if sys.platform == "darwin":
+        return process_row.children(pid) or set()
     tasks = Path(f"/proc/{pid}/task")
     try:
         tids = [name for name in os.listdir(tasks) if name.isdigit()]
@@ -423,6 +440,8 @@ def remove_private_scratch(root: Path, identity: tuple[int, int]) -> str | None:
 
 def reap_zombies(keep: int | None = None) -> None:
     """Collect exited adopted children; `keep` (the command) stays for its own wait."""
+    if sys.platform == "darwin":
+        return  # nothing is adopted without a subreaper
     own = str(os.getpid()).encode()
     for name in os.listdir("/proc"):
         if not name.isdigit() or int(name) == keep:
@@ -567,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"loopback-only-unsupported: {exc}", file=sys.stderr)
         return 69
-    subreaper_ready = become_subreaper()
+    subreaper_ready = become_subreaper() or sys.platform == "darwin"
     if (args.require_subreaper
             and (not subreaper_ready or os.getpid() not in process_table())):
         print("verification-subreaper-unavailable", file=sys.stderr)

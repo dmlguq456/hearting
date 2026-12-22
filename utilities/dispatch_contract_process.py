@@ -26,6 +26,7 @@ import sys
 import time
 from typing import Iterator, Mapping
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
+import process_row
 from process_row import same_start
 
 from dispatch_contract_base import (
@@ -51,6 +52,12 @@ from dispatch_contract_policy import (
 
 
 PARENT_EXTINCTION_TERMINAL_STATUSES = frozenset(("done", "killed", "cancelled"))
+
+
+def _macos() -> bool:
+    """macOS has no ``/proc``: ``process_row`` reads one process there, and this module judges it."""
+
+    return sys.platform == "darwin"
 
 
 def resolve_parent_extinction(
@@ -282,10 +289,12 @@ def resolve_parent_extinction(
 
 
 def process_start_ticks(pid: int) -> str | None:
-    """Return Linux proc start ticks for an exact PID identity."""
+    """The start token of an exact PID identity: Linux clock ticks, macOS epoch seconds."""
 
     if pid <= 0:
         return None
+    if _macos():
+        return _proc_observation(pid)[1] or None
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
         tail = raw[raw.rfind(")") + 2 :].split()
@@ -347,8 +356,14 @@ def pidfd_open(pid: int, flags: int = 0) -> int:
 
 
 def process_namespace_identity(pid: int | str = "self") -> str | None:
-    """Return the PID namespace inode without treating an unreadable link as absence."""
+    """Return the PID namespace inode without treating an unreadable link as absence.
 
+    macOS has one process table, so every process there is in the one namespace.
+    """
+
+    if _macos():
+        present = pid == "self" or process_row.observed(int(pid))[0] != "missing"
+        return process_row.MACOS_PID_NAMESPACE if present else None
     try:
         return os.readlink(f"/proc/{pid}/ns/pid")
     except OSError:
@@ -356,11 +371,15 @@ def process_namespace_identity(pid: int | str = "self") -> str | None:
 
 
 LAUNCH_CGROUP_METADATA_KEYS = ("launch_cgroup_b64", "launch_cgroup_ns")
+# macOS: a launchd coalition stands where a cgroup does (`process_row.coalition`).
+_COALITION_NAMESPACE = "coalition"
 
 
 def process_cgroup_namespace_identity(pid: int | str = "self") -> str | None:
     """The cgroup namespace inode; a cgroup path is only comparable from the same one."""
 
+    if _macos():
+        return _COALITION_NAMESPACE
     try:
         return os.readlink(f"/proc/{pid}/ns/cgroup")
     except OSError:
@@ -375,6 +394,9 @@ def _unified_cgroup_path(text: str) -> str:
 
 
 def process_unified_cgroup(pid: int | str) -> str:
+    if _macos():
+        coalition = process_row.coalition(int(pid))
+        return f"/{coalition}" if coalition else ""
     try:
         return _unified_cgroup_path((Path("/proc") / str(pid) / "cgroup").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -420,6 +442,9 @@ def _runtime_ancestry_proc_stat(pid: int) -> dict[str, int] | None:
     primitive unchanged" cannot mean a Python import of it. See the P2 dev
     log for this plan/reality mismatch)."""
 
+    if _macos():
+        found = process_row.observed(pid)[1]
+        return None if found is None else {"ppid": found["parent"], "start": int(found["start"])}
     try:
         raw = Path("/proc") / str(pid) / "stat"
         text = raw.read_text(encoding="utf-8", errors="replace")
@@ -435,6 +460,9 @@ def _runtime_ancestry_harness_process(pid: int) -> str | None:
     reimplementation, not an import)."""
 
     names = {"claude": "claude", "codex": "codex", "opencode": "opencode"}
+    if _macos():
+        argv0 = (process_row.argv(pid) or [b""])[0]
+        return names.get(os.path.basename(os.fsdecode(argv0)).lower())
     try:
         comm = (Path("/proc") / str(pid) / "comm").read_text().strip().lower()
     except OSError:
@@ -484,6 +512,8 @@ def process_state(pid: int) -> str | None:
 
     if pid <= 0:
         return None
+    if _macos():
+        return _proc_observation(pid)[2] or None
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
         tail = raw[raw.rfind(")") + 2 :].split()
@@ -849,6 +879,8 @@ def _current_observer_is_host_like() -> bool:
     classification is needed, not the full evidence dict.
     """
 
+    if _macos():
+        return True  # one process table, no PID namespaces
     nested = False
     try:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
@@ -1111,6 +1143,9 @@ def _proc_absent() -> str:
 def _proc_observation(pid: int) -> tuple[str, str, str]:
     """Return (visibility,start,state) while distinguishing absence from denial."""
 
+    if _macos():
+        visibility, found = process_row.observed(pid)
+        return (visibility, "", "") if found is None else (visibility, found["start"], found["state"])
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -1187,6 +1222,8 @@ def process_group_observation(pgid: int) -> ProcessGroupObservation:
         # Batch observer pass (`process_table_scan_scope`): same verdict, one
         # walk shared by every group of the pass instead of one per call.
         return _process_group_from_scan(scan, pgid)
+    if _macos():
+        return _process_group_from_scan(_macos_group_scan(), pgid)
     members: list[tuple[int, str, str]] = []
     incomplete_reason = ""
     try:
@@ -1299,6 +1336,8 @@ def scan_process_table() -> ProcessTableScan:
     attempt and is applied later, in `_tagged_descendants_from_scan`.
     """
 
+    if _macos():
+        return _scan_macos_process_table()
     prefix = f"{ATTEMPT_DESCENDANT_ENV}=".encode()
     by_attempt: dict[str, list[tuple[int, str, str]]] = {}
     by_pgid: dict[int, list[tuple[int, str, str]]] = {}
@@ -1395,6 +1434,57 @@ def scan_process_table() -> ProcessTableScan:
         tag_access_cgroups=tuple(tag_access_cgroups),
         tag_access_ancestors=tuple(tag_access_ancestors),
     )
+
+
+_ORPHAN_UNOBSERVABLE = ":orphan-unobservable"
+
+
+def _macos_group_scan() -> ProcessTableScan:
+    groups = process_row.process_groups()
+    if groups is None:
+        return ProcessTableScan({}, {}, error="process-list-unreadable")
+    return ProcessTableScan({}, {pgid: tuple(sorted(rows)) for pgid, rows in groups.items()})
+
+
+def _scan_macos_process_table() -> ProcessTableScan:
+    """`scan_process_table` on macOS: the same index, read through `process_row`.
+
+    The kernel withholds the environment of Apple's own programs, so a tag comes from the
+    process's lineage (`process_row.lineage_environ`): its nearest live ancestor that shows
+    one. An Apple program whose parent has ended is the one that cannot be told. It is a
+    denied environment, judged for each attempt by `_denied_process_outside_attempt`.
+    """
+
+    scan = _macos_group_scan()
+    if scan.error:
+        return scan
+    prefix = f"{ATTEMPT_DESCENDANT_ENV}=".encode()
+    by_attempt: dict[str, list[tuple[int, str, str]]] = {}
+    denied: list[tuple[int, str, str]] = []
+    coalitions: list[tuple[tuple[int, str], str]] = []
+    for pid, start, state in sorted(member for rows in scan.members_by_pgid.values() for member in rows):
+        if not start or state == "Z":
+            continue  # another user's process, or one that ended
+        try:
+            entries = process_row.lineage_environ(pid)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            denied.append((pid, start, f"process-environ:{pid}{_ORPHAN_UNOBSERVABLE}"))
+            coalitions.append(((pid, start), process_unified_cgroup(pid)))
+            continue
+        for item in dict.fromkeys(entries):
+            if item.startswith(prefix):
+                by_attempt.setdefault(item[len(prefix):].decode("utf-8", "replace"), []).append((pid, start, state))
+    return ProcessTableScan(
+        {tag: tuple(rows) for tag, rows in by_attempt.items()}, scan.members_by_pgid,
+        tag_access_errors=tuple(denied), tag_access_cgroups=tuple(coalitions))
+
+
+def orphan_unobservable(observation: ProcessGroupObservation) -> bool:
+    """Whether only a macOS orphan that shows no environment keeps this tag scan from `empty`."""
+
+    return observation.state == "unverifiable" and observation.reason.endswith(_ORPHAN_UNOBSERVABLE)
 
 
 class _LazyProcessTableScan:
@@ -1704,12 +1794,16 @@ def _younger_other_attempt_ancestor(ancestor: _TaggedAncestor | None, metadata: 
 
 
 def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
-    """A denied process in a systemd service unit disjoint from the recorded launch cgroup is not a descendant."""
+    """A denied process in a systemd service unit disjoint from the recorded launch cgroup is not a descendant.
+
+    macOS: neither is one in another coalition; a descendant never leaves its launchd job's or application's."""
 
     launch, namespace = _recorded_launch_cgroup(metadata)
     if not (launch and cgroup.startswith("/") and namespace
             and process_cgroup_namespace_identity() == namespace):
         return False
+    if namespace == _COALITION_NAMESPACE:
+        return cgroup != launch
     if not cgroup.rstrip("/").rsplit("/", 1)[-1].endswith(".service"):
         return False
 
@@ -1795,6 +1889,8 @@ def attempt_tagged_descendants(
     if not attempt_id:
         return ProcessGroupObservation("unverifiable", reason="attempt-id-missing")
     scan = _PROCESS_TABLE_SCAN.get()
+    if scan is None and _macos():
+        scan = scan_process_table()
     if scan is not None:
         # Batch observer pass (`process_table_scan_scope`): same verdict, one
         # walk shared by every attempt of the pass instead of one per call.
@@ -1878,6 +1974,26 @@ _ATTEMPT_CARRIER_SCRIPTS = frozenset({
 })
 
 
+def _process_command(pid: int) -> tuple[bytes, str]:
+    """``(argument words, kernel name)`` of one process; OSError when unread."""
+
+    if _macos():
+        argv = process_row.argv(pid)
+        if argv is None:
+            raise FileNotFoundError(pid) if process_row.observed(pid)[0] == "missing" else PermissionError(pid)
+        return b"\0".join(argv)[:8192], os.path.basename(os.fsdecode(argv[0])) if argv else ""
+    proc = Path("/proc") / str(pid)
+    return (proc / "cmdline").read_bytes()[:8192], (proc / "comm").read_text(encoding="utf-8").strip()
+
+
+def process_environ(pid: int) -> list[bytes]:
+    """One process's environment entries; FileNotFoundError when it is gone, OSError when unread."""
+
+    if _macos():
+        return process_row.lineage_environ(pid)
+    return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+
+
 def attempt_execution_observation(metadata: dict[str, str]) -> AttemptExecutionObservation:
     """Separate a surviving dispatch carrier from the attempt's runtime.
 
@@ -1907,10 +2023,8 @@ def attempt_execution_observation(metadata: dict[str, str]) -> AttemptExecutionO
         if process_start_ticks(pid) != expected_start:
             uncertain = uncertain or "attempt-process-identity-changed"
             continue
-        proc = Path("/proc") / str(pid)
         try:
-            raw = (proc / "cmdline").read_bytes()[:8192]
-            comm = (proc / "comm").read_text(encoding="utf-8").strip()
+            raw, comm = _process_command(pid)
         except FileNotFoundError:
             uncertain = uncertain or "attempt-process-disappeared-during-observation"
             continue

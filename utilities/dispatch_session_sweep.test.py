@@ -721,7 +721,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                  mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=batch_for), \
                  mock.patch("dispatch_notice_state.keep_claim", return_value=True), \
                  mock.patch("dispatch_supervision.continue_for_parent", return_value=None), \
-                 mock.patch.object(SWEEP, "addressed_records", return_value=([addressed], 24)), \
+                 mock.patch.object(SWEEP, "addressed_records", return_value=(SWEEP.AddressedRecords([addressed]), 24)), \
                  mock.patch.object(SWEEP, "_append_self_instrumentation"), \
                  mock.patch.object(SWEEP, "time", SimpleNamespace(
                      monotonic_ns=lambda: next(clock, clock_values[-1]))):

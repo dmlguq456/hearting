@@ -449,7 +449,11 @@ def _transient_retry_scan(metadata, attempt_id):
 def verification_process_digest(pid):
     """Hash the exact live argv without trusting the lease's copied command."""
     try:
-        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
+        if sys.platform == "darwin":
+            from process_row import argv
+            raw = b"\0".join(argv(pid) or ())
+        else:
+            raw = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
     except OSError:
         return ""
     if not raw:
@@ -1182,33 +1186,36 @@ def _open_attempt_rows(jobs):
 
 
 def open_route_count(view, session_id):
-    """How many routes ``session_id`` parents in one registry generation: its dispatch-depth-1
-    owner attempts whose last row is open, counted by route.
+    """How many routes ``session_id`` holds in one registry generation: the dispatch-depth-1 owner
+    attempts whose last row is open and whose current holder it is (`job_holders`), counted by route.
 
-    ``None`` for no view, an unknown session, or a generation its reader calls incomplete or
-    empty: what could not be read is never shown as none. It counts the registry's open owner
-    rows, so a route may still count for a moment after it closes, until its row does.
+    ``None`` for no view, an unknown session, an unreadable lineage, or a generation its reader calls
+    incomplete or empty: what could not be read is never shown as none. It counts the registry's open
+    owner rows, so a route may still count for a moment after it closes, until its row does.
     """
     if view is None or not session_id or view.completeness_reason or not view.record_count:
         return None
-    routes = set()
-    for record in view.completion_parent_records(session_id):
-        if record.status not in {"open", "running"}:
-            continue
-        metadata = record.completion_metadata()
-        last = view.handover_attempt(metadata.get("attempt_id", ""))  # the attempt's last row decides
-        if (last and last[0] in {"open", "running"} and metadata.get("dispatch_depth") == "1"
-                and metadata.get("worker_type") == "owner"):
-            routes.add(metadata.get("owner_route_id") or metadata.get("route_id") or "")
-    return len(routes - {""})
+    from dispatch_seat_handover import job_holders
+    owners = {}
+    for record in view.records:
+        if record.status in {"open", "running"}:
+            metadata = record.completion_metadata()
+            last = view.handover_attempt(metadata.get("attempt_id", ""))  # the attempt's last row decides
+            if (last and last[0] in {"open", "running"} and metadata.get("dispatch_depth") == "1"
+                    and metadata.get("worker_type") == "owner"):
+                owners[record] = metadata.get("owner_route_id") or metadata.get("route_id")
+    holders = job_holders(list(owners), view.resolved_path)
+    if any(holder.state == "unreadable" for holder in holders):
+        return None
+    return len({route for route, holder in zip(owners.values(), holders)
+                if route and holder.session_id == session_id})
 
 
 def running_route_ids(jobs, candidates, session_id=None):
     """Which of the ``candidates`` route ids have a worker that works or waits on its own work now.
 
-    With ``session_id`` (one id or a collection of them), only routes those sessions launched
-    count (an attempt whose ``parent_sid`` is one of them): another session's running route is
-    not their hand-off.
+    With ``session_id`` (one id or a collection of them), only routes those sessions hold now
+    count (`effective_parent`): another session's running route is not their hand-off.
 
     Read-only, from the same observer the stall notice uses: an open attempt of the route
     whose observation reads ``active``, or ``waiting`` on something other than a person
@@ -1221,15 +1228,21 @@ def running_route_ids(jobs, candidates, session_id=None):
     parents = (None if session_id is None else
                {session_id} if isinstance(session_id, str) else set(session_id))
     from dispatch_contract import process_table_scan_scope
-    running, untaken = set(), set()
+    from dispatch_seat_handover import effective_parent
+    from peer_read_context import PeerReadContext
+    running, untaken, context = set(), set(), PeerReadContext()
     try:
         jobs = Path(jobs).resolve(strict=True)
         with process_table_scan_scope():
-            for status, metadata in _open_attempt_rows(jobs):
+            rows = list(_open_attempt_rows(jobs))
+            held = {metadata.get("attempt_id"): metadata for _status, metadata in rows}
+            for status, metadata in rows:
                 route = metadata.get("owner_route_id") or metadata.get("route_id")
                 if route not in wanted:
                     continue
-                if parents is not None and metadata.get("parent_sid") not in parents:
+                # A stage's row has no session of its own: it runs for whoever holds its owner.
+                answers = held.get(metadata.get("parent_attempt_id"), metadata)
+                if parents is not None and effective_parent(answers, jobs, read_context=context) not in parents:
                     continue
                 observation = update_attempt_stall_observation(
                     jobs, metadata.get("attempt_id", ""), persist=False, row=(status, metadata))

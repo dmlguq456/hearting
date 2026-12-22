@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -288,12 +287,14 @@ def recover_waiting_continuation(args) -> bool | None:
     if outcome not in {"closed", "already-terminal"}:
         materialize(Path(args.jobs), {args.attempt_id}, reason="supervisor-exited")
         return False
+    from dispatch_seat_handover import holder_environment
     from parent_next_directive import RUNTIME_READER_ENV, entrypoint
     result = subprocess.run([
         sys.executable, entrypoint(args.agent_home, "utilities/capability-route.py"),
         "start", "--route", binding.route_file, "--jobs", str(args.jobs),
     ], text=True, capture_output=True, check=False, timeout=300,
-        env={**os.environ, RUNTIME_READER_ENV: "1"})
+        # This watcher was started under the session that launched it; the holder may have changed.
+        env={**holder_environment(current, args.jobs), RUNTIME_READER_ENV: "1"})
     receipts = []
     for line in result.stdout.splitlines():
         try:
