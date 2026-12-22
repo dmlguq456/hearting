@@ -111,6 +111,26 @@ class RegistryLinesCacheTest(unittest.TestCase):
         self.assertTrue(after.has_duplicate_attempts)
         self.assertEqual(len(first.records), 3)
 
+    def test_an_open_leg_with_a_parent_is_a_settlement_candidate_until_it_closes(self):
+        leg = ("attempt_schema_version=2,attempt_id=att-leg,worker_type=review,dispatch_depth=1,"
+               "registered_worker=1,launch_started=1,parent_sid=s1,"
+               "parent_completion_delivery=claude-parent-runtime")
+        others = (leg.replace("dispatch_depth=1", "dispatch_depth=2"), leg.replace("parent_sid=s1,", ""),
+                  leg.replace("launch_started=1,", ""), leg.replace("registered_worker=1,", ""))
+        def write(status):
+            staged = self.jobs.with_name("next.log")
+            staged.write_text("".join(
+                f"now\t{state}\t/repo\t/wt\tleg\t{meta.replace('att-leg', f'att-leg-{index}')}\n"
+                for index, (state, meta) in enumerate([(status, leg), *(("open", other) for other in others)])))
+            os.replace(staged, self.jobs)
+            return CACHE.registry_view(self.jobs, append_only=True)
+        view = write("open")
+        self.assertEqual([row.order for row in view.settlement_owner_candidates()], [0])
+        self.assertEqual(view.settlement_owner_candidate("att-leg-0").order, 0)
+        view = write("done")
+        self.assertEqual(view.settlement_owner_candidates(), ())
+        self.assertIsNone(view.settlement_owner_candidate("att-leg-0"))
+
     def test_settlement_owner_delta_skips_historical_rows_and_resolves_related_changes(self):
         def owner(attempt):
             return ("now\tdone\t/repo\t/wt\towner\tattempt_schema_version=2,"

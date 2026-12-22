@@ -32,6 +32,7 @@ from dispatch_contract import (  # noqa: E402
 from dispatch_completion_join import (  # noqa: E402
     CurrentDeliveryState,
     JoinContractError,
+    RECORD_WAIT_BACKOFF_CAP_SECONDS,
     current_attempt_row,
     current_children,
     current_delivery_state,
@@ -630,7 +631,8 @@ def _completion_due(launch: Launch) -> str:
     """For a finished row held by `_first_due`, what its wait does with it:
     `due` when this wait's carrier could claim the completion now, `ended` when
     the completion was carried elsewhere, `lapsed` when it is still open but not
-    this carrier's to carry, `wait` while it may still become due.
+    this carrier's to carry, `left` when its record is the retained duty's to make
+    (`_ask_for_record`), `wait` while it may still become due.
 
     Only a delivery-owing completion is claim-gated (`_delivery_owing_row`);
     any other end notice goes out as before. The owed record is judged the way
@@ -639,7 +641,8 @@ def _completion_due(launch: Launch) -> str:
     closed record was delivered by another carrier (the woken turn's sweep, a
     sibling's batch claim). A singleton lease another carrier let expire is
     never re-sent by this carrier (`_carrier_one_claim`); its arm is released
-    for the courier that owns it. A missing record, a live lease, or a batch
+    for the courier that owns it. A missing record is asked for here, because
+    nobody else makes it while this hook holds the arm. A live lease or a batch
     hold may still become due."""
 
     owing = _delivery_owing_row(launch)
@@ -651,14 +654,21 @@ def _completion_due(launch: Launch) -> str:
     root = launch.jobs.resolve(strict=False).parent
     try:
         record = pending_delivery.read(root, recipient_key, delivery_id)
+        if record is None:
+            made, left = _ask_for_record(launch)
+            if made.path is None:
+                return "left" if left else "wait" if made.wait else "ended"
+            record = pending_delivery.read(root, recipient_key, delivery_id)
     except pending_delivery.PendingDeliveryError:
         return "wait"
     if record is None:
         return "wait"
     state = record.get("state")
     if state not in pending_delivery.OPEN_STATES:
-        return "ended"
-    if state != "pending" and int(record.get("claim_deadline_ns") or 0) > time.monotonic_ns():
+        # A replaced execution's wait goes on with its successor (`follow_replacement`).
+        return ("due" if record.get("expiry_reason") == pending_delivery.REPLACEMENT_LAUNCHED
+                else "ended")
+    if state != "pending" and pending_delivery.claim_is_live(record):
         return "wait"
     try:
         from dispatch_notice_state import resolve_delivery_batch
@@ -677,9 +687,10 @@ def _first_due(claims: list[tuple[Launch, ArmClaim]]) -> tuple[Launch, ArmClaim]
     """Hold several arms and return the first whose row ended with a completion
     this wait can still carry (`_completion_due`), or whose owner's gate waits
     for a carrier. A finished row with nothing left for this wait is settled and
-    dropped, and the wait goes on for the rest; every arm not returned is left
-    `lapsed` for the woken turn's next Bash call or Stop to re-arm, even while
-    this process still lives."""
+    dropped, and the wait goes on for the rest (a row left to its retained duty
+    only after the gate scan, so its open notice is announced first); every other
+    arm not returned is left `lapsed` for the woken turn's next Bash call or Stop
+    to re-arm, even while this process still lives."""
 
     interval = _bounded_number("AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300)
     maximum = _bounded_number("AGENT_CLAUDE_REWAKE_MAX_SECONDS", DEFAULT_MAX_SECONDS, interval, 86_400)
@@ -694,6 +705,7 @@ def _first_due(claims: list[tuple[Launch, ArmClaim]]) -> tuple[Launch, ArmClaim]
         pending = [(launch, claim) for launch, claim in pending if _holds_arm(claim)]
         if not pending:
             break
+        left: list[ArmClaim] = []
         for launch, claim in pending:
             if _owner_status(launch) in _TERMINAL_WAIT_STATUSES:
                 continue
@@ -701,7 +713,9 @@ def _first_due(claims: list[tuple[Launch, ArmClaim]]) -> tuple[Launch, ArmClaim]
             if due == "due":
                 chosen = (launch, claim)
                 break
-            if due != "wait" and settle_arm(claim, due):
+            if due == "left":
+                left.append(claim)
+            elif due != "wait" and settle_arm(claim, due):
                 released.append(claim)
         pending = [(launch, claim) for launch, claim in pending if claim not in released]
         if chosen is None and pending:
@@ -709,6 +723,8 @@ def _first_due(claims: list[tuple[Launch, ArmClaim]]) -> tuple[Launch, ArmClaim]
             chosen = next(((launch, claim) for launch, claim in pending
                            if launch.attempt_id == gated), None)
         if chosen is None:
+            released.extend(claim for claim in left if settle_arm(claim, "ended"))
+            pending = [(launch, claim) for launch, claim in pending if claim not in released]
             if not pending or time.monotonic() >= deadline:
                 break
             time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
@@ -751,11 +767,11 @@ def _gate_due_attempt(launches: list[Launch], scans: dict[str, tuple[float, int]
             if not mine:
                 continue
             state = record.get("state")
-            lease = int(record.get("claim_deadline_ns") or 0)
-            if state == "pending" or (state in {"claimed", "sent-ambiguous"} and lease < now):
+            if state == "pending" or (state in {"claimed", "sent-ambiguous"}
+                                      and not pending_delivery.claim_is_live(record, now)):
                 due = due or sorted(mine)[0]
             elif state in {"claimed", "sent-ambiguous"}:
-                next_deadline = min(next_deadline, lease)
+                next_deadline = min(next_deadline, record["claim_deadline_ns"])
         scans[directory] = (mtime, next_deadline)
         if due:
             return due
@@ -1169,6 +1185,26 @@ def _release_read_caches() -> None:
     peer_obligations.release_freed_memory()
 
 
+_RECORD_MEMOS: dict[tuple[str, str], dict] = {}
+
+
+def _ask_for_record(launch: Launch) -> tuple[Any, bool]:
+    """Ask the shared creator for a closed run's record: its answer, and whether asking on is
+    the retained duty's work rather than this hook's.
+
+    The creator backs off while it is refused. Once it has backed off to its longest step the
+    refusal is not one that passes by itself, and the duty this hook retained with the runner
+    keeps asking and delivers what it gets, so the hook leaves the attempt to it as soon as no
+    open notice is left to announce. One memo per attempt for the whole process: a wait that
+    starts over (an unreadable lineage) does not start the backoff over."""
+
+    memo = _RECORD_MEMOS.setdefault((str(launch.jobs), launch.attempt_id), {})
+    made = ensure_completion_record(launch.jobs, launch.attempt_id, memo, interval=float(_bounded_number(
+        "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300)))
+    return made, (made.path is None and memo.get("backoff", 0.0) >= RECORD_WAIT_BACKOFF_CAP_SECONDS
+                  and _retain_completion(launch))
+
+
 def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                              deadline: float | None = None) -> tuple[str, str]:
     interval = _bounded_number(
@@ -1201,7 +1237,6 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
     except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
         return "bridge-error", "readiness-runner-unavailable"
 
-    record_memo: dict = {}
     try:
         while True:
             try:
@@ -1209,7 +1244,7 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
             except (OSError, ValueError, RuntimeError):
                 return "bridge-error", "readiness-observation-unreadable"
             result = shared_readiness.current_result(duty, identity)
-            closed = False
+            closed = left = False
             if result is not None:
                 state = result.get("state")
                 if state == "ready":
@@ -1223,13 +1258,14 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                     # The run is closed but not settled. The runner only observes, and the
                     # settlement `ready` needs is made by the call that makes the record, so
                     # this carrier calls it here: after `ready` would wait for itself.
-                    ensure_completion_record(launch.jobs, launch.attempt_id, record_memo,
-                                             interval=float(interval))
+                    _made, left = _ask_for_record(launch)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return "timeout", f"owner-not-quiescent-after-{maximum}s"
             if gate_probe is not None and gate_probe():
                 return "gate", "human-gate-open"
+            if left:
+                return "left", "record-left-to-retained-duty"
             if not closed:
                 _release_read_caches()
             time.sleep(min(interval, remaining))
@@ -1931,9 +1967,9 @@ def _open_gate_pending(launch: Launch) -> bool:
         if state == "pending":
             return True
         if state in {"claimed", "sent-ambiguous"}:
-            deadline = int(record.get("claim_deadline_ns") or 0)
-            if deadline < now:
+            if not pending_delivery.claim_is_live(record, now):
                 return True
+            deadline = record["claim_deadline_ns"]
             _PROBE_NEXT_DEADLINE_NS[key] = min(_PROBE_NEXT_DEADLINE_NS.get(key, deadline), deadline)
     return False
 
@@ -2163,14 +2199,15 @@ def _observe_carrier(launch: Launch, claim: ArmClaim, payload: Any) -> int:
                 pass
 
 
-def _retain_completion(launch: Launch, claim: ArmClaim) -> None:
-    """The existing outer task runner retains the wake if this native hook dies."""
+def _retain_completion(launch: Launch, claim: ArmClaim | None = None) -> bool:
+    """The existing outer task runner retains the wake if this native hook ends first.
+    False when it could not: native delivery then still owns this attempt."""
     try:
-        peer_obligations.retain_registered_completion(
+        return bool(peer_obligations.retain_registered_completion(
             launch.jobs, launch.attempt_id, launch.session_id, "claude-parent-runtime",
-            holder=claim.holder)
+            holder=claim.holder if claim else None))
     except (OSError, ValueError, JoinContractError):
-        pass  # Native delivery still owns this attempt; persistence is best effort.
+        return False
 
 
 def main() -> int:
@@ -2332,13 +2369,15 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
                     else:
                         time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
                         continue
-            if wait_state != "gate":
+            if wait_state not in {"gate", "left"}:
                 break
             if not _holds_arm(claim) or _handed_away(launch):
                 # A successor now owns this wait. Leave its gate untouched for
                 # that session's next prompt or tool.
                 observation["reason"] = "arm-not-held-or-handed-away"
                 return 0
+            if wait_state == "left":
+                return _ended(claim, 0, terminal=True)
             # SD-129: the owner is alive at its gate. Wake the person now with
             # this process's one wake and record which gate record it spent
             # it on: once that record closes (the release retires it, or the
@@ -2400,10 +2439,10 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         return _emit_with_gates(launch, claim, state, message, block=False, owner_closed=wait_state == "ready")
     win = _carrier_one_claim(launch, owing, arm=claim)
     hold_wait = 0.0
-    record_memo: dict = {}
     record_step = float(_bounded_number(
         "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300))
     while win is None or isinstance(win, ClaimHeld):
+        left = False
         if isinstance(win, ClaimHeld):
             # The sibling batch is incomplete: keep the arm and the record, wait
             # with a growing interval inside the overall cap, and keep the gate
@@ -2418,9 +2457,8 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
             # closed itself while its process was still draining, or the result
             # is not yet approved). This carrier makes it, through the shared
             # creator that keeps an unapproved result from becoming a record, and
-            # waits for the reason it names inside the same overall cap.
-            made = ensure_completion_record(
-                launch.jobs, launch.attempt_id, record_memo, interval=record_step)
+            # waits for the reason it names until the retained duty takes it over.
+            made, left = _ask_for_record(launch)
             if made.path is not None:
                 win = _carrier_one_claim(launch, owing, arm=claim)
                 continue
@@ -2440,6 +2478,9 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
             code = _announce_gate(launch, claim, observation)
             if code is not None:
                 return code
+        if left:
+            observation["reason"] = "record-left-to-retained-duty"
+            return _ended(claim, 0, terminal=True)
         time.sleep(min(pause, max(0.0, deadline - time.monotonic())))
         win = _carrier_one_claim(launch, owing, arm=claim)
     if isinstance(win, ClaimDeferred):

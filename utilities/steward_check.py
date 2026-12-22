@@ -494,7 +494,7 @@ def _seat_cleared(harness: str, session_id: str, observation=None) -> bool:
         successors = {tidy.tidy_lineage_edge(row)[2] for _key, row in edges}
         for key in keys:
             origin = (handover.read_snapshot(key) or {}).get("from") or {}
-            if ((origin.get("harness"), origin.get("sid")) == vertex
+            if ((key in graph.unread_seats or (origin.get("harness"), origin.get("sid")) == vertex)
                     and not any(active_after((harness, successor), {"prompt", "real-prompt"})
                                 for successor in successors)):
                 return False

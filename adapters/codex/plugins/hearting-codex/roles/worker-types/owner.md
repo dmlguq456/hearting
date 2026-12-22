@@ -56,7 +56,8 @@ Hand wide reading, searching, and copying into a given template to a record-free
 <brief>`, then the wait its receipt prints; `capabilities/unit.md`); compare, design, judge, and
 verify yourself. What a helper
 gathers is evidence, not a passed check. Wait for outside CI or a release with one blocking command (for example
-`gh pr checks <n> --watch` under the lease above), not a repeated sleep.
+`gh pr checks <n> --watch` under the lease above), not a repeated sleep; when a machine or connection is down, do
+not wait for it: record that check as not measured and go on.
 
 Consume the receipt's `required_action` literally: complete an open PASS row, inspect a
 terminal failure row (or run the `Next ready` start its notice gives in place of that

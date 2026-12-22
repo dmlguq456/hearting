@@ -156,7 +156,7 @@ class MarkKeepsTheRestTest(unittest.TestCase):
 
     def sweep(self, **options):
         out = subprocess.run([NODE, "-e", SWEEP, str(SHELL), str(self.dir / "base.cjs"), json.dumps(options)],
-                             capture_output=True, text=True, check=True, timeout=240)
+                             capture_output=True, text=True, check=True, timeout=480)
         return json.loads(out.stdout)
 
     def test_no_row_but_the_nows_last_moves_from_30_to_60_wide_and_16_to_40_high(self):

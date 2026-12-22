@@ -1087,6 +1087,52 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
         self.assertIn("failure_class=pass", registry)
         self.assertIn("reconcile_reason=exact-final-handoff", registry)
 
+    def test_a_correction_during_the_closing_turn_is_told_undelivered_not_handed_over(self):
+        # The real main loop reaches its one reserved closing turn; only that turn's transport is replaced. Its
+        # tool end must leave a correction alone, because no later turn could act on it.
+        import io
+        import dispatch_owner_input as owner_input
+        import dispatch_terminal_commit as terminal
+        route = self.base / "closing-route.json"
+        route_value = dict(cwd=str(self.base), artifact_root=str(self.artifact_root),
+            nodes=[dict(id="report", terminal=True)],
+            workflow_contract=dict(terminal_nodes=["report"]),
+            runtime_support=dict(terminal_commit=True))
+        route_value["route_hash"] = supervisor.canonical_route_hash(route_value)
+        route_value["route_id"] = supervisor.route_id_from_hash(route_value["route_hash"])
+        route.write_text(json.dumps(route_value))
+        self.jobs.write_text(owner_row(self.lease) + child_row())
+        args = self.command()[2:] + ["--route-file", str(route),
+            "--route-id", route_value["route_id"], "--route-hash", route_value["route_hash"],
+            "--enable-terminal-commit", "--max-continuations", "1"]
+        turns, native = [], supervisor.run_turn
+
+        def run_turn(turn_args, session_id, prompt, **kwargs):
+            closing = kwargs.get("handoff_intent") is not None
+            turns.append("closing" if closing else "ordinary")
+            if not closing:
+                return native(turn_args, session_id, prompt, **kwargs)
+            owner_input.submit(self.jobs, PARENT, "the place is wrong", "late")
+            handed = owner_input.hand_over_in_turn(session_id, self.fail, deadline=time.monotonic() + 60)
+            self.assertFalse(handed)
+            self.assertEqual(owner_input.inspect(self.jobs, PARENT)["delivery_timing"], "next-owner-turn")
+            return {"type": "result", "is_error": False, "result": "closed"}, 0
+
+        env = self.child_env(FAKE_TRACE=str(self.trace), AGENT_DISPATCH_JOBS=str(self.jobs),
+                             AGENT_DISPATCH_ATTEMPT_ID=PARENT)
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(supervisor.sys, "stdin", io.StringIO("initial assignment")), \
+             mock.patch.object(supervisor, "emit"), \
+             mock.patch.object(supervisor, "run_turn", side_effect=run_turn), \
+             mock.patch.object(supervisor, "terminal_commit_adapter",
+                               return_value=terminal.TerminalCommitResult("refused")), \
+             mock.patch.object(supervisor, "prepare_cleanup_handoff",
+                               return_value=("close the work", {"intent_id": "closing"})):
+            supervisor.main(args)
+        self.assertEqual(turns, ["ordinary", "closing"])
+        item = owner_input.inspect(self.jobs, PARENT)["requests"][0]
+        self.assertEqual([event["state"] for event in item["events"]], ["queued", "undelivered"])
+
     def test_main_checked_settlement_skips_reserved_prompt_after_exact_join(self):
         # Exercise the real main loop and fake transport/join processes. The
         # settlement adapter is stubbed; its authority proof has separate tests.

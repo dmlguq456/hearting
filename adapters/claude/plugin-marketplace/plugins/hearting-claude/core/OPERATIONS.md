@@ -1291,7 +1291,7 @@ A legacy hash collision is diagnostic
    - **A review gate names its reviewer, and a self-review is degraded, not refused (SD-OPEN-41(b), SD-94 extension):** the completion marker of a `review-worker` node records `reviewer_kind` (`registered-worker` | `native-subagent` | `owner-inline`), `review_independence`, and the reviewer's identity; name it with `complete --reviewer-attempt <att>` (row must carry `worker_type=review`) or `--reviewer-subagent <transcript>` (readable file, digest recorded). A failed claim downgrades to `owner-inline` with a typed `reviewer_downgrade_reason` and never refuses; the `§0.5` completion card must then say the gate was not independently reviewed. A fresh unregistered review completion records its current input digest, epoch, manifest and exact attempt through the common writer for source, document, design and artifact reviews. Native review retains its transcript identity and independence; owner-inline review stays degraded. Unavailable checks and user-accepted limits remain unverified with reasons in the completion report, without claiming a test PASS or requiring a FAIL-only owner-closure record. Before a new completion, that writer checks the existing canonical head against its exact numbered history, then immutable review history by evidence SHA: a missing, unreadable, foreign or different history for an existing canonical head (even a source-unknown legacy one) is a typed refusal before any marker or history write, while a pending history ahead of the head or a head awaiting replay is not refused for that reason; a prior unknown source stays unknown, and evidence bound to another digest or epoch cannot be rebound, even from a copied path. An exact attempt replay returns its original historical marker; current currency still decides whether it is stale. This check prevents previously recorded evidence from borrowing a new source binding, but does not prove which source the reviewer actually read or that previously unseen evidence is truthful. Evidence revision alone does not create a review. A stale review and its dependent completions are rerun, while unrelated current siblings remain reusable.
    - **A deterministic check is not a reviewer re-invocation (BC-AMI-SMOKE-ROUND-CAP-1109):** the verdict-round cap limits how often a model reviewer is called again; it leaves the way to run a deterministic gate in place. When a `hash-bound-smoke` node's registered rounds are spent or verdict-less-bound and no owner closure applies, the refusal names `required_action=run-deterministic-check` instead of an unresolved-verification report and prints the existing commands: `smoke-attestation.py attest` on the current inputs under `verification-background-lease.py`, `smoke-attestation.py verify`, and `capability-route complete --inline` with that attestation. The marker records `reviewer_kind=owner-inline` with degraded independence, and the completion card says so. Without a fresh passing attestation the check stays unverified, and full-run verifies the attestation again before launch. No registered round, approval, counter reset or registry edit is added; model-review gates keep their existing recovery.
    - **A route-free registered review worker (SD-OPEN-40, kept for compatibility):** a new independent review opens a unit route that keeps its report (`compose --start --unit qa/code-review`, §5.10c). `dispatch-owner.py` still accepts `--dispatch-depth 1 --worker-type review` alongside the owner tuple, and then requires `--unit` to name a catalog persona (never `_kernel/owner` or `_kernel/resource`) and refuses `--route-evidence` — a route node's reviewer is launched by stage dispatch with its node binding, and one node must have one launch path. The owner tuple is unchanged, including its refusal of a caller-supplied `--unit`.
-   - **Lost post-exit watcher:** reconcile and join repeat the existing exact drain observation when a detached worker and its recorded reap watcher have both disappeared before a receipt was written. The recording namespace's authority over that process identity, an empty governed group and an empty tagged-descendant scan authorize the existing exact-row compare-and-set. It writes the watcher's ordinary drain fields, then the terminal classifier completes the work. Live processes, unavailable observations, foreign namespaces and a changed row retain their existing wait or refusal; no manual reaper command, retry or replacement is required.
+   - **Lost post-exit watcher:** reconcile and join repeat the existing exact drain observation when a detached worker and its recorded reap watcher have both disappeared before a receipt was written. The recording namespace's authority over that process identity, an empty governed group and an empty tagged-descendant scan authorize the existing exact-row compare-and-set. It writes the watcher's ordinary drain fields, then the terminal classifier completes the work. Live processes, unavailable observations, foreign namespaces and a changed row retain their existing wait or refusal; no manual reaper command, retry or replacement is required. The runner's settlement pass takes that watcher's last step for an open depth-1 unit, review or frame row that has a parent to tell: only when the process proof already shows the end and the watcher is gone too (a host reboot ends both). An unproven end keeps the row open.
    - **Standalone worker completion:** a route-free registered depth-1 review or stage launched by the main session uses its exact attempt as its pending-delivery scope (`review:<attempt>`/`_review` or `stage:<attempt>`/`_stage`, with the existing no-parent sentinel). This is a delivery identity, not a route binding, stage completion proof, or write grant. Route-bound workers retain their declared identity, and incomplete depth-2 stage identity is still refused. On 2026-10-08 a standalone first-NOW verification stage finished, but its empty delivery identity prevented the parent notification; the existing terminal materializer handles this shape for all harnesses without another courier or recovery step.
    - **Legacy preview recovery:** an actual launch refused for an unraised preview gate may raise its question outside the jobs lock after proving the current predecessor marker, exact attempt readiness, and artifact. The launch stays refused; dry-run/preclaim stay read-only. Missing proof or carrier yields a typed recovery failure.
    - **Route-free reviewer report binding:** a registered depth-1 review may write durable output only when the caller opts into `--review-output` and the canonical jobs registry proves one unique open `worker_type=review` row with the sealed attempt/depth/transport/surface/unit/capability/worktree/artifact-root/cycle/producer axes and the exact output digest. The wrapper validates the cycle and its sealed route before registry mutation, and jobs carries only a canonical URL-safe base64 locator rather than a raw path whose comma, tab, or newline could change metadata fields. The binding authorizes that one `artifacts/plans/**` report file; it never fabricates route or marker evidence, promotes source-write rights, or permits sibling/foreign targets. A reviewer without the opt-in remains stdout-only. After the fenced process identity is published, only report launches drop the jobs lock for producer admission; they then reacquire it and revalidate the exact row, identity, status, and parent before releasing the launch fence, while ordinary launches retain the prior lock boundary. Schema-v2 report leases combine the exact launch identity with a summary-owned flock under the artifact root, so authorization and completed/abandoned sealing depend on the governed lifetime even when the worker PID is not visible across namespaces. Missing, released, expired, malformed, tampered, foreign-replay, or unlocked evidence fails closed; legacy schema-v1 leases retain their read-only compatibility behavior and are not report-write evidence. For detached reviews, the registered identity remains the finite watchdog; governor reservation transfer is proved against its separately sealed fence/runner child. On timeout, TERM, INT, or admission failure, the watchdog drains the exact child group and attempt-tagged descendants (including new sessions) before releasing the review lease. Unknown namespace or process evidence never authorizes cleanup or lease release. The launcher allows this bounded cleanup to finish before escalation; Linux parent-death signalling alone is not descendant-group cleanup.
@@ -1511,6 +1511,9 @@ current authority unresolved and is retried without changing the ledger; exact
 historical receipts still settle their original delivery. A seat-ledger record that a
 stopped machine left torn (zero bytes, or cut off part-way) is dropped alone and the
 records around it are read; any other damage leaves the lineage unresolved.
+A handover file (`session-tidy/handover/<seat>.json`) that cannot be read leaves unknown
+only a session that another one may have replaced at that seat with no recorded handover.
+Its routes wait (`handover-unreadable`, naming the file); every other route goes on.
 Fleet joins the current
 recipient's harness and session together, and incomplete pending observations
 leave its absence count unknown. A run notice that names only the
@@ -1563,9 +1566,12 @@ quick and solo as well as standard+ — runs under its harness supervisor, so th
 same command reaches all of them. Registration opens the input channel: a
 correction sent after `--register` and before the first consumer attaches is
 queued and handed to the first turn (a relaunch of a never-claimed row keeps
-that queue). Codex uses its existing App Server connection to steer an active
-turn; Claude and OpenCode retain the input for the next turn of the same
-session. Pending input takes precedence over automatic stage advancement and
+that queue). While the owner's turn runs, the input joins it when its current
+tool call ends: Codex steers the turn over its existing App Server connection,
+and Claude adds it beside the finished call's result through the owner's own
+tool-end hook. A running command is not cut short for it, and with no further
+tool call it goes with the next turn of the same session, as every correction to
+an OpenCode owner does (`core/ADAPTATION.md` §7.1). Pending input takes precedence over automatic stage advancement and
 terminal closure. A transport receipt proves delivery, not implementation; an
 interrupted send remains unknown (`delivery-unknown`) and is handed back through
 the existing supervision notice carrier. A host whose supervisor probe does not
@@ -3047,7 +3053,8 @@ The default remains off; Codex keeps native queue delivery.
 Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
-the existing seat ledger. The ledger preserves the original explicit/watch/start evidence,
+the existing seat ledger; a handoff to a new session moves it into that successor's own
+marker and carries its open watches on from their armed baseline. The ledger preserves the original explicit/watch/start evidence,
 its generation and exact target, and any unresolved watch identity while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original
@@ -3352,18 +3359,18 @@ behind it is one `pane layout` read per such tab at most every 30 s, in the
 background. This periodic observation only reads; an explicit Open pane action
 may focus an exact verified existing target and reports a short result.
 
-Same-seat succession uses `peer-steward.py start <name> --kind <harness>`,
+Same-seat succession is one command, `session_tidy handoff`
+(`capabilities/session-tidy.md`). It splits the predecessor's own cell, so the
+close gives the tab back as it was and neither step arranges it; the
+successor then takes the predecessor's name. Another session
+uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
-Git) unless `--cwd` names another. `--beside` fixes the reference tab and
-placement stays inside it: an explicit `--beside` splits the reference pane
-itself however full that tab already is, while a start that merely borrows
-the calling pane keeps the fewer-than-four rule above; it does not select
-the split direction; `--pane` retains explicit reuse. Placement follows the window
+Git) unless `--cwd` names another. `--beside` fixes the reference tab,
+not the split direction; `--pane` retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
-Names longer than Herdr's 32-character limit are explained before any placement
-or launch action, so a refused name leaves no extra pane.
+A name over 32 characters is refused before any pane opens.
 A start that opened its pane by splitting a pane of the reference tab then
 arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
@@ -3380,17 +3387,15 @@ the claim the first remaining pane a fresh read still places in that tab, in
 reading order, is the reference, so only a `⚑` pane moves. A pane then read in
 another workspace or tab ends the tidy before any other claim is taken, and a
 tmux pane is read on the server its own address names. The new pane's
-split-cwd and launcher preparation finish under one fixed
-five-minute monotonic deadline, including a stable foreground-shell snapshot after bootstrap,
-before its single start request; caller-provided panes keep their existing path.
+split-cwd and launcher preparation finish under one five-minute deadline,
+including a stable foreground-shell snapshot after bootstrap, before its single start request; caller-provided panes keep their existing path.
 An initializing shell may keep running its prompt children within that bound;
 the same shell lifetime, empty input and stable prompt are checked before launch.
 Uncertain readiness leaves the new pane retained with its reuse command in the receipt.
-The predecessor hands over its card and documents, receives the successor's ACK,
-leaves its last result and becomes idle; the successor then uses `retire <predecessor>` to send
-one normal exit action (Claude `/exit` + Enter; Codex/OpenCode Ctrl+D) and close
+Once the successor accepts and the predecessor is idle, the booked `retire` sends
+one normal exit action (Claude `/exit` + Enter; Codex/OpenCode Ctrl+D) and closes
 that pane only after its original shell returns and the recorded agent PID/start
-identity is gone. Prompt helpers in that shell's foreground group do not count
+identity is gone; a successor confirmed over first cancels it. Prompt helpers in that shell's foreground group do not count
 as a live agent; unreadable identity remains unconfirmed. A refused start closes
 its own newly split pane only when the same shell is agent-free and its visible
 screen is unchanged from the stable snapshot recorded before native start.

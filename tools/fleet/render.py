@@ -67,7 +67,7 @@ from .model import (fmt_min, dash, project_of, exec_child_is_wait,
                     current_background_shell_jobs, session_parent_visible,
                     current_attempt_rank)
 from . import gitinfo, titles
-from .config import ui_text
+from .config import light_ground, ui_text
 from .palette import _HUE_OF, _KIND_256, _ZONE_256, harness_spin, hue_colors
 from .explorer.style import normalize_style, question_style_parts
 from .palette import KIND_FIELDS as _KIND_FIELDS
@@ -105,7 +105,7 @@ from .render_cells import (  # noqa: F401
     _route_current_index, _ROUTE_STAGE_ZONE_MAX, _route_zone_width, _SESSION_CELL_MAX,
     _session_routing_column, _short_model_id, _shorten_model_suffix, _SPIN, _STAGE_RESERVE,
     _STAGE_ROLE, _stage_role_label, _STAGE_ZONE_MAX, _state_key, _STEWARD_PAIR, _TAG_W,
-    _KIND_PAIR_START, _TINT_PAIR_START, _ZONE_PAIR_START, _TINT_RGB_1000, _TITLE_MAX, _TWO_LINE_CUTOFF, _USAGE_BADGE_TEXT, _WIDE,
+    _KIND_PAIR_START, _TINT_PAIR_START, _ZONE_PAIR_START, _TINT_RGB_1000, _LIGHT_256, _LIGHT_TINT_256, _TITLE_MAX, _TWO_LINE_CUTOFF, _USAGE_BADGE_TEXT, _WIDE,
     _WIDE_STAGE_GAP, _WIDE_TIME_GAP, _wt_count, curses, NAME_KEYS,
 )
 from .render_stages import (  # noqa: F401
@@ -274,10 +274,15 @@ def _init_colors():
         bg = -1
     except Exception:
         bg = curses.COLOR_BLACK
+    # On a light terminal every hue below is its deep counterpart (`ink`), a band a step down from white (`band`).
+    light = bg == -1 and light_ground()
+    inks = {**_LIGHT_256, curses.COLOR_WHITE: -1} if light else {}
+    ink = lambda color: inks.get(color, color)
+    band = lambda color: _LIGHT_TINT_256.get(color, color) if light else color
     # Apply optional palette refinements before creating pairs.  Unsupported
     # terminals keep the checked xterm-256 colors without losing any semantics.
     try:
-        if curses.COLORS >= 256 and curses.can_change_color():
+        if curses.COLORS >= 256 and not light and curses.can_change_color():
             for name, rgb in _RICHER_RGB_1000.items():
                 curses.init_color(_MUTED_256[name], *rgb)
             for index, rgb in _TINT_RGB_1000.items():
@@ -297,7 +302,7 @@ def _init_colors():
         "h_claude": "claude", "h_codex": "codex", "h_opencode": "opencode",
     }
     spec = {
-        key: _palette_fg(palette_name.get(key, key), fallback)
+        key: ink(_palette_fg(palette_name.get(key, key), fallback))
         for key, fallback in fallback_spec.items()
     }
     n = 1
@@ -362,7 +367,7 @@ def _init_colors():
     n_pair = _FAMILY_PAIR_START                     # pairs 1-9 reserved above; families from 10
     for fam, fg in _fam.items():
         try:
-            curses.init_pair(n_pair, fg, bg)
+            curses.init_pair(n_pair, ink(fg), bg)
             hue = curses.color_pair(n_pair)
             n_pair += 1
         except Exception:
@@ -395,7 +400,7 @@ def _init_colors():
     _COLOR["tag"] = _COLOR.get("soft", 0)
     _COLOR["tag_dim"] = curses.A_DIM
     try:
-        curses.init_pair(_STEWARD_PAIR, _palette_fg("steward_pink", curses.COLOR_MAGENTA), bg)
+        curses.init_pair(_STEWARD_PAIR, ink(_palette_fg("steward_pink", curses.COLOR_MAGENTA)), bg)
         _COLOR["tag_steward"] = curses.color_pair(_STEWARD_PAIR) | curses.A_BOLD
     except Exception:
         _COLOR["tag_steward"] = (_COLOR.get("fam_fable", 0) & ~curses.A_DIM) | curses.A_BOLD
@@ -493,7 +498,7 @@ def _init_colors():
                 raise ValueError("tint pairs would reach the kind pairs")
             for tch, lvl in _TINT_LVL.items():
                 for hch, fg in hues.items():
-                    curses.init_pair(n_pair, fg, lvl)
+                    curses.init_pair(n_pair, ink(fg), band(lvl))
                     _TINT_PAIR[(tch, hch)] = curses.color_pair(n_pair)
                     n_pair += 1
             _TINT_OK = True
@@ -535,7 +540,7 @@ def _init_colors():
         hue = None
         try:
             if curses.COLORS >= 256:
-                curses.init_pair(_KIND_PAIR_START + number, _KIND_256["kind_" + field], bg)
+                curses.init_pair(_KIND_PAIR_START + number, ink(_KIND_256["kind_" + field]), bg)
                 hue = curses.color_pair(_KIND_PAIR_START + number)
         except Exception:
             hue = None
@@ -559,7 +564,7 @@ def _init_colors():
         try:
             if curses.COLORS < 256:
                 raise ValueError
-            curses.init_pair(_ZONE_PAIR_START + number, _ZONE_256[zone], bg)
+            curses.init_pair(_ZONE_PAIR_START + number, ink(_ZONE_256[zone]), bg)
             _COLOR[zone] = curses.color_pair(_ZONE_PAIR_START + number)
             if rule_hue:
                 _COLOR["zoned_" + zone[len("zone_"):]] = _COLOR[zone] | curses.A_DIM

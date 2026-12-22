@@ -5137,11 +5137,16 @@ def _join_snapshot(
 
 
 def _settle_lost_watcher(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
-    """Take the last step of an open detached attempt whose post-exit watcher ended before
-    its receipt, as that watcher would: close it, and close a repeated refusal typed.
+    """Settle an open detached attempt whose post-exit watcher ended before its receipt.
     Any other row is left to its live watcher or a recovering join, unwritten."""
     if row.status not in OPEN_STATES or reap_watcher_state(row.metadata) != "lost":
         return {"attempt_id": row.attempt_id, "closed": False, "reason": "terminal-commit-pending"}
+    return settle_unwatched_attempt(jobs, row, previous)
+
+
+def settle_unwatched_attempt(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
+    """Take the last step of an attempt nobody watches any more, as its post-exit watcher
+    would: close it, and close a repeated refusal typed. The caller proved the watcher gone."""
     outcome = settle_finished_attempt(jobs, row, previous)
     if outcome.get("closed") is False and str(outcome.get("reason") or "").startswith("completion-"):
         outcome = settle_finished_attempt(jobs, row, (False, outcome["reason"]))

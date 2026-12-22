@@ -736,7 +736,8 @@ printed bounded-wait fallback; registration alone never promises a wake.
 Every registered dispatch-depth-1 owner, including quick and solo, uses this
 controller (no probe; route binding and execution supervision are separate), so
 `capability-route.py correct` is accepted from registration and a correction is
-delivered as the next `--session` turn of the same native session. One sent after the
+delivered as the next `--session` turn of the same native session, not inside the
+running turn (why: `core/ADAPTATION.md` §7.1). One sent after the
 owner ended BLOCKED continues the route through a replacement owner (shared
 `dispatch_replacement`). The first
 turn runs under a placeholder session that binds to the observed `sessionID`.
@@ -783,7 +784,7 @@ approval defaults. Cross-launch propagation is not implemented by this slice.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
 
 ## Resume and model fallback
 

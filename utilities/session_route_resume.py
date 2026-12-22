@@ -121,9 +121,10 @@ def open_routes(harness, sid, *, jobs=None):
     seen, found = set(), []
     paths = [line.get("route_file") for line in route_chain.session_lines(session, full_history=True)]
     try:
-        from dispatch_seat_handover import handed_route_holders
-        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders().items()
-                        if (held["harness"], held["session_id"]) == (harness, sid))
+        from dispatch_seat_handover import handed_route_holders, lineage_graph
+        graph = lineage_graph()   # whether a session in `unread` still holds its routes is unknown
+        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders(graph).items()
+                        if (held["harness"], held["session_id"]) == (harness, sid) and (harness, sid) not in graph.unread)
     except (OSError, ValueError, TypeError):
         handed = []  # an unreadable hand-off starts nothing; the next opening looks again
     for _ts, rid in handed:

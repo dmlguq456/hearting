@@ -192,9 +192,18 @@ auxiliary detail, route line, worker box (`closed`, the default, `open`, or
 and the light over the rule; `border`: one arc round the frame; `scanners`: a
 wide wave round it; `off`), theme (terminal, light terminal, or monochrome),
 and shade (none, light, or medium). The panel keeps a backup when saving `session-shell.json`.
+Fleet takes its light colors from the same `light terminal` choice, the next time it opens.
 Outside the popup, dragging the side boundary resizes and saves the panel.
 
-Under **Models**, open a harness and a profile. Select the model, then its effort. You can also
+Under **Harness**, each row shows whether that agent CLI is connected to Hearting (`●`) or not
+(`○`), and what stands in the way of work, such as a missing sign-in. Open one to connect or
+disconnect it with ←→ and `s`. The rules are those of `hearting connect` and `hearting disconnect`:
+connecting needs the CLI and its sign-in, the last connected harness stays, and the window says
+why when a choice is not saved. The rows below it only read: install, sign-in, Hearting's own
+files, and the usage the panel already has. The window asks the CLIs once when it opens and shows
+`Checking` until they answer.
+
+In the same harness, open a profile. Select the model, then its effort. You can also
 set context length and change automatic updates where Fleet offers them. **Fleet** has the
 allocation strategy, recent attempts, usage threshold, headroom exponent, steward check interval
 and supervisors per repository. Both groups use Fleet's settings files.
@@ -237,6 +246,7 @@ parties and number, `REV`, the delivery (`sent`, `delivered`, `seen`; `awaiting 
 left), every report, and the body. A closed request stays 15 minutes after it closed, sent or received; on the panel its result stands first and then the way it went (`✓ ←` answered, `✕ →` rejected or cancelled; the result green or red, the arrow the request color; at 36 cells its time gives way); a sent one
 stays longer until its last answer has been seen. After that, **Past** at the bottom of the popup keeps what closed in the last 7 days, requests and
 discussions, sent or received: **Enter** unfolds it, and again on a row reads that one (also in a window you restored).
+With nothing else left there the tab keeps one row, `MESSAGES Past`; press it.
 
 A message you sent that has not gone into the other window reads the same in `MESSAGES` (`→ [b2] · awaiting delivery · text stands in its input …`): the first words always show, the reason as far as the row reaches, and the `MESSAGES` popup shows it whole when you open the message.
 
