@@ -895,7 +895,7 @@ def run_turn(client, turn, emit=print, sleep=time.sleep):
             except MergeError as exc:
                 turn.settle(pr, outcome(pr, False, exc))
                 emit(turn.results[pr]["message"])
-    return all(result["ok"] for result in turn.results.values())
+    return not turn.unsettled() and all(result["ok"] for result in turn.results.values())
 
 
 def remind_backlog(pr):
