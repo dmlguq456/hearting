@@ -490,11 +490,25 @@ def stop_called_workers(jobs, caller_attempt_id, *, grace=0.3, kill_wait=0.5):
     nothing else. Each is closed as the same typed cancellation a stop makes, with everything
     below it. A called worker that already ended stands; nothing here waits for a stopped one.
     Returns the attempts stopped (empty when it started none, or none still runs)."""
+    return _stop_open(jobs, lambda _aid, meta: meta.get("caller_attempt_id") == caller_attempt_id, CALLER_ENDED_EVIDENCE,
+                      grace, kill_wait)
+
+
+PAST_END_EVIDENCE = {**STOP_EVIDENCE, "reconcile_reason": "run-until"}
+
+
+def stop_past_end(jobs, attempt_id, *, grace=0.3, kill_wait=0.5):
+    """The worker was opened to answer by a time that has passed (``--run-until``): the watcher stops it and what is below it, as the
+    same typed cancellation. A result already committed stands. Returns the attempts stopped."""
+    return _stop_open(jobs, lambda aid, _meta: aid == attempt_id, PAST_END_EVIDENCE, grace, kill_wait)
+
+
+def _stop_open(jobs, chosen, evidence, grace, kill_wait):
     try:
         jobs = jobs_path(jobs)
         rows = _rows(jobs)
-        called = [aid for aid, (fields, meta) in rows.items()
-                  if meta.get("caller_attempt_id") == caller_attempt_id and fields[1] in OPEN]
+        called = [aid for aid, (fields, meta) in rows.items() if chosen(aid, meta) and (
+            fields[1] in OPEN or evidence is PAST_END_EVIDENCE and _user_stopped(meta))]
         if not called:
             return []
         work, settle = [], []
@@ -502,7 +516,7 @@ def stop_called_workers(jobs, caller_attempt_id, *, grace=0.3, kill_wait=0.5):
             planned, settled, _unknown = _plan(jobs, rows, aid)
             work += [item for item in planned if item[0] not in {w[0] for w in work}]
             settle += settled
-        stopped, _pending = _execute(jobs, work, settle, grace, kill_wait, evidence=CALLER_ENDED_EVIDENCE)
+        stopped, _pending = _execute(jobs, work, settle, grace, kill_wait, evidence=evidence)
         return stopped
     except (OSError, ValueError, DC.DispatchContractError):
         return []   # a result already committed, or a registry that cannot be read, is left as it is

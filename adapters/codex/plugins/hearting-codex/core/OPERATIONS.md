@@ -4039,7 +4039,20 @@ with `discuss say`: one sealed message (role `said`) that uses no turn, keeps th
 the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
 receipt's word. Where a discussion is settled its conclusion, remaining disagreement,
 evidence and gist go into the document. One that closed without a final answer is written
-so, and words that had not arrived wait for the next round. A document that cannot be
+so, and words that had not arrived wait for the next round. A round between three (`--with
+<address>`) is the discussion between three above: its first record alone carries `topic`,
+the words go to both and stand in the round once everybody has them, else they wait for the
+next. The synthesis is its conclusion; without one the document says so. A place named
+`temporary` or `temporary:<harness>` is a temporary member (`utilities/discussion_guest.py`):
+a read-only unit route (§5.10c) whose first turn is that side's partial answer and whose
+second, started by the opener's one follow-up through `correct --route`, is its final one. It
+starts before anything is sent, on a model neither the opener nor another member runs; when
+none can be had nothing opens and the line says why. The runtime seals each answer from the
+route's report, once, and the route's completion notice names the discussion, so nobody
+copies it or waits for it. Words said while it works go with its next turn. One that fails or
+meets a usage limit is shown so, its route is closed, and the discussion goes on with who is
+left. A cancel closes its route, and at the deadline the watcher its worker already has stops
+it (`--run-until`). A document that cannot be
 written leaves the settlement as it is and is written by a later settlement, `show`,
 `discuss` command or runner pass.
 

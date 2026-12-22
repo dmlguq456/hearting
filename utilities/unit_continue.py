@@ -291,7 +291,8 @@ def notice_lines(jobs, meta, agent_home=None) -> tuple:
         note = ("A request kept for this unit route is waiting for its next turn; run "
                 + resume_command(Path(meta["route_file"]), jobs, agent_home=agent_home or Path(__file__).resolve().parents[1])
                 + " to start it.")
-    return head, note
+    import discussion_guest      # a temporary member of a discussion (12-22): its answer is taken into the record here
+    return head, "\n".join(filter(None, (note, discussion_guest.notice(meta))))
 
 
 def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
