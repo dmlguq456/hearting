@@ -3399,6 +3399,11 @@ compares that original lifetime before sending input. A proven-dead or reused
 agent PID completes the obligation as `target-already-gone`, without input,
 pane closure or handover to a later process in the same pane. Unreadable birth
 evidence remains unknown; a later observation cannot supply a missing original.
+The booked requester receives one result line for this end as for a normal exit.
+While a retire waits, the duty records the reason, rewritten only when it changes,
+and closing as already gone keeps it. A wait on a handoff card that the retiring
+session's later input or card has passed cannot clear by itself: the requester is
+told once for that card, and the retire stays booked for a new accepted handoff.
 Resumed retirement determines self-target from its recorded requester's session
 and pane identity. A cancelled request is terminal history:
 a new explicit request for the same lifetime accepts a fresh duty while retaining
