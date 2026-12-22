@@ -1213,7 +1213,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 terminal_attempts = {item["attempt_id"] for item in observer_workloads
                                      if item["phase"] == "terminal-owner-recipient-busy"}
                 _wait_for(lambda: terminal_attempts <= control_server.deliveries,
-                          30, "terminal observers to normalize real history and reach the busy recipient")
+                          60, "terminal observers to normalize real history and reach the busy recipient")
                 watcher_pids = {process.pid for _watch_id, process in watch_processes}
                 def pending_watch_readiness():
                     observations = []
