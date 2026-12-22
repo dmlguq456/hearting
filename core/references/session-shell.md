@@ -966,7 +966,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   `◇` working, `·` for a record naming no tier), its age and its kind dim, then the stored headline (else the start of its snippet) in the body
   color, `…` where it goes on (`◆ 10m decision headline`; short of cells the kind goes first, from every shown row together where any shown row's headline would be left under 14 cells (12-01: rows with and without the color cue do not mix; 12-02: a second row counted where the first keeps four); the
   mark and the age stay). 11-27 (the person: "그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"; of the design's two, "세 무리"): the kind word
-  alone takes the color of what that kind of record can be for a worker, here and in the MEM popup's head: the request zone's teal
+  alone takes the color of what that kind of record can be for a worker, here and in the MEM popup: the request zone's teal
   (`zone_request`) for a preference carrying a `unit:` or `field:` label in its capsule topics (the labels a worker's prompt is given records
   by), the dispatch zone's violet (`zone_dispatch`) for every other type the worker bootstrap's own type fence takes
   (`mem_base.BOOTSTRAP_TYPE_FENCE`, read from that file and evaluated as it is, never copied; an unlabelled preference is this), and dim as
@@ -981,12 +981,18 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   draws the same cells as before.
   The head is `MEM                ›` (no rule since 11-22): a press on it, or on a record (`popup:MEM:<n>`), opens the MEM popup. Short of rows MEM shows two
   records, then one, after the messages took the one-row form; no section without a journal row.
-  The MEM popup is the MESSAGES popup's frame, keys and press rules (the table popup: `←→` section, PgUp/PgDn, Esc), its rows drawn from the records the
-  panel already holds (`memory_items`, `panelView.memoryBody`; no reading, no new kind of popup): each record its dim head (`◆ project · decision · 10m`:
-  mark, scope, kind, age; the kind word in its group's color, as on the row), its headline whole in the body color, and its body under it, dim: the snippet the journal keeps (`session_panel.MEMORY_BODY` =
-  600 characters, one line of printable text; nothing where it is the headline itself or a `superseded_by=` pointer; a body that goes on from the headline
-  is read once, whole). The record pressed is the first on screen where the popup is longer than its rows. Nothing else is drawn: no session record, no
-  other project's text. The popup's name stands on the bottom line after MESSAGES.
+  The MEM popup (12-22, the person: "팝업 보드쪽 가독성을 높이는 작업은 계속 필요하겠어", then the picked sketch) is the list screen of STATUS, BACKLOG and
+  MESSAGES (`status-list.cjs`, `panelView.memoryEntries`): the newest 90 records (`session_panel.MEMORY_LIST`; the same query as the panel's five,
+  `newest_records(…, whole=True)`, so no `herdr-recovery-record`) by day, `Today 54 ───`, `Yesterday 3`, then the date (the store keeps no time of
+  day). A record is two rows: its mark, its kind in its group's color (one width for all), its title in bold and, for a global one, `all projects`
+  at the right end; then what a decision chose (`Chosen: …`, green: its body's `고른 답:` line, the word `tidy_decisions.py` writes in every
+  language), else how the title goes on, else the body's start. The title is a decision's question without its `[결정]`, else the stored
+  headline; a headline that only repeats the body's start is not said twice. Enter or a press opens one in place, behind a bar: the body whole in its
+  own line breaks, going on from what the head row says (a title it cut stands whole). Short of cells `all projects` goes, then the kind, and the
+  opened rows say them. A record pressed on the panel (`popup:MEM:<n>`) stands chosen and open; the head's press opens at the top. The records and
+  their bodies are read when the popup opens (`askTable`, the backend's `memory` popup), and again only when the panel's own newest five changed; the
+  panel's redraw reads five and no body. Until they come the five stand with `loading` under them, or `could not read`. An answer past 200 KiB cuts
+  its longest bodies, each ending in `…`.
 
 - USAGE (spec rule 59, 11-16, the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을
   USAGE로 해서 넣자"): the section at the panel's bottom, its name row `USAGE` (as MESSAGES' and MEM's, no rule since 11-22, no `›`: it
@@ -1655,7 +1661,7 @@ drawn, an empty row where it has one. Nothing the popup showed before is left ou
 first request, its group's name on the first row (with no request at the top); a request row pressed on the panel (`popup:MESSAGES:request:<id>`)
 opens it on that request, chosen and open; a discussion's box on that discussion. Short of cells the repository goes, then the age (read
 opened), then the title. After the messages, the peer delivery reading `r`. On every list screen PgDn reads a chosen line longer than the
-screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
+screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (12-22: the same list over the saved records, MEM above). The bottom line lists the sections with
 something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
 the next or previous one (QUESTIONS among them, when it is listed). In the question popup ←→ only move the place in the typed text: while a

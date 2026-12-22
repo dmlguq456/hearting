@@ -2392,6 +2392,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                        for key in PANEL_STYLE_KEYS}
     # A popup that could not be read says so in Fleet's own word (`fleet.output.unreadable`).
     panel.setdefault("labels", {})["popup_unread"] = ui_text("fleet.output.unreadable")
+    panel["labels"]["popup_loading"] = ui_text("fleet.loading")   # (12-22: the MEM popup's, until its list comes)
     # The route popup's first screen (read before this one, a reading under way): its as-of words.
     panel["labels"]["popup_shown_at"] = ui_text("fleet.session_panel.popup_shown_at")
     panel["labels"]["popup_shown_failed"] = ui_text("fleet.session_panel.popup_shown_failed")
@@ -2925,7 +2926,7 @@ def _block_answer(binding, request):
 # 11-15 (popup design B): the routes popup is Fleet's own table, drawn by Fleet's own functions into a
 # grid of the popup's width; nothing here draws a table of its own. (The LAB and sessions popups went
 # with their panel sections, 11-15.)
-POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board"})
+POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory"})
 POPUP_ROWS = 160     # rows a table popup carries at most (the popup pages them with PgUp/PgDn)
 
 
@@ -3067,6 +3068,43 @@ def _panel_status(binding, request):
     # (11-21: the two short lists the panel shows under REPO come with it, read only where the document changed since the host's `have`)
     lists = session_status.panel_lists(named[0], value, {key: have.get(key) for key in ("status", "backlog", "board") if isinstance(have.get(key), str)}) if value else None
     return {"ok": True, "status": value, "lists": lists}
+
+
+def _memory_popup(request):
+    """The MEM popup's list (12-22): the newest ``MEMORY_LIST`` records with their bodies, laid out by the host. Read when the popup opens,
+    never at a redraw. Where they pass what the host reads of an answer, the longest bodies are cut, each ending in ``…``."""
+    named = _status_request(request)
+    if named is None:
+        return {"ok": False, "reason": "invalid-status"}
+    from fleet import session_panel, session_work
+    from fleet.collectors import memory
+    rows, _paths = memory.newest_records(session_work.project_of(named[0]), session_panel.MEMORY_LIST, whole=True)
+    if rows is None:
+        return {"ok": False, "reason": "memory-unreadable"}
+    records = session_panel.memory_list(rows)
+
+    def cut(lines, most):
+        kept = []
+        for line in lines:
+            if len(line) > most:
+                return [*kept, line[:most] + "…"]
+            kept.append(line)
+            most -= len(line)
+        return kept
+
+    def answer(most=None):
+        return {"ok": True, "kind": "memory", "part": "list",
+                "records": records if most is None else [{**record, "lines": cut(record["lines"], most)} for record in records]}
+
+    def fits(value):
+        return len(json.dumps({"id": 0, **value}, ensure_ascii=False).encode()) <= BACKLOG_ANSWER_BYTES
+    if fits(answer()):
+        return answer()
+    low, high = 0, max(sum(map(len, record["lines"])) for record in records)      # the most characters of one record that fit
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if fits(answer(middle)) else (low, middle)
+    return answer(low)
 
 
 def _status_popup(binding, request, columns, colors, no_color, kind="status"):
@@ -3382,6 +3420,8 @@ def _panel_popup(binding, request):
         return answer
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
+    if kind == "memory":
+        return _memory_popup(request)
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
     held = _HELD_VIEW.get((harness, sid)) if request.get("reuse") is True else None
     if held is None:

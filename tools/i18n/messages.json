@@ -3494,6 +3494,22 @@
    "en": "Layout",
    "ko": "배치"
   },
+  "fleet.session_panel.mem_answer": {
+   "en": "Chosen",
+   "ko": "고른 답"
+  },
+  "fleet.session_panel.mem_global": {
+   "en": "all projects",
+   "ko": "모든 프로젝트"
+  },
+  "fleet.session_panel.mem_today": {
+   "en": "Today",
+   "ko": "오늘"
+  },
+  "fleet.session_panel.mem_yesterday": {
+   "en": "Yesterday",
+   "ko": "어제"
+  },
   "fleet.session_panel.message_delivered": {
    "en": "delivered",
    "ko": "전달됨"

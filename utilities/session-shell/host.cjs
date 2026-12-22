@@ -820,16 +820,16 @@ let table=null,tableAsking=false,tableAgain=false;
 // own route box laid at the popup's width (`panelView.routesBody`); a reading follows either way and replaces it.
 let routePopup=null;
 // 11-15 (design 2): the status popup first, as its button stands at the panel's head (the REPO row).
-// 11-20 (the person: "메모리 ... 메시지 처럼 팝업이 가능하게"): MEM opens a popup of the same frame and keys as MESSAGES', its rows drawn from the
-// records the panel already holds (`panelView.memoryBody`): no reading, no new kind of popup.
+// 11-20 (the person: "메모리 ... 메시지 처럼 팝업이 가능하게"): MEM opens a popup of the same frame and keys as MESSAGES'; 12-22: the same list, its
+// newest records read when it opens (`askTable`), the panel's own five standing until they come (`panelView.memoryEntries`).
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
 const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
 // (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
-const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD'||kind==='MESSAGES';
+const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD'||kind==='MESSAGES'||kind==='MEM';
 const headed=kind=>kind==='STATUS'||kind==='BOARD';
 // 11-18: the width kind of a table popup: the routes popup stands wider (`panelView.popupWidth`), the others as a table; the question popup is `question`.
 const tableKind=name=>name==='ROUTE'?'route':'table';
@@ -904,7 +904,7 @@ function askStatus(dirty=false,routes=statusRoutes()){
     if(changed||dirty)statusGeneration++;
     if(observeFiles([...lastWatch,...statusTargets]))queueProjection();
     panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc()};
-    if(listed(table?.kind)&&(changed||dirty))askTable();
+    if(listed(table?.kind)&&table.kind!=='MEM'&&(changed||dirty))askTable();
     queueDisplay();
   }).finally(()=>{statusAsking=false;if(statusAgain)askStatus(statusAgainDirty);});
 }
@@ -1032,7 +1032,7 @@ function tableTitle(kind){
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
   if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
-  if(kind==='MEM'||kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
+  if(kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
@@ -1050,7 +1050,7 @@ function tableRows(inner){
   const t=table;
   if(t.kind==='RESULTS')return resultsRows(t,inner);
   if(t.kind==='MESSAGES'){t.listing=messagesListing(t,inner);return [...listRows(t,t.listing,inner),...actionLines];}
-  if(t.kind==='MEM')return panelView.memoryBody({model:panelModel,columns:inner,cellWidth});
+  if(t.kind==='MEM'){t.listing=memoryListing(t,inner);return listRows(t,t.listing,inner);}
   if(t.kind==='SHELL')return panelView.shellBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SCHEDULED')return panelView.scheduledBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='NOW')return nowRows(t);
@@ -1089,6 +1089,20 @@ function listRows(t,entries,inner){
 }
 // 12-22: the messages popup's list as the panel's values are now, the opened ones with their rows.
 function messagesListing(t,inner=Math.max(1,t.width-4)){return panelView.messagesEntries({model:panelModel,columns:inner,cellWidth,open:t.items,configuration:displayConfiguration});}
+// 12-22: the MEM popup's list: the records read for it, or the panel's five while there are none. (Made again only when what it is made of
+// changed, as the board's entries: a drawing does not lay ninety records out again.)
+function memoryListing(t,inner=Math.max(1,t.width-4)){
+  const key=JSON.stringify([inner,t.error===true,[...t.items],new Date().toDateString()]),made=t.memoryMade;
+  if(made&&made.model===panelModel&&made.records===t.records&&made.key===key)return made.entries;
+  const entries=panelView.memoryEntries({model:panelModel,records:t.records||null,failed:t.error===true,columns:inner,cellWidth,open:t.items});
+  t.memoryMade={model:panelModel,records:t.records,key,entries};return entries;
+}
+// Its answer: the first one brings the record it was opened on into view, a later one leaves the row being read where it stands.
+function memoryAnswer(t,result){
+  const at=()=>statusList.layout(memoryListing(t),t).at,first=!t.records,before=at();
+  t.records=Array.isArray(result.records)?result.records:[];t.listing=memoryListing(t);
+  if(first&&t.items.size)t.reveal=true;else if(t.scroll)t.scroll=Math.max(0,t.scroll+at()-before);
+}
 // Where the messages popup opens: a request pressed (`request:<id>`) stands chosen and open, a discussion (12-16, `discussion:<id>`) chosen at the
 // top; else the first request, its group's name on the first row, the discussions' long texts above it (none: the top).
 function messagesOpen(t,open){
@@ -1398,6 +1412,7 @@ function askTable(){
       // Basis rows are always read on demand. readAt dates the route collection behind them.
       if(reuse&&!basisAsked&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
     }
+    if(t.kind==='MEM'){memoryAnswer(t,result);queueDisplay();return;}
     if(status){
       // The first screen is `part: 'list'`: for a generated campaign page the page's list screen (what was chosen and opened is kept by
       // the lines' own ids; a line the page no longer has falls to the top) and none of its rows, the document read whole being the
@@ -1698,9 +1713,10 @@ function openPopup(name,open='',page=false){
   }
   else if(name==='SHELL'||name==='SCHEDULED'){}
   else if(name==='MEM'){
-    // The popup opens on the record pressed (`popup:MEM:<n>`): its head is the first row on screen.
-    const at=Number(open),starts=panelView.memoryBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||[];
-    if(Number.isInteger(at)&&at>0&&at<starts.length)table.scroll=starts[at];
+    // The record pressed (`popup:MEM:<n>`, the panel's nth) stands chosen and open; the head's press opens at the top.
+    const id=open?panelModel.memory_items?.[Number(open)]?.id:'';
+    table.screen='list';table.sel=id?'i:mem:'+id:'';if(id)table.items.add(table.sel);
+    table.listing=memoryListing(table);askTable();
   }
   else if(!kept)askTable();
   queueDisplay();
@@ -2359,14 +2375,17 @@ function observeFiles(paths) {
 // route rows change, never on a timer.
 let popupKeys={};
 function refreshPopups(panel){
-  const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label])};
+  const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label]),
+    MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id))};
   const changed=name=>popupKeys[name]!==undefined&&popupKeys[name]!==keys[name];
   const route=table&&table.kind==='ROUTE'&&changed('ROUTE');
   // A standing NOW list reads again when this session's NOW changed (the read it holds is still the one shown).
   const now=table&&table.kind==='NOW'&&!table.page&&table.list&&changed('NOW');
+  // (12-22: the MEM popup's list when the panel's own newest records changed)
+  const mem=table&&table.kind==='MEM'&&changed('MEM');
   // The key is in place before the reading it starts, so what it reads is kept under the key it stands for.
   popupKeys=keys;
-  if(route||now)askTable();
+  if(route||now||mem)askTable();
 }
 async function projection() {
   if(!sid||ended||relay||succeeding)return;if(projecting){projectionPending=true;return;}

@@ -1225,18 +1225,6 @@ def _memory_values(row, now=None):
     return text, age, sanitize_title(str(row.get("type") or "")).strip()[:32], at
 
 
-MEMORY_BODY = 600      # characters of a record's snippet the MEM popup shows under its headline
-
-
-def _memory_body(row, text):
-    """The record's own snippet (what the journal keeps of its body, never anything else) for the MEM popup, ``MEMORY_BODY`` characters at
-    most; empty where it is the headline itself, a ``superseded_by=`` pointer or nothing."""
-    snippet = " ".join(str(row.get("snippet") or "").split())
-    if not snippet or snippet.startswith("superseded_by=") or snippet == text:
-        return ""
-    return "".join(ch for ch in snippet if ch.isprintable())[:MEMORY_BODY]
-
-
 def session_memory(values, now=None):
     """``3m decision <headline>`` (spec E9 rule 37 (b)): this repo's newest saved memory row,
     its age and type dim and its headline (else the start of its snippet) in the body color.
@@ -1326,13 +1314,48 @@ MEMORY_SCOPES = ("project", "global")
 # 11-16 (panel polish 1116): the MEM section's records (the panel's `MEM_MAX`); 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): the newest three.
 # 12-02 (the records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도"): five.
 MEMORY_ITEMS = 5
+MEMORY_LIST = 90        # the MEM popup's list (12-22), read when it opens
+# The words a kept decision is written with (``utilities/tidy_decisions.py`` ``decision_body``), whatever the screen's language.
+DECISION_MARK, ANSWER_MARK = "[결정]", "고른 답:"
+
+
+def _memory_marks(row, kind, topics):
+    """What a record is, as both the panel's row and the popup's say it."""
+    return {"kind": memory_kind(sanitize_title(str(kind or "")).strip()[:32]),
+            "tier": row.get("tier") if row.get("tier") in MEMORY_TIERS else "",
+            "scope": row.get("scope") if row.get("scope") in MEMORY_SCOPES else "",
+            "group": memory_group(kind, topics), "day": str(row.get("ts") or "")[:10]}
+
+
+def memory_list(rows):
+    """The MEM popup's records (12-22), from ``memory.newest_records(…, whole=True)``: each with its ``lines``, the title first, then its
+    body in its own line breaks. A decision that names what was chosen has its question as the title and the choice as ``answer``
+    (``answer_at``: the line that says it). Another record's title is its stored headline; one that only repeats the body's start is
+    not said twice, the body's own first line being the title then."""
+    out = []
+    for row in rows:
+        lines = ["".join(ch for ch in line.expandtabs(4) if ch.isprintable()).rstrip() for line in str(row.get("body") or "").splitlines()]
+        while lines and not lines[0]:
+            lines.pop(0)
+        while lines and not lines[-1]:
+            lines.pop()
+        headline = sanitize_title(str(row.get("headline") or "")).strip()
+        at = next((n for n, line in enumerate(lines) if n and line.startswith(ANSWER_MARK)), None)
+        if at is not None:
+            lines[0] = lines[0].removeprefix(DECISION_MARK).strip()
+        elif headline and not " ".join(" ".join(lines).split()).startswith(" ".join(headline.rstrip("…").split())):
+            lines.insert(0, headline)
+        if lines:
+            out.append({"id": str(row.get("id") or ""), **_memory_marks(row, row.get("type"), row.get("topics")), "lines": lines,
+                        **({"answer": lines[at][len(ANSWER_MARK):].strip(), "answer_at": at} if at is not None else {})})
+    return out
 
 
 def session_memory_items(values, now=None):
     """Spec E9 rule 46: the MEM section's records, ``MEMORY_ITEMS`` at most, newest first: each its short type
     word, its age and its headline (else the start of its snippet), and (11-15) its tier and scope
-    as the record carries them (none where it carries neither name) and (11-20, the MEM popup) its body: the
-    snippet the journal keeps, ``MEMORY_BODY`` characters at most. Nothing without a record or a text."""
+    as the record carries them (none where it carries neither name), its id and its day (12-22: the MEM popup
+    opens on it). Nothing without a record or a text."""
     items = []
     for row in values.get("memory_recent") or ():
         if not isinstance(row, dict):
@@ -1342,10 +1365,8 @@ def session_memory_items(values, now=None):
             # 11-27: the shown record's stored type (whole) and topics where the read has them, else the journal row's type.
             record = row.get("record") if isinstance(row.get("record"), dict) else {}
             kind = record["type"] if isinstance(record.get("type"), str) and record["type"] else row.get("type")
-            items.append({"kind": memory_kind(sanitize_title(str(kind or "")).strip()[:32]), "age": age, "text": text,
-                          "tier": row.get("tier") if row.get("tier") in MEMORY_TIERS else "",
-                          "scope": row.get("scope") if row.get("scope") in MEMORY_SCOPES else "",
-                          "body": _memory_body(row, text), "group": memory_group(kind, record.get("topics")),
+            items.append({"id": str(row.get("headline_id") or row.get("id") or ""), "age": age, "text": text,
+                          **_memory_marks(row, kind, record.get("topics")),
                           # 12-14: when the record was saved (epoch), for the records tab's
                           # new-memory dot; the displayed age above stays as it was.
                           "at": at})
@@ -1952,6 +1973,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         *("requests_" + name for name in ("answer", "wait", "done", "messages")),
         *("request_row_" + name for name in ("open", "partial", "answered", "replied", "mine", "theirs")),
         *("request_label_" + name for name in ("revision", "delivery", "work", "last", "reports")),
+        # 12-22: the MEM popup's list: its days, whose a global record is, what a decision chose.
+        *("mem_" + name for name in ("today", "yesterday", "global", "answer")),
         # 11-15 (panel polish 1): the action under a question to answer here.
         "answer_action",
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
