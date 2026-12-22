@@ -941,7 +941,11 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
     reused = visibility == "present" and actual != identity.expected_start
     group = (DC.ProcessGroupObservation("empty") if reused else
              DC.process_group_observation(identity.pid))
-    tagged = DC.attempt_tagged_descendants(meta)
+    # macOS shows no environment of an Apple program whose parent has ended. In the worker's own group
+    # it is the worker's all the same: no process joins a group of another session, and every registered
+    # run starts in a session of its own. A member with no start is another user's and stays unread.
+    told = {(p, s) for p, s, state in group.members if s and state != "Z"} if sys.platform == "darwin" else set()
+    tagged = DC.attempt_tagged_descendants(meta, told=told)
     members = {(p, s) for p, s, state in (*group.members, *tagged.members) if state != "Z"}
     if visibility == "present" and actual == identity.expected_start and leader_state != "Z":
         members.add((identity.pid, actual))
@@ -966,8 +970,10 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
         except FileNotFoundError:
             continue
         except OSError:
-            observed = False
-            continue
+            if (pid, start) not in told:
+                observed = False
+                continue
+            env = []
         matches = sorted(rid for rid in run_ids
                          if b"HEARTING_COMPUTE_RUN_ID=" + rid.encode() in env)
         if matches:
