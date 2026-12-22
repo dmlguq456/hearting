@@ -109,72 +109,108 @@ def _newest_transcript_mtime(home, cwd, sid):
 _TITLE_JUNK_RE = re.compile(r"^(new session\b|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2})", re.IGNORECASE)
 
 
-_TITLE_CACHE = {}   # path -> (mtime, size, title) — avoid rescanning an unchanged transcript every tick
+def _file_identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _tail_ai_title(path, chunk=8192, max_scan=None):
-    """Last `ai-title` line's aiTitle value, scanning backward from EOF in growing
+_TAIL_BOUNDARY_BYTES = 4096
+
+
+class _TailCursor:
+    """Where a line-by-line read of an append-only transcript stopped, so the next read takes
+    only the appended bytes. ``identity`` is the exact stat identity (dev, ino, size, mtime_ns,
+    ctime_ns) of the file read, ``boundary`` the consumed bytes just before ``offset``."""
+    __slots__ = ("identity", "offset", "boundary")
+
+    def __init__(self, identity, offset=0, boundary=b""):
+        self.identity, self.offset, self.boundary = identity, offset, boundary
+
+    @classmethod
+    def resume(cls, f, prior):
+        """At ``prior``'s offset when the open file only grew since, else at the start: another
+        file, a shrunk one, a same-size rewrite, or other bytes before the offset. A rewrite
+        further back that also grew the file is outside the append-only contract."""
+        identity = _file_identity(os.fstat(f.fileno()))
+        if prior and identity[:2] == prior.identity[:2] and identity[2] > prior.identity[2]:
+            f.seek(prior.offset - len(prior.boundary))
+            if f.read(len(prior.boundary)) == prior.boundary:
+                return cls(identity, prior.offset, prior.boundary)
+        return cls(identity)
+
+    def lines(self, f):
+        """Raw complete lines from the offset on; an unfinished last line waits for the next read."""
+        f.seek(self.offset)
+        for line in f:
+            if not line.endswith(b"\n"):
+                return
+            self.offset += len(line)
+            self.boundary = (self.boundary + line)[-_TAIL_BOUNDARY_BYTES:]
+            yield line
+
+
+_TITLE_CACHE = {}   # path -> (_TailCursor, title) — an unchanged transcript is not read again
+
+
+def _tail_ai_title(path, chunk=8192):
+    """Last `ai-title` line's aiTitle value. The first read scans backward from EOF in growing
     windows (chunk, ×8 each step) until an ai-title line is seen or the whole file
     is covered. Long sessions keep appending messages after the title lines, so a
     fixed tail window misses them (observed titles can sit 31–100KB before EOF) —
     the growing scan keeps short-session cost at one small read while still
-    reaching early titles. A transcript can carry several ai-title lines appended
-    over the session's life (renamed/refined) — the last one wins. tolerant:
-    malformed json lines are skipped, a missing/empty/placeholder ("New session …",
-    bare ISO timestamp) title → None so the caller falls back to slug. Results are
-    memoized per (mtime, size) so unchanged files are not re-read on every tick."""
+    reaching early titles. Later reads take only the appended lines. A transcript can
+    carry several ai-title lines appended over the session's life (renamed/refined) —
+    the last one wins. tolerant: malformed json lines are skipped, a
+    missing/empty/placeholder ("New session …", bare ISO timestamp) title → None so
+    the caller falls back to slug."""
     try:
         st = os.stat(path)
     except OSError:
         return None
-    cached = _TITLE_CACHE.get(path)
-    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-        return cached[2]
-    sz = st.st_size
-    limit = sz if max_scan is None else min(sz, max_scan)
-    window = chunk
-    title = None
-    found_line = False
-    while True:
-        start = max(0, sz - window)
-        try:
-            with open(path, "rb") as f:
-                f.seek(start)
-                data = f.read().decode("utf-8", "replace")
-        except OSError:
-            return None
-        lines = data.splitlines()
-        if start > 0 and lines:
-            lines = lines[1:]                       # drop the partial first line
-        for ln in lines:
-            if '"ai-title"' not in ln:
-                continue
-            try:
-                d = json.loads(ln)
-            except Exception:
-                continue
-            if "aiTitle" not in d:
-                continue
-            found_line = True
-            t = d.get("aiTitle")
-            title = t.strip() if isinstance(t, str) and t.strip() else None
-        if found_line or window >= limit:
-            break
-        window = min(window * 8, limit)
+    prior, title = _TITLE_CACHE.get(path) or (None, None)
+    if prior and prior.identity == _file_identity(st):
+        return title
+    try:
+        with open(path, "rb") as f:
+            cursor = _TailCursor.resume(f, prior)
+            size, window, found_line = cursor.identity[2], chunk, False
+            resumed = cursor.offset > 0
+            if not resumed:
+                title = None
+            while True:
+                if not resumed:
+                    cursor = _TailCursor(cursor.identity)
+                    if window < size:
+                        f.seek(size - window)
+                        f.readline()                # drop the partial first line
+                        cursor.offset = f.tell()
+                for ln in cursor.lines(f):
+                    if b'"ai-title"' not in ln:
+                        continue
+                    try:
+                        d = json.loads(ln.decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    if not isinstance(d, dict) or "aiTitle" not in d:
+                        continue
+                    found_line = True
+                    t = d.get("aiTitle")
+                    title = t.strip() if isinstance(t, str) and t.strip() else None
+                if resumed or found_line or window >= size:
+                    break
+                window *= 8
+    except OSError:
+        return None
     if title and _TITLE_JUNK_RE.match(title):
         title = None
-    _TITLE_CACHE[path] = (st.st_mtime, st.st_size, title)
+    _TITLE_CACHE[path] = (cursor, title)
     return title
 
 
-_SUBAGENT_CACHE = {}   # path -> (identity, [SubAgent,...]) — separate from _TITLE_CACHE;
-                        # independent invalidation. ``identity`` is the exact stat identity
-                        # (dev, ino, size, mtime_ns, ctime_ns): a rewrite that restores size
-                        # and mtime still moves ctime, so it never answers from this cache.
-
-
-def _file_identity(st):
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+# path -> (identity, [SubAgent,...], _TailCursor, _SubagentPairs) — separate from _TITLE_CACHE;
+# independent invalidation. A rewrite that restores size and mtime still moves ctime, so the
+# exact identity never answers for it. A bounded scan is another question about the same file:
+# it is kept under (path, max_scan) -> (identity, [SubAgent,...]).
+_SUBAGENT_CACHE = {}
 
 # Async Agent lifecycle markers (see _tail_subagents docstring). The ack text and the
 # notification tag are harness-emitted fixed phrases; ids are compared verbatim.
@@ -192,17 +228,102 @@ def _ts_to_epoch(ts):
         return None
 
 
+_SUBAGENT_LINE_MARKS = (b"tool_use", b"tool_result", b"task-notification")
+
+
+class _SubagentPairs:
+    """Task/Agent calls and what answered them, taken line by line in file order."""
+    __slots__ = ("calls", "ended", "async_ids", "notified")
+
+    def __init__(self, prior=None):
+        # A copy: a slower read in another thread may still be going through ``prior``.
+        self.calls = dict(prior.calls) if prior else {}          # tool_use_id -> (agent_type, started_at)
+        self.ended = dict(prior.ended) if prior else {}          # tool_use_id -> epoch of the resolving
+                                                                 # tool_result (완료 시각) or None
+        self.async_ids = dict(prior.async_ids) if prior else {}  # tool_use_id -> background agentId
+                                                                 # (launch ack seen, not completion)
+        self.notified = dict(prior.notified) if prior else {}    # agentId -> epoch of its stop
+                                                                 # notification or None
+
+    def feed(self, ln):
+        if "task-notification" in ln and "<task-id>" in ln:
+            ids = _TASK_NOTIF_ID_RE.findall(ln)
+            if ids:
+                try:
+                    ts = _ts_to_epoch(json.loads(ln).get("timestamp"))
+                except Exception:
+                    ts = None
+                for aid in ids:
+                    self.notified[aid] = ts or self.notified.get(aid)
+        if "tool_use" not in ln and "tool_result" not in ln:
+            return
+        try:
+            d = json.loads(ln)
+        except Exception:
+            return
+        msg = d.get("message") if isinstance(d, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            return
+        for c in content:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use" and c.get("name") in ("Task", "Agent"):
+                tid = c.get("id")
+                if not tid or tid in self.calls:
+                    continue
+                inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+                self.calls[tid] = (inp.get("subagent_type"), _ts_to_epoch(d.get("timestamp")))
+            elif c.get("type") == "tool_result":
+                tid = c.get("tool_use_id")
+                if not tid:
+                    continue
+                blob = c.get("content")
+                text = blob if isinstance(blob, str) else (json.dumps(blob) if blob else "")
+                if _ASYNC_LAUNCH_MARK in text:
+                    m = _ASYNC_AGENT_ID_RE.search(text)
+                    if m:
+                        self.async_ids[tid] = m.group(1)   # launch ack ≠ completion
+                        continue
+                    # marker without a parseable id: untrackable — fall through to the
+                    # pre-async pairing (completed) rather than showing active forever.
+                self.ended[tid] = _ts_to_epoch(d.get("timestamp")) or self.ended.get(tid)
+
+    def rows(self, path):
+        """New SubAgent rows on every call: a caller may relabel the ones it was given."""
+        subs = {}
+        for tid, (agent_type, started_at) in self.calls.items():
+            sa = subs[tid] = SubAgent(agent_type=agent_type, active=True, started_at=started_at,
+                                      source="claude-sidechain")
+            aid = self.async_ids.get(tid)
+            if aid is not None:
+                sa.active = aid not in self.notified
+                sa.ended_at = self.notified.get(aid)
+            elif tid in self.ended:
+                sa.active = False
+                sa.ended_at = self.ended[tid]
+        _join_subagent_budget(path, subs)
+        return sorted(subs.values(), key=lambda sa: sa.started_at or 0, reverse=True)
+
+
 def _tail_subagents(path, chunk=8192, max_scan=None):
     """Sub-agent rows from Task/Agent tool_use/tool_result pairing (prd.md:292 Claude source,
     `isSidechain: true` marks the spawned sub-agent's own turns; the pairing itself lives
     on the tool_use/tool_result pair in the PARENT thread — current runtimes emit the
-    tool_use name as "Agent"; "Task" is kept for older transcript compatibility). Grows backward exactly
-    like `_tail_ai_title` — same window, same guarantee (R3-1): if a tool_use is inside the
-    scanned window, any tool_result answering it is necessarily ALSO inside it (an
-    append-only log only grows forward), so "unpaired tool_use" found here is structurally
-    ACTIVE, never a scan-window artifact. The converse (a tool_result whose tool_use fell
-    outside the window) is silently dropped — that pairing describes a COMPLETED sub-agent,
-    which is hidden by default anyway (prd.md:293), so missing it costs nothing.
+    tool_use name as "Agent"; "Task" is kept for older transcript compatibility).
+
+    The whole file is read once, line by line, and after that only what was appended
+    (`_TailCursor`): a live session's transcript reaches 1GB and changes on every tick, and
+    reading it whole each time took 8GB of memory. A line still being written is left for
+    the next read.
+
+    ``max_scan`` bounds the read to the file's last bytes instead and keeps no cursor; it
+    grows backward in windows (chunk, ×8 each step). Same guarantee there (R3-1): if a
+    tool_use is inside the scanned window, any tool_result answering it is necessarily ALSO
+    inside it (an append-only log only grows forward), so "unpaired tool_use" found here is
+    structurally ACTIVE, never a scan-window artifact. The converse (a tool_result whose
+    tool_use fell outside the window) is silently dropped — that pairing describes a COMPLETED
+    sub-agent, which is hidden by default anyway (prd.md:293), so missing it costs nothing.
 
     ASYNC agents (user 2026-07-16: the active ● state never showed live): a background
     Agent launch answers its tool_use IMMEDIATELY with a launch acknowledgment
@@ -220,98 +341,37 @@ def _tail_subagents(path, chunk=8192, max_scan=None):
         st = os.stat(path)
     except OSError:
         return None
-    identity = _file_identity(st)
-    cached = _SUBAGENT_CACHE.get(path)
-    if cached and cached[0] == identity:
+    key = path if max_scan is None else (path, max_scan)
+    cached = _SUBAGENT_CACHE.get(key)
+    if cached and cached[0] == _file_identity(st):
         return cached[1]
-    sz = st.st_size
-    limit = sz if max_scan is None else min(sz, max_scan)
-    window = chunk
-    calls = {}      # tool_use_id -> SubAgent
-    resolved = set()
-    ended = {}      # tool_use_id -> epoch of the resolving tool_result (완료 시각)
-    async_ids = {}  # tool_use_id -> background agentId (launch ack seen, not completion)
-    notified = set()  # agentIds whose stop notification has appeared
-    notif_at = {}   # agentId -> epoch of that stop notification
-    while True:
-        start = max(0, sz - window)
-        try:
-            with open(path, "rb") as f:
-                f.seek(start)
-                data = f.read().decode("utf-8", "replace")
-        except OSError:
-            return None
-        lines = data.splitlines()
-        if start > 0 and lines:
-            lines = lines[1:]           # drop the partial first line
-        for ln in lines:
-            if "task-notification" in ln and "<task-id>" in ln:
-                ids = _TASK_NOTIF_ID_RE.findall(ln)
-                if ids:
-                    notified.update(ids)
-                    try:
-                        ts = _ts_to_epoch(json.loads(ln).get("timestamp"))
-                    except Exception:
-                        ts = None
-                    if ts:
-                        for aid in ids:
-                            notif_at[aid] = ts
-            if "tool_use" not in ln and "tool_result" not in ln:
-                continue
-            try:
-                d = json.loads(ln)
-            except Exception:
-                continue
-            msg = d.get("message") if isinstance(d, dict) else None
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if not isinstance(content, list):
-                continue
-            for c in content:
-                if not isinstance(c, dict):
-                    continue
-                if c.get("type") == "tool_use" and c.get("name") in ("Task", "Agent"):
-                    tid = c.get("id")
-                    if not tid or tid in calls:
-                        continue
-                    inp = c.get("input") if isinstance(c.get("input"), dict) else {}
-                    calls[tid] = SubAgent(agent_type=inp.get("subagent_type"), active=True,
-                                          started_at=_ts_to_epoch(d.get("timestamp")),
-                                          source="claude-sidechain")
-                elif c.get("type") == "tool_result":
-                    tid = c.get("tool_use_id")
-                    if not tid:
-                        continue
-                    blob = c.get("content")
-                    text = blob if isinstance(blob, str) else (json.dumps(blob) if blob else "")
-                    if _ASYNC_LAUNCH_MARK in text:
-                        m = _ASYNC_AGENT_ID_RE.search(text)
-                        if m:
-                            async_ids[tid] = m.group(1)   # launch ack ≠ completion
-                            continue
-                        # marker without a parseable id: untrackable — fall through to the
-                        # pre-async pairing (completed) rather than showing active forever.
-                    resolved.add(tid)
-                    ts = _ts_to_epoch(d.get("timestamp"))
-                    if ts:
-                        ended[tid] = ts
-        if window >= limit:
-            break
-        window = min(window * 8, limit)
-    out = []
-    for tid, sa in calls.items():
-        aid = async_ids.get(tid)
-        if aid is not None:
-            sa.active = aid not in notified
-            if not sa.active:
-                sa.ended_at = notif_at.get(aid)
-        elif tid in resolved:
-            sa.active = False
-            sa.ended_at = ended.get(tid)
-        out.append(sa)
-    _join_subagent_budget(path, calls)
-    out.sort(key=lambda sa: sa.started_at or 0, reverse=True)
-    _SUBAGENT_CACHE[path] = (identity, out)
-    return out
+    try:
+        with open(path, "rb") as f:
+            if max_scan is None:
+                cursor = _TailCursor.resume(f, cached and cached[2])
+                pairs = _SubagentPairs(cached[3] if cursor.offset else None)
+                for raw in cursor.lines(f):
+                    if any(mark in raw for mark in _SUBAGENT_LINE_MARKS):
+                        pairs.feed(raw.decode("utf-8", "replace"))
+                entry = (cursor.identity, pairs.rows(path), cursor, pairs)
+            else:
+                pairs = _SubagentPairs()
+                limit = min(st.st_size, max_scan)
+                window = chunk
+                while True:
+                    start = max(0, st.st_size - window)
+                    f.seek(start)
+                    lines = f.read().decode("utf-8", "replace").splitlines()
+                    for ln in lines[1:] if start > 0 else lines:    # drop the partial first line
+                        pairs.feed(ln)
+                    if window >= limit:
+                        break
+                    window = min(window * 8, limit)
+                entry = (_file_identity(st), pairs.rows(path))
+    except OSError:
+        return None
+    _SUBAGENT_CACHE[key] = entry
+    return entry[1]
 
 
 _SUBAGENT_BUDGET_CACHE = {}   # subagent jsonl path -> (mtime, size, (model, effort, last_ts))

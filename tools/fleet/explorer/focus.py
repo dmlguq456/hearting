@@ -699,22 +699,33 @@ def read_pane_visible(pane, *, rows=PANE_ROWS, timeout=2.5):
     return lines[-rows:]
 
 
+def attempt_plan(attempt_id, label, job, meta=None, role="stage"):
+    """How the output reader opens one named attempt: from its live job, else from its registry row."""
+    from .output import SourcePlan, _abbr
+    meta = meta or {}
+    if job is not None:
+        harness = str(_get(job, "harness") or meta.get("harness") or "")
+        where = tuple((name, str(_get(job, attr))) for name, attr in (
+            ("registry_path", "_registry_path"), ("artifact_root", "artifact_root"),
+            ("launch_home", "_launch_home")) if _get(job, attr))
+        return SourcePlan(attempt_id, label, harness, _abbr(harness), role,
+                          log_file=str(_get(job, "_log_file") or ""), meta=where)
+    harness = str(meta.get("harness") or "")
+    return SourcePlan(attempt_id, label, harness, _abbr(harness), role,
+                      meta=tuple((k, v) for k, v in meta.items()
+                                 if k in ("registry_path", "artifact_root", "launch_home")))
+
+
 def read_owner_raw(route_id, attempt_id, rows, live, reader):
     """Raw owner output of a route (``attempt_view`` lines through the shared reader), or None.
 
     The owner attempt is the live job the snapshot names (it carries its log file and registry), else
     the registry row of the focused session that is that route's owner."""
-    from .output import SourcePlan, _abbr
     if reader is None:
         return None
     job = live.get(attempt_id) if attempt_id else None
     if job is not None:
-        harness = str(_get(job, "harness") or "")
-        meta = tuple((name, str(_get(job, attr))) for name, attr in (
-            ("registry_path", "_registry_path"), ("artifact_root", "artifact_root"),
-            ("launch_home", "_launch_home")) if _get(job, attr))
-        plan = SourcePlan(attempt_id, "owner", harness, _abbr(harness), "owner",
-                          log_file=str(_get(job, "_log_file") or ""), meta=meta)
+        plan = attempt_plan(attempt_id, "owner", job, role="owner")
     else:
         # A named owner is read only as that attempt of this session's route; an
         # earlier owner of the same route is never read in its place.
@@ -723,10 +734,7 @@ def read_owner_raw(route_id, attempt_id, rows, live, reader):
                       and (not attempt_id or row.attempt_id == attempt_id)), None)
         if owner is None:
             return None
-        harness = owner.harness or ""
-        plan = SourcePlan(owner.attempt_id, "owner", harness, _abbr(harness), "owner",
-                          meta=tuple((k, v) for k, v in owner.meta.items()
-                                     if k in ("registry_path", "artifact_root", "launch_home")))
+        plan = attempt_plan(owner.attempt_id, "owner", None, {**owner.meta, "harness": owner.harness}, role="owner")
     view = reader.read(("route-raw", route_id), "owner raw", [plan])
     return {"att": plan.attempt_id, "route": route_id,
             "lines": [event.text for event in getattr(view, "events", ()) if event.text][-300:]}
@@ -1396,6 +1404,8 @@ def collect_aux(request, *, snapshot=None, now=None, aux_reader=None):
             except Exception as exc:
                 errors.append(f"ended seats: {type(exc).__name__}")
         records["seats"] = seats
+    elif kind == "now":
+        records["now"] = aux_reader.read_now(request) if aux_reader is not None and request.wants else None
     elif kind == "models":
         config = read_model_config()
         if config is None:
@@ -1466,6 +1476,24 @@ class FocusReader:
         self._lock = threading.Lock()
         self._earlier = set()
         self._panes, self._pane_bindings = {}, {}
+        self._now_reader, self._now = None, None
+
+    def read_now(self, request):
+        """The open window's own attempt (``now_view.read_record``), read by a reader of its own thread."""
+        from .now_view import read_record
+        if self.output_reader is None:
+            return None
+        if self._now_reader is None:
+            self._now_reader = OutputReader(getattr(self.output_reader, "resolver", None),
+                                            getattr(self.output_reader, "fallback_home", None))
+        attempt = request.wants[0]
+        with self._lock:
+            earlier = request.key in self._earlier
+            self._earlier.discard(request.key)
+        last = self._now if self._now is not None and self._now[1]["attempt"] == attempt else None
+        self._now = read_record(attempt, _as_mapping(self.live_jobs).get(attempt), self._now_reader,
+                                earlier=earlier, last=last)
+        return self._now[1]
 
     def load_earlier(self, key):
         """Ask for the records before the oldest one shown for ``key`` (read on the next pass)."""
