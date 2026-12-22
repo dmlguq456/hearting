@@ -5,8 +5,10 @@
 # 50966013819, 50967067307, 50969749644, 50970805398, 50971897350, 50973430966, 50976388605.
 # Not a CI wall-time claim; runner speed alone varies by about 1.5x.
 # Unknown suites use the runner's median of known weights.
-# utilities/inline_finish.test.py runs alone (SERIAL_SUITES in run-tests.py); its row is its
-# duration alone in run 50988487801, and a refresh should again take a run where it ran alone.
+# utilities/inline_finish.test.py was split in three; the three utilities/inline_finish*.test.py rows
+# are their report durations in PR Checks run 51024994755, where all three ran beside other suites.
+# utilities/inline_finish.test.py runs alone (SERIAL_SUITES in run-tests.py), so a refresh should
+# take its row from a run where it ran alone.
 # Refresh this table from recent shard reports when shard times drift apart.
 suite_path	duration_s
 adapters/claude/bin/dispatch-headless.already-claimed.test.py	5.86
@@ -752,7 +754,9 @@ utilities/human_wait_old_producer_1119.test.py	1.48
 utilities/human_wait_performance.test.py	21.45
 utilities/human_wait_state.test.py	141.33
 utilities/incremental_equivalence.test.py	337.73
-utilities/inline_finish.test.py	318.90
+utilities/inline_finish.recovery.test.py	263.27
+utilities/inline_finish.routes.test.py	187.64
+utilities/inline_finish.test.py	256.51
 utilities/inline_legacy_root.test.py	12.73
 utilities/inline_location.test.py	31.03
 utilities/inline_result_selection.test.py	44.7
