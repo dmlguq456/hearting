@@ -516,6 +516,7 @@ WRITTEN_ACTIONS = ("add", "note", "tidy-add", "decision-record")
 # Saved like a memory, but a machine's own record that no person reads.
 MACHINE_TYPES = ("herdr-recovery-record",)
 SNIPPET = 80   # characters of a body a row carries, as the journal's own snippet
+WHOLE_BODY = 1 << 18   # characters of one body a ``whole`` read takes at most: more than the popup's answer holds, which says where it cut
 
 
 def _read_saved_journal(path):
@@ -583,9 +584,11 @@ def _saved_rows(repo):
 _newest_cache = {}
 
 
-def newest_records(repo, limit):
+def newest_records(repo, limit, whole=False):
     """The newest active records of one project and the global ones, newest first, in the journal
     rows' shape, and the store's paths to watch; ``None`` for the rows where the store cannot be read.
+    ``whole`` (the MEM popup's list, read when it opens; never the panel's redraw) adds each record's
+    ``headline``, ``topics`` and ``body`` with its own line breaks.
 
     They come from the store, not the journal: the journal keeps its last lines only, so one long
     expiry pushes every save out of it. The store knows the day a record was made; ``ts`` is the
@@ -594,7 +597,7 @@ def newest_records(repo, limit):
     watch = [str(path), str(path) + "-wal"]
     _rows, journal = _saved_rows(repo)
     written = (_latest_cache.get("written") or {}) if Path(journal).is_file() else {}
-    key = (str(path), _db_stamp(path), repo, limit)
+    key = (str(path), _db_stamp(path), repo, limit, whole)
     if _newest_cache.get("key") != key:
         try:
             con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
@@ -603,20 +606,21 @@ def newest_records(repo, limit):
                 origins = [origin for origin, in con.execute("SELECT DISTINCT cwd_origin FROM records")
                            if repo and _repo_label(origin) == repo]
                 found = con.execute(
-                    "SELECT created, type, tier, scope, substr(body, 1, ?), id FROM records"
+                    f"SELECT created, type, tier, scope, substr(body, 1, ?), id{', headline, topics' if whole else ''} FROM records"
                     " WHERE status='active' AND (injection_flag IS NULL OR injection_flag=0)"
                     f" AND type NOT IN ({', '.join('?' for _ in MACHINE_TYPES)})"
                     " AND (scope='global' OR cwd_origin IN (SELECT value FROM json_each(?)))"
                     " ORDER BY created DESC, rowid DESC LIMIT ?",
-                    (4 * SNIPPET, *MACHINE_TYPES, json.dumps(origins), max(0, int(limit)))).fetchall()
+                    (WHOLE_BODY if whole else 4 * SNIPPET, *MACHINE_TYPES, json.dumps(origins), max(0, int(limit)))).fetchall()
             finally:
                 con.close()
         except (sqlite3.Error, OSError, ValueError, TypeError):
             return None, watch
         _newest_cache.update(key=key, rows=[
             {"ts": str(created or "")[:10], "action": "add", "type": kind, "tier": tier, "scope": scope,
-             "snippet": " ".join(str(body or "").split())[:SNIPPET], "id": rid}
-            for created, kind, tier, scope, body, rid in found])
+             "snippet": " ".join(str(body or "")[:4 * SNIPPET].split())[:SNIPPET], "id": rid,
+             **({"headline": more[0], "topics": _json_strings(more[1], 160), "body": str(body or "")} if more else {})}
+            for created, kind, tier, scope, body, rid, *more in found])
     rows = []
     for row in _newest_cache["rows"]:
         day, time = row["ts"], written.get(row["id"], "")
