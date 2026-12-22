@@ -2260,6 +2260,62 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         # A round does not rewrite or re-claim the stale rows it skipped.
         self.assertEqual([peer_message._read_pending(ref)["state"] for ref in stale], ["pending"] * 3)
 
+    def fake_clock(self):
+        """This module's ``time`` with a clock only its own sleeps move."""
+        class Clock:
+            now = 100.0
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.now += seconds
+
+        clock = Clock()
+        patcher = mock.patch.object(peer_message, "time", clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return clock
+
+    def test_receiver_stops_waiting_for_a_held_row_at_its_limit(self):
+        text, ref = self.pending()
+        clock = self.fake_clock()
+        for wait_until, waited in ((None, peer_message._RECEIVE_LOCK_WAIT_S), (0.5, 0.5), (60.0,
+                                   peer_message._RECEIVE_LOCK_WAIT_S), (-1.0, 0.0)):
+            with self.subTest(wait_until=wait_until), peer_message.pending_lock(ref):
+                started = clock.now
+                with self.assertRaises(BlockingIOError):
+                    peer_message.receive_peer_message(
+                        text, self.recipient, wait_until=None if wait_until is None else started + wait_until)
+                self.assertAlmostEqual(clock.now - started, waited, delta=0.02)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+        self.assertEqual(peer_message.receive_peer_message(text, self.recipient), 0)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "received")
+
+    def test_opencode_boundary_receives_the_other_rows_beside_a_held_one_before_it_is_killed(self):
+        # The plugin kills this child 2.5 s after spawn, and claims may last until its deadline.
+        recipient = dict(self.recipient, harness="opencode", session_id="recipient-opencode")
+        _stale, live = self.hook_rows_with_stale_front(recipient, 3, stale_count=0)
+        clock = self.fake_clock()
+        spawned, deadline = clock.now, clock.now + peer_message._CONTEXT_CLI_BUDGET_S
+        with contextlib.ExitStack() as held:
+            class Output(io.StringIO):
+                def flush(self):
+                    super().flush()
+                    clock.now = deadline
+                    held.enter_context(peer_message.pending_lock(live[0]))
+
+            output = Output()
+            peer_message.emit_peer_context(recipient, "PostToolUse", stream=output, native_delivery=True,
+                                           deadline=deadline)
+        self.assertIn("peer body 0", output.getvalue())
+        self.assertLessEqual(clock.now - spawned, 2.1)
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in live],
+                         ["unverified", "received", "received"])
+
     def test_hook_row_whose_check_raises_stays_pending_and_the_boundary_goes_on(self):
         # A resume notice whose observation is unknown makes the check raise; the boundary
         # must still deliver the rows behind it instead of failing as a whole.
