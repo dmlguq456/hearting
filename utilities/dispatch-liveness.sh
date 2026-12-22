@@ -52,7 +52,7 @@ scan_log_death() {  # $1=slug; print the matching log path and return 0.
   for lf in "$LOG_DIR/${_slug}."*.log "$LOG_DIR/${_slug}."*.jsonl; do
     [ -f "$lf" ] || continue
     # The shared scan inspects the last three non-empty lines and accepts only terse ones.
-    if tail -n 40 "$lf" 2>/dev/null | python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import route_authority as r; sys.exit(0 if r.scan_anchored_death(sys.stdin.read()) else 1)' "$SCRIPT_DIR"; then
+    if tail -n 40 "$lf" 2>/dev/null | "${HEARTING_PYTHON:-python3}" -c 'import sys; sys.path.insert(0, sys.argv[1]); import route_authority as r; sys.exit(0 if r.scan_anchored_death(sys.stdin.read()) else 1)' "$SCRIPT_DIR"; then
       printf '%s' "$lf"; return 0
     fi
   done
@@ -63,7 +63,7 @@ scan_log_death() {  # $1=slug; print the matching log path and return 0.
 SOURCE_JOBS=$JOBS
 CURRENT_JOBS=$(mktemp)
 trap 'rm -f "$CURRENT_JOBS"' EXIT
-if ! python3 "$SCRIPT_DIR/dispatch-registry.py" liveness --jobs "$SOURCE_JOBS" "$@" > "$CURRENT_JOBS"; then
+if ! "${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/dispatch-registry.py" liveness --jobs "$SOURCE_JOBS" "$@" > "$CURRENT_JOBS"; then
   echo "dispatch-liveness: current-view filtering failed" >&2
   exit 69
 fi
@@ -86,14 +86,14 @@ while IFS=$'\t' read -r ts status repo wt slug pipe || [ -n "${ts:-}" ]; do
   [ -n "$harness" ] || harness="claude"
   observed_state=""; observed_reason=""; observed_process_reason=""
   if [ -n "$attempt_id" ]; then
-    observed_out=$(python3 "$OBSERVED_LIVENESS" --jobs "$SOURCE_JOBS" --attempt-id "$attempt_id" 2>/dev/null || true)
+    observed_out=$("${HEARTING_PYTHON:-python3}" "$OBSERVED_LIVENESS" --jobs "$SOURCE_JOBS" --attempt-id "$attempt_id" 2>/dev/null || true)
     observed_state=$(printf '%s\n' "$observed_out" | sed -n 's/^state=//p' | head -1)
     observed_reason=$(printf '%s\n' "$observed_out" | sed -n 's/^reason=//p' | head -1)
     observed_process_reason=$(printf '%s\n' "$observed_out" | sed -n 's/^process_reason=//p' | head -1)
   fi
   terminal_state=""; terminal_source=""; terminal_verdict=""; terminal_artifact=""; terminal_blocker=""
   if { [ "$harness" = "codex" ] || [ "$harness" = "claude" ] || [ "$harness" = "opencode" ]; } && [ -n "$log_file" ]; then
-    wire_out=$(python3 "$CODEX_TERMINAL_INSPECTOR" \
+    wire_out=$("${HEARTING_PYTHON:-python3}" "$CODEX_TERMINAL_INSPECTOR" \
       --worktree "$wt" --artifact-root-metadata "${artifact_root:--}" "$log_file" 2>/dev/null)
     wire_rc=$?
     wire_shape=$(printf '%s\n' "$wire_out" | awk -F '\t' '
@@ -132,7 +132,7 @@ while IFS=$'\t' read -r ts status repo wt slug pipe || [ -n "${ts:-}" ]; do
   fi
 
   if [ "$observed_state" = "reconcile-needed" ] && [ -n "$attempt_id" ]; then
-    orphan_info=$(python3 "$SCRIPT_DIR/dispatch-registry.py" orphan-status --attempt "$attempt_id" --jobs "$SOURCE_JOBS" --agent-home "$AGENT_HOME" 2>/dev/null || true)
+    orphan_info=$("${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/dispatch-registry.py" orphan-status --attempt "$attempt_id" --jobs "$SOURCE_JOBS" --agent-home "$AGENT_HOME" 2>/dev/null || true)
     if printf '%s\n' "$orphan_info" | grep -q '^orphan=1$'; then
       orphan_route=$(printf '%s\n' "$orphan_info" | sed -n 's/^route_id=//p')
       orphan_boundary=$(printf '%s\n' "$orphan_info" | sed -n 's/^resume_boundary=//p')
@@ -155,9 +155,9 @@ while IFS=$'\t' read -r ts status repo wt slug pipe || [ -n "${ts:-}" ]; do
     [ -n "$route_id" ] && orphan_exact_args+=(--route "$route_id")
     [ -n "$route_node" ] && orphan_exact_args+=(--node "$route_node")
     orphan_exact_args+=(--attempt "$attempt_id")
-    orphan_exact=$(python3 "$SCRIPT_DIR/dispatch-registry.py" "${orphan_exact_args[@]}" --agent-home "$AGENT_HOME" 2>/dev/null || true)
+    orphan_exact=$("${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/dispatch-registry.py" "${orphan_exact_args[@]}" --agent-home "$AGENT_HOME" 2>/dev/null || true)
     if printf '%s\n' "$orphan_exact" | grep -q '^state=dead$'; then
-      orphan_info=$(python3 "$SCRIPT_DIR/dispatch-registry.py" orphan-status --attempt "$attempt_id" --jobs "$SOURCE_JOBS" --agent-home "$AGENT_HOME" 2>/dev/null || true)
+      orphan_info=$("${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/dispatch-registry.py" orphan-status --attempt "$attempt_id" --jobs "$SOURCE_JOBS" --agent-home "$AGENT_HOME" 2>/dev/null || true)
       if printf '%s\n' "$orphan_info" | grep -q '^orphan=1$'; then
         orphan_route=$(printf '%s\n' "$orphan_info" | sed -n 's/^route_id=//p')
         orphan_boundary=$(printf '%s\n' "$orphan_info" | sed -n 's/^resume_boundary=//p')
@@ -202,7 +202,7 @@ while IFS=$'\t' read -r ts status repo wt slug pipe || [ -n "${ts:-}" ]; do
     [ -n "$attempt_id" ] && exact_args+=(--attempt "$attempt_id")
     [ -n "$route_id" ] && exact_args+=(--route "$route_id")
     [ -n "$route_node" ] && exact_args+=(--node "$route_node")
-    exact=$(python3 "$SCRIPT_DIR/dispatch-registry.py" "${exact_args[@]}" --agent-home "$AGENT_HOME" 2>/dev/null || true)
+    exact=$("${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/dispatch-registry.py" "${exact_args[@]}" --agent-home "$AGENT_HOME" 2>/dev/null || true)
     exact_state=$(printf '%s\n' "$exact" | sed -n 's/^state=//p' | head -1)
     classifier=$(printf '%s\n' "$exact" | sed -n 's/^classifier_source=//p' | head -1)
     if [ "$exact_state" = "working" ]; then
@@ -218,7 +218,7 @@ while IFS=$'\t' read -r ts status repo wt slug pipe || [ -n "${ts:-}" ]; do
       # incomplete + an open/live child or a ready un-started successor).
       # Reuse the registry's own classification rather than re-deriving it.
       if [ -n "$attempt_id" ]; then
-        orphan_info=$(python3 "$SCRIPT_DIR/dispatch-registry.py" orphan-status --attempt "$attempt_id" --jobs "$SOURCE_JOBS" --agent-home "$AGENT_HOME" 2>/dev/null || true)
+        orphan_info=$("${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/dispatch-registry.py" orphan-status --attempt "$attempt_id" --jobs "$SOURCE_JOBS" --agent-home "$AGENT_HOME" 2>/dev/null || true)
       else
         orphan_info=""
       fi
@@ -282,7 +282,7 @@ while IFS=$'\t' read -r ts status repo wt slug pipe || [ -n "${ts:-}" ]; do
       evidence_label="OpenCode heartbeat/log"
       ;;
     *)
-      enc=$(python3 "$SCRIPT_DIR/claude_project_dir.py" "${wt:-}")
+      enc=$("${HEARTING_PYTHON:-python3}" "$SCRIPT_DIR/claude_project_dir.py" "${wt:-}")
       name=""
       case "$pipe" in *profile=*) name=${pipe##*profile=}; name=${name%%,*};; esac
       actual_home=""

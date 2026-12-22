@@ -1890,7 +1890,7 @@ def reset_metrics() -> None:
 
 
 def clear_cache() -> None:
-    """Test helper: discard process-local views."""
+    """Discard process-local views; the next read rebuilds what it needs."""
     global _CACHE_BYTES
     with _LOCK:
         for view in _CACHE.values():

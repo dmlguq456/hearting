@@ -46,14 +46,14 @@ owner_makes_route() {
   [ -n "$route_file" ] && [ -r "$route_file" ] || return 1
   hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || return 1
   [ -r "$hook_dir/../utilities/route_form.py" ] || return 1
-  python3 -I -c 'import json,sys
+  "${HEARTING_PYTHON:-python3}" -I -c 'import json,sys
 sys.path.insert(0, sys.argv[1])
 import route_form
 sys.exit(0 if route_form.one_shot_owner(json.load(open(sys.argv[2]))) else 1)' "$hook_dir/../utilities" "$route_file" 2>/dev/null
 }
 
 _json_wrap() { # $1=message ; emit PreToolUse hookSpecificOutput additionalContext
-  printf '%s' "$1" | python3 -c 'import sys,json
+  printf '%s' "$1" | "${HEARTING_PYTHON:-python3}" -c 'import sys,json
 out={"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":sys.stdin.read()}}
 print(json.dumps(out, ensure_ascii=False))'
 }

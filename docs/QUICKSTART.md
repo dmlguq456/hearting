@@ -47,6 +47,11 @@ to allowlist mode. See the [FAQ](FAQ.md#what-permissions-do-background-workers-h
 OpenCode and keep Claude Code user rules, another note says those rules now
 apply in OpenCode too; the same section says how to turn that off.
 
+The first install connects the agent CLIs that are installed and signed in, and
+prints them. To add or drop one later, sign in to it and run
+`hearting connect codex`, or `hearting disconnect codex`; `hearting connect` alone
+shows all three.
+
 `runtime doctor` names an optional piece that is missing, such as PyYAML or
 herdr, and what does not work without it. A herdr line does not matter for this
 walk-through.
