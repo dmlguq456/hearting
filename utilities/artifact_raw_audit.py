@@ -21,12 +21,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -771,6 +774,239 @@ def _hash_row(row: Mapping[str, Any], result: Dict[str, Any], root_fd: int, out_
         result["errno"] = exc.errno
 
 
+# ---------------------------------------------------------------- bundles and the cycles that read them
+
+READER_SUFFIXES = frozenset({".md", ".html", ".json", ".yaml", ".yml", ".toml", ".py", ".sh", ".txt"})
+CONFIG_SUFFIXES = frozenset({".yaml", ".yml", ".toml"})
+READER_FILE_BYTES = 8 * 1024 * 1024      # head read of one text file
+READER_RAW_FILE_BYTES = 1024 * 1024      # the same inside raw data: a list there names its sources from the start
+READER_THREADS = 8                       # waiting for the file server; more of them only raise the machine's load
+HASH_NEAR_BYTES = 300                    # a SHA-256 this close to a path counts as written with it
+
+_CYCLE_REF = re.compile(rb"/(artifacts|_internal)(?![A-Za-z0-9_.\-])([^\s\"'`<>|()\[\]{},;\\]*)")
+_NAME_TAIL = re.compile(rb"[^/\s\"'`<>|()\[\]{},;\\=:]+$")
+_HEX64 = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+
+
+def cycle_dir_of(rel_parts: Sequence[str], is_dir: bool = True) -> Optional[Tuple[str, ...]]:
+    """Cycle dir parts of any path at or below a cycle (its `artifacts/` or `_internal/`), else None."""
+    if len(rel_parts) < 3 or rel_parts[0] != "campaigns":
+        return None
+    width = 4 if rel_parts[2] == "cycles" else 3
+    if len(rel_parts) > width or (is_dir and len(rel_parts) == width):
+        return tuple(rel_parts[:width])
+    return None
+
+
+def _raw_tree_of(rel_parts: Sequence[str]) -> Optional[str]:
+    """Outermost `raw-results` or checkpoint folder in a directory path, else None."""
+    for index, part in enumerate(rel_parts):
+        if part in ("raw-results", "ckpt") or part.startswith("checkpoints"):
+            return "/".join(rel_parts[:index + 1])
+    return None
+
+
+def bundle_of(rel: str, is_dir: bool, described: Iterable[str] = ()) -> str:
+    """Path of the bundle a candidate is asked about with: the described folder, else the outermost raw-results
+    or checkpoint folder, else the group folder itself or the folder that holds the file."""
+    folder = rel if is_dir else os.path.dirname(rel)
+    for path in described:
+        if rel == path or rel.startswith(path + "/"):
+            return path
+    return _raw_tree_of(folder.split("/")) or folder
+
+
+def _scan_dir_rows(scan_dirs_gz: Path, roots: Sequence[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """(root, directory row) of a finished scan.  A root's rows end with the row of the root itself (`rel` "")."""
+    index = 0
+    for row in _read_jsonl_gz(scan_dirs_gz):
+        if row.get("t") != "dir":
+            continue
+        if index >= len(roots):
+            raise AuditError("scan-roots-mismatch", str(scan_dirs_gz))
+        yield roots[index], row
+        if row["rel"] == "":
+            index += 1
+    if index != len(roots):
+        raise AuditError("scan-roots-mismatch", str(scan_dirs_gz))
+
+
+class _Readers:
+    """Which other cycles of one report root name a bundle, by path or by hash.
+
+    Only the folders the scan found text in are opened, a few at a time, and only the head of each file is held.
+    A bundle nobody names in text can still be read by code that leaves no trace: this is a lower bound."""
+
+    def __init__(self, root: str, bundles: Iterable[str], hashes: Mapping[str, Iterable[str]]):
+        self.root = root
+        self.bundles = set(bundles)
+        self.hashes = {sha.encode("ascii"): frozenset(owners) for sha, owners in hashes.items()}
+        self.below: Dict[str, List[str]] = {}
+        self.cycles: Dict[bytes, List[str]] = {}
+        for bundle in sorted(self.bundles):
+            parts = bundle.split("/")
+            for end in range(1, len(parts)):
+                self.below.setdefault("/".join(parts[:end]), []).append(bundle)
+            cycle = cycle_dir_of(parts)
+            if cycle and "/".join(cycle) not in self.cycles.setdefault(cycle[-1].encode("utf-8"), []):
+                self.cycles[cycle[-1].encode("utf-8")].append("/".join(cycle))
+        self.found: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.last_write: Dict[str, float] = {}
+        self.cycle_only: Dict[str, set] = {}
+        self.links: Dict[str, set] = {}     # bundle -> bundles whose own text names it
+        self.coverage = {"files": 0, "bytes": 0, "head_only_files": 0, "sample_folders_skipped": 0, "unreadable": 0}
+
+    def named(self, cycle: str, below: str) -> List[str]:
+        """Bundles a path below `cycle` names: the one it is in, and the ones it is a parent folder of."""
+        path = f"{cycle}/{below}"
+        hits = list(self.below.get(path, ()))
+        parts = path.split("/")
+        for end in range(len(parts), 0, -1):
+            owner = "/".join(parts[:end])
+            if owner not in self.bundles:
+                continue
+            if end == len(parts) or _raw_tree_of(owner.split("/")):
+                hits.append(owner)
+            elif is_candidate_kind(classify(path)):
+                hits.append(owner)
+            elif not _is_whole_cycle(owner) and not os.path.splitext(parts[-1])[1]:
+                hits.append(owner)          # a folder inside a group; a report or script there is not raw data
+            break
+        return hits
+
+    def paths_in(self, data: bytes, own: str) -> Tuple[Dict[Tuple[str, str], List[int]], set, set]:
+        """{(other cycle, path below it): [mentions, with a hash beside]}, hashes no path carries, cycles named whole."""
+        counts: Dict[Tuple[str, str], List[int]] = {}
+        beside: set = set()
+        whole: set = set()
+        for match in _CYCLE_REF.finditer(data):
+            tail = _NAME_TAIL.search(data, max(0, match.start() - 255), match.start())
+            cycles = self.cycles.get(tail.group()) if tail else None
+            if not cycles:
+                continue
+            near = _HEX64.search(data, match.end(), match.end() + HASH_NEAR_BYTES) \
+                or _HEX64.search(data, max(0, match.start() - HASH_NEAR_BYTES), match.start())
+            if near:
+                beside.add(near.group())
+            below = _clean_ref(match.group(1) + match.group(2))
+            for cycle in cycles:
+                if cycle == own:
+                    continue
+                if below is None:
+                    whole.add(cycle)
+                    continue
+                slot = counts.setdefault((cycle, below), [0, 0])
+                slot[0] += 1
+                slot[1] += 1 if near else 0
+        lone = {sha for sha in _HEX64.findall(data) if sha in self.hashes} - beside if self.hashes else set()
+        return counts, lone, whole
+
+    def resolve(self, counts: Mapping[Tuple[str, str], Sequence[int]], lone: Iterable[bytes],
+                own: str) -> Dict[str, List[int]]:
+        """{bundle: [mentions, mentions with a hash]} of what `paths_in` found."""
+        found: Dict[str, List[int]] = {}
+        for (cycle, below), (count, hashed) in counts.items():
+            for bundle in self.named(cycle, below):
+                slot = found.setdefault(bundle, [0, 0])
+                slot[0] += count
+                slot[1] += hashed
+        for sha in lone:
+            owners = self.hashes[sha]
+            if any(owner.startswith(own + "/") for owner in owners):
+                continue                    # the reader has its own copy of that content
+            for bundle in owners:
+                slot = found.setdefault(bundle, [0, 0])
+                slot[0] += 1
+                slot[1] += 1
+        return found
+
+    def _read_folder(self, root_fd: int, rel: str, own: str):
+        rows, stats = [], dict.fromkeys(self.coverage, 0)
+        newest = 0.0
+        limit = READER_RAW_FILE_BYTES if _raw_tree_of(rel.split("/")) else READER_FILE_BYTES
+        try:
+            fd = artifact_nofollow.open_relative(root_fd, rel.split("/"))
+        except OSError:
+            stats["unreadable"] += 1
+            return own, rows, stats, newest
+        try:
+            with os.scandir(fd) as entries:
+                names = [e.name for e in entries if os.path.splitext(e.name)[1].lower() in READER_SUFFIXES
+                         and e.is_file(follow_symlinks=False)]
+            for name in names:
+                try:
+                    with os.fdopen(artifact_nofollow.open_relative(fd, [name]), "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        newest = max(newest, info.st_mtime)
+                        data = stream.read(limit)
+                except OSError:
+                    stats["unreadable"] += 1
+                    continue
+                stats["files"] += 1
+                stats["bytes"] += len(data)
+                stats["head_only_files"] += 1 if info.st_size > limit else 0
+                counts, lone, whole = self.paths_in(data, own)
+                found = self.resolve(counts, lone, own)
+                if found or whole:
+                    rows.append((name, os.path.splitext(name)[1].lower(), found, whole))
+        except OSError:
+            stats["unreadable"] += 1
+        finally:
+            os.close(fd)
+        return own, rows, stats, newest
+
+    def read(self, folders: Sequence[str]) -> None:
+        root_fd = artifact_nofollow.open_root(self.root)
+        try:
+            with ThreadPoolExecutor(READER_THREADS) as pool:
+                jobs = [(rel, "/".join(cycle_dir_of(rel.split("/")) or ())) for rel in folders]
+                for (rel, _cycle), (own, rows, stats, newest) in zip(
+                        jobs, pool.map(lambda job: self._read_folder(root_fd, *job), jobs)):
+                    for key, value in stats.items():
+                        self.coverage[key] += value
+                    self.last_write[own] = max(self.last_write.get(own, 0.0), newest)
+                    inside = bundle_of(rel, True)
+                    for name, suffix, found, whole in rows:
+                        for cycle in whole:
+                            self.cycle_only.setdefault(cycle, set()).add(own)
+                        for bundle, (count, hashed) in found.items():
+                            entry = self.found.setdefault(bundle, {}).setdefault(
+                                own, {"cycle": own, "count": 0, "with_hash": 0, "config": 0, "example": f"{rel}/{name}"})
+                            if inside in self.bundles:
+                                self.links.setdefault(bundle, set()).add(inside)
+                            entry["count"] += count
+                            entry["with_hash"] += hashed
+                            entry["config"] += count if suffix in CONFIG_SUFFIXES else 0
+        finally:
+            os.close(root_fd)
+
+
+def _is_whole_cycle(path: str) -> bool:
+    """A folder that is a cycle, its `artifacts/`, or something above: too wide for a mere folder path to mean it."""
+    parts = path.split("/")
+    cycle = cycle_dir_of(parts)
+    return cycle is None or len(parts) == len(cycle) or _clean_ref("/".join(parts[len(cycle):]).encode("utf-8")) is None
+
+
+def _clean_ref(raw: bytes) -> Optional[str]:
+    """A cycle-relative path as text wrote it, without link and sentence leftovers; None when it names no folder
+    below the cycle's own `artifacts/`."""
+    text = raw.decode("utf-8", "replace")
+    text = re.split(r"[#?]", text, maxsplit=1)[0]
+    if "%" in text:
+        text = urllib.parse.unquote(text)
+    text = re.sub(r"(:\d+)+(-\d+)?$", "", text).rstrip(".:")
+    parts: List[str] = []
+    for part in text.split("/"):
+        if "*" in part or part == "..":
+            break
+        if part not in ("", "."):
+            parts.append(part)
+    if not parts or parts[-1] in ("artifacts", "_internal", "executions") or parts[-1].startswith("cyc_"):
+        return None
+    return "/".join(parts)
+
+
 # ---------------------------------------------------------------- move list
 
 def _declared_outputs(root: str, cycle_rel: Tuple[str, ...]) -> Tuple[List[str], int]:
@@ -799,7 +1035,8 @@ def _declared_outputs(root: str, cycle_rel: Tuple[str, ...]) -> Tuple[List[str],
     return declared, unresolved
 
 
-def _bundle_dirs(root: str, cycle_rel: Tuple[str, ...]) -> List[str]:
+def _described_bundles(root: str, cycle_rel: Tuple[str, ...]) -> List[Dict[str, Any]]:
+    """Folders of a cycle that a descriptor file seals as one bundle: path below the root, digest, files, bytes."""
     folder = Path(root, *cycle_rel, "artifacts", "_internal", "directory-bundles")
     found = []
     try:
@@ -813,7 +1050,8 @@ def _bundle_dirs(root: str, cycle_rel: Tuple[str, ...]) -> List[str]:
         except (OSError, ValueError, AttributeError):
             continue
         if isinstance(path, str):
-            found.append(path.strip("/"))
+            found.append({"path": "/".join((*cycle_rel, path.strip("/"))), "hash": body.get("tree_digest"),
+                          "files": body.get("file_count"), "bytes": body.get("total_bytes")})
     return found
 
 
@@ -831,7 +1069,283 @@ def destination_for(db_root: str, project: str, physical_name: str, rel: str) ->
     return os.path.join(base, "legacy", physical_name, *parts), "legacy"
 
 
-MOVE_LIST_RULES = 2   # 2: a group row's member list leaves out report examples a same-cycle report names
+MOVE_LIST_RULES = 3   # 2: a group row's member list leaves out report examples a same-cycle report names
+#                       3: whole path or hash for `referenced`, readers in other cycles, what lets each hold go
+
+
+_HOLD_RELEASE = {
+    "not-hashed": "해시를 마저 구하면 다시 판정",
+    "changing": "쓰기가 멎은 뒤 다시 해시하면 다시 판정",
+    "unreadable": "읽을 수 있게 된 뒤 다시 해시하면 다시 판정",
+    "member-list-unreadable": "구성원 목록을 다시 만들면 다시 판정",
+    "destination-conflict": "옮길 자리에 이미 있는 것과 견주면 풀림",
+    "cross-filesystem": "같은 저장소에 옮길 자리가 생기면 풀림",
+    "declared-output": "route가 선언한 출력이라 그 자리에서 묻는다",
+}
+_UNREAD_HOLDS = frozenset({"not-hashed", "changing", "unreadable", "member-list-unreadable"})
+_BUNDLE_HOLDS = frozenset({"active-run", "unclosed", "raw-results-bundle", "referenced", "read-by-other-cycle"})
+STATE_LABEL = {"has-readers": "읽는 쪽 있음", "no-readers": "읽는 쪽 없음", "unclosed": "닫히지 않음",
+               "active": "쓰는 중", "unknown": "읽는 쪽 모름"}
+RELEASE_LABEL = {"approve": "읽는 쪽 없음(승인 후보)", "ask-together": "읽는 쪽과 함께 물음", "close-cycle": "사이클을 닫거나 버린 뒤",
+                 "keep": "입력 · 배포본이라 남김", "wait": "쓰는 중이거나 해시가 빠짐", "unknown": "읽는 쪽 모름"}
+
+
+def _scanned_text(scan_dirs_gz: Path, scan_roots: Sequence[str], wanted: Iterable[str],
+                  th: Thresholds) -> Dict[str, Dict[str, Any]]:
+    """Per wanted root: folders the scan found text in, and the size of each raw-results or checkpoint tree."""
+    found = {root: {"folders": [], "trees": {}, "sample_folders": 0} for root in wanted}
+    for root, row in _scan_dir_rows(scan_dirs_gz, scan_roots):
+        slot = found.get(root)
+        if slot is None:
+            continue
+        parts = row["rel"].split("/")
+        tree = _raw_tree_of(parts)
+        if tree and row["files"]:
+            size = slot["trees"].setdefault(tree, {"files": 0, "bytes": 0, "releases": False})
+            size["files"] += row["files"]
+            size["bytes"] += row["bytes"]
+            size["releases"] = size["releases"] or "releases" in parts
+        texts = sum(row["ext"].get(suffix, (0, 0))[0] for suffix in READER_SUFFIXES)
+        if texts and cycle_dir_of(parts):
+            if texts > th.group_files:
+                slot["sample_folders"] += 1     # that many files of one kind in one folder are samples, not records
+            else:
+                slot["folders"].append(row["rel"])
+    return found
+
+
+def _is_weights(path: str) -> bool:
+    tree = _raw_tree_of(path.split("/"))
+    return bool(tree) and not tree.endswith("raw-results")
+
+
+def _chains(bundles: Mapping[str, Mapping[str, Any]], links: Mapping[str, Iterable[str]]) -> List[List[str]]:
+    """Bundles whose own files name each other, as one set.
+
+    A bundle that stays (an input) joins nothing, and naming the weights an output was made with does not make
+    weights and outputs one question."""
+    parent = {path: path for path in bundles}
+
+    def top(path: str) -> str:
+        while parent[path] != path:
+            parent[path] = parent[parent[path]]
+            path = parent[path]
+        return path
+
+    def joins(path: str) -> bool:
+        return not bundles[path]["input"] and not _is_whole_cycle(path)
+
+    for path, namers in links.items():
+        for namer in namers:
+            if joins(path) and joins(namer) and _is_weights(path) == _is_weights(namer):
+                parent[top(namer)] = top(path)
+    sets: Dict[str, List[str]] = {}
+    for path in sorted(bundles):
+        sets.setdefault(top(path), []).append(path)
+    return [members for members in sets.values() if len(members) > 1]
+
+
+def _bundle_release(item: Mapping[str, Any], chain: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
+    """(kind, one line) of what lets go of a bundle."""
+    readers = len(item["readers"] or ())
+    scattered = _is_whole_cycle(f"{item['cycle'] or ''}/{item['path']}".strip("/"))
+    if item["state"] == "active":
+        return "wait", "쓰는 중: 쓰기가 멎은 뒤 다시 점검하면 다시 판정"
+    if item["input"] and not scattered:
+        return "keep", f"입력이라 남김: 다른 사이클 {item['input']}개의 설정 파일이 직접 가리킴"
+    together = f"읽는 사이클 {readers}개를 보이고 함께 물음"
+    if chain:
+        together += f"(서로 읽는 묶음 {len(chain['bundles'])}개 {_fmt_bytes(chain['bytes'])}, 덩어리 {chain['id']})"
+    if item["open_readers"]:
+        together += f"; 그중 닫히지 않은 사이클 {item['open_readers']}개는 다 썼는지 먼저 확인"
+    if item["input"]:
+        together += "; 설정 파일이 가리키는 파일은 입력이라 남김"
+    if item["state"] == "unclosed":
+        return "close-cycle", (f"닫히지 않음({item['unclosed_days']}일째): 사이클을 닫거나 버리기로 정하면 "
+                               + (together if readers else "묶음 승인 후보"))
+    if item["state"] == "unknown":
+        return "unknown", "읽는 쪽을 아직 찾지 못함: scan부터 다시 하면 다시 판정"
+    line = together if readers or chain else "읽는 쪽 없음: 묶음 승인 후보"
+    if scattered:
+        line += "(폴더째가 아니라 구성원 목록에 적힌 파일만)"
+    if item["cycle_mentions"] and not readers:
+        line += f"(사이클 폴더째 부르는 사이클 {item['cycle_mentions']}개는 승인 전에 확인)"
+    if item["releases"]:
+        line += "; 배포본(releases/)은 남김"
+    return ("ask-together" if readers or chain else "approve"), line
+
+
+def _bundle_report(rows: List[Dict[str, Any]], places: Sequence[Tuple[str, str, Mapping[str, Any]]],
+                   scan_dirs_gz: Path, scan_roots: Sequence[str], th: Thresholds, now: float,
+                   described: Callable[[str, Tuple[str, ...]], List[Dict[str, Any]]]) -> Dict[str, Any]:
+    """One line per bundle, and `bundle`, `readers` and `release` on every row; only the output says it.
+
+    `places` holds (root, path below it, candidate) of each row.  Nothing is hashed; bundles are placed by cycle
+    and the path below it, so a line stays right when the report folder moves."""
+    wanted = list(dict.fromkeys(root for root, _rel, _cand in places))
+    problem: Optional[str] = None
+    try:
+        scanned = _scanned_text(scan_dirs_gz, scan_roots, wanted, th)
+    except (AuditError, OSError, EOFError, zlib.error, ValueError, KeyError) as exc:
+        problem, scanned = f"{type(exc).__name__}: {exc}"[:200], {}
+    items: List[Dict[str, Any]] = []
+    chains: List[Dict[str, Any]] = []
+    coverage: List[Dict[str, Any]] = []
+    owner: Dict[int, Dict[str, Any]] = {}
+    for root in wanted:
+        label = "/".join(root.split("/")[-2:])
+        text = scanned.get(root) or {"folders": [], "trees": {}, "sample_folders": 0}
+        mine = [index for index, place in enumerate(places) if place[0] == root]
+        bundles: Dict[str, Dict[str, Any]] = {}
+        hashes: Dict[str, set] = {}
+        wrote: Dict[str, float] = {}
+
+        def bundle(path: str) -> Dict[str, Any]:
+            if path not in bundles:
+                cycle = cycle_dir_of(path.split("/"))
+                known = {d["path"]: d for d in described(root, cycle)} if cycle else {}
+                body, tree = known.get(path, {}), text["trees"].get(path) or {}
+                bundles[path] = {
+                    "root": label, "cycle": "/".join(cycle) if cycle else None,
+                    "path": "/".join(path.split("/")[len(cycle or ()):]), "bundle_hash": body.get("hash"),
+                    "files": body.get("files", tree.get("files")), "bytes": body.get("bytes", tree.get("bytes")),
+                    "rows": 0, "row_bytes": 0, "releases": bool(tree.get("releases")), "active": False}
+            return bundles[path]
+
+        for index in mine:
+            _root, rel, cand = places[index]
+            row, cycle = rows[index], cycle_dir_of(rel.split("/"), cand["type"] == "group")
+            path = bundle_of(rel, cand["type"] == "group", [d["path"] for d in described(root, cycle)] if cycle else ())
+            item = owner[index] = bundle(path)
+            item["rows"] += 1
+            item["row_bytes"] += row["bytes"] or 0
+            item["row_files"] = item.get("row_files", 0) + int(row.get("files") or (1 if cand["type"] == "file" else 0))
+            item["active"] = item["active"] or "active-run" in row["hold"]
+            if cycle and cand.get("mtime_ns"):
+                name = "/".join(cycle)
+                wrote[name] = max(wrote.get(name, 0.0), cand["mtime_ns"] / 1e9)
+            if cand["type"] == "file" and row["sha256"]:
+                hashes.setdefault(row["sha256"], set()).add(path)
+        for path in text["trees"]:
+            if path.endswith("raw-results"):
+                bundle(path)            # a small raw-results has no candidate row but may still be what others read
+        for path, item in bundles.items():
+            if item["bundle_hash"]:
+                hashes.setdefault(item["bundle_hash"].split(":")[-1], set()).add(path)
+        readers = _Readers(root, bundles, hashes)
+        if not problem:
+            readers.coverage["sample_folders_skipped"] = text["sample_folders"]
+            readers.read(text["folders"])
+            coverage.append({"root": label, **readers.coverage})
+        closed: Dict[str, bool] = {}
+
+        def is_closed(cycle: str) -> bool:
+            if cycle not in closed:
+                closed[cycle] = os.path.isfile(os.path.join(root, cycle, "manifest.json"))
+            return closed[cycle]
+
+        for path, item in bundles.items():
+            named = sorted(readers.found.get(path, {}).values(), key=lambda e: (-e["count"], e["cycle"]))
+            item["readers"] = None if problem else named
+            item["input"] = sum(1 for e in named if e["config"])
+            item["open_readers"] = sum(1 for e in named if not is_closed(e["cycle"]))
+            item["cycle_mentions"] = len(readers.cycle_only.get(item["cycle"] or "", ()))
+            if item["files"] is None:
+                item["files"], item["bytes"] = item.get("row_files", 0), item["row_bytes"]
+            item.pop("row_files", None)
+            item["unclosed_days"] = None
+            item["state"] = "unknown" if problem else "has-readers" if named else "no-readers"
+            if item["cycle"] and not is_closed(item["cycle"]):
+                last = max([wrote.get(item["cycle"], 0.0), readers.last_write.get(item["cycle"], 0.0)]
+                           + [_mtime(os.path.join(root, item["cycle"], *below)) for below in ((), ("artifacts",))])
+                item["unclosed_days"] = max(0, int((now - last) // 86400))
+                item["state"] = "unclosed"
+                item["active"] = item["active"] or now - last <= th.recent_seconds
+            if item.pop("active"):
+                item["state"] = "active"
+        for members in _chains(bundles, readers.links):
+            chains.append({"root": label, "bundles": [f"{bundles[m]['cycle'] or ''}/{bundles[m]['path']}".strip("/") for m in members],
+                           "bytes": sum(bundles[m]["bytes"] or 0 for m in members), "members": [bundles[m] for m in members]})
+        items.extend(bundles.values())
+    chains.sort(key=lambda c: -c["bytes"])
+    for number, chain in enumerate(chains, 1):
+        chain["id"] = f"c{number}"
+        for item in chain.pop("members"):
+            item["chain"] = chain["id"]
+    by_id = {chain["id"]: chain for chain in chains}
+    for item in items:
+        item.setdefault("chain", None)
+        item["release_kind"], item["release"] = _bundle_release(item, by_id.get(item["chain"]))
+    for index, item in owner.items():
+        _release_row(rows[index], places[index][1], item)
+    items.sort(key=lambda i: (-(i["bytes"] or 0), i["root"], i["cycle"] or "", i["path"]))
+    return {"bundles": items, "chains": chains, "coverage": coverage, "problem": problem}
+
+
+def _release_row(row: Dict[str, Any], rel: str, item: Mapping[str, Any]) -> None:
+    """Who reads a row's bundle and, for a held row, the one line that says what lets it go."""
+    if item["readers"]:
+        row["hold"] = sorted(set(row["hold"]) | {"read-by-other-cycle"})
+    if "unclosed" in row["hold"] and item["state"] == "active":
+        row["hold"] = sorted(set(row["hold"]) - {"unclosed"} | {"active-run"})
+    row["bundle"] = {"cycle": item["cycle"], "path": item["path"]}
+    row["readers"] = (None if item["readers"] is None else
+                      [{"cycle": e["cycle"], "count": e["count"], "with_hash": e["with_hash"]} for e in item["readers"]])
+    row["release_kind"] = row["release"] = None
+    if not row["hold"]:
+        return
+    kind, line = item["release_kind"], item["release"]
+    if "releases" in rel.split("/"):
+        kind, line = "keep", "배포본(releases/)이라 남김"
+    if kind in ("approve", "ask-together") and _UNREAD_HOLDS & set(row["hold"]):
+        kind = "wait"
+    first = [_HOLD_RELEASE.get(reason, "다시 해시하면 다시 판정") for reason in row["hold"] if reason not in _BUNDLE_HOLDS]
+    row["release_kind"], row["release"] = kind, "; ".join(first + [line])
+
+
+def _release_totals(rows: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, int]]:
+    """Held rows and bytes by what lets them go."""
+    totals = {kind: {"rows": 0, "bytes": 0} for kind in RELEASE_LABEL}
+    for row in rows:
+        if row["hold"]:
+            totals[row["release_kind"]]["rows"] += 1
+            totals[row["release_kind"]]["bytes"] += row["bytes"] or 0
+    return totals
+
+
+def _mtime(path: str) -> float:
+    try:
+        return os.lstat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+def _own_record_names(text: str, below: str, cycle: str, digests: Iterable[Optional[str]]) -> bool:
+    """Whether the same cycle's records name a candidate by its whole path below `artifacts/`, or by its hash.
+
+    The last name alone is not enough, nor is a folder's one-word name in a sentence, nor the same path under
+    another cycle's `artifacts/`."""
+    if any(digest and digest in text for digest in digests):
+        return True
+    word = "/" not in below and not os.path.splitext(below)[1]
+    start = text.find(below) if below else -1
+    while start >= 0:
+        end = start + len(below)
+        lead = _PATH_ENDS.split(text[max(0, start - 300):start])[-1]
+        folders = lead.split("/")[:-1]
+        whole = not lead and not (word and text[end:end + 1] != "/")
+        if folders and lead.endswith("/"):
+            whole = folders[-1] in (".", "..") or folders[-1] == "artifacts" and not (
+                len(folders) > 1 and _DATED.match(folders[-2]) and folders[-2] != cycle)
+        if whole and not _NAME_GOES_ON.match(text, end):
+            return True
+        start = text.find(below, start + 1)
+    return False
+
+
+_PATH_ENDS = re.compile(r"[\s\"'`<>|()\[\]{},;\\=:]")
+_NAME_GOES_ON = re.compile(r"[\w\-]|\.\w")
+_DATED = re.compile(r"\d{4}-\d{2}-\d{2}_")
 
 
 def _exclude_protected_members(result: Mapping[str, Any], refs: _References,
@@ -869,8 +1383,13 @@ def _exclude_protected_members(result: Mapping[str, Any], refs: _References,
 
 
 def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, Any]], db_root: Any,
-              thresholds: Optional[Thresholds] = None, lists_dir: Optional[Any] = None) -> Dict[str, Any]:
+              thresholds: Optional[Thresholds] = None, lists_dir: Optional[Any] = None,
+              scan_roots: Optional[Sequence[str]] = None, now: Optional[float] = None) -> Dict[str, Any]:
     """Rows `{source, destination, sha256, bytes, kind, evidence, hold, group_id}`; nothing is moved.
+
+    Every row also names its `bundle`, the other cycles that read it (`readers`) and, when held, the one line that
+    says what lets it go (`release`); `bundles` lists each bundle once.  Readers are looked for in the folders the
+    scan found text in (`scan-dirs.jsonl.gz` beside the candidates, roots in `scan_roots` order).
 
     A group row's members never include a report example a same-cycle report names (the scanner's own rule); the
     members taken out are counted in the row's `protected_excluded`, and a group left with no member has no row
@@ -883,7 +1402,8 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                for row in _read_jsonl_gz(Path(hashes_gz), on_truncated=lambda: None)} if hashes_gz else {})
     rows: List[Dict[str, Any]] = []
     declared_cache: Dict[Tuple[str, Tuple[str, ...]], Tuple[List[str], int]] = {}
-    bundle_cache: Dict[Tuple[str, Tuple[str, ...]], List[str]] = {}
+    bundle_cache: Dict[Tuple[str, Tuple[str, ...]], List[Dict[str, Any]]] = {}
+    places: List[Tuple[str, str, Mapping[str, Any]]] = []
     unresolved_routes = 0
     refs: Dict[str, _References] = {}
     fds: Dict[str, int] = {}
@@ -894,6 +1414,11 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
             fds[root_path] = artifact_nofollow.open_root(root_path)
             refs[root_path] = _References(fds[root_path])
         return refs[root_path]
+
+    def described(root_path: str, cycle_rel: Tuple[str, ...]) -> List[Dict[str, Any]]:
+        if (root_path, cycle_rel) not in bundle_cache:
+            bundle_cache[(root_path, cycle_rel)] = _described_bundles(root_path, cycle_rel)
+        return bundle_cache[(root_path, cycle_rel)]
 
     try:
         for cand in _read_jsonl_gz(Path(candidates_gz)):
@@ -926,7 +1451,7 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                         continue
                     if result["status"] == "ok":
                         sha, size = filtered["sha256"], filtered["bytes"]
-            if cand.get("recent") or cand.get("type") == "group" and cand.get("recent"):
+            if cand.get("recent"):
                 hold.append("active-run")
             split = cycle_parts_of(parts)
             if "raw-results" in parts or cand.get("raw_results"):
@@ -938,21 +1463,20 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                 if key not in declared_cache:
                     declared_cache[key] = _declared_outputs(root, cycle_dir)
                     unresolved_routes += declared_cache[key][1]
-                    bundle_cache[key] = _bundle_dirs(root, cycle_dir)
                 below_path = "/".join(below)
                 for output in declared_cache[key][0]:
                     if below_path == output or below_path.startswith(output + "/") or output.startswith(below_path + "/"):
                         hold.append("declared-output")
                         break
-                for bundle in bundle_cache[key]:
-                    inner = bundle[len("artifacts/"):] if bundle.startswith("artifacts/") else bundle
-                    if below_path == inner or below_path.startswith(inner + "/") or inner.startswith(below_path + "/"):
+                digests = [result.get("sha256") if result and cand["type"] == "file" else None]
+                for bundle in described(root, cycle_dir):
+                    if rel == bundle["path"] or rel.startswith(bundle["path"] + "/") or bundle["path"].startswith(rel + "/"):
                         hold.append("raw-results-bundle")
+                        digests.append(str(bundle["hash"] or "").split(":")[-1])
                         break
                 if not os.path.isfile(os.path.join(root, *cycle_dir, "manifest.json")):
-                    hold.append("active-run")
-                text = refs_for(root).text_for(cycle_dir)
-                if below_path and (below_path in text or os.path.basename(below_path) in text):
+                    hold.append("unclosed")     # nobody closed it; only a recent write makes it an active run
+                if _own_record_names(refs_for(root).text_for(cycle_dir), below_path, cycle_dir[-1], digests):
                     hold.append("referenced")
             if os.path.lexists(dest):
                 hold.append("destination-conflict")
@@ -973,12 +1497,19 @@ def move_list(candidates_gz: Any, hashes_gz: Any, groups: Sequence[Mapping[str, 
                     row.update(files=filtered["files"], list_file=filtered["list_file"],
                                list_bytes=filtered["list_bytes"], protected_excluded=filtered["protected_excluded"])
             rows.append(row)
+            places.append((root, rel, cand))
     finally:
         for fd in fds.values():
             os.close(fd)
+    report = _bundle_report(rows, places, Path(candidates_gz).with_name("scan-dirs.jsonl.gz"),
+                            scan_roots if scan_roots is not None else [os.path.abspath(g["physical"]) for g in groups
+                                                                       if not g.get("error")],
+                            th, time.time() if now is None else now, described)
     movable = [r for r in rows if not r["hold"]]
-    return {"schema": SCHEMA, "rows": rows,
+    return {"schema": SCHEMA, "rows": rows, "bundles": report["bundles"], "chains": report["chains"],
+            "readers_read": {"coverage": report["coverage"], "problem": report["problem"]},
             "summary": {"rows": len(rows), "movable": len(movable), "held": len(rows) - len(movable),
+                        "held_by_release": _release_totals(rows),
                         "movable_bytes": sum(r["bytes"] or 0 for r in movable),
                         "held_bytes": sum(r["bytes"] or 0 for r in rows if r["hold"]),
                         "unresolved_routes": unresolved_routes,
@@ -1858,6 +2389,14 @@ def _move_list_current(stages: "_Stages") -> bool:
         return False
 
 
+def _scanned_roots(summary_file: Path) -> Optional[List[str]]:
+    """Roots a finished scan walked, in its order (projects can have been added since)."""
+    summary = _read_json(summary_file)
+    if not isinstance(summary, dict) or not isinstance(summary.get("roots"), list):
+        return None
+    return [row["root"] for row in summary["roots"] if not row.get("error")]
+
+
 def _move_list_stage(stages, th, db_root, groups, targets_dir, skipped, ran, call) -> Dict[str, Any]:
     """Reuse a finished move list of the present rule version, else compute it from the local results (candidates,
     hashes, member lists and the same-cycle reports).  It never walks the whole tree, hashes or calls the remote."""
@@ -1870,7 +2409,8 @@ def _move_list_stage(stages, th, db_root, groups, targets_dir, skipped, ran, cal
     call["move-list"] = {"started_at": began}
     ran.append("move-list")
     moved = move_list(targets_dir / "candidates.jsonl.gz", targets_dir / "hashes.jsonl.gz", groups, db_root, th,
-                      lists_dir=targets_dir / "group-lists")
+                      lists_dir=targets_dir / "group-lists",
+                      scan_roots=_scanned_roots(targets_dir / "summary" / "scan-summary.json"))
     _write_json(rows_file, moved)
     if stages.get("hash") is not None:
         stages.mark("move-list", {"rows": len(moved["rows"]), "rules": MOVE_LIST_RULES, "started_at": began,
@@ -2084,7 +2624,10 @@ def _build_summary(spec, th, started_at, finished_at, parent, targets, archives,
                       "held_rows_by_reason_count": _hold_depth(held), "cross_filesystem_rows": len(cross),
                       "same_filesystem_rows": len(rows) - len(cross), "db_root": db_root,
                       "db_root_exists": os.path.exists(db_root), "unresolved_routes": moved["summary"]["unresolved_routes"],
-                      "hash_status": hash_counts},
+                      "hash_status": hash_counts,
+                      "held_by_release": moved["summary"].get("held_by_release") or _release_totals(rows)},
+        "bundles": moved.get("bundles") or [], "chains": moved.get("chains") or [],
+        "readers_read": moved.get("readers_read") or {"coverage": [], "problem": "not-read"},
         "stages": {"skipped_on_rerun": skipped},
         "incomplete": incomplete,
     }
@@ -2253,6 +2796,7 @@ def _render_report(summary: Mapping[str, Any]) -> str:
             f"보류 {ml['held_rows']}개({_fmt_bytes(ml['held_bytes'])})",
             f"- {_hold_summary_line(ml)}",
             f"- 보류 사유별 행 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
+            f"- {_release_line(ml)}",
             f"- 이동 목록 규칙 버전: {MOVE_LIST_RULES}(묶음 행의 구성원에서 보고서 예시를 뺀다)"]
     pe = ml.get("protected_excluded") or {}
     out += [f"- 묶음 구성원에서 뺀 보호 구성원(보고서 예시): 묶음 {pe.get('groups', 0)}개, {pe.get('files', 0):,}개, "
@@ -2317,6 +2861,47 @@ def _evidence_text(row: Mapping[str, Any]) -> str:
 _MD_ROW_LIMIT = 300
 
 
+_BUNDLE_LIMIT = 60
+_READER_LIMIT = 4
+
+
+def _readers_text(readers: Optional[Sequence[Mapping[str, Any]]]) -> str:
+    """`cycle count(with hash)` of the readers, most mentions first."""
+    if readers is None:
+        return "모름"
+    shown = [f"{e['cycle'].split('/')[-1]} {e['count']:,}건(해시 {e['with_hash']:,})" for e in readers[:_READER_LIMIT]]
+    return (", ".join(shown) + (f" 외 {len(readers) - _READER_LIMIT}개" if len(readers) > _READER_LIMIT else "")) or "없음"
+
+
+def _release_line(ml: Mapping[str, Any]) -> str:
+    parts = [f"{RELEASE_LABEL[kind]} {slot['rows']}행 {_fmt_bytes(slot['bytes'])}"
+             for kind, slot in ml["held_by_release"].items() if slot["rows"]]
+    return "보류가 풀리는 조건별: " + (", ".join(parts) or "보류 없음")
+
+
+def _render_bundles(summary: Mapping[str, Any]) -> List[str]:
+    bundles, chains, read = summary["bundles"], summary["chains"], summary["readers_read"]
+    out = ["## 묶음마다 누가 읽고 무엇이 되면 풀리나", "",
+           "있는 곳은 사이클과 그 아래 경로다(기록 폴더를 통째로 옮겨도 같다). 읽는 쪽은 같은 기록 폴더의 다른 사이클 글이 "
+           "경로나 해시로 부른 것이고, 글에 흔적이 없는 읽기는 나오지 않는다. 지울지는 묶음을 보고 사람이 정한다.", ""]
+    if read["problem"]:
+        out += [f"- **읽는 쪽을 찾지 못함**: {read['problem']}", ""]
+    for row in read["coverage"]:
+        out.append(f"- {row['root']}: 글 {row['files']:,}개({_fmt_bytes(row['bytes'])})를 읽음. 앞부분만 읽은 큰 글 "
+                   f"{row['head_only_files']}개, 건너뛴 표본 폴더 {row['sample_folders_skipped']}개, 못 읽음 {row['unreadable']}개")
+    if chains:
+        out += ["", "### 서로 읽는 덩어리", ""]
+        out += _table(["덩어리", "크기", "묶음 수", "묶음"],
+                      [(c["id"], _fmt_bytes(c["bytes"]), len(c["bundles"]), ", ".join(b.split("/", 2)[-1] for b in c["bundles"][:8])
+                        + (f" 외 {len(c['bundles']) - 8}개" if len(c["bundles"]) > 8 else "")) for c in chains])
+    out += ["", f"### 묶음({len(bundles)}개, 큰 순 {min(len(bundles), _BUNDLE_LIMIT)}개. 전체는 `inventory-summary.json`의 `bundles`)", ""]
+    out += _table(["사이클", "경로", "묶음 해시", "파일", "크기", "상태", "덩어리", "읽는 쪽", "풀리는 조건"],
+                  [(b["cycle"] or f"({b['root']})", b["path"] or ".", (b["bundle_hash"] or "")[:19], f"{b['files']:,}",
+                    _fmt_bytes(b["bytes"]), STATE_LABEL[b["state"]] + (f"({b['unclosed_days']}일째)" if b["state"] == "unclosed" else ""),
+                    b["chain"] or "", _readers_text(b["readers"]), b["release"]) for b in bundles[:_BUNDLE_LIMIT]])
+    return out + [""]
+
+
 def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -> str:
     ml = summary["move_list"]
     rows = moved["rows"]
@@ -2337,7 +2922,9 @@ def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -
            f"- 해석하지 못한 route 기록: {ml['unresolved_routes']}개(선언 출력 보류의 한계)",
            f"- 묶음 행의 구성원에서 뺀 보호 구성원(보고서 예시): {(ml.get('protected_excluded') or {}).get('files', 0):,}개, "
            f"{_fmt_bytes((ml.get('protected_excluded') or {}).get('bytes', 0))}(규칙 버전 {MOVE_LIST_RULES})",
-           "- `not-hashed`는 해시 마감에 걸려 SHA256을 아직 못 구한 행이다. 다시 실행하면 이어서 한다.", ""]
+           "- `not-hashed`는 해시 마감에 걸려 SHA256을 아직 못 구한 행이다. 다시 실행하면 이어서 한다.",
+           f"- {_release_line(ml)}", ""]
+    out += _render_bundles(summary)
     for title, selected in (("이동 후보", [r for r in rows if not r["hold"]]), ("보류", [r for r in rows if r["hold"]])):
         selected = sorted(selected, key=lambda r: -(r["bytes"] or 0))
         out += [f"## {title} ({len(selected)}개)", ""]
@@ -2356,6 +2943,8 @@ def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -
                     out.append(f"- 뺀 보호 구성원(보고서 예시): {row['protected_excluded']['files']}개, "
                                f"{row['protected_excluded']['bytes']} B(원래 목록은 같은 폴더의 옛 파일에 그대로 있다)")
             out.append(f"- 보류 사유: {', '.join(row['hold']) if row['hold'] else '없음'}")
+            if row["hold"]:
+                out += [f"- 읽는 쪽: {_readers_text(row['readers'])}", f"- 풀리는 조건: {row['release']}"]
             out.append("")
         if len(selected) > _MD_ROW_LIMIT:
             out += [f"(바이트 큰 순으로 {_MD_ROW_LIMIT}개만 표시. 나머지 {len(selected) - _MD_ROW_LIMIT}개는 "
@@ -2493,7 +3082,8 @@ def _run(args: argparse.Namespace) -> int:
         groups = alias_map(_roots(args))
         db_root = _resolve_db_root(args.db_root)
         check_write_roots(raw, report, groups, db_root)
-        result = move_list(raw / "candidates.jsonl.gz", raw / "hashes.jsonl.gz", groups, db_root, th)
+        result = move_list(raw / "candidates.jsonl.gz", raw / "hashes.jsonl.gz", groups, db_root, th,
+                           scan_roots=_scanned_roots(report / "scan-summary.json"))
         _write_json(report / "move-list.json", result)
         print(json.dumps(result["summary"], sort_keys=True))
         return 0

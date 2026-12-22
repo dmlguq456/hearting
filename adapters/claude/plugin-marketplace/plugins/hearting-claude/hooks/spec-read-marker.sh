@@ -31,7 +31,7 @@ spec_marker_state_dir() {
     [ -f "$home_resolver" ] || { echo "spec-read-marker: harness-resolver-unavailable" >&2; return 1; }
     harness_root=$("$home_resolver") || { echo "spec-read-marker: harness-resolver-unavailable" >&2; return 1; }
   fi
-  PYTHONPATH="$harness_root/utilities${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+  PYTHONPATH="$harness_root/utilities${PYTHONPATH:+:$PYTHONPATH}" "${HEARTING_PYTHON:-python3}" -c \
     'import os; from harness_state_roots import spec_grounding_dir; print(spec_grounding_dir(None))'
 }
 
@@ -49,14 +49,14 @@ spec_marker_state_dir() {
 prd_candidates_for() {
   ar=$1
   out=""
-  if [ -d "$ar/shared/spec" ] && command -v python3 >/dev/null 2>&1; then
+  if [ -d "$ar/shared/spec" ] && command -v "${HEARTING_PYTHON:-python3}" >/dev/null 2>&1; then
     cutover="$SCRIPT_DIR/../utilities/artifact_cutover.py"
     if [ ! -f "$cutover" ]; then
       harness=$("$SCRIPT_DIR/../utilities/agent-home.sh" 2>/dev/null) || harness=""
       cutover="$harness/utilities/artifact_cutover.py"
     fi
     if [ -f "$cutover" ]; then
-      out=$(python3 "$cutover" resolve-legacy --artifact-root "$ar" --prd-candidates 2>/dev/null) || out=""
+      out=$("${HEARTING_PYTHON:-python3}" "$cutover" resolve-legacy --artifact-root "$ar" --prd-candidates 2>/dev/null) || out=""
     fi
   fi
   if [ -z "$out" ]; then

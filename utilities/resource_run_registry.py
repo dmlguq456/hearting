@@ -252,7 +252,8 @@ def local_boot_history(current_boot: str) -> frozenset[str]:
 
 
 def previous_boot_evidence(identity: dict) -> dict | None:
-    """The shared owner/resource/governor proof of this host's past kernel."""
+    """The shared owner/resource/governor proof of this host's past kernel, or of a host whose state was
+    restored here and that the person declared stopped (`restore --source-fenced`)."""
     if not isinstance(identity, dict):
         return None
     current = boot_identity()
@@ -263,11 +264,24 @@ def previous_boot_evidence(identity: dict) -> dict | None:
     if not current or old == current['boot_id']:
         return None
     if 'boot_host' in identity:
-        if identity['boot_host'] != current['boot_host']:
-            return None
-    elif old not in local_boot_history(current['boot_id']):
+        local = identity['boot_host'] == current['boot_host']
+    else:
+        local = old in local_boot_history(current['boot_id'])
+    if not local and not _stopped_source(identity, old):
         return None
     return {'previous_boot_id': old, **current}
+
+
+def _stopped_source(identity: dict, boot: str) -> bool:
+    """Only the boots the source had when its state was saved: work it starts after it returns is not dead."""
+    from dispatch_contract_roots import recovered_sources
+    try:
+        sources = recovered_sources(_resolve_dispatch_state_root(_resolve_agent_home()))
+    except (OSError, ValueError):
+        return False
+    return any(source.get('fenced') is True and boot in (source.get('boots') or ())
+               and identity.get('boot_host', source.get('boot_host')) == source.get('boot_host')
+               for source in sources)
 
 
 def recorded_governor_identity(worker: dict) -> dict | None:

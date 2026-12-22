@@ -1,4 +1,4 @@
-"""Edit the user-owned dispatch allocation and steward keys in place, validated by dispatch-defaults."""
+"""Edit the user-owned dispatch policy keys in place, validated by dispatch-defaults."""
 from __future__ import annotations
 
 import importlib.util
@@ -26,7 +26,9 @@ STEWARD_KEYS = ("check_interval_seconds", "max_supervisors_per_repo")
 PROFILE_NAMES = ("deep", "balanced-deep", "balanced", "light", "mini")
 PROFILE_BANDS = ("primary", "relief", "last_resort")
 PROFILE_KEYS = PROFILE_BANDS + ("promote_relief_below",)
+# `harnesses.enabled`: the connected harnesses (`hearting connect`, harness_connect.py).
 SECTIONS = {"allocation": (SCALAR_KEYS, NESTED_KEYS), "steward": (STEWARD_KEYS, {}),
+            "harnesses": (("enabled",), {}),
             "profiles": ((), {name: PROFILE_KEYS for name in PROFILE_NAMES})}
 # The person's allocation policy text: its section at the head of the user file.
 # The markers and the reader's limits are allocation_policy's (`utilities/`); they
@@ -236,8 +238,8 @@ def _diff(before: dict, after: dict, updates: dict) -> list[str]:
 
 
 def set_allocation(updates: dict, *, config: str | Path | None = None, dry_run: bool = False,
-                   section: str = "allocation", _locked: bool = False) -> dict:
-    """Plan or apply ``allocation``/``steward``/``profiles`` edits on the user policy, shaped like ``model set``.
+                   section: str = "allocation") -> dict:
+    """Plan or apply edits of one section on the user policy, shaped like ``model set``.
 
     A missing user file is seeded from the shipped policy. The candidate must pass the
     dispatch-defaults validator before anything is written; the old file goes to ``.bak``.
@@ -245,6 +247,17 @@ def set_allocation(updates: dict, *, config: str | Path | None = None, dry_run: 
     """
     if not isinstance(updates, dict) or not updates:
         raise DispatchSettingsUsageError(f"no {section} change was requested")
+    return set_sections({section: updates}, config=config, dry_run=dry_run, label=section)
+
+
+def set_sections(plan, *, config: str | Path | None = None, dry_run: bool = False,
+                 label: str = "policy", _locked: bool = False) -> dict:
+    """`set_allocation` for several sections in one save.
+
+    ``plan`` is ``{section: updates}``, or a function of the parsed policy that returns it.
+    The function runs again under the lock on the text about to be edited, so a value worked
+    out from the file (a list with one name added) never undoes a save made in between.
+    """
     module = _defaults_module()
     path = Path(config) if config is not None else config_path()
     missing = not path.exists() and not path.is_symlink()
@@ -265,26 +278,32 @@ def set_allocation(updates: dict, *, config: str | Path | None = None, dry_run: 
     except UnicodeDecodeError as exc:
         raise DispatchSettingsError(f"policy file is not UTF-8: {path}") from exc
     try:
-        before = _section_values(module, module.parse_yaml_subset(text), section)
+        parsed = module.parse_yaml_subset(text)
+        sections = plan(parsed) if callable(plan) else plan
+        before = {name: _section_values(module, parsed, name) for name in sections}
     except module.DefaultsConfigError as exc:
         raise DispatchSettingsError(f"existing policy file is malformed: {exc}") from exc
-    candidate_text = edit_text(text, updates, section)
-    after_config = _validated(module, candidate_text)
-    after = _section_values(module, after_config, section)
-    changes = _diff(before, after, updates)
-    warnings = ([line for line in module.allocation_warnings(after_config, str(path))]
-                if section == "allocation" else [])
-    result = {"operation": f"{section}-set", "config_path": str(path), "source_reason": reason,
+    candidate_text = text
+    for name, updates in sections.items():
+        candidate_text = edit_text(candidate_text, updates, name)
+    after_config = _validated(module, candidate_text) if sections else parsed
+    changes = []
+    for name, updates in sections.items():
+        lines = _diff(before[name], _section_values(module, after_config, name), updates)
+        changes += lines if len(sections) == 1 else [f"{name}.{line}" for line in lines]
+    warnings = (list(module.allocation_warnings(after_config, str(path)))
+                if "allocation" in sections else [])
+    result = {"operation": f"{label}-set", "config_path": str(path), "source_reason": reason,
               "changes": changes, "warnings": warnings, "backup": None, "exit": 0}
     if candidate_text == text or not changes:
-        return {**result, "status": "unchanged", "lines": [f"{section}: unchanged"]}
+        return {**result, "status": "unchanged", "lines": [f"{label}: unchanged"]}
     if dry_run:
         return {**result, "status": "planned",
-                "lines": [f"{section}: would set " + "; ".join(changes), f"config: {path}"]}
+                "lines": [f"{label}: would set " + "; ".join(changes), f"config: {path}"]}
     if not _locked:
         path.parent.mkdir(parents=True, exist_ok=True)
         with safe_fs.TargetLock(path):
-            return set_allocation(updates, config=path, dry_run=False, section=section, _locked=True)
+            return set_sections(plan, config=path, label=label, _locked=True)
     current = safe_fs.capture_state(path, include_payload=True)
     if missing and current.kind != "missing":
         raise DispatchSettingsError(f"policy file changed during update; preserving successor: {path}")
@@ -296,7 +315,7 @@ def set_allocation(updates: dict, *, config: str | Path | None = None, dry_run: 
     safe_fs.atomic_write_bytes(auth, candidate_text.encode("utf-8"), mode, expected=current,
                                create_parents=True)
     return {**result, "status": "changed", "backup": str(backup) if backup else None,
-            "lines": [f"{section}: set " + "; ".join(changes), f"config: {path}",
+            "lines": [f"{label}: set " + "; ".join(changes), f"config: {path}",
                       f"backup: {backup or 'none (new user policy)'}"]}
 
 

@@ -41,8 +41,11 @@ if [ -z "${PYTHONPYCACHEPREFIX:-}" ] && [ -z "${PYTHONDONTWRITEBYTECODE:-}" ]; t
   unset _state_root
 fi
 
-PY=$(command -v python3 || command -v python || true)
-if [ -z "$PY" ]; then echo "harness: python3 is required." >&2; exit 1; fi
+# One place chooses the Python (3.11 or newer) for every entrance; PATH stays as it is.
+HEARTING_PYTHON=python3 HEARTING_PYTHON_ERROR=
+[ ! -f "$HARNESS_ROOT/utilities/select-python.sh" ] || . "$HARNESS_ROOT/utilities/select-python.sh"
+if [ -n "$HEARTING_PYTHON_ERROR" ]; then echo "harness: $HEARTING_PYTHON_ERROR" >&2; exit 1; fi
+PY=$(command -v "$HEARTING_PYTHON" || echo "$HEARTING_PYTHON")
 
 # `hearting run <utility> [args...]` runs one utility from the active root:
 # AGENT_HOME when the caller set one (a checkout, a worker's sealed release),

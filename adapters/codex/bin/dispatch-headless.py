@@ -2092,7 +2092,7 @@ def main(argv: list[str]) -> int:
             home_root = dispatch_state_root(profile_registry.path) / "homes"
             build_home = resolve_agent_home() / "tools" / "profile" / "build-home.py"
             check_result = subprocess.run(
-                ["python3", str(build_home), args.profile, "--check"],
+                [sys.executable, str(build_home), args.profile, "--check"],
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
