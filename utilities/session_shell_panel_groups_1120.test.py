@@ -1,4 +1,4 @@
-"""11-20 (REPO and SESSION groups, the MEM popup): the panel shows no box and no list of the status document itself; its two groups; MESSAGES and MEM go down first.
+"""11-20 (REPO and SESSION groups): the panel shows no box and no list of the status document itself; its two groups; MESSAGES and MEM go down first.
 (11-26 panel B: the REPO group is one row, the SESSION head a plain rule, a message one row; the assertions below follow that.)
 (11-21: the REPO group ends in a STATUS part and a BACKLOG part, each a head and its first three items: `session_shell_repo_lists_1121.test.py`; the `STATUS ›` button
 on the REPO row is gone, the bottom layout's first row ends in the two buttons.)
@@ -10,8 +10,7 @@ night: "REPO에 엮어서 구분을 하나 더 두는게 맞을듯" (`REPO ─�
    drawing is the same, letter for letter, and only the head word's brightness differs (dim without a document).
 2. Beside the native area the panel has two groups. REPO: its row (the group's head, `REPO hearting · wt 12 ────`, no button; 11-22: GIT, PEERS, STATUS, BACKLOG and MODEL, CTX, TITLE, NOW stand one cell in), GIT, PEERS, then the STATUS and BACKLOG heads. SESSION: its head
    `SESSION ────` stands where the empty row between the two groups' metadata stood (it goes with that row), then MODEL, CTX, TITLE, NOW, QUESTIONS, the route box, MESSAGES, MEM.
-3. Short of rows MESSAGES (three at most) and MEM (one row a record) are the first to go down, before the route box or the question give a row. The MEM popup
-   (`memoryBody`) reads each record whole in the MESSAGES popup's own frame.
+3. Short of rows MESSAGES (three at most) and MEM (one row a record) are the first to go down, before the route box or the question give a row.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -186,24 +185,6 @@ const sm=inside(draw({status:doc(),height:26,width:40,tab:'requests'})),sr=insid
 assert(sm.some(l=>/^ [←→] \[7\d\] 시험용 메시지/.test(l))&&sr.some(l=>/^ ◆ \dm (decision )?시험용 기억/.test(l)),sm.join('\n')+'\n'+sr.join('\n'));
 const few=inside(draw({status:doc(),height:13,width:40,question:true,tab:'requests'}));
 assert(sm.some(l=>/^MESSAGES *$/.test(l))&&few.some(l=>/^MESSAGES \+\d+ *$/.test(l)),sm.join('\n')+'\n'+few.join('\n'));
-""")
-
-    def test_the_mem_popup_reads_each_record_whole_from_what_the_panel_holds(self):
-        self.node(r"""
-const items=[{kind:'decision',age:'10m',text:'제목 하나 '.repeat(8).trim(),tier:'durable',scope:'project',body:'본문 '.repeat(30).trim()},
- {kind:'lesson',age:'2h',text:'둘',tier:'working',scope:'global'},{kind:'fact',age:'1d',text:'머리글만으로 시작하는 기록이며 본문이 이어진다',tier:'',scope:'',body:'머리글만으로 시작하는 기록이며 본문이 이어진다 그리고 여기까지 읽힌다'},{text:'  '}];
-const rows=view.memoryBody({model:{styles,memory_items:items},columns:40,cellWidth:cells}),ls=rows.map(str);
-// Each record: its head (`◆ project · decision · 10m`: mark, scope, kind, age, dim), its headline whole, its body whole, a blank row between; no row wider than the popup.
-assert.equal(ls[0],'◆ project · decision · 10m');assert(ls.slice(1,4).join(' ').replace(/\s+/g,' ').includes('제목 하나 제목 하나 제목 하나 제목 하나 제목 하나 제목 하나 제목 하나 제목 하나'),ls.join('\n'));
-assert(ls.filter(l=>l.includes('본문')).length>=4&&ls.every(l=>cells(l)<=40),ls.join('\n'));
-assert.deepEqual(rows.starts.length,3);assert.equal(ls[rows.starts[1]],'◇ global · lesson · 2h');assert.equal(ls[rows.starts[1]-1],'');
-assert.equal(ls[rows.starts[2]],'· fact · 1d');
-// A body that goes on from the headline is read once, whole (no headline row over it); the head is dim, the headline in the body color, the body dim.
-assert.equal(ls.filter(l=>l.includes('머리글만으로')).length,1,ls.join('\n'));
-assert(rows[0].every(p=>p.dim===true)&&rows[1].every(p=>p.dim!==true||!p.text.trim())&&rows[rows.starts[1]-1].length===0);
-// Nothing the panel does not hold: a record with no text is none; no records, one dim dot; control characters become spaces.
-assert.deepEqual(view.memoryBody({model:{styles,memory_items:[]},columns:40,cellWidth:cells}).map(str),['·']);
-assert(!view.memoryBody({model:{styles,memory_items:[{text:'a\u001b[31mb',body:'c\u0007d',tier:'durable'}]},columns:40,cellWidth:cells}).map(str).join('').match(/[\u0000-\u001f]/));
 """)
 
     def test_a_bottom_panel_keeps_its_order_with_a_document_or_without_one(self):

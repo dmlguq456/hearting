@@ -20,7 +20,7 @@ if [ "${AGENT_SESSION_ROLE:-}" = worker ] \
   exit 0
 fi
 
-HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" python3 -c '
+HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" -c '
 import sys
 # -c puts the working directory (often a network project folder) first on
 # sys.path, so every module lookup would stat it; nothing is imported from it.

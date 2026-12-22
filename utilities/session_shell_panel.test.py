@@ -2610,7 +2610,7 @@ for(const [m,cfg] of [[{colors:8},{}],[{colors:256,no_color:true},{}],[{colors:2
     def test_a_mem_row_says_durable_or_working_its_age_and_its_kind(self):
         # 11-15 (panel polish 5, spec rule 46): a MEM record says what the memory system records: `◆` durable or `◇` working (`·` for a record that
         # names no tier). 11-20 (the person: "메모리 내용은 한줄로"): the record is one row, as a message's one-row form: the mark, the age and the
-        # kind dim (`◆ 10m decision`), then the headline in the body color; its scope is read in the MEM popup (`memoryBody`). This repository's
+        # kind dim (`◆ 10m decision`), then the headline in the body color; its scope is read in the MEM popup. This repository's
         # records and the global ones stand together (the backend's order, newest first). Short of cells the kind goes first; the mark and the age
         # stay. Mono and NO_COLOR keep the two marks apart by shape. 12-01: MEM is a section of the records tab, from the top under QUESTIONS.
         script = self.FIXTURE + r"""
@@ -3406,11 +3406,11 @@ for(const width of [32,38]){
  // The work tab has no request row to press: nothing under the tab row opens MESSAGES or shows the requests tab (the tab row's own press stays).
  const rows=text(v),tabs=rows.findIndex(s=>/작업( \d+)? │ 소통 1 │ 기록/.test(s));
  // (12-02: the rule under the tab row presses as the tab row does)
- assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs+1&&(h.action==='popup:MESSAGES'||h.action==='tab:requests')),JSON.stringify(v.hits));
+ assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs+1&&(h.action.startsWith('popup:MESSAGES')||h.action==='tab:requests')),JSON.stringify(v.hits));
 }
-// The requests tab: the box's top line and each request's rows press the MESSAGES popup; the tab names press their tab.
+// The requests tab: the box's top line and each request's rows press the MESSAGES popup (12-22: a request's rows on that request); the tab names press their tab.
 {const v=render(38,30,{tab:'requests'}),rows=text(v),top=rows.findIndex(s=>s.includes('3 REQUESTS'));
- assert(top>0&&v.hits.some(h=>h.row===top&&h.action==='popup:MESSAGES')&&v.hits.some(h=>h.row===top+1&&h.action==='popup:MESSAGES'),JSON.stringify(v.hits));
+ assert(top>0&&v.hits.some(h=>h.row===top&&h.action==='popup:MESSAGES')&&v.hits.some(h=>h.row===top+1&&h.action.startsWith('popup:MESSAGES:request:')),JSON.stringify(v.hits));
  const tabs=rows.findIndex(s=>/작업( \d+)? │ 소통 1 │ 기록/.test(s));
  assert(tabs>0&&['work','requests','records'].every(t=>v.hits.some(h=>h.row===tabs&&h.action==='tab:'+t)),JSON.stringify(v.hits));}
 """)

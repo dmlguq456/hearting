@@ -262,6 +262,7 @@ Claude Code만 쓰려면 `sh` 뒤에 `-s -- --runtime claude`를 붙이고 `runt
 ```bash
 hearting runtime status --runtime all   # 활성 릴리스, 최신 여부, 세션을 다시 열어야 하는지
 hearting update                         # 새 릴리스를 준비·검증한 뒤 전환, 실패하면 되돌림
+hearting connect                        # 일을 맡길 에이전트 CLI와 Herdr: 설치, 로그인, 연결
 hearting config status                  # 사용자가 소유한 모든 설정 파일과 그 상태
 hearting session shell status           # 새 터미널이 패널과 함께 열리는지
 hearting session recovery list           # 다른 호스트가 올린 Herdr 레이아웃 복구 기록(복원: core/references/herdr-host-recovery.md)

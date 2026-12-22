@@ -1351,15 +1351,26 @@ def _is_subagent(meta):
     )
 
 
+_OPEN_FILES_SECONDS = 2.0  # macOS: how long one process's open-file reading may take
+
+
 def _rollout_fd_paths(pid):
     """``(paths, partial)``: the rollout files this process holds open, as realpaths.
 
     A rollout is a ``…/sessions/…/rollout-*-<sid>.jsonl`` shape (``_sid``). ``partial``
     is True when some fd link could not be read for a reason other than the fd closing
     under us, so ``paths`` may miss a file. An unreadable fd directory raises OSError.
+    macOS: the kernel already names the resolved file, so no path is followed (one on a
+    network mount that stopped answering would not return).
     """
-    names = os.listdir("/proc/%s/fd" % pid)
     sessions_marker = os.sep + "sessions" + os.sep
+    if sys.platform == "darwin":
+        from .procscan import process_row
+        held = process_row.open_files(int(pid), _OPEN_FILES_SECONDS)
+        if held is None:
+            raise OSError("open files unread")
+        return [path for _fd, path, _directory in held if sessions_marker in path and _sid(path)], False
+    names = os.listdir("/proc/%s/fd" % pid)
     paths = []
     partial = False
     for name in names:
@@ -1441,6 +1452,8 @@ def _open_rollout_paths(pids=None):
     """``(complete, realpaths)`` of the rollouts live same-UID Codex processes hold open,
     or None when the process table cannot be listed (see ``open_rollout_sessions``)."""
     from . import procscan
+    if sys.platform == "darwin":
+        return _macos_open_rollout_paths(pids)
     if pids is None:
         try:
             pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
@@ -1466,6 +1479,25 @@ def _open_rollout_paths(pids=None):
             continue
         complete = complete and not partial
         held.update(paths)
+    return complete, held
+
+
+def _macos_open_rollout_paths(pids=None):
+    """``_open_rollout_paths`` on macOS. A process of this user that is there and cannot be
+    read may be a Codex holding a rollout, so it leaves the walk incomplete."""
+    from . import procscan
+    read = procscan._macos_processes()
+    if read is None:
+        return None
+    complete, processes = read
+    held = set()
+    for pid, _parent, _age, _tty, name, _args in processes:
+        if name != "codex" or pids is not None and pid not in pids:
+            continue
+        try:
+            held.update(_rollout_fd_paths(pid)[0])
+        except OSError:
+            complete = complete and not procscan.pid_visible(pid)
     return complete, held
 
 
@@ -2000,11 +2032,13 @@ def session_id_of_process(pid, live_codex=None, *, observation=None, fresh=False
     without changing loaded membership, the TUI PID or its listening port.
     """
     try:
+        from . import procscan
         pid = int(pid)
-        cwd = os.readlink("/proc/%d/cwd" % pid)
+        cwd = procscan._read_cwd(pid)[0] if sys.platform == "darwin" else os.readlink("/proc/%d/cwd" % pid)
     except (OSError, ValueError):
         return None
-    from . import procscan
+    if not cwd:
+        return None
     # /proc/<pid>/environ retains the environment supplied at execve. Pass its
     # PWD explicitly as the launch-base candidate; it is independent of current
     # cwd and may differ after Codex applies --cd or otherwise changes directory.
@@ -2049,10 +2083,13 @@ def _process_started_at(sess):
     ``Session.proc_start`` is field 22 from ``/proc/<pid>/stat``: clock ticks
     since boot.  ``btime`` uses the same boot epoch, so the pair is materially
     stronger than the whole-minute ``ps etime`` used by the legacy fallback.
-    Missing/non-Linux evidence stays unknown and never enables attribution.
+    Missing evidence stays unknown and never enables attribution. On macOS the
+    start identity is already whole seconds since the epoch.
     """
     try:
         ticks = int(sess.proc_start)
+        if sys.platform == "darwin":
+            return float(ticks) if ticks > 0 else None
         clock_ticks = int(os.sysconf("SC_CLK_TCK"))
         if ticks < 0 or clock_ticks <= 0:
             return None

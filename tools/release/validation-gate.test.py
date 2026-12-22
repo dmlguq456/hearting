@@ -252,13 +252,14 @@ class ChecksWorkflowContractTest(unittest.TestCase):
                 for step in steps[2:]:
                     self.assertIn("steps.scope.outputs.full_tests == 'true'", step)
 
-    def test_ten_shards_run_in_parallel_within_the_old_time_budget(self):
+    def test_shards_run_in_parallel_within_the_old_time_budget(self):
         shard = job_block(self.checks, "full-suite-shard")
         self.assertIn("      fail-fast: false\n", shard)
-        self.assertIn("        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n", shard)
+        listed = [int(n) for n in re.search(r"(?m)^        shard: \[(.+)\]$", shard).group(1).split(",")]
+        self.assertEqual(listed, list(range(1, len(listed) + 1)))
         self.assertIn("    timeout-minutes: 40\n", shard)
-        for option in ("--shard ${{ matrix.shard }}/10", "--suite-list", "--retries 1", "--xpass-nonfatal",
-                       "--strict-leak-sweep", "--diagnostics-dir", "--seed-baseline"):
+        for option in ("--shard ${{ matrix.shard }}/${{ strategy.job-total }}", "--suite-list", "--retries 1",
+                       "--xpass-nonfatal", "--strict-leak-sweep", "--diagnostics-dir", "--seed-baseline"):
             self.assertIn(option, shard)
         self.assertIn("bash tools/release/install-ci-fixtures.sh ripgrep strace", shard)
 
@@ -266,7 +267,8 @@ class ChecksWorkflowContractTest(unittest.TestCase):
         shard = job_block(self.checks, "full-suite-shard")
         upload = shard.split("- name: Upload shard report", 1)[1]
         self.assertIn("if: always() && steps.scope.outputs.full_tests == 'true'", upload)
-        self.assertIn("name: run-tests-report-shard-${{ matrix.shard }}-of-10-attempt-${{ github.run_attempt }}\n", upload)
+        self.assertIn("name: run-tests-report-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}"
+                      "-attempt-${{ github.run_attempt }}\n", upload)
         self.assertIn("path: ${{ runner.temp }}/shard-out\n", upload)
         self.assertIn("if-no-files-found: ignore", upload)
         self.assertNotIn("overwrite:", upload)

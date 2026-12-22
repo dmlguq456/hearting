@@ -71,7 +71,7 @@ emit_project_root() {
     esac
   done
   # An inherited PYTHONSAFEPATH=1 would hide the script's sibling modules.
-  root=$(PYTHONSAFEPATH= python3 -B "$(dirname -- "$resolver")/artifact_root_selection.py" "$1") || exit $?
+  root=$(PYTHONSAFEPATH= "${HEARTING_PYTHON:-python3}" -B "$(dirname -- "$resolver")/artifact_root_selection.py" "$1") || exit $?
   emit "$root"
 }
 
