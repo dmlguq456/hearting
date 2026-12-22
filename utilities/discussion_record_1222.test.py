@@ -170,6 +170,43 @@ class TheCommand(Case):
         self.discuss("add", "decided", "둘째", "--said", "그래", "--replaces", "둘째")
         self.assertEqual(self.items()["changed"], ["보드가 중심 → 산출물이 중심"])
 
+    def test_2_a_settled_line_leaves_the_persons_words(self):
+        self.discuss("start", "케언의 방향")
+        self.discuss("add", "dissent", "보드를 둘지", "--said", "보드는 필요해.", "--proposed", "보드 없이 목록만")
+        self.discuss("add", "open", "level 값")
+        self.discuss("add", "decided", "보드는 목록으로", "--said", "그러자.", "--replaces", "보드를")
+        self.discuss("add", "decided", "level은 뒤에", "--said", "응", "--replaces", "level 값")
+        self.assertIn('1. **보드는 목록으로** "그러자."\n    - **보드를 둘지** "보드는 필요해." 제안: 보드 없이 목록만\n2. **level은 뒤에** "응"\n',
+                      self.text(), "a line that held no more than itself leaves nothing under the new one")
+        # A decision that changes: its words go under what changed; a later change carries them on, once each.
+        self.discuss("add", "decided", "보드도 둔다", "--said", "역시 보드가 있어야겠어.", "--replaces", "보드는 목록으로")
+        self.assertIn('- **보드는 목록으로 → 보드도 둔다** "역시 보드가 있어야겠어."\n    - **보드는 목록으로** "그러자."\n'
+                      '      - **보드를 둘지** "보드는 필요해." 제안: 보드 없이 목록만\n', self.text())
+        for said in ("보드는 필요해.", "그러자."):
+            self.assertEqual(self.text().count('"%s"' % said), 1)
+        self.assertEqual((self.items()["decided"], self.items()["dissent"], self.items()["open"]), (["level은 뒤에", "보드도 둔다"], [], []))
+        self.assertEqual(self.items()["changed"], ["보드는 목록으로 → 보드도 둔다"])
+
+    def test_3_a_full_record_takes_no_more_and_can_still_be_ended(self):
+        from fleet import discussion_record
+        self.discuss("start", "긴 논의")
+        path = self.record()
+        path.write_text(self.text() + "\n## 그림\n\n" + "가" * ((discussion_record.LIMIT - discussion_record.ROOM) // 3) + "\n", encoding="utf-8")
+        before = self.text()
+        full = self.discuss("add", "open", "하나 더", code=1)
+        self.assertEqual((full[0], self.text()), ("기록이 가득 차서 아무것도 적지 않았습니다: %s" % path, before))
+        self.assertIn("hearting run discuss end", full[1])
+        self.discuss("end", "--roadmap", "로컬 전환")
+        self.assertEqual(self.items()["roadmap"], ["로컬 전환"])
+
+    def test_3_a_long_blank_in_a_heading_is_read_at_once(self):
+        from fleet import discussion_record
+        self.discuss("start", "빈칸")
+        began = time.monotonic()
+        discussion_record.parse(self.text() + "\n## 열린 것%sx\n" % (" " * 2000))
+        self.assertLess(time.monotonic() - began, 1)
+        self.assertEqual([part["kind"] for part in discussion_record.parse(self.text() + "\n## 열린 것 ##\n\n- a\n")["parts"]], ["open"])
+
     def test_3_a_file_edited_by_hand_keeps_its_other_words(self):
         self.talk()
         path = self.record()
@@ -191,7 +228,8 @@ class TheCommand(Case):
         self.assertIn('헷갈리나?"\n  이어진 줄\n- **둘째 줄**\n\n사람이 적은 문단.\n', self.text())
         self.discuss("add", "decided", "level은 뒤에", "--said", "응", "--replaces", "level")
         self.assertIn("## 열린 것\n\n- **둘째 줄**\n\n사람이 적은 문단.\n", self.text())
-        self.assertNotIn("이어진 줄", self.text(), "what belongs to the line goes with it")
+        self.assertIn('. **level은 뒤에** "응"\n    - **level 체계** "level 시스템이 오히려 좀 헷갈리나?"\n      이어진 줄\n', self.text(),
+                      "what belongs to the line goes with it, under what took its place")
         self.discuss("add", "decided", "둘째도 뒤에", "--said", "응", "--replaces", "둘째 줄")
         self.assertIn("## 열린 것\n\n사람이 적은 문단.\n", self.text())
         self.assertEqual((self.items()["open"], self.items()["decided"]), ([], ["하팅이 케언을 조작", "level은 뒤에", "둘째도 뒤에"]))

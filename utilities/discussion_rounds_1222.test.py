@@ -402,7 +402,7 @@ class Rounds(Topic):
     def test_7_a_record_past_its_size_is_not_broken(self):
         self.first()
         before = self.text()
-        self.discuss("say", "가" * (R.LIMIT // 3), code=1)
+        self.assertIn("가득 차서", self.discuss("say", "가" * (R.LIMIT // 3), code=1)[0])
         self.assertEqual(self.text(), before)
 
     def test_7_the_english_words_and_either_language_read_back(self):

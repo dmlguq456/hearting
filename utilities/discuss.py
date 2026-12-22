@@ -217,6 +217,10 @@ def _put_in(harness, sid, path, words, last=True):
         print(t("discuss.said_unsent", why=why))
     try:
         number, _new = R.add_word(path, words, time.time())
+    except R.Full:
+        print(t("discuss.full", path=path))
+        print(t("discuss.next.full"))
+        return 1
     except (OSError, ValueError) as exc:
         return _unread(path, exc)
     print(t("discuss.said_waiting", n=number))
@@ -341,6 +345,10 @@ def change(harness, sid, args):
         for words in exc.found:
             print("  " + words)
         print(t("discuss.next.exact"))
+        return 1
+    except R.Full:
+        print(t("discuss.full", path=path))
+        print(t("discuss.next.full"))
         return 1
     except (OSError, ValueError) as exc:
         return _unread(path, exc)

@@ -32,6 +32,7 @@ import os
 import re
 import stat
 import tempfile
+import textwrap
 import time
 import unicodedata
 from datetime import datetime
@@ -44,6 +45,7 @@ NAME = "DISCUSSION.md"
 KINDS = (("decided", True), ("dissent", False), ("open", False), ("changed", False), ("basis", False), ("roadmap", True))
 NUMBERED = {kind for kind, numbered in KINDS if numbered}
 LIMIT = 128 * 1024            # bytes of a record that is read
+ROOM = 8 * 1024               # of them, what a new line leaves free, so a full record can still be ended with its roadmap
 ENDED_SECONDS = 3600          # an ended discussion's box stays as long as a passed route result does
 _SESSION = re.compile(r"(claude|codex|opencode)/([A-Za-z0-9][A-Za-z0-9._:-]{0,199})\Z")
 _ITEM = re.compile(r"(?:[-*+]|\d{1,3}[.)])\s+(.*)\Z", re.S)
@@ -52,6 +54,10 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udf
 
 class Broken(ValueError):
     """The record cannot be read as one; the message says why in one word."""
+
+
+class Full(ValueError):
+    """The change would leave a record too large to be read back; nothing is written."""
 
 
 # -- where it is --------------------------------------------------------------------------------------------------
@@ -209,9 +215,9 @@ def parse(text):
         # (a fence inside the person's quoted words, indented under their line, is theirs: it hides no part of the record)
         quoted = bool(parts) and parts[-1]["round"] is not None and line[:1] in " \t"
         fence ^= not quoted and line.lstrip().startswith(("```", "~~~"))
-        heading = None if fence else re.match(r"##\s+(.*?)\s*#*\s*\Z", line)
-        if heading:
-            parts.append({"heading": line, "kind": kind_of(heading.group(1)), "round": _round_of(heading.group(1)), "body": []})
+        if not fence and re.match(r"##\s+\S", line):
+            words = line[2:].strip().rstrip("#")
+            parts.append({"heading": line, "kind": kind_of(words), "round": _round_of(words), "body": []})
         else:
             (parts[-1]["body"] if parts else head).append(line)
     title = next((line[1:].strip() for line in head if re.match(r"#\s", line)), "")
@@ -319,18 +325,18 @@ def start(root, harness, sid, title, said=()):
 
 
 @contextlib.contextmanager
-def _editing(path, wait=None):
-    """The record at ``path``, written back as it was changed (nothing is written where the change raised, changed nothing or would
-    make the record longer than is read)."""
+def _editing(path, room=0, wait=None):
+    """The record at ``path``, written back as it was changed (nothing is written where the change raised or changed nothing, or where it
+    would leave less than ``room`` of :data:`LIMIT`: :class:`Full`)."""
     with _writing(wait):
         before = _read(path, LIMIT)
         record = parse(before)
         yield record
-        after = _compose(record)
-        if len(after.encode("utf-8")) > LIMIT:
-            raise Broken("too-large")
-        if after != before:
-            _write(path, after, stat.S_IMODE(os.stat(path).st_mode))
+        text = _compose(record)
+        if len(text.encode("utf-8")) > LIMIT - room:
+            raise Full("full")
+        if text != before:
+            _write(path, text, stat.S_IMODE(os.stat(path).st_mode))
 
 
 def resume(path, harness, sid):
@@ -370,8 +376,18 @@ def _insert(record, at, part):
     record["parts"].insert(at, part)
 
 
-def _append(record, kind, entry):
-    """``entry`` after the last item of the part ``kind``, which is made in its own place where it does not stand yet."""
+def _kept(block):
+    """An item that is taken out, as the lines that stand under what took its place: whole, for the person's words on it, what was
+    proposed and what somebody wrote beneath it. Nothing where it said no more than its line."""
+    first, more = _ITEM.match(block[0].rstrip("\r\n")).group(1), textwrap.dedent("".join(block[1:])).rstrip().splitlines()
+    if not more and one_line(first, 4000).replace("**", "").rstrip(".。").strip() == _headline(block[0]):
+        return []
+    return ["    - %s\n" % first.strip(), *("      %s\n" % line if line.strip() else "\n" for line in more)]
+
+
+def _append(record, kind, entry, under=()):
+    """``entry`` (with the lines ``under`` it) after the last item of the part ``kind``, which is made in its own place where it does
+    not stand yet."""
     part = next((part for part in record["parts"] if part["kind"] == kind), None)
     if part is None:
         order = [key for key, _numbered in KINDS]
@@ -379,7 +395,7 @@ def _append(record, kind, entry):
                    if other["kind"] and order.index(other["kind"]) > order.index(kind)), len(record["parts"]))
         part = {"heading": "## %s\n" % ui_text("discuss.part." + kind), "kind": kind, "round": None, "body": []}
         _insert(record, at, part)
-    blocks, new = _split(part["body"])[1], [entry]
+    blocks, new = _split(part["body"])[1], [entry, *under]
     last = max((at for at, block in enumerate(blocks) if _is_item(block)), default=-1)
     while last >= 0 and len(blocks[last]) > 1 and not blocks[last][-1].strip():
         new.append(blocks[last].pop())
@@ -397,10 +413,10 @@ class NoMatch(ValueError):
 def add(path, kind, line, *, said=(), proposed="", replaces=""):
     """One line under ``kind``. ``replaces`` (the first words of a line that stands) takes that line out: what was open or disputed
     is settled so, and a decision that another decision replaces is written under what changed too, with the words that changed
-    it. Answers the line taken out."""
+    it. The person's words on the line taken out stay, under what took its place (:func:`_kept`). Answers the line taken out."""
     first = lambda text: one_line(text).rstrip(".。").casefold()  # noqa: E731
-    replaced = ""
-    with _editing(path) as record:
+    replaced, kept = "", []
+    with _editing(path, ROOM) as record:
         if first(replaces or ""):
             found = [(part, at, words) for part in record["parts"] if part["kind"]
                      for at, words in _headlines(part) if first(words).startswith(first(replaces))]
@@ -409,10 +425,13 @@ def add(path, kind, line, *, said=(), proposed="", replaces=""):
             if len(found) != 1:
                 raise NoMatch([words for _part, _at, words in found])
             part, gone, replaced = found[0]
-            _put(record, part, [block for at, block in enumerate(_split(part["body"])[1]) if at != gone])
+            blocks = _split(part["body"])[1]
+            kept = _kept(blocks.pop(gone))
+            _put(record, part, blocks)
             if part["kind"] == "decided" and kind == "decided" and first(replaced) != first(line):
-                _append(record, "changed", _entry("changed", 0, "%s → %s" % (replaced, one_line(line).rstrip(".。")), said))
-        _append(record, kind, _entry(kind, 0, line, said, proposed))
+                _append(record, "changed", _entry("changed", 0, "%s → %s" % (replaced, one_line(line).rstrip(".。")), said), kept)
+                kept = []
+        _append(record, kind, _entry(kind, 0, line, said, proposed), kept)
     return replaced
 
 
@@ -548,7 +567,7 @@ def _waiting(record):
 def add_word(path, text, at):
     """The person's words, kept for the round opened next: ``(its number, whether they were written)``. The same words said again
     with nothing between are the same saying (a command run twice)."""
-    with _editing(path) as record:
+    with _editing(path, ROOM) as record:
         part = _waiting(record)
         said = _words_of(part)
         new = not said or said[-1]["text"] != text
@@ -563,7 +582,7 @@ def write_round(path, facts, wait=None):
 
     ``carried`` are the keys of the waiting words its opening took along, ``said`` the words put into it while it ran, and ``missed``
     (once it ended) the keys of those the other session never received: they wait for the next round, unless one holds them already."""
-    with _editing(path, wait) as record:
+    with _editing(path, wait=wait) as record:
         rounds = [part for part in record["parts"] if part["round"]]
         mine = next((part for part in rounds if part["round"]["request"] == facts["request"]), None)
         if mine is None:
@@ -630,7 +649,7 @@ def opening(found, question=""):
     counts = {"rounds": len(rounds), "said": 0}
     dissent = [rounds[-1]["dissent"]] if rounds and rounds[-1]["dissent"] else []
     for kind in ("decided", "dissent", "open"):
-        items = [re.sub(r"\*\*", "", one_line(_ITEM.match("".join(block).strip()).group(1), 900)) for part in record["parts"]
+        items = [re.sub(r"\*\*", "", one_line(_ITEM.match("".join(block).strip()).group(1), 8000)) for part in record["parts"]
                  if part["kind"] == kind for block in _split(part["body"])[1] if _is_item(block)]
         items = [*(dissent if kind == "dissent" else ()), *items]
         counts[kind] = len(items)
