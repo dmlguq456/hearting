@@ -447,7 +447,11 @@ def _transient_retry_scan(metadata, attempt_id):
 def verification_process_digest(pid):
     """Hash the exact live argv without trusting the lease's copied command."""
     try:
-        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
+        if sys.platform == "darwin":
+            from process_row import argv
+            raw = b"\0".join(argv(pid) or ())
+        else:
+            raw = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
     except OSError:
         return ""
     if not raw:

@@ -1162,25 +1162,27 @@ def unconfirmed(record):
 
 # --- reads -----------------------------------------------------------------
 
-def session_requests(harness, sid, *, read_context=None):
+def session_requests(harness, sid, *, read_context=None, only=None):
     """``{"out": [...], "in": [...]}`` for a session, including its confirmed
     predecessors' requests, read from the records (the index only narrows which).
 
     Every request of the session is in it, however many there are; an interrupted
     confirmation is finished here first (:func:`settle`). A request whose first
     revision has no seal stays listed (state `preparing`, not confirmed).
-    The panel can share its lineage observation for the display filters here."""
+    The panel can share its lineage observation for the display filters here.
+    ``only``: a set of request ids; no other record is read (and it is this
+    session's all the same, or left out)."""
     with _request_lineage(read_context) as context:
-        return _session_requests(harness, sid, context)
+        return _session_requests(harness, sid, context, only)
 
 
-def _session_requests(harness, sid, read_context):
+def _session_requests(harness, sid, read_context, only=None):
     predecessors = _find_predecessors(harness, sid, read_context)
     keys = {f"{h}:{s}" for h, s in [(harness, sid), *predecessors]}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):
-        if requester_key not in keys and recipient_key not in keys:
+        if requester_key not in keys and recipient_key not in keys or only is not None and request_id not in only:
             continue
         record = load(request_id)
         if record is not None and _needs_settlement(record, time.time()):
