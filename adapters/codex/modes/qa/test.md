@@ -105,6 +105,8 @@ directory. Never remove or relocate an existing reviewer's profile.
 For a user-facing surface, **verification = runtime observation**: launch the real
 application and exercise the changed path. Tests, type checks, and import-and-call do
 not substitute — they only prove "CI can run", not the changed behavior.
+An observation the assignment places outside this route or gives to someone else is not
+a required check: list it as handed over and unverified, and judge the verdict on the rest.
 
 ### Level 5c: Report-figure semantics
 
