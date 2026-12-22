@@ -121,7 +121,8 @@ from mem_base import (  # noqa: F401
     CAPSULE_LIST_FIELDS, DELIVERY_STATES, DOCTOR_DURABLE_SOFT_CEILING,
     DOCTOR_WORKING_BLOAT_CEILING, enc_cwd, EXCHANGE_MAX_RUNS, EXCHANGE_NOTICE_REPEAT_SECONDS,
     EXCHANGE_READ_INTERVAL_SECONDS, EXCHANGE_RECEIVE_RETRY_SECONDS, EXCHANGE_RUN_LOCK,
-    EXCHANGE_SCHEDULE_LOCK, EXCHANGE_SPAWN_GRACE_SECONDS, EXCHANGE_STALE_DAYS,
+    EXCHANGE_SCHEDULE_LOCK, EXCHANGE_SCOPE_START_SECONDS, EXCHANGE_SPAWN_GRACE_SECONDS,
+    EXCHANGE_STALE_DAYS,
     EXCHANGE_STATE_FILE,
     EXCHANGE_WINDOW_SECONDS, find_by_source, FM_ORDER, INJECT_DEFAULT_CLEANUP_LINES,
     INJECT_DEFAULT_MAX_BULLETS, INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_MAX_DURABLE,
@@ -7706,10 +7707,11 @@ def log(limit=20, action=None, tier=None, actor=None, json_output=False):
 def recovery_records():
     """Print the reserved Herdr recovery records as JSON (``mem recovery-records``).
 
-    The one reader of this type: routine recall never shows it. Read only; the
-    caller (tools/install/herdr_recovery.py) validates each body against its own
+    The one reader of this type: routine recall never shows it. No record is changed;
+    the caller (tools/install/herdr_recovery.py) validates each body against its own
     allowlisted schema. ``last_sync_applied_at`` is this store's newest folded
-    operation, so a record that just arrived is not read as freshly captured."""
+    operation, so a record that just arrived is not read as freshly captured.
+    A record of this store still waiting for the remote asks for the read trigger."""
     rows, applied, exchange, remote = [], None, {}, None
     if DB.exists():
         con = get_con()
@@ -7734,6 +7736,8 @@ def recovery_records():
                      "exchange": exchange.get(r[0])} for r in rows],
         "remote_enabled": remote,
         "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
+    if any((state or {}).get("outbox_state") not in (None, "confirmed") for state in exchange.values()):
+        _exchange_read_trigger()
 
 
 def _recovery_exchange_state(con, record_id):
@@ -9544,6 +9548,26 @@ def _exchange_note_receive():
         pass
 
 
+def _exchange_spawn_in_scope(command, env):
+    """Start the worker in a systemd scope of its own; False without a user manager.
+
+    When a oneshot unit's main process ends, systemd stops everything left in the
+    unit's control group, and a new session does not leave that group. The shell
+    returns once the worker runs in the scope, so the unit may end right after.
+    """
+    try:
+        return subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+             "--description=Hearting memory exchange", "--",
+             "sh", "-c", '"$@" &', "sh", *command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            cwd=str(STORE), env=env, timeout=EXCHANGE_SCOPE_START_SECONDS,
+        ).returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def _exchange_spawn(window):
     """Start the detached worker; never wait for it, never raise."""
     if _exchange_mode() == "inline":
@@ -9552,9 +9576,13 @@ def _exchange_spawn(window):
     try:
         env = dict(os.environ)
         env["MEM_EXCHANGE_WORKER"] = "1"
+        command = [sys.executable, str(Path(__file__).resolve()),
+                   "_exchange-worker", "--window", repr(float(window))]
+        # Only a caller that a scheduler may run asks for this (herdr_recovery).
+        if env.get("MEM_EXCHANGE_SCOPE") == "1" and _exchange_spawn_in_scope(command, env):
+            return
         end_with_test(subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()),
-             "_exchange-worker", "--window", repr(float(window))],
+            command,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, close_fds=True,
             start_new_session=True, cwd=str(STORE), env=env,
@@ -9596,7 +9624,8 @@ def _schedule_exchange(kind):
             if not _exchange_read_due(state, now):
                 return
             state["last_receive_attempt"] = now
-        if caller_project is not None:
+        # Only a GitHub address can have been renamed (_follow_repository_rename).
+        if caller_project is not None and caller_project.startswith("git:github.com/"):
             generation = int(_exchange_num(state, "repair_gen")) + 1
             state["repair_gen"] = generation
             intents[caller_project] = generation
@@ -12039,10 +12068,12 @@ def _cli_main():
     # A failed background exchange is reported once, by the next command a
     # person or agent runs. Hook-driven reads (candidates, inject, recall-gate)
     # and the runtime's worker-start read (bootstrap-context) stay silent:
-    # nobody sees their stderr, so they must not use the notice up.
+    # nobody sees their stderr, so they must not use the notice up. The same
+    # holds for every command the recovery tool runs (MEM_EXCHANGE_SCOPE).
     no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
-    if not no_touch_read and args.cmd not in (
-            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates"):
+    if not no_touch_read and os.environ.get("MEM_EXCHANGE_SCOPE") != "1" and args.cmd not in (
+            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates",
+            "recovery-records"):
         _exchange_consume_notice()
     probe_deadline = None
     if args.cmd == "candidates":
