@@ -3285,10 +3285,13 @@ class ObligationStore:
                       "observation": None, "result": None, "delivery": "pending",
                       "cleanup": "pending"}
             self._write_record(path, record)
-            return record
         finally:
             os.close(fd)
             self._invalidate_list_record(duty_id)
+        # The runner rests between passes; new work is what ends that rest.
+        from shared_readiness import wake_runner
+        wake_runner(self.root)
+        return record
 
     def retain_native_receiving_turn(self, duty_id: str, binding: dict, *,
                                      request_context: str | None = None,
