@@ -646,7 +646,7 @@ unimplemented follow-up work.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. Claude PTY and first-input delivery reserve a pending claim, repeat the native pane and draft checks, then mark it unverified immediately before `herdr prompt`. Hook context follows the same boundary immediately before output flush. A write already marked unverified is not sent again.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). Claude PTY and first-input delivery reserve a pending claim, repeat the native pane and draft checks, then mark it unverified immediately before `herdr prompt`. Hook context follows the same boundary immediately before output flush. A write already marked unverified is not sent again.
 
 ## Resume and model fallback
 

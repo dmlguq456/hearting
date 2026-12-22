@@ -784,7 +784,7 @@ approval defaults. Cross-launch propagation is not implemented by this slice.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
 
 ## Resume and model fallback
 

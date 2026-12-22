@@ -5450,7 +5450,7 @@ class ReplacementLaunchSafetyTest(unittest.TestCase):
                         if change == 'foreign':
                             t.handover(successor='foreign', harness=harness)
                         elif change == 'unreadable':
-                            stack.enter_context(mock.patch.object(H, '_all_snapshots', side_effect=OSError('lineage unavailable')))
+                            stack.enter_context(mock.patch.object(H, '_unread_snapshots', side_effect=OSError('lineage unavailable')))
                         with self.assertRaises(D.DispatchContractError):
                             R.admission(t.jobs, t.jobs.read_text().splitlines(), candidate)
                         # The same shared validator also refuses the exact owned row.

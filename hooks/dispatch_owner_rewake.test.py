@@ -5573,6 +5573,7 @@ print(json.dumps({'code': code, 'stdout': out.getvalue(), 'stderr': err.getvalue
         seat = self.tidy.resolve_seat("claude", str(self.root), os.environ)
         path = self.handover._snapshot_path(seat.key)
         path.write_text('{unreadable')
+        self._followed(seat)
         with mock.patch.object(rewake.pending_delivery, "claim_ready_batch") as take, \
              mock.patch.object(rewake, "_gate_notices") as gates, \
              mock.patch.object(rewake, "emit_receipt") as emit:
@@ -5591,12 +5592,18 @@ print(json.dumps({'code': code, 'stdout': out.getvalue(), 'stderr': err.getvalue
     def test_real_carrier_waits_through_unreadable_lineage_then_hands_away(self):
         self._unreadable_wait_case("session-C")
 
+    def _followed(self, seat):
+        """Another session started at B's seat: with its handover file unreadable, B may have handed on."""
+        with self.tidy.seat_lock(seat.key):
+            self.tidy.record_event(seat, "claude", "session-next", "start", cwd=str(self.root))
+
     def _unreadable_wait_case(self, successor):
         self._adopt_b()
         self._create_gate()
         seat = self.tidy.resolve_seat("claude", str(self.root), os.environ)
         path = self.handover._snapshot_path(seat.key)
         original = path.read_bytes()
+        self._followed(seat)
         for successor in (successor,):
             with self.subTest(successor=successor):
                 claim = rewake.claim_arm(self.jobs, "att-gate-owner", "session-B", fresh=True)
