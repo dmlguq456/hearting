@@ -1490,24 +1490,9 @@ def _native_queue_delivery_once(
         unit_ids = [record["delivery_id"] for record in unit_records]
         unit_acked_by = f"codex-native-queue:{unit_client_id}"
         body = bodies[0]
-        turn_thread = target
         send_observed = False
-        consumed = moved = None
-        if target != args.thread_id:
-            consumed, body = consumed_by(args.thread_id, bodies)
-            if consumed is None:
-                # Accepted there but not read yet: it leaves that queue before it enters the new one.
-                moved = codex_queue_delivery.take_back(
-                    path, args.thread_id, unit_client_id, timeout=5.0, **transport)
-        if consumed is not None:
-            # The item already reached the earlier holder's thread before the handover.
-            result = {"status": "consumed", "turn_id": consumed.get("id"),
-                      "turn_status": consumed.get("status")}
-            turn_thread = args.thread_id
-        elif moved is False:
-            # That thread took it at this very moment; the next pass finds it read there.
-            result, body = {"status": "queued"}, bodies[0]
-        elif allow_enqueue or moved:
+        # What an earlier holder's thread read, or still had unread, `keep_claim` settled or took back.
+        if allow_enqueue:
             result, body = send_unit(unit_records, bodies)
             send_observed = (result.get("status") == "queued"
                              and not result.get("already_pending"))
@@ -1530,15 +1515,13 @@ def _native_queue_delivery_once(
             turn_id = result.get("turn_id")
             turn_status = result.get("turn_status")
             retained = bool(isinstance(turn_id, str) and turn_id and isinstance(turn_status, str))
-            # The follow-through of a receiving turn is kept for the current recipient only; what an
-            # earlier holder read before it handed the work on is settled as read.
-            if retained and turn_thread == target:
+            if retained:
                 from peer_obligations import retain_registered_completion
-                receiving_turn = {"thread_id": turn_thread, "turn_id": turn_id,
+                receiving_turn = {"thread_id": target, "turn_id": turn_id,
                                   "status": turn_status}
                 for record in unit_records:
                     if not retain_registered_completion(
-                            args.jobs, record["attempt_ids"][0], turn_thread, "codex-native-queue",
+                            args.jobs, record["attempt_ids"][0], target, "codex-native-queue",
                             delivery_record={**record, "_storage_key": args.thread_id},
                             receiving_turn=receiving_turn):
                         retained = False
@@ -1552,7 +1535,7 @@ def _native_queue_delivery_once(
                         "submitted": True, "thread_id": args.thread_id,
                         "client_user_message_id": unit_client_id}
             evidence = codex_consumed_evidence(
-                session_id=turn_thread, client_message_id=unit_client_id,
+                session_id=target, client_message_id=unit_client_id,
                 confirmed_client_message_id=unit_client_id, expected_message=body)
             outcomes = []
             for delivery_id in unit_ids:
@@ -1561,7 +1544,7 @@ def _native_queue_delivery_once(
                     outcomes.append({"received": False, "settled": False})
                     continue
                 outcomes.append(settle_native_receipt(
-                    root, args.thread_id, "codex", turn_thread, exact, evidence,
+                    root, args.thread_id, "codex", target, exact, evidence,
                     acked_by=unit_acked_by))
             if all(outcome["received"] for outcome in outcomes):
                 return {"schema_version": 1, "status": "accepted",
@@ -1730,7 +1713,7 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
     from peer_read_context import PeerReadContext
     deadline = time.monotonic() + max(0.0, args.timeout)
     result = {"schema_version": 1, "status": "retryable", "reason": "native-queue-timeout"}
-    submitted = False
+    submitted = None  # the thread whose queue accepted it
     base_delay = min(max(args.delivery_retry_interval, 0.05), 15.0)
     delay = base_delay
     last_observation = None
@@ -1758,13 +1741,13 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
             _ensure_native_records(args, rows, record_memos, base_delay)
             session = codex_queue_delivery.DeliverySession(path, timeout=5.0)
             result = _native_queue_delivery_once(
-                args, receipt, attempts, allow_enqueue=not submitted,
+                args, receipt, attempts, allow_enqueue=submitted != target,
                 session=session, delivery_target=target, initial_rows=rows,
             )
             # Positive queue acceptance is not ambiguous. Keep observing until
             # consumed, but do not repeatedly enqueue during a history outage.
             # A crashed courier may retry with the same id (at-least-once).
-            submitted = submitted or result.get("submitted", False)
+            submitted = target if result.get("submitted") else submitted
             if result.get("status") == "accepted":
                 return result
         except (codex_queue_delivery.QueueDeliveryError, pending_delivery.PendingDeliveryError,

@@ -1889,7 +1889,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
         self.assertEqual([call.kwargs["delivery_target"] for call in deliver.call_args_list],
                          [SESSION, "successor-thread"])
         self.assertEqual([call.kwargs["allow_enqueue"] for call in deliver.call_args_list],
-                         [True, False])
+                         [True, True], "accepted by the old thread's queue only: the new one is given it once")
 
     def test_unchanged_delivery_uses_bounded_exponential_idle_observations(self):
         module = load_completion_module()
@@ -2409,11 +2409,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
         self.assertEqual(rpc.call_args_list[0].args[2], {"threadId": "successor-thread"})
         self.assertEqual(send.call_args.kwargs["thread_id"], "successor-thread")
         self.assertEqual(send.call_args.kwargs["client_message_id"], client_id)       # the same stable id
-        consumed.assert_called_once()
-        self.assertEqual(consumed.call_args.args[:3],
-                         (Path("/tmp/app-server.sock"), SESSION, client_id))
-        self.assertEqual(consumed.call_args.kwargs["timeout"], 5.0)
-        self.assertIsNotNone(consumed.call_args.kwargs["session"])
+        consumed.assert_not_called()    # what the old thread read is `keep_claim`'s to find (HandedOnQueueTest)
         self.assertEqual({call.args[1] for call in read.call_args_list}, {SESSION})
         self.assertEqual(claim.call_args.args[1], SESSION)
         self.assertEqual(ack_received.call_args.args[1], SESSION)
@@ -3464,11 +3460,11 @@ class HandedOnQueueTest(unittest.TestCase):
             "%s=%s" % item for item in self.meta.items()) + "\n")
         self.queue, self.history, self.refuse = {self.OLD: [], self.NEW: []}, {self.OLD: {}, self.NEW: {}}, set()
         queue = self.module.codex_queue_delivery
-        for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed)):
+        for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed),
+                            ("received_texts", lambda _path, thread, delivery: [
+                                text for text in self.history[thread].values() if delivery in text])):
             patch = mock.patch.object(queue, name, value)
             patch.start(), self.addCleanup(patch.stop)
-        keep = mock.patch("dispatch_notice_state.keep_claim", return_value=True)
-        keep.start(), self.addCleanup(keep.stop)
 
     def rpc(self, _path, method, params, **_kwargs):
         thread = params["threadId"]

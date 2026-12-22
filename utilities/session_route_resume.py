@@ -105,6 +105,8 @@ def open_routes(harness, sid, *, jobs=None):
     The dispatch registry then keeps only a route with no outcome yet that this
     session launched and whose latest owner (or, without one, any attempt) is
     `open`/`running`. A composed-only route has no attempt and is left alone.
+    A route handed to this session counts too: it holds the route, though nothing of
+    its own ledger names one it has not started itself.
     """
     _tools()
     from fleet import route_chain
@@ -117,8 +119,17 @@ def open_routes(harness, sid, *, jobs=None):
     view = registry_view(registry)
     session = types.SimpleNamespace(harness=harness, session_id=sid, session_aliases=[])
     seen, found = set(), []
-    for line in route_chain.session_lines(session, full_history=True):
-        path = line.get("route_file")
+    paths = [line.get("route_file") for line in route_chain.session_lines(session, full_history=True)]
+    try:
+        from dispatch_seat_handover import handed_route_holders
+        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders().items()
+                        if (held["harness"], held["session_id"]) == (harness, sid))
+    except (OSError, ValueError, TypeError):
+        handed = []  # an unreadable hand-off starts nothing; the next opening looks again
+    for _ts, rid in handed:
+        metas = [record.completion_metadata() for record in view.route_alias_candidates(rid)]
+        paths += [meta.get("owner_route_file") or meta.get("route_file") for meta in metas]
+    for path in paths:
         if not isinstance(path, str) or path in seen:
             continue
         seen.add(path)

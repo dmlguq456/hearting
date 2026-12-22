@@ -3326,6 +3326,19 @@ def holder_environment(meta, jobs, environ=None) -> dict:
     return child_env(holder.harness, holder.session_id, env)
 
 
+def job_sessions(meta: dict, jobs) -> set:
+    """Every ``(harness, session)`` this job's results may have reached: the registered parent, each session a row
+    moved it from or to, and what a ``/clear`` made of them."""
+    graph, key = _pass_lineage_graph(), (_jobs_key(jobs), *route_identity(meta))
+    held = {(_registered_parent_harness(meta), str(meta.get("parent_sid") or ""))}
+    for row in (row for rows in graph.ledger_rows.values() for row in rows):
+        if key in map(_lineage_identity_key, row.get("bindings") or ()):
+            held |= {(row.get("harness"), row.get("sid")), _st()._handover_origin(row) or ("", "")}
+    while grown := {(h, target) for h, origin, target in graph.edges if (h, origin) in held} - held:
+        held |= grown
+    return held
+
+
 def route_document(meta: dict):
     """The route file a row names, only when it is that exact route (id and real hash), else None."""
     from route_identity import route_hash
@@ -3439,9 +3452,11 @@ def record_route_assignment(sender_harness: str, sender_sid: str, receiver_harne
             _append_transition_row(seat, row)
     _bump_dispatch_edge_generation(jobs)
     from peer_obligations import retain_registered_completion
-    for binding in bindings:  # the runner wakes the receiver, whatever the launching session's carrier left it
-        with contextlib.suppress(OSError, ValueError, RuntimeError):
-            retain_registered_completion(jobs, binding["attempt"], receiver_sid)
+    from peer_steward_native import settle_received
+    for binding in bindings:  # what the sender was given stays its own; the runner wakes the receiver with the rest
+        for act in (settle_received, lambda jobs, attempt: retain_registered_completion(jobs, attempt, receiver_sid)):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                act(jobs, binding["attempt"])
     return row
 
 

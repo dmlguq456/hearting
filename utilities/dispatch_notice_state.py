@@ -693,13 +693,20 @@ def project_parent_close(root, record, *, jobs=None) -> None:
 
 
 def keep_claim(root, recipient, delivery_id, record, claim_owner, *, jobs=None, notice_context=None) -> bool:
-    """Retire only proven obsolete notices; unknown evidence stays recoverable."""
+    """Retire only proven obsolete notices; unknown evidence stays recoverable.
+
+    Every carrier asks this between its claim and its send, so a completion someone was already given is looked
+    up here, once for all of them, in the records of the sessions that held it."""
     import dispatch_pending_delivery as pending
     from dispatch_completion_join import CompletionDeferred
     jobs = Path((record.get("receipt") or {}).get("job_registry") or jobs or Path(root) / "jobs.log")
     try:
         if notice_is_current(record, jobs=jobs,
                 **({"notice_context": notice_context} if notice_context is not None else {})):
+            if int(record.get("attempts") or 0) > 1:
+                from peer_steward_native import received_by_a_holder
+                if received_by_a_holder(root, recipient, record, jobs):
+                    raise CompletionDeferred("native-receipt")
             project_parent_close(root, record, jobs=jobs)
             return True
         pending.reject_claimed(root, recipient, delivery_id, claim_owner=claim_owner,
