@@ -2292,7 +2292,10 @@ def run(args) -> dict:
                              enable_native_resume=args.enable_native_resume, source_fenced=args.source_fenced,
                              backup_root=args.backup_root, env=env, fetch=bool(args.record) and args.fetch)
         if cmd == "snapshot" or cmd == "check" and args.latest:
-            result["layout_only_agents"] = _layout_only_agents(args, env)
+            try:
+                result["layout_only_agents"] = _layout_only_agents(args, env)
+            except Exception:  # only a notice: a finished save or check keeps its own outcome
+                result["layout_only_agents"] = None
     except RecoveryError as exc:
         result = {"status": exc.code, "exit": exc.exit_code, "detail": exc.detail}
     result["operation"] = operation
@@ -2326,7 +2329,8 @@ def render_lines(cmd: str, r: dict) -> list[str]:
         lines.append(f"  workspaces {s['workspaces']} tabs {s['tabs']} panes {s['panes']}; agent panes {s['agent_panes']}: "
                      f"resume-eligible {s['resume_eligible']}, mapping-only {s['mapping_only']}, invalid {s['mapping_invalid']}")
     if r.get("layout_only_agents"):
-        lines.append(f"  {_layout_only_line(r['layout_only_agents'])}")
+        with contextlib.suppress(Exception):       # a missing message catalog never turns a finished save into an error
+            lines.append(f"  {_layout_only_line(r['layout_only_agents'])}")
     if r.get("layout") and not r.get("summary"):
         s = r["layout"]
         lines.append(f"  workspaces {s['workspaces']} tabs {s['tabs']} panes {s['panes']}; agent panes {s['agent_panes']}")
@@ -2372,12 +2376,15 @@ def render_lines(cmd: str, r: dict) -> list[str]:
 
 
 def _layout_only_line(found: dict) -> str:
-    panes = found["panes"]
-    more = f" 외 {len(panes) - 6}개" if len(panes) > 6 else ""
-    why = ("번호는 그 대화를 시작하거나 다시 열 때(clear·compact 포함) 등록됩니다" if found["registration_supported"] else
-           "이 판에서는 번호를 등록할 수 없습니다(Herdr 0.7.0부터 됩니다)")
-    return (f"창 배치만 저장됨: 떠 있는 에이전트 창 {found['agent_panes']}개 중 {len(panes)}개({', '.join(panes[:6])}{more})는 "
-            f"대화를 이을 번호가 Herdr {found['herdr_version']}에 없습니다. {why}")
+    catalog = str(Path(__file__).resolve().parents[1] / "i18n")
+    if catalog not in sys.path:
+        sys.path.insert(0, catalog)
+    import ui_text
+    t, panes = ui_text.translator(), found["panes"]
+    more = t("recovery.layout_only.more", count=len(panes) - 6) if len(panes) > 6 else ""
+    why = t("recovery.layout_only.registers_later" if found["registration_supported"] else "recovery.layout_only.unsupported")
+    return t("recovery.layout_only", count=len(panes), total=found["agent_panes"], panes=", ".join(panes[:6]) + more,
+             version=found["herdr_version"], why=why)
 
 
 def _remote_line(remote: dict) -> str:

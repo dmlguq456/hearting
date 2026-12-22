@@ -750,17 +750,20 @@ class SnapshotRestoreTests(Fixture):
         shell = {"pane_id": "w1:p4"}
 
         def said(result):
-            return [line for line in result["lines"] if "창 배치만 저장됨" in line]
+            return [line for line in result["lines"] if line.startswith(("  layout only: ", "  창 배치만 저장됨: "))]
 
         def both():
             return self.snapshot(), self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
 
-        for version, protocol, reason in (("0.8.2", 20, "다시 열 때"), ("0.6.6", 12, "이 판에서는 번호를 등록할 수 없습니다")):
+        for version, protocol, language, share, reason in (
+                ("0.8.2", 20, "en", "2 of 3 ", "starts or reopens"), ("0.6.6", 12, "en", "2 of 3 ", "cannot register one"),
+                ("0.8.2", 20, "ko", "3개 중 2개", "다시 열 때"), ("0.6.6", 12, "ko", "3개 중 2개", "이 판에서는 번호를 등록할 수 없습니다")):
+            self.host["env"]["FLEET_NOW_LANG"] = language
             self.live_herdr(version, protocol, [registered, *without, shell])
             for result in both():
-                with self.subTest(version=version, operation=result["operation"]):
+                with self.subTest(version=version, language=language, operation=result["operation"]):
                     self.assertEqual(len(said(result)), 1, result["lines"])
-                    for part in (f"Herdr {version}", "3개 중 2개", "w1:p2 claude, w1:p3 codex", reason):
+                    for part in (f"Herdr {version}", share, "w1:p2 claude, w1:p3 codex", reason):
                         self.assertIn(part, said(result)[0])
                     self.assertEqual(result["layout_only_agents"]["panes"], ["w1:p2 claude", "w1:p3 codex"])
         self.live_herdr("0.9.5", 22, [registered, shell])
@@ -772,6 +775,10 @@ class SnapshotRestoreTests(Fixture):
         shutil.copytree(self.source_dir(self.host), elsewhere)
         self.assertEqual(said(self.snapshot(None, "--source-root", str(elsewhere))), [])
         self.assertEqual(len(said(self.snapshot(None, "--source-root", str(self.source_dir(self.host))))), 1)
+        # The notice cannot fail a check that passed: this setting names no usable place to ask.
+        self.host["env"]["HEARTING_RECOVERY_SOURCE_ROOT"] = "relative/place"
+        checked = self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
+        self.assertEqual((checked["layout_only_agents"], said(checked)), (None, []))
         self.assertEqual(self.launches(), [])
 
     def test_concurrent_snapshots_and_partial_failure_keep_the_last_good_generation(self):

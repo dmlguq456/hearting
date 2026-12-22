@@ -192,6 +192,9 @@ Operating steps (all reversible):
 8. **Rollback:** stop only the isolated endpoint (`NEW_ROOT/attach.sh server stop`), then remove `NEW_ROOT`.
    Installed native payload files can be removed by their path; originals and bundles are never modified.
 
+Give the tick unit no short `TimeoutStartSec`: a full generation of large conversations takes minutes, and a unit
+stopped in the middle saves nothing. A oneshot unit has no limit unless one is written.
+
 Scheduler example (user systemd; identical on every eligible host, all policy values come from the shared
 environment file, not from this page). `hearting` is the installed command. The tick unit fails, and Fleet's
 Scheduled view shows it, when a capture or the record publication fails. The watchdog is a separate unit so it still
