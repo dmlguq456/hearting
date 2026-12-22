@@ -781,6 +781,34 @@ class SnapshotRestoreTests(Fixture):
         self.assertEqual((checked["layout_only_agents"], said(checked)), (None, []))
         self.assertEqual(self.launches(), [])
 
+    def test_a_reopened_codex_window_that_moved_on_is_saved_without_the_number_it_left(self):
+        # Herdr holds the number a window was reopened with from before its first turn. A wrong
+        # conversation is worse than none; what counts as a move is codex_reopened_window_1223.test.py.
+        self.install_conversations(self.host)
+        self.state["workspaces"][0]["public_pane_numbers"] = {"1": 1, "2": 436, "3": 3}
+        self.install_state(self.host, self.state)
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import session_shell
+        gone = {"sid": CODEX_ID, "pane": "w-alpha:pDM", "socket_path": str(self.source_dir(self.host) / "herdr.sock")}
+
+        def codex(left, **options):
+            with mock.patch.object(session_shell, "codex_windows_left", side_effect=left):
+                result = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]), **options)
+            rec.verify_bundle(Path(result["backup_path"]))
+            entry = next(e for e in self.manifest(result["backup_path"])["mapping"] if e["runtime"] == "codex")
+            return entry["native_id"], entry.get("reason", entry["status"]), result["omissions"]
+        self.assertEqual(codex([[]])[:2], (CODEX_ID, "resume-eligible"))
+        native, reason, omissions = codex([[gone]])
+        self.assertEqual((native, reason), (None, "conversation-changed"))
+        self.assertIn({"pane": "2", "reason": "conversation-changed"}, omissions)
+        # Another pane, another number or another place's saved state is not that window; no reader, no early number.
+        elsewhere = self.root / "elsewhere"
+        shutil.copytree(self.source_dir(self.host), elsewhere)
+        for left, options in (([[{**gone, "pane": "w-alpha:p3"}]], {}), ([[{**gone, "sid": LOST_ID}]], {}),
+                              ([[gone]], {"source_root": str(elsewhere)}), (OSError("unread"), {})):
+            with self.subTest(left=left, options=options):
+                self.assertEqual(codex(left, **options)[0], CODEX_ID)
+
     def test_concurrent_snapshots_and_partial_failure_keep_the_last_good_generation(self):
         self.install_conversations(self.host)
         env = dict(self.host["env"])

@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 import types
 
 MARK = "HEARTING_FAKE_MACOS"
@@ -62,7 +63,13 @@ class _Table:
         return self.read(pid, "stat").rpartition(b")")[2].decode("ascii").split()
 
     def environ(self, pid):
-        return [item for item in self.read(pid, "environ").split(b"\0") if item]
+        raw = self.read(pid, "environ")
+        for _ in range(50):  # empty for some ms while a process just started becomes its program; a Mac names that process all along
+            if raw or self.stat(pid)[20] == "0":  # (no memory: a kernel thread, which has none to come)
+                break
+            time.sleep(0.002)
+            raw = self.read(pid, "environ")
+        return [item for item in raw.split(b"\0") if item]
 
     def mine(self, pid):
         """The stat fields of a process of this fixture; None for any other."""

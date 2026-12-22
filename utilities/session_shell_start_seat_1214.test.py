@@ -80,8 +80,8 @@ class StartSeatTest(AnswerReachesIdleShellTest):
                  "the Codex startup composer did not admit the first card")
         session_shell.deliver_pending(ref, "codex", None)
         prompt = rig.wait(rig.prompts, "the proven native did not take the card")[0]["prompt"]
-        current = session_shell.exact_binding("codex", SID)[0]
-        self.assertIsNotNone(current)
+        # (the window's session is written a moment after its first prompt is taken)
+        current = rig.wait(lambda: session_shell.exact_binding("codex", SID)[0], "the window that took the card has no session")
         self.assertEqual(current["native_pid"], native["pid"])
         with mock.patch("pane_ownership.codex_tui_process_bindings", return_value=[
             {"pid": native["pid"], "pid_start": native["start"], "pane": pane}
@@ -92,6 +92,28 @@ class StartSeatTest(AnswerReachesIdleShellTest):
         row = peer._read_pending(ref)
         self.assertEqual(row["state"], "received")
         self.assertEqual(row["handoff"]["successor"]["session_id"], SID)
+
+
+    def test_a_retire_exits_a_codex_window_nobody_has_typed_into(self):
+        # 12-23: the host read the composer of a seat with no session only for a courier, so a
+        # reopened Codex before its first turn refused the exit key as not idle.
+        # OpenCode's home screen refuses it as before.
+        for harness, typed in (("codex", False), ("codex", True), ("opencode", False)):
+            with self.subTest(harness=harness, typed=typed):
+                rig = ShellRig(self, ENTRY, "unspoken-%s-%d" % (harness, typed), harness, env={
+                    "ARI_NATIVE_UNSELECTED": "1", "ARI_CODEX_AGENTS": "1"}).start(selected=False)
+                seat = rig.binding
+                rig.wait(lambda: session_shell.control(seat, "status", courier=True).get("empty"),
+                         "the startup composer never read empty")
+                if typed:
+                    rig.type("a draft")
+                    rig.wait_for(b"a draft", "the draft never painted")
+                answer = session_shell.control(seat, "retire-keys", ref="retire:unspoken",
+                    epoch=session_shell.control(seat, "status")["epoch"],
+                    keys=[{"op": "send-text", "value": "\x1b[5~"}])
+                self.assertEqual((answer.get("ok"), answer.get("reason")),
+                                 (True, None) if (harness, typed) == ("codex", False) else (False, "not-idle-empty"))
+                rig.stop()
 
 
 if __name__ == "__main__":
