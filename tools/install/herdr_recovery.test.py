@@ -19,9 +19,11 @@ import json
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import tracemalloc
 import unittest
@@ -708,6 +710,76 @@ class SnapshotRestoreTests(Fixture):
             snap = self.snapshot(None, *args)
             self.assertEqual(snap["summary"]["panes"], 6, args)
             self.assertEqual(tree_state(self.source_dir(self.host).parent), before)
+
+    def live_herdr(self, version, protocol, panes):
+        """This host's own Herdr server, answering ``ping`` and ``pane.list`` on its private socket."""
+        short = tempfile.TemporaryDirectory(prefix="hrec-", dir="/tmp")     # a Unix socket path has a length limit
+        self.addCleanup(short.cleanup)
+        sock = short.name + "/s"
+        listing = self.root / "sessions.json"
+        listing.write_text(json.dumps({"sessions": [{"name": "default", "running": True, "socket_path": sock,
+                                                     "session_dir": str(self.source_dir(self.host))}]}))
+        self.host["env"]["HEARTING_FAKE_HERDR_LIST"] = str(listing)
+        answers = {"ping": {"type": "pong", "version": version, "protocol": protocol},
+                   "pane.list": {"type": "pane_list", "panes": panes}}
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(sock)
+        listener.listen(8)
+
+        def serve():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                with client, client.makefile("rwb") as stream:
+                    request = json.loads(stream.readline())
+                    stream.write(json.dumps({"id": request["id"], "result": answers[request["method"]]}).encode() + b"\n")
+        threading.Thread(target=serve, daemon=True).start()
+
+        def close():
+            with contextlib.suppress(OSError):
+                listener.shutdown(socket.SHUT_RDWR)
+            listener.close()
+        self.addCleanup(close)
+
+    def test_running_agents_without_a_conversation_id_are_said_in_one_line(self):
+        registered = {"pane_id": "w1:p1", "agent": "claude",
+                      "agent_session": {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": CLAUDE_ID}}
+        without = [{"pane_id": "w1:p2", "agent": "claude"}, {"pane_id": "w1:p3", "agent": "codex"}]
+        shell = {"pane_id": "w1:p4"}
+
+        def said(result):
+            return [line for line in result["lines"] if line.startswith(("  layout only: ", "  창 배치만 저장됨: "))]
+
+        def both():
+            return self.snapshot(), self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
+
+        for version, protocol, language, share, reason in (
+                ("0.8.2", 20, "en", "2 of 3 ", "starts or reopens"), ("0.6.6", 12, "en", "2 of 3 ", "cannot register one"),
+                ("0.8.2", 20, "ko", "3개 중 2개", "다시 열 때"), ("0.6.6", 12, "ko", "3개 중 2개", "이 판에서는 번호를 등록할 수 없습니다")):
+            self.host["env"]["FLEET_NOW_LANG"] = language
+            self.live_herdr(version, protocol, [registered, *without, shell])
+            for result in both():
+                with self.subTest(version=version, language=language, operation=result["operation"]):
+                    self.assertEqual(len(said(result)), 1, result["lines"])
+                    for part in (f"Herdr {version}", share, "w1:p2 claude, w1:p3 codex", reason):
+                        self.assertIn(part, said(result)[0])
+                    self.assertEqual(result["layout_only_agents"]["panes"], ["w1:p2 claude", "w1:p3 codex"])
+        self.live_herdr("0.9.5", 22, [registered, shell])
+        for result in both():
+            self.assertEqual((said(result), result["layout_only_agents"]), ([], None))
+        # Another place's saved state says nothing about this host's running agents.
+        self.live_herdr("0.8.2", 20, without)
+        elsewhere = self.root / "elsewhere"
+        shutil.copytree(self.source_dir(self.host), elsewhere)
+        self.assertEqual(said(self.snapshot(None, "--source-root", str(elsewhere))), [])
+        self.assertEqual(len(said(self.snapshot(None, "--source-root", str(self.source_dir(self.host))))), 1)
+        # The notice cannot fail a check that passed: this setting names no usable place to ask.
+        self.host["env"]["HEARTING_RECOVERY_SOURCE_ROOT"] = "relative/place"
+        checked = self.cli(self.host, "check", "--latest", "--backup-root", str(self.backup), expect=0)
+        self.assertEqual((checked["layout_only_agents"], said(checked)), (None, []))
+        self.assertEqual(self.launches(), [])
 
     def test_concurrent_snapshots_and_partial_failure_keep_the_last_good_generation(self):
         self.install_conversations(self.host)
@@ -1664,6 +1736,51 @@ class CadenceTests(ExchangeFixture):
         self.assertEqual((healed["status"], self.ops()), ("record-published", ops + 1))
         self.assertEqual(self.stored_record()["generation"], self.gens()[-1].name)
 
+    def test_a_store_another_command_is_writing_defers_the_scheduled_record_and_lasting_that_way_goes_stale(self):
+        """A long exchange holds the store's write lock past the wait of one command; the next tick writes the record."""
+        self.without_opencode()
+        self.tick(0)
+        good_record, ops = self.mem("a", "recovery-records").stdout, self.ops()
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.55))
+        writer = sqlite3.connect(self.root / "store-a" / "memory.db", isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        busy = self.tick(60)
+        self.assertEqual((busy["status"], busy["exit"], busy["record"]["status"]), ("record-deferred", 0, "memory-busy"))
+        # A full generation whose record waits does not count as a save that covers the source, however short its interval.
+        claude_file = next(Path(self.host["env"]["CLAUDE_CONFIG_DIR"]).rglob(f"{CLAUDE_ID}.jsonl"))
+        claude_file.write_text(claude_file.read_text() + json.dumps({"type": "assistant", "sessionId": CLAUDE_ID, "message": "n"}) + "\n")
+        full = self.tick(6 * 60, transcript_interval_minutes=5)
+        self.assertEqual((full["mode"], full["status"], full["exit"], len(self.gens())), ("full", "record-deferred", 0, 2))
+        self.assertEqual((self.mem("a", "recovery-records").stdout, self.ops()), (good_record, ops))
+        checked = rec.check_latest(backup_root=str(self.backup), env=self.with_store(self.host, "a"), max_age_minutes=10,
+                                   now=self.t0 + dt.timedelta(minutes=12))
+        self.assertEqual((checked["status"], checked["exit"], checked["stale_basis"]), ("stale", 1, "last-tick"))
+        # A person who runs the snapshot is told that the record was not written.
+        by_hand = self.publish()
+        self.assertEqual((by_hand["status"], by_hand["exit"], by_hand["record"]["status"]),
+                         ("record-publish-failed", 1, "memory-busy"))
+        writer.execute("ROLLBACK")
+        self.assertEqual((self.tick(13 * 60)["status"], self.ops()), ("record-published", ops + 1))
+
+    def test_scheduled_commands_leave_the_failed_upload_notice_for_a_person(self):
+        """The notice is said once, on the stderr of a memory command; nobody sees that of the commands run here."""
+        self.without_opencode()
+        state_file = self.root / "store-a" / ".exchange-state.json"
+        failed = json.dumps({"failure_notice": {"reason": "push-retry-exhausted", "at": time.time()}})
+        env = self.with_store(self.host, "a")
+        for name, command in (("a tick that writes the record", lambda: self.tick(0)["record"]["status"]),
+                              ("a tick with nothing new", lambda: self.tick(60)["status"]),
+                              ("check", lambda: rec.check_latest(backup_root=str(self.backup), env=env)["exit"]),
+                              ("list", lambda: rec.discover(env, fetch=True)["fetch"]["status"]),
+                              ("the record reader alone", lambda: self.mem("a", "recovery-records").returncode)):
+            with self.subTest(name):
+                state_file.write_text(failed)
+                self.assertIn(command(), ("published", "unchanged", 0, "fetch-not-configured"))
+                self.assertIn("failure_notice", json.loads(state_file.read_text()))
+        self.assertIn("last background exchange failed: push-retry-exhausted", self.mem("a", "recall", "anything").stderr)
+        self.assertNotIn("failure_notice", json.loads(state_file.read_text()))
+
     # -- policy and the public command ---------------------------------------------------------
 
     def test_knobs_come_from_the_shared_policy_environment_and_bad_values_are_refused(self):
@@ -1702,6 +1819,154 @@ class CadenceTests(ExchangeFixture):
                               env=dict(host_env, HEARTING_RECOVERY_COALESCE_SECONDS="soon"), text=True, capture_output=True,
                               timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 64, done.stdout + done.stderr)
+
+
+class ScheduledUnitTests(ExchangeFixture):
+    """The scheduled tick runs as a systemd ``Type=oneshot`` unit: when its main process ends, systemd stops everything
+    left in the unit's control group, a process in a session of its own included. The record must reach the remote anyway."""
+
+    # Stands in for the user manager: notes the process it moves to a control group of its own, then runs it.
+    FAKE_SYSTEMD_RUN = """#!/bin/sh
+echo "$$ $*" >> "%(log)s"
+[ -e "%(down)s" ] && exit 1
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.scopes, self.no_manager = self.root / "scopes.log", self.root / "no-user-manager"
+        self.script(self.host["base"] / "bin" / "systemd-run",
+                    self.FAKE_SYSTEMD_RUN % {"log": self.scopes, "down": self.no_manager})
+        self.addCleanup(lambda: self.kill(self.processes()))
+
+    def unit_env(self, **extra):
+        env = self.with_store(self.host, "a", remote=True)
+        env.update({"MEM_EXCHANGE_AUTO": "on", "MEM_EXCHANGE_WINDOW_SECONDS": "1", **extra})
+        return env
+
+    def scope_starts(self):
+        return self.scopes.read_text().splitlines() if self.scopes.exists() else []
+
+    def processes(self):
+        """Live processes working on this test's stores."""
+        needle, found = f"MEM_STORE={self.root}/".encode(), []
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit() and int(entry.name) != os.getpid():
+                try:
+                    if needle in (entry / "environ").read_bytes():
+                        found.append(int(entry.name))
+                except OSError:
+                    continue
+        return found
+
+    @staticmethod
+    def kill(pids):
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def run_unit(self, env, control_group=True):
+        """The tick as its unit runs it; ``control_group=False`` is a scheduler that leaves other sessions alone."""
+        done = subprocess.run([str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup),
+                               "--publish-record", "--cadence", "--json"], env=env, text=True, capture_output=True,
+                              timeout=180, stdin=subprocess.DEVNULL)
+        if control_group:
+            moved = {int(line.split()[0]) for line in self.scope_starts()}
+            for pid in self.processes():
+                try:
+                    if os.getsid(pid) not in moved:
+                        self.kill([pid])
+                except ProcessLookupError:
+                    continue
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def remote_status(self):
+        env = self.with_store(self.host, "a", remote=True)             # MEM_EXCHANGE_AUTO=0: looking starts nothing
+        return rec.check_latest(backup_root=str(self.backup), env=env)["remote"]["status"]
+
+    def wait_idle(self, seconds=90):
+        deadline = time.monotonic() + seconds
+        while self.processes() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.processes(), [], "an exchange worker did not finish")
+
+    def settle(self):
+        """One saved layout, last changed long enough ago not to be a burst."""
+        self.state["workspaces"][1]["tabs"][0]["panes"]["1"].pop("agent_session")      # OpenCode has no cheap change marker
+        self.install_state(self.host, self.state)
+        long_ago = time.time() - 600
+        os.utime(self.source_dir(self.host) / "session.json", (long_ago, long_ago))
+
+    def test_a_record_reaches_the_remote_although_its_unit_ends_at_once(self):
+        self.settle()
+        result = self.run_unit(self.unit_env())
+        self.assertEqual(result["record"]["status"], "published")
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+        self.sync("b")
+        env_b = self.with_store(self.host_b, "b")
+        self.assertEqual([s["source"] for s in rec.discover(env_b)["sources"]], ["host-a/default"])
+        self.assertEqual(len(self.scope_starts()), 1)
+        self.assertIn("--user --scope ", self.scope_starts()[0])
+        # The private directories the memory command runs in are no project to look after.
+        state = json.loads((self.root / "store-a" / ".exchange-state.json").read_text())
+        self.assertEqual((state.get("repair_intents", {}), state.get("repair_gen", 0)), ({}, 0))
+
+    def test_a_tick_with_nothing_new_uploads_the_record_left_waiting(self):
+        self.settle()
+        self.run_unit(self.unit_env(MEM_EXCHANGE_AUTO="0"))
+        self.assertEqual((self.remote_status(), self.scope_starts()), ("pending", []))
+        idle = self.run_unit(self.unit_env())
+        self.assertEqual((idle["status"], idle["record"]), ("unchanged", None))
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+        # Nothing waits any more: the next tick starts no exchange.
+        self.assertEqual(self.run_unit(self.unit_env(MEM_SYNC_READ_INTERVAL_SECONDS="0"))["status"], "unchanged")
+        self.assertEqual(len(self.scope_starts()), 1)
+
+    def test_an_unreachable_remote_never_holds_or_fails_the_tick(self):
+        import socket
+        self.settle()
+        silent = socket.create_server(("127.0.0.1", 0))                 # accepts a connection and never answers
+        self.addCleanup(silent.close)
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}/memory.git"
+        done = self.run_unit(self.unit_env(MEM_SYNC_REMOTE_URL=url, MEM_EXCHANGE_WINDOW_SECONDS="0"))
+        self.assertTrue(self.processes(), "the exchange should still be waiting for the remote when the tick has ended")
+        self.assertEqual((done["exit"], done["record"]["status"], done["record"]["remote"]["status"]), (0, "published", "pending"))
+        self.assertEqual(len(self.gens()), 1)
+        rec.verify_bundle(self.gens()[0], full=True)
+
+    def test_without_a_user_manager_the_exchange_still_starts_in_its_own_session(self):
+        self.settle()
+        self.no_manager.touch()
+        self.assertEqual(self.run_unit(self.unit_env(), control_group=False)["record"]["status"], "published")
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
+
+    def test_a_real_oneshot_unit_uploads_its_record(self):
+        """The same tick under the installed user manager; opt in with HEARTING_REQUIRE_NATIVE_RECOVERY=1."""
+        if os.environ.get("HEARTING_REQUIRE_NATIVE_RECOVERY") != "1":
+            self.skipTest("set HEARTING_REQUIRE_NATIVE_RECOVERY=1 to run a transient unit under the user manager")
+        runtime = f"/run/user/{os.getuid()}"
+        manager = {"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+        self.settle()
+        # destructive-ok: reason=let the installed systemd-run answer in place of the stand-in; boundary=the one stand-in script this test's own setUp wrote below its private root
+        (self.host["base"] / "bin" / "systemd-run").unlink()
+        env = {**self.unit_env(), **manager}
+        done = subprocess.run(["systemd-run", "--user", "--wait", "--pipe", "--quiet", "--collect", "--property=Type=oneshot",
+                               "--property=TimeoutStartSec=120", *(f"--setenv={k}={v}" for k, v in env.items()),
+                               str(HARNESS), "session", "recovery", "snapshot", "--backup-root", str(self.backup),
+                               "--publish-record", "--cadence", "--json"], env={"PATH": "/usr/bin:/bin", **manager}, text=True,
+                              capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout)["record"]["remote"]["status"], "pending")
+        self.wait_idle()
+        self.assertEqual(self.remote_status(), "confirmed")
 
 
 class NativeRecoveryTests(Fixture):

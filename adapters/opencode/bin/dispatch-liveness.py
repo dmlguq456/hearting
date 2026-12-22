@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "utilities"))
 from route_authority import scan_anchored_death  # noqa: E402
 from dispatch_contract import resolve_agent_home as _resolve_agent_home  # noqa: E402
-from dispatch_contract import resolve_dispatch_state_root  # noqa: E402
+from dispatch_contract import process_observation, resolve_dispatch_state_root  # noqa: E402
 from tools.fleet.model import (  # noqa: E402
     ATTEMPT_CLASSIFIER_SOURCE,
     classify_attempt_evidence,
@@ -181,12 +181,10 @@ def exact_attempt_state(pipe: str, now: float, agent_home: Path) -> dict | None:
     raw, expected = metadata.get("pid", ""), metadata.get("pid_start", "")
     if not raw.isdigit() or not expected:
         return None
-    actual = ""; alive = False
-    try:
-        actual = (Path("/proc") / raw / "stat").read_text(encoding="utf-8").split()[21]
-        alive = True
-    except (OSError, IndexError):
-        pass
+    visibility, actual, _state = process_observation(int(raw))
+    if visibility == "inaccessible":
+        return None  # there, but it shows nothing: not evidence of an end
+    alive = visibility == "present"
     return classify_attempt_evidence({
         "pid": int(raw), "proc_start": expected, "actual_proc_start": actual,
         "pid_alive": alive, "proc_start_match": bool(alive and actual == expected),

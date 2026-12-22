@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -60,8 +61,8 @@ def _parse_version(text: str) -> tuple | None:
     return tuple(int(part) for part in match.groups())
 
 
-def _current_node_version() -> tuple | None:
-    node = shutil.which("node")
+def _current_node_version(node: str | None = None) -> tuple | None:
+    node = node or shutil.which("node")
     if node is None:
         return None
     try:
@@ -105,16 +106,31 @@ def _expected_checksum(version: str, archive_name: str) -> str:
     raise OSError(f"no checksum for {archive_name}")
 
 
-def _download_verified(url: str, destination: Path, expected: str) -> None:
+def _remaining(limit: float, deadline: float | None) -> float:
+    """``limit`` seconds, or less when the caller's deadline is nearer."""
+    if deadline is None:
+        return limit
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise OSError("node install ran out of time")
+    return min(limit, left)
+
+
+def _download_verified(
+    url: str, destination: Path, expected: str, deadline: float | None = None
+) -> None:
     request = urllib.request.Request(
         url, headers={"User-Agent": "hearting-installer/1"}
     )
     digest = hashlib.sha256()
     total = 0
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with urllib.request.urlopen(request, timeout=_remaining(120, deadline)) as response:
+        # ``read1`` returns what has arrived, so a slow transfer still meets the deadline.
+        read = getattr(response, "read1", response.read)
         with destination.open("xb") as handle:
             while True:
-                chunk = response.read(1024 * 1024)
+                _remaining(120, deadline)
+                chunk = read(1024 * 1024)
                 if not chunk:
                     break
                 total += len(chunk)
@@ -126,12 +142,14 @@ def _download_verified(url: str, destination: Path, expected: str) -> None:
         raise OSError(f"checksum mismatch for {url}")
 
 
-def _extract(archive: Path, staging: Path, top_level: str) -> Path:
+def _extract(
+    archive: Path, staging: Path, top_level: str, deadline: float | None = None
+) -> Path:
     subprocess.run(
         ["tar", "-xJf", str(archive), "-C", str(staging)],
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=_remaining(600, deadline),
         check=True,
     )
     extracted = staging / top_level
@@ -194,11 +212,31 @@ def _expose(install_dir: Path, root: Path) -> list:
     return skipped
 
 
-def ensure_node(dry_run: bool = False) -> dict:
+def _reuse_managed(dry_run: bool) -> dict | None:
+    """The copy this module installed earlier, when the caller's PATH misses it.
+
+    Release updates run from timers and shells without ``~/.local/bin``; they
+    must not download Node again for a host that already has it.
+    """
+    root = _node_root()
+    current = root / "current"
+    if not _owned_link(current, root) or not (current / "bin" / "node").is_file():
+        return None
+    version = _current_node_version(str(current / "bin" / "node"))
+    if version is None or version < MIN_NODE:
+        return None
+    if not dry_run:
+        _expose(Path(os.readlink(current)), root)
+    return _result("ok", "reusing managed node v%d.%d.%d" % version + f" at {current}")
+
+
+def ensure_node(dry_run: bool = False, deadline: float | None = None) -> dict:
     """Reuse a compatible node, else install a verified LTS. Never raises.
 
     A dry run stops before the network and the filesystem: it only reports
     whether an install would happen and where it would put the launchers.
+    ``deadline`` (``time.monotonic`` seconds) bounds a download made inside a
+    caller that is itself on a clock; running out is a warning like any other.
     """
     try:
         if os.environ.get("HARNESS_NO_NODE_INSTALL") == "1":
@@ -208,6 +246,9 @@ def ensure_node(dry_run: bool = False) -> dict:
             return _result(
                 "ok", "reusing node v%d.%d.%d from PATH" % found
             )
+        managed = _reuse_managed(dry_run)
+        if managed is not None:
+            return managed
         arch = _ARCHES.get(platform.machine())
         if platform.system() != "Linux" or arch is None:
             return _result(
@@ -235,9 +276,10 @@ def ensure_node(dry_run: bool = False) -> dict:
                 staging_path = Path(staging)
                 archive = staging_path / archive_name
                 _download_verified(
-                    f"{DIST_BASE_URL}/{version}/{archive_name}", archive, expected
+                    f"{DIST_BASE_URL}/{version}/{archive_name}", archive, expected,
+                    deadline=deadline,
                 )
-                extracted = _extract(archive, staging_path, top_level)
+                extracted = _extract(archive, staging_path, top_level, deadline=deadline)
                 if install_dir.exists():
                     install_state = safe_fs.capture_state(install_dir)
                     install_auth = safe_fs.authority(

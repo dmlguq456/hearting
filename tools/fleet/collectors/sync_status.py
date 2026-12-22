@@ -83,21 +83,23 @@ def _judge(name, fields, spec, now, *, unreadable=False, reason=None):
     if switched_off and fields and not unreadable and updated is not None \
             and now - updated <= 2 * (interval or DEFAULT_INTERVAL_SECONDS) + GRACE_SECONDS:
         # Switched off in the setting but its status file is still being refreshed: it is really
-        # running, so a stall must not hide behind "paused". The normal rules below judge it.
+        # running, so it must not read as "paused". The normal rules below judge it.
         row["scheduled_mismatch"] = True
         switched_off = False
-    if switched_off:
-        row["level"] = "paused"
-    elif unreadable:
-        row["level"] = "unreadable"
+    # A switched-off job is not expected to run, so silence (no file, unreadable, a gap) stays
+    # "paused"; a failure, stall or uncleared remote alert written in its file still warns.
+    if unreadable:
+        row["level"] = "paused" if switched_off else "unreadable"
     elif not fields:
-        row["level"] = "unobserved"
+        row["level"] = "paused" if switched_off else "unobserved"
     elif row["stale"] or fields.get("state") in ("failed", "alert-failed", "unknown"):
         row["level"] = "alert"
-    elif interval and updated is not None and now - updated > 2 * interval + GRACE_SECONDS:
+    elif not switched_off and interval and updated is not None and now - updated > 2 * interval + GRACE_SECONDS:
         row["level"] = "gap"
     elif fields.get("state") == "ok" and fields.get("alert") == "clear-failed":
         row["level"] = "warn"
+    elif switched_off:
+        row["level"] = "paused"
     elif fields.get("state") == "running":
         row["level"] = "running"
     return row

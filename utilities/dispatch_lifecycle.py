@@ -12,6 +12,7 @@ from pathlib import Path
 import selectors
 import signal
 import subprocess
+import sys
 import frame_repository
 import threading
 import time
@@ -556,7 +557,14 @@ def pid_namespace_evidence(
     status_path: Path = Path("/proc/self/status"),
     init_comm_path: Path = Path("/proc/1/comm"),
 ) -> dict[str, str]:
-    """Return bounded, non-sensitive evidence used by lifecycle selection."""
+    """Return bounded, non-sensitive evidence used by lifecycle selection.
+
+    macOS has one process table and no PID namespaces, so a launcher there always
+    sees what the host sees.
+    """
+    if sys.platform == "darwin":
+        return {"lifecycle_selector_source": "host-like", "lifecycle_nspid_width": "1",
+                "lifecycle_pid1_class": "system-init"}
     width = 0
     nspid_state = "unreadable"
     try:

@@ -13,6 +13,7 @@ from dispatch_contract import (
     ATTEMPT_DESCENDANT_PROOF,
     ATTEMPT_DESCENDANT_RESIDUE_PROOF,
     GROUP_REAP_PROOF,
+    orphan_unobservable,
     DispatchContractError,
     annotate_attempt_row,
     launched_attempt_identity,
@@ -261,6 +262,17 @@ def watch(args: argparse.Namespace) -> int:
             # A process exiting mid-scan, or an unrelated one this user cannot
             # read that outlives the grace, reads as unverifiable. Keep looking,
             # at most once per close-intent backstop, so the receipt still follows.
+            basis = residue_terminal_basis(fields, metadata)
+            if (basis and group.state == "empty" and orphan_unobservable(descendants)
+                    and time.monotonic() - drain_started >= args.residue_grace):
+                # Every process that can be told from another is gone and the worker declared
+                # itself finished. What is left may be anybody's: it is named, never signalled.
+                descendant_proof.update({
+                    "attempt_descendant_residue": "unattributed:"
+                    + descendants.blocker.removeprefix("blocker_pid="),
+                    "attempt_descendant_residue_basis": basis,
+                })
+                break
             time.sleep(drain_interval)
             drain_interval = min(drain_interval * 2, max(args.drain_interval_max, CLOSE_INTENT_BACKSTOP_SECONDS))
             continue
