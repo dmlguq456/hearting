@@ -429,12 +429,16 @@ def _proc_cwd(pid):
 
 
 def _proc_start_ticks(pid):
-    """A live process's start (`process_row`, the registry's PID-reuse guard) as a str, else None."""
+    """/proc/<pid>/stat field 22 as a str (the registry's PID-reuse guard), else None."""
     try:
-        row = process_row.row(int(pid))
-    except (TypeError, ValueError):
+        if sys.platform == "darwin":
+            row = process_row.row(int(pid))
+            return None if row is None or row["state"] == "Z" else row["start"]
+        raw = Path("/proc/%d/stat" % int(pid)).read_text()
+        rest = raw[raw.rindex(")") + 1:].split()
+        return None if rest[0] in ("Z", "X") else rest[19]
+    except (OSError, ValueError, IndexError):
         return None
-    return None if row is None or row["state"] in ("Z", "X") else row["start"]
 
 
 
@@ -694,18 +698,25 @@ _SHELL_RETIRE_GRACE_SECONDS = 3
 
 def _retire_process_record(pid):
     """Local kernel identity, including argv, for an observed foreground process."""
-    row, words = process_row.row(pid), process_row.argv(pid)
-    if row is None or words is None:
-        return None
-    if sys.platform != "darwin" and words.pop() != b"":
-        return None  # Linux ends the last word with a NUL; without it the line was cut
-    start = row["start"]
-    if (not words or sum(len(word) + 1 for word in words) > 65536 or not start.isdigit()
-            or _proc_start_ticks(pid) != start or not _own_namespace(pid)):
-        return None
     try:
-        return {"start": start, "group": row["pgid"], "argv": [word.decode("utf-8") for word in words]}
-    except UnicodeError:
+        if sys.platform == "darwin":
+            row, words = process_row.row(pid), process_row.argv(pid)
+            if (row is None or not words or sum(len(word) + 1 for word in words) > 65536
+                    or _proc_start_ticks(pid) != row["start"]):
+                return None
+            return {"start": row["start"], "group": row["pgid"], "argv": [word.decode("utf-8") for word in words]}
+        root = Path(f"/proc/{pid}")
+        stat = (root / "stat").read_text().rsplit(") ", 1)[1].split()
+        raw = (root / "cmdline").read_bytes()
+        if len(raw) > 65536 or not raw or not raw.endswith(b"\0"):
+            return None
+        argv = [part.decode("utf-8", errors="strict") for part in raw[:-1].split(b"\0")]
+        start = stat[19]
+        if (not start.isdigit() or _proc_start_ticks(pid) != start
+                or os.readlink(root / "ns/pid") != os.readlink("/proc/self/ns/pid")):
+            return None
+        return {"start": start, "group": int(stat[2]), "argv": argv}
+    except (OSError, ValueError, IndexError, UnicodeError):
         return None
 
 
@@ -720,13 +731,6 @@ def _process_there(pid):
     except OSError:
         pass
     return True
-
-
-def _own_namespace(pid):
-    """Whether this process and ``pid`` number processes in the same PID namespace."""
-    from dispatch_contract import process_namespace_identity
-    namespace = process_namespace_identity(pid)
-    return bool(namespace) and namespace == process_namespace_identity()
 
 
 def _retire_shell_returned(info, identity):
@@ -782,13 +786,26 @@ def _retire_subject_state(duty):
 
 
 def _retire_zombie_matches(pid, expected_start):
-    """A same-birth zombie has exited, but its number stays until its parent reaps it."""
+    """A same-birth zombie has exited, but /proc still exists until its parent reaps it."""
     if (type(pid) is not int or pid <= 1 or not isinstance(expected_start, str)
             or not expected_start.isdigit()):
         return False
-    row = process_row.row(pid)
-    return bool(row and row["state"] in {"Z", "X"} and row["start"] == expected_start
-                and _own_namespace(pid))
+    try:
+        if sys.platform == "darwin":
+            row = process_row.row(pid)
+            return row is not None and row["state"] == "Z" and row["start"] == expected_start
+        root = Path(f"/proc/{pid}")
+        raw = (root / "stat").read_text()
+        split = raw.rfind(")")
+        if split < 0 or int(raw[:raw.find(" (")]) != pid:
+            return False
+        fields = raw[split + 1:].split()
+        if (len(fields) <= 19 or fields[0] not in {"Z", "X"}
+                or fields[19] != expected_start):
+            return False
+        return os.readlink(root / "ns/pid") == os.readlink("/proc/self/ns/pid")
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def _handoff_lifetime_valid(foreground):
