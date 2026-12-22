@@ -294,6 +294,19 @@ const assert=require('node:assert/strict'),path=require('node:path'),create=requ
  }
  {const b=make();const rest=b.input(Buffer.from('\x1b\x1b'));assert.equal(b.focused,false,'Esc then Esc closes it');assert.equal(rest.length,0,'and the second Esc is dropped');}
  {const b=make();b.input(Buffer.from('\x1b'));const rest=b.input(Buffer.from('\x1b'));assert.equal(b.focused,false,'split Esc, Esc closes it');assert.equal(rest.length,0);}
+ // 12-23: a sequence that comes right after a lone Esc (a busy host reads both at once) is no second Esc: the
+ // Esc closes the popup and the sequence goes on whole. Its ESC was dropped and `[I` reached the native as text.
+ // The table popups (`tableInput`) read it alike.
+ const fs=require('node:fs'),vm=require('node:vm'),src=fs.readFileSync(path.join(process.argv[1],'host.cjs'),'utf8');
+ const from=src.indexOf("let tableTail='',"),code=src.slice(from,src.indexOf('function exact(',from));assert(from>=0&&code.length>0);
+ const table=()=>{const c={Buffer,setTimeout,clearTimeout,table:{kind:'ROUTE'},popupBack:()=>false,closePopup(){c.table=null;},block:{escaped(){}}};
+  vm.createContext(c);vm.runInContext(code,c);return {input:d=>c.tableInput(d),get focused(){return !!c.table;}};};
+ for(const [name,open] of [['question',make],['table',table]])for(const key of ['\x1b[I','\x1b[O','\x1b[I\x1b[O\x1b[200~','\x1b[200~p','\x1b[A','\x1bOA'])for(const split of [false,true]){
+  const b=open(),why=name+' '+JSON.stringify(key)+(split?' split':'');if(split)b.input(Buffer.from('\x1b'));
+  const rest=b.input(Buffer.from((split?'':'\x1b')+key));
+  assert.equal(b.focused,false,'the Esc closes it: '+why);assert.equal(rest.toString('latin1'),key,'the sequence goes on whole: '+why);
+ }
+ {const b=table();const rest=b.input(Buffer.from('\x1b\x1b'));assert.equal(b.focused,false);assert.equal(rest.length,0,'a table popup drops the second Esc as before');}
 })().catch(e=>{console.error(e);process.exit(1);});
 """)
 
