@@ -1237,6 +1237,7 @@ case "$2" in
   disable) rm -f "$wants/$3" ;;
   is-enabled) [ -L "$wants/$3" ] ;;
   is-active) [ -s "$state/active" ] ;;
+  show-environment) printf 'HOME=/x\\nPATH=%s\\n' "$(cat "$state/manager-path")" ;;
 esac
 """
 
@@ -1255,6 +1256,7 @@ class AutostartTests(unittest.TestCase):
         self.command("loginctl", f"#!/bin/sh\ncat {self.state}/linger\n")
         self.command("herdr", f"#!/bin/sh\ntouch {self.state}/herdr-ran\n")
         (self.state / "linger").write_text("yes\n")
+        (self.state / "manager-path").write_text("/usr/bin:/bin:/snap/bin:/snap/bin")
         config = self.root / "config"
         self.unit = config / "systemd/user" / herdr.AUTOSTART_UNIT
         self.wants = self.unit.parent / "default.target.wants" / self.unit.name
@@ -1263,7 +1265,7 @@ class AutostartTests(unittest.TestCase):
             "PATH": f"{self.bin}:/usr/bin:/bin", "HARNESS_TEST_PLATFORM": "linux"})
         environment.start()
         self.addCleanup(environment.stop)
-        for name in ("HARNESS_SCHEDULER_NO_ACTIVATE", "HERDR_CONFIG_PATH"):
+        for name in ("HARNESS_SCHEDULER_NO_ACTIVATE", "HERDR_CONFIG_PATH", "XDG_DATA_HOME", "HARNESS_BIN_DIR"):
             os.environ.pop(name, None)
 
     def command(self, name, text):
@@ -1302,18 +1304,80 @@ class AutostartTests(unittest.TestCase):
         self.run_cli("enable")
         rows = self.unit.read_text().splitlines()
         self.assertIn(f'ExecStart="{self.bin}/herdr" server', rows)
-        self.assertIn(f'Environment="PATH={self.bin}:/usr/bin:/bin"', rows)
+        self.assertIn(f'Environment="PATH={self.root}/.local/share/hearting/session-shell/bin:'
+                      f'{self.root}/.local/bin:{self.bin}:/usr/bin:/bin:/snap/bin"', rows)
         for row in ("KillMode=process", "OOMPolicy=continue", "OOMScoreAdjust=100",
                     "ManagedOOMPreference=omit", "WantedBy=default.target"):
             self.assertIn(row, rows)
         self.assertFalse([row for row in rows if row.startswith("Restart")])
 
-    def test_a_changed_path_rewrites_the_same_unit(self):
+    def test_every_session_writes_the_same_unit_without_its_own_folders(self):
+        workers = f"{self.root}/.local/state/hearting/dispatch/homes"
+        sessions = {
+            "a person's shell": [],
+            "a session": [f"{self.root}/.claude/rm-guard/aaaa"],
+            "a worker": [f"{workers}/workers/w1/rm-guard/bbbb", f"{self.root}/.claude/rm-guard/bbbb"],
+            "another runtime": [f"{workers}/codex/c1/tmp/arg0-linux/codex-arg0X", f"{self.root}/.codex/tmp/arg0-linux/codex-arg0Y",
+                                f"{self.root}/.codex/packages/standalone/releases/1.2.3/codex-path"],
+            "an active environment": ["/opt/project/venv/bin"],
+        }
+        written = set()
+        for name, own in sessions.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {"PATH": ":".join([*own, os.environ["PATH"]])}):
+                self.assertEqual(self.run_cli("enable")[0], 0)
+                text = self.unit.read_text()
+                self.assertEqual([folder for folder in own if folder in text], [])
+                written.add((text, self.unit.stat().st_ino, self.unit.stat().st_mtime_ns))
+        self.assertEqual(len(written), 1)
+        self.assertEqual((len(self.calls("daemon-reload")), len(self.calls("enable"))), (1, 1))
+
+    def test_a_moved_herdr_rewrites_the_same_unit(self):
         self.run_cli("enable")
-        with mock.patch.dict(os.environ, {"PATH": f"{self.bin}:/opt/new:/usr/bin:/bin"}):
+        moved = self.root / "moved"
+        moved.mkdir()
+        (self.bin / "herdr").rename(moved / "herdr")
+        with mock.patch.dict(os.environ, {"PATH": f"{moved}:{os.environ['PATH']}"}):
             self.assertEqual(self.run_cli("enable")[0], 0)
-        self.assertIn("/opt/new", self.unit.read_text())
+        self.assertIn(f'ExecStart="{moved}/herdr" server', self.unit.read_text())
         self.assertEqual(len(self.calls("daemon-reload")), 2)
+
+    def test_a_manager_that_does_not_say_its_path_still_leaves_the_system_folders(self):
+        self.flag("fail-show-environment")
+        self.assertEqual(self.run_cli("enable")[0], 0)
+        self.assertIn(f"{self.bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"", self.unit.read_text())
+
+    def test_an_unreadable_unit_is_one_line_and_not_an_exception(self):
+        refused = PermissionError(13, "Permission denied", str(self.unit))
+        with mock.patch.object(herdr.safe_fs, "capture_state", side_effect=refused):
+            for action in ("enable", "disable", "status"):
+                code, lines = self.run_cli(action)
+                self.assertEqual((code, len(lines)), (1, 1))
+                self.assertIn("session autostart: failed ([Errno 13] Permission denied", lines[0])
+
+    def uninstall_line(self):
+        import installer
+        arguments = mock.Mock(scope="global", dry_run=False, runtimes=None, target=None)
+        with mock.patch.object(installer, "resolve_runtimes", return_value=list(installer.RUNTIMES)), \
+                mock.patch.object(installer.runtime_activation, "deactivate", return_value=None), \
+                mock.patch.object(installer.codex_launcher, "uninstall", return_value={"status": "not-installed"}), \
+                mock.patch.object(installer.manifest, "_manifest_path", return_value=self.root / "none"), \
+                mock.patch.object(installer.manifest, "_load_manifest", return_value=None), \
+                mock.patch.object(herdr, "restore_history_key", return_value={"status": "unchanged"}), \
+                mock.patch.object(installer.bootstrap, "uninstall_fleet_launchers", return_value=[]), \
+                mock.patch.object(installer.bootstrap, "uninstall_compute_hosts", return_value={"status": "not-installed"}):
+            result = installer.cmd_uninstall(arguments)
+        return [line for line in result["lines"] if "herdr autostart" in line]
+
+    def test_a_full_uninstall_takes_the_unit_back_or_says_when_to_repeat(self):
+        self.run_cli("enable")
+        self.flag("active")
+        [line] = self.uninstall_line()
+        self.assertIn("disabled (", line)
+        self.assertIn("repeat after the next boot", line)
+        self.assertTrue(self.unit.exists() and not self.wants.is_symlink())
+        self.flag("active", False)
+        self.assertEqual(self.uninstall_line(), ["uninstall: herdr autostart — disabled"])
+        self.assertFalse(self.unit.exists())
 
     def test_disable_takes_everything_back(self):
         self.assertEqual(self.run_cli("disable"), (0, ["session autostart: disabled"]))

@@ -305,6 +305,23 @@ def _autostart_unavailable() -> str:
     return "" if ok else "no systemd user manager answers (" + detail.splitlines()[0] + ")"
 
 
+def _autostart_search_path(command: Path) -> str:
+    """PATH for Herdr and every window it opens: install locations, then the user manager's own.
+
+    Never the caller's. An agent session puts folders of its own first (its guarded
+    `rm`, a worker's home); in the unit they would reach every window after the
+    session is gone, and each session would write a different file. Each window's
+    shell startup adds the rest, as it does today.
+    """
+    import distribution
+    import session_shell_install
+    _, report = _systemctl("show-environment")
+    system = next((row[len("PATH="):] for row in report.splitlines() if row.startswith("PATH=/")),
+                  "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    installed = (session_shell_install._bin(), distribution.bin_dir(), command.parent)
+    return ":".join(dict.fromkeys([*map(str, installed), *system.split(":")]))
+
+
 def _autostart_body(command: Path, env) -> bytes:
     """The unit that starts what a person's first `herdr` starts.
 
@@ -316,9 +333,10 @@ def _autostart_body(command: Path, env) -> bytes:
     windows are not the first to be picked.
     """
     import distribution
+    values = {"PATH": _autostart_search_path(command),
+              **{name: env[name] for name in ("XDG_CONFIG_HOME", "HERDR_CONFIG_PATH") if env.get(name)}}
     environment = "".join(
-        distribution._systemd_environment_line(name, env[name]) + "\n"
-        for name in ("PATH", "XDG_CONFIG_HOME", "HERDR_CONFIG_PATH") if env.get(name))
+        distribution._systemd_environment_line(name, value) + "\n" for name, value in values.items())
     return (
         "[Unit]"
         + _AUTOSTART_MARK.decode()
@@ -352,8 +370,12 @@ def _linger_note() -> str:
 
 
 def autostart_status() -> dict:
-    path, before, foreign = _autostart_file()
-    result = {"path": str(path), "changed": False, "detail": ""}
+    result = {"path": "", "changed": False, "detail": ""}
+    try:
+        path, before, foreign = _autostart_file()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {**result, "status": "failed", "detail": str(exc)}
+    result["path"] = str(path)
     if before.kind == "missing" or foreign:
         return {**result, "status": "disabled"}
     reason = _autostart_unavailable()
@@ -369,18 +391,18 @@ def set_autostart(enabled: bool, *, dry_run=False, env=None, which=None) -> dict
 
     Neither direction starts or stops a Herdr: the choice takes effect at the next boot.
     """
-    import distribution
     env = os.environ if env is None else env
-    path, before, foreign = _autostart_file()
-    result = {"path": str(path), "changed": False, "detail": ""}
-    if not enabled and before.kind == "missing":
-        return {**result, "status": "disabled"}
-    if foreign:
-        return {**result, "status": "preserved-foreign", "detail": f"{path} is not Hearting's"}
-    reason = _autostart_unavailable()
-    if reason:
-        return {**result, "status": "skipped", "detail": reason}
+    result = {"path": "", "changed": False, "detail": ""}
     try:
+        path, before, foreign = _autostart_file()
+        result["path"] = str(path)
+        if not enabled and before.kind == "missing":
+            return {**result, "status": "disabled"}
+        if foreign:
+            return {**result, "status": "preserved-foreign", "detail": f"{path} is not Hearting's"}
+        reason = _autostart_unavailable()
+        if reason:
+            return {**result, "status": "skipped", "detail": reason}
         auth = safe_fs.authority(path, owner="herdr-autostart", allowed_paths=(path,), expected=before)
         if not enabled:
             if dry_run:
@@ -412,7 +434,7 @@ def set_autostart(enabled: bool, *, dry_run=False, env=None, which=None) -> dict
                 return {**result, "status": "failed", "changed": True, "detail": detail}
         return {**result, "status": "enabled", "changed": True,
                 "detail": _linger_note() or "Herdr starts at the next boot"}
-    except (OSError, safe_fs.SafetyError, distribution.DistributionError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:  # SafetyError, DistributionError included
         return {**result, "status": "failed", "detail": str(exc)}
 
 

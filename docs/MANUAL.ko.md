@@ -460,9 +460,11 @@ hearting run peer-steward retire <이름|창>
   이어진다. 아무도 보지 않을 때도 사용량이 들기 때문에 기본은 꺼짐이다. 지금
   떠 있는 Herdr는 켤 때도 끌 때도 건드리지 않는다. `status`로 보고 `disable`로
   되돌린다. 로그인 전에 켜지려면 `loginctl enable-linger`가 필요하며, 빠져
-  있으면 명령이 알려 준다. `PATH`는 켤 때의 값을 적어 두므로 에이전트 CLI의
-  설치 위치가 바뀌면 `enable`을 다시 실행한다. macOS나 컨테이너처럼 systemd
-  사용자 관리자가 없는 곳에서는 까닭만 한 줄로 말하고 아무것도 하지 않는다.
+  있으면 명령이 알려 준다. 어느 창에서 켜도 같은 파일이 된다. `PATH`에는
+  하팅과 Herdr가 설치된 곳과 시스템 기본값만 적고, 나머지는 창마다 셸 설정
+  (`.zshrc` 등)이 더한다. Herdr의 설치 위치가 바뀌면 `enable`을 다시 실행한다.
+  macOS나 컨테이너처럼 systemd 사용자 관리자가 없는 곳에서는 까닭만 한 줄로
+  말하고 아무것도 하지 않는다.
 - **서버가 멈춰서 Herdr 작업 공간을 다른 호스트에서 되살리고 싶음**:
   `hearting session recovery list`로 동기화된 복구 기록을 보고,
   `hearting session recovery restore --record <출처> --into <새 짧은 경로>`를

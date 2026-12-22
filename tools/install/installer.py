@@ -73,6 +73,11 @@ def _ensure_herdr_history_key(launcher_results, *, dry_run=False):
         return {"status": "skipped-launcher", "changed": False}
     return herdr_integration.ensure_history_key(str(target), dry_run=dry_run)
 
+
+def _autostart_text(result):
+    return result["status"] + (f" ({result['detail']})" if result["detail"] else "")
+
+
 # Exit codes map one-to-one to the PRD CLI table.
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -1302,7 +1307,7 @@ def cmd_uninstall(args):
         history_restore = herdr_integration.restore_history_key(dry_run=args.dry_run)
         lines.append("uninstall: herdr history key — " + history_restore["status"])
         autostart = herdr_integration.set_autostart(False, dry_run=args.dry_run)
-        lines.append("uninstall: herdr autostart — " + autostart["status"])
+        lines.append("uninstall: herdr autostart — " + _autostart_text(autostart))
         fleet_launchers = bootstrap.uninstall_fleet_launchers(dry_run=args.dry_run)
         for fleet_launcher in fleet_launchers:
             status = fleet_launcher["status"]
@@ -1888,8 +1893,7 @@ def cmd_session(args):
                   else herdr_integration.set_autostart(args.action == "enable", dry_run=args.dry_run))
         return {"operation": operation, "session_autostart": result, "checks": [], "drift": [],
                 "exit": EXIT_FAIL if result["status"] in ("failed", "preserved-foreign") else EXIT_OK,
-                "lines": ["session autostart: " + result["status"]
-                          + (f" ({result['detail']})" if result["detail"] else "")]}
+                "lines": ["session autostart: " + _autostart_text(result)]}
     if args.session_command == "recovery":
         return herdr_recovery.run(args)
     harness, session_id, err = _resolve_session_identity(args)
