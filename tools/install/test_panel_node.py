@@ -184,7 +184,10 @@ class NodelessHostTest(unittest.TestCase):
         self.assertFalse(node_runtime._node_root().exists())
         self.assertFalse(any("패널 꺼짐" in line for line in update["lines"]), update["lines"])
         self.assertIsNone(installer._panel_off_line())  # what an up-to-date `update` ends with
-        self.assertEqual(session_shell_install._entry().find_node(), str(folder / "node"))
+        entry = session_shell_install._entry()
+        self.assertEqual(entry.find_node(), str(folder / "node"))
+        with mock.patch.object(subprocess, "check_output", side_effect=AssertionError("a window probes no Node")):
+            self.assertEqual(entry.find_node(probe=False), str(folder / "node"))  # what a new window runs
 
     def test_non_interactive_verify_and_update_keep_a_node_in_the_user_bin(self):
         folder = self.user_node("home/.local/bin")
@@ -286,6 +289,10 @@ class NodelessHostTest(unittest.TestCase):
         self.assertEqual(entry.find_node(), str(managed))
         old.write_text("#!/bin/sh\necho v22.1.0\n")
         self.assertEqual(entry.find_node(), str(old))
+        old.write_text("#!/bin/sh\necho v12.22.9\n")
+        with self.network():
+            self.activate()  # records the copy the panel was built with
+        self.assertEqual(entry.find_node(probe=False), str(managed))  # a window takes it, unprobed
         self.assertEqual(entry.MIN_NODE, node_runtime.MIN_NODE)
 
 

@@ -154,7 +154,7 @@ def _record_node():
     """Keep the Node the assets were just built with: a later caller's PATH may miss it."""
     module = _entry()
     node = module.find_node()
-    if not node:
+    if not node or module._below_minimum(node):
         return
     path, payload = module.node_record(), (module.real_node(node) + "\n").encode()
     before = safe_fs.capture_state(path, include_payload=True)

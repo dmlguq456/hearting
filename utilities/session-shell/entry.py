@@ -81,11 +81,7 @@ def _installed_nodes():
                       key=_nvm_version, reverse=True)
 
 
-def _usable(node):
-    return bool(node) and os.access(node, os.X_OK) and not _below_minimum(str(node))
-
-
-def find_node():
+def find_node(probe=True):
     """The Node the panel is built and run with, whatever PATH the caller has.
 
     A caller's PATH is not the window's (`ssh host 'hearting verify'` misses
@@ -93,14 +89,20 @@ def find_node():
     PATH's, then one already installed on this host. Asset preparation, status
     and window launch share this answer, so all use one ABI. A PATH Node below
     the floor is returned only when there is no other.
+
+    A window opens with ``probe=False``: no Node is started just to read its
+    version, and the record only ever holds one that met the floor.
     """
+    def usable(node):
+        return bool(node) and os.access(node, os.X_OK) and not (probe and _below_minimum(str(node)))
+
     recorded = _recorded_node()
-    if _usable(recorded):
+    if usable(recorded):
         return recorded
     on_path = shutil.which("node")
-    if on_path and not _below_minimum(on_path):
+    if on_path and not (probe and _below_minimum(on_path)):
         return on_path
-    return next((str(node) for node in _installed_nodes() if _usable(node)), on_path)
+    return next((str(node) for node in _installed_nodes() if usable(node)), on_path)
 
 
 def real_node(node):
@@ -211,7 +213,7 @@ def main(argv=None):
     if (os.environ.get("HEARTING_SHELL_SOCKET") or not sys.stdin.isatty() or not sys.stdout.isatty()
             or not session_shell.policy()[0] or not interactive(harness, native_args)):
         original()
-    node = find_node()
+    node = find_node(probe=False)
     if not node:
         original()
     # The launcher owns the PTY. A display worker only borrows its descriptor.
