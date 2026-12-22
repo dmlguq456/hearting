@@ -86,9 +86,11 @@ transcript's location). Once the successor accepts, the routes, supervisor role
 and watches are its own, and the old window closes when it is idle with an empty
 composer and no open form, leaving its cell and name to the successor. The
 successor replies with its accept command's `say=` line, which says why an old
-window is still open; it closes by itself once that clears. If work arrives first, run the same command again; the same successor receives the
-newer card. A failed start leaves the session as it was. For a session a
-supervisor or user names, `--from <세션> --kind <하네스>` does the same.
+window is still open; it closes by itself once that clears. If work arrives
+first, run the same command again: the same successor gets the newer card, or a
+new one starts if its window was closed. A failed start or a successor closed
+first leaves this session open. `--from <세션> --kind <하네스>` does the same for
+a session a supervisor or user names.
 
 A nonce-bounded idle card request is answered with the card itself
 between the request's marker lines, with no tool call. The turn-end observer

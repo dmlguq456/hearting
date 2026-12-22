@@ -3047,7 +3047,7 @@ Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
 the existing seat ledger; a handoff to a new session moves it into that successor's own
-marker and arms its open watches again. The ledger preserves the original explicit/watch/start evidence,
+marker and carries its open watches on from their armed baseline. The ledger preserves the original explicit/watch/start evidence,
 its generation and exact target, and any unresolved watch identity while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original
@@ -3359,14 +3359,11 @@ successor then takes the predecessor's name. Another session
 uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
-Git) unless `--cwd` names another. `--beside` fixes the reference tab and
-placement stays inside it: an explicit `--beside` splits the reference pane
-itself however full that tab already is, while a start that merely borrows
-the calling pane keeps the fewer-than-four rule above; it does not select
-the split direction; `--pane` retains explicit reuse. Placement follows the window
+Git) unless `--cwd` names another. `--beside` fixes the reference tab,
+not the split direction; `--pane` retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
-A name over Herdr's 32 characters is refused before any pane opens.
+A name over 32 characters is refused before any pane opens.
 A start that opened its pane by splitting a pane of the reference tab then
 arranges that tab once with the same `pane tidy` arrangement inside its own
 workspace claim (tidy re-enters it); an already matching grid moves nothing.
@@ -3391,7 +3388,7 @@ Uncertain readiness leaves the new pane retained with its reuse command in the r
 Once the successor accepts and the predecessor is idle, the booked `retire` sends
 one normal exit action (Claude `/exit` + Enter; Codex/OpenCode Ctrl+D) and closes
 that pane only after its original shell returns and the recorded agent PID/start
-identity is gone. Prompt helpers in that shell's foreground group do not count
+identity is gone; a successor confirmed over first cancels it. Prompt helpers in that shell's foreground group do not count
 as a live agent; unreadable identity remains unconfirmed. A refused start closes
 its own newly split pane only when the same shell is agent-free and its visible
 screen is unchanged from the stable snapshot recorded before native start.
