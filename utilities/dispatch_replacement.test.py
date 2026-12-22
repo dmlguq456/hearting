@@ -3085,7 +3085,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual((result['state'], result['reason'], result['next_action'], result['retry_when']),
                          ('needs-attention', 'handover-unreadable', 'same-command', wait.retry_when), result)
         # Judged again after the launch: the lineage reads now, so the same command is the way on.
-        self.assertEqual(result['detail'], f'attempt {aid}, registered parent parent: readable again on a second look')
+        self.assertEqual(result['detail'], f'attempt {aid}, registered parent parent: readable again now')
         self.assertEqual((result['attempt_id'], result['launcher_exit']), (aid, 73))
         self.assertIn('lineage-observation-changed', result['launcher_diagnostic'])
         self.assertNotIn('required_action', result)
