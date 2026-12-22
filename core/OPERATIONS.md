@@ -3959,6 +3959,8 @@ one carrier.
 - A row whose endpoint was not proven (`receipt=peer-endpoint-unverified`) is outside
   this class: no carrier can deliver it, so it keeps none and remains the sender's
   one-hour notice target. After one hour the sender is notified for pending messages.
+  Nobody is warned, by that notice or a cancellation's, about a message the request
+  ledger sent by itself (its re-ask reminder, its expiry or window-closed notice).
   Skip that one-hour warning for a row the recipient's native I/O already took
   (`queued` with `handed_over_at`; a Codex queue held behind an interrupted turn still
   waits); if its delivery is then cancelled because the recipient ended, the sender is

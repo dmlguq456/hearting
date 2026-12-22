@@ -325,6 +325,73 @@ class RecordAndFlowTest(Fixture):
                         self.assertTrue(self._delay_warning(ref, 3601, False))
                         self.assertFalse(self._delay_warning(ref, 3601, True))
 
+    def test_only_written_messages_are_reported_undelivered_after_the_recipient_ended(self):
+        # The ledger's own re-ask and closure notice were written by nobody: neither side is told
+        # that they did not arrive, by the cancel notice or by the one-hour warning.
+        import peer_steward_native
+        import dispatch_seat_handover as handover
+        self.patch(sys, "path", [*sys.path, str(_HERE.parent / "tools")])
+        from fleet.collectors import steward
+        ended = set()
+
+        def lifetime(harness, sid, *a, **k):
+            return "ended" if sid in ended else "live"
+
+        self.patch(peer_steward, "_schedule_message_obligation", self._orig_schedule)
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        self.patch(peer_steward, "_current_shell_binding", lambda h, s: (None, "attachment-missing"))
+        self.patch(peer_steward, "native_lifetime", lifetime)
+        self.patch(peer_steward_native, "native_lifetime", lifetime)
+        self.patch(steward, "session_liveness", lifetime)
+        self.patch(handover, "_chain_end", lambda graph, h, s: (s, "self"))
+        shown = []
+
+        def runner():
+            for _ in range(3):
+                store = peer_obligations.ObligationStore()
+                for duty in store.list():
+                    if duty["state"] not in ("complete", "cancelled"):
+                        peer_steward._resume_message_obligation(duty, store)
+
+        def boundary():
+            stream = io.StringIO()
+            with mock.patch.object(time, "time", return_value=time.time() + 7200):
+                peer_message.emit_peer_context({"harness": A[0], "session_id": A[1]}, "PostToolUse",
+                                               stream=stream, native_delivery=True)
+            shown.append(stream.getvalue())
+
+        start = time.time()
+        request_id, _ = self.new_request(title="t")
+        original = pr.load(request_id)["revisions"][0]["transfer_ref"]
+        ended.add(B[1])
+        for days in (0, 4, 8):
+            pr.maintain(now=start + days * 86400)
+            runner()
+            boundary()
+        record = pr.load(request_id)
+        self.assertEqual((record["state"], bool(record["reask"].get("ref"))), ("cancelled", True))
+        seen = "".join(shown)
+        self.assertEqual(seen.count("Your peer message ref"), 1, seen)
+        self.assertEqual(seen.count("Your peer message ref %s " % original), 1, seen)
+        self.assertEqual(seen.count("요청 %s 만료:" % request_id), 1, seen)
+        self.assertNotIn("1시간 이상 전달 미확인", seen)
+
+        # The requester ends before its closure notice arrives: the session named as that
+        # notice's sender did not write it either.
+        ended.clear()
+        second, _ = self.new_request("second", title="t2")
+        ended.add(B[1])
+        for days in (0, 4, 8):
+            pr.maintain(now=start + days * 86400)
+            runner()
+        closure = pr.load(second)["cancel"]["notice_ref"]
+        self.assertEqual(peer_message._read_pending(closure)["state"], "pending")
+        ended.add(A[1])
+        runner()
+        store = peer_obligations.ObligationStore()
+        self.assertEqual(store.get("message-" + closure)["observation"]["reason"], "recipient-session-ended")
+        self.assertIsNone(store.get("delay-" + closure))
+
     def test_report_reaches_the_requester_as_one_line_and_names_the_report(self):
         request_id, _ = self.new_request()
         self.report(B, request_id, result="수정 후 병합 - head 7403b0a")

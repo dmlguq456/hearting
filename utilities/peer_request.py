@@ -1334,10 +1334,25 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     return False
 
 
+def _ledger_sent(row):
+    """Whether the request ledger sent this row by itself: its re-ask or its closure notice.
+
+    A follow-up someone wrote carries its sealed ``request`` field; the re-ask only the
+    follow-up ref. A closure notice is the one its automatically closed record names."""
+    if row.get("request") is not None:
+        return False
+    if any((parse_ref(ref) or {}).get("role") == "followup" for ref in row.get("refs") or ()):
+        return True
+    named = re.match(r"요청 (rq-[0-9a-f]{6}) ", row.get("text") or "")
+    cancel = (load(named[1]) or {}).get("cancel") if named else None
+    return (isinstance(cancel, dict) and cancel.get("deadline") is True
+            and cancel.get("notice_ref") == row.get("ref"))
+
+
 def suppress_sender_delay_notice(row, *, overdue=False):
     """Whether this row needs no new "still pending delivery" warning.
 
-    The request it carries as the original got an answer (a report on the original does not
+    Nobody wrote it (:func:`_ledger_sent`), or the request it carries as the original got an answer (a report on the original does not
     answer a follow-up), or its requester withdrew it. For the ``overdue`` one-hour warning
     only, also a row the recipient's native I/O already took (``queued`` with
     ``handed_over_at``; an ``unverified`` write is not known to have arrived, and a Codex queue
@@ -1349,6 +1364,8 @@ def suppress_sender_delay_notice(row, *, overdue=False):
         return False
     if (overdue and row["state"] == "queued" and type(row.get("handed_over_at")) in (int, float)
             and not codex_queue_hold(row)):
+        return True
+    if _ledger_sent(row):
         return True
     seal = row.get("request")
     if not valid_seal(seal) or seal["role"] not in ("request", "followup"):
