@@ -1889,7 +1889,8 @@ holds its lock. Missing, unreadable or corrupt state, an unavailable reader or a
 exhausted namespace leaves the number absent. Native suffixes and session-id hashes
 are allocator inputs only. No user input or flag is needed.
 
-Merge with `hearting run merge-line <PR>`. Sessions and worktrees for the same
+Merge with `hearting run merge-line <PR> [<PR> …]`; PRs named in one call are
+validated as one batch. Sessions and worktrees for the same
 GitHub repository share one user-state FIFO `flock`. A lone PR retains the
 existing latest-base/head-CI path. Multiple waiting PRs are merged in order into
 an isolated integration branch and tested together through a temporary PR. Only

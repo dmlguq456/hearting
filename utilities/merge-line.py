@@ -121,6 +121,10 @@ class GitCommandFailure(MergeError):
         return "\n".join(lines)
 
 
+def pr_list(prs):
+    return ",".join(f"#{pr}" for pr in prs)
+
+
 def pid_start(pid):
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -138,14 +142,21 @@ def state_directory(repository):
 
 
 class MergeTurn:
-    """The short bookkeeping lock gives the long-lived flock FIFO order."""
+    """The short bookkeeping lock gives the long-lived flock FIFO order.
 
-    def __init__(self, directory, pr, emit=print, interval=1):
-        self.directory, self.pr = Path(directory), pr
+    One caller may bring several PRs: each has its own row under the caller's
+    token, all added in one locked write, so any holder collects them together.
+    """
+
+    def __init__(self, directory, *prs, emit=print, interval=1):
+        self.directory, self.prs = Path(directory), list(dict.fromkeys(prs))
         self.emit, self.interval = emit, interval
         self.token = uuid.uuid4().hex
         self.guard_fd = self.turn_fd = None
-        self.result = None
+        self.results = {}
+
+    def unsettled(self):
+        return [pr for pr in self.prs if pr not in self.results]
 
     @contextlib.contextmanager
     def guard(self):
@@ -184,16 +195,17 @@ class MergeTurn:
             self.turn_fd = os.open(self.directory / "merge.lock", flags, 0o600)
             with self.guard():
                 rows = self.read()
-                rows.append({"token": self.token, "pr": self.pr, "pid": os.getpid(),
-                             "start": pid_start(os.getpid()), "holding": False})
+                rows.extend({"token": self.token, "pr": pr, "pid": os.getpid(),
+                             "start": pid_start(os.getpid()), "holding": False} for pr in self.prs)
                 self.save(rows)
             last = None
             while True:
                 with self.guard():
                     rows = self.read()
                     position = next(i for i, row in enumerate(rows) if row["token"] == self.token)
-                    if "result" in rows[position]:
-                        self.result = rows[position]["result"]
+                    self.results = {row["pr"]: row["result"] for row in rows
+                                    if row["token"] == self.token and "result" in row}
+                    if not self.unsettled():
                         return self
                     if position == 0:
                         try:
@@ -203,13 +215,13 @@ class MergeTurn:
                         else:
                             rows[0]["holding"] = True
                             self.save(rows)
-                            self.emit(f"merge-line: turn PR=#{self.pr}")
+                            self.emit(f"merge-line: turn PR={pr_list(self.prs)}")
                             return self
                     ahead = rows[position - 1]["pr"] if position else "unknown"
                     waiting_position = position + (0 if rows[0]["holding"] else 1)
                     status = (waiting_position, ahead)
                     if status != last:
-                        self.emit(f"merge-line: waiting PR=#{self.pr} position={waiting_position} ahead=#{ahead}")
+                        self.emit(f"merge-line: waiting PR={pr_list(self.prs)} position={waiting_position} ahead=#{ahead}")
                         last = status
                 time.sleep(self.interval)
         except BaseException:
@@ -228,8 +240,8 @@ class MergeTurn:
                 if row["pr"] == pr and "result" not in row:
                     row["result"] = result
             self.save(rows)
-            if pr == self.pr:
-                self.result = result
+            if pr in self.prs:
+                self.results[pr] = result
 
     def __exit__(self, *_):
         try:
@@ -854,9 +866,10 @@ def merge_batch(client, prs, settle, emit=print, sleep=time.sleep, admitted=lamb
 
 
 def run_turn(client, turn, emit=print, sleep=time.sleep):
-    if turn.result is not None:
-        emit(turn.result["message"])
-        return turn.result["ok"]
+    for result in turn.results.values():  # settled by the holders before this turn
+        emit(result["message"])
+    if not turn.unsettled():
+        return all(result["ok"] for result in turn.results.values())
     recover_integrations(client, emit=emit)
     # One brief admission window coalesces simultaneous callers. A backlog
     # accumulated during the preceding CI is already available immediately.
@@ -875,13 +888,14 @@ def run_turn(client, turn, emit=print, sleep=time.sleep):
         merge_batch(client, prs, turn.settle, emit=emit, sleep=sleep,
                     admitted=lambda pr: pr in turn.collect())
     else:
-        try:
-            commit = merge_pr(client, turn.pr, emit=emit, sleep=sleep)
-            turn.settle(turn.pr, outcome(turn.pr, True, commit or "already merged"))
-        except MergeError as exc:
-            turn.settle(turn.pr, outcome(turn.pr, False, exc))
-            emit(turn.result["message"])
-    return turn.result["ok"]
+        for pr in turn.unsettled():
+            try:
+                commit = merge_pr(client, pr, emit=emit, sleep=sleep)
+                turn.settle(pr, outcome(pr, True, commit or "already merged"))
+            except MergeError as exc:
+                turn.settle(pr, outcome(pr, False, exc))
+                emit(turn.results[pr]["message"])
+    return all(result["ok"] for result in turn.results.values())
 
 
 def remind_backlog(pr):
@@ -896,34 +910,37 @@ def remind_backlog(pr):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pr", type=int, help="PR number in the current GitHub repository")
+    parser.add_argument("prs", metavar="PR", type=int, nargs="+",
+                        help="PR number in the current GitHub repository; several are validated as one batch")
     args = parser.parse_args()
-    if args.pr < 1:
+    if min(args.prs) < 1:
         parser.error("PR number must be positive")
     def interrupted(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
+    turn = None
+    def unfinished():
+        return pr_list((turn.unsettled() if turn else None) or args.prs)
     try:
         client = GitHub()
         def emit(line):
             value = str(line)
             print(value if "\nOriginal Git " in value else one_line(value), flush=True)
-        with MergeTurn(state_directory(client.identity), args.pr, emit=emit) as turn:
+        turn = MergeTurn(state_directory(client.identity), *args.prs, emit=emit)
+        with turn:
             merged = run_turn(client, turn, emit=emit)
-        if merged:          # (outside the turn: the next caller does not wait on the reminder)
-            remind_backlog(args.pr)
+        for pr, result in turn.results.items():
+            if result["ok"]:  # (outside the turn: the next caller does not wait on the reminder)
+                remind_backlog(pr)
         return 0 if merged else 1
     except KeyboardInterrupt:
-        print(f"merge-line: stopped PR=#{args.pr}; turn released", flush=True)
+        print(f"merge-line: stopped PR={unfinished()}; turn released", flush=True)
         return 130
     except (MergeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-        if isinstance(exc, GitCommandFailure):
-            print(f"merge-line: failed PR=#{args.pr}: {one_line(exc)}; turn released\n{exc.report()}", flush=True)
-        else:
-            print(f"merge-line: failed PR=#{args.pr}: {one_line(exc)}; turn released", flush=True)
+        failed = f"merge-line: failed PR={unfinished()}: {one_line(exc)}; turn released"
+        print(f"{failed}\n{exc.report()}" if isinstance(exc, GitCommandFailure) else failed, flush=True)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
