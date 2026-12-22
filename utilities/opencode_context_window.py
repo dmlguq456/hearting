@@ -134,7 +134,11 @@ def _new_probe_marker() -> str:
 
 
 def _proc_state_and_start(pid: int) -> tuple[str, str] | None:
-    """(state, starttime) from /proc/<pid>/stat, or None when it is gone."""
+    """(state, starttime) of one process, or None when it is gone."""
+    if sys.platform == "darwin":
+        import process_row
+        found = process_row.observed(pid)[1]
+        return None if found is None else (found["state"], found["start"])
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
@@ -144,6 +148,14 @@ def _proc_state_and_start(pid: int) -> tuple[str, str] | None:
         return tail[0], tail[19]
     except (IndexError, ValueError):
         return None
+
+
+def _environ(pid: int) -> list[bytes]:
+    """The environment entries of one process; OSError when it is gone or cannot be read."""
+    if sys.platform == "darwin":
+        import process_row
+        return process_row.lineage_environ(pid)
+    return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
 
 
 def _marker_processes(marker: str) -> list[tuple[int, str]]:
@@ -157,24 +169,25 @@ def _marker_processes(marker: str) -> list[tuple[int, str]]:
     """
     wanted = f"{_PROBE_MARKER_ENV}={marker}".encode()
     found: list[tuple[int, str]] = []
-    try:
-        entries = tuple(Path("/proc").iterdir())
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
+    if sys.platform == "darwin":
+        import process_row
+        pids = process_row.pids() or ()
+    else:
+        try:
+            pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+        except OSError:
+            return found
+    for pid in pids:
         if pid <= 1 or pid == os.getpid():
             continue
         identity = _proc_state_and_start(pid)
         if identity is None or identity[0] in ("Z", "X"):
             continue
         try:
-            environ = (entry / "environ").read_bytes()
+            environ = _environ(pid)
         except OSError:
             continue
-        if wanted in environ.split(b"\0"):
+        if wanted in environ:
             found.append((pid, identity[1]))
     return found
 
@@ -203,16 +216,17 @@ def _signal_marker_processes(marker: str, sig: int,
     for pid, start in known:
         candidates.setdefault(pid, start)
     signaled: list[tuple[int, str]] = []
-    for pid, start in candidates.items():
+    # The newest first: on macOS a child is told by its parent's environment while the parent lives.
+    for pid, start in sorted(candidates.items(), reverse=True):
         if pid <= 1 or pid == os.getpid():
             continue
         if not _marker_process_alive(pid, start):
             continue
         try:
-            environ = Path(f"/proc/{pid}/environ").read_bytes()
+            environ = _environ(pid)
         except OSError:
             continue
-        if wanted not in environ.split(b"\0"):
+        if wanted not in environ:
             continue
         # Re-read the start time immediately before signaling: the environ
         # check above proves the process is a marker carrier, this proves it

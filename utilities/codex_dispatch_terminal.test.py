@@ -1008,41 +1008,102 @@ class CodexDispatchTerminalTest(unittest.TestCase):
 
 class PrimaryWorktreeOnceTest(unittest.TestCase):
     """HOOK-LATENCY: an OpenCode turn's status inspected 16 attempts and ran
-    `git worktree list` for each; 8 of 9 named one NAS repository (0.65 s each)."""
+    `git worktree list` for each; 8 of 9 named one NAS repository (0.65 s each).
+    A plain checkout needs no listing at all; other layouts ask it once."""
 
-    def test_one_listing_per_repository_and_a_failure_is_asked_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            main = Path(tmp) / "main"
-            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-            def git(*args):
-                subprocess.run(["git", *args], check=True, env=env, capture_output=True)
-            git("init", "-q", str(main))
-            git("-C", str(main), "-c", "user.name=t", "-c", "user.email=t@e",
-                "commit", "-q", "--allow-empty", "-m", "base")
-            linked = [Path(tmp) / f"wt-{index}" for index in range(2)]
-            for index, path in enumerate(linked):
-                git("-C", str(main), "worktree", "add", "-q", "-b", f"b{index}", str(path))
-            listings = []
-            real_run = subprocess.run
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        self.listings = []
+        self.cache = terminal._PRIMARY_WORKTREES
+        patcher = mock.patch.dict(self.cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-            def counted(command, *args, **kwargs):
-                if command[-3:] == ["worktree", "list", "--porcelain"]:
-                    listings.append(command[2])
-                return real_run(command, *args, **kwargs)
+    def git(self, *args):
+        return subprocess.run(["git", *args], check=True, env=self.env,
+                              capture_output=True, text=True).stdout
 
-            cache = getattr(terminal, "_PRIMARY_WORKTREES", {})
-            with mock.patch.dict(cache, clear=True), \
-                    mock.patch.object(terminal.subprocess, "run", side_effect=counted):
-                answers = [terminal._primary_worktree(path.resolve())
-                           for path in (*linked, linked[0], main)]
-                self.assertEqual(answers, [main.resolve()] * 4)
-                self.assertEqual(len(listings), 1, listings)
-                cache.clear()
-                with mock.patch.object(terminal.subprocess, "run",
-                                       side_effect=OSError("git unavailable")):
-                    self.assertIsNone(terminal._primary_worktree(linked[1].resolve()))
-                self.assertEqual(cache, {})
-                self.assertEqual(terminal._primary_worktree(linked[1].resolve()), main.resolve())
+    def commit(self, repository):
+        self.git("-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@e",
+                 "commit", "-q", "--allow-empty", "-m", "base")
+
+    def linked(self, repository, name, count=2):
+        paths = [self.base / f"{name}-{index}" for index in range(count)]
+        for index, path in enumerate(paths):
+            self.git("-C", str(repository), "worktree", "add", "-q", "-b", f"{name}{index}",
+                     str(path))
+        return paths
+
+    def listed_primary(self, where):
+        first = self.git("-C", str(where), "worktree", "list", "--porcelain").splitlines()[0]
+        return Path(first[len("worktree "):]).resolve()
+
+    def answers(self, *wheres):
+        """Each answer equals the listing's first entry; return how often it was listed."""
+        expected = [self.listed_primary(where) for where in wheres]
+        real_run = subprocess.run
+        self.listings.clear()
+        self.cache.clear()
+
+        def counted(command, *args, **kwargs):
+            if command[-3:] == ["worktree", "list", "--porcelain"]:
+                self.listings.append(command[2])
+            return real_run(command, *args, **kwargs)
+
+        with mock.patch.object(terminal.subprocess, "run", side_effect=counted):
+            self.assertEqual([terminal._primary_worktree(where) for where in wheres], expected)
+        return len(self.listings)
+
+    def test_a_plain_checkout_is_named_without_a_listing(self):
+        main = self.base / "main"
+        self.git("init", "-q", str(main))
+        self.commit(main)
+        linked = self.linked(main, "plain")
+        self.assertEqual(self.answers(*linked, linked[0], main), 0)
+
+    def test_other_layouts_list_once_per_repository(self):
+        separate = self.base / "separate"
+        self.git("init", "-q", "--separate-git-dir", str(self.base / "store"), str(separate))
+        self.commit(separate)
+        self.assertEqual(self.answers(*self.linked(separate, "separate"), separate), 1)
+
+        seed = self.base / "seed"
+        self.git("init", "-q", str(seed))
+        self.commit(seed)
+        bare = self.base / "bare.git"
+        self.git("clone", "-q", "--bare", str(seed), str(bare))
+        self.assertEqual(self.answers(*self.linked(bare, "bare")), 1)
+
+        configured = self.base / "configured"
+        self.git("init", "-q", str(configured))
+        self.commit(configured)
+        linked = self.linked(configured, "configured")
+        self.git("-C", str(configured), "config", "core.worktree", str(configured))
+        self.assertEqual(self.answers(*linked, configured), 1)
+
+    def test_an_unreadable_config_lists_and_a_failure_is_asked_again(self):
+        main = self.base / "main"
+        self.git("init", "-q", str(main))
+        self.commit(main)
+        linked = self.linked(main, "plain")
+        real_read = Path.read_text
+
+        def unreadable(path, *args, **kwargs):
+            if path.name == "config":
+                raise PermissionError("private fixture")
+            return real_read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", unreadable):
+            self.assertEqual(self.answers(*linked), 1)
+        self.cache.clear()
+        with mock.patch.object(terminal.subprocess, "run",
+                               side_effect=OSError("git unavailable")):
+            self.assertIsNone(terminal._primary_worktree(linked[1]))
+        self.assertEqual(self.cache, {})
+        self.assertEqual(terminal._primary_worktree(linked[1]), main)
 
 
 class OpencodeTerminalRecognitionTest(unittest.TestCase):

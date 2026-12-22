@@ -108,10 +108,10 @@ class CollectTest(_Home):
         result, levels = self.levels(off)
         self.assertEqual(levels["artifact-backup"], "paused")
         self.assertEqual(sync_status.worst(result["jobs"]), (None, 0))
-        # (c) switched off, an old file exists (not refreshed for over 2 intervals + grace):
-        # paused with its last observation kept
+        # (c) switched off, an old clean file exists (not refreshed for over 2 intervals + grace):
+        # paused, not a gap, with its last observation kept
         old = int(NOW) - 100000
-        self.put("artifact-backup", state="failed", updated_at=old)
+        self.put("artifact-backup", updated_at=old)
         result, levels = self.levels(off)
         self.assertEqual(levels["artifact-backup"], "paused")
         row = next(row for row in result["jobs"] if row["job"] == "artifact-backup")
@@ -134,12 +134,12 @@ class CollectTest(_Home):
         # the edge of "recent" counts as running, one second older is paused again
         self.put("artifact-backup", state="failed", updated_at=edge)
         self.assertEqual(self.levels(off)[1]["artifact-backup"], "alert")
-        self.put("artifact-backup", state="failed", updated_at=edge - 1)
+        self.put("artifact-backup", state="ok", updated_at=edge - 1)
         result, levels = self.levels(off)
         self.assertEqual(levels["artifact-backup"], "paused")
         self.assertNotIn("scheduled_mismatch", result["jobs"][0])
-        # (b) an old stalled record on a job left off stays quiet
-        self.put("artifact-backup", state="running", stale=1, updated_at=int(NOW) - 100000)
+        # (b) an old "running" record without a stall is only a job left off
+        self.put("artifact-backup", state="running", stale=0, updated_at=int(NOW) - 100000)
         result, levels = self.levels(off)
         self.assertEqual(levels["artifact-backup"], "paused")
         self.assertEqual(sync_status.worst(result["jobs"]), (None, 0))
@@ -150,10 +150,33 @@ class CollectTest(_Home):
         self.assertTrue(result["jobs"][0]["scheduled_mismatch"])
         # no interval: 3600 s default window
         nointerval = {"artifact-backup": {"scheduled": False}}
-        self.put("artifact-backup", state="failed", updated_at=int(NOW) - (2 * 3600 + sync_status.GRACE_SECONDS))
-        self.assertEqual(self.levels(nointerval)[1]["artifact-backup"], "alert")
-        self.put("artifact-backup", state="failed", updated_at=int(NOW) - (2 * 3600 + sync_status.GRACE_SECONDS + 1))
+        self.put("artifact-backup", state="ok", updated_at=int(NOW) - (2 * 3600 + sync_status.GRACE_SECONDS))
+        self.assertEqual(self.levels(nointerval)[1]["artifact-backup"], "none")
+        self.put("artifact-backup", state="ok", updated_at=int(NOW) - (2 * 3600 + sync_status.GRACE_SECONDS + 1))
         self.assertEqual(self.levels(nointerval)[1]["artifact-backup"], "paused")
+
+    def test_switched_off_job_keeps_the_warning_its_old_record_holds(self):
+        off = {"artifact-backup": {"interval_seconds": 600, "scheduled": False}}
+        old = int(NOW) - 100000
+
+        def judged(**over):
+            self.put("artifact-backup", updated_at=old, **over)
+            result, _ = self.levels(off)
+            row = result["jobs"][0]
+            self.assertFalse(row["scheduled"])      # still readable as switched off
+            self.assertNotIn("scheduled_mismatch", row)
+            return row["level"], sync_status.summarize(result["jobs"])
+        warned = {"ok": 0, "running": 0, "warn": 1, "unobserved": 0, "paused": 0}
+        quiet = {"ok": 0, "running": 0, "warn": 0, "unobserved": 0, "paused": 1}
+        for state in ("failed", "alert-failed", "unknown"):
+            self.assertEqual(judged(state=state), ("alert", warned), state)
+        self.assertEqual(judged(state="running", stale=1), ("alert", warned))
+        self.assertEqual(judged(state="ok", alert="clear-failed"), ("warn", warned))
+        self.assertEqual(judged(state="ok"), ("paused", quiet))
+        os.unlink(self.status / "artifact-backup.status")
+        self.assertEqual(self.levels(off)[1], {"artifact-backup": "paused"})     # no status file
+        (self.status / "artifact-backup.status").write_text("not a status file\n", encoding="utf-8")
+        self.assertEqual(self.levels(off)[1], {"artifact-backup": "paused"})     # nothing written to read
 
     def test_links_oversize_and_broken_files_are_unreadable_not_fine(self):
         real = self.root / "real.status"
@@ -377,7 +400,7 @@ class ScreenTest(_Home):
         status = self.rows(vm, "SYSTEM")[-1]
         self.assertIn("paused 1 (last seen ", status)
         self.assertNotIn("never observed", status)
-        self.assertNotIn("sync_alert", vm.system)       # paused still comes before any warning rule
+        self.assertNotIn("sync_alert", vm.system)       # a gap alone is not a warning on a job left off
 
     def test_switched_off_but_running_stall_is_pinned_and_marked_on_the_system_row(self):
         off = {"artifact-backup": {"interval_seconds": 10800, "scheduled": False}}
@@ -390,11 +413,15 @@ class ScreenTest(_Home):
         status = self.rows(vm, "SYSTEM")[-1]
         self.assertIn("set to unscheduled but running 1", status)
         self.assertNotIn("paused", status)
-        # a stale record on the same job left off stays quiet
+        # a stale record on the same job left off stays pinned, no longer counted as running
         self.put("artifact-backup", state="running", stale=1, updated_at=1729500000)
         vm = self.model(self.observation(off), self.news("later news"))
-        self.assertNotIn("sync_alert", vm.system)
-        self.assertNotIn("unscheduled", self.rows(vm, "SYSTEM")[-1])
+        self.assertIn("sync artifact-backup stalled", self.rows(vm)[-3])
+        self.assertIs(vm.system["sync"]["jobs"][0]["scheduled"], False)
+        status = self.rows(vm, "SYSTEM")[-1]
+        self.assertIn("sync warning 1", status)
+        self.assertNotIn("unscheduled", status)
+        self.assertNotIn("paused", status)
 
     def test_time_budget_and_truncated_names_reach_the_screen(self):
         self.put("a-job")

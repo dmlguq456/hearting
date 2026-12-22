@@ -71,6 +71,7 @@ from dispatch_contract import (pidfd_open, process_start_ticks, resolve_agent_ho
                                resolve_dispatch_state_root)  # noqa: E402
 from parent_next_directive import steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
+from process_row import descriptor_path  # noqa: E402
 import shared_readiness  # noqa: E402
 import dispatch_batch_obligations  # noqa: E402
 import herdr_observation  # noqa: E402
@@ -9240,7 +9241,7 @@ def cmd_obligation_runner(args):
     store = peer_obligations.ObligationStore(
         args.state_root, allow_state_root_creation=False)
     try:
-        lock_target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{args.lock_fd}")))
+        lock_target = Path(os.path.realpath(descriptor_path(args.lock_fd) or ""))
         if lock_target != (store.root / peer_obligations.RUNNER_LOCK_NAME).resolve():
             return 70
         os.fstat(args.lock_fd)

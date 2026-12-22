@@ -1386,7 +1386,9 @@ def _pending_dir():
 
 
 @contextlib.contextmanager
-def pending_lock(key="prepare"):
+def pending_lock(key="prepare", *, wait_until=None):
+    """Hold one row's lock. A held lock raises ``BlockingIOError`` at once, or, for a row or
+    ``legacy-receive`` key, once ``wait_until`` (``time.monotonic()``) has passed."""
     if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9-]{1,80}", key):
         raise ValueError("peer-pending-lock-key-invalid")
     pending = _pending_dir()
@@ -1395,7 +1397,14 @@ def pending_lock(key="prepare"):
         with _pending_directory_lock(path):
             yield
         return
-    fd = _locked_pending_file(path)
+    while True:
+        try:
+            fd = _locked_pending_file(path)
+            break
+        except BlockingIOError:
+            if wait_until is None or time.monotonic() >= wait_until:
+                raise
+            time.sleep(0.01)
     try:
         yield
     finally:
@@ -1413,7 +1422,8 @@ def _flock_current(fd, path, info):
     them) would otherwise leave this process holding a lock that the next
     opener, locking a new file at the same path, never sees. False means the
     name moved; the caller closes ``fd`` and retries or reports busy. A held
-    lock raises BlockingIOError so the next normal callback can retry.
+    lock raises BlockingIOError: ``pending_lock`` waits when it was given a
+    limit, else the next normal callback can retry.
     """
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -5714,9 +5724,19 @@ def _opencode_transport_owns_receipt(row, recipient):
     return isinstance(binding, dict) and _same_transfer_session(binding.get("recipient"), recipient)
 
 
-def receive_peer_message(text, recipient, project="", *, summary_text=""):
+# How long a receiver waits for the row lock. A prompt is received once: no later callback looks
+# at a row its window typed, so a receipt given up while the sender still writes `queued` under
+# the lock is lost. The prompt callers' own limits are longer (Claude's hook 10 s, Codex's 30 s;
+# the OpenCode plugin's `receive` child has none). A context boundary bounds its receipts together
+# (``_BOUNDARY_RECEIVE_WAIT_S``).
+_RECEIVE_LOCK_WAIT_S = 1.5
+
+
+def receive_peer_message(text, recipient, project="", *, summary_text="", wait_until=None):
+    """``wait_until`` (``time.monotonic()``) ends the wait for a held row lock before its own limit."""
     try:
-        rc = _receive_peer_message(text, recipient, project, summary_text=summary_text)
+        rc = _receive_peer_message(text, recipient, project, summary_text=summary_text,
+                                   wait_until=wait_until)
         if rc == 0:
             _settle_window_receipt(text, recipient)
         return rc
@@ -5729,7 +5749,7 @@ def receive_peer_message(text, recipient, project="", *, summary_text=""):
             pass
 
 
-def _receive_peer_message(text, recipient, project="", *, summary_text=""):
+def _receive_peer_message(text, recipient, project="", *, summary_text="", wait_until=None):
     """Actual receiver observation; rendering a callback is never this boundary."""
     # A form-2 text is judged as the sealed old-form text it stands for.
     text = expand_display_text(text, recipient)
@@ -5782,7 +5802,9 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
         except (OSError, ValueError, KeyError, TypeError):
             # Do not receipt a reference whose original is absent or damaged.
             return 1
-    with pending_lock(ref or "legacy-receive"):
+    limit = time.monotonic() + _RECEIVE_LOCK_WAIT_S
+    with pending_lock(ref or "legacy-receive",
+                      wait_until=limit if wait_until is None else min(limit, wait_until)):
         pending = _read_pending(ref) if ref else None
         if _opencode_transport_owns_receipt(pending, recipient):
             if pending.get("state") == "received":
@@ -5942,6 +5964,9 @@ def retry_pending_codex(recipient, *, deadline=None):
 
 
 _LATE_CLAIM_WINDOW_S = 1.0
+# The receipts of one boundary stop waiting for a busy row this long after its claim deadline:
+# 2.0 s after spawn for OpenCode's `context` child, which its plugin kills at 2.5 s.
+_BOUNDARY_RECEIVE_WAIT_S = 1.0
 
 
 # A hook boundary whose flushed additionalContext is the recipient's own
@@ -6253,13 +6278,15 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         output["system"] = "\n\n".join(system)
     print(json.dumps(output, ensure_ascii=False), file=stream)
     stream.flush()
+    # One wait for all the claims: a busy row must not use the time the next ones need.
+    wait_until = None if deadline is None else deadline + _BOUNDARY_RECEIVE_WAIT_S
     for row in claims:
         native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
         if native_boundary and not row.get("no_trailer"):
             try:
                 receive_peer_message(row["text"], recipient, summary_text=(
                     "Claude native context received" if recipient["harness"] == "claude"
-                    else "OpenCode native tool context received"))
+                    else "OpenCode native tool context received"), wait_until=wait_until)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             # Exact validation or durable receipt failure leaves the same
