@@ -9,6 +9,8 @@
 # (218 s : 140 s : 134 s). Unknown suites use the runner's median of known weights.
 # artifact_close_followups.test.py has one local isolated run (--jobs 2) until a shard report has it; so have
 # artifact_campaign_event_size, artifact_campaign_named_folder and artifact_campaign_scale.
+# inline_finish.test.py was split in three on 2026-12-22; the three rows apportion the 372 s median of the
+# unsplit suite in four PR Checks runs that day by a local per-part timing (313 s : 287 s : 272 s).
 # Refresh this table from recent shard reports when shard times drift apart.
 suite_path	duration_s
 adapters/claude/bin/dispatch-headless.already-claimed.test.py	4.31
@@ -614,7 +616,9 @@ utilities/human_gate_receipt.test.py	0.58
 utilities/human_gate_recovery.test.py	2.27
 utilities/human_wait_performance.test.py	12.93
 utilities/human_wait_state.test.py	15.05
-utilities/inline_finish.test.py	247.12
+utilities/inline_finish.recovery.test.py	122
+utilities/inline_finish.routes.test.py	116
+utilities/inline_finish.test.py	134
 utilities/inline_legacy_root.test.py	10.55
 utilities/inline_location.test.py	21.69
 utilities/inline_result_selection.test.py	32.16
