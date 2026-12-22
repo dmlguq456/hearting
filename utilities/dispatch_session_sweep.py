@@ -586,6 +586,43 @@ def activate(root: Path, recipient_kind: str, session_id: str, *,
                 retain_registered_completion(jobs, attempt, session_id, recipient_kind)
             except (OSError, ValueError):
                 continue
+    if recipient_kind == "opencode-turn":
+        # An OpenCode execution has no native hook to retain its runner duty at
+        # arm time, and one launched before this retention existed has none
+        # either. Activation is the moment this session next meets the runner,
+        # so retain the duty for every still-open or closed row a predecessor
+        # scope of this session owns; the runner then makes any missing record
+        # through the shared creator and follows the confirmed successor.
+        jobs = root / "jobs.log"
+        if jobs.is_file():
+            try:
+                from dispatch_contract import parse_registry_metadata
+                from dispatch_registry_cache import registry_view
+                from dispatch_seat_handover import storage_recipients
+                parent_sids = {session_id}
+                try:
+                    for storage_key, _allowed in storage_recipients(
+                            session_id, harness="opencode", deadline_ns=deadline_ns):
+                        if isinstance(storage_key, str) and storage_key:
+                            parent_sids.add(storage_key)
+                except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                    pass
+                latest: dict[str, tuple[int, dict]] = {}
+                view = registry_view(jobs)
+                for parent_sid in parent_sids:
+                    for record in view.completion_parent_records(parent_sid):
+                        metadata = parse_registry_metadata(record.fields[5])
+                        attempt_id = metadata.get("attempt_id")
+                        if attempt_id and metadata.get("parent_completion_delivery") == recipient_kind:
+                            if attempt_id not in latest or record.order > latest[attempt_id][0]:
+                                latest[attempt_id] = (record.order, metadata)
+                for attempt_id, (_order, _metadata) in latest.items():
+                    try:
+                        retain_registered_completion(jobs, attempt_id, session_id, recipient_kind)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                pass
     if request_recovery:
         _reconcile_canonical_dispatch_state(root)
     from dispatch_notice_state import NoticeReadContext, notice_is_current
