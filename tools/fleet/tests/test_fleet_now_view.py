@@ -215,6 +215,24 @@ class NowViewTest(unittest.TestCase):
         narrow = self.buttons(80)
         self.assertEqual(set(narrow), {OWNER, WORKER}, "a narrow table keeps both, below their rows if need be")
 
+    def test_a_called_units_row_opens_its_own_run_and_its_entry_stays_plain_data(self):
+        self.attempt(WORKER, "codex", "stage", "execute")
+        log = self.attempt(NEXT, "opencode", "review", "unit")
+        self.append(log, Records.work("opencode"))
+        self.route("codex")
+        route = dict(render._EXPLORER_MODEL.routes[0], called=[{
+            "id": "rt-0", "attempt": NEXT, "caller": WORKER, "title": "링크 확인", "unit": "code-review", "kind": "code", "field": "code",
+            "marker": "working", "state": "working", "harness": "opencode", "model": ["m", "dim"], "effort": "high", "elapsed_min": 3}])
+        json.dumps(route["called"])
+        render._EXPLORER_MODEL = render._EXPLORER_MODEL.with_updates(routes=(route,))
+        for cols in (80, 120):
+            self.assertEqual(set(self.buttons(cols)), {OWNER, WORKER, NEXT})
+        self.open(NEXT)
+        shown = "\n".join(self.steps())
+        self.assertIn("code-review · running 3m", shown)
+        self.assertIn("python3", shown)
+        self.assertNotIn(Records.SAID, shown, "a called reviewer keeps its words until it ends too")
+
     def test_enter_opens_what_the_arrows_chose_and_the_note_stays_first(self):
         self.attempt(WORKER, "codex", "stage", "execute")
         self.route("codex")

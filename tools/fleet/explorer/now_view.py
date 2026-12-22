@@ -73,9 +73,14 @@ def word(name, **fields):
 
 def targets(route):
     """Every attempt a row of this route names: its owner, its workers and the units they called."""
+    from .live import _dur
     route = route or {}
-    called = (item.get("now_view") for item in route.get("called") or () if isinstance(item, Mapping))
-    return tuple(item for item in (*(route.get("now_views") or ()), *called) if isinstance(item, Target))
+    # A called unit's entry is plain data the shell's panel reads too, so its target is made from it here.
+    called = [Target(str(route.get("id")), str(item["attempt"]), "unit", str(item.get("harness") or ""),
+                     str((item.get("model") or ("",))[0]), str(item.get("effort") or ""), str(item.get("unit") or ""), "",
+                     str(item.get("title") or ""), _dur(item.get("elapsed_min")) or "")
+              for item in route.get("called") or () if isinstance(item, Mapping) and item.get("attempt")]
+    return (*(item for item in route.get("now_views") or () if isinstance(item, Target)), *called)
 
 
 def target_in(route, attempt):

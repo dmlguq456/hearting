@@ -1578,8 +1578,7 @@ def _stand_called_units(routes, collected):
             # the mark Fleet's route row gives that state, and its own word
             "marker": _CALLED_MARK.get(state, "stale"), "state": state,
             "harness": harness, "model": _model_pair(_get(job, "resolved_model", "model"), harness),
-            "effort": _effort(_get(job, "effort")), "elapsed_min": _num(_get(job, "elapsed_min")),
-            "now_view": _now_target(top, shown.get("title"), job, unit_route=True)}))
+            "effort": _effort(_get(job, "effort")), "elapsed_min": _num(_get(job, "elapsed_min"))}))
     for top, items in listed.items():
         by_id[top]["called"] = [item for _order, item in sorted(items, key=lambda pair: pair[0])]
     return [route for route in routes if route["id"] not in gone]
