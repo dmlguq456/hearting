@@ -8256,7 +8256,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                     # pending so the notice TTL can end it like any other.
                     if (record.get("state") == "claimed"
                             and type(record.get("claim_deadline_ns")) is int
-                            and time.monotonic_ns() >= record["claim_deadline_ns"]):
+                            and not pending.claim_is_live(record)):
                         try:
                             pending.reclaim(root, storage_sid, record["delivery_id"],
                                             now_ns=time.monotonic_ns())
@@ -8643,8 +8643,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         # Only a verified still-pending transfer explains a legacy
                         # sent-ambiguous preparation; native ambiguity stays held.
                         if fresh.get("state") == "claimed" or prior and fresh.get("state") == "sent-ambiguous":
-                            deadline = fresh.get("claim_deadline_ns")
-                            if type(deadline) is not int or time.monotonic_ns() < deadline:
+                            if (type(fresh.get("claim_deadline_ns")) is not int
+                                    or pending.claim_is_live(fresh)):
                                 return
                             fresh = pending.reclaim(root, storage_sid, fresh["delivery_id"],
                                                     now_ns=time.monotonic_ns())

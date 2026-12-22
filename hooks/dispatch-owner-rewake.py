@@ -657,8 +657,10 @@ def _completion_due(launch: Launch) -> str:
         return "wait"
     state = record.get("state")
     if state not in pending_delivery.OPEN_STATES:
-        return "ended"
-    if state != "pending" and int(record.get("claim_deadline_ns") or 0) > time.monotonic_ns():
+        # A replaced execution's wait goes on with its successor (`follow_replacement`).
+        return ("due" if record.get("expiry_reason") == pending_delivery.REPLACEMENT_LAUNCHED
+                else "ended")
+    if state != "pending" and pending_delivery.claim_is_live(record):
         return "wait"
     try:
         from dispatch_notice_state import resolve_delivery_batch
@@ -751,11 +753,11 @@ def _gate_due_attempt(launches: list[Launch], scans: dict[str, tuple[float, int]
             if not mine:
                 continue
             state = record.get("state")
-            lease = int(record.get("claim_deadline_ns") or 0)
-            if state == "pending" or (state in {"claimed", "sent-ambiguous"} and lease < now):
+            if state == "pending" or (state in {"claimed", "sent-ambiguous"}
+                                      and not pending_delivery.claim_is_live(record, now)):
                 due = due or sorted(mine)[0]
             elif state in {"claimed", "sent-ambiguous"}:
-                next_deadline = min(next_deadline, lease)
+                next_deadline = min(next_deadline, record["claim_deadline_ns"])
         scans[directory] = (mtime, next_deadline)
         if due:
             return due
@@ -1931,9 +1933,9 @@ def _open_gate_pending(launch: Launch) -> bool:
         if state == "pending":
             return True
         if state in {"claimed", "sent-ambiguous"}:
-            deadline = int(record.get("claim_deadline_ns") or 0)
-            if deadline < now:
+            if not pending_delivery.claim_is_live(record, now):
                 return True
+            deadline = record["claim_deadline_ns"]
             _PROBE_NEXT_DEADLINE_NS[key] = min(_PROBE_NEXT_DEADLINE_NS.get(key, deadline), deadline)
     return False
 
