@@ -440,7 +440,7 @@ def unreceived_lines(world, sid):
 _NODE = r"""
 const fs=require('node:fs');
 const [viewPath,blockPath]=process.argv.slice(1);
-const view=require(viewPath),create=require(blockPath);
+const view=require(viewPath),create=require(blockPath),list=require(require('node:path').join(require('node:path').dirname(viewPath),'status-list.cjs'));
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const plain=part=>({text:part.text,fg:part.foreground??null,bg:part.background??null,
   dim:part.dim===true,bold:part.bold===true,reverse:part.reverse===true});
@@ -463,7 +463,7 @@ function sections(m,block,table){
 }
 function tableGuide(m,kind,expanded=true){
   const label=(name,fallback)=>m.labels?.[name]||fallback;
-  const own=kind==='ROUTE'?label('popup_route','↑↓ route · Enter open'):'';
+  const own=kind==='ROUTE'?label('popup_route','↑↓ route · Enter open'):kind==='MESSAGES'?label('popup_status','↑↓ · Enter open'):'';
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
@@ -502,7 +502,7 @@ function tableTitle(m,kind,table){
       const names=sections(base,block,table),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
       let title,body;
       if(table){
-        const all=table.kind==='MESSAGES'?[...view.messagesBody({model:base,columns:inner,cellWidth}),
+        const all=table.kind==='MESSAGES'?[...list.layout(view.messagesEntries({model:base,columns:inner,cellWidth,configuration}),{sel:'',fold:new Set(),items:new Set()},{width:inner,measure:cellWidth}).rows,
           ...(table.lines||[]).slice(0,room).map(text=>[{text,dim:true}])]:tableParts(table.result||{});
         const fits=room-tableGuide(base,table.kind).length;
         const place=all.length>Math.max(1,fits)?`1/${all.length}`:'';

@@ -68,16 +68,18 @@ for(const width of [36,44,60]){
 }
 """)
 
-    def test_the_one_row_form_and_the_popup_make_no_new_row(self):
+    def test_the_one_row_form_makes_no_new_row_and_the_popup_says_who_answered(self):
         node(self, r"""
 // The bottom layout's one-row form at 36: the title gives way, the other session and the status stay (a finished request has no status word: 11-30, `✓` alone).
 const v=draw(36,21,{requests:[req(),rejected]},{side:false}),all=lines(v);
 assert(all.includes('│ │ ✓ ← [b2] codex Review the p… │ │'),all.join('\n'));
 assert(all.includes('│ │ ✕ → [b2] Review … · rejected │ │'),all.join('\n'));
-// The MESSAGES popup's head (one row) at the popup widths of a 48- and a 144-cell window.
-for(const [columns,row] of [[40,'✓ ← [b2] codex Review the pagination fix'],[112,'✓ ← [b2] codex Review the pagination fix']]){
- const rows=view.messagesBody({model:{requests:[req()],styles},columns}).map(r=>r.map(p=>p.text).join(''));
- assert(rows[0].startsWith(row),columns+' '+rows[0]);
+// 12-22: the MESSAGES popup is a list: an answered request's `✓` leaves its direction to its state (`answered`, `replied`); a refused one keeps the arrow.
+for(const columns of [40,112]){
+ const rows=view.messagesEntries({model:{requests:[req()],styles},columns}).flatMap(e=>e.rows).map(r=>r.map(p=>p.text).join(''));
+ assert(/^  ✓ \[b2\] Review .* answered   9m$/.test(rows[1]),columns+' '+rows[1]);
+ const sent=view.messagesEntries({model:{requests:[req({way:'→',side:'out'}),rejected],styles},columns}).flatMap(e=>e.rows).map(r=>r.map(p=>p.text).join(''));
+ assert(/^  ✓ \[b2\] Review .* replied   9m$/.test(sent[1])&&/^  ✕ → \[b2\] Review .* rejected  19m$/.test(sent[2]),sent.join('\n'));
  assert(rows.filter(s=>s.includes('[b2]')).length===1,rows.join('\n'));
 }
 """)
@@ -101,8 +103,8 @@ class MessagesArrowColorTest(unittest.TestCase):
 const open=[req({id:'o1',glyph:'→',way:'→',kind:'request-out',side:'out',status:'partial answer',title:'Test run',age:'2m'}),
             req({id:'o2',glyph:'←',way:'←',kind:'request-in',side:'in',status:'partial answer',title:'Test run',age:'2m'})];
 for(const columns of [40,112]){
- const rows=view.messagesBody({model:{requests:open,styles},columns});
- const heads=rows.filter(r=>r.length&&['→','←'].includes(r[0].text));
+ const rows=view.messagesEntries({model:{requests:open,styles},columns}).flatMap(e=>e.rows);   // (12-22: after the list's two-cell slot)
+ const heads=rows.filter(r=>r.length>1&&['→','←'].includes(r[1].text)).map(r=>r.slice(1));
  assert.equal(heads.length,2,JSON.stringify(rows));
  for(const r of heads)assert.equal(r[0].foreground,43,JSON.stringify(r[0]));
  // The same characters as before: the request box's own row draws them in the same color (12-02, the work tab's boxes: the

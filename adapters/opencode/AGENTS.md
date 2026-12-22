@@ -109,9 +109,10 @@ No directive in view: read the printed `receipt_file`; a missing directive is
 
 To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
-the message in that window: write a few lines and the path of the detail file.
-Asked to discuss with an existing session, use `hearting run
-peer-steward request <name-or-pane> --discussion`, not a review unit.
+that message in the receiving window: write a few lines, keep the detail in a
+file and give its path.
+For open design/direction questions with context-sharing peers, or if asked:
+`hearting run peer-steward request <name-or-pane> --discussion`; not for checks.
 
 ## Finishing work (Tracked-Workflow Continuation)
 
