@@ -3153,9 +3153,10 @@ function tableInput(data){
         // ESC then anything but `[` or `O` (an arrow or function key) is no key of the popup's, as in the
         // question popup: Alt+letter, Shift/Alt+Enter, Esc then a control byte are dropped and it stands
         // (an Enter reaching the native would submit its text, a ^C interrupt its turn). Only a second Esc
-        // closes it, and is dropped too. (A UTF-8 letter's further bytes are no key either.)
+        // closes it, and is dropped too. (A UTF-8 letter's further bytes are no key either.) (12-23: one that begins a
+        // sequence of its own is no second Esc: the sequence goes on whole, as in the question popup.)
         // (11-21: a first Esc on the status popup's document read whole is the way back to its list; the second closes.)
-        if(text[1]==='\x1b'){if(popupBack()){text=text.slice(1);continue;}closePopup();block.escaped();return Buffer.from(text.slice(2),'latin1');}
+        if(text[1]==='\x1b'){if(popupBack()){text=text.slice(1);continue;}closePopup();block.escaped();return Buffer.from(text.slice(/^\x1b\x1b(?:\[|O[\s\S])/.test(text)?1:2),'latin1');}
         text=text.slice(2);continue;
       }
       const key=csi[0].replace('\x1bO','\x1b[');text=text.slice(csi[0].length);
