@@ -2335,7 +2335,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
              mock.patch.object(module, "current_session_children", return_value=[row]), \
              mock.patch.object(module.pending_delivery, "read", return_value=ledger_record), \
-             mock.patch.object(module.pending_delivery, "claim") as claim, \
+             mock.patch.object(module.pending_delivery, "claim", return_value=ledger_record) as claim, \
              mock.patch.object(module.pending_delivery, "release_claim") as release, \
              mock.patch.object(module.pending_delivery, "mark_sent_ambiguous") as ambiguous, \
              mock.patch.object(module.pending_delivery, "ack_received",
@@ -2393,7 +2393,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                  "thread": {"id": "successor-thread", "cwd": "/tmp/repo"}}) as rpc, \
              mock.patch.object(module, "current_session_children", return_value=[row]), \
              mock.patch.object(module.pending_delivery, "read", return_value=ledger_record) as read, \
-             mock.patch.object(module.pending_delivery, "claim") as claim, \
+             mock.patch.object(module.pending_delivery, "claim", return_value=ledger_record) as claim, \
              mock.patch.object(module.pending_delivery, "release_claim"), \
              mock.patch.object(module.pending_delivery, "mark_sent_ambiguous"), \
              mock.patch.object(module.pending_delivery, "ack_received",
@@ -2531,7 +2531,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
              mock.patch.object(module, "current_session_children", return_value=[row]), \
              mock.patch.object(module.pending_delivery, "read", return_value=ledger_record), \
-             mock.patch.object(module.pending_delivery, "claim") as claim, \
+             mock.patch.object(module.pending_delivery, "claim", return_value=ledger_record) as claim, \
              mock.patch.object(module.pending_delivery, "release_claim") as release, \
              mock.patch.object(module.pending_delivery, "mark_sent_ambiguous") as ambiguous, \
              mock.patch.object(module.pending_delivery, "ack_received",

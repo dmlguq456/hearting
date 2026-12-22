@@ -315,6 +315,8 @@ class NoticeWatcher:
             # Existing notice duties retain original storage even when current
             # lineage is unavailable or explicitly points away. Their fences
             # select historical observation only; first writes still recheck it.
+            # A gate of a job watched here goes to whoever holds the job now
+            # (`queue_target`): no other carrier wakes that session with it.
             storage_keys = {self.recipient}
             try:
                 from peer_obligations import ObligationStore
@@ -339,7 +341,8 @@ class NoticeWatcher:
                                 or record.get("state") not in pending_delivery.OPEN_STATES):
                             continue
                         fence = pending_delivery.read_submission_fence(self.root, storage, path.stem)
-                        if (fence and fence["state"] in {"prepared", "accepted"}
+                        if (record["receipt"]["kind"] == "human-gate" and self.attempts & set(record["attempt_ids"])
+                                or fence and fence["state"] in {"prepared", "accepted"}
                                 and fence["target_thread_id"] == self.recipient):
                             records.append({**record, dispatch_session_sweep.STORAGE_KEY: storage})
                             known.add((storage, path.stem))
@@ -1592,8 +1595,6 @@ def _native_queue_delivery_once(
                     raise
                 lost = True
                 continue
-            if len(members) == 1:
-                members = [record]  # A singleton claim is the seed's own validated record.
             for member in members:
                 group[member["delivery_id"]] = member
                 claimed.append(member["delivery_id"])

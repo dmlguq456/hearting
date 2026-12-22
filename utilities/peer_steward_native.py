@@ -550,6 +550,7 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     from dispatch_recipient_receipt import (
         MARKER_RE, SOURCE_BY_HARNESS, delivered_in, receipt_marker, settle_native_receipt)
     from dispatch_seat_handover import record_recipient_binding
+    from peer_obligations import ObligationStore
     if harness == "claude":
         return _settle_claude_native_dispatch_receipt(root, storage, row, sid, record)
     if harness == "opencode":
@@ -569,12 +570,20 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     if settle_native_receipt(root, storage, harness, sid, record, evidence,
                              acked_by=f"native-receipt:{harness}:{sid}")["received"]:
         return True
+    if harness != "codex":
+        return False
 
     def keeps(text):
         return any(record_recipient_binding(pending.read(root, storage, named) or {}, storage, harness="codex",
                                             jobs=jobs) == ("codex", sid) for named, _digest in MARKER_RE.findall(text))
-    return (harness == "codex"
-            and codex_queue_delivery.take_back(socket, sid, receipt_marker(record, storage), keeps=keeps) is False)
+    out = codex_queue_delivery.take_back(socket, sid, receipt_marker(record, storage), keeps=keeps)
+    if out:  # The runner's duty that sent it has nothing on its way to that session now, should the job come back.
+        store = ObligationStore(root)
+        for duty in store.list(kinds={"registered-batch"}):
+            seen = dict(duty.get("observation") or {})
+            if out == "delivery-peer-%s" % seen.pop("transfer_ref", ""):
+                store.update(duty["id"], observation=seen)
+    return out is False
 
 
 def settle_received(jobs, attempt) -> None:

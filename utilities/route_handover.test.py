@@ -27,6 +27,7 @@ from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
+import codex_queue_delivery as queue  # noqa: E402
 import dispatch_pending_delivery as pending  # noqa: E402
 import dispatch_recipient_inbox as inbox  # noqa: E402
 import dispatch_seat_handover as handover  # noqa: E402
@@ -90,6 +91,7 @@ def _program(name, path):
 
 codex_completion = _program("codex_completion_for_handover_test", "utilities/codex-managed-completion.py")
 claude_prompt = _program("claude_prompt_for_handover_test", "hooks/dispatch-session-sweep.py")
+supervisor = _program("workflow_supervisor_for_handover_test", "utilities/workflow-supervisor.py")
 codex_prompt = _program("codex_prompt_for_handover_test", "adapters/codex/hooks/userprompt-lifecycle.py")
 
 A, B, B2, C, D = "ses_aaaa1111", "ses_bbbb2222", "ses_bbbb3333", "ses_cccc4444", "ses_eeee6666"
@@ -1355,7 +1357,6 @@ class Native:
     plugin command. Only the App Server process, the lease clock and the runner's far end are replaced."""
 
     def native_setup(self):
-        import codex_queue_delivery as queue
         self.queue, self.turns, self.clock = {}, 0, 0
         real = time.monotonic_ns
         stack = contextlib.ExitStack()
@@ -1417,10 +1418,11 @@ class Native:
         if items and hook:
             self.next(sid)
 
-    def courier(self, meta, seconds=0.3):
-        """A pass of the Codex courier its launch left: it delivers for the registered parent's records."""
+    def courier(self, meta, seconds=0.3, every=0.05):
+        """The Codex courier its launch left delivers for the registered parent's records: some passes, or exactly one
+        when the next (``every``) comes later than it runs."""
         args = argparse.Namespace(queue_socket=self.socket, thread_id=meta["parent_sid"], jobs=self.jobs, timeout=seconds,
-                                  delivery_retry_interval=0.05)
+                                  delivery_retry_interval=every)
         success = pending.read(self.jobs.parent, meta["parent_sid"], meta["delivery_id"])["receipt"]["state"] == "ready"
         return codex_completion.deliver_to_native_queue(args, self.receipt(meta["attempt_id"], success), {meta["attempt_id"]})
 
@@ -1499,6 +1501,34 @@ class Native:
 
     def lease_ends(self):
         self.clock += 3600 * 10**9
+
+    def _queue(self, ref, **_kw):
+        """A completion the runner sends also enters the Codex thread's queue, as the real add does."""
+        fresh = peer_message._read_pending(ref)["state"] == "pending"
+        result = super()._queue(ref)
+        row = peer_message._read_pending(ref)
+        if fresh and row.get("dispatch_notice"):
+            self._app_server(None, "thread/queue/add", {
+                "threadId": row["to"]["session_id"], "clientUserMessageId": "delivery-peer-" + ref,
+                "input": [{"type": "text", "text": peer_message.pasted_text(row, strict=True)}]})
+        return result
+
+    def runner_sends(self, meta):
+        """One runner pass over this completion's duties with its own send real, down to the sealed message. The
+        sessions the duties are of."""
+        store, rest = peer_obligations.ObligationStore(self.jobs.parent), {"ok": True, "state": "idle", "empty": True}
+        duties = [duty for duty in store.list(kinds={"registered-batch"})
+                  if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]]
+        with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
+                mock.patch.object(peer_steward, "_current_shell_binding", lambda h, s: (
+                    (object(), "") if h == "claude" else (None, ""))), \
+                mock.patch("session_shell.control", lambda *a, **k: rest), \
+                mock.patch("session_shell.deliver_pending", lambda *a, **k: {"reason": "busy"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for duty in duties:
+                with contextlib.suppress(pending.PendingDeliveryError):
+                    peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+        return {duty["intent"]["identity"]["session_id"] for duty in duties}
 
     def runner(self, meta):
         """One runner pass over this completion's duties: the sessions it prompts, their transfer then read."""
@@ -1648,6 +1678,27 @@ class Received(Native):
         self.assertIn(meta["delivery_id"], self.next(C))
         self.assertEqual((self.next(C), self.next(codex)), ("", ""))
 
+    def test_a_message_taken_out_of_a_codex_window_goes_there_again_when_the_route_comes_back(self):
+        """A -> X -> C -> X before C was given it: the runner's message left X's queue unread with the first move, so
+        nothing is on its way to X any more and the runner wakes the resting window with it once."""
+        codex = next(sid for sid in (B, X, Y) if self.sessions[sid] == "codex")
+        meta = self.finished("returned")
+        self.assertEqual(self.hand(codex, "rt-returned")[0], 0)
+        self.runner_sends(meta)
+        self.assertEqual(len(self.queue[codex]), 1)
+        self.assertEqual(self.hand(C, "rt-returned", who=codex)[0], 0)
+        self.assertEqual(self.queue[codex], [])
+        self.assertEqual(self.hand(codex, "rt-returned", who=C)[0], 0)
+        for _round in range(3):
+            self.lease_ends()
+            self.runner_sends(meta)
+            self.assertEqual(len(self.queue[codex]), 1)
+        self.codex_reads(codex, hook=True)
+        self.lease_ends()
+        self.assertEqual([self.next(sid) for sid in (codex, C, A)], ["", "", ""])
+        self.runner_sends(meta)
+        self.assertEqual((self.kept(meta), self.queue.get(codex, [])), ("acked", []))
+
     def test_two_duties_for_one_completion_send_it_once(self):
         """The launching window's hook left the runner a duty and the hand-off left another. A receiver in a long turn
         has not read the first one's message when its lease ends: the other duty does not send a second. The runner's
@@ -1659,22 +1710,9 @@ class Received(Native):
                 peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
                 self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
                 self.ends(meta)
-                store = peer_obligations.ObligationStore(self.jobs.parent)
-                duties = [duty for duty in store.list(kinds={"registered-batch"})
-                          if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]]
-                self.assertEqual({duty["intent"]["identity"]["session_id"] for duty in duties}, {A, to})
-                rest = {"ok": True, "state": "idle", "empty": True}
-                with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
-                        mock.patch.object(peer_steward, "_current_shell_binding", lambda h, s: (
-                            (object(), "") if h == "claude" else (None, ""))), \
-                        mock.patch("session_shell.control", lambda *a, **k: rest), \
-                        mock.patch("session_shell.deliver_pending", lambda *a, **k: {"reason": "busy"}), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    for _round in range(3):
-                        for duty in duties:
-                            with contextlib.suppress(pending.PendingDeliveryError):
-                                peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
-                        self.lease_ends()
+                for _round in range(3):
+                    self.assertEqual(self.runner_sends(meta), {A, to})
+                    self.lease_ends()
                 sent = [row for path in (self.root / "peer-state").rglob("*.json") if path.parent.name == "pending"
                         for row in [json.loads(path.read_text())] if (row.get("dispatch_notice") or {}).get("delivery_id") == meta["delivery_id"]]
                 self.assertEqual([row["dispatch_notice"]["recipient_sid"] for row in sent], [to])
@@ -1768,6 +1806,90 @@ class ClaudePair(Received, Cases, unittest.TestCase):
 
 class CodexPair(Received, Cases, unittest.TestCase):
     harness = "codex"
+
+    def claimed_once(self, name, step, read, app_server=None):
+        """The courier claimed the completion once when ``step`` moves the route, so its next claim is the first look
+        after it. ``read``: when A's thread took the message, if it did. ``app_server`` answers during the move."""
+        meta = self.finished(name)
+        self.courier(meta, every=15.0)
+        self.assertEqual((len(self.queue[A]), pending.read(self.jobs.parent, A, meta["delivery_id"])["attempts"]), (1, 1))
+        if read == "before":
+            self.codex_reads(A)
+        with mock.patch.object(queue, "_rpc", app_server or self._app_server):
+            self._walk(step, [("rt-" + name, meta)])
+        if read.startswith("after"):
+            self.codex_reads(A, hook=read.endswith("hook"))
+        self.lease_ends()
+        self.courier(meta, every=15.0)
+        self.assertEqual([len(self.queue.get(sid, ())) for sid in (A, B)], [0, 0 if read else 1])
+        self.codex_reads(B, hook=True)
+        self.assertEqual((self.kept(meta), self.next(A), self.next(B)), ("acked", "", ""))
+
+    def test_a_completion_claimed_once_before_a_hand_off_that_could_settle_nothing(self):
+        """``taking``: Codex is just starting the turn that takes the item, so its delete says no, and A reads it.
+        ``unlisted``: that queue cannot be listed at the hand-off, and the unread item leaves it with the next claim."""
+        def taking(path, method, params, **kwargs):
+            return {"deleted": False} if method == "thread/queue/delete" else self._app_server(path, method, params, **kwargs)
+
+        def unlisted(path, method, params, **kwargs):
+            if method == "thread/queue/list":
+                raise queue.QueueDeliveryError("queue-list-refused")
+            return self._app_server(path, method, params, **kwargs)
+
+        for name, read, app_server in (("taking", "after", taking), ("taking-hook", "after, hook", taking), ("unlisted", "", unlisted)):
+            with self.subTest(case=name):
+                self.queue.clear()
+                self.claimed_once(name, "hand:B", read, app_server)
+
+    def test_a_completion_claimed_once_and_read_before_a_clear(self):
+        self.claimed_once("cleared", "clear:B", "before")
+
+    def test_a_completion_claimed_once_and_unread_at_a_clear(self):
+        self.claimed_once("cleared-unread", "clear:B", "")
+
+    def test_a_gate_raised_while_the_courier_runs_reaches_whoever_holds_the_route(self):
+        """A stage of the running route asks the person (`workflow-supervisor.py gate --block`). The runner leaves a
+        Codex holder's notices to the open courier, so that courier's own watch puts the question into the holder's
+        queue: the launching thread's while it holds the route, the receiver's after a hand-off, once."""
+        import dispatch_batch_obligations as couriers
+        import frame_interview
+        for holder in (A, B):
+            with self.subTest(holder=holder):
+                self.queue.clear()
+                name = "gate-" + holder
+                meta = self.team(name, transport="headless", execution_surface="registered-headless", launch_claimed="1",
+                                 launch_started="1", unit="_kernel/owner", managed_sealed_batch_id="batch-" + name)
+                args = argparse.Namespace(jobs=self.jobs, attempt_id=[meta["attempt_id"]], sealed_batch_id="batch-" + name,
+                                          parent_attempt_id=None, parent_session_id=A)
+                couriers.create(args)
+                peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+                if holder != A:
+                    self.assertEqual(self.hand(holder, "rt-" + name)[0], 0)
+                question = self.root / "artifacts" / "shards" / (name + ".json")
+                question.parent.mkdir(parents=True, exist_ok=True)
+                question.write_text(json.dumps({
+                    "schema": frame_interview.SCHEMA, "route_id": meta["route_id"], "round": 1, "summary": "frame-summary.json",
+                    "understanding": "You want the sign-in error fixed and to choose how much of the page changes with it.",
+                    "brief": {"problem": "Signing in fails with an error.", "outcome": "Signing in works again.",
+                              "affected": "Everyone who signs in.", "constraints": "Nothing else changes.", "open": ""},
+                    "questions": [{"id": "q-scope", "topic": "How much to change", "kind": "choice", "recommended": 0,
+                                   "question": "Should the fix cover only the error, or the whole page?",
+                                   "options": [{"label": "The error only", "means": "The page stays as it is."},
+                                               {"label": "The whole page", "means": "The page is written again."}],
+                                   "why": "Only you can say how much of the page may change."}]}))
+                with mock.patch.object(sys, "argv", ["workflow-supervisor.py", "gate", "--block", "--gate", "frame-review", "--route",
+                                                     meta["owner_route_file"], "--artifact", str(question), "--jobs", str(self.jobs)]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(supervisor.main(), 0)
+                self.assertEqual(self._runner_wakes(meta), [])
+                watch = codex_completion.NoticeWatcher(argparse.Namespace(
+                    **vars(args), interval=0.05, queue_socket=self.socket, control_socket=None), {meta["attempt_id"]}, {"epoch": 1})
+                for _pass in range(2):
+                    for record, storage in watch._candidate_paths():
+                        watch._one(record, storage_key=storage)
+                    self.lease_ends()
+                self.assertEqual([["human-gate" in item["input"][0]["text"] for item in self.queue.get(sid, ())] for sid in (A, B)],
+                                 [[True], []] if holder == A else [[], [True]], list(watch.errors))
 
 
 class OpenCodePair(Received, Cases, unittest.TestCase):
