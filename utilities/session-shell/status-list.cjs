@@ -34,7 +34,7 @@ function layout(entries, state, { width = 0, measure = defaultMeasure } = {}) {
     const later = opened && entry.lazy ? (state.more && state.more[entry.key]) || [[{ text: '    ⠏', dim: true }]] : null;
     const below = entry.more || later;
     const own = opened && below ? [...shown, ...below] : shown;
-    if (entry.key) marks.push({ key: entry.key, at: rows.length, rows: own.length, group: entry.group || '', text: openable, open: opened, lazy: !!entry.lazy, link: !!entry.link });
+    if (entry.key) marks.push({ key: entry.key, at: rows.length, rows: own.length, group: entry.group || '', fold: !!entry.fold, text: openable, open: opened, lazy: !!entry.lazy, link: !!entry.link });
     for (const row of own) rows.push(row);
   }
   const found = marks.find(m => m.key === state.sel), chosen = found || marks[0] || null;
@@ -107,7 +107,8 @@ function press(state, view, key) {
   state.sel = key;
   if (key === 'full') return 'full';
   const flip = (set, value) => { if (!set.delete(value)) set.add(value); };
-  if (key.startsWith('g:') || key.startsWith('a:')) { flip(state.fold, mark.group); return 'fold'; }
+  // (12-22: a head with no slot opens too where it says `fold`: the messages popup's past ones)
+  if (key.startsWith('g:') || key.startsWith('a:') || mark.fold) { flip(state.fold, mark.group); return 'fold'; }
   if (key.startsWith('i:') && mark.link) return 'link';
   if (key.startsWith('i:') && mark.text) { flip(state.items, key); return 'item'; }
   return moved ? 'choose' : '';

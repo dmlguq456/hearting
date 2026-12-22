@@ -3690,6 +3690,10 @@
    "en": "answered",
    "ko": "답함"
   },
+  "fleet.session_panel.request_row_concluded": {
+   "en": "concluded",
+   "ko": "결론 남"
+  },
   "fleet.session_panel.request_row_mine": {
    "en": "My answer",
    "ko": "내 답"
@@ -3753,6 +3757,18 @@
   "fleet.session_panel.requests_messages": {
    "en": "Messages",
    "ko": "메시지"
+  },
+  "fleet.session_panel.requests_past": {
+   "en": "Past",
+   "ko": "지난 것"
+  },
+  "fleet.session_panel.requests_past_days": {
+   "en": "last 7 days",
+   "ko": "최근 7일"
+  },
+  "fleet.session_panel.requests_past_talks": {
+   "en": "discussions {n}",
+   "ko": "토론 {n}"
   },
   "fleet.session_panel.requests_wait": {
    "en": "Waiting",

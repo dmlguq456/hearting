@@ -525,7 +525,7 @@ def _request_delivery_text(row, delivery):
     return label, label
 
 
-def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
+def request_rows(views, now, tag_of, doer_of=None, own_repo=None, past=False):
     """The panel's lines for requests this session sent (``out``) and received (``in``).
 
     ``views`` are plain dicts made by the host (a ``peer-request-v1`` record, which side this
@@ -544,7 +544,11 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
     a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone. (12-01, the
     person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것
     같네..": the panel draws the harness alone of the paint, the model and effort stay in the row.)
+
+    ``past`` (12-22, the MESSAGES popup's past ones): the closed requests alone, however long ago they closed; a row's
+    ``age`` is when it closed (:func:`session_line.when_text`), and ``at`` the time itself.
     """
+    from .session_line import when_text
     from .model import DONE_AFTERGLOW_MIN
     rows = []
     for view in views or ():
@@ -559,6 +563,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         current = next((r for r in reversed(revisions) if r.get("state") == "current"),
                        revisions[-1] if revisions else {})
         closed = state in ("final", "rejected", "cancelled")
+        if past and not closed:
+            continue
         event_at = None
         if state == "cancelled":
             event_at = (record.get("cancel") or {}).get("at")
@@ -572,8 +578,9 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             # (Only a sent one waits for this session to see its answer; a received one's answer is this session's own.)
             unseen = (side == "out" and bool(last_ref)
                       and (deliveries.get(last_ref) or {}).get("state") != "received")
-            if now - closed_at >= DONE_AFTERGLOW_MIN * 60 and not unseen:
+            if now - closed_at >= DONE_AFTERGLOW_MIN * 60 and not unseen and not past:
                 continue
+        age = when_text(closed_at, now) if past else _request_age(now - (record.get("updated") or now))
         other = record.get("recipient" if side == "out" else "requester") or {}
         tag = tag_of(other.get("harness"), other.get("session_id"))
         who = "[" + str(tag).strip("[]") + "]" if tag else str(other.get("name") or "")
@@ -642,7 +649,7 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             work_text += " · %s %d" % (word("request_state_preparing"), len(unconfirmed))
         details.append([word("request_label_work"), work_text,
                         "lvl_r" if state in ("rejected", "cancelled") else "loc_repo"])
-        details.append([word("request_label_last"), _request_age(now - (record.get("updated") or now)), "dim"])
+        details.append([word("request_label_last"), age, "dim"])
         for report in reports[-4:]:
             kind_word = word("request_report_" + str(report.get("kind")))
             mark = "%d %s" % (report.get("n", 0), kind_word)
@@ -658,7 +665,7 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         body_lines = body.splitlines()
         rows.append({
             "id": record["id"], "way": "→" if side == "out" else "←", "glyph": glyph,
-            "who": who, "title": title, "status": status, "age": _request_age(now - (record.get("updated") or now)),
+            "who": who, "title": title, "status": status, "age": age, **({"at": closed_at} if past else {}),
             "kind": kind, "state": state, "side": side, "delivery": delivery or "",
             # 11-30: a sent request that has just brought an answer, a refusal or a withdrawal (the panel folds the long list of
             # requests and keeps the ones this session must answer, then these, on top).
@@ -904,7 +911,7 @@ def discussion_afterglow_expired(views, now, closed_at):
     return True
 
 
-def discussion_rows(views, now, tag_of, own=None):
+def discussion_rows(views, now, tag_of, own=None, past=False):
     """The requests tab's discussion boxes (12-16): one dict a discussion, worded from the records alone.
 
     ``views`` are :func:`request_rows`' views; a view of a discussion record may carry ``group``, the discussion's
@@ -917,7 +924,9 @@ def discussion_rows(views, now, tag_of, own=None):
     final answer; with three sessions the opener closes it with a synthesis (or a cancel, whose summary is automatic).
     ``own`` is this window's ``(harness, session_id)``: its number is drawn bold. (12-16: so is the number of a session
     this one took over, as the commands' ``current_requester``/``current_recipient`` follow it: the records this
-    session's views list are its own on their side.) Open boxes whose next turn is this window's come first."""
+    session's views list are its own on their side.) Open boxes whose next turn is this window's come first.
+    ``past`` (12-22, the MESSAGES popup's past ones): the ended ones alone, however long ago; each says when it ended (``at``)
+    and how (``ended``: a conclusion somebody gave, or the word for an end without one)."""
     from .session_line import when_text
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
     groups = {}
@@ -987,7 +996,7 @@ def discussion_rows(views, now, tag_of, own=None):
         closed_at = max(revised.get(r["id"], float(r.get("updated") or 0)) for r in records)
         if three and summary is None:
             closed_at = max(closed_at, float(deadline))
-        if done and discussion_afterglow_expired(group["views"], now, closed_at):
+        if not done if past else done and discussion_afterglow_expired(group["views"], now, closed_at):
             continue
         outgoing = {v["record"]["id"]: v for v in group["views"] if v.get("side") == "out"}
         turns, waiting_first, waiting_followup, waiting_final = [], [], [], []
@@ -1126,9 +1135,19 @@ def discussion_rows(views, now, tag_of, own=None):
                 synthesis.append(line)
         while synthesis and not synthesis[-1]:
             synthesis.pop()
+        ended = {}
+        if past:
+            # A conclusion is the synthesis somebody wrote (three sessions) or the final answer (two): the one a stored automatic summary
+            # takes from an answer that was only partial is nobody's, so such an end is said by its word alone.
+            concluded = (isinstance(summary, str) if three else root.get("state") == "final") and any(parts.get(k) and parts[k] != "-" for k in ("synthesis", "result"))
+            cancel = next((r["cancel"] for r in records if isinstance(r.get("cancel"), dict) and r["id"] not in revised), None)
+            ended = {"at": closed_at, "concluded": concluded, "ended": word(
+                "request_row_concluded" if concluded else "discussion_deadline" if cancel and cancel.get("deadline")
+                else "request_state_cancelled" if cancel
+                else "request_state_rejected" if any(r.get("state") == "rejected" for r in records) else "discussion_done")}
         mine_next = bool(next_turn) and any(e.get("me") for e in next_turn[0])
         rows.append((done, not mine_next, opened, {
-            "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note,
+            "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note, **ended,
             "opener": opener, "members": turns,
             "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1]} if next_turn else None),
             "lines": lines,
@@ -1138,6 +1157,25 @@ def discussion_rows(views, now, tag_of, own=None):
     # Open ones first, this window's turn first among them (a low window keeps it when the others fold), then the ended ones;
     # each by when it opened.
     return [row for *_key, row in sorted(rows, key=lambda item: item[:3])]
+
+
+def past_rows(views, now, tag_of, own=None, doer_of=None, own_repo=None):
+    """What the MESSAGES popup lists as past (12-22), newest first: ``[(line, whole)]``, a discussion once and the requests
+    that are none. ``whole`` is what the panel's own list opens (:func:`discussion_rows`, :func:`request_rows`); ``line`` is
+    the little of it a row needs: a request's head, or a discussion's title, its other sessions, how and when it ended and,
+    where somebody gave one, its conclusion."""
+    from .session_line import when_text
+    out = []
+    for talk in discussion_rows(views, now, tag_of, own=own, past=True):
+        others = [{key: end[key] for key in ("tag", "key")} for end in [talk["opener"], *talk["members"]] if not end.get("me")]
+        said = next((line for line in talk["lines"] if not line.get("evidence")), None) if talk["concluded"] else None
+        out.append(({"id": talk["id"], "talk": True, "at": talk["at"], "title": talk["title"], "who": others, "state": talk["ended"],
+                     "when": when_text(talk["at"], now), "said": ("%s %s" % (said["label"], said["text"]))[:200] if said else ""}, talk))
+    for row in request_rows(views, now, tag_of, doer_of, own_repo=own_repo, past=True):
+        if not row.get("discussion"):
+            out.append(({key: row[key] for key in ("id", "at", "way", "glyph", "who", "harness", "repo", "title", "status", "age", "kind",
+                                                   "state", "side") if key in row}, row))
+    return sorted(out, key=lambda item: -item[0]["at"])
 
 
 def _git_part(part):
@@ -1945,7 +1983,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         "popup_backlog",
         # 12-22: the MESSAGES popup's list: its groups, a request's state as this session reads it, whose the latest answer is, and the
         # labels its `details` rows carry (the popup tells the rows apart by them).
-        *("requests_" + name for name in ("answer", "wait", "done", "messages")),
+        *("requests_" + name for name in ("answer", "wait", "done", "messages", "past", "past_days", "past_talks")),
         *("request_row_" + name for name in ("open", "partial", "answered", "replied", "mine", "theirs")),
         *("request_label_" + name for name in ("revision", "delivery", "work", "last", "reports")),
         # 11-15 (panel polish 1): the action under a question to answer here.

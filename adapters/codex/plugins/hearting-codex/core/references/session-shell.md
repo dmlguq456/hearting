@@ -1637,7 +1637,7 @@ Fleet's `draw_routes` with one route unfolded and Fleet's route page into a grid
 the popup's width and sends the painted cells, Fleet's row tints left out; narrow,
 Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (12-22, the person: "하팅 패널을 열어서 요청 히스토리가 잘
 구분이 안되네", then the picked sketch "목록으로": a list, the STATUS and BACKLOG list screen itself (`status-list.cjs`) over the values the panel
-already holds (`messagesEntries`; nothing is read for it). The discussions stand first, whole, as they were. Then the groups that have
+already holds (`messagesEntries`; only what is past is read for it, below). The discussions stand first, whole, as they were. Then the groups that have
 something, each under its name and count: `To answer` (received, open or partly answered), `Waiting` (sent, not finished), `Done` (answered,
 rejected, cancelled), `Messages` (newest first). A request is two rows: the way it went, the other session's number in its harness's color (a
 repository other than this window's after it), the title in bold (`…` where it goes on), its state and its age at the right end; then its
@@ -1651,7 +1651,16 @@ shown: mono, eight colors, `NO_COLOR`); `WORK` and `LAST` where they say more th
 drawn, an empty row where it has one. Nothing the popup showed before is left out, and only what is open is laid out. It opens on the
 first request, its group's name on the first row (with no request at the top); a request row pressed on the panel (`popup:MESSAGES:request:<id>`)
 opens it on that request, chosen and open; a discussion's box on that discussion. Short of cells the repository goes, then the age (read
-opened), then the title. After the messages, the peer delivery reading `r`. On every list screen PgDn reads a chosen line longer than the
+opened), then the title. Under the messages, folded, what closed in the last seven days and is not in the list above any more (12-22, the
+person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데", then the picked sketch): `▸ Past 6 · last 7 days · discussions 2 ───`, no line where there
+is none. Unfolded, one row each, newest first, sent and received alike: `⇄` a discussion, else the request's own mark; the number, the title,
+how it ended (`concluded`, `replied`, `answered`, `rejected`, `cancelled`; a discussion that ended with no conclusion says so by its word,
+`deadline`, `cancelled`, `done`) and when (the time today, else the day); a discussion's conclusion on a second row. Opened, each reads as it
+did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are. It is
+the popup's one reading (`popup`, `kind: past`), made only as the person gets there: how many when the popup opens (again when the panel's
+`requests_past` mark says that changed), the rows once unfolded, thirty at a time (`+N more ▸`), one's deliveries and body once it is opened;
+`⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. Then the peer
+delivery reading `r`. On every list screen PgDn reads a chosen line longer than the
 screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
 something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
