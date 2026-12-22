@@ -4643,6 +4643,11 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
                                        return_value=(recipient["session_id"], "self")):
                     peer_steward._resume_message_obligation(duty, store)
                 self.assertEqual(store.get(duty["id"])["observation"]["reason"], "recipient-session-ended")
+                # The runner's next pass finds the original cancelled; this notice is still owed.
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"):
+                    peer_steward._reconcile_obligations(store, store.list(), retry_state={})
                 notice = "Your peer message ref %s is still pending delivery" % ref
                 self.assertEqual(boundary().count(notice), 1)
                 self.assertEqual(boundary(), "")
