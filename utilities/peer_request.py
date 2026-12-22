@@ -1249,22 +1249,24 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
 
 
 def suppress_sender_delay_notice(row):
-    """Read the request once, without settling it under the caller's pending lock.
+    """Whether this row needs no new "still pending delivery" warning.
 
-    Suppress only a new warning. A cancellation or report is never a receipt.
+    The recipient's native I/O already took it (``queued`` with ``handed_over_at``; an
+    ``unverified`` write is not known to have arrived, and a Codex queue held behind an
+    interrupted turn still waits), or the request it carries got an answer, or its requester
+    withdrew it. Reads the request once, without settling it under the caller's pending lock.
+    Suppress only a new warning: none of these is a receipt.
     """
-    if not row or row.get("state") not in ("pending", "queued"):
+    if not row or row.get("state") not in ("pending", "queued", "unverified"):
         return False
+    if (row["state"] == "queued" and type(row.get("handed_over_at")) in (int, float)
+            and not codex_queue_hold(row)):
+        return True
     seal = row.get("request")
     if not valid_seal(seal) or seal["role"] not in ("request", "followup"):
         return False
     number, role = seal["revision"], seal["role"]
     if ref_for(seal["id"], number, role) not in row.get("refs", ()):
-        return False
-    queued = row["state"] == "queued"
-    if queued and (role != "request" or row.get("receipt") != "context-api-accepted"
-                   or (row.get("to") or {}).get("harness") != "opencode"
-                   or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
         return False
     try:
         record = load(seal["id"])
@@ -1280,12 +1282,10 @@ def suppress_sender_delay_notice(row):
             followups = revision.get("followups")
             if not isinstance(followups, list) or row["ref"] not in followups:
                 return False
-        if queued:
-            # Only a confirmed report on this accepted OpenCode original counts.
-            return (record["state"] == "final" and revision.get("state") == "current"
-                    and any(report.get("kind") == "final" and report.get("late") is False
-                            and report.get("revision") == number for report in record["reports"]))
-        if record["state"] != "cancelled" or revision.get("state") != "cancelled":
+        if any(report.get("revision") == number and report["at"] >= row["created"]
+               for report in record["reports"]):
+            return True  # Answered: the recipient has it.
+        if row["state"] != "pending" or record["state"] != "cancelled" or revision.get("state") != "cancelled":
             return False
         cancel = record.get("cancel")
         if not isinstance(cancel, dict) or type(cancel.get("at")) not in (int, float):

@@ -265,10 +265,12 @@ class RecordAndFlowTest(Fixture):
 
     def test_delay_notice_checks_the_original_on_both_sender_paths(self):
         self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        # "queued" was handed to the recipient's native I/O; the answered ones were replied to
+        # while their row still read pending. Neither is "still pending delivery".
+        silent = ("queued", "final", "partial", "late", "followup", "codex", "received")
 
         for hook in (False, True):
-            for case in ("final", "unreported", "pending", "partial", "reserved",
-                         "late", "followup", "unreadable", "codex", "received"):
+            for case in silent + ("unreported", "reserved", "unreadable", "answered-before-followup"):
                 with self.subTest(hook=hook, case=case):
                     who = B if case == "codex" else D
                     dest = "bee" if who == B else "dee"
@@ -276,13 +278,16 @@ class RecordAndFlowTest(Fixture):
                     self.assertEqual(rc, 0, out)
                     rid = out.split()[0].split("=")[1]
                     ref = pr.load(rid)["revisions"][0]["transfer_ref"]
-                    if case == "followup":
+                    if case == "answered-before-followup":
+                        rc, out = self.report(who, rid, rev=1, received=False, result="so far", partial=True)
+                        self.assertEqual(rc, 0, out)
+                    if case in ("followup", "answered-before-followup"):
                         rc, out = self.request(A, rid, "one more thing")
                         self.assertEqual(rc, 0, out)
                         ref = pr.load(rid)["revisions"][0]["followups"][0]
                     if case == "received":
                         self.assertTrue(self.ack(ref, D))
-                    elif who == D and case != "pending":
+                    elif case in ("queued", "unreadable"):
                         with contextlib.redirect_stdout(io.StringIO()):
                             rc = peer_message.main(["pending", "--to-harness", D[0],
                                 "--to-session-id", D[1], "--queued", ref, "--message-id", "msg_" + ref])
@@ -292,7 +297,7 @@ class RecordAndFlowTest(Fixture):
                     if case == "reserved":
                         pr.reserve_report(rid, kind="final", revision=1, result="pending seal",
                                           reporter={"harness": D[0], "session_id": D[1]})
-                    elif case not in ("unreported", "received"):
+                    elif case in ("final", "partial", "late", "followup", "codex"):
                         rc, out = self.report(who, rid, rev=1, received=False,
                                               result="review", partial=case == "partial")
                         self.assertEqual(rc, 0, out)
@@ -300,7 +305,10 @@ class RecordAndFlowTest(Fixture):
                     if case == "unreadable":
                         pr._record_path(rid).write_bytes(b"{")
                     before = peer_message._read_pending(ref)
-                    expected = case not in ("final", "received")
+                    self.assertEqual(before["state"], "queued" if case in ("queued", "unreadable", "codex") else
+                                     "received" if case == "received" else "pending")
+                    # A handed-over row needs no readable request to stay quiet.
+                    expected = case not in silent + ("unreadable",)
                     self.assertFalse(self._delay_warning(ref, 3599, hook))
                     self.assertEqual(self._delay_warning(ref, 3600, hook), expected)
                     after = peer_message._read_pending(ref)

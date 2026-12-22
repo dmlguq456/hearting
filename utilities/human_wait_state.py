@@ -1126,8 +1126,37 @@ def close_message(harness, session_id, seat_key, item_id):
         raise ValueError("question-storage-unreadable")
     if item_id not in rows:
         raise ValueError("question-not-in-this-session")
-    with tidy.seat_lock(rows[item_id]["seat_key"]):
-        signal = _read(_signal_path(rows[item_id]))
+    return _withdraw_message(item_id, rows[item_id], {"actor": "asker"})
+
+
+def close_ownerless_message(item_id, closed_by):
+    """Another session, or a person at a shell, withdraws a question nobody can take an answer
+    for: ``{id, state}``, or ``None`` when it is not such a question.
+
+    Ownerless as the board reads it (the asking session is proved ended, ``_session_liveness_probe``)
+    and no live successor: a confirmed handover moves the answer to another session, which must have
+    ended too. An unread lineage or an unobserved session is not ownerless. ``closed_by`` is kept on
+    the question's record."""
+    row = _find_message(item_id) if isinstance(item_id, str) else None
+    if not row or row.get("mode") != "message":
+        return None
+    from dispatch_seat_handover import resolve_recipient
+    from human_gate_observation import _session_liveness_probe
+    asker = (row.get("harness"), row.get("session_id"))
+    resolved = resolve_recipient("provenance", session=asker[1], harness=asker[0])
+    if resolved.state == "unreadable":
+        return None
+    liveness = _session_liveness_probe()
+    if any(liveness(*owner) != "ended" for owner in {asker, (resolved.harness, resolved.session_id)}):
+        return None
+    return _withdraw_message(item_id, row, closed_by)
+
+
+def _withdraw_message(item_id, row, closed_by):
+    """Cancel one open question under its seat lock, unless its answer is already on the way."""
+    import session_tidy as tidy
+    with tidy.seat_lock(row["seat_key"]):
+        signal = _read(_signal_path(row))
         if not signal:
             raise ValueError("question-storage-unreadable")
         if signal.get("lifecycle") != "open":
@@ -1136,7 +1165,7 @@ def close_message(harness, session_id, seat_key, item_id):
         entry, known = _selected_lookup(envelope)
         if not known or (entry or {}).get("action_id"):
             return {"id": item_id, "state": "submitted"}
-        signal.update(lifecycle="cancelled", closed={"actor": "asker", "at": time.time()})
+        signal.update(lifecycle="cancelled", closed=dict(closed_by, at=time.time()))
         _write_message(signal)
         _settle_published_wait(item_id)
         if entry:

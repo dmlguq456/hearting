@@ -3524,7 +3524,10 @@ user's response directly owns the release record. `hearting run questions` lists
 waits Fleet's QUESTIONS view shows, with each question, choices and recommended answer;
 the steward obtains the person's decision through the appropriate question surface,
 then sends the chosen answer with `hearting run questions answer <id>`, the same
-release path Fleet uses.
+release path Fleet uses. `hearting run questions close <id>` withdraws the asking session's
+own question; one whose asker is proved ended with no live successor (ownerless) can also be
+closed by another session or a person at a shell, which stays on its record. Nothing closes
+by itself.
 Ordinary message questions are registered by `hearting run questions ask`; their
 private S4 source belongs to the exact harness and session, even when several
 sessions share one project or pane seat. Replacing a question affects only that
@@ -3951,7 +3954,10 @@ one carrier.
 - A row whose endpoint was not proven (`receipt=peer-endpoint-unverified`) is
   outside this class: no carrier can deliver it, so it keeps none and remains the
   sender's one-hour notice target. After one hour the sender is notified for
-  pending messages. Skip a new warning for the original or a follow-up of a
+  pending messages. Skip a new warning for a row the recipient's native I/O already
+  took (`queued` with `handed_over_at`; a Codex queue held behind an interrupted
+  turn still waits) and for a request revision that got a report. Skip it too for
+  the original or a follow-up of a
   cancelled request revision when the requester cancelled it or automatic
   closure recorded its notice to the requester. If the closure notice failed
   or the cancellation is unclear, keep the warning. Delivery receipts and
