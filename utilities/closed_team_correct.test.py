@@ -220,6 +220,19 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.assertTrue(second["work_request"]["text"].endswith("Another thing."))
         self.assertEqual(self.earlier(first, cycle), before)
 
+    def test_a_correction_route_closed_before_it_ran_does_not_hold_the_closed_route(self):
+        refused = lambda command, **_: subprocess.CompletedProcess(command, 65, "check=failed\nreason=fixture\n", "")
+        code, receipt = W.correct_owner_route(self.route, self.path, self.jobs, TEXT, run=refused)
+        self.assertEqual((code, receipt["state"]), (0, "needs-attention"), receipt)
+        first, = self.made()
+        self.assertEqual(W.corrected_as(self.route, "Another thing.")["route_id"], first["route_id"])
+        R.close_route(first, R.canonical_route_path(self.root, first["route_id"]), summary="unused", jobs=self.jobs,
+                      allow_unproven=True)
+        self.assertEqual(W.corrected_as(self.route, "Another thing.")["route_id"], self.route["route_id"])
+        code, receipt = self.correct("Another thing.")
+        self.assertEqual((code, receipt["continues_route_id"], len(self.launched)), (0, self.route["route_id"], 1), receipt)
+        self.assertNotEqual(receipt["route_id"], first["route_id"])
+
     def test_a_route_under_a_parent_cycle_and_one_resumed_after_execute_take_a_correction_too(self):
         parented, path = self.compose(slug="parented", parent_cycle_id=self.cycle["cycle_id"])
         cycle = self.finish(parented, path, "parented")

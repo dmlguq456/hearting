@@ -3674,13 +3674,14 @@ def _correction_source(route):
 
 
 def _corrections_of(route) -> list:
-    """The routes `correct` made from this closed team route."""
-    from artifact_producer_routes import _indexed_route_children
+    """The routes `correct` made from this closed team route; one that closed before anything ran is not counted."""
+    from artifact_producer_routes import _closed_unexecuted_continuation, _indexed_route_children
     from route_lineage import begins_own_cycle
-    source = _correction_source(route)
+    source, root = _correction_source(route), Path(route["artifact_root"])
     return [] if source is None else [
-        row for row in _indexed_route_children(Path(route["artifact_root"]), source["route_id"], source["route_hash"])
-        if begins_own_cycle(row) and str(row.get("reason")).startswith(_correction_reason(route, ""))]
+        row for row in _indexed_route_children(root, source["route_id"], source["route_hash"])
+        if begins_own_cycle(row) and str(row.get("reason")).startswith(_correction_reason(route, ""))
+        and not _closed_unexecuted_continuation(root, row)]
 
 
 def _correction_reason(route, request_id) -> str:
