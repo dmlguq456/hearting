@@ -3625,8 +3625,13 @@ try {
     }
     assert.ok(prompts.length, JSON.stringify(logs));
   }
-  // Give any wrongly armed session a further tick (0.5 s here) and 1.5 s more to show itself.
-  await new Promise((resolve) => setTimeout(resolve, 2000));
+  // Give any wrongly armed session a further tick (0.5 s here) and 1.5 s more to show itself,
+  // counted from the look itself. A look that must not begin leaves nothing to wait for: 6.5 s.
+  const noLook = SCENARIO === "unavailable" || SCENARIO === "foreign-pid";
+  const looked = () => logs.some((r) => r?.extra?.stage === "roots");
+  for (let i = 0; i < 300 && !noLook && !looked(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!noLook) assert.ok(looked(), "the setup pass never looked: " + JSON.stringify(logs));
+  await new Promise((resolve) => setTimeout(resolve, noLook ? 6500 : 2000));
   const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
   console.log(JSON.stringify({ prompts, armed }));
 } finally { await cleanup(); }
