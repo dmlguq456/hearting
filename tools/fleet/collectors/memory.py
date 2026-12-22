@@ -601,6 +601,7 @@ def newest_records(repo, limit, whole=False):
     if _newest_cache.get("key") != key:
         try:
             con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+            con.text_factory = lambda raw: raw.decode("utf-8", "replace")      # (one record's broken text hides no other record)
             try:
                 con.execute("PRAGMA query_only=1")
                 origins = [origin for origin, in con.execute("SELECT DISTINCT cwd_origin FROM records")

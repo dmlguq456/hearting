@@ -390,6 +390,22 @@ class Popup(World):
                              text=True, capture_output=True, timeout=60)
         self.assertEqual(json.loads(got.stdout or "null"), [["NOW"], ["NOW", "MESSAGES"]], got.stderr)
 
+    def test_14_with_nothing_else_there_the_panel_keeps_a_row_to_press(self):
+        self.write(sketch())
+        message = listed.MESSAGES[:1]
+        drawn = subprocess.run(["node", "-e", """
+          const fs=require('fs'),input=JSON.parse(fs.readFileSync(0,'utf8')),view=require(process.argv[1]+'/panel-view.cjs');
+          console.log(JSON.stringify(input.map(([tab,width,side,model])=>{
+            const v=view.render({width,height:side?22:12,side,fill:side,harness:'claude',model,state:'idle',frame:1,background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:false,tab});
+            return v.hits.filter(a=>String(a.action).startsWith('popup:MESSAGES')).map(a=>v.rows[a.row].map(p=>p.text).join('').replace(/[│\\s]+/g,' ').trim());})));""",
+                                str(SHELL)], text=True, capture_output=True, timeout=60, input=json.dumps([
+            ["requests", 54, True, self.panel()], ["requests", 40, True, self.panel()], ["requests", 54, True, self.panel(requests_past="")],
+            ["requests", 54, True, self.panel(messages=message)], ["work", 54, True, self.panel()], ["records", 54, True, self.panel()]]))
+        self.assertEqual(drawn.returncode, 0, drawn.stderr[-2000:])
+        alone, narrow, nothing, with_message, work, records = json.loads(drawn.stdout)
+        self.assertEqual((alone, narrow, nothing, work, records), (["MESSAGES 지난 것"], ["MESSAGES 지난 것"], [], [], []))
+        self.assertEqual(with_message[0], "MESSAGES", "a message's row opens the popup already: the head says no more")
+
 
 if __name__ == "__main__":
     unittest.main()

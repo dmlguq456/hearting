@@ -426,6 +426,97 @@ class DispatchSummaryTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         return phases
 
+    def _read_release_wait_events(self, harness, attempt, log):
+        """What one live follow did, in order: registry reads, memory releases and waits."""
+        import peer_obligations
+        events, real_sleep = [], time.sleep
+
+        def reading(name, call):
+            return lambda *args, **kwargs: (events.append(name), call(*args, **kwargs))[1]
+
+        def refresh(*args, phase, **kwargs):
+            events.append(phase)
+            return True
+
+        def wait(seconds):
+            events.append("wait")
+            if "periodic" in events and events[-3:] == ["wait"] * 3:
+                child.kill()   # the target ends after idle polls were seen, however loaded the host is
+                child.wait()
+            real_sleep(seconds)
+        child = subprocess.Popen(["sleep", "600"], start_new_session=True)
+        self.addCleanup(lambda: child.poll() is None and (child.kill(), child.wait()))
+        start = S.process_observation(child.pid)[1]
+        with mock.patch.object(S, "_read_exact_row", reading("row", S._read_exact_row)), \
+                mock.patch.object(S, "annotate_attempt_row_if", reading("model", S.annotate_attempt_row_if)), \
+                mock.patch.object(S, "_refresh", refresh), \
+                mock.patch.object(peer_obligations, "release_freed_memory", lambda **kw: events.append("release")), \
+                mock.patch.object(S.time, "sleep", wait):
+            self.assertEqual(S.supervise(
+                attempt_id=attempt, harness=harness, transcript=log, target_pid=child.pid, target_start=start,
+                poll=0.02, initial_delay=0, final_grace=1, log_quiet=0.05), 0)
+        return events[:events.index("final")]
+
+    def test_every_harness_hands_registry_memory_back_before_it_waits(self):
+        """2026-12-22: 29 followers kept the heap of one whole-registry read for hours."""
+        def claude():
+            attempt = "att-release-claude"
+            log = Path(self.tmp.name) / f"owner.{attempt}.claude.jsonl"
+            log.write_text(json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5"}}) + "\n")
+            jobs = Path(self.tmp.name) / "claude.jobs.log"
+            jobs.write_text(
+                "2026-12-22T00:00:00Z\topen\t/repo\t/wt\towner\tattempt_schema_version=2,dispatch_depth=1,"
+                "transport=headless,execution_surface=registered-headless,registered_worker=1,"
+                f"fallback_hop=same-harness-headless,worker_type=owner,attempt_id={attempt},harness=claude,"
+                f"log_file={log}\n")
+            os.environ["AGENT_DISPATCH_JOBS"] = str(jobs)
+            return attempt, log
+
+        def codex():
+            attempt = "att-release-codex"
+            log = Path(self.tmp.name) / f"owner.{attempt}.codex.jsonl"
+            log.write_text(json.dumps({"type": "item.completed", "item": {
+                "type": "agent_message", "text": "start"}}) + "\n")
+            return attempt, log
+
+        def opencode():
+            return "att-release-opencode", self._opencode_source("att-release-opencode")[0]
+
+        for prepare, reads in ((claude, {"model", "initial", "periodic"}), (codex, {"initial", "periodic"}),
+                               (opencode, {"row", "initial", "periodic"})):
+            with self.subTest(prepare.__name__):
+                events = self._read_release_wait_events(prepare.__name__, *prepare())
+                self.assertEqual(set(events) - {"release", "wait"}, reads)
+                unreleased = False
+                for event in events:
+                    if event == "wait":
+                        self.assertFalse(unreleased, events)
+                    elif event == "release":
+                        self.assertTrue(unreleased, events)   # only after a read, never on an idle poll
+                        unreleased = False
+                    else:
+                        unreleased = True
+
+    def test_the_exact_row_read_parses_only_that_attempts_rows(self):
+        """A parsed row stays in the process-wide parse cache, so finding one row must not parse them all."""
+        jobs = Path(self.tmp.name) / "exact.jobs.log"
+        row = "2026-12-22T00:00:00Z\topen\t/repo\t/wt\towner\t{}\n".format
+        jobs.write_text("".join(row(f"attempt_id=att-other-{n},harness=codex") for n in range(20))
+                        + row("attempt_id=att-exact-longer,harness=codex")
+                        + row("parent_attempt_id=att-exact,attempt_id=att-child")
+                        + row("harness=opencode,attempt_id=att-exact") + "short\tattempt_id=att-exact\n")
+        parsed = []
+        with mock.patch.object(S, "parse_registry_metadata",
+                               lambda pipe: parsed.append(pipe) or D.parse_registry_metadata(pipe)):
+            fields, metadata = S._read_exact_row(jobs, "att-exact")
+            self.assertEqual(metadata, {"harness": "opencode", "attempt_id": "att-exact"})
+            self.assertEqual(fields[5], "harness=opencode,attempt_id=att-exact")
+            self.assertEqual(len(parsed), 3)   # its own row and the two that name it inside a longer value
+            self.assertIsNone(S._read_exact_row(jobs, "att-absent"))
+            self.assertEqual(len(parsed), 3)
+            jobs.write_text(jobs.read_text() + row("attempt_id=att-exact,harness=codex"))
+            self.assertIsNone(S._read_exact_row(jobs, "att-exact"))   # two rows: still not an exact one
+
     def test_failed_initial_is_retried_on_every_poll(self):
         phases = self._supervise_with_fake_refresh(
             "att-initial-retry", lambda phase: False)

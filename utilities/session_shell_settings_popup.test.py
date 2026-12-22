@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -389,7 +390,7 @@ hit('row:2:down');assert.equal(s.value.allocation_gate,0);
 key(esc);assert.equal(s.page,'');assert.equal(active().key,'allocation');
 key('/');key('steward');assert.equal(active().key,'steward_interval');key(esc);
 key('\x1b[Z');assert.equal(active().key,'claude');key(down);key(enter);
-assert.equal(s.page,'codex');key(down);key(enter);key(down);key(enter);
+assert.equal(s.page,'codex');key('\t');key(down);key(enter);key(down);key(enter);
 assert.equal(s.pick.model,long);assert.deepEqual(ui.items(s).map(r=>r.name),['fast','slow']);
 key(down);assert.equal(ui.edits(s).length,1);key(esc);assert.equal(active().name,long);
 for(let i=0;i<16;i++)key(right);assert(plain(draw(38,24)).includes('END'));
@@ -593,6 +594,357 @@ async function write(op,settings){
         done = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell")],
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+
+ALL = ("claude", "codex", "opencode")
+SIGNED = {"claude": """echo '{"loggedIn": true}'""", "codex": "echo 'Logged in using ChatGPT'",
+          "opencode": "echo '\u25cf  go api'"}   # (OpenCode 1; for 2 the check reads its login table and calls nothing)
+OUT = {"claude": """echo '{"loggedIn": false}'; exit 1""", "codex": "echo 'Not logged in'; exit 1",
+       "opencode": "echo 'No credentials'"}
+LOGIN = {"claude": "claude auth login", "codex": "codex login", "opencode": "opencode auth login"}
+WINDOW = r"""
+const [dir,given]=process.argv.slice(1),view=require(dir+'/panel-view.cjs'),ui=require(dir+'/settings-popup.cjs');
+const {labels,styles}=JSON.parse(given),down='\x1b[B',right='\x1b[C',left='\x1b[D',enter='\r',esc='\x1b';
+let s=ui.create({...view.defaults},labels),answered,more={},size=[80,26];
+const key=k=>ui.key(s,k),say=value=>process.stdout.write(JSON.stringify(value)+'\n');
+const ask=(action,op,settings)=>new Promise(resolve=>{answered=resolve;say({op,action,settings});});
+const write=(op,settings)=>ask('write',op,settings),save=()=>ui.save(s,write);
+const read=async(...kinds)=>{for(const kind of kinds)ui.loaded(s,kind,await ask('read',{fleet:'fleet-settings',harnesses:'harness-settings'}[kind]));};
+const model={profiles:{deep:['m','high']},choices:[['m',['high']]],clearable:[],context:200000,windows:[200000],follow:{}};
+const models=()=>ui.loaded(s,'models',{ok:true,models:{claude:model,codex:model,opencode:model}});
+const draw=()=>view.render({settings:s,width:size[0],height:size[1],side:true,model:{labels,styles,...more}});
+const lines=()=>draw().rows.map(row=>row.map(p=>p.text).join(''));
+const line=word=>lines().find(row=>row.includes(word))||'';
+const to=test=>{s.index=ui.items(s).findIndex(test);if(s.index<0)throw new Error('no such row');};
+const into=h=>{while(s.page)key(esc);to(r=>r.key===h);key(enter);};
+const flip=h=>{into(h);to(r=>r.connect===h);key(right);};
+require('node:readline').createInterface({input:process.stdin}).on('line',async raw=>{
+  const got=JSON.parse(raw);
+  if(!got.js){answered(got.answer);return;}
+  try{say({value:await eval('(async()=>{'+got.js+'})()')??null});}catch(e){say({error:String(e.stack)});}
+});
+"""
+
+
+class HarnessConnectionTest(unittest.TestCase):
+    """The window's connections: the editor itself, its reads and saves answered by the backend's operation
+    over a throwaway settings file and stand-in agent CLIs."""
+
+    def setUp(self):
+        import harness_connect
+        import routing_config
+        self.connect, self.render = harness_connect, routing_config.render
+        tmp = tempfile.TemporaryDirectory(prefix="gear-connect-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        node = subprocess.run(["sh", "-c", "command -v node"], capture_output=True, text=True, check=True).stdout.strip()
+        env = fixture_env.build_environment(self.root, ROOT)
+        fixture_env.prepare_environment(env)
+        self.bin = self.root / "cli"
+        self.bin.mkdir()
+        env.update(PATH=f"{self.bin}:/usr/bin:/bin", FLEET_NOW_LANG="ko", TERM="xterm-256color", AGENT_ALLOCATION_POLICY_CALL="0")
+        for name in ("DISPATCH_DEFAULTS_CONFIG", "NO_COLOR", "HEARTING_WORKER_HOME", "OPENCODE_RUNTIME_VERSION"):
+            env.pop(name, None)
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.path = Path(env["XDG_CONFIG_HOME"]) / "hearting" / "dispatch-defaults.yaml"
+        self.assertIn(self.root, self.path.parents)
+        import paths
+        for name in ALL:
+            state = paths.harness_state_dir(name, "global")
+            self.assertIn(self.root, state.parents)
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "activation.json").write_text("{}")
+            self.cli(name)
+        parent = shell.process(os.getppid())
+        self.binding = {"host_pid": parent["pid"], "host_start": parent["start"]}
+        self.asked, self.node = [], node
+
+    def cli(self, name, signed=True):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\necho \"$*\" >> '{self.root}/{name}.calls'\n"
+                        f"case \"$1\" in --version) echo '1.2.3';; *) {(SIGNED if signed else OUT)[name]};; esac\n")
+        path.chmod(0o755)
+
+    def policy(self, enabled, text=None):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(text or self.render(enabled))
+        return self.path.read_bytes()
+
+    def config(self):
+        return shell._fleet_settings_module()._defaults_module().parse_yaml_subset(self.path.read_text())
+
+    def enabled(self):
+        return self.config()["harnesses"]["enabled"]
+
+    def open(self, *kinds, no_color=False):
+        from fleet.palette import style_components
+        from fleet.session_panel import presentation
+        given = {"labels": presentation({}, {}, "claude", "", 40)["labels"],
+                 "styles": {key: style_components(key, colors=256, no_color=no_color) for key in shell.PANEL_STYLE_KEYS}}
+        self.window = subprocess.Popen([self.node, "-e", WINDOW, str(ROOT / "utilities/session-shell"), json.dumps(given)],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.window.stdout.close)
+        self.addCleanup(self.window.wait)
+        self.addCleanup(self.window.kill)
+        self.addCleanup(self.window.stdin.close)
+        self.js("models();await read(" + ",".join(map(repr, kinds or ("fleet", "harnesses"))) + ");")
+
+    def js(self, code):
+        def send(value):
+            self.window.stdin.write(json.dumps(value) + "\n")
+            self.window.stdin.flush()
+        send({"js": code})
+        while True:
+            got = json.loads(self.window.stdout.readline())
+            if "error" in got:
+                self.fail(got["error"])
+            if "op" not in got:
+                return got["value"]
+            self.asked.append((got["action"], got["op"], got.get("settings")))
+            answer = shell._backend_operation({**got, "binding": self.binding})
+            send({"answer": json.loads(json.dumps(answer))})
+
+    def test_the_first_page_tells_each_connection_and_what_stands_in_its_way(self):
+        self.policy(["claude", "codex"])
+        self.cli("codex", signed=False)
+        self.cli("opencode", signed=False)
+        self.open()
+        rows = self.js("return lines();")
+        at = next(i for i, row in enumerate(rows) if " 하네스 ─" in row)
+        self.assertRegex(rows[at + 1], r"● Claude +연결됨 +m · 200k  ›")
+        self.assertRegex(rows[at + 2], r"● Codex +연결됨 · 로그인 필요 +m · 200k  ›")
+        self.assertRegex(rows[at + 3], r"○ OpenCode +끊김 · 로그인 필요 +m · 200k  ›")
+        self.assertIn("OpenCode · 끊김 — 배정 후보가 아닙니다. 열어서 연결합니다.",
+                      self.js("to(r=>r.key==='opencode');return lines().join('\\n');"))
+        self.assertIn("codex는 연결돼 있지만 로그인이 없어 일을 맡지 못합니다: codex login",
+                      self.js("to(r=>r.key==='codex');return lines().join('\\n');"))
+        (self.bin / "opencode").unlink()
+        self.assertIn("끊김 · 설치 필요", self.js("await read('harnesses');return line('OpenCode ');"))
+
+    def test_the_window_stands_and_works_before_the_clis_answer(self):
+        self.policy(["claude", "codex"])
+        self.open("fleet")
+        self.assertEqual(self.js("return ['Claude','Codex','OpenCode'].map(line).map(row=>row.includes('확인 중'));"), [True] * 3)
+        self.assertRegex(self.js("return line('OpenCode');"), r"○ OpenCode +끊김 · 확인 중")
+        self.assertEqual(self.js("into('claude');return ['설치','로그인','하팅 쪽 파일'].map(line).map(row=>row.includes('확인 중'));"), [True] * 3)
+        self.js("while(s.page)key(esc);to(r=>r.key==='steward_max');key(right);")       # other settings do not wait for them
+        self.assertEqual(self.js("return ui.edits(s);"), ["steward_max"])
+        shown = self.js("await read('harnesses');into('claude');return lines().join('\\n');")
+        self.assertNotIn("확인 중", shown)
+        self.assertRegex(shown, r"설치 +✓ claude 1\.2\.3")
+        self.assertRegex(shown, r"로그인 +✓")
+        self.assertRegex(shown, r"하팅 쪽 파일 +✓ 설치됨")
+        self.assertIn("읽기 실패", self.js("ui.loaded(s,'harnesses',null);return line('설치');"))
+
+    def test_the_host_asks_the_clis_once_per_opening_and_never_waits(self):
+        src = (ROOT / "utilities/session-shell/host.cjs").read_text()
+        script = r"""
+const vm=require('node:vm'),dir=process.argv[1],asked=[];
+const context={settingsPopup:require(dir+'/settings-popup.cjs'),settings:null,displayConfiguration:require(dir+'/panel-view.cjs').defaults,
+  epoch:0,block:{leave(){}},queueDisplay(){},queueLayout(){},setTimeout,clearTimeout,source:()=>new Promise(()=>{}),
+  readAction:(request,op,own)=>{asked.push([request.action,op,own]);return new Promise(()=>{});}};
+vm.createContext(context);vm.runInContext(process.argv[2],context);context.openSettings();
+for(let i=0;i<20;i++)context.settingsInput(Buffer.from('\x1b[B'));
+console.log(JSON.stringify({open:!!context.settings,index:context.settings.index,asked:asked.filter(a=>a[1]==='harness-settings')}));
+"""
+        body = src[src.index("function openSettings(){"):src.index("function panelMouse(")]
+        done = subprocess.run([self.node, "-e", script, str(ROOT / "utilities/session-shell"), body],
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(done.stdout), {"open": True, "index": 4, "asked": [["read", "harness-settings", True]]})
+        self.policy(["claude"])
+        self.open()
+        calls = lambda: {name: (self.root / f"{name}.calls").read_text().splitlines() for name in ALL}
+        asked = calls()
+        self.js("for(const h of ['claude','codex','opencode']){into(h);lines();}")
+        self.assertEqual(calls(), asked)      # however long the window stands
+        for name in ALL:
+            self.assertEqual(len([call for call in asked[name] if call != "--version"]), 1, name)      # one sign-in question each
+
+    def test_each_harness_connects_and_disconnects_on_save_and_the_rest_of_the_file_stays(self):
+        text = self.render(ALL).replace("enabled: [claude, codex, opencode]", "enabled: [claude, codex, opencode]   # mine")
+        for name in ALL:
+            with self.subTest(name=name):
+                rest = [other for other in ALL if other != name]
+                before = self.policy(ALL, text)
+                self.open()
+                self.assertEqual(self.js(f"flip('{name}');return [line('하팅에 연결').includes('‹ 끊김 ›'),line('찾기').includes('미저장 1')];"),
+                                 [True, True])
+                self.assertEqual(self.path.read_bytes(), before)      # nothing is written before `s`
+                self.assertTrue(self.js("return save();"))
+                self.assertEqual(self.enabled(), rest)
+                other = lambda contents: [line for line in contents.splitlines() if "enabled:" not in line]
+                self.assertEqual(other(self.path.read_text()), other(text))
+                self.assertRegex(self.path.read_text(), r"enabled: \[\w+, \w+\] +# mine\n")
+                self.open()
+                self.assertIn("○", self.js("return line('" + {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode"}[name] + "');"))
+                self.assertTrue(self.js(f"flip('{name}');return save();"))
+                self.assertEqual(sorted(self.enabled()), sorted(ALL))
+
+    def test_a_connection_brings_the_usual_place_but_not_over_one_just_given(self):
+        self.policy(["claude"])      # a file made while only claude was here names codex nowhere
+        self.open()
+        self.assertTrue(self.js("flip('codex');return save();"))
+        self.assertEqual(self.config()["profiles"], shell._fleet_settings_module()._defaults_module().parse_yaml_subset(
+            self.render(["claude", "codex"]))["profiles"])
+        self.policy(["claude"])
+        self.open()
+        self.assertTrue(self.js("s.value.allocation_tier_light_primary=['claude','codex'];flip('codex');return save();"))
+        self.assertEqual([(tier, bands["primary"]) for tier, bands in self.config()["profiles"].items() if "codex" in bands["primary"]],
+                         [("light", ["claude", "codex"])])
+
+    def test_the_last_one_stays_and_says_why_unless_another_comes_in_with_the_same_save(self):
+        before = self.policy(["claude"])
+        self.open()
+        shown = self.js("flip('claude');const ok=await save();return [ok,lines().join('\\n')];")
+        self.assertFalse(shown[0])
+        self.assertIn("* claude는 마지막으로 남은 연결이라 끊을 수 없습니다.", shown[1])
+        self.assertIn("저장 실패 1", shown[1])
+        narrow = self.js("size=[60,26];const at60=lines();size=[80,26];return at60;")      # what to do is not cut short there
+        self.assertTrue(any("다른 하네스를 이어 주세요: hearting connect " in row for row in narrow), narrow)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertTrue(self.js("flip('codex');return save();"))      # the refused choice is still held, and now it can go
+        self.assertEqual(self.enabled(), ["codex"])
+
+    def test_no_sign_in_does_not_connect_and_says_what_to_do(self):
+        for name in ALL:
+            with self.subTest(name=name):
+                other = next(h for h in ALL if h != name)
+                before = self.policy([other])
+                self.cli(name, signed=False)
+                self.open()
+                need = f"{name}는 로그인이 필요합니다: {LOGIN[name]}"
+                self.assertIn(f"✕ 터미널에서 {LOGIN[name]}", self.js(f"into('{name}');return line('로그인 ');"))
+                self.assertIn("로그인이 확인되면 ←→로 연결합니다.", self.js("return lines().join('\\n');"))
+                self.assertIn(need, self.js(f"flip('{name}');return lines().join('\\n');"))      # told at once, judged on save
+                shown = self.js("return [await save(),lines().join('\\n')];")
+                self.assertFalse(shown[0])
+                self.assertIn(need, shown[1])
+                self.assertEqual(self.path.read_bytes(), before)
+                self.cli(name)      # signed in at a terminal meanwhile: the same `s` connects
+                self.assertTrue(self.js("return save();"))
+                self.assertIn(name, self.enabled())
+
+    def test_a_missing_cli_and_files_that_would_not_go_in_say_so(self):
+        import installer
+        import paths
+        self.policy(["claude"])
+        (self.bin / "codex").unlink()
+        (paths.harness_state_dir("opencode", "global") / "activation.json").unlink()
+        self.open()
+        self.assertIn("✕ 없음", self.js("into('codex');return line('설치 ');"))
+        self.assertRegex(self.js("return line('로그인 ');"), r"로그인 +— ")
+        self.assertIn("* codex는 명령이 없습니다. 설치하고 로그인한(codex login)", self.js("flip('codex');await save();return lines().join('\\n');"))
+        self.js("key(right);")
+        placed = []
+        for code in (1, 0):
+            with mock.patch.object(installer, "cmd_runtime", side_effect=lambda args: placed.append(args.runtime) or
+                                   {"exit": code, "lines": ["what went wrong"]}):
+                saved = self.js("if(!ui.edits(s).length)flip('opencode');return [await save(),lines().join('\\n')];")
+            self.assertEqual(saved[0], not code)
+            self.assertEqual("* opencode는 연결하지 않았습니다. 하팅 쪽 파일을 놓지 못했습니다." in saved[1], bool(code))
+        self.assertEqual((len(placed), self.enabled()), (2, ["claude", "opencode"]))
+
+    def test_a_sign_in_that_could_not_be_checked_is_not_called_missing(self):
+        self.policy(["claude"])
+        with mock.patch.object(self.connect, "_signed_in", return_value=None):
+            self.open()
+            self.assertIn("끊김 · 로그인 확인 못 함", self.js("return line('Codex');"))
+            shown = self.js("into('codex');return lines().join('\\n');")
+            self.assertIn("? 로그인 확인 못 함", shown)
+            self.assertNotIn("로그인이 확인되면", shown)
+            self.assertNotIn("✕ 터미널에서", shown)
+            self.assertTrue(self.js("flip('codex');return save();"))      # as the command: the person asked, dispatch checks again
+        self.assertEqual(self.enabled(), ["claude", "codex"])
+
+    def test_cancel_writes_nothing(self):
+        before = self.policy(["claude", "codex"])
+        self.open()
+        self.assertEqual(self.js("flip('codex');return [key(esc)??'',line('Codex').includes('▶*'),key(esc)];"), ["", True, "cancel"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual([asked for asked in self.asked if asked[0] == "write"], [])
+
+    def test_what_another_window_changed_meanwhile_stays(self):
+        self.policy(ALL)
+        self.open()
+        self.policy(ALL, self.path.read_text().replace("window: 30", "window: 12").replace(
+            "enabled: [claude, codex, opencode]", "enabled: [claude, opencode]"))
+        self.assertTrue(self.js("flip('opencode');return save();"))
+        self.assertEqual((self.enabled(), self.config()["allocation"]["window"]), (["claude"], 12))
+        # Refused by the list as it is now, the window shows that list, and an unsaved choice of its own stays.
+        self.policy(ALL)
+        self.open()
+        self.policy(["claude"])
+        self.assertFalse(self.js("s.value.steward_max=99;flip('claude');return save();"))
+        self.assertEqual(self.js("while(s.page)key(esc);return [line('Codex').includes('○'),s.value.steward_max,s.value['connect:claude']];"),
+                         [True, 99, False])
+        self.assertEqual(self.enabled(), ["claude"])
+
+    def test_a_harness_opens_without_its_models_and_a_broken_file_locks_the_choice(self):
+        self.policy(["claude"])
+        self.open()
+        self.assertEqual(self.js("s.models=null;into('codex');const wait=line('프로필 ').length>0&&lines().join('').includes('읽는 중');"
+                                 "s.models=false;to(r=>r.connect);key(right);return [wait,lines().join('').includes('읽기 실패'),s.value['connect:codex']];"),
+                         [True, True, True])
+        self.policy([], text="schema_version: 3\nharnesses:\n  enabled: []\n")
+        self.open()
+        self.assertEqual(self.js("flip('codex');return [ui.edits(s),line('하팅에 연결').includes('읽기 실패')];"), [[], True])
+
+    def test_usage_stands_only_where_the_panel_already_has_it(self):
+        self.policy(["claude"])
+        self.open()
+        self.assertEqual(self.js("into('codex');return line('사용량');"), "")
+        self.js("more={usage:[{harness:'codex',parts:[{text:'5h '},{text:'12%'}]},{harness:'claude',parts:[]}]};")
+        self.assertRegex(self.js("return line('사용량');"), r"사용량 +5h 12%")
+        self.assertEqual(self.js("into('claude');return line('사용량');"), "")
+        self.assertEqual({op for _action, op, _settings in self.asked}, {"fleet-settings", "harness-settings"})
+
+    def test_narrow_and_short_windows_and_no_color_still_read(self):
+        self.policy(["claude", "codex"])
+        self.cli("opencode", signed=False)
+        self.open(no_color=True)
+        self.js("more={no_color:true,colors:8};")
+        for width in (32, 38, 60, 80, 120):
+            for height in (8, 14, 24, 40):
+                with self.subTest(width=width, height=height):
+                    got = self.js(f"size=[{width},{height}];while(s.page)key(esc);const all=[];"
+                                  "for(const h of ['claude','opencode']){to(r=>r.key===h);all.push(...lines(),line('▶'));key(enter);"
+                                  "for(let i=0;i<4;i++){all.push(...lines(),line('▶'));key(down);}key(esc);}return all;")
+                    for row in got:
+                        self.assertLessEqual(sum(2 if ord(c) > 0x2E7F else 1 for c in row), width, row)
+                    chosen = [row for row in got if "▶" in row]
+                    for words in (("● Claude", "연결됨"), ("○ OpenCode", "끊김"), ("하팅에 연결", "‹ 끊김 ›"), ("로그인", "✕"), ("하팅 쪽 파일", "✓")):
+                        self.assertTrue(any(all(word in row for word in words) for row in chosen), (words, chosen))
+        self.assertEqual(self.js("return draw().rows.flat().filter(p=>p.foreground!=null&&p.foreground!==-1||p.background!=null&&p.background!==-1).length;"), 0)
+        self.assertIn("끊김 · 로그인 필요", self.js("size=[60,24];while(s.page)key(esc);return line('OpenCode');"))
+        # Short of cells the model at the right end gives way, never the state or the mark that the row opens.
+        self.assertRegex(self.js("s.value['opencode/profile/deep']=['a-model-with-a-long-name','high'];return line('OpenCode');"),
+                         r"끊김 · 로그인 필요 +a-model\S*…  ›")
+
+    def test_the_window_and_the_command_share_their_words(self):
+        self.policy(["claude", "codex"])
+        self.cli("opencode", signed=False)
+        self.open()
+        t = self.connect.translator()
+        table = "\n".join(self.connect.status(ALL)["lines"])
+        labels = self.js("return labels;")
+        for name, key in (("on", "on"), ("off", "off"), ("harness", "head.harness"), ("installed", "head.installed"),
+                          ("signed_in", "head.signed_in"), ("connected", "head.connected")):
+            self.assertEqual(labels["connect_" + name], t("connect." + key))
+            self.assertIn(labels["connect_" + name], table)
+        self.assertIn(self.js("return s.readings.opencode.hint;"), table)
+        used = set(re.findall(r"(?:t\(|text\(s,|named\(s,)'((?:connect|why|files|harness|in|usage)_?\w*)'",
+                                            (ROOT / "utilities/session-shell/settings-popup.cjs").read_text()))
+        self.assertGreater(len(used), 10)
+        self.assertEqual([key for key in sorted(used) if "gear_" + key not in labels and key not in labels and key not in ("connect_", "why_")], [])
+
+    def test_only_a_choice_for_a_known_harness_is_taken(self):
+        before = self.policy(["claude"])
+        for bad in ({}, [], {"gemini": True}, {"codex": 1}, {"codex": "true"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shell.panel_harness_settings(bad)
+        self.assertEqual(self.path.read_bytes(), before)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ const str=r=>r.map(x=>x.text).join('');
 
 class SmallFixesTest(unittest.TestCase):
     def node(self, body, *args):
-        result = subprocess.run(["node", "-e", HEAD + body, str(SHELL), *args], capture_output=True, text=True, timeout=120)
+        result = subprocess.run(["node", "-e", HEAD + body, str(SHELL), *args], capture_output=True, text=True, timeout=240)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 

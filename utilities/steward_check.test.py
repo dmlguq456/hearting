@@ -2415,7 +2415,7 @@ class StewardCheckWindowClosedTest(CheckBase):
         import dispatch_seat_handover as handover
         import session_tidy as tidy
         row = {"harness": HARNESS, "sid": SID, "event": "clear", "ts": T0 - 10}
-        graph = SimpleNamespace(ledger_rows={self.KEY: [row]}, ledger_keys={})
+        graph = SimpleNamespace(ledger_rows={self.KEY: [row]}, ledger_keys={}, unread_seats=frozenset())
         return (mock.patch.object(handover, "lineage_graph", return_value=graph),
                 mock.patch.object(handover, "_chain_end", return_value=("successor", "successor")),
                 mock.patch.object(handover, "read_snapshot", return_value=None),
@@ -2425,6 +2425,7 @@ class StewardCheckWindowClosedTest(CheckBase):
     def test_a_cleared_holder_live_on_a_fresh_reading_keeps_its_role(self):
         # The round's shared reading nominates the clear release; it acts only when a
         # fresh reading agrees the holder is not live.
+        import dispatch_seat_handover as handover
         shared, fresh = object(), object()
         answers = {id(shared): "unknown", id(fresh): "live"}
         SC._end_observation.side_effect = lambda: fresh
@@ -2438,7 +2439,10 @@ class StewardCheckWindowClosedTest(CheckBase):
             answers[id(fresh)] = "unknown"
             released = SC._release_if_window_closed(self.duty(), self.store, HARNESS, SID, T0 + 1,
                                                     shared)
-        self.assertEqual((kept, released), (False, True))
+            # A handover file nobody can read may still wait for the successor's first prompt.
+            handover.lineage_graph.return_value.unread_seats = frozenset({self.KEY})
+            waiting = SC._release_if_window_closed(self.duty(), self.store, HARNESS, SID, T0 + 1, shared)
+        self.assertEqual((kept, released, waiting), (False, True, False))
         self.released.assert_called_once_with(HARNESS, SID, reason="cleared")
 
     def test_unresolved_role_release_keeps_the_duty_for_the_next_pass(self):

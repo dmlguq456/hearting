@@ -751,8 +751,11 @@ def handed_route_refusal(route_id, jobs):
     try:
         require_route_parent(meta, jobs, meta["attempt_id"])
     except DispatchContractError as exc:
-        return {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or "",
-                "holder": ":".join(reversed(_effective(meta, jobs))),
+        answer = {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or ""}
+        if exc.reason == "handover-unreadable":
+            return {**answer, "detail": str(exc), "next_step": "Who holds this route now cannot be read; `detail` "
+                    "names the record and the cause. Nothing was changed."}
+        return {**answer, "holder": ":".join(reversed(_effective(meta, jobs))),
                 "next_step": "This route was handed to the session in `holder` (`request --route`); only that session "
                              "starts, corrects or closes it. Send it what you have with `peer-steward request <holder>`."}
     return None

@@ -647,13 +647,13 @@ class WrappedNewWindowTest(Fixture):
         with mock.patch.object(session_shell, "control", side_effect=control):
             lines = REAL_READ_SCREEN(PANE, seat=self.seat())
         self.assertEqual(calls, [("-", "screen")])
-        self.assertIsNone(steward._screen_ready("codex", lines, first_input=True))
+        self.assertIsNone(steward._screen_ready("codex", lines))
         # The same composer read off the framed pane, beside the shell's panel, is no empty box.
         framed = steward._screen_lines(
             "│ recap line                    │ ROUTES\n"
             "│ \x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m │ rt-1 running\n"
             "│                               │ 2 messages\n")
-        self.assertIsNotNone(steward._screen_ready("codex", framed, first_input=True))
+        self.assertIsNotNone(steward._screen_ready("codex", framed))
 
 
 class ProvenPaneTest(Fixture):
@@ -689,21 +689,22 @@ class ComposerAndConnectionTest(Fixture):
 
     def test_touched_layout_guess_empty_is_unknown_not_empty(self):
         # Designer A (2026-12-14): a draft row that mimics Claude's closing
-        # rule (or Codex's arrow-only box) reads empty by layout -- but when
-        # the host saw keys typed after the last submit, that guess is
-        # unknown, never empty. Untouched, the ordinary judgment stands.
+        # rule reads empty by layout -- but when the host saw keys typed after
+        # the last submit, that guess is unknown, never empty. Untouched, the
+        # ordinary judgment stands. Codex shows a placeholder in every empty
+        # box, so its arrow alone is never one, touched or not (12-22).
         lines = steward._screen_lines
         rule_draft = lines("❯\n────────────────\nstill in draft")
         self.assertEqual(steward._draft_state("claude", rule_draft), "empty")
         self.assertEqual(steward._draft_state("claude", rule_draft, touched=True), "unknown")
         self.assertEqual(steward._screen_ready("claude", rule_draft, touched=True), "draft-unknown")
-        self.assertEqual(steward._draft_state("codex", lines("›\n")), "empty")
+        self.assertEqual(steward._draft_state("codex", lines("›\n")), "unknown")
         self.assertEqual(steward._draft_state("codex", lines("›\n"), touched=True), "unknown")
         self.assertEqual(steward._screen_ready("codex", lines("›\n"), touched=True), "draft-unknown")
 
     def test_03_empty_composer_admits_first_add_and_ordinary_layout_judgment_is_unchanged(self):
         lines = steward._screen_lines
-        self.assertEqual(steward._draft_state("codex", lines("›\n")), "empty")
+        self.assertEqual(steward._draft_state("codex", lines(fixture.CODEX_EMPTY)), "empty")
         self.assertEqual(steward._screen_ready("codex", lines(fixture.CODEX_DRAFT)), "draft")
         self.assertEqual(steward._screen_ready("codex", lines(fixture.CODEX_FORM)), "form-open")
         ref = self.prompt("normal empty composer")

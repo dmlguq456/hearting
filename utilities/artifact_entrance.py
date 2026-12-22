@@ -612,7 +612,8 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
         campaign_id, _record = _campaign_identity(campaign_path)
         identities.append((campaign_locator, campaign_id, campaign_path))
         has_meta = has_meta or (campaign_path / artifact_meta.META_NAME).is_file()
-        cycles = list(artifact_locator.iter_cycle_dirs(campaign_path))
+        # Few cycles hold request executions, and `_membership` below reads every record once.
+        cycles = list(artifact_locator.iter_cycle_dirs(campaign_path, skip_without_executions=True))
         dates = []
         for cycle_path, _layout in cycles:
             cycle_locator = _nfc(cycle_path.parents[2].name if _layout == "request-execution" else cycle_path.name)

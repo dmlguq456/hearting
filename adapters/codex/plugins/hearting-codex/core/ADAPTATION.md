@@ -465,9 +465,19 @@ live unless its optional `--stop-resources` selects the exactly linked runs.
 An interrupted close is continued by the existing execution observers. No
 adapter adds a cancellation command, reason requirement or approval step.
 
-Owner corrections are accepted independently of delivery. Codex active-turn
-steering is only accepted after a matching turn response; Claude and OpenCode
-next-turn transports deliver on a later owner turn. An owner parked on model
+Owner corrections are accepted independently of delivery. A correction sent
+while the owner's turn runs goes into that turn when its current tool call ends:
+Codex steers the turn (accepted only after a matching turn response), and on
+Claude the owner's own tool-end hook adds it as hook context beside that call's
+result (`dispatch_owner_input.hand_over_in_turn`). Only the native session bound
+to the attempt takes it, never a stage worker or a native subagent; what no tool
+call took goes with the next owner turn, and a turn that only closes the work
+takes none, so its sender is told it was not delivered. OpenCode delivers with
+the next owner turn: measured on 2.0.32, a text its plugin appends to a tool
+result is dropped when OpenCode cuts a result over 51,200 bytes or 2,000 lines
+after the hook, or when the call ran inside `execute`; and one put into a model
+request (`context` hook) is in that request only, "not persisted history"
+(https://opencode.ai/docs/build/plugins/server). An owner parked on model
 children receives a queued correction at the next checkpoint of the same
 30-second join pieces that carry resource attention
 (`join_with_resource_attention`): the children are not delivered, keep running
@@ -858,7 +868,7 @@ call did not make it (the owner closed itself while its process was still
 draining, or the result was not yet approved), by the one carrier that waits for
 that execution: the Claude rewake hook, from inside its wait, because the
 settlement that wait looks for is made by the same call (its retained successor after the hook
-dies), the Codex completion observer, or, for OpenCode, the per-execution duty
+ends), the Codex completion observer, or, for OpenCode, the per-execution duty
 the resident runner already resumes, retained when the execution launches (and
 at the parent session's next activation for an execution launched before that
 retention existed); the OpenCode turn carrier itself only delivers records that
@@ -868,8 +878,12 @@ idempotent `materialize_after_terminal_close`; its settlement and approval
 checks still decide whether the record may exist, so an unapproved result
 becomes no record, claim or body however often a carrier asks. The reason a
 record was not made is written once to the existing pending-delivery log and
-kept on the carrier's own duty or observation, and the carrier keeps waiting
-inside its existing deadline.
+kept on the carrier's own duty or observation, and the carrier keeps asking
+inside its existing deadline. The Claude rewake hook stops sooner: once the
+creator has backed off to its longest step and no open notice of that attempt is
+left to announce, the hook ends that attempt's arm without a word, and the duty
+it retained with the resident runner keeps asking and delivers the completion
+when the record exists.
 Hooks read the runner-published recipient inbox and public run states instead of
 re-deriving global dispatch state. Missing or inaccessible PID evidence stays
 unknown; no prompt callback, Fleet reader, or exact-attempt request runs an

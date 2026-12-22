@@ -1112,9 +1112,10 @@ def _pass(summary, root: Path, api, memory: _Memory, *, trigger, campaign_id, no
     _claude_state.cache_clear()   # one answer per session per sweep
     holders, activity = _composers(api)
     # A route handed on is no longer its composer's: the end of that session says nothing about it.
-    from dispatch_seat_handover import handed_route_holders
+    from dispatch_seat_handover import handed_route_holders, lineage_graph
     try:
-        holders.update(handed_route_holders())
+        lineage = lineage_graph()
+        holders.update(handed_route_holders(lineage))
     except (OSError, ValueError, TypeError) as exc:
         raise Unreadable("seat-lineage") from exc
     current = _current_identity()
@@ -1153,6 +1154,9 @@ def _pass(summary, root: Path, api, memory: _Memory, *, trigger, campaign_id, no
                               **rules)
         if reason is None:
             kept(why)
+            continue
+        if holder and (holder["harness"], holder["session_id"]) in lineage.unread:
+            kept("handover-unreadable")   # its seat's handover file cannot be read: someone else may hold it now
             continue
         raw = None
         if scope is not None and route_id not in cycles and reason != "idle":

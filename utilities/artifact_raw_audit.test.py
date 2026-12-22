@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import artifact_directory_bundle as B
 import artifact_raw_audit as A
 
 FAR_FUTURE = time.time() + 10_000_000   # `now` that makes every fixture file old
@@ -661,6 +662,122 @@ class ReaderTests(Fixture):
         self.assertTrue(result["readers_read"]["problem"])
         self.assertIsNone(result["rows"][0]["readers"])
         self.assertEqual(result["rows"][0]["release_kind"], "unknown")
+
+    def retire(self, name, *, kept=(), sealed=True, told=False, delete=True, **changed):
+        """Seal the raw tree of a cycle as one bundle, write its marker and delete what the marker does not keep."""
+        cycle = self.root / self.CAMP / name
+        tree = B.scan_tree(cycle, "artifacts/raw-results")
+        listing = "".join(f"{leaf.path}\t{leaf.size}\t{leaf.digest[7:]}\n" for leaf in tree.leaves).encode()
+        path = f"{B.DESCRIPTOR_DIRECTORY}/raw-results.retired.files.tsv"
+        self.put(cycle, path, listing)
+        if sealed:
+            self.put(cycle, f"{B.DESCRIPTOR_DIRECTORY}/raw-results.json", tree.descriptor)
+        elif not told:
+            self.put(cycle, "manifest.json", json.dumps({"artifact_revisions": [
+                {"locator": {"path": f"artifacts/raw-results/{leaf.path}"}, "content_digest": leaf.digest, "byte_size": leaf.size}
+                for leaf in tree.leaves]}).encode())
+        else:                               # the refresh that retired it took the rows; the recording events stay
+            self.put(cycle, "manifest.json", json.dumps({"artifact_revisions": [], "events": [
+                {"event_type": "artifact.revision.recorded", "payload": {"locator": f"artifacts/raw-results/{leaf.path}"},
+                 "provenance": {"source_digest": leaf.digest}} for leaf in tree.leaves]}).encode())
+        self.put(cycle, f"{B.DESCRIPTOR_DIRECTORY}/raw-results.retired.json", json.dumps({
+            **tree.body, "schema": B.RETIRED_SCHEMA, "kept": list(kept),
+            "file_list": {"path": path, "sha256": hashlib.sha256(listing).hexdigest()}, "reason": "끝남",
+            "deleted_on": "2026-12-23", "approval": "R1 지워", "rebuild": "없음", "deleted_with": [], **changed}).encode())
+        for leaf in tree.leaves if delete else ():
+            if leaf.path not in kept:
+                (cycle / "artifacts/raw-results" / leaf.path).unlink()
+
+    def again(self):
+        """The move list made again from the scan and the hashes there already are."""
+        return A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                           A.alias_map([self.root]), self.db, self.TH, now=FAR_FUTURE)
+
+    def test_a_bundle_deleted_after_approval_is_retired_neither_held_nor_missing(self):
+        for sealed, told in ((True, False), (False, False), (False, True)):
+            for fresh_scan in (True, False):
+                with self.subTest(sealed=sealed, told=told, fresh_scan=fresh_scan):
+                    name = f"2026-01-01_src{sealed:d}{told:d}{fresh_scan:d}"
+                    self.cycle(name, raw=5)
+                    self.cycle("2026-01-02_next", {"artifacts/n.md": f"{self.CAMP}/{name}/artifacts/raw-results/m0.mat"})
+                    before = self.audit()
+                    self.assertTrue(self.row(before, f"{name}/artifacts/raw-results")["hold"])
+                    self.retire(name, sealed=sealed, told=told)
+                    result = self.audit() if fresh_scan else self.again()
+                    self.assertEqual([r["source"] for r in result["rows"] if name in r["source"]], [])
+                    line = self.bundle(result, name)
+                    self.assertEqual((line["state"], line["release_kind"], line["files"], line["bytes"]),
+                                     ("retired", "retired", 5, 100))
+                    self.assertEqual(line["release"], "물러남: 2026-12-23에 승인받아 지움(까닭 끝남), 파일 5개 100 B")
+                    self.assertEqual(line["retirement"]["approval"], "R1 지워")
+                    self.assertEqual(result["summary"]["retired"], {"rows": 0, "bytes": 0} if fresh_scan
+                                     else {"rows": 1, "bytes": 100})
+                    self.assertEqual(result["bundles"][-1]["state"], "retired")      # the ones still there come first
+
+    def test_the_files_a_retired_bundle_keeps_are_rows_that_stay(self):
+        self.cycle("2026-01-01_src", {"artifacts/raw-results/keep.npz": b"k" * 3000}, raw=5)
+        self.audit()
+        self.retire("2026-01-01_src", kept=["keep.npz"])
+        for result in (self.again(), self.audit()):
+            row = self.row(result, "keep.npz")
+            self.assertEqual((row["release_kind"], row["release"]), ("keep", "물러난 묶음에서 남기기로 한 파일이라 그대로 둠"))
+            self.assertEqual([r["source"] for r in result["rows"]], [row["source"]])
+            self.assertIn("남긴 파일 1개", self.bundle(result, "2026-01-01_src")["release"])
+
+    def test_a_marker_that_does_not_hold_says_why_and_the_bundle_is_held_as_before(self):
+        for name, changes, why in (("2026-01-01_count", {"file_count": 4}, "표지를 믿을 수 없음"),
+                                   ("2026-01-02_kept", {"kept": ["m9.mat"]}, "표지를 믿을 수 없음"),
+                                   ("2026-01-03_early", {"delete": False}, "지울 파일이 아직 남음")):
+            with self.subTest(name):
+                self.cycle(name, raw=5)
+                self.retire(name, **{"delete": False, **changes})
+                result = self.audit()
+                self.assertIn("raw-results-bundle", self.row(result, f"{name}/artifacts/raw-results")["hold"])
+                line = self.bundle(result, name)
+                self.assertEqual(line["state"], "no-readers")
+                self.assertIn(why, line["release"])
+        self.cycle("2026-01-04_other", raw=5)
+        self.retire("2026-01-04_other")
+        self.put(self.root, f"{self.CAMP}/2026-01-04_other/{B.DESCRIPTOR_DIRECTORY}/raw-results.json", json.dumps(
+            {"directory": {"kind": "cycle-relative", "path": "artifacts/raw-results"}, "file_count": 6}).encode())
+        self.assertIn("표지가 묶음과 안 맞음", self.bundle(self.audit(), "2026-01-04_other")["release"])
+
+    def test_a_marker_written_wrong_is_a_line_of_its_own_and_stops_nothing(self):
+        """It names no bundle rightly, so no folder is called retired or put forward for deletion on its word."""
+        cases = {"list": ({"file_list": {"path": "raw-results.retired.files.tsv", "sha256": "0" * 64}}, "표지를 믿을 수 없음"),
+                 "other": ({"directory": {"kind": "cycle-relative", "path": "artifacts/reports"}}, "봉인된 기록이 없음"),
+                 "none": ({"directory": {"kind": "cycle-relative", "path": "artifacts/raw-result"}}, "봉인된 기록이 없음"),
+                 "empty": ({"directory": {"kind": "cycle-relative", "path": ""}}, "표지를 믿을 수 없음"),
+                 "up": ({"directory": {"kind": "cycle-relative", "path": "../../x"}}, "표지를 믿을 수 없음"),
+                 "text": ({"directory": "artifacts/raw-results"}, "표지를 믿을 수 없음")}
+        for sealed in (True, False):
+            for case, (changed, why) in cases.items():
+                with self.subTest(sealed=sealed, case=case):
+                    name = f"2026-01-01_{case}{sealed:d}"
+                    self.cycle(name, {"artifacts/reports/final.md": "report"}, raw=5)
+                    self.retire(name, sealed=sealed, delete=False, **changed)
+                    result = self.audit()
+                    self.assertTrue(self.row(result, f"{name}/artifacts/raw-results")["hold"])
+                    self.assertEqual(self.bundle(result, name)["state"], "no-readers")
+                    mine = {b["path"]: b for b in result["bundles"] if name in b["cycle"]}
+                    self.assertNotIn("retired", {b["state"] for b in mine.values()})
+                    if case == "list" and sealed:       # it names the sealed bundle, only its list is wrong
+                        said = mine["artifacts/raw-results"]
+                    else:
+                        said = mine.pop(f"{B.DESCRIPTOR_DIRECTORY}/raw-results.retired.json")
+                        self.assertNotIn("승인 후보", said["release"])
+                    self.assertIn(why, said["release"])
+                    self.assertEqual(set(mine), {"artifacts/raw-results"})
+                    A._render_bundles({k: result[k] for k in ("bundles", "chains", "readers_read")})
+
+    def test_the_report_names_retired_bundles(self):
+        self.cycle("2026-01-01_src", raw=5)
+        self.cycle("2026-01-02_live", raw=5)
+        self.retire("2026-01-01_src")
+        result = self.audit()
+        text = "\n".join(A._render_bundles({k: result[k] for k in ("bundles", "chains", "readers_read")}))
+        self.assertIn("물러난 묶음 1개: 승인받아 지운 파일 5개, 100 B", text)
+        self.assertIn("| 물러남 |", text)
 
     def test_finding_readers_hashes_nothing_and_changes_nothing(self):
         self.cycle("2026-01-01_src", raw=5)

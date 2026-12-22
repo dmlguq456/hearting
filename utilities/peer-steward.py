@@ -151,7 +151,7 @@ from peer_steward_duties import (  # noqa: F401
     _external_obligation_signature, _external_obligation_snapshot,
     _external_obligation_snapshot_unchanged, _herdr_lags, _lineage_components,
     _live_recipients, _marker_remainder, _native_trust_reason, _obligation_retry_fingerprint,
-    _open_run_ids, _opencode_left_text, _peer_history_order,
+    _open_run_ids, _peer_history_order,
     _prefill_live_inboxes, _prefill_recipient_inbox, _prompt_carrier_note, _proven_session,
     _prune_received_peer_history, _publish_lineage_rows_duty, _publish_peer_indexes,
     _publish_run_states, _publish_steward_relations, _purge_retired_archives, _REF_LOCK_NAME,
@@ -1366,11 +1366,16 @@ def _close_pane(pane):
         return False
 
 
-def _tidy_plan(pane):
+def _tidy_plan(pane, duty=None):
     """The tab `pane` is in and its other panes, read before the last safety check.
+
+    None for a same-seat handoff: its successor was split from this very cell, so the close
+    alone gives the tab back as it was, and arranging it could move the seat.
 
     A tmux pane is read on the server its own address names (`_tmux_surface`), by the
     bare id that server lists. Unreadable or nothing left means no tidy."""
+    if _same_seat_handoff(duty):
+        return None
     try:
         bare = terminal_surface.tmux_address(pane)[0]
         surface = _tmux_surface(pane) if bare else _herdr_surface()
@@ -1847,6 +1852,8 @@ def _mark_started(args, sid, mode):
     _record(to_harness=args.kind, to_name=args.name, kind="steer",
             summary_text=f"[start] {args.name} kind={args.kind} mode={mode}",
             to_session_id=sid)
+    if getattr(args, "own_seat", False):
+        return  # a session starting its own successor supervises nobody by it
     from_sid, from_harness = _current_session_identity()
     # The pane's server makes the pane id exact (Herdr ids repeat across servers), so a
     # later check can see that this target's own window has closed.
@@ -2084,7 +2091,8 @@ def _tidy_after_start(args, started, surface):
     claim (tidy re-enters it), so no other start reads the layout in between. Its
     outcome ends the one receipt line as ``layout=tidied|unchanged|unconfirmed:<note>``;
     a tidy that cannot run leaves the start result as it is."""
-    if not started or getattr(args, "placement", None) != "split" or not args.beside:
+    if (not started or getattr(args, "placement", None) != "split" or not args.beside
+            or getattr(args, "same_cell", False)):  # the predecessor's close gives its cell back as it was
         return ""
     try:
         # A pane split into another tab leaves the reference tab as the start found it.
@@ -2174,7 +2182,8 @@ def _start_in_tmux(args, surface):
     else:
         opened = terminal_surface.open_pane(
             near=terminal_surface.Near(surface, pane=args.beside, same_tab=True,
-                                       explicit_beside=getattr(args, "beside_explicit", False)),
+                                       explicit_beside=getattr(args, "beside_explicit", False),
+                                       same_cell=bool(getattr(args, "same_cell", False))),
             cwd=pane_cwd)
         if opened.pane is None:
             return refuse(opened.notes[0] if opened.notes else "pane-layout-unavailable",
@@ -2322,7 +2331,8 @@ def _start_in_pane(args):
             near=terminal_surface.Near(_herdr_surface(), pane=None if workspace else args.beside,
                                        workspace=workspace, same_tab=not workspace,
                                        explicit_beside=bool(getattr(args, "beside_explicit", False))
-                                       and not workspace),
+                                       and not workspace,
+                                       same_cell=bool(getattr(args, "same_cell", False)) and not workspace),
             cwd=pane_cwd)
         if opened.pane is None:
             reason = opened.notes[0] if opened.notes else "pane-layout-unavailable"
@@ -2817,6 +2827,86 @@ def _complete_gone_retire(store, duty):
     return False
 
 
+def _same_seat_handoff(duty):
+    """Whether this retire closes the window whose successor its own handoff started in its cell."""
+    ref = ((duty or {}).get("intent") or {}).get("handoff_ref")
+    try:
+        row = peer_message._read_pending(ref) if ref else None
+    except (OSError, ValueError):
+        return False
+    return bool(((row or {}).get("handoff") or {}).get("same_seat"))
+
+
+def successor_placeholder(harness, predecessor_sid):
+    """The name a handoff's window has while its predecessor still holds the real one."""
+    return f"{harness}-{predecessor_sid[:8]}"
+
+
+def _take_seat_name(duty, identity):
+    """The successor of a same-seat handoff takes the closed window's name (or its having none).
+
+    Herdr keeps one name to one live window, so this waits for the close. Best effort: a successor
+    a person named, or one Herdr will not rename, keeps the name it has."""
+    global _HERDR_SESSION
+    requester = (duty.get("intent") or {}).get("requester") or {}
+    pane, sid, name = requester.get("pane"), identity.get("session_id"), identity.get("name")
+    if not pane or not sid or not _same_seat_handoff(duty):
+        return
+    old_server, server = _HERDR_SESSION, requester.get("server") or "default"
+    _HERDR_SESSION = None if server == "default" else server
+    try:
+        tmux = _tmux_surface(pane)
+        agent = (((tmux.agent(pane) if tmux is not None else _run_herdr_get(pane)) or {}).get("result") or {}).get("agent")
+        if not isinstance(agent, dict) or agent.get("name") != successor_placeholder(requester.get("harness"), sid):
+            return
+        named = name if isinstance(name, str) and name not in {"", "-"} else None
+        if tmux is not None:
+            tmux.name_started(pane, agent.get("pid"), named or "")
+        else:
+            subprocess.run(_herdr_argv("agent", "rename", pane, named or "--clear"),
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    finally:
+        _HERDR_SESSION = old_server
+
+
+def _retire_screen_reason(pane, harness, seat, seen=None):
+    """What the window's own screen (a draft, a form, no screen) withholds an exit for, else ``""``."""
+    lines = _read_screen(pane, seat=seat, seen=seen)
+    if lines:
+        return _native_trust_reason(harness, lines) or _screen_ready(harness, lines) or ""
+    # A shell seat's own reason for no screen (too large, an editor open) is the wait's.
+    return _shell_screen_reason(pane, seat=seat) or "screen-unavailable"
+
+
+def retire_waits_on(duty_id):
+    """What an accepted retire waits on now (``""``: nothing), by the checks the retire makes itself."""
+    global _HERDR_SESSION
+    duty = peer_obligations.ObligationStore().get(duty_id) or {}
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    old_server, server = _HERDR_SESSION, identity.get("server") or "default"
+    _HERDR_SESSION = None if server == "default" else server
+    try:
+        booked = _retire_booked_foreground(duty)
+        state, ident, _code, reason = _retire_target(identity.get("pane") or "")
+        turn, source = _retire_turn(state, ident, booked)
+        if reason or turn not in {"idle", "done"}:
+            return reason or f"agent-{turn}-{source}"
+        if identity["session_id"] not in {"-", ident["session_id"]}:
+            return "target-identity-changed"
+        readiness = _pane_readiness(identity["pane"], state, expected_harness=identity["harness"],
+                                    expected_pane=identity["pane"], expected_sid=ident["session_id"],
+                                    purpose="retire", unselected_seat=booked)
+        if readiness.state != "ready":
+            return readiness.reason
+        foreground = _retire_foreground(identity["pane"], identity["harness"])
+        return ("foreground-unverified" if foreground is None else
+                _retire_screen_reason(identity["pane"], identity["harness"], _retire_seat(foreground)))
+    finally:
+        _HERDR_SESSION = old_server
+
+
 def _retire_followup_successor_pane(duty):
     intent = duty.get("intent") or {}
     requester = intent.get("requester")
@@ -2851,6 +2941,7 @@ def _retire_followup_ready(duty, identity, reason, handover, *,
                   and handover.startswith("skipped:")))
     if handover is None and defer_if_missing:
         unresolved = True
+    _take_seat_name(duty, identity)
     pane = _retire_followup_successor_pane(duty)
     if pane:
         try:
@@ -2971,8 +3062,39 @@ def _same_retire_source(left, right):
     return all(left.get(k) == right.get(k) for k in ("server", "pane", "harness", "session_id"))
 
 
+_HEIR_ENDED = "handoff-successor-ended"  # confirmed: the handoff was taken back, so its retire is over
+
+
+def _heir_ended(heir):
+    """Whether the session now in ``heir``'s place (itself, or its own confirmed successor) is over.
+
+    The census has no answer while some other runtime is starting; the window process sealed with
+    the handoff still tells then that ``heir``'s window is gone."""
+    import dispatch_seat_handover as handover
+    held = handover.resolve_recipient("seat-successor", session=heir["session_id"], harness=heir["harness"])
+    if held.state == "unreadable":
+        return False
+    window = heir.get("foreground") or {}
+    return _session_ended(held.harness, held.session_id) or (
+        held.state == "no-handover" and _handoff_lifetime_valid(window)
+        and not _pid_identity_ok(window["pid"], window["start"]))
+
+
+def _end_heirless_retire(store, duty):
+    return store.update(duty["id"], state="cancelled", cleanup="complete", expected_phases={"waiting"},
+                        observation={"phase": "cancelled", "reason": _HEIR_ENDED})
+
+
+def end_heirless_retires(source):
+    """Drop what a handoff booked for ``source``'s window; the caller confirmed its successor ended."""
+    store = peer_obligations.ObligationStore()
+    for duty in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}):
+        if duty["intent"].get("handoff_ref") and _same_retire_source(duty["intent"].get("identity") or {}, source):
+            _end_heirless_retire(store, duty)
+
+
 def _handoff_retire_deferral(duty):
-    """Recheck the accepted source card at the existing first-exit boundary."""
+    """Recheck the accepted source card, and that its successor has not ended, at the first-exit boundary."""
     intent = duty["intent"]
     ref = intent.get("handoff_ref")
     if not ref:
@@ -2980,12 +3102,14 @@ def _handoff_retire_deferral(duty):
     import session_tidy_runner as runner
     try:
         row = peer_message._read_pending(ref)
-        context, predecessor, _successor, requester, _target = runner._handoff_context(row, peer=peer_message)
+        context, predecessor, successor, requester, _target = runner._handoff_context(row, peer=peer_message)
         if ((row.get("acceptance") or {}).get("read_and_accepted") is not True
                 or not _same_retire_source(predecessor, intent["identity"])
                 or predecessor.get("foreground") != intent["identity"].get("foreground")
                 or not _retire_requester_matches(duty, requester)):
             return "handoff-context-unreadable"
+        if _heir_ended(successor):
+            return _HEIR_ENDED
         return (runner._handoff_context_deferral(row, context)
                 or ("" if row["acceptance"].get("retire_id") == duty["id"] else "handoff-acceptance-unsettled"))
     except (OSError, ValueError, TypeError, KeyError):
@@ -3206,7 +3330,7 @@ def _finish_retire_cleanup(store, duty, ident, foreground):
             store.update(duty["id"], state="cleanup-pending", observation=observation,
                          cleanup="pending", skip_unchanged=True)
             return 1
-        plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
+        plan = _tidy_plan(pane, duty)  # read before the last shell check, never between it and the close
         final_info = _retire_pane_info(pane)
         if (not final_info or final_info.get("shell_pid") != foreground.get("shell_pid")
                 or _proc_start_ticks(foreground.get("shell_pid")) != foreground.get("shell_start")
@@ -3469,6 +3593,7 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
                    detail=None, pending=False, *, duty_id=None, blockers=()):
     """Record the same retire result from the command or its retained continuation."""
     duty_id = duty["id"] if duty else duty_id
+    pending = pending and reason != _HEIR_ENDED
     tail = f" handover={handover}" if handover else ""
     summary = f"[retire] {target} {reason}{tail}"
     receipt = reason
@@ -3488,6 +3613,8 @@ def _finish_retire(store, duty, target, ident, reason, retired=False, handover=N
         elif reason == "self-target":
             store.update(duty["id"], state="cancelled", cleanup="complete",
                          observation={"phase": "cancelled", "reason": reason})
+        elif reason == _HEIR_ENDED:
+            _end_heirless_retire(store, duty)
         elif reason == "pane-close-failed" and observation.get("foreground"):
             store.update(duty["id"], state="cleanup-pending",
                          observation={**observation, "phase": "shell-returned",
@@ -3645,10 +3772,7 @@ def cmd_retire(args):
         return finish("foreground-changed", pending=True)
     seat = _retire_seat(identity)
     seen = {}  # the seat's screen epoch: the last look before the first key compares it
-    lines = _read_screen(pane, seat=seat, seen=seen)
-    # A shell seat's own reason for no screen (too large, an editor open) is the wait's.
-    screen_reason = ((_native_trust_reason(harness, lines) or _screen_ready(harness, lines)) if lines
-                     else _shell_screen_reason(pane, seat=seat) or "screen-unavailable")
+    screen_reason = _retire_screen_reason(pane, harness, seat, seen)
     if screen_reason:
         return finish(screen_reason, pending=True)
     # A tmux pane in a mode, with input off or synchronized takes no keys: nothing is
@@ -3896,7 +4020,7 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
         if info is None:
             return finish("shell-return-unverified", pending=True)
         if _retire_shell_returned(info, identity):
-            plan = _tidy_plan(pane)  # read before the last shell check, never between it and the close
+            plan = _tidy_plan(pane, duty)  # read before the last shell check, never between it and the close
             if not _retire_shell_returned(_retire_pane_info(pane), identity):
                 return finish("shell-changed", pending=True)
             handover = _retire_handover(duty) if duty is not None else _seat_handover(ident, own_sid, own_harness)
@@ -4120,6 +4244,72 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
             ref=list(arm.get("refs") or []), wake=wake[0], wake_requested=wake[1], rearmed_from=None, rearm_count=0,
             followed_from=watch_id, steward_identity=(holder["sid"], holder["harness"], steward.get("project")),
             steward_seat=seat, steward_server=arm.get("steward_server"), admit=holds, again=again, told=told))
+
+
+def _arm_again(watch_id, arm, heir, seat):
+    """``heir``'s own watch in place of this one: same target, baseline, until and deadline. Its id.
+
+    Written from the arm itself, with no look at the target: one that cannot be read right now loses
+    nothing, and a turn or a target that ended meanwhile is told to the heir by the ordinary checks
+    against the baseline carried here. A wake belongs to the harness and process it was armed in, so
+    the courier brings this one's. A rerun, or a heir that watches the target already, adds none."""
+    root, server = _watch_root(), arm.get("server") or "default"
+    agent, until, steward = arm.get("agent") or {}, list(arm.get("until") or []), arm.get("steward") or {}
+    new_id = _new_watch_id(heir["sid"], arm.get("target"), arm.get("armed_ts"), watch_id)
+    paths = _watch_paths(new_id, root)
+    if paths.arm.exists():
+        return new_id
+    for other_id, other in _watch_entries(root):
+        if (_watch_arm_matches(other, server, heir["sid"], until, agent)
+                and not _watch_ending(_watch_paths(other_id, root))):
+            return other_id
+    quiet = arm.get("wake") == arm.get("wake_requested") == "none"
+    kept = {key: value for key, value in arm.items()
+            if key not in {"origin", "rearmed_from", "notice_transfer_ref", "notice_lines"}}
+    _write_json_atomic(paths.arm, {
+        **kept, "watch_id": new_id, "followed_from": watch_id, "steward_seat": seat,
+        "steward": {**steward, "harness": heir["harness"], "session_id": heir["sid"]},
+        "claim_key": _logical_watch_claim_key(heir["sid"], agent, until, server),
+        "wake": "none", "wake_requested": "none" if quiet else "auto",
+        "watcher": {}, "observer_generation": 1, "rearm_count": 0})
+    _record(to_harness=agent.get("harness") or "unknown", to_name=arm.get("target"), kind="watch",
+            ref=arm.get("refs") or (), receipt=new_id,
+            from_identity=(heir["sid"], heir["harness"], steward.get("project")))
+    return new_id
+
+
+def hand_over_role(predecessor, successor, seat):
+    """A same-seat handoff carries the predecessor's supervision: its role, and its open watches
+    whether or not it holds one.
+
+    Each watch ends here only once the successor's own stands, so it is always on one side; a failure
+    raises and the acceptance runs this again. A result the predecessor has not read yet goes to the
+    successor too, once: its own copy is acknowledged unread."""
+    import dispatch_seat_handover as handover
+    old = (predecessor["harness"], predecessor["session_id"])
+    heir = {"harness": successor["harness"], "sid": successor["session_id"]}
+    peer_message.hand_over_steward(*old, heir["harness"], heir["sid"], seat=seat)
+    for reference in handover.resolved_watch_references(*old, strict=True):
+        watch_id, agent = reference["watch_id"], reference.get("agent") or {}
+        paths = _watch_paths(watch_id)
+        arm = _read_json(paths.arm)
+        if not isinstance(arm, dict):
+            continue  # under another state root, which this seat's close leaves alone too
+        carried = None
+        if ((agent.get("harness"), agent.get("session_id")) != (heir["harness"], heir["sid"])
+                and not any(_watch_ending(paths, reason) for reason in (_TARGET_RELEASED, "steward-replaced"))):
+            carried = _arm_again(watch_id, arm, heir, seat.as_dict())
+        # Ended as this steward's own act: no notice wakes a session that is about to close.
+        if not settle_steward_exited_watch(watch_id, reason=_TARGET_RELEASED):
+            raise OSError("watch-not-settled")
+        if (_read_json(paths.receipt) or {}).get("reason") != _TARGET_RELEASED and paths.receipt.exists():
+            if handover.acknowledge_watch(watch_id, *old, "steward-release", wait=1.0) not in ("created", "already"):
+                raise OSError("watch-not-acknowledged")
+            peer_message.settle_watch_transfers(watch_id, *old)
+        if carried:  # one not attached now is attached by the runner's next pass
+            _spawn_watch_observer(carried, _read_json(_watch_paths(carried).arm))
+    peer_message.release_closed_session(*old, reason="handed-over", settle_watch=functools.partial(
+        settle_steward_exited_watch, reason=_TARGET_RELEASED))
 
 
 def _settle_terminal_watch_if_unobserved(watch_id, arm, root=None,
@@ -6903,10 +7093,11 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                              cleanup="complete")
                 return
             # A missing record is the waiting carrier's to make. While the
-            # armed hook is alive it is that carrier and this pass leaves the
-            # row to it; once the hook is gone this retained duty is its
-            # successor and makes the record through the same shared creator.
-            if (holder and (arm or {}).get("state") != "lapsed"
+            # armed hook watches the row it is that carrier and this pass leaves
+            # the row to it; once the hook is gone, or has ended this row's arm
+            # and lives on for another row, this retained duty is its successor
+            # and makes the record through the same shared creator.
+            if (holder and (arm or {}).get("state") not in {"lapsed", "ended"}
                     and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
                 return
             from dispatch_completion_join import ensure_completion_record
@@ -6949,8 +7140,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
     if transferred_is_current and transferred and transferred.get("state") in {"queued", "unverified"}:
         return  # The existing message courier owns this accepted/ambiguous send.
-    # A `lapsed` arm is not watched, even while its holder carries another row's wake.
-    if (not notice_id and holder and (arm or {}).get("state") != "lapsed"
+    # A `lapsed` or `ended` arm is not watched, even while its holder carries another row's wake.
+    if (not notice_id and holder and (arm or {}).get("state") not in {"lapsed", "ended"}
             and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
         return
     old_server = _HERDR_SESSION
@@ -8066,7 +8257,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                     # pending so the notice TTL can end it like any other.
                     if (record.get("state") == "claimed"
                             and type(record.get("claim_deadline_ns")) is int
-                            and time.monotonic_ns() >= record["claim_deadline_ns"]):
+                            and not pending.claim_is_live(record)):
                         try:
                             pending.reclaim(root, storage_sid, record["delivery_id"],
                                             now_ns=time.monotonic_ns())
@@ -8453,8 +8644,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         # Only a verified still-pending transfer explains a legacy
                         # sent-ambiguous preparation; native ambiguity stays held.
                         if fresh.get("state") == "claimed" or prior and fresh.get("state") == "sent-ambiguous":
-                            deadline = fresh.get("claim_deadline_ns")
-                            if type(deadline) is not int or time.monotonic_ns() < deadline:
+                            if (type(fresh.get("claim_deadline_ns")) is not int
+                                    or pending.claim_is_live(fresh)):
                                 return
                             fresh = pending.reclaim(root, storage_sid, fresh["delivery_id"],
                                                     now_ns=time.monotonic_ns())
@@ -9611,7 +9802,7 @@ def _codex_submission(sid, binding, pane, native_owner=None):
         if not in_pane or not session_shell._codex_current_root(pid, birth, sid):
             raise QueueDeliveryError("target-native-process-changed")
         # The seat's own native cells, never the framed pane with the shell's panel around them.
-        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or [], first_input=True):
+        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or []):
             raise QueueDeliveryError(reason)
         if _retire_pane_info(pane, timeout=0.25) != info or _proc_start_ticks(pid) != birth:
             raise QueueDeliveryError("target-native-process-changed")

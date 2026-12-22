@@ -1989,9 +1989,9 @@ def _retained_submission_current(message, members):
                 != (recipient.get("harness"), recipient.get("session_id"))
                 or record.get("claim_owner") != owner):
             return False
-        deadline = record.get("claim_deadline_ns")
         if (record.get("state") in {"claimed", "sent-ambiguous"}
-                and type(deadline) is int and deadline <= time.monotonic_ns()):
+                and type(record.get("claim_deadline_ns")) is int
+                and not pending.claim_is_live(record)):
             try:
                 pending.renew_unsubmitted_claim(root, storage, delivery_id,
                     claim_owner=owner, target_session=recipient["session_id"],

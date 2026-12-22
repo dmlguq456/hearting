@@ -262,6 +262,11 @@ working-expiry, without a migrate, a full index rebuild or a duplicate scan:
   receive is older than ten minutes (`MEM_SYNC_READ_INTERVAL_SECONDS`). The read
   itself uses the local snapshot and never waits; the received records appear
   from the next read. Worker sessions never start this.
+- **Expiry follows the pull.** With a remote, an exchange (and `mem sync`) folds
+  the peers' operations before it expires working records, and publishes those
+  deletions in the same run. A server that expired first would repeat a peer's
+  deletions, and two deletions unaware of each other void one another. If the
+  remote cannot be reached, expiry still runs; the next exchange settles an overlap.
 - **Remote off.** The run stops at the dump export and its local git commit and
   makes no remote call.
 - **Failure.** The run keeps its reason in the state file and the next

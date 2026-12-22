@@ -3486,6 +3486,22 @@
    "en": " cols",
    "ko": "열"
   },
+  "fleet.session_panel.gear_connect_adjust": {
+   "en": "←→ connects or disconnects. Only connected harnesses get work.",
+   "ko": "←→로 잇고 끊습니다. 연결한 하네스만 배정 후보가 됩니다."
+  },
+  "fleet.session_panel.gear_connect_login_first": {
+   "en": "←→ connects it once its sign-in is confirmed. Only connected harnesses get work.",
+   "ko": "로그인이 확인되면 ←→로 연결합니다. 연결한 하네스만 배정 후보가 됩니다."
+  },
+  "fleet.session_panel.gear_connect_refused": {
+   "en": "{name} {line}",
+   "ko": "{name}는 {line}"
+  },
+  "fleet.session_panel.gear_connection": {
+   "en": "Connection",
+   "ko": "연결"
+  },
   "fleet.session_panel.gear_context_window": {
    "en": "Context window",
    "ko": "문맥 길이"
@@ -3498,6 +3514,10 @@
    "en": "No matches",
    "ko": "일치하는 항목 없음"
   },
+  "fleet.session_panel.gear_files_in_place": {
+   "en": "in place",
+   "ko": "설치됨"
+  },
   "fleet.session_panel.gear_find": {
    "en": "Find",
    "ko": "찾기"
@@ -3506,9 +3526,17 @@
    "en": "Automatic updates · follow",
    "ko": "자동 갱신 · follow"
   },
+  "fleet.session_panel.gear_harness_off": {
+   "en": "{name} · disconnected — it gets no work. Open it to connect.",
+   "ko": "{name} · 끊김 — 배정 후보가 아닙니다. 열어서 연결합니다."
+  },
   "fleet.session_panel.gear_hours": {
    "en": "h",
    "ko": "시간"
+  },
+  "fleet.session_panel.gear_in_terminal": {
+   "en": "run {login}",
+   "ko": "터미널에서 {login}"
   },
   "fleet.session_panel.gear_interval_hint": {
    "en": "10 min steps · 10 min–24 h",
@@ -3528,10 +3556,6 @@
   },
   "fleet.session_panel.gear_model": {
    "en": "Model",
-   "ko": "모델"
-  },
-  "fleet.session_panel.gear_models": {
-   "en": "Models",
    "ko": "모델"
   },
   "fleet.session_panel.gear_none": {
@@ -3689,6 +3713,26 @@
   "fleet.session_panel.gear_unsaved": {
    "en": "unsaved",
    "ko": "미저장"
+  },
+  "fleet.session_panel.gear_usage": {
+   "en": "Usage",
+   "ko": "사용량"
+  },
+  "fleet.session_panel.gear_why_absent": {
+   "en": "install needed",
+   "ko": "설치 필요"
+  },
+  "fleet.session_panel.gear_why_files": {
+   "en": "no Hearting files",
+   "ko": "하팅 쪽 파일 없음"
+  },
+  "fleet.session_panel.gear_why_login": {
+   "en": "sign-in needed",
+   "ko": "로그인 필요"
+  },
+  "fleet.session_panel.gear_why_unknown": {
+   "en": "sign-in not confirmed",
+   "ko": "로그인 확인 못 함"
   },
   "fleet.session_panel.gear_window_group": {
    "en": "Context",
@@ -4942,6 +4986,62 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "handoff.say.closed": {
+   "en": "This session took over the seat and the old window is closed.",
+   "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
+  },
+  "handoff.say.closing": {
+   "en": "This session took over the seat. The old window closes by itself.",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 곧 저절로 닫힙니다."
+  },
+  "handoff.say.kept": {
+   "en": "This session took over the seat. The old window stays open because it could not be confirmed ({reason}).",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 확인하지 못해 열어 둡니다({reason})."
+  },
+  "handoff.say.needs_input": {
+   "en": "A new session is open in this seat. Type anything into its window and it takes the card; this window then closes by itself.",
+   "ko": "이 자리에 새 세션을 열었습니다. 새 창에 한마디 입력하시면 카드를 이어받고, 이 창은 저절로 닫힙니다."
+  },
+  "handoff.say.not_sent": {
+   "en": "The card did not reach the new session, so this window stays open ({reason}).",
+   "ko": "새 세션에 카드를 넘기지 못했습니다. 이 창은 닫히지 않습니다({reason})."
+  },
+  "handoff.say.not_started": {
+   "en": "No new session could be opened, so nothing was handed over and this window stays ({reason}).",
+   "ko": "새 세션을 열지 못해 인계하지 않았습니다. 이 창은 그대로입니다({reason})."
+  },
+  "handoff.say.sent": {
+   "en": "A new session takes this seat. Once it confirms the card, this window closes by itself after its turn ends.",
+   "ko": "새 세션이 이 자리를 이어받습니다. 카드를 받았다고 확인하면 이 창은 하던 차례를 마친 뒤 저절로 닫힙니다."
+  },
+  "handoff.say.stale": {
+   "en": "This session took over the seat, but the old window got new input after its card. It stays open until it is handed over once more.",
+   "ko": "이 자리를 이어받았지만, 카드를 보낸 뒤 앞 창에 새 입력이 있었습니다. 앞 창에서 한 번 더 인계하면 닫힙니다."
+  },
+  "handoff.say.waiting": {
+   "en": "This session took over the seat. The old window is still open because {why}; it closes by itself once that clears.",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: {why}. 그것이 풀리면 저절로 닫힙니다."
+  },
+  "handoff.why.draft": {
+   "en": "its input box holds unsent text",
+   "ko": "입력창에 쓰던 글이 있습니다"
+  },
+  "handoff.why.form": {
+   "en": "a question or dialog is open in it",
+   "ko": "열린 질문이나 확인 창이 있습니다"
+  },
+  "handoff.why.other": {
+   "en": "its state is not confirmed ({reason})",
+   "ko": "상태를 아직 확인하지 못했습니다({reason})"
+  },
+  "handoff.why.turn": {
+   "en": "it is still in a turn",
+   "ko": "앞 세션이 아직 일하는 중입니다"
+  },
+  "handoff.why.work": {
+   "en": "work it assigned has not settled",
+   "ko": "맡긴 일이 아직 정리되지 않았습니다"
+  },
   "handover.refused.harness-mismatch": {
    "en": "hand it to a session of the same harness",
    "ko": "같은 하네스의 세션에 넘기세요"
@@ -5419,8 +5519,8 @@
    "ko": "입력창에 쓰던 글이 있습니다. 그 창에서 글을 보내거나 지운 뒤 같은 retire를 다시 부르세요"
   },
   "retire.wait.draft-unknown": {
-   "en": "it is not known whether the input box is empty; close any popup or menu over it, then run the same retire again",
-   "ko": "입력창이 비어 있는지 알 수 없습니다. 그 위의 팝업·메뉴를 닫은 뒤 같은 retire를 다시 부르세요"
+   "en": "it is not known whether the input box is empty; in that window press Esc to close any menu, type one letter and clear it with one Ctrl-C, and this retire goes on by itself",
+   "ko": "입력창이 비어 있는지 알 수 없습니다. 그 창에서 Esc로 메뉴를 닫고, 글자 하나를 친 뒤 Ctrl-C를 한 번 눌러 지우면 저절로 이어집니다"
   },
   "retire.wait.exit": {
    "en": "the exit was already requested and its result is not confirmed yet; run the same retire again shortly to read it",

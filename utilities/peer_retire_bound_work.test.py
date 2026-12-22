@@ -571,8 +571,22 @@ class RetireBoundWorkTest(unittest.TestCase):
     def test_conflicting_retry_keeps_the_original_notice(self):
         self._check_unlaunched_notice(target_changes={"terminal_conflict_pending": "1"})
 
-    def test_running_replacement_keeps_the_original_notice(self):
-        self._check_unlaunched_notice(target_status="running", target_changes={"launch_started": "1"})
+    def test_running_replacement_ends_the_original_notice_and_holds_the_seat_itself(self):
+        source = self.row("replaced", worker_type="owner", dispatch_depth="1", note="dead-exact-pid",
+                          failure_class="contract", launch_started="1")
+        self.stamp_delivery(source)
+        self.create_delivery(source)
+        target = {**self.replacement_owner(source), "parent_completion_delivery": "codex-managed-gateway"}
+        successor, identity = target["attempt_id"], (self.root, source["parent_sid"], source["delivery_id"])
+        self.write_rows(("done", source), ("running", target))
+        self.scan = processes.ProcessTableScan({successor: ((424243, "30", "S"),)}, {})
+        with self.assertRaisesRegex(delivery.PendingDeliveryError, "replacement-launched"):
+            delivery.claim(*identity, claim_owner="fixture", lease_seconds=30, jobs=self.jobs)
+        record = delivery.read(*identity)
+        self.assertEqual((record["state"], record["expiry_reason"]),
+                         ("rejected", delivery.REPLACEMENT_LAUNCHED))
+        self.assertEqual(self.ready(retiring=True).blockers,
+                         ((successor, self.route["route_id"], "registered-process-live"),))
 
     def test_retire_waits_for_the_replaced_owners_capacity_timer(self):
         import work_start

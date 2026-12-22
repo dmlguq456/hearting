@@ -15,7 +15,7 @@ This is adapter-owned output generated from `capabilities/session-tidy.md`, not 
 3. Before spec-changing work, run
    `adapters/opencode/bin/preflight.sh capability session-tidy [cwd] [session-id]`.
 4. If the command receives arguments, map them to the portable argument shape:
-   `[정리] | 정리만 | 취소 | 인계 <받을 세션>`.
+   `[정리] | 정리만 | 취소 | 인계 [받을 세션]`.
 
 Portable contract excerpt:
 

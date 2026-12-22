@@ -1412,9 +1412,7 @@ class BindingScopeDiscoveryTest(peer._TmpRootMixin, unittest.TestCase):
                     jobs, origin, holder, metas, bindings, seats = self.seed(tag, reverse=reverse, jobs=jobs)
                     before = jobs.read_bytes()
                     expected = {handover._logical_key(b) for b in bindings}
-                    snapshots = handover._all_snapshots()
-                    with mock.patch.object(handover, "_all_snapshots", return_value=list(reversed(snapshots))):
-                        possible = self.candidates(jobs, holder, context=PeerReadContext())
+                    possible = self.candidates(jobs, holder, context=PeerReadContext())
                     self.assertEqual(len(possible), 13)
                     self.assertEqual({handover._logical_key(b) for b, _ in possible}, expected)
                     self.assertIn((metas[0]["route_id"], metas[0]["route_hash"], ""),
