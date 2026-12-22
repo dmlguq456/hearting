@@ -1583,6 +1583,44 @@ class FrameFrictionContinuationTest(StartBase):
         redirected = inputs.frame_input(self.route, "later condition", jobs=self.jobs)
         self.assertEqual(redirected, {"redirect_owner": receipt["owner_attempt_id"]})
 
+    def test_public_correct_reaches_the_owner_of_an_archived_first_leg(self):
+        """Its rows moved to the registry archive: the text goes to that owner, not back to the frame."""
+        import dispatch_owner_input as inputs
+        import dispatch_registry_archive as ARCHIVE
+        self.set_briefs({"capability": "autopilot-code", "shape": "solo"},
+                        {"capability": "autopilot-code", "shape": "solo"})
+        self.set_interview({"legs": [{"capability": "autopilot-code", "shape": "solo"}]})
+        owner = self.settle()["owner_attempt_id"]
+        ARCHIVE._archive(self.jobs.parent, self.jobs, self.registry_rows(), 1)
+        self.jobs.write_text("")
+        condition = self.root.parent / "condition.txt"
+        condition.write_text("later condition")
+        argv = ["capability-route.py", "correct", "--attempt-id", str(self.path), "--jobs", str(self.jobs),
+                "--message-file", str(condition)]
+        kept = self.root / ".runtime/framed-decision" / (self.route["route_id"] + ".corrections.json")
+
+        def correct():
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), \
+                    mock.patch.object(inputs, "submit", return_value={"state": "fixture-queued"}) as submit, \
+                    mock.patch.object(inputs, "blocked_owner_answers", return_value=False):
+                code = R.main()
+            return code, json.loads(out.getvalue().splitlines()[0]), submit
+        segment, = (self.jobs.parent / "archive").glob("registry-*/rows.jsonl")
+        rows = segment.read_bytes()
+        segment.unlink()
+        segment.mkdir()                                  # reading it is an OSError: the owner is unknown
+        code, result, submit = correct()
+        self.assertEqual((code, result["state"], result["reason"]),
+                         (69, "not-admitted", "registry-archive-unreadable"))
+        submit.assert_not_called()
+        segment.rmdir()
+        segment.write_bytes(rows)
+        code, result, submit = correct()
+        self.assertEqual((code, result["state"]), (0, "fixture-queued"), result)
+        self.assertEqual(submit.call_args.args[1:3], (owner, "later condition"))
+        self.assertFalse(kept.exists())                  # never kept on the frame
+
     def test_new_repository_in_a_quoted_parser_example_is_not_creation_authority(self):
         route = {"cwd": "/workspace", "work_request": {"text":
             "Fix parsing of the phrase new git repository /tmp/example.\n"

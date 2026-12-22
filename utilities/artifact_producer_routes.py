@@ -228,8 +228,8 @@ def _unexecuted_continuation(root: Path, route: Mapping[str, Any]) -> bool:
     """No attempt of this continuation ever started, and nothing continues it.
 
     Audit bindings and unconsumed registrations are history, not execution.
-    Read the exact route registry and markers afresh; missing or unreadable
-    evidence stays unknown. Started or unresolved launches stay attached.
+    Read the exact route registry, markers and registry archive afresh; missing
+    or unreadable evidence stays unknown. Started or unresolved launches stay attached.
     """
     if _indexed_route_children(root, route["route_id"], route["route_hash"]):
         return False
@@ -254,19 +254,32 @@ def _unexecuted_continuation(root: Path, route: Mapping[str, Any]) -> bool:
                 break
         else:
             return False
-        for line in lines:
-            if not line.strip():
-                continue
-            fields = line.split("\t")
-            if len(fields) != 6:
-                return False
-            meta = dispatch_contract.parse_registry_metadata(fields[5])
-            if route["route_id"] in {meta.get("route_id"), meta.get("route"), meta.get("owner_route_id")}:
-                from route_authority import continuation_attempt_state
-                if continuation_attempt_state(meta) != "unstarted":
-                    return False
+        from route_authority import continuation_attempt_state
+
+        def ran(rows):
+            """A row of this route started or is unresolved, or a row cannot be read."""
+            for line in rows:
+                if not line.strip():
+                    continue
+                fields = line.split("\t")
+                if len(fields) != 6:
+                    return True
+                meta = dispatch_contract.parse_registry_metadata(fields[5])
+                if (route["route_id"] in {meta.get("route_id"), meta.get("route"), meta.get("owner_route_id")}
+                        and continuation_attempt_state(meta) != "unstarted"):
+                    return True
+            return False
+
+        if ran(lines):
+            return False
         markers = module.completion_dir(route["route_id"], jobs=jobs)
         if markers.exists() and any(markers.iterdir()):
+            return False
+        # A settled row moves to the dispatch archive (it is written there before it leaves the
+        # registry, so this order misses none); it still proves that this route's work ran.
+        from dispatch_registry_archive import archived_rows
+        unreadable = []
+        if ran(archived_rows(jobs, route["route_id"], unreadable=unreadable)) or unreadable:
             return False
         return True
     except (OSError, ValueError, TypeError, KeyError):

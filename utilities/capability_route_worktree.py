@@ -972,15 +972,25 @@ def attempt_route_file(value, jobs=None):
     return None
 
 
-def _archived_metadata(jobs, needle):
-    """Metadata of the settled rows the dispatch registry archive holds that contain `needle`."""
+def _archived_rows(jobs, needle):
+    """`_registry_rows` of the settled rows the dispatch registry archive holds that contain `needle`."""
     try:
         from dispatch_registry_archive import archived_rows
         lines = archived_rows(jobs or _compose_default_jobs(), needle)
     except (OSError, ValueError):
-        return []
-    return [parse_registry_metadata(fields[5]) for fields in (line.split("\t") for line in lines)
-            if len(fields) == 6]
+        return {}
+    rows = {}
+    for fields in (line.split("\t") for line in lines):
+        meta = parse_registry_metadata(fields[5]) if len(fields) == 6 else {}
+        if meta.get("attempt_id"):
+            rows.pop(meta["attempt_id"], None)
+            rows[meta["attempt_id"]] = (fields[1], meta)
+    return rows
+
+
+def _archived_metadata(jobs, needle):
+    """Metadata of the settled rows the dispatch registry archive holds that contain `needle`."""
+    return [meta for _status, meta in _archived_rows(jobs, needle).values()]
 
 
 ROUTE_ATTEMPT_FIELDS = ("worker_type", "route_node", "harness", "failure_class", "note", "log_file")
@@ -988,12 +998,13 @@ ROUTE_ATTEMPT_FIELDS = ("worker_type", "route_node", "harness", "failure_class",
 
 def route_attempts(route_id, jobs=None):
     """The registry attempts of one route, most recently updated last: id, registry status and a
-    few row fields.
+    few row fields; from the registry archive once the route's rows moved there.
 
     Read-only: the same row a registry reconcile dry run starts from, without classifying it."""
+    rows = _registry_rows(jobs, needle=route_id) or _archived_rows(jobs, route_id)
     return [{"attempt_id": aid, "status": status,
              **{key: meta[key] for key in ROUTE_ATTEMPT_FIELDS if meta.get(key)}}
-            for aid, (status, meta) in _registry_rows(jobs, needle=route_id).items()
+            for aid, (status, meta) in rows.items()
             if route_id in {meta.get("owner_route_id"), meta.get("route_id")}]
 
 

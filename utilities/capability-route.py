@@ -2553,7 +2553,7 @@ def main():
                 print_next_line(result)
                 return code
         if ROUTE_PLAN.is_framed_route(frame_raw):
-            from work_start import _framed_cycle
+            from work_start import ARCHIVE_UNREAD, _framed_cycle, _restore_archived_route
             _first = {}
             try:
                 _root, _record, _output = _framed_cycle(frame_raw)
@@ -2562,9 +2562,17 @@ def main():
             except ValueError:
                 pass   # conditions can precede the frame's first start/cycle
             _leg_id = (_first.get("route") or {}).get("route_id")
+            # An archived owner is an owner, not "none yet".
+            _known = _restore_archived_route(jobs, _leg_id) if _leg_id else True
             _leg_owner = route_owner_attempt(_leg_id, jobs) if _leg_id else None
             if _leg_owner:
                 given = _leg_owner
+            elif not _known:
+                refusal = {"state": "not-admitted", **ARCHIVE_UNREAD}
+                print(json.dumps(refusal, ensure_ascii=False))
+                from start_receipt import print_next_line
+                print_next_line(refusal)
+                return 69
             else:
                 from dispatch_owner_input import frame_input
                 result = frame_input(verify_route(frame_raw), message,
