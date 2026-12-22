@@ -4002,6 +4002,16 @@ class GateCarrierTest(unittest.TestCase):
             rewake._open_gate_pending(launch)
             row.assert_not_called()
 
+    def test_a_gate_claimed_before_a_reboot_is_due_at_once(self):
+        delivery_id = self._gate_record()
+        launch = self._launch()
+        with mock.patch.object(rewake.pending_delivery.time, "monotonic_ns",
+                               return_value=time.monotonic_ns() + 80 * 3600 * 10**9):
+            rewake.pending_delivery.claim(self.state, "session-gate", delivery_id,
+                                          claim_owner="session-sweep:x:1:1", lease_seconds=120.0)
+        self.assertTrue(rewake._open_gate_pending(launch))
+        self.assertEqual(rewake._gate_due_attempt([launch], {}), launch.attempt_id)
+
     def test_repeated_claim_failure_still_wakes_once_when_delivery_recovers(self):
         delivery_id = self._gate_record()
         for _ in range(10):

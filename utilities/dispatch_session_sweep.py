@@ -1027,12 +1027,11 @@ def sweep_deliver(
                     member_id = member["delivery_id"]
                     try:
                         final = pending_delivery.read(root, storage_key, member_id)
-                        deadline = final.get("claim_deadline_ns") if final is not None else None
                         if (final is None or pending_delivery.received_ack_identity(
                                 final, storage_key, member_id) != group_identities[member_id]
                                 or final.get("state") != "claimed"
                                 or final.get("claim_owner") != claim_owner
-                                or type(deadline) is not int or deadline <= time.monotonic_ns()
+                                or not pending_delivery.claim_is_live(final)
                                 or not unsubmitted(final, storage_key)):
                             group_ok = False
                             break
@@ -2571,8 +2570,7 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     if (not isinstance(record, dict) or record.get("state") not in pending_delivery.OPEN_STATES
                             or record.get("recipient_kind") != "claude-parent-runtime"):
                         continue
-                    if (record.get("state") == "claimed"
-                            and int(record.get("claim_deadline_ns") or 0) > time.monotonic_ns()):
+                    if record.get("state") == "claimed" and pending_delivery.claim_is_live(record):
                         continue  # a carrier holds it right now; its own send settles it
                     attempts = record.get("attempt_ids") or []
                     jobs = record_jobs(Path(root), record)
@@ -2968,15 +2966,12 @@ def main(argv: list[str] | None = None) -> int:
                     settled_count += int(outcome["settled"])
                 elif isinstance(requested, list):
                     fresh = pending_delivery.read(root, storage, delivery_id)
-                    claim_deadline_ns = (fresh.get("claim_deadline_ns")
-                                         if fresh is not None else None)
                     if (fresh is None
                             or pending_delivery.received_ack_identity(
                                 fresh, storage, delivery_id) != original_identity
                             or fresh.get("state") != "claimed"
                             or fresh.get("claim_owner") != original_owner
-                            or type(claim_deadline_ns) is not int
-                            or claim_deadline_ns <= time.monotonic_ns()):
+                            or not pending_delivery.claim_is_live(fresh)):
                         unknown_ids.add(delivery_id)
                         continue
                     try:

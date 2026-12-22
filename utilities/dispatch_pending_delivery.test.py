@@ -1209,6 +1209,48 @@ class ClaimCasTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(reclaimed["state"], "pending")
         self.assertIsNone(reclaimed["claim_owner"])
 
+    def _claim_before_a_reboot(self, *, uptime_hours=80.6):
+        """Claim at a long uptime; the returned clock is the next boot's, one hour in."""
+        hour = 3600 * 10**9
+        with unittest.mock.patch.object(PD.time, "monotonic_ns", return_value=int(uptime_hours * hour)):
+            claimed = PD.claim(self.root, "sess-claim", self.kwargs["delivery_id"],
+                               claim_owner="carrier-1", lease_seconds=30)
+            self.assertTrue(PD.claim_is_live(claimed))
+        return claimed, unittest.mock.patch.object(PD.time, "monotonic_ns", return_value=hour)
+
+    def test_a_claim_made_before_a_reboot_is_over_and_the_next_carrier_takes_it(self):
+        did = self.kwargs["delivery_id"]
+        for state in ("claimed", "sent-ambiguous"):
+            with self.subTest(state=state):
+                claimed, rebooted = self._claim_before_a_reboot()
+                with rebooted:
+                    if state == "sent-ambiguous":
+                        PD.mark_sent_ambiguous(self.root, "sess-claim", did, claim_owner="carrier-1")
+                    self.assertGreater(claimed["claim_deadline_ns"], PD.time.monotonic_ns())
+                    self.assertFalse(PD.claim_is_live(PD.read(self.root, "sess-claim", did)))
+                    PD.reclaim(self.root, "sess-claim", did, now_ns=PD.time.monotonic_ns())
+                    again = PD.claim(self.root, "sess-claim", did, claim_owner="carrier-2", lease_seconds=30)
+                    self.assertTrue(PD.claim_is_live(again))
+                    PD.reclaim(self.root, "sess-claim", did, now_ns=again["claim_deadline_ns"])
+
+    def test_a_claim_made_after_the_callers_clock_reading_is_not_taken_for_an_earlier_boot(self):
+        before = time.monotonic_ns()
+        PD.claim(self.root, "sess-claim", self.kwargs["delivery_id"], claim_owner="carrier-1",
+                 lease_seconds=30)
+        with self.assertRaisesRegex(PD.PendingDeliveryError, "lease-not-expired"):
+            PD.reclaim(self.root, "sess-claim", self.kwargs["delivery_id"], now_ns=before)
+
+    def test_a_renewal_after_a_reboot_starts_a_lease_on_this_boots_clock(self):
+        did = self.kwargs["delivery_id"]
+        claimed, rebooted = self._claim_before_a_reboot()
+        identity = PD.received_ack_identity(claimed, "sess-claim", did)
+        with rebooted:
+            renewed = PD.renew_unsubmitted_claim(
+                self.root, "sess-claim", did, claim_owner="carrier-1", expected_identity=identity,
+                target_session="sess-claim", lease_seconds=30)
+            self.assertTrue(PD.claim_is_live(renewed))
+            self.assertEqual(renewed["claim_deadline_ns"], PD.time.monotonic_ns() + 30 * 10**9)
+
     def test_expired_claims_do_not_cancel_delivery_after_old_eight_attempt_limit(self):
         deadline = None
         for owner in range(10):

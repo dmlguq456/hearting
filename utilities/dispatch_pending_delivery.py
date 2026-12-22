@@ -922,6 +922,22 @@ def read(root: Path, recipient_key: str, delivery_id: str) -> dict | None:
     return _public_record(value)
 
 
+def claim_is_live(record: dict, now_ns: int | None = None) -> bool:
+    """Whether a carrier still holds this record's claim. The one judgment every carrier uses.
+
+    Claim times count from the host's boot. A claim time this boot has not reached yet was
+    written before a reboot, so its carrier is gone however far ahead the deadline reads.
+    (A boot already past that claim time waits at most the rest of one lease, as after any
+    carrier's death.) ``now_ns`` is the caller's own clock reading for the deadline; the claim
+    time is compared with a fresh one, because a carrier may have claimed after that reading.
+    """
+    current = time.monotonic_ns()
+    claimed_at, deadline = record.get("claimed_at_ns"), record.get("claim_deadline_ns")
+    if type(claimed_at) is int and claimed_at > current:
+        return False
+    return type(deadline) is int and (current if now_ns is None else now_ns) < deadline
+
+
 def submission_fence_identity(record: dict, target_thread_id: str) -> dict:
     """Bind one native queue destination to the immutable delivery identity."""
     if (not isinstance(record, dict) or not isinstance(target_thread_id, str)
@@ -993,8 +1009,7 @@ def prepare_submission_fence(root: Path, recipient_key: str, delivery_id: str, *
         if value.get("state") != "claimed" or value.get("claim_owner") != claim_owner:
             raise PendingDeliveryError("pending-delivery-claim-refused", "submission-fence-claim")
         _check_submission_identity(value, expected_identity)
-        deadline = value.get("claim_deadline_ns")
-        if type(deadline) is not int or deadline <= time.monotonic_ns():
+        if not claim_is_live(value):
             raise PendingDeliveryError("pending-delivery-claim-refused", "submission-lease-expired")
         old = value.get(SUBMISSION_FENCE_FIELD)
         if old is None:
@@ -1499,7 +1514,7 @@ def claim(
                 leader = read(root, recipient_key, leader_id)
                 if (leader is None or leader.get("state") != "claimed"
                         or leader.get("claim_owner") != batch_owner
-                        or leader.get("claim_deadline_ns", 0) <= time.monotonic_ns()):
+                        or not claim_is_live(leader)):
                     raise PendingDeliveryError("pending-delivery-claim-refused", "batch-hold")
         elif batch and batch["held"]:
             raise PendingDeliveryError("pending-delivery-claim-refused", "batch-hold")
@@ -1613,7 +1628,7 @@ def _claim_ready_batch_snapshot(root: Path, recipient_key: str, delivery_id: str
                 raise PendingDeliveryError("pending-delivery-claim-refused", "batch-member-unavailable")
             expected_claims += 1
             if member["state"] in {"claimed", "sent-ambiguous"}:
-                if member.get("claim_deadline_ns", 0) > time.monotonic_ns():
+                if claim_is_live(member):
                     raise PendingDeliveryError("pending-delivery-claim-refused", "batch-owned-elsewhere")
                 reclaim(root, recipient_key, member_id, now_ns=time.monotonic_ns())
             claimed = claim(root, recipient_key, member_id, claim_owner=claim_owner,
@@ -1819,8 +1834,7 @@ def reclaim(root: Path, recipient_key: str, delivery_id: str, *, now_ns: int,
             raise PendingDeliveryError(
                 "pending-delivery-claim-refused", f"state={value['state']}"
             )
-        deadline = value.get("claim_deadline_ns")
-        if deadline is not None and now_ns < deadline:
+        if claim_is_live(value, now_ns):
             raise PendingDeliveryError("pending-delivery-claim-refused", "lease-not-expired")
         updated = dict(value)
         updated["state"] = "pending"
@@ -1851,8 +1865,12 @@ def renew_unsubmitted_claim(root: Path, recipient_key: str, delivery_id: str, *,
         fence = value.get(SUBMISSION_FENCE_FIELD)
         if fence is not None and fence.get("state") != "not-accepted":
             raise PendingDeliveryError("pending-delivery-claim-refused", "submission-already-fenced")
-        if value["claim_deadline_ns"] <= time.monotonic_ns():
-            value = dict(value, claim_deadline_ns=time.monotonic_ns() + int(lease_seconds * 1e9))
+        if not claim_is_live(value):
+            now = time.monotonic_ns()
+            value = dict(value, claim_deadline_ns=now + int(lease_seconds * 1e9))
+            if type(value.get("claimed_at_ns")) is int:
+                # A claim made before a reboot is renewed on this boot's clock.
+                value["claimed_at_ns"] = min(value["claimed_at_ns"], now)
             _write_unlocked(path, value)
         return _public_record(value)
 
@@ -1885,9 +1903,7 @@ def release_claim(root: Path, recipient_key: str, delivery_id: str, *, claim_own
         if unsubmitted_to is not None:
             _check_submission_identity(value, submission_fence_identity(value, unsubmitted_to))
             fence = value.get(SUBMISSION_FENCE_FIELD)
-            deadline = value.get("claim_deadline_ns")
-            if (value.get("state") != "claimed"
-                    or type(deadline) is not int or deadline <= time.monotonic_ns()
+            if (value.get("state") != "claimed" or not claim_is_live(value)
                     or fence is not None and fence.get("state") != "not-accepted"):
                 return _public_record(value)
         updated = dict(value)

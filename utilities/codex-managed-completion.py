@@ -471,8 +471,8 @@ class NoticeWatcher:
             # live lease. Sent-ambiguous is made eligible for the existing
             # gateway lookup/no-resend path, not for a blind second send.
             if record.get("state") in {"claimed", "sent-ambiguous"}:
-                deadline = record.get("claim_deadline_ns")
-                if type(deadline) is not int or time.monotonic_ns() < deadline:
+                if (type(record.get("claim_deadline_ns")) is not int
+                        or pending_delivery.claim_is_live(record)):
                     raise pending_delivery.PendingDeliveryError(
                         "pending-delivery-claim-refused", "lease-not-expired"
                     )

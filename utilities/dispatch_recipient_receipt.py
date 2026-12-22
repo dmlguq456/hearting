@@ -572,10 +572,9 @@ def claimed_send_current(root, storage, record, claim_owner, harness, session, *
         delivery_id = record["delivery_id"]
         identity = record.get(IDENTITY_KEY) or pending.received_ack_identity(record, storage, delivery_id)
         fresh = pending.read(Path(root), storage, delivery_id)
-        deadline = fresh.get("claim_deadline_ns") if fresh else None
         if (fresh is None or pending.received_ack_identity(fresh, storage, delivery_id) != identity
                 or fresh.get("state") not in claim_states or fresh.get("claim_owner") != claim_owner
-                or type(deadline) is not int or deadline <= time.monotonic_ns()):
+                or not pending.claim_is_live(fresh)):
             return False
         if jobs is None:
             from dispatch_session_sweep import record_jobs
