@@ -50,6 +50,7 @@ try:  # ends a detached child with the test that started it; no-op outside tests
 except ImportError:  # a partial tree without it (e.g. a fixture release): no record
     def end_with_test(child):
         return child
+from dispatch_contract_roots import same_registry  # noqa: E402
 from dispatch_lifecycle import (  # noqa: E402
     FOREGROUND_NOTICE,
     FOREGROUND_SCOPED,
@@ -630,7 +631,7 @@ def unfinished_batch_input(jobs, route, nodes, group, parent_attempt, prompt, ad
             if not isinstance(options, dict):
                 raise BatchError("replacement-batch-source-drift", "options shape")
             if (payload.get("schema") != INPUT_SCHEMA
-                    or payload.get("jobs") != str(jobs.resolve())
+                    or not same_registry(payload.get("jobs"), jobs)
                     or payload.get("route_hash") != route["route_hash"]
                     or manifest["route_id"] != route["route_id"]
                     or payload.get("manifest_digest") != digest

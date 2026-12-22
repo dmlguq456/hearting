@@ -53,13 +53,22 @@ if [ -z "${PYTHONPYCACHEPREFIX:-}" ] && [ -z "${PYTHONDONTWRITEBYTECODE:-}" ]; t
   fi
   unset _state_root
 fi
+# The bridge runs on the one chosen Python (3.11 or newer). Without one it is skipped with
+# the reason; Codex blocks only on exit 2.
+HEARTING_PYTHON=python3 HEARTING_PYTHON_ERROR=
+[ ! -f "$agent_root/utilities/select-python.sh" ] || . "$agent_root/utilities/select-python.sh"
+if [ -n "$HEARTING_PYTHON_ERROR" ]; then
+  printf '%s\n' "hearting: hook $script skipped: $HEARTING_PYTHON_ERROR" >&2
+  [ "$script" != "pretooluse-subagent-redirect.py" ] || exit 0
+  exit 69
+fi
 if [ "$script" = "pretooluse-subagent-redirect.py" ]; then
   # This hook only ever refuses a subagent call it started as a Hearting unit route, with deny JSON on
   # success. A bridge a partial install lacks, or one that fails, lets the native call run: Codex reads
   # exit 2 with stderr as a refusal, so no failure of this bridge may reach it.
-  if out=$(AGENT_HOME="$agent_root" python3 "$agent_root/adapters/codex/hooks/$script" "$@" 2>/dev/null); then
+  if out=$(AGENT_HOME="$agent_root" "$HEARTING_PYTHON" "$agent_root/adapters/codex/hooks/$script" "$@" 2>/dev/null); then
     printf '%s' "$out"
   fi
   exit 0
 fi
-AGENT_HOME="$agent_root" exec python3 "$agent_root/adapters/codex/hooks/$script" "$@"
+AGENT_HOME="$agent_root" exec "$HEARTING_PYTHON" "$agent_root/adapters/codex/hooks/$script" "$@"

@@ -101,9 +101,13 @@ def deadline_not_started_result(relpath: str, profile: str) -> "SuiteResult":
 # its own copy (tools/checkout-copy.sh), so none waits here for that reason.
 # hook_perf_budget measures wall-clock hook budgets; beside a parallel batch the
 # same code measured 3.4-3.6 s on CI against 2.15 s serially.
+# inline_finish keeps several cores busy. As the heaviest suite it started beside
+# three other heavy ones on whatever shard held it: 342-565 s over 16 CI runs, and
+# past the 600 s suite limit when a neighbor was busy too. Alone it took 319 s.
 SERIAL_SUITES = frozenset({
     "tools/install/projection-completeness.test.sh",
     "utilities/hook_perf_budget.test.py",
+    "utilities/inline_finish.test.py",
 })
 
 PRUNE_DIRS = {".git", ".dispatch", "__pycache__", "node_modules",

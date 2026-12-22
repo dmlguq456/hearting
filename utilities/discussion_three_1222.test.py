@@ -304,6 +304,23 @@ class Guests(Three):
         self.assertEqual([step["at"] >= pr.load(rq)["created"] for step in pr.load(rq)["reports"]], [True])
         self.assertEqual(G.notice({}), "")
 
+    def test_2_one_that_ends_while_the_other_opening_is_sent(self):
+        import peer_request_cmd
+        send = peer_request_cmd._send_handed_request
+        for said, state in ((ANSWER, "partial"), (None, "rejected")):
+            with self.subTest(said=said):
+                self.tearDown(), self.doCleanups(), self.setUp()
+                self.begin()
+
+                def slow(*args, **kwargs):
+                    self.leg.ends(said)
+                    return send(*args, **kwargs)
+                with mock.patch.object(peer_request_cmd, "_send_handed_request", slow):
+                    _root, other = self.pair(self.opened("bee", "그림은요?", "--with", "temporary"))
+                self.discuss()
+                record = pr.load(other)
+                self.assertEqual((record["state"], len(record["reports"]), len(self.leg.closed)), (state, 1, 0 if said else 1))
+
     def test_2_beside_a_session_and_two_of_them(self):
         self.begin()
         root, other = self.pair(self.opened("bee", "그림은요?", "--with", "임시"))
@@ -512,6 +529,16 @@ print(json.dumps({"state": "completed", "got": text}))
             self.assertEqual(watch.watch(args), 65)
         self.assertEqual(stopped, ["att-x"])
         self.assertGreaterEqual(time.time() - began, 0.3)
+
+
+    def test_5_one_held_in_the_foreground_waits_no_longer_than_its_end(self):
+        from dispatch_lifecycle import FOREGROUND_TIMEOUT_DEFAULT, timeout_by_end
+        with mock.patch.object(time, "time", return_value=1000.0):
+            self.assertEqual([timeout_by_end(given, {G.UNTIL: until}) for given, until in (
+                (0, "2800"), (60, "2800"), (0, "900"), (0, ""), (60, "soon"))], [1800.0, 60, 1.0, 0, 60])
+        self.assertGreater(FOREGROUND_TIMEOUT_DEFAULT, 1800)
+        source = (ROOT / "utilities/dispatch_headless_main.py").read_text(encoding="utf-8")
+        self.assertLess(source.index("args.foreground_timeout = timeout_by_end("), source.index("h.begin_finite_watchdog(args.foreground_timeout)"))
 
 
 class ThePanel(Three, rounds.ThePanel):

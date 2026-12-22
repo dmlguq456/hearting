@@ -707,7 +707,9 @@ def _runtime_tool_active(event):
 
 
 def _owned_child_executing(jobs, attempt_id, metadata, now) -> bool:
-    """True when an owner's direct child is open/running with confirmed execution."""
+    """True when a direct child holds the owner's wait: it executes, or it ended and its
+    result is being settled. The child's own row bounds that settlement and carries its one
+    notice, so the owner's quiet windows do not report the same wait again."""
     if metadata.get("worker_type") != "owner":
         return False
     try:
@@ -715,10 +717,15 @@ def _owned_child_executing(jobs, attempt_id, metadata, now) -> bool:
     except (OSError, ValueError, SupervisionError):
         return False
     for child, row in rows.items():
-        if child == attempt_id or row[0] not in {"open", "running"}:
+        if (child == attempt_id or row[0] not in {"open", "running"}
+                or row[1].get("worker_type") == "owner"):
             continue
-        if (row[1].get("worker_type") != "owner"
-                and _execution_confirmed(jobs, child, row[0], row[1], now=now)):
+        try:
+            observation = update_attempt_stall_observation(jobs, child, persist=False, row=row, now=now)
+        except (OSError, ValueError, SupervisionError):
+            continue
+        if observation and (observation.get("state") == "active"
+                            or observation.get("reason") == "settlement-unresolved"):
             return True
     return False
 
@@ -789,9 +796,9 @@ def _supervised_owner_wait(jobs, attempt_id, metadata, now) -> str:
     supervisor lease (the verdict the orphan watch uses). The lease shows only that the
     supervisor lives, not that anything progresses. ``target-running``: parked, and the
     exact work it waits on runs now -- a direct child whose own observation reads
-    active, or a resource run armed for it (launched by it or handed to it) whose
-    exact process is live. A wait on nothing, a pending settlement, or unconfirmed
-    work keeps the owner's quiet windows.
+    active or settling, or a resource run armed for it (launched by it or handed to it)
+    whose exact process is live. A wait on nothing or on unconfirmed work keeps the
+    owner's quiet windows.
     """
     if metadata.get("worker_type") != "owner":
         return ""
@@ -820,6 +827,31 @@ def _launch_unpublished(metadata) -> bool:
     return (metadata.get("launch_claimed") in {"0", "1"}
             and metadata.get("launch_started") != "1"
             and not _has_persisted_process_identity(metadata))
+
+
+def _result_taker_live(jobs, attempt_id, metadata) -> bool:
+    """An ended worker's result is still with the live party whose step settles its row.
+
+    A stage worker's row stays open from its last event until its owner's join takes the
+    result: the owner is that party while its own process, or its exact supervisor lease,
+    is live. A unit leg has no owner; its recorded post-exit watcher drains and closes it.
+    A gone, finished or unreadable party takes nothing, and an owner row settles itself.
+    """
+    from dispatch_contract import _parent_liveness_evidence, process_observation
+    if metadata.get("worker_type") == "owner":
+        return False
+    try:
+        parent = metadata.get("parent_attempt_id")
+        if parent not in (None, "", "-"):
+            status, owner = _rows(jobs, {attempt_id}).get(parent, ("", {}))
+            return status in {"open", "running"} and _parent_liveness_evidence(jobs, owner)[0]
+        watcher = metadata.get("reap_watch_pid", "")
+        if metadata.get("reap_watch") != "post-exit" or not watcher.isdecimal() or int(watcher) <= 0:
+            return False
+        visibility, _start, state = process_observation(int(watcher))
+        return visibility == "present" and state != "Z"
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _execution_confirmed(jobs, aid, status, metadata, *, now=None, decision=None) -> bool:
@@ -995,7 +1027,12 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
             else:
                 from codex_dispatch_terminal import terminal_envelope_observed
                 if terminal_envelope_observed(metadata.get("log_file")):
-                    observation_state, reason = "stalled", "settlement-unresolved"
+                    # It ended with its result. Until its live taker settles the row this is
+                    # the ordinary step between two stages, under the same bounded window an
+                    # unverified execution has; past it, or with nobody left, it is a stall.
+                    observation_state = ("settling" if _result_taker_live(jobs, attempt_id, metadata)
+                                         else "stalled")
+                    reason = "settlement-unresolved"
                 else:
                     observation_state, reason = "stalled", "execution-absent"
         elif (execution.state in {"active", "unknown"} and retry_waiting
@@ -1044,9 +1081,9 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
             quiet = 0
 
         prior = state.get("stall_observation") if isinstance(state.get("stall_observation"), dict) else {}
-        unknown_since = (prior.get("unknown_since") if prior.get("state") in {"observing", "unknown"}
-                         and prior.get("reason") == reason else now)
-        if observation_state == "unknown":
+        # Recorded only while a bounded state holds, so a same-reason value is this state's start.
+        unknown_since = prior.get("unknown_since") if prior.get("reason") == reason else now
+        if observation_state in {"unknown", "settling"}:
             try:
                 persisted_unknown_since = float(unknown_since)
             except (TypeError, ValueError):
@@ -1054,7 +1091,7 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
             if now - persisted_unknown_since < progress_window_seconds * max_quiet_windows:
                 unresolved_state = "observing"
             else:
-                unresolved_state = "unknown"
+                unresolved_state = "unknown" if observation_state == "unknown" else "stalled"
         else:
             persisted_unknown_since = None
             unresolved_state = observation_state
@@ -1182,25 +1219,28 @@ def running_route_ids(jobs, candidates, session_id=None):
     parents = (None if session_id is None else
                {session_id} if isinstance(session_id, str) else set(session_id))
     from dispatch_contract import process_table_scan_scope
-    running = set()
+    running, untaken = set(), set()
     try:
         jobs = Path(jobs).resolve(strict=True)
         with process_table_scan_scope():
             for status, metadata in _open_attempt_rows(jobs):
                 route = metadata.get("owner_route_id") or metadata.get("route_id")
-                if route not in wanted or route in running:
+                if route not in wanted:
                     continue
                 if parents is not None and metadata.get("parent_sid") not in parents:
                     continue
                 observation = update_attempt_stall_observation(
                     jobs, metadata.get("attempt_id", ""), persist=False, row=(status, metadata))
-                if observation and (observation.get("state") == "active" or (
-                        observation.get("state") == "waiting"
-                        and observation.get("reason") != "raised-human-gate")):
+                if not observation:
+                    continue
+                state, reason = observation.get("state"), observation.get("reason")
+                if state == "stalled" and reason == "settlement-unresolved":
+                    untaken.add(route)   # its owner still waits, but on a result nobody took in time
+                elif state == "active" or state == "waiting" and reason != "raised-human-gate":
                     running.add(route)
     except (OSError, ValueError, SupervisionError):
-        return running
-    return running
+        pass
+    return running - untaken
 
 
 def has_unowned_stall_observation(jobs):
@@ -2106,10 +2146,14 @@ SETTLING_PROCESS_REASONS = frozenset({"post-exit-receipt-incomplete", "attempt-d
 SETTLING_PROOF = "settle"
 
 
-def _settling_action(status: str, meta: dict, blockers: list | None = None) -> str | None:
-    """The settlement action of one attempt that ended with a committed PASS, else None."""
-    from dispatch_attempt_policy import terminal_conflict_pending, verdict_pass
-    if status != "done" or not verdict_pass(meta) or terminal_conflict_pending(meta):
+def _settling_action(status: str, meta: dict, blockers: list | None = None, *,
+                     any_result: bool = False) -> str | None:
+    """The settlement action of one attempt that ended with a committed PASS, else None.
+
+    ``any_result`` also takes the worker's own readable FAIL or BLOCKED: it ended as normally."""
+    from dispatch_attempt_policy import readable_result, terminal_conflict_pending, verdict_pass
+    if (status != "done" or terminal_conflict_pending(meta)
+            or not (verdict_pass(meta) or any_result and readable_result(meta))):
         return None
     proof, decision = _settlement_decision(status, meta)
     if decision.action in SETTLING_ACTIONS:
@@ -2122,14 +2166,18 @@ def _settling_action(status: str, meta: dict, blockers: list | None = None) -> s
 
 
 def settlement_only(jobs: Path, attempts) -> bool:
-    """True when every attempt ended normally with PASS and only Hearting's own settlement
-    (cleanup proof, completion summary or delivery) remains. A running process (`wait`), an
-    open row, or anything unreadable is not settlement-only."""
+    """True when every attempt still owed something handed over its own result and only
+    Hearting's own settlement remains: its processes draining, the cleanup proof, the
+    completion record or its delivery.
+
+    An attempt that owes nothing is not asked: a review answered by a later round, or a test
+    a retry passed, says nothing about how the owner ended. An open row, a death without a
+    result, a conflict or anything unreadable is not settlement-only."""
     try:
         rows = _rows(Path(jobs), set(attempts))
-        return bool(attempts) and all(
-            _settling_action(*rows[aid]) in {"advance", "complete", SETTLING_PROOF}
-            for aid in attempts)
+        owed = [aid for aid in attempts if _pending(rows, [aid], Path(jobs), "supervisor-exited")]
+        return bool(owed) and all(
+            _settling_action(*rows[aid], any_result=True) is not None for aid in owed)
     except Exception:  # noqa: BLE001 -- unknown evidence is noticed at once, as before
         return False
 

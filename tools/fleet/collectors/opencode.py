@@ -877,6 +877,9 @@ _NON_PANE_COMMANDS = frozenset(("run", "serve", "attach", "web", "auth", "agent"
 
 def _proc_start_ticks(pid):
     try:
+        if sys.platform == "darwin":
+            from . import procscan
+            return procscan._stat_fields(pid)[19]
         with open("/proc/%d/stat" % int(pid), encoding="ascii", errors="replace") as handle:
             stat = handle.read()
         fields = stat[stat.rindex(") ") + 2:].split()
@@ -886,9 +889,9 @@ def _proc_start_ticks(pid):
 
 
 def _cmdline(pid):
+    from . import procscan
     try:
-        with open("/proc/%d/cmdline" % int(pid), "rb") as handle:
-            raw = handle.read(32769)
+        raw = procscan._raw_cmdline(int(pid), 32769)
     except (OSError, ValueError):
         return None
     if len(raw) > 32768:

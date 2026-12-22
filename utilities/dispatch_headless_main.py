@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
+from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
 # capacity probe apply it without loading this one; re-exported for the wrappers.
@@ -1033,6 +1034,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="0",
         )
     fence_failure_read_fd, fence_failure_write_fd = os.pipe()
+    if args.launch_lifecycle == h.FOREGROUND_SCOPED:
+        args.foreground_timeout = timeout_by_end(args.foreground_timeout, os.environ)
     args.watchdog_budget = h.begin_finite_watchdog(args.foreground_timeout)
     def spawn_worker(gate_fd: int) -> subprocess.Popen:
         fence_command = [

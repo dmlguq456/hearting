@@ -4,7 +4,8 @@
 The person: "토론을 계속 하나로 이어가는 기능을 만들자. 내가 도중에 의견을 개진할수도 있잖아 이렇게. 주제는 어쨌든 하나인데". The topic is the
 record of ``hearting run discuss`` (``fleet.discussion_record``), and a round is one ordinary discussion between two sessions
 (``peer_request``) whose opener named it as this topic's: its request record carries ``topic`` (``record``: the document's path, ``round``,
-``carried``: the keys of the waiting words its opening took along, ``noted``: what of it the document already holds). Nothing here opens,
+``carried``: the keys of the waiting words its opening took along, ``noted``: what of it the document already holds, ``missed``: the keys
+of the words that go on to the next round). Nothing here opens,
 answers or ends a discussion, and none is taken for a round because a document happens to be open.
 
 :func:`note` is called where a discussion is settled anyway (``peer_request.settle``, ``cancel`` and the runner's pass), so an end is written
@@ -53,6 +54,12 @@ def _row(ref):
         return pr._peer_message_module()._read_pending(ref)
     except Exception:  # noqa: BLE001 - an unread row is no receipt
         return None
+
+
+def _gone(row):
+    """Whether a letter is past taking back: the other session has it, or its own queue does and it is read there later. One that still
+    waits here is not sent once its discussion ended (``peer_request.withdrawn``)."""
+    return (row or {}).get("state") in ("queued", "unverified", "received")
 
 
 def _gist(ref):
@@ -160,8 +167,8 @@ def facts(record, *, rows=None, steps=True, records=None):
     replies = [(one, r) for one in records for r in _answers(one) if not r.get("late")]
     answer = next((r for _one, r in reversed(replies) if r["kind"] == "final"), None) if len(records) == 1 else None
     here = [one for one in records if not pr.guest_out(one)]        # (a member that could not answer is owed nothing more)
-    opened = lambda one: any(owner is one for owner, _r in replies) or bool(  # noqa: E731
-        (first := pr.revision_of(one, 1)) and received(first["transfer_ref"]))
+    letter = lambda one: (pr.revision_of(one, 1) or {}).get("transfer_ref")  # noqa: E731
+    opened = lambda one: any(owner is one for owner, _r in replies) or received(letter(one))  # noqa: E731
     said = {}
     for one in records:
         for word in one.get("said") or ():
@@ -170,9 +177,15 @@ def facts(record, *, rows=None, steps=True, records=None):
             known["refs"].setdefault(one["id"], []).append(word["transfer_ref"])
     for word in said.values():
         word["lacking"] = [one["id"] for one in here if not any(map(received, word["refs"].get(one["id"]) or ()))]
-        word["reached"] = not word["lacking"] and bool(here)
+        word["gone"] = bool(here) and all(any(_gone(read(ref)) for ref in word["refs"].get(one["id"]) or ()) for one in here)
     carried = set(topic.get("carried") or ())
     how, at = over or ("", None)
+    # Words go on to the next round only while somebody in it has no letter with them on its way: each is sent to a session once. One that
+    # was found gone stays so (its delivery row is not kept for ever).
+    all_opened = bool(here) and all(map(opened, here))
+    sent = bool(here) and all(opened(one) or _gone(read(letter(one))) for one in here)
+    missed = {key for key, word in said.items() if not word["gone"]} | (set() if sent else carried)
+    missed = missed & set(topic["missed"] if "missed" in topic else missed) if over else set()
     synthesis = _synthesis(record)
     result = synthesis.get("result", "") if len(records) > 1 else (answer or {}).get("result", "") if how == "final" else ""
     why = "" if how in ("", "final") and (result or not over) else t("discuss.round.end." + ("none" if how == "final" else how))
@@ -188,14 +201,12 @@ def facts(record, *, rows=None, steps=True, records=None):
         dissent = " · ".join("[%s] %s" % (pr._name(one["recipient"]), last[one["id"]]["remaining"]) for one in records
                              if (last.get(one["id"]) or {}).get("remaining"))
     evidence = [t("fleet.session_panel.discussion_evidence_report", id=one["id"], revision=1, n=r["n"]) for one, r in replies]
-    all_opened = bool(here) and all(map(opened, here))
     return {"n": topic["round"], "request": record["id"], "at": record["created"], "until": at,
             "deadline": record["discussion_deadline"],
             "who": [pr._name(record["requester"]), *(pr._name(one["recipient"]) for one in records),
                     *([pr._name(record["discussion_pair"]["recipient"])] if record.get("discussion_pair") and len(records) == 1 else [])],
             "carried": carried, "said": [*said.values()], "opened": all_opened,
-            "missed": {key for key, word in said.items() if not word["reached"]} | (set() if all_opened else carried)
-            if over else set(),
+            "missed": missed,
             "result": R.one_line(result),
             "unsettled": why + (": " + reason if reason else ""),
             "dissent": R.one_line(dissent, 900) if over else "",
@@ -212,18 +223,23 @@ def _noted(record, records=None):
     return "%s:%d:%d" % (over[0], sum(len(one["reports"]) for one in records), said) if over else "open:%d" % said
 
 
-def note(record):
+def note(record, again=False):
     """``record``, after its round is written into the topic's document where the document does not hold it as it stands. Written once for one
-    end, however often it is settled; ``OSError`` or ``ValueError`` in the document's way leaves it for the next settlement."""
+    end, however often it is settled; ``OSError`` or ``ValueError`` in the document's way leaves it for the next settlement. ``again``: the
+    words left for the next round are looked at once more (a letter that was just being sent when the round ended did go)."""
     if not pr.discussion_revision(record, 1) or not pr.revision_of(record, 1):
         return record
     records = _records(record)
     stamp = _noted(record, records)
-    if record["topic"].get("noted") == stamp:
+    kept = record["topic"].get("noted") == stamp
+    if kept and not (again and record["topic"].get("missed")):
         return record
     try:
-        R.write_round(record["topic"]["record"], facts(record, records=records), wait=LOCK_SECONDS)
-        return pr.mark_topic(record["id"], noted=stamp)
+        told = facts(record, records=records)
+        if kept and told["missed"] == set(record["topic"]["missed"]):
+            return record
+        R.write_round(record["topic"]["record"], told, wait=LOCK_SECONDS)
+        return pr.mark_topic(record["id"], noted=stamp, **({"missed": sorted(told["missed"])} if told["until"] else {}))
     except (OSError, ValueError):
         return record
 
@@ -264,7 +280,7 @@ def of(harness, sid, path):
     """This session's request records that are rounds of the document ``path``, the first round first (settled, and written where owed)."""
     mine = [record for record in pr.session_requests(harness, sid)["out"]
             if isinstance(record.get("topic"), dict) and _same_file(record["topic"].get("record"), path)]
-    return sorted((note(settled(record)) for record in mine), key=lambda record: record["topic"]["round"])
+    return sorted((note(settled(record), again=True) for record in mine), key=lambda record: record["topic"]["round"])
 
 
 def _same_file(left, right):

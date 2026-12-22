@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import selectors
 import signal
@@ -587,6 +588,16 @@ def pid_namespace_evidence(
         "lifecycle_nspid_width": str(width),
         "lifecycle_pid1_class": init_class,
     }
+
+
+def timeout_by_end(timeout: float, environ: Mapping[str, str]) -> float:
+    """``timeout``, cut to the time a worker was opened to answer by (``AGENT_DISPATCH_RUN_UNTIL``: a discussion's temporary member).
+    A detached worker's watcher ends it then (``dispatch-reap-watch.py --run-until``); one held in the foreground has this wait alone."""
+
+    until = environ.get("AGENT_DISPATCH_RUN_UNTIL") or ""
+    if not re.fullmatch(r"\d{1,12}", until):
+        return timeout
+    return max(1.0, min(bounded_foreground_timeout(timeout), float(until) - time.time()))
 
 
 def bounded_foreground_timeout(timeout: float) -> float:

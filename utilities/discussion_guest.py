@@ -270,8 +270,9 @@ def seal(record, entry, body, sender, recipient, line):
     """The reserved message sealed under its number (once, however often this is run)."""
     if pr._sealed(record["id"], entry) is True:
         return
+    role = "said" if entry["what"] == "said" else entry["role"]
     pr._peer_message_module()._prepare_peer_message(
-        body, sender, recipient, refs=[pr.ref_for(record["id"], entry["revision"], entry["role"]), "peer-request-seq:%d" % entry["n"]],
+        body, sender, recipient, refs=[pr.ref_for(record["id"], entry["revision"], role), "peer-request-seq:%d" % entry["n"]],
         request={"seal": pr.request_seal(record["id"], entry["revision"], entry["role"]), "line": line, "ref": entry["ref"]})
 
 
@@ -373,6 +374,8 @@ def _out(record, why):
 def settle(record):
     """``record``, once what its member's ended turn said is in it (``peer_request.settle``; asked as often as anybody looks)."""
     guest = record["guest"]
+    if record["state"] == "preparing":
+        return record                    # (its opening is not sealed yet: what it said is taken in once the record stands)
     said = [report for report in record["reports"] if report["revision"] == 1]
     if record["state"] not in pr._OPEN_STATES:
         running = _rows(guest).get(guest["turns"][-1], ("", {}))[0] in ("open", "running")
