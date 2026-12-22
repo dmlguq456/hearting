@@ -959,7 +959,10 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   eight places, so a run of completion notices never pushes it out.
 - MEM: the newest saved memory records of this repository and the global ones
   together (11-15), newest first, five at most (`MEM_MAX`; three from 11-18, the person: "MEM는 최대 최근 3개만 띄워도 되겠다", to 12-02), from the journal Fleet
-  reads (the newest `add`/`supersede` rows of its project, and the global ones of the same read). 11-20 (the person: "메모리 내용은 한줄로 바꾸고 (지금은 두줄이네)
+  reads (the newest `add`/`supersede` rows of its project, and the global ones of the same read); 12-22: from the memory store itself (`collectors/memory.newest_records`),
+  for the journal keeps its last lines only and one long expiry pushed every save out of it, and a tidy's or a decision's save was never counted. A record's age is the
+  journal's time while it still has the save, else the day the store knows (`<1d`, `2d`: no hour made up, no new-memory dot); a machine's own `herdr-recovery-record` is
+  left out; a store that cannot be read leaves the journal's rows as before. 11-20 (the person: "메모리 내용은 한줄로 바꾸고 (지금은 두줄이네)
   메시지 처럼 팝업이 가능하게"): one row a record (12-02: up to two, Tabs), as a message's one-row form (spec rule 46 (b) drew two rows from 11-16): its mark (`◆` durable,
   `◇` working, `·` for a record naming no tier), its age and its kind dim, then the stored headline (else the start of its snippet) in the body
   color, `…` where it goes on (`◆ 10m decision headline`; short of cells the kind goes first, from every shown row together where any shown row's headline would be left under 14 cells (12-01: rows with and without the color cue do not mix; 12-02: a second row counted where the first keeps four); the

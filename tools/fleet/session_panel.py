@@ -1214,8 +1214,12 @@ def _memory_values(row, now=None):
     try:
         saved = datetime.datetime.fromisoformat(str(row.get("ts") or ""))
         clock = now or (datetime.datetime.now(saved.tzinfo) if saved.tzinfo else datetime.datetime.now())
-        age = elapsed_text(max(0.0, (clock - saved).total_seconds() / 60))
-        at = saved.timestamp()
+        if len(str(row["ts"])) == 10:   # the day alone (the store's): no hour is made up, and it lights no "new" dot
+            days = max(0, (clock.date() - saved.date()).days)
+            age = f"{days}d" if days else "<1d"
+        else:
+            age = elapsed_text(max(0.0, (clock - saved).total_seconds() / 60))
+            at = saved.timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
         age = ""
     return text, age, sanitize_title(str(row.get("type") or "")).strip()[:32], at
