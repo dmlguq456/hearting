@@ -1061,7 +1061,7 @@ const u={listing:more,sel:'i:a',fold:new Set(),items:new Set(['i:a']),reveal:fal
 const calls=[];
 const ctx={Set,Array,Number,String,Math,epoch:0,empty:false,actionLines:[],resetTableInput:()=>{},heldStop:()=>{},block:{focused:false,leave:()=>{},enter:()=>{}},
   table:null,statusPopup:null,statusGeneration:3,cols:100,expanded:false,routePopup:null,cellWidth:t=>[...t].length,panelModel:{},
-  panelView:{popupWidth:()=>96,memoryBody:()=>({starts:[]})},tableKind:()=>'table',queueDisplay:()=>calls.push('display'),askTable:()=>calls.push('askTable'),
+  panelView:{popupWidth:()=>96},tableKind:()=>'table',queueDisplay:()=>calls.push('display'),askTable:()=>calls.push('askTable'),
   blockAction:()=>{},rankedRoutes:()=>[],routeFirst:()=>null,listed:k=>k==='STATUS'||k==='BACKLOG'};
 vm.createContext(ctx);
 vm.runInContext(cut('function openPopup(name,open','// What a routes popup shows before')+'\nthis.openPopup=openPopup;',ctx);
