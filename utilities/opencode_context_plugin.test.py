@@ -246,7 +246,7 @@ hooks.dispose?.({ silent: true });
         event_end = source.index('if (event && event.type === "session.deleted")', event_start)
         idle = source[event_start:event_end]
 
-        self.assertIn('spawn("python3"', helper)
+        self.assertIn('spawn(process.env.HEARTING_PYTHON || "python3"', helper)
         self.assertIn("detached: true", helper)
         self.assertIn("child.stdin.end", helper)
         self.assertIn("child.unref()", helper)

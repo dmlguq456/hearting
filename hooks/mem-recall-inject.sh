@@ -47,7 +47,7 @@ FORMAT=hook-json
 if [ "$#" -eq 0 ]; then
   fields=()
   while IFS= read -r -d '' field; do fields+=("$field"); done < <(
-    HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" python3 -c '
+    HOOK_DIR="$HOOK_DIR" AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" -c '
 import json, os, sys
 try:
     value = json.load(sys.stdin)
@@ -136,7 +136,7 @@ fi
 # user intent: skip candidates. Same judgment as peer-message receiver_guidance.
 case "$PROMPT" in
   *"(runtime-from:"*)
-    if AGENT_HOME="$AGENT_HOME" RT="$RUNTIME" SID="${SID:-}" PROMPT="$PROMPT" python3 -c '
+    if AGENT_HOME="$AGENT_HOME" RT="$RUNTIME" SID="${SID:-}" PROMPT="$PROMPT" "${HEARTING_PYTHON:-python3}" -c '
 import importlib.util, os, sys
 try:
     spec = importlib.util.spec_from_file_location("peer", os.path.join(os.environ["AGENT_HOME"], "utilities", "peer-message.py"))
@@ -155,5 +155,5 @@ args=(candidates "$PROMPT" --runtime "$RUNTIME" --session-id "${SID:-memory-prom
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
 
-(cd "$CWD" 2>/dev/null && python3 "$MEM_PY" "${args[@]}") 2>/dev/null || true
+(cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true
 exit 0
