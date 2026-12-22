@@ -140,6 +140,7 @@ class InstallTest(unittest.TestCase):
             with ExitStack() as stack:
                 self._run_install(stack, tmp)
                 node_runtime._fetch_bytes.reset_mock()
+                # destructive-ok: reason=drop the exposed link to show reuse restores it; boundary=one link under this test's temporary directory
                 (tmp / "bin" / "node").unlink()
                 result = node_runtime.ensure_node()
                 node_runtime._fetch_bytes.assert_not_called()

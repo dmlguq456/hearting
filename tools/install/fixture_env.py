@@ -28,7 +28,6 @@ _SCRUB = {
     "TMP",
     "TEMP",
     "HARNESS_BIN_DIR",
-    "HARNESS_NO_NODE_INSTALL",
     "HARNESS_STATE_ROOT",
     "AGENT_DISPATCH_JOBS",
     "AGENT_ARTIFACT_ROOT",
@@ -218,7 +217,7 @@ def prepare_environment(env: Mapping[str, str]) -> None:
 
 
 def shell_exports(env: Mapping[str, str]) -> str:
-    keys = sorted(_SCRUB | _GIT_CONFIG_KEYS | {"PYTHONDONTWRITEBYTECODE"})
+    keys = sorted(_SCRUB | _GIT_CONFIG_KEYS | {"PYTHONDONTWRITEBYTECODE", "HARNESS_NO_NODE_INSTALL"})
     # A scrubbed key the fixture does not set must also leave the calling shell.
     return "\n".join(
         f"export {key}={shlex.quote(env[key])}" if key in env else f"unset {key}"
