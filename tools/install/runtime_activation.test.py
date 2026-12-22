@@ -388,15 +388,15 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         self.assertFalse(self.js.exists())
         self.assertEqual(self.snapshot(inert), before_package)
 
-    def test_unknown_preserves_single_existing_binding_and_missing_receipt_recovery(self):
+    def test_unknown_keeps_the_single_recorded_carrier_and_recovers_it_when_missing(self):
         for version, carrier in (("1.4.0", self.js), ("2.0.32", self.package)):
             os.environ["OPENCODE_RUNTIME_VERSION"] = version
             self.run_activation()
-            before = self.snapshot(carrier)
+            before = self.snapshot(carrier)[2]
             os.environ["OPENCODE_RUNTIME_VERSION"] = "invalid"
             report = activation.refresh("opencode")
             self.assertEqual(report["freshness"], "fresh", report)
-            self.assertEqual(self.snapshot(carrier), before)
+            self.assertEqual(self.snapshot(carrier)[2], before)
             self.assertIn("unknown", " ".join(report["report_lines"]))
             self.remove(carrier)
             self.assertEqual(activation.refresh("opencode")["freshness"], "fresh")

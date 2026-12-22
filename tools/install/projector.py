@@ -102,8 +102,10 @@ def _guard_manifest(home, scope):
 def opencode_guard_layout(source_root, home, scope="global"):
     """One read-only carrier decision for activation, legacy projection and checks.
 
-    ``preserve`` entries carry prior receipts unchanged through an unknown,
-    ambiguous layout. They never authorize a write or adopt user bytes.
+    An unknown generation settles only which leaf carries the guard: a carrier
+    that matches its receipt exactly follows ``source_root`` like any other
+    generation's. ``preserve`` entries are the rest (no matching receipt, or an
+    ambiguous layout); they never authorize a write or adopt user bytes.
     """
     generation = opencode_generation()
     state = opencode_activation(home)
@@ -117,7 +119,7 @@ def opencode_guard_layout(source_root, home, scope="global"):
     legacy_digest = _guard_manifest(home, scope).get("files", {}).get(OPENCODE_GUARD_LEAVES[1])
     if legacy_digest and str(leaves[1]) not in receipts:
         receipts[str(leaves[1])] = {"dest": str(leaves[1]), "kind": "render", "source": str(template),
-                                  "content_sha256": legacy_digest, "legacy": True}
+                                  "content_sha256": legacy_digest}
     issues, entries = [], []
     reason = f"observed {generation}"
     selected = None
@@ -126,26 +128,12 @@ def opencode_guard_layout(source_root, home, scope="global"):
         selected = 1 if generation == "v2" else 0
     elif sum(present) == 1:
         selected = present.index(True)
-        preserve_binding = True
-        reason = "generation unknown; preserve existing carrier and binding"
+        preserve_binding = not opencode_guard_owned({"dest": str(leaves[selected])}, home, scope)
+        reason = ("generation unknown; preserve existing carrier and binding" if preserve_binding
+                  else "generation unknown; keep recorded carrier on the active source")
     elif not any(present) and len(receipts) == 1:
         selected = leaves.index(Path(next(iter(receipts))))
-        prior = receipts[str(leaves[selected])]
-        if prior.get("source"):
-            if selected == 0:
-                module = Path(prior["source"])
-            else:
-                template = Path(prior["source"])
-                module = template.parent.parent / "hearting-guards.js"
         reason = "generation unknown; restore single prior carrier receipt"
-        if prior.get("legacy") and not disabled[selected]:
-            try:
-                content = render_opencode_plugin(template, module)
-                if hashlib.sha256(content.encode()).hexdigest() != prior["content_sha256"]:
-                    raise ValueError("prior guard render binding is unresolved")
-            except (OSError, ValueError) as exc:
-                issues.append(f"generation unknown; {exc}")
-                selected = None
     elif not any(present) and not receipts and not any(disabled):
         selected = 0
         reason = "generation unknown; legacy JS compatibility fallback"
@@ -239,15 +227,15 @@ def opencode_guard_health(layout):
 def opencode_guard_owned(entry, home, scope="global"):
     """Exact existing receipt, never a same-root path heuristic."""
     dest = Path(entry["dest"])
-    for prior in opencode_activation(home).get("owned_paths", []):
-        if prior.get("dest") != str(dest):
-            continue
-        if prior.get("kind") == "symlink" and dest.is_symlink():
-            return os.readlink(dest) == prior.get("source")
-        if prior.get("kind") == "render" and dest.is_file() and not dest.is_symlink():
-            return hashlib.sha256(dest.read_bytes()).hexdigest() == prior.get("content_sha256")
-        return False
     try:
+        for prior in opencode_activation(home).get("owned_paths", []):
+            if prior.get("dest") != str(dest):
+                continue
+            if prior.get("kind") == "symlink" and dest.is_symlink():
+                return os.readlink(dest) == prior.get("source")
+            if prior.get("kind") == "render" and dest.is_file() and not dest.is_symlink():
+                return hashlib.sha256(dest.read_bytes()).hexdigest() == prior.get("content_sha256")
+            return False
         digest = _guard_manifest(home, scope).get("files", {}).get(dest.relative_to(home).as_posix())
         return bool(digest and not dest.is_symlink() and dest.is_file()
                     and hashlib.sha256(dest.read_bytes()).hexdigest() == digest)
