@@ -1506,7 +1506,12 @@ def _nonempty_table(connection: sqlite3.Connection, table: str) -> bool:
 
 
 def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> bool:
-    """Prove that every non-local record field equals the immutable full fold."""
+    """Prove that every non-local record field equals the immutable full fold.
+
+    An exchange stores what it received before it folds it. When it stopped in
+    between, the records still state the fold of what was applied; the next
+    exchange folds the rest.
+    """
 
     if "records" not in names:
         return True
@@ -1519,7 +1524,8 @@ def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> 
         operations = [
             {"op_id": str(op_id), "payload": protocol.canonical_loads(bytes(payload))}
             for op_id, payload in connection.execute(
-                "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id"
+                "SELECT o.op_id,o.payload_bytes FROM sync_objects o "
+                "JOIN sync_applied a ON a.op_id=o.op_id ORDER BY o.op_id"
             )
         ]
         folded = protocol.fold_operations(operations)
