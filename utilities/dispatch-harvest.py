@@ -33,6 +33,7 @@ from dispatch_contract import (  # noqa: E402
 )
 from codex_dispatch_terminal import inspect_terminal_attempt  # noqa: E402
 from dispatch_completion_join import (  # noqa: E402
+    acknowledge_parent_read,
     consume_parent_session_attempt,
     JoinContractError,
     materialize_after_terminal_close,
@@ -397,6 +398,11 @@ def main(argv: list[str], surface: Surface = SHARED) -> int:
             print("reason=native-stop-receipt-not-delivered")
             return 70
         print("parent_completion_receipt=consumed")
+    if (terminal_results.get(args.attempt_id) or {}).get("state") == "valid":
+        # The verdict and artifact were printed above: the parent has this result, no carrier brings
+        # it again. A row printed without them says only that the work ended.
+        sys.stdout.flush()
+        acknowledge_parent_read(jobs, {args.attempt_id})
     return 0
 
 
