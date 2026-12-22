@@ -80,8 +80,8 @@ class StartSeatTest(AnswerReachesIdleShellTest):
                  "the Codex startup composer did not admit the first card")
         session_shell.deliver_pending(ref, "codex", None)
         prompt = rig.wait(rig.prompts, "the proven native did not take the card")[0]["prompt"]
-        current = session_shell.exact_binding("codex", SID)[0]
-        self.assertIsNotNone(current)
+        # (the window's session is written a moment after its first prompt is taken)
+        current = rig.wait(lambda: session_shell.exact_binding("codex", SID)[0], "the window that took the card has no session")
         self.assertEqual(current["native_pid"], native["pid"])
         with mock.patch("pane_ownership.codex_tui_process_bindings", return_value=[
             {"pid": native["pid"], "pid_start": native["start"], "pane": pane}
