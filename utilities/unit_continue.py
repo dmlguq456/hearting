@@ -19,13 +19,11 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import subprocess
 import tempfile
 import time
 from typing import NamedTuple, Optional
 
 from dispatch_contract_roots import dispatch_state_root
-from environment_inheritance import inherited_environment
 from context_alert import THRESHOLDS, claude_usage, codex_usage, input_tokens
 
 STORE = "unit-continue"
@@ -415,13 +413,10 @@ def session_file(meta, session_id) -> Optional[Path]:
 
 
 def opencode_session_exists(session_id) -> bool:
-    """OpenCode keeps sessions in one shared store; `session export` answers whether the id is in it."""
-    try:
-        done = subprocess.run(["opencode", "session", "export", session_id], capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=30, check=False, env=inherited_environment())
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
+    """OpenCode keeps sessions in one shared store; read it, because `session export` starts the person's
+    shared service from this environment when none is running."""
+    import opencode_runtime
+    return opencode_runtime.read_session_observation(session_id, generation="v2")["state"] == "observed"
 
 
 def ended_without_result(meta) -> bool:

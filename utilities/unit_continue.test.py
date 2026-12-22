@@ -10,6 +10,8 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
 import json
+import contextlib
+import sqlite3
 import tempfile
 import types
 import unittest
@@ -249,44 +251,18 @@ class SessionPlanTest(unittest.TestCase):
             self.assertEqual(self.plan(previous, "opencode", exists=lambda s: True).row_value,
                              "fresh:store-unsupported")
 
-    def test_opencode_session_export_never_inherits_the_callers_session_shell(self):
-        record = self.root / "received.json"
-        opencode = self.root / "opencode"
-        opencode.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            f"if sys.argv[1:] != ['session', 'export', {self.session!r}]:\n"
-            "    sys.exit(1)\n"
-            f"with open({str(record)!r}, 'w', encoding='utf-8') as out:\n"
-            "    json.dump(dict(os.environ), out)\n"
-            "print('{}')\n",
-            encoding="utf-8",
-        )
-        opencode.chmod(0o755)
-        kept = {
-            "HOME": str(self.home),
-            "XDG_CONFIG_HOME": str(self.root / "config"),
-            "XDG_DATA_HOME": str(self.root / "data"),
-            "XDG_STATE_HOME": str(self.root / "state"),
-            "XDG_CACHE_HOME": str(self.root / "cache"),
-            "OPENCODE_CONFIG_DIR": str(self.root / "opencode-config"),
-            "FIXTURE_CARRIED": "kept-by-session-export",
-        }
-        caller = {
-            **kept,
-            "PATH": str(self.root),
-            "HEARTING_SHELL_SOCKET": str(self.root / "control.sock"),
-            "HEARTING_SHELL_TOKEN": "fixture-token",
-            "HEARTING_SHELL_DIRECTORY": str(self.root / "window"),
-            "HEARTING_SHELL_NATIVE_MODEL": "fixture-window-model",
-        }
-        with mock.patch.dict(os.environ, caller, clear=True):
-            self.assertTrue(UC.opencode_session_exists(self.session))
+    def test_opencode_session_is_looked_up_without_running_the_cli(self):
+        # `session export` would start the person's shared service from this environment.
+        data = self.root / "data" / "opencode"
+        data.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(data / "opencode.db")) as con:
+            con.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER)")
+            con.execute("INSERT INTO session_v2 VALUES ('ses_kept', '/work', 1, 1)")
+            con.commit()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "XDG_DATA_HOME": str(self.root / "data"),
+                                          "PATH": ""}, clear=True):
+            self.assertTrue(UC.opencode_session_exists("ses_kept"))
             self.assertFalse(UC.opencode_session_exists("ses_missing"))
-            self.assertEqual(dict(os.environ), caller)
-        received = json.loads(record.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(key for key in received if key.startswith("HEARTING_SHELL_")), [])
-        self.assertEqual({key: received.get(key) for key in kept}, kept)
 
     def test_an_unreadable_previous_row_is_session_missing(self):
         with mock.patch("dispatch_completion_join.exact_attempt_row", side_effect=ValueError("gone")):

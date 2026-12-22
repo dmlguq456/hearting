@@ -118,6 +118,65 @@ class SpecTransactionTest(unittest.TestCase):
    self.assertEqual(result.returncode,65,result.stdout+result.stderr)
    self.assertIn("route-node-scope-mismatch",result.stdout)
 
+ # -- the source-line judgement is the worker route guard's, not a second one --
+
+ def lineage_fixture(self, root: Path):
+  def git(*args): return subprocess.run(["git","-C",str(root),*args],check=True,capture_output=True,text=True).stdout.strip()
+  artifact,spec,_=self.fixture(root)
+  git("checkout","-qb","base"); git("commit","-qm","sealed","--allow-empty")
+  gate={"spec_read":{"satisfied":True,"source":"fixture"},"drift_verdict":"within-spec","workflow_mode":"tracked","artifact_guard":{"satisfied":True,"source":"fixture"}}
+  route=R.compile_route("autopilot-code","dev","standard",root,artifact,predicates=[],transport="headless",tracking="tracked",tracked_gate_evidence=gate,dispatch_evidence=dispatch(root))
+  path=root/"code-route.json"; path.write_text(json.dumps(route))
+  (spec/"prd.md").write_text("before\n")
+  return artifact,spec,path,git
+
+ def judged(self, root, artifact, route, node="execute"):
+  """The guard's answer and the transaction's answer for the same route, node and tree."""
+  sealed=next(n for n in json.loads(route.read_text())["nodes"] if n["id"]==node)
+  binding=[item for flag,key in (("--model-role","model_role"),("--model-profile","model_profile"),("--unit","unit"))
+           if sealed.get(key) for item in (flag,sealed[key])]
+  guard=subprocess.run([sys.executable,str(ROOT/"utilities/worker-route-guard.py"),"validate","--route",str(route),"--node",node,"--cwd",str(root),"--artifact-root",str(artifact),*binding],text=True,capture_output=True,env=HERMETIC_ENV)
+  code="import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('after\\n')"
+  tx=subprocess.run([sys.executable,str(ROOT/"utilities/spec-transaction.py"),"run","--artifact-root",str(artifact),"--worktree",str(root),"--route",str(route),"--node",node,"--",sys.executable,"-c",code],text=True,capture_output=True,env=HERMETIC_ENV)
+  return guard,tx
+
+ def test_source_line_the_guard_accepts_runs_the_transaction(self):
+  def descendant(git): git("commit","-qm","work","--allow-empty")
+  def realigned(git): git("checkout","-qb","aligned","HEAD~1"); git("commit","-qm","approved start","--allow-empty")
+  for name,move,drift in (("descendant",descendant,False),("diverged",realigned,True)):
+   with self.subTest(name), tempfile.TemporaryDirectory() as td:
+    root=Path(td); artifact,spec,route,git=self.lineage_fixture(root); move(git)
+    guard,tx=self.judged(root,artifact,route)
+    self.assertEqual(guard.returncode,0,guard.stderr)
+    self.assertEqual(tx.returncode,0,tx.stdout+tx.stderr)
+    self.assertEqual((spec/"prd.md").read_text(),"after\n")
+    for result in (guard,tx):
+     self.assertEqual("gate-off route-source-commit-mismatch" in result.stderr,drift,result.stderr)
+
+ def test_source_tree_the_guard_refuses_is_refused_for_the_same_reason(self):
+  def detached(git): git("checkout","-q","--detach")
+  def merging(git):
+   git("checkout","-qb","side"); git("commit","-qm","side","--allow-empty"); git("checkout","-q","base")
+   git("merge","-q","--no-ff","--no-commit","side")
+  for name,move in (("detached",detached),("merge",merging)):
+   with self.subTest(name), tempfile.TemporaryDirectory() as td:
+    root=Path(td); artifact,spec,route,git=self.lineage_fixture(root); move(git)
+    guard,tx=self.judged(root,artifact,route)
+    self.assertEqual((guard.returncode,tx.returncode),(65,65),guard.stderr+tx.stdout+tx.stderr)
+    self.assertEqual(json.loads(tx.stdout)["reason"],json.loads(guard.stderr)["reason"])
+    self.assertEqual((spec/"prd.md").read_text(),"before\n")
+
+ def test_scope_refusal_on_a_realigned_line_names_the_node_that_may_write(self):
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td); artifact,spec,route,git=self.lineage_fixture(root)
+   git("checkout","-qb","aligned","HEAD~1"); git("commit","-qm","approved start","--allow-empty")
+   guard,tx=self.judged(root,artifact,route,node="report")
+   self.assertEqual((guard.returncode,tx.returncode),(0,65),guard.stderr+tx.stdout)
+   refusal=json.loads(tx.stdout)
+   self.assertEqual((refusal["reason"],refusal["node_id"]),("route-node-scope-mismatch","report"))
+   self.assertIn("--node execute",refusal["detail"])
+   self.assertEqual((spec/"prd.md").read_text(),"before\n")
+
   # -- the v{N} chain is canonical, not per-tree ------------------------------
 
  def test_next_version_continues_the_chain_across_legacy_and_shared(self):
@@ -811,6 +870,37 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertTrue(files["a/prd.md"].endswith(b"winner\n"))
   self.assertEqual(files["b/prd.md"],b"# B\nbefore\n")
 
+ def test_prd_update_after_execute_is_the_owners_with_execute_node(self):
+  # A code route's report stage cannot write spec/. Once execute is done the unbound owner
+  # still can, through --node execute; a worker bound to the report node cannot.
+  self._shared_v1()
+  gate={"spec_read":{"satisfied":True,"source":"fixture"},"drift_verdict":"within-spec","workflow_mode":"tracked","artifact_guard":{"satisfied":True,"source":"fixture"}}
+  route=R.compile_route("autopilot-code","dev","standard",self.repo,self.artifact,predicates=[],transport="headless",tracking="tracked",tracked_gate_evidence=gate,dispatch_evidence=dispatch(self.repo))
+  route_file=Path(self.L.admit_runtime_route(self.artifact,route).route_file)
+  begun=self.P.begin(self.artifact,route_file=route_file,capability="autopilot-code",intensity="standard")
+  execute=next(n for n in route["nodes"] if n["id"]=="execute")
+  evidence=Path(begun["cycle_dir"])/"artifacts/dev_logs/execute.md"; evidence.parent.mkdir(parents=True,exist_ok=True); evidence.write_text("done\n")
+  R.write_completion_marker(route,execute,"execute",evidence,attempt_id="att-execute",
+    attempt_metadata={"attempt_schema_version":2,"dispatch_depth":2,"transport":"headless",
+                      "execution_surface":"registered-headless","registered_worker":"1",
+                      "fallback_hop":"same-harness-headless"})
+  code="import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('after execute\\n')"
+  def run(node,bound):
+   env={**HERMETIC_ENV,**begun["env"],"AGENT_ROUTE_FILE":str(route_file),"AGENT_ROUTE_ID":route["route_id"],"AGENT_ROUTE_NODE":bound}
+   result=subprocess.run([sys.executable,str(ROOT/"utilities/spec-transaction.py"),"run","--artifact-root",str(self.artifact),"--worktree",str(self.repo),"--route",str(route_file),"--node",node,"--",sys.executable,"-c",code],text=True,capture_output=True,env=env)
+   return result,json.loads(result.stdout.splitlines()[-1])
+  for bound,expected in (("","run it with --node execute"),("report","the route owner runs it with --node execute")):
+   with self.subTest(refused_report_node_bound_to=bound):
+    result,row=run("report",bound)
+    self.assertEqual((result.returncode,row["reason"]),(65,"route-node-scope-mismatch"),result.stdout+result.stderr)
+    self.assertIn(expected,row["detail"])
+    self.assertIn("'gate-off' line is a notice",row["detail"])
+  result,row=run("execute","report")
+  self.assertEqual((result.returncode,row["reason"]),(65,"route-node-mismatch"),result.stdout+result.stderr)
+  result,_row=run("execute","")
+  self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+  self.assertEqual((Path(begun["cycle_dir"])/"artifacts/spec/prd.md").read_text(),"after execute\n")
+
  def test_code_execute_stage_printed_command_updates_the_component_as_printed(self):
   # The worker of a team route's `execute` judges spec significance, so the command in its own assignment
   # must run from that worker's environment with only the component and the edit filled in.
@@ -1006,7 +1096,9 @@ class CycleLayoutTest(unittest.TestCase):
 
  def test_new_seed_refuses_corrupt_latest_before_receipt_or_copy(self):
   first=self._shared_v1()
-  (Path(first["revision_dir"])/"prd.md").write_text("tampered current")
+  published=Path(first["revision_dir"])/"prd.md"
+  published.chmod(0o644)  # published revisions are read-only; damage this one on purpose
+  published.write_text("tampered current")
   _r,_f,begun=self._cycle("corrupt-current")
   base=Path(begun["cycle_dir"])/"artifacts/spec"
   with self.assertRaises(self.P.ProducerError) as exc: TX.seed_cycle_spec(base,self.artifact)

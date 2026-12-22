@@ -2,6 +2,7 @@
 // One editor per opening. The backend owns the catalog, accepted actions and files.
 // Keep the cursor, picker and search separate from the draft and the saved values.
 const panel=require('./panel-view.cjs');
+const edit=require('./text-edit.cjs');
 const {StringDecoder}=require('node:string_decoder');
 const harnesses={claude:'Claude',codex:'Codex',opencode:'OpenCode'};
 const pages={placement:['layout','position','side_width','narrow','bottom_rows'],
@@ -380,14 +381,6 @@ function wrapPlain(str,columns,measure){
   if(cur||!out.length)out.push(cur);
   return out;
 }
-const joins=c=>/[\p{M}\u200d\u{1f3fb}-\u{1f3ff}\u1160-\u11ff\ud7b0-\ud7ff]/u.test(c);
-function afterChar(chars,at){let i=at+1;while(i<chars.length&&joins(chars[i])){const zwj=chars[i]==='\u200d';i++;if(zwj&&i<chars.length)i++;}return Math.min(i,chars.length);}
-function beforeChar(chars,at){let i=at-1;while(i>0&&(joins(chars[i])||chars[i-1]==='\u200d'))i--;return Math.max(i,0);}
-const wordChar=c=>/[\p{L}\p{N}\p{M}_]/u.test(c||'');
-function lineStartAt(chars,at){let i=at;while(i>0&&chars[i-1]!=='\n')i--;return i;}
-function lineEndAt(chars,at){let i=at;while(i<chars.length&&chars[i]!=='\n')i++;return i;}
-function wordLeftAt(chars,at){let i=at;while(i>0&&!wordChar(chars[beforeChar(chars,i)]))i=beforeChar(chars,i);while(i>0&&wordChar(chars[beforeChar(chars,i)]))i=beforeChar(chars,i);return i;}
-function wordRightAt(chars,at){let i=at;while(i<chars.length&&!wordChar(chars[i]))i=afterChar(chars,i);while(i<chars.length&&wordChar(chars[i]))i=afterChar(chars,i);return i;}
 function openPolicy(s){
   s.policyOpen=true;s.policyGoal=null;s.policyFailed=false;s.editorScroll=null;
   if(s.policyDraft==null){s.policyDraft=policySavedText(s);s.policyCaret=[...s.policyDraft].length;}
@@ -400,10 +393,10 @@ function insertPolicyText(s,str){
     if(c==='\n'){
       if(chars.join('').split('\n').length>=POLICY_MAX_LINES)continue;
       chars.splice(at,0,c);at++;
-    }else if(c==='\t'){if(lineEndAt(chars,at)-lineStartAt(chars,at)>=POLICY_MAX_CHARS)continue;chars.splice(at,0,' ');at++;}
+    }else if(c==='\t'){if(edit.lineEnd(chars,at)-edit.lineStart(chars,at)>=POLICY_MAX_CHARS)continue;chars.splice(at,0,' ');at++;}
     else if(/[\x00-\x1f\x7f-\x9f]/.test(c))continue;
     else{
-      if(lineEndAt(chars,at)-lineStartAt(chars,at)>=POLICY_MAX_CHARS)continue;
+      if(edit.lineEnd(chars,at)-edit.lineStart(chars,at)>=POLICY_MAX_CHARS)continue;
       chars.splice(at,0,c);at++;
     }
   }
@@ -416,17 +409,10 @@ function cutPolicy(s,from,to){
 function policyVertical(s,dir){
   const chars=policyChars(s),at=clampCaret(s),rows=s.policyRows;
   if(!rows||!rows.length)return false;
-  let home=0;for(let i=0;i<rows.length;i++)if(rows[i].start<=at)home=i;
-  const to=home+dir;if(to<0||to>=rows.length)return false;
-  const measure=c=>c.codePointAt(0)>0x2e7f?2:1;
-  if(s.policyGoal==null)s.policyGoal=chars.slice(rows[home].start,at).reduce((n,c)=>n+measure(c),0);
-  const target=rows[to];let i=target.start,width=0;
-  while(i<target.end){const j=afterChar(chars,i),w=chars.slice(i,j).reduce((n,c)=>n+measure(c),0);if(width+w>s.policyGoal)break;width+=w;i=j;}
-  if(i===target.end&&i>target.start&&to+1<rows.length&&rows[to+1].start===target.end)i=beforeChar(chars,i);
-  s.policyCaret=i;s.editorScroll=null;return true;
+  const next=edit.vertical(chars,rows,at,dir,s.policyGoal,list=>measureOf(list.join('')));
+  if(!next)return false;
+  s.policyGoal=next.goal;s.policyCaret=next.at;s.editorScroll=null;return true;
 }
-const POLICY_START_KEYS=['\x1b[H','\x1bOH','\x1b[1~','\x1b[7~'],POLICY_END_KEYS=['\x1b[F','\x1bOF','\x1b[4~','\x1b[8~'];
-const POLICY_WORD_LEFT=['\x1b[1;3D','\x1b[1;5D'],POLICY_WORD_RIGHT=['\x1b[1;3C','\x1b[1;5C'];
 function policyKey(s,k){
   if(s.policySaving&&(k==='\r'||k==='\n'))return;
   if(k==='\x1b'||k==='\x1d'){s.policyOpen=false;s.policyGoal=null;return;}
@@ -448,36 +434,34 @@ function policyKey(s,k){
   }
   if(k==='\n'){insertPolicyText(s,'\n');return;}
   const chars=policyChars(s),at=clampCaret(s);
-  const place=to=>{s.policyCaret=to==='home'?lineStartAt(chars,at):to==='end'?lineEndAt(chars,at):
-    to==='start'?0:to==='finish'?chars.length:to==='wordLeft'?wordLeftAt(chars,at):
-    to==='wordRight'?wordRightAt(chars,at):to>0?afterChar(chars,at):beforeChar(chars,at);s.policyGoal=null;s.editorScroll=null;};
+  const place=to=>{s.policyCaret=edit.moved(chars,at,to);s.policyGoal=null;s.editorScroll=null;};
   if(k==='\x1bb'){place('wordLeft');return;}
   if(k==='\x1bf'){place('wordRight');return;}
-  if(k==='\x1bd'){cutPolicy(s,at,wordRightAt(chars,at));return;}
-  if(k==='\x1b\x7f'){cutPolicy(s,wordLeftAt(chars,at),at);return;}
+  if(k==='\x1bd'){cutPolicy(s,at,edit.wordRight(chars,at));return;}
+  if(k==='\x1b\x7f'){cutPolicy(s,edit.wordLeft(chars,at),at);return;}
   if(k==='\x1b\r'||k==='\x1b\n'){insertPolicyText(s,'\n');return;}
   if(k.startsWith('\x1b')){
     if(k==='\x1b[A'||k==='\x1bOA'){if(!policyVertical(s,-1))s.policyGoal=null;return;}
     if(k==='\x1b[B'||k==='\x1bOB'){if(!policyVertical(s,1))s.policyGoal=null;return;}
     if(k==='\x1b[C'||k==='\x1bOC'){place(1);return;}
     if(k==='\x1b[D'||k==='\x1bOD'){place(-1);return;}
-    if(POLICY_START_KEYS.includes(k)){place('home');return;}
-    if(POLICY_END_KEYS.includes(k)){place('end');return;}
-    if(k==='\x1b[1;5H'){place('start');return;}
-    if(k==='\x1b[1;5F'){place('finish');return;}
-    if(POLICY_WORD_LEFT.includes(k)){place('wordLeft');return;}
-    if(POLICY_WORD_RIGHT.includes(k)){place('wordRight');return;}
-    if(k==='\x1b[3~'){cutPolicy(s,at,afterChar(chars,at));return;}
-    if(k==='\x1b[3;3~'||k==='\x1b[3;5~'){cutPolicy(s,at,wordRightAt(chars,at));return;}
+    if(edit.START.includes(k)){place('home');return;}
+    if(edit.END.includes(k)){place('end');return;}
+    if(edit.TEXT_START.includes(k)){place('start');return;}
+    if(edit.TEXT_END.includes(k)){place('finish');return;}
+    if(edit.WORD_LEFT.includes(k)){place('wordLeft');return;}
+    if(edit.WORD_RIGHT.includes(k)){place('wordRight');return;}
+    if(k==='\x1b[3~'){cutPolicy(s,at,edit.after(chars,at));return;}
+    if(edit.WORD_DELETE.includes(k)){cutPolicy(s,at,edit.wordRight(chars,at));return;}
     return;
   }
   if(k.length>1){insertPolicyText(s,k);return;}
   if(k==='\x01'){place('home');return;}
   if(k==='\x05'){place('end');return;}
-  if(k==='\x17'){cutPolicy(s,wordLeftAt(chars,at),at);return;}
-  if(k==='\x15'){cutPolicy(s,lineStartAt(chars,at),at);return;}
-  if(k==='\x0b'){cutPolicy(s,at,lineEndAt(chars,at));return;}
-  if(k==='\x7f'||k==='\b'){cutPolicy(s,beforeChar(chars,at),at);return;}
+  if(k==='\x17'){cutPolicy(s,edit.wordLeft(chars,at),at);return;}
+  if(k==='\x15'){cutPolicy(s,edit.lineStart(chars,at),at);return;}
+  if(k==='\x0b'){cutPolicy(s,at,edit.lineEnd(chars,at));return;}
+  if(k==='\x7f'||k==='\b'){cutPolicy(s,edit.before(chars,at),at);return;}
   if(k>=' ')insertPolicyText(s,k);
 }
 async function savePolicy(s,write){
@@ -523,7 +507,7 @@ function press(s,action){
     if(target){
       const chars=policyChars(s),lead=measureOf(target.lead??'');
       let at=target.start,width=lead;
-      while(at<target.end){const j=afterChar(chars,at),w=chars.slice(at,j).reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
+      while(at<target.end){const j=edit.after(chars,at),w=chars.slice(at,j).reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
         if(width+w>column)break;width+=w;at=j;}
       s.policyCaret=at;s.policyGoal=null;
     }
@@ -691,6 +675,8 @@ function drawPolicy(s,{width,height,model={},configuration,cellWidth,background,
   const maxStart=Math.max(0,content.length-visible);
   let start=s.editorScroll==null?(caretBody>visible-1?caretBody-visible+1:0):s.editorScroll;
   start=Math.max(0,Math.min(maxStart,start));
+  // Past either end a page key stops there: the next one the other way moves at once.
+  if(s.editorScroll!=null)s.editorScroll=start;
   s._editorView={start,page:visible,maxStart};
   const shownContent=content.slice(start,start+visible);
   const body=shownContent.map(entry=>entry.parts);
