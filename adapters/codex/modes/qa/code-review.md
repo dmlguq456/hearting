@@ -106,14 +106,14 @@ definitions:
 - Item fields: Why it matters / Suggested fix
 
 Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`.
+Unless told `Final verdict:`, add the heading `## Verdict: PASS` or `## Verdict: FAIL` (any 🔴).
 
 Return per the dual return switch (`io.return`).
 
 ### Limits
 
 - Estimates inform review; they are not caps.
-- Limit 🟡 output to the 5–7 most important findings (🔴 is governed by the Round
-  Protocol above). When uncertain, say the behavior may
+- Limit 🟡 output to the 5–7 most important findings. When uncertain, say the behavior may
   be intentional and name the fact to confirm.
 - Unchanged code is NOT a review target (but verify interactions with changed code).
 

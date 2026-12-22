@@ -750,7 +750,7 @@ class CompletionMarkerTest(unittest.TestCase):
                     if registered_after_observation else "2026-07-19T00:00:00Z")
         review = evidence.parent / "_internal" / "plan_reviews" / "round_1.md"
         review.parent.mkdir(parents=True, exist_ok=True)
-        review.write_text("plan-check passes the amended plan\n", encoding="utf-8")
+        review.write_text("## Verdict: PASS\n\nplan-check passes the amended plan\n", encoding="utf-8")
         self.write_row("open", "plan-check-r1", "att-consumed-pc", "worker_type=review",
                        node_id="plan-check", ts=launched)
         ROUTE.complete_node(route, nodes["plan-check"], "plan-check", review, self.jobs, "att-consumed-pc")
@@ -809,7 +809,7 @@ class CompletionMarkerTest(unittest.TestCase):
             launched = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             review = evidence.parent / "_internal" / "plan_reviews" / "round_1.md"
             review.parent.mkdir(parents=True, exist_ok=True)
-            review.write_text("plan-check consumes B\n", encoding="utf-8")
+            review.write_text("## Verdict: PASS\n\nplan-check consumes B\n", encoding="utf-8")
             self.write_row("open", "plan-check-r1", "att-auto-consumed-pc",
                            "worker_type=review", node_id="plan-check", ts=launched)
             ROUTE.complete_node(route, nodes["plan-check"], "plan-check", review,
@@ -898,7 +898,7 @@ class CompletionMarkerTest(unittest.TestCase):
                 attempt_id = f"att-source-consumer-{node_id}"
                 evidence = _plan_evidence.parent / "_internal" / "source-revision" / f"{node_id}.md"
                 evidence.parent.mkdir(parents=True, exist_ok=True)
-                evidence.write_text(f"{node_id} consumed the current source\n", encoding="utf-8")
+                evidence.write_text(f"## Verdict: PASS\n\n{node_id} consumed the current source\n", encoding="utf-8")
                 self.write_source_bound_row("open", node_id, attempt_id,
                                            node_id=node_id, ts=launched)
                 result = self.complete(route_path, node_id, evidence,
@@ -2399,7 +2399,7 @@ class CompletionMarkerTest(unittest.TestCase):
         node = by_id["plan-check"]
         self.write_row("open", "plan-check-r1", "att-census-pc-r1", "worker_type=review", node_id="plan-check")
         evidence = self.base / "plan-check.md"
-        evidence.write_text("plan-check passes\n", encoding="utf-8")
+        evidence.write_text("## Verdict: PASS\n\nplan-check passes\n", encoding="utf-8")
         with mock.patch.dict(os.environ, self.base_env(), clear=True):
             marker, _ = ROUTE.complete_node(route, node, "plan-check", evidence, self.jobs, "att-census-pc-r1")
         self.assertEqual(marker.get("round_census"), {
@@ -3475,7 +3475,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "review-pass", "att-original-pass", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-original-pass")
         passed = self.base / "review-pass.md"
-        passed.write_text("independent PASS on original plan\n")
+        passed.write_text("## Verdict: PASS\n\nindependent PASS on original plan\n")
         result = self.complete(path, "plan-check", passed, jobs=self.jobs, attempt_id="att-original-pass")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         plan.write_text("corrected plan\n")
@@ -3585,7 +3585,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "plan-check-r1", "att-stale-r1", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-stale-r1")
         passed = self.base / "plan-check-pass.md"
-        passed.write_text("round 1: PASS\n", encoding="utf-8")
+        passed.write_text("## Verdict: PASS\n\nround 1\n", encoding="utf-8")
         first = self.complete(route_path, "plan-check", passed, jobs=self.jobs, attempt_id="att-stale-r1")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(json.loads((directory / "plan-check.json").read_text())["attempt_id"], "att-stale-r1")
@@ -3606,7 +3606,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "plan-check-r1", "att-old-r1", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-old-r1")
         passed = self.base / "plan-check-pass.md"
-        passed.write_text("round 1: PASS\n", encoding="utf-8")
+        passed.write_text("## Verdict: PASS\n\nround 1\n", encoding="utf-8")
         self.assertEqual(self.complete(route_path, "plan-check", passed, jobs=self.jobs,
                                        attempt_id="att-old-r1").returncode, 0)
         r2 = self.review_blocking_row("att-old-r2", 2)

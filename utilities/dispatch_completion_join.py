@@ -1560,6 +1560,8 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                     if test["id"] in missing and not set(missing) & set(test.get("depends_on") or ()):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, test["id"]))
                 completed = dispatch_stage_advance.completed_nodes(Path(jobs), route["route_id"])
+                if meta.get("note") == review_round_cap.REVIEW_BLOCKING_NOTE and not one_shot_review_route(route):
+                    completed -= {meta.get("route_node")}  # an earlier PASS marker of this node opens nothing now
                 started = dispatch_stage_advance.started_nodes(Path(jobs), route["route_id"], route["route_hash"])
                 for node in dispatch_stage_advance.runnable_successors(route, completed, started):
                     if test is not None and node.get("id") == test["id"]:
