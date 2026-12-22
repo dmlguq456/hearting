@@ -3406,11 +3406,11 @@ for(const width of [32,38]){
  // The work tab has no request row to press: nothing under the tab row opens MESSAGES or shows the requests tab (the tab row's own press stays).
  const rows=text(v),tabs=rows.findIndex(s=>/작업( \d+)? │ 소통 1 │ 기록/.test(s));
  // (12-02: the rule under the tab row presses as the tab row does)
- assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs+1&&(h.action==='popup:MESSAGES'||h.action==='tab:requests')),JSON.stringify(v.hits));
+ assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs+1&&(h.action.startsWith('popup:MESSAGES')||h.action==='tab:requests')),JSON.stringify(v.hits));
 }
-// The requests tab: the box's top line and each request's rows press the MESSAGES popup; the tab names press their tab.
+// The requests tab: the box's top line and each request's rows press the MESSAGES popup (12-22: a request's rows on that request); the tab names press their tab.
 {const v=render(38,30,{tab:'requests'}),rows=text(v),top=rows.findIndex(s=>s.includes('3 REQUESTS'));
- assert(top>0&&v.hits.some(h=>h.row===top&&h.action==='popup:MESSAGES')&&v.hits.some(h=>h.row===top+1&&h.action==='popup:MESSAGES'),JSON.stringify(v.hits));
+ assert(top>0&&v.hits.some(h=>h.row===top&&h.action==='popup:MESSAGES')&&v.hits.some(h=>h.row===top+1&&h.action.startsWith('popup:MESSAGES:request:')),JSON.stringify(v.hits));
  const tabs=rows.findIndex(s=>/작업( \d+)? │ 소통 1 │ 기록/.test(s));
  assert(tabs>0&&['work','requests','records'].every(t=>v.hits.some(h=>h.row===tabs&&h.action==='tab:'+t)),JSON.stringify(v.hits));}
 """)

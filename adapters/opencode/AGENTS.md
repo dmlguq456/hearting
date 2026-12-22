@@ -107,8 +107,8 @@ To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
 that message in the receiving window: write a few lines, keep the detail in a
 file and give its path.
-When the person asks you to discuss with an existing session, use `hearting run
-peer-steward request <name-or-pane> --discussion`, not a review unit.
+For open design/direction questions with context-sharing peers, or if asked:
+`hearting run peer-steward request <name-or-pane> --discussion`; not for checks.
 
 ## Finishing work (Tracked-Workflow Continuation)
 

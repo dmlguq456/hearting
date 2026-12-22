@@ -191,14 +191,17 @@ const bottom=v.rows.map(str).find(r=>r.includes('╰─'));assert(bottom.include
 const at=bottom.indexOf('STATUS'),left=[...bottom.slice(0,at)].reduce((n,c)=>n+cells(c),0)+v.left;
 const hit=v.hits.find(h=>h.action==='popup:STATUS');assert(hit&&hit.left===left&&hit.right===left+5,JSON.stringify([hit,left]));
 assert.deepEqual(v.hits.filter(h=>h.action.startsWith('popup:')).map(h=>h.action),['popup:STATUS','popup:QUESTIONS','popup:ROUTE','popup:MESSAGES']);
-// A request body: its lines wrap as before; its drawn table rows stand two cells in, as Fleet drew them.
+// A request body: its lines wrap as before; its drawn table rows stand as Fleet drew them.
 const model={styles,requests:[{id:'q1',way:'→',who:'[73]',title:'표 요청',body:['| 이름 | 값 |','|---|--:|','| 가 | 12 |','끝 줄'],
  body_parts:[[p('이름',{foreground:253,bold:true}),p('   '),p('값',{foreground:253,bold:true})],[p('┈┈┈┈┈┈┈┈┈',{dim:true})],[p('가'),p('     '),p('12')],'끝 줄']}]};
-const rows=pv.messagesBody({model,columns:60,cellWidth:cells}).map(str);
-assert.deepEqual(rows.slice(1),['  이름   값','  ┈┈┈┈┈┈┈┈┈','  가     12','  끝 줄'],rows.join('\n'));
+// (12-22: behind the opened request's bar)
+const opened=o=>pv.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const tail=rows=>rows.map(str).slice(rows.map(str).lastIndexOf('    │ ')+1);
+const rows=opened({model,columns:60,cellWidth:cells});
+assert.deepEqual(tail(rows),['    │ 이름   값','    │ ┈┈┈┈┈┈┈┈┈','    │ 가     12','    │ 끝 줄'],rows.map(str).join('\n'));
 // An older backend (no `body_parts`): the lines wrap as they did.
-assert.deepEqual(pv.messagesBody({model:{styles,requests:[{...model.requests[0],body_parts:undefined}]},columns:60,cellWidth:cells}).map(str).slice(1),
- ['  | 이름 | 값 |','  |---|--:|','  | 가 | 12 |','  끝 줄']);
+assert.deepEqual(tail(opened({model:{styles,requests:[{...model.requests[0],body_parts:undefined}]},columns:60,cellWidth:cells})),
+ ['    │ | 이름 | 값 |','    │ |---|--:|','    │ | 가 | 12 |','    │ 끝 줄']);
 """)
 
     def test_a_popup_row_carries_no_c1_control_to_the_terminal(self):
