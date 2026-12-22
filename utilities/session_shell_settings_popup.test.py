@@ -799,7 +799,7 @@ console.log(JSON.stringify({open:!!context.settings,index:context.settings.index
         self.open()
         shown = self.js("flip('claude');const ok=await save();return [ok,lines().join('\\n')];")
         self.assertFalse(shown[0])
-        self.assertIn("claude 마지막으로 남은 연결이라 끊을 수 없습니다.", shown[1])
+        self.assertIn("* claude는 마지막으로 남은 연결이라 끊을 수 없습니다.", shown[1])
         self.assertIn("저장 실패 1", shown[1])
         self.assertEqual(self.path.read_bytes(), before)
         self.assertTrue(self.js("flip('codex');return save();"))      # the refused choice is still held, and now it can go
@@ -833,7 +833,7 @@ console.log(JSON.stringify({open:!!context.settings,index:context.settings.index
         self.open()
         self.assertIn("✕ 없음", self.js("into('codex');return line('설치 ');"))
         self.assertRegex(self.js("return line('로그인 ');"), r"로그인 +— ")
-        self.assertIn("명령이 없습니다. 설치하고 로그인한(codex login)", self.js("flip('codex');await save();return lines().join('\\n');"))
+        self.assertIn("* codex는 명령이 없습니다. 설치하고 로그인한(codex login)", self.js("flip('codex');await save();return lines().join('\\n');"))
         self.js("key(right);")
         placed = []
         for code in (1, 0):
@@ -841,7 +841,7 @@ console.log(JSON.stringify({open:!!context.settings,index:context.settings.index
                                    {"exit": code, "lines": ["what went wrong"]}):
                 saved = self.js("if(!ui.edits(s).length)flip('opencode');return [await save(),lines().join('\\n')];")
             self.assertEqual(saved[0], not code)
-            self.assertEqual("하팅 쪽 파일을 놓지 못했습니다." in saved[1], bool(code))
+            self.assertEqual("* opencode는 연결하지 않았습니다. 하팅 쪽 파일을 놓지 못했습니다." in saved[1], bool(code))
         self.assertEqual((len(placed), self.enabled()), (2, ["claude", "opencode"]))
 
     def test_a_sign_in_that_could_not_be_checked_is_not_called_missing(self):

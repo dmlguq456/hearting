@@ -3250,6 +3250,10 @@
    "en": "←→ connects it once its sign-in is confirmed. Only connected harnesses get work.",
    "ko": "로그인이 확인되면 ←→로 연결합니다. 연결한 하네스만 배정 후보가 됩니다."
   },
+  "fleet.session_panel.gear_connect_refused": {
+   "en": "{name} {line}",
+   "ko": "{name}는 {line}"
+  },
   "fleet.session_panel.gear_connection": {
    "en": "Connection",
    "ko": "연결"

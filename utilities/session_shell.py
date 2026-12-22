@@ -396,7 +396,10 @@ def panel_harness_settings(updates=None):
         except Exception as exc:  # noqa: BLE001 -- one harness that failed never hides what the others came to
             result = {"exit": 1, "lines": [name, harness_connect.translator()("connect.failed", reason=str(exc))]}
         if result["exit"]:
-            said[name] = " ".join(" ".join(result["lines"]).split())
+            line = " ".join(" ".join(result["lines"]).split())
+            # The command sets the name in a column of its own; the window reads as one sentence.
+            said[name] = (harness_connect.translator()("fleet.session_panel.gear_connect_refused", name=name, line=line[len(name) + 1:])
+                          if line.startswith(name + " ") else line)
         else:
             saved.append(name)
     answer = {"ok": not said, "saved": saved, "said": said}
