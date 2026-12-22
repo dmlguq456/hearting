@@ -498,11 +498,11 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
 
 
 def _holder_environment(record: dict) -> dict:
-    from dispatch_seat_handover import holder_environment, latest_rows, route_job
     try:
+        from dispatch_seat_handover import holder_environment, latest_rows, route_job
         rows = latest_rows(Path(record["jobs"]))
         return holder_environment(route_job(rows, record.get("route_id")), Path(record["jobs"]))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+    except Exception:  # noqa: BLE001 -- a hand-off that cannot be read leaves the resume as it was armed
         return dict(os.environ)
 
 
