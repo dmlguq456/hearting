@@ -2052,9 +2052,21 @@ def registered_delivery_settled(message, *, roots=None, read_context=None):
     declared = message.get("dispatch_notices")
     if declared is not None and (not isinstance(declared, list) or len(bindings) != len(declared)):
         return False
-    return bool(bindings) and all(record["state"] in {"acked", "rejected", "expired"}
-                                  for _store, _duty, _row, record, _root, _storage, _delivery_id
-                                  in bindings)
+    return bool(bindings) and all(
+        record["state"] in {"acked", "rejected", "expired"} or _question_over(row, record, duty)
+        for _store, duty, row, record, _root, _storage, _delivery_id in bindings)
+
+
+def _question_over(row, record, duty):
+    """Whether this is a human gate of a route that has closed: a message not yet taken with it is not sent any more.
+    (An answer settles the record itself.) A route that cannot be read keeps it."""
+    from dispatch_notice_state import route_obligation_closed
+    from dispatch_session_sweep import is_human_gate_record
+    try:
+        return is_human_gate_record(record) and route_obligation_closed(
+            row.metadata, Path(duty["intent"]["identity"]["jobs"]))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
 
 
 def received_registered_ack(jobs, record, recipient_sid) -> bool:
