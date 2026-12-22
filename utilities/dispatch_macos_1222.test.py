@@ -7,12 +7,13 @@ environment of Apple's own programs. The three things this has to show:
 
 1. the launch identity is complete, so the worker is released (``UnitRouteTest``);
 2. when the work ends the cleanup watch ends and nothing of it is left (``UnitRouteTest``,
-   ``ReapWatchTest``, ``ForegroundParentTest``);
+   ``AdapterStartTest``, ``ReapWatchTest``, ``ForegroundParentTest``, ``VerificationLeaseTest``);
 3. no live work is called dead only because there is no ``/proc`` (``LivenessTest``).
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import signal
@@ -141,7 +142,9 @@ class ProcessRowTest(unittest.TestCase):
 
     def test_unique_ids_and_the_coalition_are_read_at_their_offsets(self):
         unique = bytes(16) + struct.pack("=QQ", 9001, 1) + bytes(24)
-        with self.reads(f17={10: unique}, f20={10: struct.pack("=5Q", 77, 78, 0, 0, 0)}):
+        task = struct.pack("=QQ", 1 << 40, 4096) + bytes(80)
+        with self.reads(f17={10: unique}, f20={10: struct.pack("=5Q", 77, 78, 0, 0, 0)}, f4={10: task}):
+            self.assertEqual((process_row.resident_bytes(10), process_row.resident_bytes(11)), (4096, None))
             self.assertEqual(process_row.started_by(10), (9001, 1))
             self.assertEqual(process_row.coalition(10), 77)
             self.assertIsNone(process_row.started_by(11))
@@ -417,6 +420,132 @@ print(json.dumps([code, result.exit_code, result.failure, result.group_empty]))
         parent.kill()
         parent.wait(10)
         self.assertEqual(wait_for(lambda: not self.own(), 20) and self.own(), {}, self.own())
+
+
+class AdapterStartTest(MacTest):
+    """(1) and (2) for each harness: its own wrapper starts a worker, which runs, ends and leaves nothing."""
+
+    WRAPPER = '''
+import importlib.util, json, sys
+from unittest import mock
+root, adapter, argv = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+sys.path[:0] = [root + "/utilities"]
+spec = importlib.util.spec_from_file_location("wrapper", f"{root}/adapters/{adapter}/bin/dispatch-headless.py")
+wrapper = importlib.util.module_from_spec(spec); spec.loader.exec_module(wrapper)
+for name, value in (("check_runtime_projection", 0), ("ensure_runtime_home_projection", None)):
+    if hasattr(wrapper, name): mock.patch.object(wrapper, name, return_value=value).start()
+if adapter == "opencode":
+    import opencode_context_window
+    from fixtures.opencode_native_context import launch_context
+    mock.patch.object(opencode_context_window, "prepare_launch_context", side_effect=launch_context).start()
+raise SystemExit(wrapper.main(argv))
+'''
+    FAKE = '''#!/usr/bin/env python3
+import json, os, subprocess, sys
+if "--version" in sys.argv: print("1.19.0"); sys.exit(0)
+if "app-server" in sys.argv: sys.exit(69)
+if os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", "att-parent") == "att-parent": sys.exit(0)  # asked for a title, not work
+subprocess.Popen([sys.executable, "-c", "import subprocess; subprocess.run(['/bin/sleep', '300'])"], start_new_session=True,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(os.environ["FAKE_RAN"], "a").write(os.environ["AGENT_DISPATCH_ATTEMPT_ID"] + "\\n")
+text = "artifact: -\\nverdict: PASS\\nblocker: none"
+for event in ({"type": "item.completed", "item": {"type": "agent_message", "text": text}}, {"type": "turn.completed"},
+              {"type": "text", "part": {"type": "text", "text": text}},
+              {"type": "result", "subtype": "success", "is_error": False, "result": text}): print(json.dumps(event), flush=True)
+'''
+
+    @classmethod
+    def command(cls, root, adapter, parent, parent_start):
+        """``(command, options, registry, attempt)`` of one wrapper start in the empty folder ``root``."""
+        repo, binaries, jobs, attempt = root / "repo", root / "bin", root / "jobs.log", unique_attempt_id(f"att-{adapter}")
+        for folder in (repo, binaries, root / ".agent_reports"):
+            folder.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (binaries / adapter).write_text(cls.FAKE)
+        (binaries / adapter).chmod(0o755)
+        jobs.write_text(f"2026-12-22T00:00:00Z\topen\t{repo}\t{repo}\towner\t"
+                        + ROW.replace("depth=2", "depth=1").replace("type=stage", "type=owner")
+                        + f",harness={adapter},runtime_sandbox=fixture,attempt_id=att-parent,pid={parent},pid_start={parent_start}\n")
+        argv = ["dispatch-headless.py", "--start", "--worktree", str(repo), "--slug", "mac", "--capability", "autopilot-code",
+                "--capability-mode", "dev", "--worker-mode", "dev/backend", "--intensity", "standard",
+                "--dispatch-depth", "2", "--parent", "owner", "--worker-role", "code-plan", "--owner", "autopilot-code",
+                "--jobs", str(jobs), "--log-dir", str(root / "logs"), "--attempt-id", attempt, "--parent-harness", adapter,
+                "--parent-transport", "headless", "--parent-sandbox", "fixture", "--launch-authority", "conductor",
+                "--nested-eligibility", "supported", "--eligibility-source", "fixture", "--fallback-ordinal", "1",
+                "--model", "fixture-model", {"claude": "--effort", "codex": "--reasoning", "opencode": "--variant"}[adapter], "low",
+                "--prompt-text", "fixture"]
+        env = {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "HOME": str(root), "AGENT_HOME": str(ROOT),
+               "AGENT_ARTIFACT_ROOT": str(root / ".agent_reports"), "AGENT_DISPATCH_JOBS": str(jobs), "FAKE_RAN": str(root / "ran"),
+               "AGENT_DISPATCH_ATTEMPT_ID": "att-parent", "XDG_STATE_HOME": str(root / "state"),
+               "XDG_CONFIG_HOME": str(root / "config")}
+        return ([sys.executable, "-c", cls.WRAPPER, str(ROOT), adapter, json.dumps(argv)],
+                {"cwd": repo, "env": env, "capture_output": True, "text": True, "timeout": 120}, jobs, attempt)
+
+    @staticmethod
+    def row(jobs, attempt):
+        line = next((line for line in jobs.read_text().splitlines() if f"attempt_id={attempt}," in line + ","), "")
+        return dict(part.split("=", 1) for part in line.split("\t")[-1].split(",") if "=" in part)
+
+    def test_each_harness_starts_a_worker_that_ends_and_leaves_nothing(self):
+        parent = self.start(sys.executable, "-c", "import time; time.sleep(300)")
+        parent_start = self.identity(parent.pid)["pid_start"]
+
+        def run(adapter):
+            command, options, jobs, attempt = self.command(self.root / adapter, adapter, parent.pid, parent_start)
+            options["env"] = {**self.env, **options["env"]}
+            done = subprocess.run(command, **options)
+            wait_for(lambda: done.returncode or "launch_outcome" in self.row(jobs, attempt), 90, 0.2)
+            return done, self.row(jobs, attempt), attempt
+
+        with ThreadPoolExecutor(3) as pool:  # each waits the watch's 30 seconds for what the worker left
+            results = dict(zip(("claude", "codex", "opencode"), pool.map(run, ("claude", "codex", "opencode"))))
+        for adapter, (done, meta, attempt) in results.items():
+            with self.subTest(adapter=adapter):
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual((self.root / adapter / "ran").read_text().split(), [attempt], done.stdout)
+                self.assertEqual((meta["harness"], meta["launch_lifecycle"], meta["pid_ns"], meta["pid_start"].isdigit(),
+                                  meta.get("launch_outcome")),
+                                 (adapter, "detached", "pid:[0]", True, "governed-process-group-drained"))
+        parent.kill()
+        parent.wait(10)
+
+        def others():
+            return {pid: line for pid, line in self.own().items() if "dispatch_summary.py supervise" not in line}
+
+        wait_for(lambda: not others(), 30, 0.2)
+        self.assertEqual(others(), {})
+
+
+class VerificationLeaseTest(MacTest):
+    """(2) A check a worker runs under the lease keeps its own result, and what it detached ends with it."""
+
+    LEASE = (sys.executable, str(ROOT / "utilities/verification-background-lease.py"), "--timeout", "60")
+
+    def test_the_command_keeps_its_result_and_a_detached_process_ends_with_it(self):
+        left = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', \"import subprocess; "
+                "subprocess.run(['/bin/sleep', '300'])\"], start_new_session=True); print('ran'); sys.exit(3)")
+        for option in ((), ("--require-subreaper",)):
+            with self.subTest(option=option):
+                done = subprocess.run([*self.LEASE, *option, "--", sys.executable, "-c", left], env=self.env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout), (3, "ran\n"), done.stderr)
+                self.assertIn("verification-scope-ended", done.stderr)
+                self.assertEqual(self.own(), {})
+
+    def test_an_opencode_start_reads_its_version_and_a_stalled_inspection_is_ended(self):
+        binary = self.root / "opencode"
+        binary.write_text("#!/usr/bin/env python3\nprint('1.19.0')\n")
+        binary.chmod(0o755)
+        self.start(sys.executable, "-c", "import subprocess; subprocess.run(['/bin/sleep', '300'])",
+                   env={"HEARTING_INSPECTION_MARKER": "fixture-marker"}, start_new_session=True)
+        self.assertTrue(wait_for(lambda: len(self.own()) == 2, 20))
+        self.assertEqual(self.ask(
+            "import json, signal, sys, time, opencode_runtime as R, opencode_context_window as W\n"
+            "version = R.probe_launch_version(binary=sys.argv[1], cwd=sys.argv[2], state_root=sys.argv[2], timeout=20)\n"
+            "found = len(W._marker_processes('fixture-marker')), len(W._marker_processes('another'))\n"
+            "W._signal_marker_processes('fixture-marker', signal.SIGKILL)\n"
+            "print(json.dumps([version, found]))", binary, self.root), [[1, 19, 0], [2, 0]])
+        self.assertEqual(wait_for(lambda: not self.own(), 10) and self.own(), {})
 
 
 class UnitRouteTest(MacTest):

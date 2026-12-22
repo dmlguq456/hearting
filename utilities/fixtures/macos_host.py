@@ -143,6 +143,9 @@ def _libproc(table):
             return _fill(buffer, bytes(16) + struct.pack("=QQ", *table.unique(pid, fields)) + bytes(24))
         if flavor == 20:
             return _fill(buffer, struct.pack("=5Q", table.coalition(pid), 0, 0, 0, 0))
+        if flavor == 4:
+            resident = int(table.read(pid, "statm").split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            return _fill(buffer, struct.pack("=QQ", 0, resident) + bytes(80))
         if flavor == 9:
             path = os.fsencode(table.readlink(f"/proc/{pid}/cwd"))
             return _fill(buffer, (bytes(152) + path).ljust(2352, b"\0"))

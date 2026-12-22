@@ -459,6 +459,8 @@ def _darwin_open_files(pid):
 # application its own coalition, and every descendant stays in it.
 _UNIQUEINFO, _UNIQUEINFO_SIZE = 17, 56
 _COALITIONINFO, _COALITIONINFO_SIZE = 20, 40
+# PROC_PIDTASKINFO: 96 bytes, the resident size at 8.
+_TASKINFO, _TASKINFO_SIZE = 4, 96
 _LAUNCHD = 1
 _ANCESTOR_LIMIT = 64
 # macOS has one process table and no PID namespaces. The Linux link's own form, so a recorded
@@ -505,6 +507,12 @@ def coalition(pid: int) -> int | None:
     raw = _darwin_info(pid, _COALITIONINFO, _COALITIONINFO_SIZE)
     number = 0 if raw is None else struct.unpack_from("=Q", raw, 0)[0]
     return number or None
+
+
+def resident_bytes(pid: int) -> int | None:
+    """macOS: the process's resident memory; None when unread."""
+    raw = _darwin_info(pid, _TASKINFO, _TASKINFO_SIZE)
+    return None if raw is None else struct.unpack_from("=Q", raw, 8)[0]
 
 
 def lineage_environ(pid: int) -> list[bytes]:
