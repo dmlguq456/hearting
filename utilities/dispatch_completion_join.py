@@ -110,6 +110,7 @@ from dispatch_contract import (  # noqa: E402
     observed_attempt_liveness,
     parse_registry_metadata,
     process_identity_disposition,
+    process_start_ticks,
     launched_attempt_identity,
     reap_watcher_state,
     reconcile_attempt_terminal,
@@ -2841,10 +2842,9 @@ def _append_supervisor_transition(
     """Append the exact outer process and phase edge for later diagnosis."""
 
     try:
-        stat_fields = (Path("/proc") / str(os.getpid()) / "stat").read_text(
-            encoding="utf-8"
-        )
-        process_start = stat_fields[stat_fields.rfind(")") + 2 :].split()[19]
+        process_start = process_start_ticks(os.getpid())
+        if not process_start:
+            raise OSError("own start unread")
         event = {
             "schema_version": 1,
             "parent_attempt_id": parent_attempt_id,

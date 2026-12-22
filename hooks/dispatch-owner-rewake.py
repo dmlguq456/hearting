@@ -25,6 +25,7 @@ from dispatch_contract import (  # noqa: E402
     DispatchContractError,
     _runtime_ancestry_proc_stat as _proc_stat,
     process_namespace_identity,
+    process_observation,
     resolve_agent_home as _resolve_agent_home,
     runtime_ancestry_binding,
 )
@@ -792,7 +793,7 @@ def _holder_alive(holder: object) -> bool:
         # another one the same number names someone else and its absence
         # proves nothing (top review M3) -- unobservable counts as alive.
         return True
-    if not Path(f"/proc/{pid}").exists():
+    if process_observation(pid)[0] == "missing":
         return False
     observed = _process_identity(pid)
     if observed is None:
