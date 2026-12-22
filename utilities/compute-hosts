@@ -24,7 +24,7 @@ if [ ! -f "$AGENT_HOME/core/CORE.md" ] || [ ! -f "$AGENT_HOME/utilities/compute-
   exit 1
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
+if ! command -v "${HEARTING_PYTHON:-python3}" >/dev/null 2>&1; then
   printf '%s\n' "compute-hosts: python3 is required" >&2
   exit 127
 fi
@@ -42,4 +42,4 @@ if [ -z "${PYTHONPYCACHEPREFIX:-}" ] && [ -z "${PYTHONDONTWRITEBYTECODE:-}" ]; t
   unset _state_root
 fi
 
-exec python3 "$AGENT_HOME/utilities/compute-hosts.py" "$@"
+exec "${HEARTING_PYTHON:-python3}" "$AGENT_HOME/utilities/compute-hosts.py" "$@"
