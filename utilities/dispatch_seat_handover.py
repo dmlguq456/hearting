@@ -92,8 +92,8 @@ class LineageGraph:
     seat_edges: tuple
     seat_unresolved: frozenset
     binding_conflicts: frozenset = frozenset()
-    # Seats whose handover snapshot cannot be read, and the sessions left unresolved by one.
-    unread_seats: frozenset = frozenset()
+    # Seats whose handover snapshot cannot be read (and when it was written), and the sessions one leaves unresolved.
+    unread_seats: object = MappingProxyType({})
     unread: object = MappingProxyType({})
 
 
@@ -506,7 +506,7 @@ def _pass_lineage_graph(read_context=None, *, reuse_compact=False) -> LineageGra
         raise
 
 
-def _build_lineage_graph_uncached(signature, contents, compact_rows=None, unread=frozenset()) -> LineageGraph:
+def _build_lineage_graph_uncached(signature, contents, compact_rows=None, unread=MappingProxyType({})) -> LineageGraph:
     st = _st()
     edges, keys_by_vertex, rows_by_key, latest_bindings = set(), {}, {}, {}
     for filename, *_generation in signature[1]:
@@ -561,26 +561,42 @@ def _build_lineage_graph_uncached(signature, contents, compact_rows=None, unread
     return _hold_unread_seats(graph, unread) if unread else graph
 
 
+# Rows a session's own hooks write while it sits at a seat (a card or a release can be written for it later).
+_PRESENT_EVENTS = frozenset({"start", "prompt", "real-prompt", "compact"})
+
+
 def _hold_unread_seats(graph, unread) -> LineageGraph:
     """Leave unresolved whoever an unreadable snapshot may have handed on, and nobody else.
 
-    A hand-over happens when the next session of the same harness starts at the seat, and that
-    start is in the seat's ledger. So the ledger still answers for a session it shows handed on, and
-    for one nobody followed there. Unknown is a session that was followed without a recorded
-    hand-over: the row may be missing because the snapshot could not be read. The sessions whose
-    work had reached it are unknown with it."""
+    ``unread``: seat -> when its snapshot was last written. A session books its hand-over there; the
+    hand-over happens when the next session of its harness starts at the seat, and the seat's ledger
+    records both that start and the hand-over. So the ledger still answers for a session it shows
+    handed on, for one nobody followed there, for one that came after the file was written (it booked
+    nothing), and for one that was still there after the other had come and booked later than that.
+    Any other session that was followed is unknown: its hand-over may be missing because the snapshot
+    could not be read. So are the sessions whose work had reached it."""
+    st, held = _st(), {}
     handed = {origin for origin, _target in graph.seat_edges}
-    held = {}
-    for key in sorted(unread):
-        first = {}
-        for index, row in enumerate(graph.ledger_rows.get(key, ())):
-            vertex = (row.get("harness"), row.get("sid"))
+    for key, written in sorted(unread.items()):
+        if key not in graph.ledger_rows:
+            continue                      # no session is known to have been there
+        with st.seat_ledger_readonly_scope():
+            rows = st._read_ledger_lines(st.Seat("pane", key))    # every row: a compact graph has no activity
+        if not getattr(rows, "usable", True):
+            raise OSError("lineage-ledger-unavailable")
+        came, present = {}, {}
+        for index, row in enumerate(rows):
+            vertex, ts = (row.get("harness"), row.get("sid")), float(row.get("ts") or 0)
             if all(isinstance(part, str) and part for part in vertex):
-                first.setdefault(vertex, (float(row.get("first_seen") or row.get("ts") or 0), index))
-        order = sorted(first, key=first.get)
-        held.update((vertex, f"handover/{key}.json") for position, vertex in enumerate(order)
-                    if vertex not in handed and ("", vertex[1]) not in handed
-                    and any(later[0] == vertex[0] for later in order[position + 1:]))
+                came[vertex] = min(came.get(vertex, (math.inf, 0)), (float(row.get("first_seen") or ts), index))
+                if row.get("event") in _PRESENT_EVENTS:
+                    present[vertex] = max(present.get(vertex, 0), ts)
+        for vertex, start in came.items():
+            if (start[0] <= written and vertex not in handed and ("", vertex[1]) not in handed
+                    and any(other[0] == vertex[0] and later > start
+                            and (present.get(vertex, 0) <= later[0] or written <= later[0])
+                            for other, later in came.items())):
+                held[vertex] = f"handover/{key}.json"
 
     def with_ancestors(pairs):
         reached, pending = dict(held), list(held)
@@ -598,7 +614,7 @@ def _hold_unread_seats(graph, unread) -> LineageGraph:
     seats = with_ancestors(graph.seat_edges)
     return replace(graph, unresolved=graph.unresolved | set(conversation),
                    seat_unresolved=graph.seat_unresolved | set(seats),
-                   unread_seats=frozenset(unread), unread=MappingProxyType({**seats, **conversation}))
+                   unread_seats=MappingProxyType(dict(unread)), unread=MappingProxyType({**seats, **conversation}))
 
 
 def _unresolved(graph, vertex, otherwise="handover-lineage-unresolved") -> ValueError:
@@ -963,16 +979,16 @@ def _snapshot_seat_keys() -> set:
         return set()
 
 
-def _unread_snapshots(observed) -> frozenset:
-    """The seats, among these `_snapshot_signature` entries, whose snapshot is there but cannot be read:
-    empty, cut short, refused, damaged or not a plain file."""
-    unread = set()
+def _unread_snapshots(observed) -> dict:
+    """The seats, among these `_snapshot_signature` entries, whose snapshot is there but cannot be read -- empty,
+    cut short, refused, damaged or not a plain file -- and when each was last written."""
+    unread = {}
     for name, *generation in observed:
-        key = Path(name).stem
-        if not stat.S_ISREG(generation[-1]) or (
+        key, (*_inode, written, _size, mode) = Path(name).stem, generation
+        if not stat.S_ISREG(mode) or (
                 not _snapshot_data_usable(read_snapshot(key)) and os.path.lexists(_snapshot_path(key))):
-            unread.add(key)
-    return frozenset(unread)
+            unread[key] = written / 1e9
+    return unread
 
 
 def handover_rows(seat, *, read_context=None) -> list[dict]:

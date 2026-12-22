@@ -105,12 +105,26 @@ class UnreadHandoverFileTest(unittest.TestCase):
             "a fold wrote the later session first": ([self.row("B", 2, event="summary"), self.row("A", 1)],
                                                     {"A": "", "B": "B"}),
         }
-        for name, (rows, expected) in cases.items():
+        # (4th: when the file was last written; the rest are written now, long after these rows.)
+        prompted = self.row("A", 9, event="prompt")
+        cases.update({
+            "a visitor came and went before A booked": ([self.row("A", 1), self.row("B", 2), prompted], {"A": "A", "B": "B"}, 5),
+            "A came back after what it had booked": ([self.row("A", 1), self.row("B", 5), prompted], {"A": "", "B": "B"}, 3),
+            "A came after the file was written": ([self.row("A", 4), self.row("B", 5)], {"A": "A", "B": "B"}, 3),
+            "only a card was written for A later": ([self.row("A", 1), self.row("B", 2), dict(prompted, event="card")],
+                                                    {"A": "", "B": "B"}, 5),
+            "a seat without a ledger": ([], {"A": "A"}),
+        })
+        for name, (rows, expected, *written) in cases.items():
             with self.subTest(case=name):
                 self.write("seat", *rows)
+                if not rows:
+                    tidy._ledger_path(tidy.Seat("pane", "seat")).unlink()
                 self.book("seat", "A")
                 healthy = self.answers(*expected)
-                self.book("seat", "A", b"")
+                path = self.book("seat", "A", b"")
+                if written:
+                    os.utime(path, (written[0], written[0]))
                 self.assertEqual(self.answers(*expected), expected)
                 self.assertEqual({sid: healthy[sid] for sid, holder in expected.items() if holder},
                                  {sid: holder for sid, holder in expected.items() if holder}, "what is known is unchanged")
