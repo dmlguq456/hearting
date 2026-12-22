@@ -72,16 +72,17 @@ const fs=require('node:fs'),cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONF
 if(process.argv.some(a=>a.endsWith('/session-shell/host.cjs'))){
  process.env.HEARTING_SHELL_PYTHON=cfg.backend;
  const cp=require('node:child_process'),path=require('node:path');
- let caretText=null,unpainted=false;
+ let caretText=null,unpainted=false,painted='';
  const blockPath=path.join(path.dirname(process.argv.find(a=>a.endsWith('/session-shell/host.cjs'))),'block-input.cjs');
  const create=require(blockPath);
  require.cache[blockPath].exports=(...args)=>{const b=create(...args),detail=b.detail;
   b.detail=options=>{const rows=detail(options),was=caretText;caretText=null;if(b.typing)for(const row of rows){const at=row.findIndex(p=>p.caret);if(at>=0)caretText=row.slice(0,at+1).map(p=>p.text).join('');}if(caretText!==was)unpainted=true;return rows;};return b;};
  const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
  let observations=0;
- // The popup is laid out some ms before its frame is written: until then the screen is the frame before, so
- // that frame's own observation is the one to make. While this runs the host writes nothing, so a caret that
- // is elsewhere is looked at again until tmux has read the whole frame; one that stays there is recorded.
+ // The popup is laid out some ms before its frame is written, and a resized pane is painted some ms after it
+ // changes: until then the screen is the frame before, and the coming frame has its own observation. While this
+ // runs the host writes nothing, so a caret that is elsewhere is looked at again until tmux has read the whole
+ // frame; one that stays there is recorded.
  function observe(){
   if(unpainted)return;
   let found;const until=Date.now()+1000;
@@ -90,15 +91,15 @@ if(process.argv.some(a=>a.endsWith('/session-shell/host.cjs'))){
  }
  function look(){
   try{
-   const snap=cp.execFileSync('tmux',['-S',cfg.socket,'capture-pane','-p','-t','qi:0.0',';','display-message','-p','-t','qi:0.0','CURSOR=#{cursor_x},#{cursor_y}'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trimEnd().split('\n');
-   const actual=snap.pop().slice(7).split(',').map(Number),candidates=[];
-   if(caretText===null)return;
+   const snap=cp.execFileSync('tmux',['-S',cfg.socket,'capture-pane','-p','-t','qi:0.0',';','display-message','-p','-t','qi:0.0','CURSOR=#{cursor_x},#{cursor_y},#{pane_width}x#{pane_height}'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trimEnd().split('\n');
+   const [x,y,size]=snap.pop().slice(7).split(','),actual=[+x,+y],candidates=[];
+   if(caretText===null||size!==painted)return;
    snap.forEach((line,y)=>{const at=line.indexOf('│ '+caretText);if(at>=0)candidates.push({actual,expected:[cells(line.slice(0,at+2)+caretText),y]});});
    return candidates.at(-1);
   }catch{}
  }
  const write=process.stdout.write.bind(process.stdout);let total=0;
- process.stdout.write=function(data,...args){const bytes=Buffer.from(data);total+=bytes.length;if(total>2097152)throw Error('output cap');fs.appendFileSync(cfg.output,bytes);const result=write(data,...args);if(bytes.includes(Buffer.from('\x1b[?2026l'))){if(!bytes.includes(Buffer.from('\x1b[?2026h\x1b7')))unpainted=false;setTimeout(observe,10);}return result;};
+ process.stdout.write=function(data,...args){const bytes=Buffer.from(data);total+=bytes.length;if(total>2097152)throw Error('output cap');fs.appendFileSync(cfg.output,bytes);const result=write(data,...args);if(bytes.includes(Buffer.from('\x1b[?2026l'))){if(!bytes.includes(Buffer.from('\x1b[?2026h\x1b7'))){unpainted=false;painted=process.stdout.columns+'x'+process.stdout.rows;}setTimeout(observe,10);}return result;};
 }
 '''
 
