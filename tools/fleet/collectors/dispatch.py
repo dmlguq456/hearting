@@ -1304,6 +1304,9 @@ def _dispatch_mode_axes(meta, worker_type=None, unit=None):
 
 
 def _pid_namespace_identity(pid="self"):
+    if sys.platform == "darwin":  # one process table: what dispatch records on every row there
+        from process_row import MACOS_PID_NAMESPACE
+        return MACOS_PID_NAMESPACE
     observed = _COLLECTION_INPUTS.get() if pid == "self" else None
     key = ("pid-namespace",)
     if observed is not None and key in observed:

@@ -240,6 +240,18 @@ print(json.dumps([governor._process_invokes_exact_python_script(pid, script),
 ''', ROOT / "utilities/model-worker-governor.py", issuer.pid, script),
                          [True, False, sorted((issuer.pid, child)), True])
 
+    def test_fleet_takes_the_recorded_process_as_its_own_host_s(self):
+        worker = self.start(sys.executable, "-c", "import time; time.sleep(120)", start_new_session=True)
+        meta = self.identity(worker.pid)
+        self.assertEqual(self.ask('''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from tools.fleet.collectors import dispatch
+meta = json.loads(sys.argv[2])
+print(json.dumps([dispatch._authoritative_registry_pid(meta),
+                  dispatch._authoritative_registry_pid({**meta, "pid_observer_ns": "pid:[4026531836]"})]))
+''', ROOT, json.dumps(meta)), [[worker.pid, meta["pid_start"], "local"], [None, None, None]])
+
     def test_the_three_adapters_read_the_same_start_and_choose_a_detached_worker(self):
         for adapter in ("claude", "codex", "opencode"):
             with self.subTest(adapter=adapter):
