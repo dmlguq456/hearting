@@ -453,6 +453,16 @@ hearting run peer-steward retire <이름|창>
 - **`verify` 종료 코드**: `0` 전부 통과 · `1` 실행 실패 · `2` 검사 실패 ·
   `3` 차단됨(실행 중인 런타임이나, 덮으면 안 되는 실제 파일이 있음) ·
   `4` 어긋남 감지 · `64` 사용법 오류(`docs/INSTALL_LAYOUT.md`).
+- **서버를 재부팅하면 누가 `herdr`를 칠 때까지 모든 작업이 멈춤**:
+  `hearting session autostart enable`을 한 번 실행한다. 다음 부팅부터 systemd
+  사용자 서비스 하나(`~/.config/systemd/user/hearting-herdr.service`)가
+  `herdr server`를 켜고, Herdr가 저장해 둔 창과 대화를 다시 열면 돌던 작업이
+  이어진다. 아무도 보지 않을 때도 사용량이 들기 때문에 기본은 꺼짐이다. 지금
+  떠 있는 Herdr는 켤 때도 끌 때도 건드리지 않는다. `status`로 보고 `disable`로
+  되돌린다. 로그인 전에 켜지려면 `loginctl enable-linger`가 필요하며, 빠져
+  있으면 명령이 알려 준다. `PATH`는 켤 때의 값을 적어 두므로 에이전트 CLI의
+  설치 위치가 바뀌면 `enable`을 다시 실행한다. macOS나 컨테이너처럼 systemd
+  사용자 관리자가 없는 곳에서는 까닭만 한 줄로 말하고 아무것도 하지 않는다.
 - **서버가 멈춰서 Herdr 작업 공간을 다른 호스트에서 되살리고 싶음**:
   `hearting session recovery list`로 동기화된 복구 기록을 보고,
   `hearting session recovery restore --record <출처> --into <새 짧은 경로>`를

@@ -5,7 +5,9 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -1222,6 +1224,159 @@ class HistoryKeyTests(unittest.TestCase):
         result = herdr.restore_history_key(env=self.env, runner=runner)
         self.assertEqual(result["status"], "rolled-back-restore-check-failed")
         self.assertEqual(self.path.read_bytes(), managed)
+
+
+FAKE_SYSTEMCTL = """#!/bin/sh
+# A user manager reduced to what `session autostart` asks of it.
+state={state}
+wants="$XDG_CONFIG_HOME/systemd/user/default.target.wants"
+echo "$*" >> "$state/calls"
+[ -e "$state/fail-$2" ] && {{ echo "refused $2" >&2; exit 1; }}
+case "$2" in
+  enable) mkdir -p "$wants" && ln -sf "../$3" "$wants/$3" ;;
+  disable) rm -f "$wants/$3" ;;
+  is-enabled) [ -L "$wants/$3" ] ;;
+  is-active) [ -e "$state/active" ] ;;
+esac
+"""
+
+
+class AutostartTests(unittest.TestCase):
+    """`hearting session autostart`, end to end in a private HOME with a stand-in systemctl."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.bin, self.state = self.root / "bin", self.root / "state"
+        self.bin.mkdir()
+        self.state.mkdir()
+        self.command("systemctl", FAKE_SYSTEMCTL.format(state=self.state))
+        self.command("loginctl", f"#!/bin/sh\ncat {self.state}/linger\n")
+        self.command("herdr", f"#!/bin/sh\ntouch {self.state}/herdr-ran\n")
+        (self.state / "linger").write_text("yes\n")
+        config = self.root / "config"
+        self.unit = config / "systemd/user" / herdr.AUTOSTART_UNIT
+        self.wants = self.unit.parent / "default.target.wants" / self.unit.name
+        environment = mock.patch.dict(os.environ, {
+            "HOME": str(self.root), "XDG_CONFIG_HOME": str(config),
+            "PATH": f"{self.bin}:/usr/bin:/bin", "HARNESS_TEST_PLATFORM": "linux"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("HARNESS_SCHEDULER_NO_ACTIVATE", "HERDR_CONFIG_PATH"):
+            os.environ.pop(name, None)
+
+    def command(self, name, text):
+        path = self.bin / name
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def run_cli(self, *arguments):
+        import installer
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = installer.main(["session", "autostart", *arguments])
+        self.assertFalse((self.state / "herdr-ran").exists(), "the command itself must not run Herdr")
+        return code, output.getvalue().splitlines()
+
+    def calls(self, verb):
+        log = self.state / "calls"
+        return [row for row in log.read_text().splitlines() if row.split()[1] == verb] if log.exists() else []
+
+    def test_enable_writes_one_unit_and_enables_it_once(self):
+        self.assertEqual(self.run_cli("enable"),
+                         (0, ["session autostart: enabled (Herdr starts at the next boot)"]))
+        first = self.unit.stat()
+        self.assertEqual(self.run_cli("enable"), (0, ["session autostart: enabled"]))
+        self.assertEqual(self.run_cli("status"), (0, ["session autostart: enabled"]))
+        self.assertEqual((self.unit.stat().st_ino, self.unit.stat().st_mtime_ns), (first.st_ino, first.st_mtime_ns))
+        self.assertEqual(self.calls("enable"), [f"--user enable {self.unit.name}"])
+        self.assertEqual([path.name for path in self.unit.parent.iterdir() if path.is_file()], [self.unit.name])
+        for verb in ("start", "restart", "stop"):
+            self.assertEqual(self.calls(verb), [])
+
+    def test_the_unit_keeps_windows_and_workers_as_a_login_session_would(self):
+        self.run_cli("enable")
+        rows = self.unit.read_text().splitlines()
+        self.assertIn(f'ExecStart="{self.bin}/herdr" server', rows)
+        self.assertIn(f'Environment="PATH={self.bin}:/usr/bin:/bin"', rows)
+        for row in ("KillMode=process", "OOMPolicy=continue", "OOMScoreAdjust=100",
+                    "ManagedOOMPreference=omit", "WantedBy=default.target"):
+            self.assertIn(row, rows)
+        self.assertFalse([row for row in rows if row.startswith("Restart")])
+
+    def test_a_changed_path_rewrites_the_same_unit(self):
+        self.run_cli("enable")
+        with mock.patch.dict(os.environ, {"PATH": f"{self.bin}:/opt/new:/usr/bin:/bin"}):
+            self.assertEqual(self.run_cli("enable")[0], 0)
+        self.assertIn("/opt/new", self.unit.read_text())
+        self.assertEqual(len(self.calls("daemon-reload")), 2)
+
+    def test_disable_takes_everything_back(self):
+        self.assertEqual(self.run_cli("disable"), (0, ["session autostart: disabled"]))
+        self.assertFalse((self.state / "calls").exists())
+        self.run_cli("enable")
+        self.assertEqual(self.run_cli("disable"), (0, ["session autostart: disabled"]))
+        self.assertFalse(self.unit.exists() or self.wants.is_symlink())
+        self.assertEqual(self.run_cli("status"), (0, ["session autostart: disabled"]))
+        self.assertEqual(self.calls("stop"), [])
+
+    def test_disable_keeps_the_stop_rules_of_a_herdr_that_runs_from_the_unit(self):
+        self.run_cli("enable")
+        (self.state / "active").touch()
+        reloads = len(self.calls("daemon-reload"))
+        code, lines = self.run_cli("disable")
+        self.assertEqual((code, len(lines)), (0, 1))
+        self.assertIn("repeat after the next boot", lines[0])
+        self.assertTrue(self.unit.exists() and not self.wants.is_symlink())
+        self.assertEqual(len(self.calls("daemon-reload")), reloads)
+        (self.state / "active").unlink()
+        self.run_cli("disable")
+        self.assertFalse(self.unit.exists())
+
+    def test_without_a_user_manager_nothing_is_written_and_one_line_says_why(self):
+        def without_command():
+            (self.bin / "systemctl").unlink()
+            os.environ["PATH"] = str(self.bin)
+        cases = (("macOS", lambda: os.environ.update(HARNESS_TEST_PLATFORM="darwin"), "has no systemd user manager"),
+                 ("no bus", (self.state / "fail-show").touch, "answers (refused show)"),
+                 ("no systemd", without_command, "no systemd user manager answers"))
+        for name, arrange, reason in cases:
+            with self.subTest(name), mock.patch.dict(os.environ):
+                arrange()
+                code, lines = self.run_cli("enable")
+                self.assertEqual((code, len(lines)), (0, 1))
+                self.assertIn("session autostart: skipped", lines[0])
+                self.assertIn(reason, lines[0])
+                self.assertFalse(self.unit.parent.exists())
+        self.assertEqual(self.calls("enable"), [])
+
+    def test_a_missing_herdr_a_dry_run_and_a_foreign_unit_change_nothing(self):
+        self.assertEqual(self.run_cli("enable", "--dry-run"), (0, ["session autostart: planned"]))
+        self.assertFalse(self.unit.parent.exists())
+        (self.bin / "herdr").unlink()
+        self.assertEqual(self.run_cli("enable"), (0, ["session autostart: skipped (herdr is not installed)"]))
+        self.assertFalse(self.unit.parent.exists())
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text("[Service]\nExecStart=/bin/true\n")
+        for action in ("enable", "disable"):
+            self.assertEqual(self.run_cli(action)[0], 1)
+        self.assertEqual(self.unit.read_text(), "[Service]\nExecStart=/bin/true\n")
+        self.assertEqual(self.calls("enable") + self.calls("disable"), [])
+
+    def test_a_refused_enable_is_reported_and_a_later_one_finishes(self):
+        (self.state / "fail-enable").touch()
+        self.assertEqual(self.run_cli("enable"), (1, ["session autostart: failed (refused enable)"]))
+        self.assertEqual(self.run_cli("status"), (0, ["session autostart: disabled"]))
+        (self.state / "fail-enable").unlink()
+        self.assertEqual(self.run_cli("enable")[0], 0)
+        self.assertEqual(self.run_cli("status"), (0, ["session autostart: enabled"]))
+
+    def test_an_account_without_linger_is_told_what_boot_needs(self):
+        (self.state / "linger").write_text("no\n")
+        code, lines = self.run_cli("enable")
+        self.assertEqual((code, len(lines)), (0, 1))
+        self.assertIn("loginctl enable-linger", lines[0])
 
 
 if __name__ == "__main__":
