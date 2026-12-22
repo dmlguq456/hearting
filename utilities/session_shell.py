@@ -1791,7 +1791,7 @@ def _add_discussion_groups(peer_request, views, watched, now):
 
         try:
             closed_at = max(float(r.get("updated") or 0) for r in known.values())
-            if not isinstance(pair.get("summary"), str):
+            if not isinstance(pair.get("summary"), (str, dict)):
                 # Without the synthesis the pair can still be active until the deadline.
                 closed_at = max(closed_at, record["discussion_deadline"])
             expired = (all(r["state"] in peer_request._CLOSED_STATES for r in known.values())
@@ -1853,11 +1853,19 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                 closed_views += 1
                 if closed_views > _REQUEST_VIEWS:
                     continue
+            current = next((r for r in reversed(record["revisions"]) if r.get("state") == "current"),
+                           record["revisions"][-1] if record["revisions"] else {})
+            # A discussion's box reads its follow-up once one is sent: that message's delivery, and whether its session ended.
+            sent = current.get("transfer_ref")
+            if not closed and peer_request.discussion_revision(record, current.get("n")) and current.get("followups"):
+                sent = current["followups"][-1]
             refs = []
             for revision in record["revisions"]:
                 refs.append(revision["transfer_ref"])
             refs += [r.get("transfer_ref") for r in record["reports"]]
             refs.append((record.get("cancel") or {}).get("notice_ref"))
+            if sent not in refs:
+                refs.append(sent)
             rows = {}
             for ref in refs:
                 if not isinstance(ref, str) or not ref:
@@ -1869,15 +1877,13 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                     rows[ref] = None
             with contextlib.suppress(Exception):
                 watched[str(peer_request._record_path(record["id"]))] = None
-            current = next((r for r in reversed(record["revisions"]) if r.get("state") == "current"),
-                           record["revisions"][-1] if record["revisions"] else {})
             gone = False
-            if side == "out" and not closed and current.get("transfer_ref"):
+            if side == "out" and not closed and sent:
                 try:
                     if obligations is None:
                         from peer_obligations import ObligationStore
                         obligations = ObligationStore(peer.peer_state_root())
-                    duty = obligations.get("message-" + current["transfer_ref"]) or {}
+                    duty = obligations.get("message-" + sent) or {}
                     gone = (duty.get("state") == "cancelled"
                             and (duty.get("observation") or {}).get("reason") == "recipient-session-ended")
                 except Exception:
@@ -2367,11 +2373,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     for request in panel["requests"]:
         # Painted as a route's doer is: the same harness, model and effort keys.
         request["paint"] = route_paint(request)
-    # 11-15: a request body's markdown tables read aligned in the MESSAGES popup (its rows two cells in,
-    # at the popup's width); its other lines stay the strings the popup wraps as before.
+    # 11-15: a request body's markdown tables read aligned in the MESSAGES popup (12-22: its rows six cells in, behind the
+    # opened request's bar, at the popup's width); its other lines stay the strings the popup wraps as before.
     from fleet.explorer.transcript import table_parts
     for request in panel["requests"]:
-        parts = table_parts(request.get("body") or (), max(8, (table_columns or popup_columns or columns) - 2))
+        parts = table_parts(request.get("body") or (), max(8, (table_columns or popup_columns or columns) - 6))
         if any(isinstance(item, list) for item in parts):
             # One item a row: a line the popup wraps (``str``), or a drawn table row (painted parts).
             request["body_parts"] = [row for item in parts for row in

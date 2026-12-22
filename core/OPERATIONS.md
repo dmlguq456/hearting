@@ -3684,7 +3684,7 @@ pending row; nothing is guessed.
 |---|---|---|---|
 | Claude | The prompt stores/reuses a ref bound to sender, recipient session and body digest. With a session-shell attachment the host takes it (`status` → `inject`) only while its own screen shows an idle, empty, unfocused input; otherwise the existing hook context carries it, mid-turn included. | The exact receiving callback acknowledges the bound ref. Context output alone is not receipt. | An already armed exact owner/watch `asyncRewake` hook wakes on exit 2. Draft, question, approval, busy or unknown stays pending for the shell host's next idle input or the next native callback. |
 | Codex | The exact thread queue accepts one sealed ref and returns its `client_message_id`; an active turn takes it as a steer. An interrupted thread restarts only from its shell host's idle, empty, unfocused input. | The exact message in the bound thread history confirms consumption. | Uses the existing queue and hook path; no transcript inference. Without a shell attachment an interrupted thread stays queued. |
-| OpenCode | With a session-shell attachment the host takes it as for Claude. The plugin's idle callback may also take its own pending row through the current client; the existing `rpc_claim` lets exactly one side send. | Only an error-free completed assistant message whose `parentID` is that ID in the same SID marks it received. | `promptAsync` continues the plugin-persisted message by ID. Busy, question, permission, child, ambiguous history or SID change cannot consume it. |
+| OpenCode | With a session-shell attachment the host takes it as for Claude. The plugin's idle callback may also take its own pending row through the current client; the existing `rpc_claim` lets exactly one side send. | Only an error-free completed assistant message whose `parentID` is that ID in the same SID marks it received. A row the host typed is received by that prompt's own callback; if the plugin was not running then, by the one message with the typed text after its hand-over, once the plugin is back. | `promptAsync` continues the plugin-persisted message by ID. Busy, question, permission, child, ambiguous history or SID change cannot consume it. |
 
 A Claude or OpenCode window outside the session shell receives no typed input
 from Hearting: its pending row is read at that session's next native callback
@@ -3994,8 +3994,12 @@ number and transfer ref are fixed in it before the message is sealed, and when a
 stops after the seal, the next list, `show`, `report` or runner pass completes the record
 from that seal; a message with no seal stays listed as not confirmed on both sides.
 
-When the person asks two existing sessions to discuss a point, the requesting model
-opens `request <address> --discussion`. The receiver can `report <rq-id> --rev 1`
+The requesting model opens a discussion, `request <address> --discussion`, when the
+person asks two existing sessions to discuss a point, and on its own when a design or
+direction question is still open, the other session shares the context, and what is needed
+is a conclusion with the remaining disagreement rather than one side's verdict. Checking
+work already made against its source material or criteria is a plain `request`.
+The receiver can `report <rq-id> --rev 1`
 with a final answer, or use `--partial` once. After the partial answer has an exact
 receipt, `show` gives the requester its one `request <rq-id>` follow-up. The receiver
 can then give the final answer after receiving it. The final body includes a conclusion,
@@ -4159,7 +4163,7 @@ actually recover a detached-watch receipt on its next turn, with no wake carrier
 receipts at `spec/stage-dispatch/_internal/research/peer-session-probe/P-<n>.md`; no
 adapter claims a working Codex-steward or OpenCode realization until its receipt exists.
 
-The typed handoff producer seals its exact `session_tidy.py handoff accept <ref>`
+The typed handoff producer seals its exact `hearting run session_tidy handoff accept <ref>`
 command in the transmitted body, including a long card's bounded envelope and
 complete-source path. Receiver guidance is advisory. The receiver reads the
 complete source and referenced documents before using that supplied command;

@@ -71,17 +71,18 @@ for(const width of [60,80,100]){const line=top(waiting,width,false)[0];assert(li
 
     def test_the_messages_popup_shows_the_whole_why(self):
         self.node(r"""
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
 const why='전달 대기 · 입력창에 글 있음 · 보내거나 지우면 받음';
 const m={way:'→',who:'[6c]',harness:'claude',when:'3m',kind:'steer',body:'검토 요청',text:'검토 요청',at:1,delivery:[why,'dim','전달 대기']};
 for(const columns of [72,60,44,30]){
- const rows=view.messagesBody({model:{messages:[m],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
- const shown=rows.join('\n').replace(/\n\s*/g,' ');
+ const rows=opened({model:{messages:[m],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
+ const shown=rows.join('\n').replace(/\n[\s│]*/g,' ');
  assert(shown.includes(why)||rows.join(' ').replace(/\s+/g,' ').includes(why),columns+'\n'+rows.join('\n'));
  for(const s of rows)assert(cells(s)<=columns,columns+' '+s);
 }
 // a sent one reads as before, on the head row
-const rows=view.messagesBody({model:{messages:[{...m,delivery:['보냄','dim']}],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
-assert(/→ \[6c\] claude · 3m · steer · 보냄$/.test(rows[0]),rows[0]);
+const rows=opened({model:{messages:[{...m,delivery:['보냄','dim']}],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
+assert(/^  → \[6c\] 검토 요청 +보냄   3m$/.test(rows[1]),rows[1]);
 """)
 
     def test_a_request_line_keeps_its_status_word_in_every_form(self):
@@ -95,12 +96,13 @@ for(const width of [40,50,60]){const rows=forms(request,width);assert(rows.some(
  for(const s of rows)assert(cells(s)<=width,s);}
 assert(forms(sentRequest,40).some(s=>s.includes('보냄')));
 // the popup's head row and the one-row form at 36 and 72 cells
-const mine=view.messagesBody({model:{requests:[request],messages:[],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const mine=opened({model:{requests:[request],messages:[],styles:{}},columns:72}).map(r=>r.map(p=>p.text).join(''));
 assert(mine.join('\n').includes('전달 대기'),mine.join('\n'));
-// the one-row form (the popup's head row, a short box) where even the title cannot stay: the word stays whole, the why ends in `…`
+// the popup's head row where even the title cannot stay: the word stays whole (12-22: the why is read in the opened request)
 for(const columns of [36,30,24]){
- const rows=view.messagesBody({model:{requests:[request],messages:[],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
- assert(rows[0].includes('전달 대기')&&cells(rows[0])<=columns,columns+' '+rows[0]);
+ const rows=opened({model:{requests:[request],messages:[],styles:{}},columns}).map(r=>r.map(p=>p.text).join(''));
+ assert(rows[1].includes('전달 대기')&&cells(rows[1])<=columns,columns+' '+rows[1]);
 }
 """)
 
