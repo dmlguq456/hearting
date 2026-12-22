@@ -159,6 +159,13 @@ class ReviewVerdictRecordTest(unittest.TestCase):
         log.write_text(handoff)  # the same review completes once its own PASS is there
         self.assertEqual(self.complete()["attempt_id"], AID)
 
+    def test_a_review_the_owner_completed_itself_keeps_its_own_rules(self):
+        self.report.write_text("**Verdict** ✅ No issues\n")
+        self.row(verdict="FAIL")
+        self.f.jobs.write_text(self.f.jobs.read_text().replace("worker_type=review", "worker_type=owner"))
+        marker = self.complete()
+        self.assertEqual((marker["reviewer_kind"], marker["review_independence"]), ("owner-inline", "degraded"))
+
     def test_passing_reviews_complete_with_a_heading_or_with_their_handoff(self):
         self.report.write_text("## Verdict: PASS\n")
         self.row()

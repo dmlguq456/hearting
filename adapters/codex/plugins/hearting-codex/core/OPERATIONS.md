@@ -1071,8 +1071,8 @@ a parent session, its owner or route has ended, or a stage that depends on the r
 has started. A row closed by an owner's ruling is not changed.
 
 An explicit FAIL or BLOCKED in bound completion evidence cannot publish a
-normal success marker, and neither can a registered review whose verdict cannot be
-read. The runtime reads one heading line near the top of the report,
+normal success marker, and neither can a registered reviewer's report whose verdict
+cannot be read. The runtime reads one heading line near the top of the report,
 `## Verdict: PASS` or `## Verdict: FAIL` (`평결` for `Verdict`), or a structured
 `verdict`; without one, only the attempt's own PASS handoff completes the review.
 Structured verdict evidence and a review report's declared

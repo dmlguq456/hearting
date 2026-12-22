@@ -73,11 +73,12 @@ def _review_verdict_unread(route, node, metadata):
     """Whether a registered review publishes a PASS that nothing it wrote says yet.
 
     Asked only when its report declares no readable verdict. The attempt's own PASS, already
-    committed on its row or in its final handoff, stands in for the heading; an owner's or a
-    native reviewer's own completion has no such handoff and is not judged here.
+    committed on its row or in its final handoff, stands in for the heading. A review an owner
+    (registered or not) or a native reviewer completes keeps its own rules and is not judged here.
     """
     metadata = metadata or {}
-    if (node.get("kind") != "review-worker" or str(metadata.get("registered_worker")).lower() not in {"1", "true"}
+    if (node.get("kind") != "review-worker" or metadata.get("worker_type") != "review"
+            or str(metadata.get("registered_worker")).lower() not in {"1", "true"}
             or verdict_pass(metadata) or success_note(metadata)):
         return False
     handoff = inspect_terminal_attempt(

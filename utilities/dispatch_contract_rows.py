@@ -868,32 +868,30 @@ def _commit_attempt_terminal(
                     and not _review_pass_used(lines, index, metadata)):
                 # The same reviewer's last word, not a second observer's: its FAIL is the result.
                 # The PASS it published first stays in `prior_*` and in its numbered marker.
-                fields[5] = _updated_attempt_metadata(fields[5], {
+                values = {
                     **{key: value for key, value in incoming.items() if value not in (None, "")},
                     "note": note, "failure_class": next_class or "fail",
                     "prior_terminal_note": metadata["note"], "prior_failure_class": prior_class,
                     "prior_classifier_source": metadata.get("classifier_source", ""),
-                }, terminal=True)
-                lines[index] = "\t".join(fields)
-                _atomic_registry_replace(jobs, lines)
-                return "already-terminal"
-            # A classifier is an evidence producer, not an authority that can
-            # rewrite another committed result (and its immutable receipt).
-            values = {
-                "terminal_conflict": "1",
-                "prior_terminal_note": metadata.get("note", ""),
-                "prior_classifier_source": metadata.get("classifier_source", ""),
-                "prior_failure_class": prior_class,
-                "conflicting_classifier_source": str(incoming.get("classifier_source", "")),
-                "conflicting_failure_class": next_class,
-                "conflicting_terminal_note": note,
-            }
-            conflicts = terminal_conflicts(metadata)
-            conflicts.setdefault(terminal_conflict_identity({**metadata, **values}), {
-                "note": note, "failure_class": next_class,
-                "classifier_source": str(incoming.get("classifier_source", "")),
-            })
-            values["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts, sort_keys=True).encode()).decode()
+                }
+            else:
+                # A classifier is an evidence producer, not an authority that can
+                # rewrite another committed result (and its immutable receipt).
+                values = {
+                    "terminal_conflict": "1",
+                    "prior_terminal_note": metadata.get("note", ""),
+                    "prior_classifier_source": metadata.get("classifier_source", ""),
+                    "prior_failure_class": prior_class,
+                    "conflicting_classifier_source": str(incoming.get("classifier_source", "")),
+                    "conflicting_failure_class": next_class,
+                    "conflicting_terminal_note": note,
+                }
+                conflicts = terminal_conflicts(metadata)
+                conflicts.setdefault(terminal_conflict_identity({**metadata, **values}), {
+                    "note": note, "failure_class": next_class,
+                    "classifier_source": str(incoming.get("classifier_source", "")),
+                })
+                values["terminal_conflicts_b64"] = base64.b64encode(json.dumps(conflicts, sort_keys=True).encode()).decode()
             fields[5] = _updated_attempt_metadata(fields[5], values, terminal=True)
             lines[index] = "\t".join(fields)
             _atomic_registry_replace(jobs, lines)
