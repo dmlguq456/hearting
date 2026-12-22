@@ -644,8 +644,8 @@ class RouteDesk(routes.Cases):
 
 
 class GivenBackTest(WatchBase):
-    """A session that held a route before cannot take it again, so another handoff leaves it where it is: with the
-    old window, its one holder. Through the real ``handoff``, ``handoff accept`` and ``request --route``."""
+    """A route the successor gave the old window, directly or through another session, goes on with the next handoff
+    like the rest and has one holder. Through the real ``handoff``, ``handoff accept`` and ``request --route``."""
 
     def given_back(self, harness, *, closed):
         self.assertEqual(self.hand_off(harness, harness)[0], 0)
@@ -665,8 +665,7 @@ class GivenBackTest(WatchBase):
             heir = ("successor", "w1:p2")
         _line, row = self.accept(harness, sid=heir[0], pane=heir[1])
         for _ in range(2):  # and a replay changes nothing
-            self.assertEqual((self.holders(back, round_, since), self.keeps_open()),
-                             (["predecessor"] * 2 + [heir[0]], ["registered-process-live"] * 2))
+            self.assertEqual((self.holders(back, round_, since), self.keeps_open()), ([heir[0]] * 3, []))
             self.assertFalse(self.handover.lineage_graph().binding_conflicts)
             self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
         if closed:  # one the second successor gives back does not stop at the first, which has ended
@@ -676,10 +675,10 @@ class GivenBackTest(WatchBase):
             with mock.patch.object(self.steward, "_proven_pane", return_value="w1:p3"):
                 self.assertEqual(self._run(["handoff", "--text", "진행 중: 세 번째 카드"])[0], 0)
             self.accept(harness, sid="second", pane="w1:p3")
-            self.assertEqual(self.holders(back, round_, since, late), ["predecessor"] * 2 + ["second", "predecessor"])
+            self.assertEqual((self.holders(back, round_, since, late), self.keeps_open()), (["second"] * 4, []))
             self.assertFalse(self.handover.lineage_graph().binding_conflicts)
 
-    def test_a_first_card_to_the_session_that_gave_the_route_leaves_it_too(self):
+    def test_a_first_card_to_the_session_that_gave_the_route_takes_it_too(self):
         self.seat("claude", "claude")
         desk = RouteDesk(self)
         back, own = desk.running("back", "successor"), desk.running("own", "predecessor")
@@ -687,8 +686,7 @@ class GivenBackTest(WatchBase):
         self._write_source_card("진행 중: 카드", prompt_seq=0)
         self.assertEqual(self._run(["handoff", "w1:p2"])[0], 0)
         self.accept()
-        self.assertEqual((self.holders(back, own), self.keeps_open()),
-                         (["predecessor", "successor"], ["registered-process-live"]))
+        self.assertEqual((self.holders(back, own), self.keeps_open()), (["successor"] * 2, []))
         self.assertFalse(self.handover.lineage_graph().binding_conflicts)
 
 
@@ -760,13 +758,13 @@ class RunningRoute(without_its_tests(routes.Cases)):
         self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [B, A, A, D, A])
         for _ in range(2):  # the send and the acceptance both record it
             retire(C, "w1:pC", after=(h, B))
-        self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [C, C, C, D, A])
+        self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [C, C, C, D, C])
         self.assertFalse(routes.handover.lineage_graph().binding_conflicts)
         for meta in (mine, later, got, gave, back):
             self.finish(meta["attempt_id"])
             self.completion(meta)
         self.assertEqual([sorted(self.sweep(sid)) for sid in (A, B, C, D, C)],
-                         [["att-back"], [], ["att-got", "att-later", "att-mine"], ["att-gave"], []])
+                         [[], [], ["att-back", "att-got", "att-later", "att-mine"], ["att-gave"], []])
 
 
 for _old, _new in PAIRS:  # one case each: every one needs its own state root
@@ -777,7 +775,7 @@ for _old, _new in PAIRS:
             lambda self, old=_old, new=_new: self.role_goes_on(old, new))
 for _harness in ("claude", "codex", "opencode"):
     for _closed in (False, True):
-        setattr(GivenBackTest, f"test_a_{_harness}_route_given_back_stays_when_the_successor_is_{'closed' if _closed else 'there'}",
+        setattr(GivenBackTest, f"test_a_{_harness}_route_given_back_goes_on_when_the_successor_is_{'closed' if _closed else 'there'}",
                 lambda self, harness=_harness, closed=_closed: self.given_back(harness, closed=closed))
     _name = f"RunningRoute{_harness.title()}Test"
     globals()[_name] = type(_name, (RunningRoute, unittest.TestCase), {"harness": _harness})

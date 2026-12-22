@@ -3147,18 +3147,20 @@ def _record_locked(seat, harness: str, sid: str, event: str, source: str, now: f
 
 
 def _retire_rows(start: tuple, end: tuple) -> list:
-    """``(ledger key, row, sessions from its receiver on)`` of each recorded seat hand-over on the one way from
-    ``start`` to ``end``, both ``(harness, sid)``. A /clear on that way has none: work follows it by itself."""
+    """``(ledger key, row)`` of each recorded seat hand-over on the one way from ``start`` to ``end``, both
+    ``(harness, sid)``. A /clear on that way has none: work follows it by itself."""
     graph = _writer_graph()
-    onward, recorded, way = dict(graph.seat_edges), {}, [start]
+    onward, recorded, found = dict(graph.seat_edges), {}, []
     for key, rows in graph.ledger_rows.items():
         for row in rows:
             if row.get("source") == "retire":
                 recorded.setdefault((_st()._handover_origin(row), (row.get("harness"), row.get("sid"))), (key, dict(row)))
-    while way[-1] != end and way[-1] in onward:
-        way.append(onward[way[-1]])
-    return [(*recorded[hop], {sid for _harness, sid in way[at:]})
-            for at, hop in enumerate(zip(way, way[1:]), 1) if hop in recorded]
+    while start != end and start in onward:
+        hop = start, onward[start]
+        if hop in recorded:
+            found.append(recorded[hop])
+        start = onward[start]
+    return found
 
 
 def _writer_graph() -> LineageGraph:
@@ -3192,8 +3194,7 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
     goes on from it, so what it had taken over is not left with it. What the
     predecessor itself took up since goes the same way first, one recorded hop at a
     time. ``again`` does that for a successor that is still there: the person hands
-    the seat on once more. A replay of either moves nothing more. A route its new
-    holder had before stays where it is, as :func:`record_route_assignment` has it.
+    the seat on once more. A replay of either moves nothing more.
     """
     if not predecessor_sid or not successor_sid or predecessor_sid == successor_sid:
         return None
@@ -3213,19 +3214,17 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
         held = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
         end = (held.harness, held.session_id)
         if held.state == "confirmed" and end in (tuple(after or ()), target if again else ()):
-            for key, row, onward in _retire_rows(source, end):
+            for key, row in _retire_rows(source, end):
                 _record_retire_row(st._handover_origin(row), (row["harness"], row["sid"]),
-                                   _seat_of(key, read_snapshot(key)), jobs, now, end=end, onward=onward | {successor_sid})
+                                   _seat_of(key, read_snapshot(key)), jobs, now, end=end)
             if end != target:
                 source = end
     return _record_retire_row(source, target, seat, jobs, now)
 
 
-def _record_retire_row(predecessor: tuple, successor: tuple, seat, jobs, now, *, end=None,
-                       onward=frozenset()) -> Optional[dict]:
+def _record_retire_row(predecessor: tuple, successor: tuple, seat, jobs, now, *, end=None) -> Optional[dict]:
     """:func:`record_retire_handover`'s one row. With ``end`` the hop is recorded already and the seat has gone on
-    to ``end``: only what ``predecessor`` still holds is added to it, or nothing. A route the receiver, or a session
-    ``onward`` of it, held before stays with the predecessor: taken again it would have no one holder."""
+    to ``end``: only what ``predecessor`` still holds is added to it, or nothing."""
     st = _st()
     predecessor_harness, predecessor_sid = predecessor
     successor_harness, successor_sid = successor
@@ -3290,20 +3289,15 @@ def _record_retire_row(predecessor: tuple, successor: tuple, seat, jobs, now, *,
                 return None
             bindings = _deduplicate_bindings(binding for binding, _status in possible_rows
                 if effective_parent(rows[binding["attempt"]][1], jobs) == predecessor_sid)
-            graph, routes, last = _writer_graph(), {}, 0.0
-            for binding in bindings:
-                routes.setdefault(binding["route"], []).append(binding)
-            bindings = []
-            for held in routes.values():
-                before, moved = _held_before(graph, set(map(_lineage_identity_key, held)), {b["parent"] for b in held})
-                if not before & (onward | {successor_sid, target.session_id}):
-                    bindings, last = bindings + held, max(last, moved)
             if end and not bindings:
                 return None
             # If a job changed while waiting, transfer only the still-owned bindings.
             kept = own_before["bindings"] if own_before and (
                 end or own_before["from"].get("sid") == successor_sid) else []
             union = _deduplicate_bindings([*kept, *bindings])
+            bound = _writer_graph().binding_rows
+            last = max((float(bound[key].get("ts") or 0) for key in map(_lineage_identity_key, bindings)
+                        if key in bound), default=0.0)
             now = max(now, last + 0.001)  # after its last binding, as a route hand-off is
             row = {"ts": now, "harness": successor_harness, "sid": successor_sid,
                    "event": ROW_EVENT, "from": {"harness": predecessor_harness, "sid": predecessor_sid},
@@ -3414,20 +3408,6 @@ def _settled_lineage_graph(context) -> LineageGraph:
                 raise
 
 
-def _held_before(graph, logical, registered) -> tuple:
-    """``(sessions, last_ts)`` of a route's jobs: everyone who held them, from the sessions that registered them
-    on, and when a row last moved one. None of those sessions can take the route again."""
-    before, last = set(registered), 0.0
-    for ledger in graph.ledger_rows.values():
-        for row in ledger:
-            if any(_lineage_identity_key(b) in logical for b in row.get("bindings") or ()):
-                before.update((row.get("sid"), (_st()._handover_origin(row) or ("", ""))[1]))
-                last = max(last, float(row.get("ts") or 0))
-    while grown := {target for _h, origin, target in graph.edges if origin in before} - before:
-        before |= grown  # a /clear successor of anyone who held it held it too
-    return before, last
-
-
 def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, graph, jobs, context):
     """``(bindings, last_ts)``: every depth-1 job of ``route`` (its owner, its frame or unit legs), when the
     sender holds all of them and the route can still go on; else :class:`RouteAssignmentRefused`."""
@@ -3435,13 +3415,13 @@ def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, grap
     from capability_route_verify import verify_route
     from dispatch_attempt_policy import committed_outcome
     from dispatch_notice_state import closed_outcome
-    tips, registered = {}, set()      # each job's latest attempt; the sessions that registered them
+    tips, before = {}, set()          # each job's latest attempt; everyone who held the route
     for status, meta in latest.values():
         if route_identity(meta)[0] == route and eligible_row(meta):
             if _effective(meta, jobs, read_context=context) != sender:
                 raise RouteAssignmentRefused(("route-not-held", route))
             tips[route_identity(meta)] = status, meta
-            registered.add(meta["parent_sid"])
+            before.add(meta["parent_sid"])
     if not tips:
         raise RouteAssignmentRefused(("route-not-held", route))
     ends = [tip for tip in tips.values() if tip[1]["worker_type"] == "owner"] or list(tips.values())
@@ -3456,7 +3436,14 @@ def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, grap
             or all(committed_outcome(status, end) == "cancelled" or route_parent_close.row_requested(end, jobs)
                    for status, end in ends)):
         raise RouteAssignmentRefused(("route-closed", route))
-    before, last = _held_before(graph, {(_jobs_key(jobs), *job) for job in tips}, registered)
+    logical, last = {(_jobs_key(jobs), *job) for job in tips}, 0.0
+    for ledger in graph.ledger_rows.values():
+        for row in ledger:
+            if any(_lineage_identity_key(b) in logical for b in row.get("bindings") or ()):
+                before.update((row.get("sid"), (_st()._handover_origin(row) or ("", ""))[1]))
+                last = max(last, float(row.get("ts") or 0))
+    while grown := {target for _h, origin, target in graph.edges if origin in before} - before:
+        before |= grown  # a /clear successor of anyone who held it held it too
     if receiver_sid in before:
         raise RouteAssignmentRefused(("route-held-before", route))
     return [binding_of(jobs, meta) for _status, meta in tips.values()], last
