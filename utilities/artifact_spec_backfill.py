@@ -508,6 +508,7 @@ def _discard_and_remove(revisions_dir: Path, paths: List[Path]) -> None:
             trashes.append(_trash_remove(revisions_dir, path))
     for trash in trashes:
         try:
+            storage.unseal_directories(trash)
             shutil.rmtree(str(trash))
         except OSError as error:
             raise BackfillError(
@@ -717,6 +718,7 @@ def _rollback_quarantine(root: Path, reference_id: str, qdir: Path, meta: dict) 
     rev_dir = root / 'shared' / 'spec' / reference_id / 'revisions' / revision_id
     with open(str(qdir / HEADER_BAK_NAME), 'rb') as handle:
         header_raw = handle.read()
+    storage.unseal_directories(rev_dir)
     if meta['op'] == 'convert':
         _swap_header(rev_dir, header_raw, qdir)
         files_dir = qdir / 'files'
@@ -745,6 +747,7 @@ def _rollback_quarantine(root: Path, reference_id: str, qdir: Path, meta: dict) 
     except StorageError as error:
         raise BackfillError(
             f'rollback of {reference_id}/{revision_id} does not verify: {error}') from error
+    storage.seal_revision(rev_dir)
 
 
 def _legacy_file_list(qdir: Path) -> List[str]:
@@ -1059,6 +1062,7 @@ def _convert_revision(root: Path, row: RevPlan,
         raise BackfillError(f'conversion of {reference_id}/{revision_id} failed: {error}') from error
     _discard_and_remove(revisions_dir,
                         [p for p in (old, staging, qdir) if os.path.lexists(str(p))])
+    storage.seal_revision(rev_dir)
 
 
 # --------------------------------------------------------------------------
@@ -1133,6 +1137,7 @@ def _restore_revision(root: Path, row: RevPlan, sources: Dict[str, PhysSrc]) -> 
         raise BackfillError(f'restore of {reference_id}/{revision_id} failed: {error}') from error
     _discard_and_remove(revisions_dir,
                         [p for p in (old, staging, qdir) if os.path.lexists(str(p))])
+    storage.seal_revision(rev_dir)
 
 
 # --------------------------------------------------------------------------

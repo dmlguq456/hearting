@@ -32,7 +32,6 @@ from dispatch_completion_join import (
     current_children,
     delivery_timing_fields,
     log_delivery_refusal,
-    materialize_after_terminal_close,
     prepare_supervisor_outbox,
     partition_runtime_wait_children,
     refresh_supervisor_outbox_actions,
@@ -453,14 +452,12 @@ def emit(value: dict[str, Any]) -> None:
 
 def reconcile(args: argparse.Namespace, terminal: SupervisorTerminal) -> bool:
     try:
-        outcome = reconcile_supervisor_terminal(
+        reconcile_supervisor_terminal(
             args.jobs, args.parent_attempt_id, terminal, emit=emit
         )
-        # SD-111 P2 trigger 1: dispatch_supervisor_terminal cannot import this
-        # module (circular), so its own docstring asks the caller to close
-        # the gap when the row actually closed.
-        if outcome == "closed":
-            materialize_after_terminal_close(Path(args.jobs), args.parent_attempt_id)
+        # The completion record of a closed owner is made by the carrier that
+        # waits for it, once the owner's process is gone and the result is
+        # approved; this live supervisor is neither.
         return True
     except Exception as exc:
         reason = f"terminal-reconcile-failed-{type(exc).__name__}"
@@ -468,7 +465,7 @@ def reconcile(args: argparse.Namespace, terminal: SupervisorTerminal) -> bool:
         # caller via `return False` -- it never swallowed the exception. What
         # was missing was a durable trace: an emit()-only report is
         # stdout/stderr-only and vanishes with the process. Write the same
-        # typed refusal `materialize_after_terminal_close` writes for its own
+        # typed refusal the completion-record creator writes for its own
         # swallowed failures, before the emit.
         log_delivery_refusal(Path(args.jobs), args.parent_attempt_id, reason)
         emit({"type": "dispatch.supervisor.error", "reason": reason})
@@ -1301,8 +1298,6 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--resume-session", help=argparse.SUPPRESS)
     value.add_argument("--opencode-command")
     value.add_argument("--opencode-agent", default="build")
-    value.add_argument("--opencode-standalone", action="store_true",
-                       help="run each OpenCode V2 owner turn with its prepared private config")
     value.add_argument("--variant")
     value.add_argument("--worktree", required=True)
     from dispatch_contract import inherited_jobs_argument

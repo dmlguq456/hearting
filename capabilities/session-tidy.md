@@ -171,6 +171,10 @@ no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
 two are not told apart, and this also covers the `/compact` step of a rest-time booking.
+While the shell's own screen holds the keys (`shell-editor-open`: settings, the Fleet explorer
+or a question), a manual booking waits inside its expiry and asks every 15 seconds; `/compact`
+goes in once the screen closes, under the same checks, and a screen that outlasts the booking
+ends it with the one result line naming that screen.
 A manual pane booking uses the same retry when the screen cannot be read
 (`screen-unknown`), rechecking the booking and screen at each attempt. When an
 exact-native seat outside the Hearting shell cannot read its screen, the result

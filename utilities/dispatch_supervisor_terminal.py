@@ -751,11 +751,9 @@ def reconcile_supervisor_terminal(
     # A post-exit watcher can reach the same final handoff before the live
     # supervisor wrote its normalized event. Use the same exact open owner.
     terminal = completed_owner_assessment(terminal, None, jobs=jobs, attempt_id=attempt_id)
-    # SD-111 P2 trigger 1: this module cannot import
-    # dispatch_completion_join.materialize_after_terminal_close (circular --
-    # dispatch_completion_join -> codex_dispatch_terminal ->
-    # dispatch_supervisor_terminal), so every caller of this function must
-    # call it itself when the return value is "closed".
+    # This module does not make the completion record (it cannot import
+    # dispatch_completion_join -- circular). A closed owner's record is made by
+    # the carrier waiting for that execution once the result is approved.
     # Retain the exact writer input before a storage operation can fail.
     # Session drivers emit their final result only after this commit; native
     # turn output can also precede route/child checks or envelope conversion.

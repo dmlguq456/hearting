@@ -536,7 +536,7 @@ def dispatch_prompt(
     )
     sync_wait_clause = ""
     if owner_standard_plus and supervised:
-        sync_wait_clause = supervised_owner_prompt()
+        sync_wait_clause = supervised_owner_prompt(args)
     elif owner_standard_plus:
         sync_wait_clause = (
             "Checked polling fallback (App Server completion bridge unavailable): immediately "

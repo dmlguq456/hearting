@@ -71,7 +71,7 @@ import shlex
 import subprocess
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -361,7 +361,8 @@ def pending_record_identity(
     return route_id, route_node, parent_attempt_id
 
 
-def _log_pending_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
+def _log_pending_delivery_refusal(jobs: Path, attempt_id: str, reason: str,
+                                  event: str = "delivery-persistence-refused") -> None:
     """Durable trace of a swallowed materialize failure. stderr alone is not
     kept by any supervisor, so a refusal used to leave no evidence anywhere
     (2026-08-29: three owner terminals refused, zero trace). Never raises."""
@@ -371,12 +372,26 @@ def _log_pending_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> N
         from dispatch_observation_log import append_record
         append_record(dispatch_state_root(jobs), PENDING_DELIVERY_LOG, {
             "ts": time.time(),
-            "event": "delivery-persistence-refused",
+            "event": event,
             "attempt_id": attempt_id,
             "reason": reason,
         })
     except OSError:
         pass
+
+
+def _note_materialize_reason(jobs: Path, attempt_id: str, reason: str, *,
+                             on_reason=None, previous_reason=None, log: bool = True,
+                             event: str = "delivery-persistence-held") -> None:
+    """Hand the reason a materialize call returned ``None`` to its caller and to
+    the one existing refusal log. A caller that loops passes the reason it was
+    last given as ``previous_reason`` (a ``(attempt_id, reason)`` pair), so the
+    same reason is written once however many times the loop asks again."""
+
+    if on_reason is not None:
+        on_reason(reason)
+    if log and previous_reason != (attempt_id, reason):
+        _log_pending_delivery_refusal(jobs, attempt_id, reason, event)
 
 
 def log_delivery_refusal(jobs: Path, attempt_id: str, reason: str) -> None:
@@ -399,7 +414,8 @@ def owner_delivery_admission(jobs: Path, status: str, metadata: dict) -> str:
     return "ready"
 
 
-def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | None:
+def materialize_pending_delivery(jobs: Path, row_fields: list[str], *,
+                                 on_reason=None, previous_reason=None) -> Path | None:
     """Carrier-independent idempotent materializer (SD-111 P2 round 2 C-1).
 
     Turns one already-intent-stamped row into its durable pending-delivery
@@ -407,21 +423,30 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str]) -> Path | No
     ``row_fields`` already in the caller's hand, exactly the property that
     keeps a ``registry.lock -> record.lock`` nesting from ever existing
     (§4.4, the reason direction B was chosen over A). Two independent
-    triggers call this: (1) in-process, right after the terminal transaction
-    commits and the registry lock is released, and (2) the dispatch
-    reconcile path's idempotent backstop. Both converge on
+    callers reach this: (1) in-process, right after the terminal transaction
+    commits and the registry lock is released, and (2) the carrier that waits
+    for that execution, when the record is still missing
+    (`ensure_completion_record`). Both converge on
     ``dispatch_pending_delivery.create``'s ``O_EXCL`` + identity-verify
     semantics, so N calls for the same row produce exactly one record.
 
     Returns the record path, or ``None`` if the row carries no delivery
-    intent (nothing to materialize).
+    intent (nothing to materialize) or its result is not admitted yet. The
+    reason for a ``None`` goes to ``on_reason`` and, unless it is the ordinary
+    ``no-intent``, to the pending-delivery log (once per ``previous_reason``).
     """
 
     if len(row_fields) != 6:
         raise JoinContractError("delivery-receipt-invalid")
     metadata = parse_registry_metadata(row_fields[5])
-    if (metadata.get("delivery_intent") != "1"
-            or owner_delivery_admission(jobs, row_fields[1], metadata) != "ready"):
+    if metadata.get("delivery_intent") != "1":
+        _note_materialize_reason(jobs, metadata.get("attempt_id", ""), "no-intent",
+                                 on_reason=on_reason, log=False)
+        return None
+    admission = owner_delivery_admission(jobs, row_fields[1], metadata)
+    if admission != "ready":
+        _note_materialize_reason(jobs, metadata.get("attempt_id", ""), f"admission-{admission}",
+                                 on_reason=on_reason, previous_reason=previous_reason)
         return None
     required = (
         "delivery_id", "delivery_recipient_kind", "delivery_receipt_digest",
@@ -466,12 +491,22 @@ def unpersistable_recipient_kind(metadata: dict) -> str:
     return kind
 
 
-def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None:
-    """SD-111 P2 trigger 1 -- shared helper. Call once, right after a
-    lock-releasing terminal close (`close_attempt_row`, `close_attempt_row_if`,
+def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
+                                     on_reason=None, previous_reason=None) -> Path | None:
+    """SD-111 shared helper: turn a closed row's sealed delivery intent into
+    its pending-delivery record. Called right after a lock-releasing terminal
+    close (`close_attempt_row`, `close_attempt_row_if`,
     `reconcile_attempt_terminal`'s `closed` outcome, or
-    `marker_bound_delivery_transaction`'s `advanced` outcome) returns.  Never
-    from inside the registry lock, never from a carrier.
+    `marker_bound_delivery_transaction`'s `advanced` outcome) returns, and
+    again by the one carrier that waits for this execution
+    (`ensure_completion_record`) when the record is still missing. Never from
+    inside the registry lock.
+
+    A ``None`` result names its reason through ``on_reason`` (``row-missing``,
+    ``no-intent``, ``admission-<state>``, ``settlement-<result>:<reason>`` or
+    the refusal text) and the pending-delivery log; ``previous_reason`` is the
+    ``(attempt_id, reason)`` a looping caller last received, so a repeated
+    reason is not written again.
 
     Reads the just-closed row unlocked -- by the time this runs the delivery
     identity fields are already write-once immutable (§4.4), so an unlocked
@@ -495,6 +530,8 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
     try:
         row = current_attempt_row(jobs, attempt_id)
         if row is None:
+            _note_materialize_reason(jobs, attempt_id, "row-missing", on_reason=on_reason,
+                                     previous_reason=previous_reason)
             return None
         if row.metadata.get("worker_type") == "owner":
             from dispatch_owner_input import materialize_unresolved
@@ -502,9 +539,14 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
         if row.metadata.get("workflow_completion") == "runtime-v1":
             from dispatch_terminal_commit import settle_owner_completion
             if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
+                _note_materialize_reason(jobs, attempt_id, "admission-blocked",
+                                         on_reason=on_reason, previous_reason=previous_reason)
                 return None
             settlement = settle_owner_completion(jobs, row.status, row.metadata)
             if settlement is not None and settlement.result != "completed":
+                _note_materialize_reason(
+                    jobs, attempt_id, f"settlement-{settlement.result}:{settlement.reason}",
+                    on_reason=on_reason, previous_reason=previous_reason)
                 return None
         if unpersistable_recipient_kind(row.metadata):
             # No record can ever take this kind; skip the claim work the notice
@@ -522,12 +564,15 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str) -> Path | None
             sys.stderr.write(
                 f"replacement-duty-not-accepted attempt_id={attempt_id} reason={exc}\n"
             )
-        return materialize_pending_delivery(jobs, row.raw.split("\t"))
+        return materialize_pending_delivery(jobs, row.raw.split("\t"), on_reason=on_reason,
+                                            previous_reason=previous_reason)
     except (JoinContractError, pending_delivery.PendingDeliveryError, OSError, ImportError) as exc:
         sys.stderr.write(
             f"delivery-persistence-refused attempt_id={attempt_id} reason={exc}\n"
         )
-        _log_pending_delivery_refusal(jobs, attempt_id, str(exc))
+        _note_materialize_reason(jobs, attempt_id, str(exc), on_reason=on_reason,
+                                 previous_reason=previous_reason,
+                                 event="delivery-persistence-refused")
         return None
 
 
@@ -591,14 +636,14 @@ def supersede_pending_delivery_for_advance(jobs: Path, predecessor_attempt_id: s
 
 
 def materialize_backstop_due(root, parent_sid, delivery_id) -> bool:
-    """Whether the idempotent materialize backstop may run for one row.
+    """Whether a missing record may still be made for one row.
 
-    Shared by the global sweep below and the exact-attempt scope in
-    ``dispatch-registry.py`` so both honor the same condition: only when the
-    record file is absent AND no prune tombstone exists. A pruned record's
-    tombstone is proof its terminal state was already delivered and retained
-    past retention -- the backstop must never resurrect it as a fresh pending
-    obligation (B1). Read-only: no files are created, moved, or unlinked here.
+    Read by the carriers' creator (`ensure_completion_record`) and by the
+    retire observation: only when the record file is absent AND no prune
+    tombstone exists. A pruned record's tombstone is proof its terminal state
+    was already delivered and retained past retention -- a later call must
+    never resurrect it as a fresh pending obligation (B1). Read-only: no files
+    are created, moved, or unlinked here.
     """
     if not parent_sid or not delivery_id:
         return False
@@ -608,6 +653,81 @@ def materialize_backstop_due(root, parent_sid, delivery_id) -> bool:
         return False
     return not record_file.is_file() \
         and not pending_delivery.tombstone_path(record_file).is_file()
+
+
+RECORD_WAIT_BACKOFF_CAP_SECONDS = 300.0
+
+
+class RecordOutcome(NamedTuple):
+    """What `ensure_completion_record` found: the record path once it exists,
+    else the reason it does not and whether waiting can still change that."""
+
+    path: Path | None
+    reason: str
+    wait: bool
+
+
+def ensure_completion_record(jobs: Path, attempt_id: str, memo: dict, *,
+                             interval: float = 5.0, now: float | None = None) -> RecordOutcome:
+    """The one call a completion carrier makes when it reads the exact record of
+    the execution it waits for and finds none.
+
+    Every carrier of every harness (the Claude rewake hook and its retained
+    successor, the Codex completion observer, the OpenCode turn helper) calls
+    this same function; none decides on its own. It only reaches
+    `materialize_after_terminal_close` -- the idempotent creator the close
+    already used, whose settlement and admission checks keep an unapproved
+    result from becoming a record -- when the record is absent with no
+    tombstone, and then not on every loop: the read-only admission is looked
+    at each time, the creator runs on the first absence, when that admission
+    changes, and when a backoff (the carrier's interval, doubling to
+    ``RECORD_WAIT_BACKOFF_CAP_SECONDS``) has passed. ``memo`` is the caller's own
+    dict and carries that state between its loops; nothing is written to disk
+    for it. ``wait`` is False when no loop can change the answer (no intent, a
+    record that already exists or was pruned, an unpersistable kind).
+    """
+
+    now = time.monotonic() if now is None else now
+    try:
+        row = current_attempt_row(jobs, attempt_id)
+        if row is None:
+            return RecordOutcome(None, "row-missing", True)
+        metadata = row.metadata
+        if row.status != "done":
+            return RecordOutcome(None, "not-closed", True)
+        if metadata.get("delivery_intent") != "1":
+            return RecordOutcome(None, "no-intent", False)
+        if unpersistable_recipient_kind(metadata):
+            return RecordOutcome(None, "recipient-kind-unknown", False)
+        root = jobs.resolve(strict=False).parent
+        if not materialize_backstop_due(root, metadata.get("parent_sid"),
+                                        metadata.get("delivery_id")):
+            record_file = pending_delivery.record_path(
+                root, metadata["parent_sid"], metadata["delivery_id"])
+            if record_file.is_file():
+                return RecordOutcome(record_file, "record-present", False)
+            return RecordOutcome(None, "record-retired", False)
+        admission = owner_delivery_admission(jobs, row.status, metadata)
+    except (JoinContractError, pending_delivery.PendingDeliveryError, OSError,
+            ImportError, ValueError) as exc:
+        return RecordOutcome(None, f"unreadable:{type(exc).__name__}", True)
+    changed = memo.get("admission") != admission
+    memo["admission"] = admission
+    if not changed and now < memo.get("next_at", 0.0):
+        return RecordOutcome(None, memo.get("reason", "waiting"), True)
+    reasons: list[str] = []
+    path = materialize_after_terminal_close(
+        jobs, attempt_id, on_reason=reasons.append, previous_reason=memo.get("logged"))
+    if path is not None:
+        memo.clear()
+        return RecordOutcome(path, "created", False)
+    reason = reasons[-1] if reasons else "not-created"
+    memo["logged"] = (attempt_id, reason)
+    memo["reason"] = reason
+    wait = memo["backoff"] = (interval if "backoff" not in memo else
+                              min(RECORD_WAIT_BACKOFF_CAP_SECONDS, memo["backoff"] * 2))
+    memo["next_at"] = now + wait
+    return RecordOutcome(None, reason, True)
 
 
 _DEAD_RECIPIENT_ROW_FIELDS = (
@@ -985,23 +1105,24 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
                                start_after: str | None = None,
                                registry_start: int | None = None,
                                read_context=None) -> dict[str, int]:
-    """SD-111 P2 trigger 2 + the single declared expiry actor (§2-b-2/§2-c).
+    """The single declared expiry actor (§2-b-2/§2-c) and the retention prune.
 
     Meant to run on the same bounded cadence as ``dispatch-registry.py
     reconcile --apply`` (the existing "dispatch reconcile path" -- no new
-    driver process is introduced; this function is called from there).  Two
-    independent sweeps, neither depending on the other:
+    driver process is introduced; this function is called from there).  It
+    makes no completion record: a record is made by the close's first call or
+    by the carrier waiting for that execution (``ensure_completion_record``).
+    Independent sweeps, neither depending on the other:
 
-    1. **Materialize backstop.** Any row with ``delivery_intent`` stamped
-       that trigger 1 has not yet turned into a record (the crash window
-       between the terminal commit and trigger 1's in-process call) is
-       materialized here, idempotently converging with any other trigger.
+    1. **Owner input.** An owner row's unresolved input is materialized here,
+       idempotently converging with every other trigger.
     3. **Retention prune** (v67): terminal records past retention and orphan
        lock files are unlinked by the bounded prune the HOME retention pass
        also runs -- see ``pending_delivery.prune_bounded`` (its own per-call
        record/time budget, independent of the registry walk).
-       A pruned record leaves a tombstone that sweep 1 honours, so the
-       append-only row never re-materializes a delivered receipt (B1).
+       A pruned record leaves a tombstone that ``materialize_backstop_due``
+       honours, so the append-only row never re-materializes a delivered
+       receipt (B1).
     2. **Expiry.** Any open-state (``pending``/``claimed``/``sent-ambiguous``)
        record whose owning row's recorded launch-time incarnation
        (``parent_runtime_pid``/``parent_runtime_pid_start``, §2-a-5) is
@@ -1026,18 +1147,18 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
     end the returned ``cursor`` is ``None``, otherwise it is the last processed
     relative path.
 
-    A bounded pass whose backstops stop early does not reach the record loop
-    in that pass; the record loop starts once the backstops have reached the
+    A bounded pass whose owner-input walk stops early does not reach the record
+    loop in that pass; the record loop starts once the walk has reached the
     last row. Retention pruning still runs because it reads the records alone.
 
-    The per-row materialize backstops are the expensive part of the registry
-    pass, so a bounded pass resumes them: ``registry_start`` is the row index
+    The per-row owner-input walk is the expensive part of the registry
+    pass, so a bounded pass resumes it: ``registry_start`` is the row index
     to continue from, and a pass cut off by its budget returns the next index
     as ``registry_cursor``. Once they reach the last row, ``registry_cursor``
     is the row count until the record walk finishes, so the next pass goes on
     with the records. The authority view is still parsed from every row on
     every pass. A pass that resumes the record walk (``start_after``) skips
-    the backstops, which finished earlier in the same cycle. Without the
+    the owner-input walk, which finished earlier in the same cycle. Without the
     resume a pass that could not reach the last row restarted at row 0
     forever: on a 10k-row registry the runner re-read the same ~150 rows on
     every pass and never reached the record walk or the duties after it
@@ -1065,7 +1186,7 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
 
     bounded = max_rows is not None or time_budget_s is not None
     root = jobs.resolve(strict=False).parent
-    result = {"materialized": 0, "expired": 0, "skipped": 0,
+    result = {"expired": 0, "skipped": 0,
               "pruned_records": 0, "pruned_locks": 0, "prune_skipped": 0}
     counters = {"rows_read": 0, "records_read": 0, "budget_exhausted": 0}
     registry_complete = True
@@ -1100,7 +1221,7 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
         if attempt_id:
             rows_by_attempt[attempt_id] = metadata
         parsed.append(metadata)
-    # The backstops ran to the last row earlier in this cycle when the record
+    # The owner-input walk ran to the last row earlier in this cycle when the record
     # walk is being resumed; otherwise continue them where the last pass stopped.
     first = len(parsed) if start_after is not None else min(registry_start or 0, len(parsed))
     for index in range(first, len(parsed)):
@@ -1117,20 +1238,11 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
         if attempt_id and metadata.get("worker_type") == "owner":
             from dispatch_owner_input import materialize_unresolved
             materialize_unresolved(jobs, attempt_id)
-        if attempt_id and metadata.get("delivery_intent") == "1":
-            if unpersistable_recipient_kind(metadata):
-                # Its refusal was recorded when the row closed; a stamped kind
-                # never changes, so retrying each sweep only repeats it.
-                result["skipped"] += 1
-            elif materialize_backstop_due(root, metadata.get("parent_sid"),
-                                          metadata.get("delivery_id")) \
-                    and materialize_after_terminal_close(jobs, attempt_id) is not None:
-                result["materialized"] += 1
 
     if registry_complete and start_after is None:
-        # The backstops reached the last row in this pass. If the record walk
+        # The owner-input walk reached the last row in this pass. If the record walk
         # below cannot finish too, the next pass must start at the records,
-        # not at row 0 again: a walk whose backstops end just as the budget
+        # not at row 0 again: a walk whose owner-input pass ends just as the budget
         # does would otherwise restart forever.
         registry_cursor = len(parsed)
     cursor = start_after
@@ -1986,8 +2098,8 @@ def cached_batch_delivery_state(
     ``resolved``: the ledger already closed this delivery. Every child record
     is terminal (acked/expired/rejected) or was pruned after a terminal state.
     ``unmaterialized``: a child row carries intent but has neither a record
-    nor a prune tombstone. Its terminal close or the reconcile backstop owns
-    that record, never a carrier; absence is not resolution.
+    nor a prune tombstone. Its terminal close or the carrier waiting for that
+    execution makes that record; absence is not resolution.
     ``partial``: some child deliveries were retired while another child's
     record is still open. The batch can no longer be sent as one, and the
     open record still owes its delivery, so nothing is resent or completed.

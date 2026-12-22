@@ -1004,6 +1004,7 @@ class A2SharedPublicationTest(SealAbolitionBase):
         record_path = Path(first["revision_dir"]) / P.REVISION_RECORD_NAME
         record = json.loads(record_path.read_text())
         record["spec_base_revision_id"] = "rrev_" + "5" * 32
+        record_path.chmod(0o644)  # published revisions are read-only; damage this one on purpose
         record_path.write_text(json.dumps(record))
         with self.assertRaises(P.ProducerError):
             self.admit(cycle, 0, base_revision="none")
