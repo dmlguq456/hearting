@@ -237,7 +237,7 @@ for(const rs of [routes,[]]){
   // box takes the rows the request zone took: `max` 2 → 0), a press on the box's top line opens the ROUTE popup, and nothing in the middle shows the requests or MESSAGES.
   const start=draw({height:14,requests,extra:lower,rs}),rows=lines(start),tabRow=rows.findIndex(l=>/작업.*소통.*기록/.test(l));
   assert(!rows.some(l=>/\+11|MESSAGES|MEM |REQUESTS|\[k\d+\]/.test(l)),dump(start));
-  assert.deepEqual(start.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow),[],dump(start));
+  assert.deepEqual(start.hits.filter(h=>/^(?:tab:requests$|popup:MESSAGES)/.test(h.action)&&h.row!==tabRow),[],dump(start));
   assert.equal(keys(start).length,0,dump(start));
   if(rs.length){
     assert(start.routeArea&&start.routeArea.max===0,dump(start));
@@ -246,16 +246,17 @@ for(const rs of [routes,[]]){
     assert.deepEqual(clicks(top,rows[top].indexOf('DISPATCH')),['popup:ROUTE'],dump(start));
     assert.equal(rows.filter(l=>/Route (alpha|beta|gamma)/.test(l)).length,3,dump(start));
   }else assert(!start.routeArea&&!rows.some(l=>/^│ ╭─/.test(l)),dump(start));
-  // The requests tab holds them all, scrolling in place at the same height; the count is `↓ 11 more` on its lower border, the request's row presses MESSAGES.
+  // The requests tab holds them all, scrolling in place at the same height; the count is `↓ 11 more` on its lower border, the request's row presses MESSAGES on that request (12-22).
   const all=draw({height:14,requests,extra:lower,rs,tab:'requests'});
   assert(all.routeArea&&all.routeArea.max>0&&lines(all).some(l=>l.includes('12 REQUESTS')),dump(all));
   assert.match(lines(all)[all.routeArea.bottom],/↓\s*11 more/,dump(all));
-  assert.deepEqual(all.hits.filter(h=>h.row===all.routeArea.top+1).map(h=>h.action),['popup:MESSAGES'],dump(all));
+  assert.deepEqual(all.hits.filter(h=>h.row===all.routeArea.top+1).map(h=>h.action),['popup:MESSAGES:request:'+requests[0].id],dump(all));
   assert.deepEqual(keys(all),['[k1]'],dump(all));
   const end=draw({height:14,requests,extra:lower,rs,tab:'requests',scroll:all.routeArea.max});
   assert.deepEqual(keys(end),['[k12]'],dump(end));
 }
-const popup=view.messagesBody({model:{...base,requests},columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?plain(r):r).join('\n');
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const popup=opened({model:{...base,requests},columns:72,cellWidth:cells}).map(plain).join('\n');
 for(const q of requests)assert(popup.includes(q.who),q.id+'\n'+popup);
 """)
 

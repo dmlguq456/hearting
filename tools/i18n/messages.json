@@ -3810,6 +3810,30 @@
    "en": "rejected",
    "ko": "거절"
   },
+  "fleet.session_panel.request_row_answered": {
+   "en": "answered",
+   "ko": "답함"
+  },
+  "fleet.session_panel.request_row_mine": {
+   "en": "My answer",
+   "ko": "내 답"
+  },
+  "fleet.session_panel.request_row_open": {
+   "en": "to answer",
+   "ko": "답할 것"
+  },
+  "fleet.session_panel.request_row_partial": {
+   "en": "partly answered",
+   "ko": "일부 답함"
+  },
+  "fleet.session_panel.request_row_replied": {
+   "en": "replied",
+   "ko": "답 옴"
+  },
+  "fleet.session_panel.request_row_theirs": {
+   "en": "Answer",
+   "ko": "답"
+  },
   "fleet.session_panel.request_state_cancelled": {
    "en": "cancelled",
    "ko": "취소됨"
@@ -3841,6 +3865,22 @@
   "fleet.session_panel.request_unseen_answer": {
    "en": "answer {state}",
    "ko": "답 {state}"
+  },
+  "fleet.session_panel.requests_answer": {
+   "en": "To answer",
+   "ko": "답할 것"
+  },
+  "fleet.session_panel.requests_done": {
+   "en": "Done",
+   "ko": "끝난 것"
+  },
+  "fleet.session_panel.requests_messages": {
+   "en": "Messages",
+   "ko": "메시지"
+  },
+  "fleet.session_panel.requests_wait": {
+   "en": "Waiting",
+   "ko": "기다리는 것"
   },
   "fleet.session_panel.resources_in_use": {
    "en": "in use",
@@ -5114,6 +5154,14 @@
    "en": "The session restarted while work was unfinished. Continue from the existing conversation and verify stopped background work before retrying it.",
    "ko": "재시작으로 끊겼습니다. 기존 대화에서 하던 일을 이어 가세요. 중단된 백그라운드 작업은 상태를 확인한 뒤 다시 실행하세요."
   },
+  "retire.result.gone": {
+   "en": "[retire] {name} target-already-gone{tail} — the retire you booked is closed: that session had already ended (last wait: {waited}).",
+   "ko": "[retire] {name} target-already-gone{tail} — 예약하신 은퇴를 닫았습니다. 그 세션은 이미 끝나 있었습니다(마지막 대기 까닭: {waited})."
+  },
+  "retire.result.held": {
+   "en": "[retire] {name} is still open: it got input after its handoff card ({waited}), so the retire you booked will not run on that card. Ask it for a new handoff, or close its window by hand after reading what it added.",
+   "ko": "[retire] {name}은(는) 아직 열려 있습니다. 인계 카드 뒤에 입력이 더 들어와({waited}) 예약하신 은퇴는 그 카드로는 실행되지 않습니다. 새 인계를 받거나, 덧붙은 내용을 확인한 뒤 창을 직접 닫으세요."
+  },
   "retire.wait.background": {
    "en": "the session still has background work; run the same retire again after it finishes",
    "ko": "세션에 아직 백그라운드 작업이 있습니다. 끝난 뒤 같은 retire를 다시 부르세요"
@@ -5121,6 +5169,10 @@
   "retire.wait.bindings-unknown": {
    "en": "the work assigned to this session could not be read",
    "ko": "이 세션에 맡긴 일의 기록을 읽지 못했습니다"
+  },
+  "retire.wait.card": {
+   "en": "the session got input after its handoff card, so this booking does not run on that card; ask it for a new handoff",
+   "ko": "인계 카드 뒤에 그 세션에 입력이 더 들어왔습니다. 이 예약은 그 카드로는 실행되지 않으니 새 인계를 받으세요"
   },
   "retire.wait.changed": {
    "en": "the session in that window changed after the request; run the same retire again to check the current one",
