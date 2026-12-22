@@ -167,6 +167,34 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
                 self.assertEqual(self.refresh()["status"], "emitted")
                 self.assertEqual(self.lines(), [("delete", RAW)])
 
+    def test_a_marker_already_recorded_as_an_ordinary_file_still_retires_its_tree(self):
+        for bundled in (True, False):
+            with self.subTest(bundled=bundled):
+                self.doCleanups()
+                self.setUp()
+                self.closed(bundled=bundled)
+                self.mark()
+                listing = (self.cycle / LISTING).read_bytes()
+                (self.cycle / LISTING).unlink()           # the marker was written before its list
+                self.refresh()
+                self.assertEqual(self.lines(), [("add", MARKER)])
+                (self.cycle / LISTING).write_bytes(listing)
+                self.assertEqual(self.refresh()["status"], "unchanged")
+                self.delete()
+                self.assertEqual(self.refresh()["status"], "emitted")
+                self.assertEqual(self.lines(), [("add", MARKER), ("delete", RAW)])
+                self.assertEqual(self.refresh()["status"], "unchanged")
+        with self.subTest("a release that did not know markers recorded both"):
+            self.doCleanups()
+            self.setUp()
+            self.closed(bundled=False)
+            self.mark()
+            with patch_split(P, "_observe_retired", return_value=[]):
+                self.refresh()
+            self.delete()
+            self.refresh()
+            self.assertEqual(self.lines(), [("add", LISTING), ("add", MARKER), ("delete", RAW)])
+
     def test_a_run_that_ends_before_the_marker_still_writes_one_line(self):
         self.closed(bundled=False)
         self.mark()

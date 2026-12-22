@@ -9,7 +9,7 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fcntl
 import json
 import os
@@ -118,7 +118,8 @@ def _file_fact(directory: Path, rel: str) -> Tuple[str, str, int, Tuple[int, ...
 
 
 def _observe_retired(directory: Path, document: Mapping[str, Any]) -> List[_RetiredTree]:
-    """The retirement markers of a cycle that its manifest does not carry as they are now.
+    """The retirement markers of a cycle whose word its manifest does not carry yet: they or their file
+    list are new to it, or files they call deleted still have rows.
 
     Found by name and not through the walk, so a refresh that runs out of its budget before it reaches
     the marker does not take the deleted files for files that vanished.  A marker that is wrong about
@@ -129,9 +130,11 @@ def _observe_retired(directory: Path, document: Mapping[str, Any]) -> List[_Reti
     for locator in artifact_directory_bundle.retired_markers(directory):
         try:
             marker = _file_fact(directory, locator)
-            if (declared.get(locator) or {}).get("content_digest") == marker[1]:
-                continue
             retired = artifact_directory_bundle.read_retired(directory, locator)
+            tree = _RetiredTree(retired, None, (marker, _file_fact(directory, retired.file_list)))
+            if (all((declared.get(rel) or {}).get("content_digest") == digest for rel, digest, _size, _fp in tree.facts)
+                    and not any(tree.deleted_row(rel, row) for rel, row in declared.items())):
+                continue                # said already
             for rel, row in declared.items():
                 if row.get("media_type") != artifact_directory_bundle.MEDIA_TYPE:
                     continue
@@ -139,8 +142,7 @@ def _observe_retired(directory: Path, document: Mapping[str, Any]) -> List[_Reti
                 if (body["directory"]["path"] == retired.directory
                         and artifact_directory_bundle.disagreement(retired, body)):
                     raise ProducerError("retired-marker-mismatch", locator)
-            found.append(_RetiredTree(retired, artifact_directory_bundle.retired_places(directory, retired),
-                                      (marker, _file_fact(directory, retired.file_list))))
+            found.append(replace(tree, places=artifact_directory_bundle.retired_places(directory, retired)))
         except (artifact_directory_bundle.DirectoryBundleError, ProducerError, OSError):
             continue
     return sorted(found, key=lambda tree: (-len(tree.retired.directory), tree.retired.locator))
