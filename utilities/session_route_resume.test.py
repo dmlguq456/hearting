@@ -255,6 +255,32 @@ class RunTest(_Base):
         self.assertEqual([r["state"] for r in results], ["refused", "started"])
         self.assertIn("work-parent-recovery-required", results[0]["reason"])
 
+    def test_a_blocked_start_is_not_recorded_started_and_notifies_once(self):
+        # `start` exits 0 even when the route refuses the takeover; its result
+        # state is the refusal. The record must say so, and the session gets
+        # one notice through the existing notice path (same key on a repeat).
+        self.route("a", ts=1, owner="running")
+        blocked = subprocess.CompletedProcess(
+            [], 0,
+            stdout=json.dumps({"state": "needs-attention",
+                               "reason": "replacement-owner-child-unsettled",
+                               "required_action": "resume-later"}) + "\nnext: retry later\n",
+            stderr="")
+        with mock.patch.object(srr.subprocess, "run", return_value=blocked), \
+             mock.patch("session_notice.notify") as notify:
+            results = srr.run("claude", SID)
+        self.assertEqual(results[0]["state"], "needs-attention")
+        self.assertEqual(results[0]["reason"], "replacement-owner-child-unsettled")
+        record = json.loads(srr._result_path("claude", SID).read_text())
+        self.assertEqual(record["routes"][0]["state"], "needs-attention")
+        notify.assert_called_once()
+        key = notify.call_args.kwargs["key"]
+        self.assertEqual(key, "route-resume-blocked:rt-a")
+        with mock.patch.object(srr.subprocess, "run", return_value=blocked), \
+             mock.patch("session_notice.notify") as again:
+            srr.run("claude", SID)
+        self.assertEqual(again.call_args.kwargs["key"], key)
+
     def test_timeout_and_exec_failure_are_recorded_and_the_walk_continues(self):
         self.route("a", ts=1, owner="running")
         self.route("b", ts=2, owner="running")

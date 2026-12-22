@@ -324,6 +324,55 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertEqual(result["reason"], "replacement-owner-child-unsettled", result)
         self.assertEqual((self.cleaned, self.calls, self.claims()), ([("att-child", True)], [], []))
 
+    def test_a_proven_dead_open_child_is_settled_by_one_start(self):
+        # The reboot shape: the owner's stage child row is still open, but the
+        # process proof already shows it dead (host-reboot). One start closes it
+        # through the exact-dead reconcile and launches the replacement; a
+        # second start closes and launches nothing again.
+        self.reseed(note="dead-exact-pid", failure_class="contract")
+        child = {**self.owner, "attempt_id": "att-child", "parent_attempt_id": "att-owner",
+                 "worker_type": "stage", "dispatch_depth": "2", "route_node": "execute",
+                 "note": "dead-exact-pid", "failure_class": "contract"}
+        child.pop("replacement_input_digest")
+        self.write(child, status="open")
+        self.quiet["att-child"] = ("quiescent", "host-reboot", None)
+        settled = []
+
+        def reconcile(jobs, row):
+            settled.append(row.attempt_id)
+            self.set_status("att-child", "done")
+            return {"attempt_id": row.attempt_id, "closed": True, "reason": "host-reboot"}
+
+        with mock.patch("dispatch_completion_join.exact_attempt_row",
+                        side_effect=lambda jobs, attempt: SimpleNamespace(attempt_id=attempt)), \
+             mock.patch("dispatch_completion_join.reconcile_exact_dead_attempt", side_effect=reconcile):
+            result = self.start()
+            self.assertEqual(result["state"], "running", result)
+            self.assertEqual(settled, ["att-child"])
+            self.assertEqual(self.cleaned, [("att-child", True)])
+            self.assertEqual(len(self.calls), 1)
+            again = self.start()
+            self.assertEqual(again["state"], "running", again)
+            self.assertEqual((settled, len(self.calls)), (["att-child"], 1))
+
+    def test_a_runtime_dead_owner_with_an_unsettled_child_shows_the_refusal_not_owner_failed(self):
+        # The runtime ended under this owner (no FAIL/BLOCKED verdict of its
+        # own) and its child is still unsettled: the start must name the
+        # replacement refusal, not tell the person the owner ended FAIL.
+        self._provider_error_owner()
+        self.set_status("att-owner", "done", supervisor_lease="flock-v1",
+                        supervisor_lease_file="/unused")
+        child = {**self.owner, "attempt_id": "att-child", "parent_attempt_id": "att-owner",
+                 "worker_type": "stage", "dispatch_depth": "2", "route_node": "execute",
+                 "note": "dead-exact-pid", "failure_class": "contract"}
+        child.pop("replacement_input_digest")
+        self.write(child, status="open")
+        self.quiet["att-child"] = ("live", "attempt-descendant-live", 99)
+        result = self.start()
+        self.assertEqual(result["reason"], "replacement-owner-child-unsettled", result)
+        self.assertNotIn("owner ended FAIL", result["next_step"])
+        self.assertEqual((self.calls, self.claims()), ([], []))
+
     # -- 3: the sealed release is not the installed one --------------------------------
     def _drift_setup(self):
         import hearting_gates

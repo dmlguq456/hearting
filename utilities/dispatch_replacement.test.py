@@ -4855,6 +4855,51 @@ class ReplacementTest(unittest.TestCase):
                 R._settle_terminal_cleanup(self.jobs,rows,'att-source',rows['att-source'][1])
             self.assertEqual(calls,expected,state)
 
+    def _owner_with_open_child(self):
+        self._owner()
+        child={**self.meta,'attempt_id':'att-child','parent_attempt_id':'att-source',
+               'worker_type':'stage','dispatch_depth':'2','route_node':'execute'}
+        self.write(child,'open',append=True)
+        return child
+
+    def test_cleanup_settles_a_proven_dead_open_child_once_then_claim_succeeds(self):
+        # setUp's quiescence stands in for the host-reboot proof: the child is
+        # open but proven dead, so cleanup closes it through the exact-dead
+        # reconcile (mocked to flip the row like the real subprocess) and the
+        # claim that follows no longer sees an unsettled child.
+        self._owner_with_open_child()
+        settled=[]
+        def reconcile(jobs,row):
+            settled.append(row.attempt_id)
+            self.jobs.write_text(self.jobs.read_text().replace('\topen\t','\tdone\t'))
+            return {'attempt_id':row.attempt_id,'closed':True,'reason':'host-reboot'}
+        with mock.patch('dispatch_completion_join.exact_attempt_row',
+                        side_effect=lambda jobs,attempt:SimpleNamespace(attempt_id=attempt)), \
+             mock.patch('dispatch_completion_join.reconcile_exact_dead_attempt',side_effect=reconcile), \
+             mock.patch.object(D,'resolve_attempt_cleanup',return_value={}) as cleanup:
+            rows=R._rows(self.jobs.read_text().splitlines())
+            R._settle_terminal_cleanup(self.jobs,rows,'att-source',rows['att-source'][1])
+            # A second cleanup over the same stale rows closes nothing twice.
+            R._settle_terminal_cleanup(self.jobs,rows,'att-source',rows['att-source'][1])
+        self.assertEqual(settled,['att-child'])
+        self.assertEqual(cleanup.call_args_list,[mock.call(self.jobs,'att-child',apply=True)])
+        self.assertEqual(self.claim()['original_attempt_id'],'att-source')
+
+    def test_cleanup_leaves_an_unproven_open_child_for_the_claim_to_refuse(self):
+        self._owner_with_open_child()
+        rows=R._rows(self.jobs.read_text().splitlines())
+        def quiescence(meta,terminal_receipt=False):
+            state='unverifiable' if meta.get('attempt_id')=='att-child' else 'quiescent'
+            return SimpleNamespace(state=state,reason='no-proof')
+        with patch_split(D,'attempt_process_quiescence',side_effect=quiescence), \
+             mock.patch('dispatch_completion_join.reconcile_exact_dead_attempt',
+                        side_effect=AssertionError('unproven child closed')), \
+             mock.patch.object(D,'resolve_attempt_cleanup',return_value={}):
+            R._settle_terminal_cleanup(self.jobs,rows,'att-source',rows['att-source'][1])
+            with self.assertRaises(D.DispatchContractError) as caught:
+                self.claim()
+        self.assertEqual(caught.exception.reason,'replacement-owner-child-unsettled')
+
     def test_release_drift_follows_the_release_and_identity_stays_strict(self):
         replay=R.launch_input(self.jobs,'att-source',R._rows(self.jobs.read_text().splitlines())['att-source'][1])
         old={**replay,'launch_home':'/releases/v-old','resolved':{'model':'m1','permission_mode':'default'}}

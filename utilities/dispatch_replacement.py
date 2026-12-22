@@ -787,11 +787,33 @@ def _settle_terminal_cleanup(jobs, rows, aid, source):
 
     The same signal-free, compare-and-set authority the join and reconcile use.
     A live process, an open row or an unproven cleanup is left untouched; the lock-held
-    `death_proof` and `_children_quiescent` still make the only decision.
+    `death_proof` and `_children_quiescent` still make the only decision. One exception:
+    an open child whose death the process proof already shows (for example a host
+    reboot) is closed first through the same exact-dead reconcile a hand run uses, so
+    that check can pass; anything the proof cannot show stays for it to refuse.
     """
     targets = [aid] + (_owned_children(rows, aid) if source.get('worker_type') == 'owner' else [])
     for target in targets:
         fields, meta = rows[target]
+        if fields[1] in {'open', 'running'}:
+            # The source attempt itself is judged by the death proof; only its
+            # proven-dead open children are closed here.
+            if target == aid:
+                continue
+            if DC.attempt_process_quiescence(meta).state != 'quiescent':
+                continue
+            fresh = _rows(Path(jobs).read_text(encoding='utf-8').splitlines()).get(target)
+            if not fresh or fresh[0][1] not in {'open', 'running'}:
+                continue
+            try:
+                import dispatch_completion_join as JOIN
+                settled = JOIN.reconcile_exact_dead_attempt(
+                    Path(jobs), JOIN.exact_attempt_row(Path(jobs), target))
+            except (OSError, ValueError, TypeError, RuntimeError):
+                continue
+            if settled.get('closed'):
+                DC.resolve_attempt_cleanup(jobs, target, apply=True)
+            continue
         if fields[1] not in {'done', 'cancelled', 'killed'}:
             continue
         if DC.attempt_process_quiescence(meta, terminal_receipt=True).state in {'quiescent', 'live'}:
