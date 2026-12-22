@@ -229,11 +229,9 @@ class PeerPaneReference(unittest.TestCase):
                     expected_cells = _expand(expected["cells"])
                     # The pane slice includes the shared key guide. Apply the
                     # same exact, approved scroll-help delta as the full oracle.
-                    from tools.fleet.tests.test_explorer_oracle import normalize_new_tree_viewport_row
-                    expected_cells, expected_full_hits = normalize_new_tree_viewport_row(
-                        [[list(cell) for cell in row] for row in frame.cells], expected_cells,
-                        [[hit.y, hit.x0, hit.x1, list(hit.action)] for hit in frame.hits],
-                        expected["hits"], frame.tree_scroll)
+                    from tools.fleet.tests.test_explorer_oracle import normalize_help_row
+                    expected_cells = normalize_help_row(
+                        [[list(cell) for cell in row] for row in frame.cells], expected_cells)
                     expected_cells = [row[SEPARATOR:] for row in expected_cells[5:]]
                     expected_cells = _lane_gutter_delta(frame, vm, expected_cells)
                     expected_cells = _arrow_glyph_delta(expected_cells)
@@ -243,7 +241,7 @@ class PeerPaneReference(unittest.TestCase):
                     expected_cells = _eight_marks_delta(expected_cells)
                     expected_cells = _stage_count_delta(expected_cells)
                     expected_hits = [[hit[0] - 5, hit[1] - SEPARATOR, hit[2] - SEPARATOR, hit[3]]
-                                     for hit in expected_full_hits
+                                     for hit in expected["hits"]
                                      if hit[0] >= 5 and hit[1] >= SEPARATOR]
                     if actual_cells != expected_cells:
                         mismatch = next(((row, col, expected_cells[row][col], actual_cells[row][col])

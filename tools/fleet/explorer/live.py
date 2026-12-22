@@ -2326,6 +2326,7 @@ def _peer_session_views(session_rows, session_index, now, snapshot):
             other = record.get("recipient" if request.get("side") == "out" else "requester") or {}
             request["harness"] = other.get("harness") if other.get("harness") in HARNESSES else ""
             request["opened"] = when_text(_num(record.get("created")), now)
+            request["since"] = _num(record.get("updated")) or 0       # what ``age`` counts from
             request["state_text"] = request_state_text(record, now)
         if messages or requests:
             views[row["tag"]] = {"messages": messages, "requests": requests}
