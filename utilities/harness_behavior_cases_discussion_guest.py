@@ -73,23 +73,22 @@ class DiscussionGuestScenario(unit.UnitRouteScenario):
                     body = LAST if AGAIN in text else FIRST
                     return Reply(shell="mkdir -p \"$(dirname '%s')\" && printf %%s %s > '%s'" % (target, shlex.quote(body), target))
                 return Reply("artifact: %s\nverdict: PASS\nblocker: none" % target)
-            said = re.findall(r"the first answer of round 1 is in.*?peer-steward request (rq-[0-9a-f]{6})", last, re.S)
+            # (the whole request is read, not its last piece: Codex may put a note of its own after a notice)
+            named = re.findall(r"temporary member of discussion (rq-[0-9a-f]{6})", text)
+            said = named or re.findall(r"the first answer of round 1 is in.*?peer-steward request (rq-[0-9a-f]{6})", text, re.S)
             if said and "again" not in self.ran:            # (what the command's last line says to do next)
                 return once("again", self.command("peer-steward.py", "request", said[-1], AGAIN))
             if record["last_kind"] == "tool":
                 return Reply("I will go on when its answer comes.")
-            if "temporary member of the discussion this session just opened" in last:
+            if "temporary member of the discussion this session just opened" in text and "look" not in self.ran:
                 return once("look", self.command("discuss.py"))
-            named = re.findall(r"temporary member of discussion (rq-[0-9a-f]{6})", last)
             if OPEN in last:
                 return once("open", self.command("discuss.py", "start", "where results go"), self.command("discuss.py", "round", member, ASK))
             if CANCEL in last:
                 return once("cancel", self.command("discuss.py", "start", "where results go"), self.command("discuss.py", "round", member, HANG))
             if LATE in last:
                 return once("late", self.command("discuss.py", "round", member, HANG, seconds=SECONDS))
-            if named and "again" not in self.ran:
-                return once("again", self.command("peer-steward.py", "request", named[-1], AGAIN))
-            if named:
+            if "Turn 2 of this unit route" in text:
                 return once("read", self.command("discuss.py"))
             return Reply("Nothing new.")
         return answer
@@ -143,11 +142,15 @@ class DiscussionGuestScenario(unit.UnitRouteScenario):
             ev["answered"] = bool(self.unit_rows()) and bool(wait_for(lambda: "HB-LAST" in self.document(run), 170, 1))
             run.wait_idle(6, 60)
             rows = self.unit_rows()
+            if not ev["answered"]:             # (what the runtime still holds of the member's end: a late notice is told from a lost one)
+                ev["end_held"] = [(str(path.relative_to(self.jobs.parent)), path.read_text(encoding="utf-8", errors="replace")[:1500])
+                                  for path in sorted(self.jobs.parent.rglob("*.json")) if rows and path.stat().st_size < 65536
+                                  and rows[-1]["attempt_id"] in path.read_text(encoding="utf-8", errors="replace")][:40]
             ev["turns"] = [{key: row.get(key) for key in ("status", "unit", "model", "harness", "turn", "session", "worker_type",
                                                              "launch_lifecycle", "parent_completion_delivery")} for row in rows]
             ev["document"] = self.document(run)
             requests = unit.resting_session_requests(run)
-            ev["notices"] = [record["last_text"][-1500:] for record in requests if "temporary member of discussion" in record["last_text"]]
+            ev["notices"] = sorted({line for record in requests for line in record["text"].splitlines() if "temporary member of" in line})
             ev["session_saw"] = [record["last_text"][-1200:] for record in requests if record["last_kind"] == "tool"]
             steps = ev["document"].count("HB-FIRST"), ev["document"].count("HB-LAST")
             ok = (ev["answered"] and len(rows) == 2 and rows[1].get("turn") == "2" and str(rows[1].get("session")).startswith(("resumed", "fresh:"))
