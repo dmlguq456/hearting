@@ -1973,7 +1973,6 @@ def _route_autoclose(artifact_root, trigger, route=None):
         print(f"route_autoclose error={type(exc).__name__}",file=sys.stderr)
 
 
-@compose_command_snapshot
 def _held_elsewhere(route_id, jobs):
     """Whether another session holds this handed-on route; the caller's answer is then printed."""
     from work_start import handed_route_refusal
@@ -1985,6 +1984,7 @@ def _held_elsewhere(route_id, jobs):
     return bool(refusal)
 
 
+@compose_command_snapshot
 def main():
     from dispatch_parent_completion import default_parent_harness
     p=argparse.ArgumentParser(allow_abbrev=False)
