@@ -108,7 +108,8 @@ A bad value is refused as `policy-invalid` (exit 64), never guessed. Every tick 
 **A failed or partial capture never replaces the last good state.** A generation is published only after every digest
 matches; a record is written only after its generation verified; a failed publication leaves the last record and the
 last generation untouched and the next tick retries. A full generation whose record failed is published by the next
-tick as a record pointing at it.
+tick as a record pointing at it. A tick that finds the memory store being written by another command, such as a long
+exchange, ends as `record-deferred` (exit 0) instead of failing its unit; if that lasts, `check --latest` says `stale`.
 
 **Freshness.** `check --latest --max-age-minutes N` judges the last tick, not the age of the newest generation, so an
 idle host with nothing new to save is not stale and a host whose ticker stopped is. `age_minutes` is still the

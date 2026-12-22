@@ -1320,6 +1320,28 @@ class CadenceTests(ExchangeFixture):
         self.assertEqual((healed["status"], self.ops()), ("record-published", ops + 1))
         self.assertEqual(self.stored_record()["generation"], self.gens()[-1].name)
 
+    def test_a_store_another_command_is_writing_defers_the_scheduled_record_and_lasting_that_way_goes_stale(self):
+        """A long exchange holds the store's write lock past the wait of one command; the next tick writes the record."""
+        self.without_opencode()
+        self.tick(0)
+        good_record, ops = self.mem("a", "recovery-records").stdout, self.ops()
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.55))
+        writer = sqlite3.connect(self.root / "store-a" / "memory.db", isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        busy = self.tick(60)
+        self.assertEqual((busy["status"], busy["exit"], busy["record"]["status"]), ("record-deferred", 0, "memory-busy"))
+        self.assertEqual((self.mem("a", "recovery-records").stdout, self.ops()), (good_record, ops))
+        checked = rec.check_latest(backup_root=str(self.backup), env=self.with_store(self.host, "a"), max_age_minutes=10,
+                                   now=self.t0 + dt.timedelta(minutes=12))
+        self.assertEqual((checked["status"], checked["exit"], checked["stale_basis"]), ("stale", 1, "last-tick"))
+        # A person who runs the snapshot is told that the record was not written.
+        by_hand = self.publish()
+        self.assertEqual((by_hand["status"], by_hand["exit"], by_hand["record"]["status"]),
+                         ("record-publish-failed", 1, "memory-busy"))
+        writer.execute("ROLLBACK")
+        self.assertEqual((self.tick(120)["status"], self.ops()), ("record-published", ops + 1))
+
     # -- policy and the public command ---------------------------------------------------------
 
     def test_knobs_come_from_the_shared_policy_environment_and_bad_values_are_refused(self):

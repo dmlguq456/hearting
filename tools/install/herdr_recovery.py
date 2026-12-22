@@ -1168,7 +1168,7 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
                       "published_at": _iso(when), "pending_since": None}
                 _cadence_save(ns, cs)
             except RecoveryError as exc:
-                result.update(record={"status": exc.code, "detail": exc.detail}, exit=1, status="record-publish-failed")
+                result.update(_unpublished(exc, cadence))
         result["ages"] = _ages(cs, (gen, verified), when)
         return result
 
@@ -1207,6 +1207,14 @@ def _plan_cadence(cs, latest, digest, fingerprint, saved_at, when, policy, publi
     return {"mode": "full" if full_due else "record"}
 
 
+def _unpublished(exc: RecoveryError, tick: bool) -> dict:
+    """The outcome of a record that was not written. A tick that met another writer of the memory store did not fail:
+    the next one writes the record, and ``check --latest`` reports a save that stays behind."""
+    deferred = tick and exc.code == "memory-busy"
+    return {"record": {"status": exc.code, "detail": exc.detail}, "exit": 0 if deferred else 1,
+            "status": "record-deferred" if deferred else "record-publish-failed"}
+
+
 def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, identity, endpoint, env, when,
                   mem_cli, base) -> dict:
     """Publish the layout and native-ID mapping alone; conversations come from the newest full generation."""
@@ -1227,8 +1235,7 @@ def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, 
     try:
         result["record"] = publish_record_for(doc, manifest_digest, f"{identity}/{endpoint}/{name}", env, mem_cli, now=when)
     except RecoveryError as exc:
-        result.update(record={"status": exc.code, "detail": exc.detail}, exit=1, status="record-publish-failed",
-                      ages=_ages(cs, latest, when))
+        result.update(_unpublished(exc, True), ages=_ages(cs, latest, when))
         return result                              # nothing advanced: the last record stays, the next tick retries
     cs = {**cs, "published_digest": digest, "published_generation": name, "published_at": _iso(when),
           "pending_since": None, "checked_at": _iso(when)}
@@ -1419,6 +1426,8 @@ def publish_record_for(doc, digest, pointer, env, mem_cli=None, now=None) -> dic
     except (OSError, subprocess.SubprocessError) as exc:
         raise RecoveryError("record-publish-failed", "memory command did not run") from exc
     if done.returncode != 0:
+        if "database is locked" in (done.stderr or ""):
+            raise RecoveryError("memory-busy", "another command is writing the memory store")
         raise RecoveryError("record-publish-failed", (done.stderr or done.stdout).strip().splitlines()[-1][:120]
                             if (done.stderr or done.stdout).strip() else f"exit {done.returncode}")
     found = [r for r in read_records(env, mem_cli)[0] if r.get("source_key") == key and r["body"] == body]
