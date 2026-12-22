@@ -149,6 +149,55 @@ class EntranceFixture(unittest.TestCase):
         return E.recent_rows(self.root, limit=limit)
 
 
+class CycleWalkReadTests(EntranceFixture):
+    """The scan opens no marker and no second record for a folder with no execution folder."""
+
+    def _shapes(self):
+        ids = {}
+        for index, shape in enumerate(("sealed", "open", "no_record", "no_marker", "legacy", "newest")):
+            date = f"2026-01-0{index + 1}"
+            ids[shape] = self.cycle("2026-01-01_shapes", f"{date}_{shape}",
+                                    [("artifacts/report.md", f"# {shape}\n\nBody.\n")])
+        campaign = self.root / "campaigns/2026-01-01_shapes"
+        records = self.root / ".runtime/artifact-producer/v1/cycles"
+        (campaign / "2026-01-02_open/manifest.json").unlink()
+        (records / f"{ids['no_record']}.json").unlink()
+        (campaign / "2026-01-04_no_marker/.cycle.json").unlink()
+        (campaign / "cycles").mkdir()
+        (campaign / "2026-01-05_legacy").rename(campaign / "cycles" / ids["legacy"])
+        (campaign / E.artifact_meta.META_NAME).write_text("{}", encoding="utf-8")  # reads every record once
+        return ids
+
+    def _scan(self, **kwargs):
+        reads = []
+        real = Path.read_text
+
+        def read_text(path, *args, **kw):
+            reads.append(path.name)
+            return real(path, *args, **kw)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            return E.scan(self.root, **kwargs), reads
+
+    def test_old_and_record_less_shapes_scan_as_when_every_folder_is_opened(self):
+        import artifact_request
+        self._shapes()
+        short, _ = self._scan()
+        with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
+            opened, _ = self._scan()
+        self.assertEqual(short, opened)
+        self.assertEqual(short["totals"], {"campaigns": 1, "cycles": 6, "open": 1})
+        self.assertEqual(len(short["recent"]), 5)
+
+    def test_a_folder_without_executions_costs_no_marker_and_no_second_record_read(self):
+        ids = self._shapes()
+        _, reads = self._scan(recent_limit=1)
+        self.assertEqual(reads.count(".cycle.json"), 0)
+        for shape in ("sealed", "open", "no_marker", "legacy"):
+            self.assertEqual(reads.count(f"{ids[shape]}.json"), 1, shape)
+        self.assertEqual(reads.count(f"{ids['newest']}.json"), 2)  # and once for its `recent` row
+
+
 class DeterminismTests(EntranceFixture):
     def test_markdown_path_hash_is_escaped_but_journal_fragment_is_preserved(self):
         anchor = "art_" + "a" * 32 + "-arev_" + "b" * 32
