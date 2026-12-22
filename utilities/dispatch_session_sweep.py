@@ -222,11 +222,11 @@ class AddressedRecords(list):
 
     __slots__ = ("complete", "stale_inbox", "settle_only")
 
-    def __init__(self, items=(), *, complete: bool = True, stale_inbox: bool = False, settle_only=None):
+    def __init__(self, items=(), *, complete: bool = True, stale_inbox: bool = False):
         super().__init__(items)
         self.complete = complete
         self.stale_inbox = stale_inbox
-        self.settle_only = list(getattr(items, "settle_only", ()) if settle_only is None else settle_only)
+        self.settle_only = list(getattr(items, "settle_only", ()))
 
 
 def _inbox_root(root: Path) -> Path:
