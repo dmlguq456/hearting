@@ -5862,6 +5862,18 @@
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
   },
+  "session_shell.panel_off_node": {
+   "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`.",
+   "ko": "패널 꺼짐 — Node가 없습니다. Node 20.9.0 이상을 설치한 뒤 `hearting session shell enable`을 실행하세요."
+  },
+  "session_shell.panel_off_not_ready": {
+   "en": "panel off — it is not prepared yet. Run `hearting session shell enable`; it prepares it or says why it cannot.",
+   "ko": "패널 꺼짐 — 패널 준비가 끝나지 않았습니다. `hearting session shell enable`을 실행하면 준비하거나 못 하는 까닭을 알려 줍니다."
+  },
+  "session_shell.panel_off_npm": {
+   "en": "panel off — npm is missing. Install npm, then run `hearting session shell enable`.",
+   "ko": "패널 꺼짐 — npm이 없습니다. npm을 설치한 뒤 `hearting session shell enable`을 실행하세요."
+  },
   "session_shell.tidy_done": {
    "en": "Memory tidied · {text}",
    "ko": "기억 정리 · {text}"
