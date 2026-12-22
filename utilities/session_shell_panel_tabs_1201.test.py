@@ -88,6 +88,7 @@ const out=(Array.isArray(given)?given:given.cases).map(c=>{
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
+  args.tabGap=false;   // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
   const v=pv.render(args);
   const lean={rows:v.rows.map((r,i)=>undress(i?r:unflag(r))),hits:v.hits.filter(h=>h.action!=='steward')};
   if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),
@@ -357,7 +358,10 @@ def with_this_tab_row(old):
         return start, source.index("spacers.add(top.length);top.push([]);}\n", start) + len("spacers.add(top.length);top.push([]);}\n")
     now = RENDERER.read_text(encoding="utf-8")
     (i, j), (a, b) = block(old), block(now)
-    return old[:i] + now[a:b] + old[j:]
+    # (12-22: the empty row over the tab row is this renderer's alone; these scenes set it aside, `args.tabGap`.)
+    gap = "        if(tabGap&&(title||now)){tabGapAt=top.length;top.push([]);}\n"
+    assert gap in now[a:b]
+    return old[:i] + now[a:b].replace(gap, "") + old[j:]
 
 
 def pictures(width):

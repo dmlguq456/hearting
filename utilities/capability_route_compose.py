@@ -33,6 +33,7 @@ from capability_route_base import (
 from capability_route_continuation import (
     worktree_mutating_scope,
 )
+from capability_route_nodes import _frame_node
 
 
 # ---------------------------------------------------------------------------
@@ -1254,6 +1255,40 @@ def _filter_top_pins(pins):
                 pin["model"] = pin["effort"] = None
         kept[target] = pin
     return kept, warnings
+
+
+def _off_tier_pin_warnings(route):
+    """One line for each pin naming a model tier the user's OpenCode config has turned `off`.
+
+    The launcher refuses such a start (`profile-not-set`), so compose says it while the pin can
+    still be changed. It reads the launcher's own profile resolution and refuses nothing."""
+    pins = ROUTE_AUTHORITY.selection_pin_rows(route)
+    if not pins or route.get("effective_intensity") == "direct":
+        return []
+    launches = [("owner", route.get("owner_model_profile"))]
+    for node in route.get("nodes", []):
+        worker_type = "frame" if _frame_node(node) else ROUTE_AUTHORITY.node_pin_worker_type(node)
+        if node.get("worker_type") != "owner" and (worker_type == "frame" or node.get("dispatch_depth") == 2
+                                                  or route.get("capability") == "unit"):
+            launches.append((worker_type, node.get("model_profile")))
+    from model_profile import ModelProfileError, ProfileNotSet, resolve_runtime_profile
+    warnings = []
+    for worker_type, profile in launches:
+        pin = ROUTE_AUTHORITY.selection_pin_from_rows(pins, worker_type=worker_type)
+        if not profile or not pin or pin["harness"] != "opencode":
+            continue
+        target = ROUTE_AUTHORITY.pin_target(worker_type)
+        target = target if target in pins else "worker"
+        try:
+            resolve_runtime_profile("opencode", profile, source_root=ROOT)
+        except ProfileNotSet as exc:
+            line = (f"warning=pin-tier-off:{target}: {exc}; a start with this pin is refused -- turn the tier "
+                    f"on, or move the pin with `start --pin {target}=<harness>`")
+            if line not in warnings:
+                warnings.append(line)
+        except ModelProfileError:
+            pass   # the launcher reports any other profile error itself
+    return warnings
 
 
 def _compose_default_children(pins=None):

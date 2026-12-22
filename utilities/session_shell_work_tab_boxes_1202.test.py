@@ -226,6 +226,7 @@ const out=given.cases.map(c=>{
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.questions)args.brief=()=>given.questions[c.questions];
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
+  args.tabGap=false;   // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
   if(c.probe)return {gives:!!pv.render(args,true)};
   const v=pv.render(args);
   const rows=v.rows.map(r=>r.map(p=>p.text).join(''));
