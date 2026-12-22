@@ -137,8 +137,14 @@ class ConnectTest(unittest.TestCase):
                 back = self.connect(name)
                 self.assertEqual((back["status"], back["exit"]), ("connected", 0))
                 self.assertEqual(len(back["lines"]), 2)             # its rows were there: nothing was added
-                self.assertEqual(sorted(self.enabled()), sorted(ALL))
+                self.assertEqual(self.path.read_text(), text)       # the list too: its order breaks ties
                 self.assertEqual(self.connect(name)["status"], "unchanged")
+
+    def test_a_list_in_an_order_of_its_own_keeps_it_and_the_new_name_goes_last(self):
+        self.cli("codex")
+        self.policy(None, routing_config.render(ALL).replace("[claude, codex, opencode]", "[opencode, claude]", 1))
+        self.connect("codex")
+        self.assertEqual(self.enabled(), ["opencode", "claude", "codex"])
 
     def test_the_last_one_stays(self):
         self.policy(["codex"])
@@ -225,6 +231,66 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(run("disconnect")[0], installer.EXIT_USAGE)
         self.assertEqual(run("connect", "gemini")[0], installer.EXIT_USAGE)
 
+    # -- an install from before the policy file --------------------------------------------
+    def installed(self, *names):
+        for name in names:
+            record = installer.paths.harness_state_dir(name, "global") / "activation.json"
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text("{}")
+
+    def test_connecting_one_more_keeps_the_ones_already_in_use(self):
+        for name in ALL:
+            self.cli(name)
+        self.installed("claude", "codex")
+
+        def activate(name):
+            self.installed(name)
+            installer._ensure_routing([name])
+            return {"exit": 0}
+        added = harness_connect.connect("opencode", ("claude", "codex"), activate)
+        self.assertEqual((added["status"], self.enabled()), ("connected", list(ALL)))
+
+    def install(self, *names):
+        driver = mock.Mock()
+        driver.install.side_effect = lambda *args, **kwargs: self.installed(*names) or {"actions": [], "blocked": False}
+        with mock.patch.object(installer, "get_driver", return_value=driver), \
+                mock.patch.object(installer.bootstrap, "restore_memory", return_value={"action": "skipped", "detail": ""}), \
+                mock.patch.object(installer.bootstrap, "install_launchers", return_value=[]), \
+                mock.patch.object(installer, "_ensure_session_shell"), \
+                mock.patch.object(installer.host_probes, "run", return_value=[]), \
+                mock.patch.object(installer.node_runtime, "ensure_node",
+                                  return_value={"id": "host.node-runtime", "status": "ok", "detail": ""}):
+            return installer.cmd_install(installer.build_parser().parse_args(
+                ["install", *(part for name in names for part in ("--runtime", name)), "--yes"]))
+
+    def test_only_a_first_install_picks_by_sign_in(self):
+        self.cli("claude")
+        self.cli("codex", signed=False)
+        self.assertEqual(self.install("claude", "codex")["exit"], 0)
+        self.assertEqual(self.enabled(), ["claude"])
+        # destructive-ok: reason=stand in for an older install that never had the file; boundary=the policy file under this test's temporary HOME
+        self.path.unlink()
+        self.assertEqual(self.install("claude", "codex")["exit"], 0)
+        self.assertEqual(self.enabled(), ["claude", "codex"])
+
+    def test_adding_a_runtime_to_an_older_install_keeps_the_others(self):
+        for name in ALL:
+            self.cli(name)
+        self.installed("claude", "codex")
+        self.install("opencode")
+        self.assertEqual(self.enabled(), list(ALL))
+
+    def test_the_release_installer_knows_an_older_install(self):
+        self.assertFalse(distribution._runtime_installed())
+        for name in ALL:
+            for record in ("activation.json", "manifest.json"):
+                with self.subTest(name=name, record=record), tempfile.TemporaryDirectory() as home, \
+                        mock.patch.object(distribution, "_runtime_home", side_effect=lambda runtime: Path(home) / runtime):
+                    self.assertFalse(distribution._runtime_installed())
+                    (Path(home) / name / ".harness").mkdir(parents=True)
+                    (Path(home) / name / ".harness" / record).write_text("{}")
+                    self.assertTrue(distribution._runtime_installed())
+
     # -- a first install ------------------------------------------------------------------
     def test_activation_asks_no_cli_and_the_install_then_connects_what_is_signed_in(self):
         self.cli("claude")
@@ -269,7 +335,8 @@ class ConnectTest(unittest.TestCase):
                     self.assertEqual(bool(lines), asked)
         self.assertIn("codex", lines[-2])
         broken = {"runtimes": ["codex"], "report": {"routing_config": {"status": "created"}}}
-        self.assertEqual(distribution._first_connection(Path(self.tmp.name), broken), [])
+        said, = distribution._first_connection(Path(self.tmp.name), broken)
+        self.assertIn("harness connection: unchanged", said)
 
 
 if __name__ == "__main__":

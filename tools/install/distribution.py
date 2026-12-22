@@ -1528,11 +1528,18 @@ def _activate_release(root: Path, runtimes: Iterable[str]) -> dict:
     }
 
 
+def _runtime_installed() -> bool:
+    """Hearting already works in some runtime here: an install from before managed releases has no
+    release state, but it is not a first one."""
+    return any(os.path.lexists(_runtime_home(runtime) / ".harness" / record)
+               for runtime in RUNTIMES for record in ("activation.json", "manifest.json"))
+
+
 def _first_connection(root: Path, activation: dict) -> list[str]:
     """Connect what is signed in after a first install, and the table that says so.
 
     Only for a policy file this activation made. Activation asks no runtime CLI, so the sign-in
-    check runs here; if it cannot, the file stays as made and nothing is said.
+    check runs here; if it cannot, the file stays as made and one line says so.
     """
     report = activation.get("report")
     rows = report.get("runtimes") if isinstance(report, dict) else None
@@ -1546,9 +1553,9 @@ def _first_connection(root: Path, activation: dict) -> list[str]:
             env={**os.environ, "AGENT_HOME": str(root)}, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=90)
         lines = json.loads(done.stdout)["lines"]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return []
-    return [line for line in lines if isinstance(line, str)] if isinstance(lines, list) else []
+        return [line for line in lines if isinstance(line, str)]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        return [f"harness connection: unchanged (sign-in not checked: {type(exc).__name__}); see `hearting connect`"]
 
 
 def _model_follow_lines_of(report) -> list[str]:
@@ -6165,6 +6172,7 @@ def _install_or_update(
         previous_state = _load_state()
         if bootstrap and previous_state:
             bootstrap = False
+        first_install = bootstrap and not _runtime_installed()
         if not bootstrap and not previous_state:
             raise DistributionError("no managed release is installed")
         release = _release_metadata(repository, version)
@@ -6493,7 +6501,7 @@ def _install_or_update(
                 file=sys.stderr,
             )
         preserved, report_lines = _activation_report_lines(activation.get("report"))
-        if bootstrap:
+        if first_install:
             report_lines += _first_connection(target, activation)
         return {
             "status": "installed" if previous_state is None else "updated",
