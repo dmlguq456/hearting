@@ -6436,6 +6436,124 @@ class BusyRegistry(Fixture):
         self.assertTrue(R._fresh(watched))
 
 
+class BusyLedgerFolders(Fixture):
+    """Other attempts keep writing the ledger folders (titles changed 89 times a minute).
+
+    One identity-less home in the batch makes the pass stamp those folders. Only
+    that home has no name to re-read; a named home must not wait for them.
+    """
+
+    NAMED = "att-busy-named"
+
+    def sweep_busy(self, named=None, during=None):
+        """Sweep beside an identity-less home; a title lands inside each final admission.
+
+        `during` runs there too, for the named home only.
+        """
+        legacy = self.add_unmapped_legacy("att-busy-legacy")
+        old = self.now - 3 * RETENTION_NS
+        os.utime(legacy, ns=(old, old))
+        titles = Path(os.environ["FLEET_TITLE_STATE_DIR"]) / "claude"
+        titles.mkdir(parents=True, exist_ok=True)
+        real = R._admission_scan
+
+        def scan(ctx, deadline):
+            (titles / f"other-{time.time_ns()}.json").write_text("{}")
+            if during is not None and ctx.candidate_binding.key == named.name:
+                during()
+            return real(ctx, deadline)
+
+        def processes(_ctx, key, base=None):
+            # With a named candidate, hold the identity-less home back so the
+            # counts are the named home's alone.
+            if named is not None and key == legacy.name:
+                return "unknown", "fixture"
+            return "absent", "fixture"
+
+        with patch_split(DC, "_current_observer_is_host_like", return_value=True), \
+                mock.patch.object(R._Context, "home_process_evidence", processes):
+            self.sweep(0)
+            with mock.patch.object(R, "_admission_scan", scan):
+                return legacy, self.sweep(8 / 7)
+
+    def test_unrelated_ledger_writes_do_not_keep_a_home_with_an_identity(self):
+        home = self.add(self.NAMED)
+        legacy, result = self.sweep_busy(home)
+        self.assertEqual(result["removed"], 1, result)
+        self.assertFalse(home.exists())
+        self.assertTrue(legacy.is_dir())
+
+    def test_an_identity_less_home_still_waits_for_quiet_ledger_folders(self):
+        legacy, result = self.sweep_busy()
+        self.assertEqual(result["removed"], 0, result)
+        self.assertEqual(self.kept(result, "late-evidence-changed"), 1, result)
+        self.assertTrue(legacy.is_dir())
+
+    def reservation(self, ledger):
+        path = self.root / ledger / "by-source" / f"{self.NAMED}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"original_attempt_id": self.NAMED, "family_id": "a" * 64,
+                                    "recovery_id": "r"}))
+
+    def supervisor_state(self):
+        path = self.root / "supervisor-state" / f"{self.NAMED}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+
+    def lock_later(self, path):
+        """A `during` that takes `path`'s exclusive lock and holds it to the end."""
+        def during():
+            fd = os.open(path, os.O_RDWR)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        return during
+
+    def last_moment(self, kind, *, row):
+        """One named home, one consumer that appears after every earlier check."""
+        meta = {}
+        lease = self.root / "supervisor-state" / f"{self.NAMED}.lease"
+        if kind == "lease":
+            lease.parent.mkdir(parents=True, exist_ok=True)
+            lease.write_text(f"kind={DC.SUPERVISOR_LEASE_KIND}\nattempt_id={self.NAMED}\n"
+                             f"nonce={'0' * 64}\n")
+            meta = {"supervisor_lease_file": str(lease),
+                    "supervisor_lease": DC.SUPERVISOR_LEASE_KIND}
+        home = self.add(self.NAMED, **meta)
+        if kind == "summary-owner":
+            owner_lock, _provider = self.attach_summary_owner(self.NAMED, home)
+            during = self.lock_later(owner_lock)
+        else:
+            during = {"replacement": lambda: self.reservation("automatic-replacements"),
+                      "recovery": lambda: self.reservation("recovery-attention"),
+                      "supervisor-state": self.supervisor_state,
+                      "lease": self.lock_later(lease)}[kind]
+        if not row:
+            self.rows.pop(self.NAMED)
+            self.write_rows()
+        _legacy, result = self.sweep_busy(home, during)
+        self.assertEqual(result["removed"], 0, result)
+        self.assertTrue(home.is_dir(), result)
+        return result
+
+    def test_a_consumer_that_appears_at_the_last_moment_keeps_a_named_home(self):
+        changed, live = "late-evidence-changed", "protected:summary-live"
+        held, unresolved = "protected:lease-held", "protected:replacement-unresolved"
+        # A home whose row is gone is re-judged by another path, so both are run.
+        for kind, with_row, without_row in (
+                ("replacement", changed, unresolved), ("recovery", changed, unresolved),
+                ("supervisor-state", changed, changed), ("lease", held, held),
+                ("summary-owner", live, live)):
+            for row, reason in ((True, with_row), (False, without_row)):
+                with self.subTest(kind=kind, row=row):
+                    case = self.__class__()
+                    case.setUp()
+                    try:
+                        result = case.last_moment(kind, row=row)
+                        self.assertEqual(self.kept(result, reason), 1, result)
+                    finally:
+                        case.doCleanups()
+
+
 class SharedCodexHomes(Fixture):
     """Nested Codex owner homes follow the worker-home rule for every claimant."""
 
