@@ -240,6 +240,7 @@ class Rounds(Topic):
         self.assertIn("「%s」" % SAID, row["text"])
         guidance = pm.receiver_guidance(row["text"], {"harness": B[0], "session_id": B[1]})
         self.assertIn("take no turn", guidance)
+        self.assertIn("approve no work or release", guidance)
         self.assertNotIn("report", guidance)
         self.assertEqual(pr.message_kind(row["text"]), ("notice", True))
         self.assertTrue(self.ack(ref, B))

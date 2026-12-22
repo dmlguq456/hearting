@@ -5349,7 +5349,8 @@ def _request_receiver_guidance(text, recipient):
                 % (request_id, seal["revision"], show, cmds["final"], cmds["partial"], cmds["reject"]))
     if seal["role"] == "said":
         return ("The person's own words, put into peer discussion %s that you are in. Read them as said, with the turns so far, with "
-                "`%s`, and take them up in your next answer there. They take no turn and close nothing; do not answer them separately."
+                "`%s`, and take them up in your next answer there. They take no turn, close nothing and approve no work or release; do "
+                "not answer them separately."
                 % (request_id, show))
     return ("Peer request %s update (read only; nothing to answer). Details: `%s`" % (request_id, show))
 
