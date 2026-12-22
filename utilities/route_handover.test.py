@@ -135,7 +135,7 @@ class Cases:
                 (peer_steward, "_prompt_carrier_note", lambda *a, **k: None),
                 (peer_steward, "_record", lambda **k: None),
                 (peer_address, "resolve", self._resolve),
-                (peer_message, "peer_alias", lambda h, s: "[%s]" % s[4:6] if self.alias_ready else "[?]"),
+                (peer_message, "peer_alias", lambda h, s: "[%s]" % s[4:6] if s and self.alias_ready else "[?]"),
                 (peer_message, "deliver_pending_codex", self._queue),
                 (peer_obligations, "ensure_normal_runner", lambda *a, **k: True),
                 (session_notice, "notify", lambda h, s, **k: self.notices.append((h, s, k))),
@@ -147,6 +147,7 @@ class Cases:
         return value() if callable(value) else value
 
     def _resolve(self, target, **_kw):
+        target = target.rpartition(":")[2]                       # `<harness>:<session>`, as the runner addresses it
         harness = self.sessions.get(target)
         return ({"harness": harness, "session_id": target}, None) if harness else (None, "target-not-found")
 
@@ -1512,8 +1513,8 @@ class Native:
         extra = dict(self.intent("att-" + name, True), registered_worker="1", launch_claimed="1", launch_started="1",
                      execution_surface="registered-headless", launch_outcome="reaped-before-publish",
                      delivery_recipient_kind=parent_completion(self.harness)["carrier"],
-                     parent_cwd=str(self.root / "worktree"), **row)
-        meta = self.resting(name, **extra)
+                     parent_cwd=str(self.root / "worktree"))
+        meta = self.resting(name, **{**extra, **row})
         self.completion(meta, success=True)
         return meta
 
@@ -1553,7 +1554,7 @@ class Received(Native):
                 for leased in (True, False) if first == "receiver" else (False,):
                     name = "read-%s-%s-%s" % (self.sessions[to], first, leased)
                     with self.subTest(to=self.sessions[to], first=first, leased=leased):
-                        meta = self.finished(name)
+                        meta = self.finished(name, **({"parent_cwd": ""} if first == "runner" else {}))   # some rows name none
                         self.woken(A, meta)
                         self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
                         if not leased:
@@ -1627,6 +1628,37 @@ class Received(Native):
                     self.assertEqual(self.next(sid), "", sid)
                 for meta in (first, second):
                     self.assertEqual((self.runner(meta), self.kept(meta)), ([], "acked"))
+
+    def test_two_duties_for_one_completion_send_it_once(self):
+        """The launching window's hook left the runner a duty and the hand-off left another. A receiver in a long turn
+        has not read the first one's message when its lease ends: the other duty does not send a second. The runner's
+        own send is real here, down to the sealed message."""
+        for to in (B, X, Y):
+            with self.subTest(to=self.sessions[to]):
+                name = "duties-" + self.sessions[to]
+                meta = self.running(name, **self.intent("att-" + name, True))
+                peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+                self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                self.ends(meta)
+                store = peer_obligations.ObligationStore(self.jobs.parent)
+                duties = [duty for duty in store.list(kinds={"registered-batch"})
+                          if duty["intent"]["identity"]["attempt_id"] == meta["attempt_id"]]
+                self.assertEqual({duty["intent"]["identity"]["session_id"] for duty in duties}, {A, to})
+                rest = {"ok": True, "state": "idle", "empty": True}
+                with mock.patch.object(peer_address, "presence", lambda *a, **k: "present"), \
+                        mock.patch.object(peer_steward, "_current_shell_binding", lambda h, s: (
+                            (object(), "") if h == "claude" else (None, ""))), \
+                        mock.patch("session_shell.control", lambda *a, **k: rest), \
+                        mock.patch("session_shell.deliver_pending", lambda *a, **k: {"reason": "busy"}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    for _round in range(3):
+                        for duty in duties:
+                            with contextlib.suppress(pending.PendingDeliveryError):
+                                peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+                        self.lease_ends()
+                sent = [row for path in (self.root / "peer-state").rglob("*.json") if path.parent.name == "pending"
+                        for row in [json.loads(path.read_text())] if (row.get("dispatch_notice") or {}).get("delivery_id") == meta["delivery_id"]]
+                self.assertEqual([row["dispatch_notice"]["recipient_sid"] for row in sent], [to])
 
     def test_a_batch_still_unread_in_the_senders_queue_leaves_it_when_all_of_it_moved(self):
         """Two completions Codex holds as one unread message: moved together it leaves that queue, and stays while the

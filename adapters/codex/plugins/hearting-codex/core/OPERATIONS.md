@@ -3991,8 +3991,10 @@ the same harness or another, and may come back to one that held it before; what 
 session its results go to, and its workers keep their harness and model. Completions that arrive
 together (one parent cycle, a frame pair) do so per session: each session receives together what
 it holds of them now, and waits only for that. A completion the sender already received is not
-delivered to the receiver again: the sender still settles it from its own native record, and an
-item its Codex queue holds unread moves to the receiver's. A route that was
+delivered to the receiver again: whoever looks first, it is settled from the native record of the
+session that received it, by that session's harness, and an item its Codex queue holds unread is
+taken out of it. The receiver's window, closed and reopened, starts the route again as the window
+that launched a route does. A route that was
 stopped, closed without its proof, closed automatically or cannot be read stays where it is.
 With several routes, either all move or none does, and each one that cannot prints its own
 refusal line. Refusals end with `hint=` when there is advice to show. When the route moved but the request

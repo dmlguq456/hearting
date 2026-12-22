@@ -467,9 +467,7 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
     marker lives, so it is read too; a result the parent already took is not
     delivered a second time to its successor.
     """
-    cwd = row.metadata.get("parent_cwd")
-    if not isinstance(cwd, str) or not os.path.isabs(cwd):
-        return False
+    cwd = str(row.metadata.get("parent_cwd") or "")
     sessions = [recipient_sid]
     if storage_recipient and storage_recipient != recipient_sid:
         from dispatch_seat_handover import _registered_parent_harness
@@ -484,7 +482,7 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
         )
         for session_id in sessions:
             transcript, reason = resolve_session_transcript(
-                session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home)
+                session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home) if os.path.isabs(cwd) else (None, None)
             if transcript is None and reason is None:
                 # The transcript stays in the folder the session started in; a route it launched
                 # from a worktree names that worktree instead.

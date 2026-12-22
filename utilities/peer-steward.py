@@ -6767,6 +6767,19 @@ def _registered_runtime_disposition(metadata):
         return None
 
 
+def _sent_by_another_duty(record, owner, store, recipient):
+    """Whether another duty of this same completion already sent it to ``recipient`` and that transfer is still on its
+    way. Each session that held the job may have left a duty; the lease of one says nothing about its transfer."""
+    sender = str(record.get("claim_owner") or "")
+    if record.get("state") != "sent-ambiguous" or not sender.startswith("retained-rewake:") or sender == owner:
+        return False
+    ref = ((store.get(sender.removeprefix("retained-rewake:")) or {}).get("observation") or {}).get("transfer_ref")
+    transfer = (peer_message._read_pending(ref) if ref else None) or {}
+    to = transfer.get("to") or {}
+    return ((to.get("harness"), to.get("session_id")) == recipient
+            and transfer.get("state") in {"pending", "queued", "unverified"})
+
+
 def _resume_registered_obligation(duty, store, *, read_context=None):
     """Wake an exact restored recipient through the existing durable peer courier."""
     intent = duty.get("intent") or {}
@@ -7062,6 +7075,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if not (status.get("ok") and status.get("state") == "idle" and status.get("empty")):
                 return
         owner = "retained-rewake:" + duty["id"]
+        if record and _sent_by_another_duty(record, owner, store, (recipient_harness, recipient_sid)):
+            return
         if record and record.get("state") in {"claimed", "sent-ambiguous"}:
             pending.reclaim(jobs.parent, storage_recipient, delivery_id,
                             now_ns=time.monotonic_ns())
