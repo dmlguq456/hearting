@@ -35,7 +35,10 @@ MAX_CLASSIFY_BYTES = 256 * 1024 * 1024
 # Operations at or below this size use the compact bitset reachability
 # accelerator.  It is a tranche threshold, not a retention or protocol cap.
 MAX_FOLD_OPERATIONS = 4096
-MAX_FOLD_WORK = 50_000_000
+# A guard against hostile input, not a size the shared history may reach: a host
+# that hits it can neither send nor receive. Hosts that kept deleting the same
+# records concurrently took one real history of 16,500 operations to 48 million.
+MAX_FOLD_WORK = 400_000_000
 MAX_RESOLUTION_WORK = 10_000_000
 UINT64_MAX = (1 << 64) - 1
 
@@ -994,7 +997,7 @@ class _AncestryIndex:
     """Iterative DAG index with bounded bitsets and linear-space fallback."""
 
     __slots__ = (
-        "bits", "bit_for", "budget", "children", "compact", "ids", "order",
+        "answers", "bits", "bit_for", "budget", "children", "compact", "ids", "order",
         "parents", "position", "tree_intervals", "word_cost",
     )
 
@@ -1002,6 +1005,7 @@ class _AncestryIndex:
         self.ids = tuple(sorted(ops))
         self.budget = budget
         self.compact = len(ops) <= MAX_FOLD_OPERATIONS
+        self.answers: dict[tuple[str, str], bool] = {}
         self.bit_for = (
             {op_id: 1 << index for index, op_id in enumerate(self.ids)}
             if self.compact else {}
@@ -1087,6 +1091,14 @@ class _AncestryIndex:
             left_in, left_out = self.tree_intervals[left]
             right_in, right_out = self.tree_intervals[right]
             return left_in < right_in and right_out < left_out
+        # The operations of a batch share many records, and each record asks about
+        # the same pair again: walk once per pair.
+        answer = self.answers.get((left, right))
+        if answer is None:
+            answer = self.answers[left, right] = self._reaches(left, right)
+        return answer
+
+    def _reaches(self, left: str, right: str) -> bool:
         stack = list(self.parents[right])
         seen: set[str] = set()
         while stack:
