@@ -1983,12 +1983,15 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "allocation_pref_weight allocation_share_claude allocation_share_codex allocation_share_opencode "
             "allocation_strategy allocation_window allocation_worker_pref appearance attempts "
             "back choose cols context_window effort empty find follow hours interval_hint keys loading "
-            "minutes model models none panel people pick_hint placement "
+            "minutes model none panel people pick_hint placement "
             "policy_absent policy_count policy_edit policy_hint policy_keys policy_result policy_summary "
             "policy_title policy_translating preview preview_all preview_hide scenes_keys "
             "profiles restore rows save save_failed "
             "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
             "window_group "
+            # 12-22: the settings window's harness connections (the words the command has too follow below).
+            "connect_adjust connect_login_first connection files_in_place harness_off in_terminal usage "
+            "why_absent why_files why_login why_unknown "
         ).split()),
         "settings", "settings_title", "checking", "work", "no_work", "routes",
         "results", "details", "back", "apply", "cancel", "defaults", "layout", "width",
@@ -2039,6 +2042,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     # 12-10 (the memo board's line keys, part 3): the keys while its input line stands (`Enter 넣기 · Esc 그만 · … · 60칸까지`).
     from .session_board import LINE_CELLS
     labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
+    # 12-22: the settings window's harness rows say what `hearting connect` says, in its own lines.
+    labels.update({"connect_" + key.rpartition(".")[2]: ui_text("connect." + key) for key in (
+        "on", "off", "absent", "files", "head.harness", "head.installed", "head.signed_in", "head.connected")})
     # Fixed words are English in every language (spec rule 3).
     # 12-18: the folded finished-results button's words (templates: the panel owns the counts).
     labels["results_more"] = ui_text("fleet.session_panel.results_more")

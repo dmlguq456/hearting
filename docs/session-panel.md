@@ -194,7 +194,15 @@ wide wave round it; `off`), theme (terminal, light terminal, or monochrome),
 and shade (none, light, or medium). The panel keeps a backup when saving `session-shell.json`.
 Outside the popup, dragging the side boundary resizes and saves the panel.
 
-Under **Models**, open a harness and a profile. Select the model, then its effort. You can also
+Under **Harness**, each row shows whether that agent CLI is connected to Hearting (`●`) or not
+(`○`), and what stands in the way of work, such as a missing sign-in. Open one to connect or
+disconnect it with ←→ and `s`. The rules are those of `hearting connect` and `hearting disconnect`:
+connecting needs the CLI and its sign-in, the last connected harness stays, and the window says
+why when a choice is not saved. The rows below it only read: install, sign-in, Hearting's own
+files, and the usage the panel already has. The window asks the CLIs once when it opens and shows
+`Checking` until they answer.
+
+In the same harness, open a profile. Select the model, then its effort. You can also
 set context length and change automatic updates where Fleet offers them. **Fleet** has the
 allocation strategy, recent attempts, usage threshold, headroom exponent, steward check interval
 and supervisors per repository. Both groups use Fleet's settings files.

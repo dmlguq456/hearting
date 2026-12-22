@@ -3486,6 +3486,22 @@
    "en": " cols",
    "ko": "열"
   },
+  "fleet.session_panel.gear_connect_adjust": {
+   "en": "←→ connects or disconnects. Only connected harnesses get work.",
+   "ko": "←→로 잇고 끊습니다. 연결한 하네스만 배정 후보가 됩니다."
+  },
+  "fleet.session_panel.gear_connect_login_first": {
+   "en": "←→ connects it once its sign-in is confirmed. Only connected harnesses get work.",
+   "ko": "로그인이 확인되면 ←→로 연결합니다. 연결한 하네스만 배정 후보가 됩니다."
+  },
+  "fleet.session_panel.gear_connect_refused": {
+   "en": "{name} {line}",
+   "ko": "{name}는 {line}"
+  },
+  "fleet.session_panel.gear_connection": {
+   "en": "Connection",
+   "ko": "연결"
+  },
   "fleet.session_panel.gear_context_window": {
    "en": "Context window",
    "ko": "문맥 길이"
@@ -3498,6 +3514,10 @@
    "en": "No matches",
    "ko": "일치하는 항목 없음"
   },
+  "fleet.session_panel.gear_files_in_place": {
+   "en": "in place",
+   "ko": "설치됨"
+  },
   "fleet.session_panel.gear_find": {
    "en": "Find",
    "ko": "찾기"
@@ -3506,9 +3526,17 @@
    "en": "Automatic updates · follow",
    "ko": "자동 갱신 · follow"
   },
+  "fleet.session_panel.gear_harness_off": {
+   "en": "{name} · disconnected — it gets no work. Open it to connect.",
+   "ko": "{name} · 끊김 — 배정 후보가 아닙니다. 열어서 연결합니다."
+  },
   "fleet.session_panel.gear_hours": {
    "en": "h",
    "ko": "시간"
+  },
+  "fleet.session_panel.gear_in_terminal": {
+   "en": "run {login}",
+   "ko": "터미널에서 {login}"
   },
   "fleet.session_panel.gear_interval_hint": {
    "en": "10 min steps · 10 min–24 h",
@@ -3528,10 +3556,6 @@
   },
   "fleet.session_panel.gear_model": {
    "en": "Model",
-   "ko": "모델"
-  },
-  "fleet.session_panel.gear_models": {
-   "en": "Models",
    "ko": "모델"
   },
   "fleet.session_panel.gear_none": {
@@ -3689,6 +3713,26 @@
   "fleet.session_panel.gear_unsaved": {
    "en": "unsaved",
    "ko": "미저장"
+  },
+  "fleet.session_panel.gear_usage": {
+   "en": "Usage",
+   "ko": "사용량"
+  },
+  "fleet.session_panel.gear_why_absent": {
+   "en": "install needed",
+   "ko": "설치 필요"
+  },
+  "fleet.session_panel.gear_why_files": {
+   "en": "no Hearting files",
+   "ko": "하팅 쪽 파일 없음"
+  },
+  "fleet.session_panel.gear_why_login": {
+   "en": "sign-in needed",
+   "ko": "로그인 필요"
+  },
+  "fleet.session_panel.gear_why_unknown": {
+   "en": "sign-in not confirmed",
+   "ko": "로그인 확인 못 함"
   },
   "fleet.session_panel.gear_window_group": {
    "en": "Context",

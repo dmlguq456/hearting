@@ -513,7 +513,8 @@ function readAction(extra,operation='action',own=false) {
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
     // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save;
     // 12-10: and its line step, the same)
-    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='steward'||
+    // (12-22: so is the settings window's one look at the agent CLIs: each CLI's own check ends by itself, and the window never waits on it)
+    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='harness-settings'||operation==='steward'||
       operation==='board'&&(extra.step==='save'||extra.step==='line');
     const timer=writing?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
@@ -2695,6 +2696,8 @@ function openSettings(){
   }
   source('fleet-settings',{action:'read'}).then(result=>show('fleet',result));
   readAction({action:'read'},'model-settings',true).then(result=>show('models',result),()=>show('models',null));
+  // Install and sign-in are asked of the agent CLIs once per opening.
+  readAction({action:'read'},'harness-settings',true).then(result=>show('harnesses',result),()=>show('harnesses',null));
 }
 async function applySettings(){
   const current=settings;if(!current||current.saving)return;
