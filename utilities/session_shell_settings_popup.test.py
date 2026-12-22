@@ -801,6 +801,8 @@ console.log(JSON.stringify({open:!!context.settings,index:context.settings.index
         self.assertFalse(shown[0])
         self.assertIn("* claude는 마지막으로 남은 연결이라 끊을 수 없습니다.", shown[1])
         self.assertIn("저장 실패 1", shown[1])
+        narrow = self.js("size=[60,26];const at60=lines();size=[80,26];return at60;")      # what to do is not cut short there
+        self.assertTrue(any("다른 하네스를 이어 주세요: hearting connect " in row for row in narrow), narrow)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertTrue(self.js("flip('codex');return save();"))      # the refused choice is still held, and now it can go
         self.assertEqual(self.enabled(), ["codex"])

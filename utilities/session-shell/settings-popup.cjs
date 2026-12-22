@@ -873,7 +873,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   if(foot>=4)body.push(parts('─'.repeat(inner),{dim:true}));
   // Why a connection was not saved takes both lines: the command's own words, whole where they fit.
   const refused=!p&&!search&&s.failed.length?s.said[current?.key]||Object.values(s.said)[0]:'';
-  const why=refused?wrapPlain('* '+refused,inner,measure):[];
+  // (short of cells the mark goes first: the row has its own)
+  const told=['* '+refused,refused].map(line=>wrapPlain(line,inner,measure)),why=refused?told.find(rows=>rows.length<3)||told[0]:[];
   if(why.length>1)why.splice(1,why.length,why.slice(1).join(' '));
   if(foot>=3&&why.length>1)body.push(parts(why[0]));
   else if(foot>=3){
