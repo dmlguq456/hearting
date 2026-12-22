@@ -752,7 +752,12 @@ def arm_path(jobs: Path, attempt_id: str) -> Path:
 
 def _read_arm(path: Path) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if not text.strip("\0"):
+            # `_write_arm` renames a whole file into place, so only a machine that stopped before
+            # the bytes reached the disk leaves a blank one: who held it is lost, and gone.
+            return {"state": "blank", "attempt_id": path.stem, "arms": 0}
+        value = json.loads(text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -897,6 +902,11 @@ def _reclaim_refusal(existing: dict[str, Any], jobs: Path, session: str, *, now:
     The record's own refusals come first; the registry and lineage are read
     only for a record that may still be claimable."""
 
+    if existing.get("state") == "blank":
+        # Re-taken like any wait whose holder died; the registry row alone says whose it is.
+        metadata = _row_metadata(jobs, existing.get("attempt_id"))
+        owned = None if metadata is None else seat_handover.owns(metadata, session, jobs)
+        return None if owned else "handover-unreadable" if owned is None else "foreign-session"
     refusal = _record_refusal(existing, time.time() if now is None else now)
     if refusal is not None:
         return refusal
@@ -971,7 +981,7 @@ def _prune_arm_directory(directory: Path, now: float) -> None:
             if state == "ended":
                 entry.unlink()
             elif age >= ARM_RETENTION_ANY_SECONDS and (
-                state in {"lapsed", "unreadable"} or not _holder_alive(record.get("holder"))
+                state in {"lapsed", "unreadable", "blank"} or not _holder_alive(record.get("holder"))
             ):
                 entry.unlink()
         except OSError:

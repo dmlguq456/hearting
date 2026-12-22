@@ -1508,7 +1508,10 @@ retained completion controllers.
 Confirmed session handover follows the unique tidy lineage, while the signed notice stays
 under the registered parent's storage key. Incomplete lineage observation leaves
 current authority unresolved and is retried without changing the ledger; exact
-historical receipts still settle their original delivery. Fleet joins the current
+historical receipts still settle their original delivery. A seat-ledger record that a
+stopped machine left torn (zero bytes, or cut off part-way) is dropped alone and the
+records around it are read; any other damage leaves the lineage unresolved.
+Fleet joins the current
 recipient's harness and session together, and incomplete pending observations
 leave its absence count unknown. A run notice that names only the
 session that launched the run follows that session's seat the same way: the

@@ -1426,6 +1426,30 @@ class RegistryConfirmArmTest(unittest.TestCase):
         self.assertEqual(launch.armed, "registry-rearm")
         self.assertEqual(self.ledger("att-owner-1")["arms"], 4)
 
+    def test_a_blank_record_left_by_a_machine_crash_is_retaken_by_the_rows_own_session(self) -> None:
+        # 2026-12-22: the machine stopped before the renamed record's bytes reached the disk; the
+        # owner kept running, and no later call could watch it again.
+        self.jobs.write_text(self.row(age_seconds=4_000), encoding="utf-8")
+        path = rewake.arm_path(self.jobs, "att-owner-1")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for blank in ("", "\0" * 371):
+            for event in ("PostToolUse", "SessionStart"):
+                with self.subTest(size=len(blank), event=event):
+                    path.write_text(blank, encoding="utf-8")
+                    self.assertEqual(rewake.claim_arm(self.jobs, "att-owner-1", "session-2", fresh=True).reason,
+                                     "foreign-session")
+                    self.assertEqual(path.read_text(encoding="utf-8"), blank)
+                    launch = self.arm(self.payload(hook_event_name=event))
+                    self.assertIsNotNone(launch)
+                    self.assertEqual((launch.attempt_id, launch.armed), ("att-owner-1", "registry-rearm"))
+                    self.assertEqual((self.ledger("att-owner-1")["state"], self.ledger("att-owner-1")["arms"]),
+                                     ("waiting", 1))
+        # Its row is gone: whose wait it was cannot be told, so nobody takes it.
+        path.write_text("", encoding="utf-8")
+        self.jobs.write_text("", encoding="utf-8")
+        self.assertEqual(rewake.claim_arm(self.jobs, "att-owner-1", "session-1", fresh=True).reason,
+                         "handover-unreadable")
+
     def test_ended_exhausted_foreign_or_unreadable_claims_never_rearm(self) -> None:
         path = rewake.arm_path(self.jobs, "att-owner-1")
         path.parent.mkdir(parents=True, exist_ok=True)
