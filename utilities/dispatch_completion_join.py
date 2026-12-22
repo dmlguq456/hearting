@@ -111,6 +111,7 @@ from dispatch_contract import (  # noqa: E402
     parse_registry_metadata,
     process_identity_disposition,
     process_start_ticks,
+    process_table_scan_outside,
     launched_attempt_identity,
     reap_watcher_state,
     reconcile_attempt_terminal,
@@ -4737,6 +4738,7 @@ def recover_receiptless_attempt(jobs: Path, row: ChildRow) -> dict[str, object]:
                 "reason": "recovery-process-failed"}
 
 
+@process_table_scan_outside()      # a join inside an observer's pass reaches this
 def settle_finished_attempt(
     jobs: Path, row: ChildRow, previous: tuple[object, object] | None = None
 ) -> dict[str, object]:
