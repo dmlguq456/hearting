@@ -787,6 +787,12 @@ class SealedBodyTest(Fixture):
             "XDG_DATA_HOME", "HARNESS_STATE_ROOT", "HARNESS_DATA_ROOT", "AGENT_RUNTIME_ROOT")}
         env["PATH"] = os.pathsep.join((str(launchers), os.path.dirname(sys.executable), "/usr/bin", "/bin"))
         env["OPENCODE_SESSION_ID"] = D[1]
+        # Left to itself the launcher keeps byte-code under this fixture's state root, and what a
+        # command leaves running still writes it there while the fixture's folder is removed.
+        if os.environ.get("PYTHONPYCACHEPREFIX"):
+            env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"]
+        else:
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
         self.assertNotIn("AGENT_HOME", env)
 
         def shell(text):
