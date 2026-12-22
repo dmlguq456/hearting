@@ -797,9 +797,12 @@ def resolve_sources(attempt: str) -> tuple[list[Source], str | None]:
                 if transcript: sources.append(Source(transcript, harness, "claude", sid))
             elif harness == "opencode":
                 from opencode_runtime import opencode_db_path
-                if not opencode_runtime_dir:
+                if opencode_runtime_dir:
+                    db = opencode_db_path({"OPENCODE_DATA_DIR": str(Path(opencode_runtime_dir) / "data" / "opencode")})
+                elif runtime_home == "shared-service":     # the row names no home of its own: the user's one store
+                    db = opencode_db_path()
+                else:
                     continue
-                db = opencode_db_path({"OPENCODE_DATA_DIR": str(Path(opencode_runtime_dir) / "data" / "opencode")})
                 if db.is_file(): sources.append(Source(db, harness, "opencode-db", sid))
     return sources, None
 

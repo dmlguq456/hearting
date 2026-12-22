@@ -137,7 +137,7 @@ class NowViewTest(unittest.TestCase):
                 work_projection=SimpleNamespace(route_id=RT, _route_view=None))
         if OWNER not in self.rows:
             self.attempt(OWNER, "claude", "owner", "")
-        owner, stage = job(OWNER, "owner", None, 1, "claude"), job(worker, role, node, 2, harness)
+        owner, stage = job(OWNER, "owner", None, 1, self.rows[OWNER]["harness"]), job(worker, role, node, 2, harness)
         record = {"route_id": RT, "route_hash": "sha256:" + RT[3:] + "0" * 48, "owner_attempt_id": OWNER, "capability": "autopilot-code",
                   "execution_topology": "staged", "cwd": str(self.root)}
         view = {"capability": "autopilot-code", "liveness": "working", "nodes": [
@@ -312,6 +312,35 @@ class NowViewTest(unittest.TestCase):
         self.assertEqual([(step.mark, step.name, step.text, step.running) for step in steps],
                          [("task", "", "링크를 고친다", False), ("tool", "Read", "a.md", False), ("tool", "Bash", "make check", True)])
         self.assertEqual((steps[1].output, steps[2].at), ("one\ntwo", 1797900001.0))
+
+    def test_an_opencode_owner_is_read_from_its_own_session_in_the_users_store(self):
+        # Its row names no home of its own, and its log keeps a receipt a call: a name, no target and no words.
+        store = self.root / "store"
+        store.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {"OPENCODE_DATA_DIR": str(store), "OPENCODE_DB": ""}))
+        said = {"type": "text", "text": Records.SAID}
+        read = {"type": "tool", "id": "c1", "name": "read", "state": {
+            "status": "completed", "input": {"path": "a.md"}, "content": [{"type": "text", "text": "one\ntwo"}]}}
+        fixture.write_opencode_db(store / "opencode.db", "ses_nowview", "v2", [
+            {"seq": 1, "type": "user", "data": {"text": "링크를 고친다"}},
+            {"seq": 2, "type": "assistant", "data": {"time": {}, "content": [read, said]}}])
+        fixture.write_opencode_db(store / "opencode.db", "ses_another", "v2", [
+            {"seq": 1, "type": "assistant", "data": {"time": {}, "content": [{"type": "text", "text": "다른 세션의 말"}]}}])
+        log = self.attempt(OWNER, "opencode", "owner", "", runtime_home="shared-service")
+        self.append(log, [*fixture.supervisor_rows(OWNER, "ses_nowview", str(self.root)),
+                          {"type": "tool_use", "part": {"tool": "read", "id": "c1", "state": {"status": "completed"}}}])
+        self.attempt(WORKER, "claude", "stage", "execute")
+        self.route("claude")
+        self.open(OWNER)
+        shown = "\n".join(self.steps())
+        self.assertRegex(shown, r"과제 .*링크를 고친다")
+        self.assertRegex(shown, r">_ +Read · a\.md +2줄 ›")
+        self.assertIn(Records.SAID, shown)
+        self.assertNotIn("다른 세션", shown)
+        self.rows[OWNER].pop("runtime_home")
+        self.registry()
+        self.assertEqual([source.kind for source in attempt_view.resolve_sources(OWNER)[0]], ["log"],
+                         "a row that does not name the user's store is not looked up there")
 
     def test_it_follows_new_steps_until_the_reader_goes_up_and_end_follows_again(self):
         log = self.attempt(WORKER, "codex", "stage", "execute")
