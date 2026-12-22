@@ -751,9 +751,6 @@ def completion_delivery_finished(jobs: Path, metadata: dict) -> bool:
 
 
 PARENT_READ_ACTOR = "parent-read:"
-# Set by runtime code that runs `start` itself and reads the receipt: the parent
-# session never sees that output, so it is no read of the parent's.
-RUNTIME_READER_ENV = "AGENT_START_READ_BY_RUNTIME"
 
 
 def acknowledge_parent_read(jobs: Path, attempt_ids, *, environ=None) -> list[str]:
@@ -771,6 +768,7 @@ def acknowledge_parent_read(jobs: Path, attempt_ids, *, environ=None) -> list[st
     code that ran the command reads for itself: none of them is the parent reading,
     and each leaves the delivery owed. Returns the acked delivery ids; never raises.
     """
+    from parent_next_directive import RUNTIME_READER_ENV
     env = os.environ if environ is None else environ
     if (env.get("AGENT_DISPATCH_CHILD") == "1" or env.get("AGENT_DISPATCH_ATTEMPT_ID")
             or env.get(RUNTIME_READER_ENV) == "1"):

@@ -1192,7 +1192,7 @@ def _start_successor(armed, successor, key):
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         handle = open(log_path, "ab", buffering=0)
         stdout = handle
-    from dispatch_completion_join import RUNTIME_READER_ENV
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         environment = {
             **os.environ,
@@ -4069,7 +4069,7 @@ def start_owner_continuation(route_path, jobs):
     """Run the shared resume handle once. Tests replace this function."""
     argv = [sys.executable, str(ROOT / "utilities/capability-route.py"), "start",
             "--route", str(Path(route_path).resolve()), "--jobs", str(jobs)]
-    from dispatch_completion_join import RUNTIME_READER_ENV
+    from parent_next_directive import RUNTIME_READER_ENV
     completed = subprocess.run(argv, text=True, capture_output=True, check=False,
                                timeout=OWNER_CONTINUATION_TIMEOUT_SECONDS,
                                env={**os.environ, RUNTIME_READER_ENV: "1"})

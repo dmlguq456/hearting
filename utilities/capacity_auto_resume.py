@@ -462,10 +462,9 @@ def run(path: Path, *, sleep=time.sleep, now=time.time, call=subprocess.run, cle
             pass
     # The installed release at resume time, not the one that armed this wait hours
     # earlier (the printed-command rule, `parent_next_directive.entrypoint`).
-    from parent_next_directive import entrypoint
+    from parent_next_directive import RUNTIME_READER_ENV, entrypoint
     argv = [sys.executable, entrypoint(ROOT, "utilities/capability-route.py"), "start",
             "--route", record["route_file"], "--jobs", record["jobs"]]
-    from dispatch_completion_join import RUNTIME_READER_ENV
     done = call(argv, text=True, capture_output=True, check=False,
                 env={**os.environ, RUNTIME_READER_ENV: "1"})
     lines = [line for line in (done.stdout or "").splitlines() if line.strip()]

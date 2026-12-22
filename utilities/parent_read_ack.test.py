@@ -28,6 +28,7 @@ import dispatch_completion_join as JOIN  # noqa: E402
 import dispatch_pending_delivery as PENDING  # noqa: E402
 import dispatch_supervision as SUPERVISION  # noqa: E402
 import dispatch_terminal_commit as TERMINAL  # noqa: E402
+from parent_next_directive import RUNTIME_READER_ENV  # noqa: E402
 
 
 def _load(name, path):
@@ -249,7 +250,7 @@ class ParentReadSettlesTheDeliveryTest(ParentReadFixture):
                 "no session": self.env(),
                 "a worker": self.env("claude", AGENT_DISPATCH_CHILD="1"),
                 "a worker's attempt": self.env("claude", AGENT_DISPATCH_ATTEMPT_ID="att-worker"),
-                "runtime code": self.env("claude", **{JOIN.RUNTIME_READER_ENV: "1"})}.items():
+                "runtime code": self.env("claude", **{RUNTIME_READER_ENV: "1"})}.items():
             with self.subTest(reader=reader):
                 self.assertEqual(JOIN.acknowledge_parent_read(self.jobs, {self.attempt}, environ=env), [])
                 self.assertEqual(self.record()["state"], "pending")

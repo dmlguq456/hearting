@@ -288,8 +288,7 @@ def recover_waiting_continuation(args) -> bool | None:
     if outcome not in {"closed", "already-terminal"}:
         materialize(Path(args.jobs), {args.attempt_id}, reason="supervisor-exited")
         return False
-    from dispatch_completion_join import RUNTIME_READER_ENV
-    from parent_next_directive import entrypoint
+    from parent_next_directive import RUNTIME_READER_ENV, entrypoint
     result = subprocess.run([
         sys.executable, entrypoint(args.agent_home, "utilities/capability-route.py"),
         "start", "--route", binding.route_file, "--jobs", str(args.jobs),

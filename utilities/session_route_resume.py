@@ -424,7 +424,7 @@ def _start_result(stdout):
 def _start_one(route_file, env=None):
     command = [sys.executable, str(_utilities() / "capability-route.py"), "start", "--route", route_file]
     entry = {"route_file": route_file}
-    from dispatch_completion_join import RUNTIME_READER_ENV
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=START_TIMEOUT,
