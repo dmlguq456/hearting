@@ -832,7 +832,7 @@ class RetireBoundWorkTest(unittest.TestCase):
 
         def handed(*targets):
             ledger.write_text("".join(json.dumps({
-                "ts": 2, "harness": "codex", "sid": target, "event": "handover", "source": "assign",
+                "ts": 2, "harness": "codex", "sid": target, "event": "handover", "source": "clear",
                 "from": {"harness": "codex", "sid": self.identity["session_id"]},
                 "bindings": [handover.binding_of(self.jobs, owner)]}) + "\n" for target in targets))
         handed(successor)
