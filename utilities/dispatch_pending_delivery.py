@@ -97,6 +97,8 @@ EXPIRY_REASONS = frozenset({
     "receipt-row-superseded",
 })
 EXPIRY_ACTOR = "dispatch-reconcile"
+# Why a replaced execution's failure notice was closed: its launched successor owes the result.
+REPLACEMENT_LAUNCHED = "replacement-launched"
 # SD-111 §13.33.1-(7) v67: terminal records are kept for a retention window and
 # then pruned by one bounded prune (``prune_bounded``) that the HOME retention
 # pass (post-exit reaper tail, selector-less reconcile) and the reconcile actor
@@ -1264,29 +1266,6 @@ def _gateway_consumed(root: Path, recipient_key: str, aid: str) -> bool:
     return aid in _verified_gateway_consumption(json.loads(path.read_text()), recipient_key)
 
 
-def _handed_over_recipient(recipient_key: str, storage: str, value: dict,
-                           metadata: dict) -> bool:
-    """Whether a successor's parent is this record's recipient after a confirmed seat handover.
-
-    The source's notice stays stored under the seat that existed at its terminal
-    commit. A successor launched after that seat handed over (session-tidy,
-    compaction) reports to the new seat, so its acked completion is read from its
-    own storage. Only the same carrier on the recipient's confirmed same-harness
-    seat chain counts; an unresolved or unreadable chain keeps the deferral.
-    """
-    carrier = value.get("recipient_kind")
-    if not storage or not carrier or metadata.get("parent_completion_delivery") != carrier:
-        return False
-    try:
-        from harness_capabilities import HARNESSES, parent_completion
-        from dispatch_seat_handover import seat_chain_contains
-    except ImportError:
-        return False
-    harness = next((name for name in HARNESSES
-                    if parent_completion(name).get("carrier") == carrier), None)
-    return bool(harness) and seat_chain_contains(harness, recipient_key, storage)
-
-
 def _closed_unlaunched_notice(jobs, rows, record, aid, recipient):
     """An accepted retry can outlive its workflow. Only retire its exact obsolete failure.
 
@@ -1330,9 +1309,11 @@ def _closed_unlaunched_notice(jobs, rows, record, aid, recipient):
 
 def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                              jobs: Path | str | None = None) -> str:
-    """Original completion is deferred until its proven successor is consumed.
+    """Whose notice this is once its execution may be replaced.
 
-    This never treats a replacement claim as a launch or an async emit as ack.
+    A reserved successor defers it: nothing runs yet, and the failure may still be all
+    there is to tell. A launched one ends it: every hop is a checked parent lineage, and
+    the successor's own row owes its parent the result. A replacement claim is not a launch.
     Human gates retain their original delivery contract and are never retired.
     One ``registry_read_scope`` is opened here, inside the claim's record lock,
     so the disposition and every projection it calls share one fresh
@@ -1400,24 +1381,51 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                 return ""
             if all(_gateway_consumed(root, recipient_key, edge["original_attempt_id"]) for edge in edges):
                 return "consumed"
-            rows = _rows(registry_text(selected_jobs))
-            # Mixed aggregate records require every effective completion to be
-            # consumed; a successful sibling never makes a dead leg disappear.
-            consumed = True
-            for aid in effective:
-                metadata = rows[aid][1]
-                storage = metadata.get("parent_sid") or ""
-                if storage != recipient_key and not _handed_over_recipient(
-                        recipient_key, storage, value, metadata):
-                    return "defer"
-                target_id = metadata.get("delivery_id")
-                target = read(root, storage, target_id) if target_id else None
-                if target is None or target.get("state") != "acked" or aid not in target.get("attempt_ids", []):
-                    consumed = False
-            return "consumed" if consumed else "defer"
+            if selected & effective or any(
+                    rows[aid][1].get("parent_completion_delivery") not in RECIPIENT_KINDS
+                    for aid in effective):
+                # A member nobody replaced still reports here, and a successor that
+                # owes no notice of its own leaves this one the only record.
+                return "defer"
+            return "launched"
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
         # An unreadable lineage cannot grant delivery of a stale failure.
         return "defer"
+
+
+_RETIRED_REASONS = {
+    "consumed": "replacement-consumed",
+    "superseded": "replacement-successor-not-launched",
+    "resolved": "notice-obligation-resolved",
+    "launched": REPLACEMENT_LAUNCHED,
+}
+
+
+def _retire_unlocked(path: Path, value: dict, disposition: str) -> bool:
+    """Close a notice whose disposition says it has nothing left to tell."""
+    reason = _RETIRED_REASONS.get(disposition)
+    if reason is None:
+        return False
+    _write_unlocked(path, dict(value, state="rejected", expiry_reason=reason))
+    return True
+
+
+def retire_replaced(root: Path, recipient_key: str, delivery_id: str, *,
+                    jobs: Path | str) -> bool:
+    """Close one pending failure notice where its replacement is launched.
+
+    The judgment is the one the next carrier's claim makes. Making it here keeps the notice
+    from waiting for a carrier that may never look again (a seat handed over or gone).
+    """
+    path = record_path(root, recipient_key, delivery_id)
+    if not path.is_file():
+        return False
+    with _record_reference_lock(path):
+        value = _read_unlocked(path)
+        if value is None or value["state"] != "pending":
+            return False
+        return _retire_unlocked(
+            path, value, _replacement_disposition(root, recipient_key, value, jobs=jobs))
 
 
 def claim(
@@ -1541,12 +1549,7 @@ def claim(
         retry = dict(retry, base_delay_ns=retry_base_ns)
         disposition = _replacement_disposition(root, recipient_key, value, jobs=jobs)
         if disposition:
-            if disposition in {"consumed", "superseded", "resolved"}:
-                reason = {"consumed": "replacement-consumed",
-                          "superseded": "replacement-successor-not-launched",
-                          "resolved": "notice-obligation-resolved"}[disposition]
-                retired = dict(value, state="rejected", expiry_reason=reason)
-                _write_unlocked(path, retired)
+            _retire_unlocked(path, value, disposition)
             raise PendingDeliveryError("pending-delivery-claim-refused", "replacement-" + disposition)
         now = time.monotonic_ns()
         updated = dict(value)

@@ -2451,7 +2451,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(last['original_attempt_id'], current['attempt_id'])
         self.assertEqual(len({record['family_id'] for record in records + [last]}), 6)
 
-    def test_multigeneration_projection_is_bounded_and_terminal_writer_delivery_waits_for_final_ack(self):
+    def test_multigeneration_projection_is_bounded_and_only_the_final_result_is_delivered(self):
         import dispatch_completion_join as JOIN
         import dispatch_pending_delivery as PD
 
@@ -2497,20 +2497,13 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(PD._replacement_disposition(self.root, 'parent',
             {'attempt_ids':['att-source'], 'receipt':original_record['receipt']}, jobs=foreign_jobs), 'defer')
 
-        # A historical ack of B is not evidence that D was consumed.
+        # Whether B's own notice was ever read does not matter to A's: D owes the result.
         old_intermediate=records[1]
         PD.claim(self.root, 'parent', old_intermediate['delivery_id'],
                  claim_owner='legacy-fixture', lease_seconds=30)
         PD.ack(self.root, 'parent', old_intermediate['delivery_id'], acked_by='legacy-fixture')
         self.assertEqual(PD._replacement_disposition(self.root, 'parent', original_record,
-                                                     jobs=self.jobs), 'defer')
-
-        for intermediate in (records[0], records[2]):
-            with self.subTest(delivery=intermediate['delivery_id']):
-                with self.assertRaises(PD.PendingDeliveryError) as refused:
-                    PD.claim(self.root, 'parent', intermediate['delivery_id'],
-                             claim_owner='fixture', lease_seconds=30, jobs=self.jobs)
-                self.assertIn('replacement-defer', refused.exception.detail)
+                                                     jobs=self.jobs), 'launched')
 
         final_record=records[-1]
         with mock.patch.dict(os.environ, {'AGENT_DISPATCH_JOBS':str(self.jobs)}):
@@ -2521,13 +2514,12 @@ class ReplacementTest(unittest.TestCase):
         context=SWEEP.delivery_context([(self.root, delivered)])
         self.assertIn(current['attempt_id'], context)
         self.assertNotIn('att-source', context)
+        for intermediate in (records[0], records[2]):
+            closed=PD.read(self.root, 'parent', intermediate['delivery_id'])
+            self.assertEqual((closed['state'], closed['expiry_reason']),
+                             ('rejected', PD.REPLACEMENT_LAUNCHED))
         self.assertEqual(SWEEP.ack_delivered(self.root, 'parent', delivered, acked_by='fixture-receiver'), 1)
         self.assertEqual(PD.read(self.root, 'parent', final_record['delivery_id'])['state'], 'acked')
-        for intermediate in (records[0], records[2]):
-            with self.assertRaises(PD.PendingDeliveryError):
-                PD.claim(self.root, 'parent', intermediate['delivery_id'],
-                         claim_owner='fixture', lease_seconds=30, jobs=self.jobs)
-            self.assertEqual(PD.read(self.root, 'parent', intermediate['delivery_id'])['state'], 'rejected')
         self.assertEqual(PD.read(self.root, 'parent', old_intermediate['delivery_id'])['state'], 'acked')
         self.assertEqual(delivered[0]['state'], 'claimed')
 
@@ -2561,11 +2553,11 @@ class ReplacementTest(unittest.TestCase):
                 self.assertIs(R._parent_carrier_replaces(
                     {'parent_completion_delivery': carrier}), expected)
 
-    def test_a_successor_acked_by_the_handed_over_seat_consumes_the_old_seat_notice(self):
+    def test_a_successor_launched_from_the_handed_over_seat_ends_the_old_seat_notice(self):
         """rt-a87cfd349fd0aada: the source's failure notice is stored under the seat of
-        its terminal commit; the successor reported to the seat that seat handed over
-        to, and its completion was acked there. The old-seat notice (and its
-        registered-batch duty) stayed `replacement-defer` forever."""
+        its terminal commit; the successor reports to the seat that seat handed over to.
+        The old-seat notice (and its registered-batch duty) stayed `replacement-defer`
+        forever."""
         import dispatch_completion_join as JOIN
         import dispatch_pending_delivery as PD
         import dispatch_seat_handover as SEAT
@@ -2580,15 +2572,8 @@ class ReplacementTest(unittest.TestCase):
         original=PD.read(self.root, 'seat-old',
                          JOIN.materialize_after_terminal_close(self.jobs, 'att-source').stem)
         claim=R.claim(self.jobs, 'att-source')
-        successor=self._successor(claim, self.meta, status='running', launch_started='1',
-                                  parent_sid='seat-new')
-        self.assertTrue(D.close_attempt_row(self.jobs, successor['attempt_id'], 'completed-marker',
-                                            evidence={'failure_class':'pass'}))
-        delivered=PD.read(self.root, 'seat-new', JOIN.materialize_after_terminal_close(
-            self.jobs, successor['attempt_id']).stem)
-        PD.claim(self.root, 'seat-new', delivered['delivery_id'],
-                 claim_owner='fixture', lease_seconds=30)
-        PD.ack(self.root, 'seat-new', delivered['delivery_id'], acked_by='fixture')
+        self._successor(claim, self.meta, status='running', launch_started='1',
+                        parent_sid='seat-new')
 
         def graph(*edges):
             return SEAT.LineageGraph(edges=tuple(edges), unresolved=frozenset(), ledger_keys=(),
@@ -2606,16 +2591,51 @@ class ReplacementTest(unittest.TestCase):
                 self.assertIn('replacement-defer', refused.exception.detail)
                 self.assertEqual(PD.read(self.root, 'seat-old', original['delivery_id'])['state'],
                                  'pending')
-        # The confirmed seat handover makes the successor's acked completion count.
+        # The confirmed seat handover makes the running successor the one that owes the result.
         with mock.patch.object(SEAT, 'lineage_graph',
                                return_value=graph(('claude', 'seat-old', 'seat-new'))):
             with self.assertRaises(PD.PendingDeliveryError) as refused:
                 PD.claim(self.root, 'seat-old', original['delivery_id'],
                          claim_owner='fixture', lease_seconds=30, jobs=self.jobs)
-        self.assertIn('replacement-consumed', refused.exception.detail)
+        self.assertIn('replacement-launched', refused.exception.detail)
         retired=PD.read(self.root, 'seat-old', original['delivery_id'])
         self.assertEqual((retired['state'], retired['expiry_reason']),
-                         ('rejected', 'replacement-consumed'))
+                         ('rejected', PD.REPLACEMENT_LAUNCHED))
+
+    def test_launching_the_replacement_closes_the_source_notice_where_it_starts(self):
+        """2026-12-22: 21 failure notices of replaced executions were still pending. The launch
+        itself ends the notice, so no carrier has to look at it again."""
+        import dispatch_completion_join as JOIN
+        import dispatch_pending_delivery as PD
+
+        source=self._materialize_parent_failure()
+        read=lambda: PD.read(self.root, 'parent', source['delivery_id'])
+        record=R.claim(self.jobs, 'att-source')
+        failed=SimpleNamespace(returncode=1, stdout='', stderr='')
+        with mock.patch.object(R, '_command', return_value=['launcher']):
+            pending=R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
+                              run=lambda *args, **kwargs: failed)
+        self.assertEqual(pending['reason'], 'replacement-launch-pending')
+        self.assertEqual(read()['state'], 'pending')  # nothing runs: the failure is all there is
+
+        launched=[]
+        def launch(*_args, **_kwargs):
+            launched.append(self._successor(record, self.meta, status='running', launch_started='1'))
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        with mock.patch.object(R, '_command', return_value=['launcher']):
+            for _ in range(2):  # a repeated checkpoint finds the notice closed already
+                self.assertEqual(R.advance(self.jobs, 'att-source', authority_check=lambda *_: True,
+                                           run=launch)['state'], 'running')
+                self.assertEqual((read()['state'], read()['expiry_reason']),
+                                 ('rejected', PD.REPLACEMENT_LAUNCHED))
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(read()['receipt'], source['receipt'])
+
+        aid=launched[0]['attempt_id']
+        self.assertTrue(D.close_attempt_row(self.jobs, aid, 'completed-marker',
+                                            evidence={'failure_class':'pass'}))
+        self.assertIsNotNone(JOIN.materialize_after_terminal_close(self.jobs, aid))
+        self._sweep_and_ack_one(aid)  # one completion reaches the parent, the successor's
 
     def test_terminal_delivery_is_deferred_before_successor_registration(self):
         import dispatch_completion_join as JOIN

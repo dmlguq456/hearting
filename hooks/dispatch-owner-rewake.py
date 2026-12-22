@@ -598,7 +598,9 @@ def _completion_due(launch: Launch) -> str:
         return "wait"
     state = record.get("state")
     if state not in pending_delivery.OPEN_STATES:
-        return "ended"
+        # A replaced execution's wait goes on with its successor (`follow_replacement`).
+        return ("due" if record.get("expiry_reason") == pending_delivery.REPLACEMENT_LAUNCHED
+                else "ended")
     if state != "pending" and pending_delivery.claim_is_live(record):
         return "wait"
     try:

@@ -6076,6 +6076,19 @@ class ReopenedConversationWakeTest(CarrierOneClaimGateTest):
         other = rewake._read_arm(rewake.arm_path(self.jobs, "att-owner-1"))
         self.assertEqual((other["state"], other["arms"]), ("lapsed", 2))
 
+    def test_a_replaced_owners_wait_goes_on_to_its_successor(self):
+        # The launch closes the source's failure notice; the wait that held the source still
+        # follows the replacement. Any other closed record ended with another carrier.
+        launch = rewake.Launch("att-owner-1", self.jobs, "session-1")
+        owing = {"delivery_id": "delivery-" + "a" * 32, "parent_sid": "session-1"}
+        for reason, expected in ((rewake.pending_delivery.REPLACEMENT_LAUNCHED, "due"),
+                                 ("replacement-consumed", "ended"), (None, "ended")):
+            with self.subTest(reason=reason), \
+                 mock.patch.object(rewake, "_delivery_owing_row", return_value=owing), \
+                 mock.patch.object(rewake.pending_delivery, "read",
+                                   return_value={"state": "rejected", "expiry_reason": reason}):
+                self.assertEqual(rewake._completion_due(launch), expected)
+
     def test_an_owner_gate_waiting_for_a_carrier_is_due(self):
         launches = [rewake.Launch("att-owner-1", self.jobs, "session-1"),
                     rewake.Launch("att-owner-2", self.jobs, "session-1")]
