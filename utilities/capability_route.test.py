@@ -7079,7 +7079,7 @@ class ReviewIndependenceTest(InlineStageCompletionRecipeTest):
      meta=R._find_attempt_row_metadata(self.jobs,"att-self")
      axes=R._marker_attempt_axes(node,"att-self",meta)
      implicit=R.resolve_review_identity(node,axes,meta)
-     marker,_=R.complete_node(route,node,"impl-review",self._evidence(),
+     marker,_=R.complete_node(route,node,"impl-review",self._evidence(body="## Verdict: PASS\n\nfindings\n"),
       jobs=str(self.jobs),attempt_id="att-self",
       review_claim={"kind":"registered-worker","attempt_id":"att-self"})
      self.assertEqual({k:marker[k] for k in implicit},implicit)
@@ -7161,7 +7161,7 @@ class ReviewIndependenceTest(InlineStageCompletionRecipeTest):
   route=self._route(self.base/"artifacts"); node=self._review_node(route)
   self._registered_row("att-selfclose",route,"impl-review","review")
   marker,row=R.complete_node(
-   route,node,"impl-review",self._evidence(),
+   route,node,"impl-review",self._evidence(body="## Verdict: PASS\n\nfindings\n"),
    jobs=str(self.jobs),attempt_id="att-selfclose")
   self.assertEqual(marker["reviewer_kind"],"registered-worker")
   self.assertEqual(marker["review_independence"],"independent")

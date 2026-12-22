@@ -2428,9 +2428,10 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
                 for aid in receipt["monitored_attempt_ids"]]
     disposition = (
         "Compare the committed result with the conflicting evidence and explain the discrepancy. "
-        "The read-only command previews the exact conflict. After reviewing and recording the evidence, "
-        "use the same command with --review-evidence <report> --expected-row-sha256 <preview-hash> --apply "
-        "to retain the committed result and release consumption. A new conflict requires a fresh review. "
+        "The read-only command previews the exact conflict. If the preview prints an apply_command and the "
+        "committed result holds, run it with your review report: it keeps that result and releases consumption. "
+        "If it prints none, the recorded PASS does not stand and a new review of that node decides. "
+        "A new conflict requires a fresh review. "
         if receipt["reason"] == "terminal-evidence-conflict" else
         "Keep unresolved observation with the existing recovery controller. An inspection notice alone "
         "does not require a user decision. Ask about cancellation only when actual unfinished work "
