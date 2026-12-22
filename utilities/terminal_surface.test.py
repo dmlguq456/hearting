@@ -486,6 +486,16 @@ class PlacementTest(_IsolatedMixin, unittest.TestCase):
         self.assertEqual(self.place(FakeHerdr([FOUR, TWO])), ("split", "w1:p2-1", "down"))
         self.assertEqual(self.place(FakeHerdr([FOUR, FULL])), ("split", "w1:p2-0", "right"))
 
+    def test_a_seat_handoff_always_splits_the_predecessors_own_cell(self):
+        # A free cell, an empty shell or a full tab changes nothing: only a split of that very
+        # pane leaves its successor exactly there once it closes (12-22).
+        for rects in (FULL, TWO, THREE, FOUR):
+            for free in (set(), {"w1:p1"}):
+                with self.subTest(panes=len(rects), free=free):
+                    found = ts.place(ts.HerdrSurface(FakeHerdr([rects, TWO], free=free)), "w1:p0",
+                                     same_tab=True, explicit_beside=True, same_cell=True)
+                    self.assertEqual(found[:2], ("split", "w1:p0"))
+
     def test_a_full_tab_never_splits_another_tabs_pane_for_a_fifth(self):
         """Another tab holds an editor, a user's shell or another project's pane: none is split.
         A borrowed-pane start opens a new tab; only an explicit --beside puts
