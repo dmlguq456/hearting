@@ -2912,7 +2912,16 @@ def _release_proved_changed_claim(envelope):
         {"status": "window-changed", "reason": "answer-window-changed"})
 
 
+def _macos_process(pid):
+    """One process of this user on macOS (`process_row.row`), or None; Linux reads /proc below."""
+    import process_row
+    return process_row.row(pid)
+
+
 def _proc_start_ticks(pid):
+    if sys.platform == "darwin":
+        process = _macos_process(pid)
+        return None if process is None or process["state"] == "Z" else process["start"]
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
         fields = raw[raw.rindex(") ") + 2:].split()
@@ -2922,6 +2931,9 @@ def _proc_start_ticks(pid):
 
 
 def _proc_uid(pid):
+    if sys.platform == "darwin":
+        process = _macos_process(pid)
+        return None if process is None else process["uid"]
     try:
         for line in (Path("/proc") / str(pid) / "status").read_text().splitlines():
             if line.startswith("Uid:"):
@@ -2933,7 +2945,11 @@ def _proc_uid(pid):
 
 def _proc_argv(pid):
     try:
-        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+        if sys.platform == "darwin":
+            import process_row
+            raw = b"\0".join(process_row.argv(pid) or ())
+        else:
+            raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
         if len(raw) > 32768:
             return []
         return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
@@ -3883,12 +3899,16 @@ def _codex_control_request(path, payload):
 
 def _codex_control(session_id):
     """Discover the one same-user managed gateway bound to this exact thread."""
-    if not sys.platform.startswith("linux") or not _safe_native_ref(session_id):
+    if not sys.platform.startswith(("linux", "darwin")) or not _safe_native_ref(session_id):
         return None
     matches = []
     try:
-        pids = sorted(int(path.name) for path in Path("/proc").iterdir()
-                      if path.name.isdigit())
+        if sys.platform == "darwin":
+            import process_row
+            pids = sorted(process_row.own_pids() or ())
+        else:
+            pids = sorted(int(path.name) for path in Path("/proc").iterdir()
+                          if path.name.isdigit())
     except (OSError, ValueError):
         return None
     for pid in pids:
