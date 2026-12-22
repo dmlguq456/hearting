@@ -1,99 +1,12 @@
 {
   "hooks": {
-    "PreCompact": [
-      {
-        "matcher": "auto|manual",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" worker-state-compact.py compact-before --harness codex; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostCompact": [
-      {
-        "matcher": "auto|manual",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" worker-state-compact.py compact-after --harness codex; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" sessionstart-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"${CODEX_HOME:-$HOME/.codex}/herdr-agent-state.sh\" session",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then CODEX_HOOK_EVENT=SessionEnd exec \"$root/adapters/codex/hooks/run-hook.sh\" sessionend-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 3
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" stop-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
-          }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" turn-carrier.py stop; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 20
-          }
-        ]
-      }
-    ],
     "Interrupt": [
       {
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" interrupt-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 3
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" userprompt-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
+            "timeout": 3,
+            "type": "command"
           }
         ]
       }
@@ -102,133 +15,229 @@
       {
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" permissionrequest-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
+            "timeout": 30,
+            "type": "command"
           }
         ]
       }
     ],
-    "PreToolUse": [
+    "PostCompact": [
       {
-        "matcher": "Write|Edit|MultiEdit|apply_patch|functions\\.apply_patch",
         "hooks": [
           {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" core-write-guard.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 10
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" worker-state-compact.py compact-after --harness codex; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 10,
+            "type": "command"
           }
-        ]
-      },
-      {
-        "matcher": "Write|Edit|MultiEdit|apply_patch|functions\\.apply_patch|Bash|Shell|functions\\.exec_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" route-presence-gate.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
-          }
-        ]
-      },
-      {
-        "matcher": "request_user_input|request_user_input_async|functions\\.request_user_input|functions\\.request_user_input_async",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" pretooluse-question-redirect.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 10
-          }
-        ]
-      },
-      {
-        "matcher": "spawn_agent",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" pretooluse-subagent-redirect.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 180
-          }
-        ]
+        ],
+        "matcher": "auto|manual"
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" posttooluse-interaction-clear.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
+            "timeout": 30,
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "*"
       },
       {
-        "matcher": "Read|Bash|Shell|functions\\.exec_command",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" posttooluse-read-marker.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
+            "timeout": 30,
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "Read|Bash|Shell|functions\\.exec_command"
       },
       {
-        "matcher": "Write|Edit|MultiEdit|apply_patch|functions\\.apply_patch|Bash|Shell|functions\\.exec_command",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" posttooluse-design-check.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
+            "timeout": 30,
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "Write|Edit|MultiEdit|apply_patch|functions\\.apply_patch|Bash|Shell|functions\\.exec_command"
       },
       {
-        "matcher": "request_user_input",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" posttooluse-frame-answer.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 30
+            "timeout": 30,
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "request_user_input"
       },
       {
-        "matcher": "*",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" start-receipt-context.py --codex; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 3
+            "timeout": 3,
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "*"
       },
       {
-        "matcher": "Edit|Write|MultiEdit|apply_patch|functions\\.apply_patch",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" posttooluse-spec-sync.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 10
+            "timeout": 10,
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "Edit|Write|MultiEdit|apply_patch|functions\\.apply_patch"
       },
       {
-        "matcher": "*",
         "hooks": [
           {
-            "type": "command",
             "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" turn-carrier.py post-tool; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 5
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      },
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" git-index-lock-context.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 3,
+            "type": "command"
+          }
+        ],
+        "matcher": "Bash"
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" worker-state-compact.py compact-before --harness codex; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "auto|manual"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" core-write-guard.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "Write|Edit|MultiEdit|apply_patch|functions\\.apply_patch"
+      },
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" route-presence-gate.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 30,
+            "type": "command"
+          }
+        ],
+        "matcher": "Write|Edit|MultiEdit|apply_patch|functions\\.apply_patch|Bash|Shell|functions\\.exec_command"
+      },
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" pretooluse-question-redirect.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "request_user_input|request_user_input_async|functions\\.request_user_input|functions\\.request_user_input_async"
+      },
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" pretooluse-subagent-redirect.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 180,
+            "type": "command"
+          }
+        ],
+        "matcher": "spawn_agent"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then CODEX_HOOK_EVENT=SessionEnd exec \"$root/adapters/codex/hooks/run-hook.sh\" sessionend-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 3,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" sessionstart-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 30,
+            "type": "command"
           }
         ]
       },
       {
-        "matcher": "Bash",
         "hooks": [
           {
-            "type": "command",
-            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" git-index-lock-context.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
-            "timeout": 3
+            "command": "bash \"${CODEX_HOME:-$HOME/.codex}/herdr-agent-state.sh\" session",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      },
+      {
+        "hooks": [
+          {
+            "command": "bash '/tmp/hs-4EEn/r/home/.codex/herdr-agent-state.sh' session",
+            "timeout": 10,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" stop-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 30,
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" turn-carrier.py stop; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 20,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "sh -c 'for root in \"${AGENT_HOME:-}\" \"$HOME/.codex/hearting\"; do if [ -f \"$root/core/CORE.md\" ] && [ -x \"$root/adapters/codex/hooks/run-hook.sh\" ]; then exec \"$root/adapters/codex/hooks/run-hook.sh\" userprompt-lifecycle.py; fi; done; echo \"agent harness Codex hook launcher not found\" >&2; exit 69'",
+            "timeout": 30,
+            "type": "command"
           }
         ]
       }

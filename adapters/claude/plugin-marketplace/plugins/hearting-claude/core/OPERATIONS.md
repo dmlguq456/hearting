@@ -3343,7 +3343,7 @@ may focus an exact verified existing target and reports a short result.
 Same-seat succession is one command, `session_tidy handoff`
 (`capabilities/session-tidy.md`). It splits the predecessor's own cell, so the
 close gives the tab back as it was and neither step arranges it; the
-successor takes the predecessor's name when that close frees it. Another session
+successor then takes the predecessor's name. Another session
 uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside

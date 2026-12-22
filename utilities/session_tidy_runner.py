@@ -1390,6 +1390,11 @@ def validate_handoff_receiver(row, caller, *, steward=None):
         # resolve_caller supplied the exact native identity; no physical effect is authorized.
         return context, successor
     namespace = row.get("namespace")
+    if getattr(seat, "kind", None) != "pane" and (pane := steward._proven_pane(harness, sid)):
+        # OpenCode runs a command in its shared service, outside the window its session is shown in;
+        # that session's own process names the window, checked below like any other.
+        seat = st._pane_seat_of(pane, endpoint=st._endpoint_scope(os.environ),
+                                socket_path=os.environ.get("HERDR_SOCKET_PATH", ""))
     caller_socket = getattr(seat, "socket_path", "")
     if (getattr(seat, "kind", None) != "pane" or seat.pane != successor["pane"]
             or (namespace and caller_socket and os.path.realpath(caller_socket) != os.path.realpath(namespace))
@@ -1957,8 +1962,10 @@ def own_seat_handoff(caller, *, kind=None, name=None) -> tuple[str, int]:
     t, started = st._ui_translator(), line.startswith("started=") and not line.startswith("started=false")
     sent = code == 0 or "prompted=queued" in line or "prompted=unverified" in line
     reason = (re.search(r"\breason=(\S+)", line) or [None, "unknown"])[1]
-    said = t("handoff.say.sent" if sent else "handoff.say.not_sent" if started else "handoff.say.not_started",
-             reason=reason)
+    # Hearting types nothing into a Claude window outside the session shell: its first input brings the card.
+    waits = reason == "awaiting-native-callback" and "to_harness=claude" in line
+    said = t("handoff.say." + ("needs_input" if sent and waits else "sent" if sent else
+                               "not_sent" if started else "not_started"), reason=reason)
     return line + "\nsay=" + said, code
 
 

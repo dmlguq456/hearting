@@ -85,13 +85,13 @@ When the user says 「인계」 and names no running session, run one command,
 `hearting run session_tidy handoff`, with the card on stdin (`--kind <하네스>`
 only for another harness), reply with its `say=` line and end the turn. Never
 ask whether to close the old window. The runtime opens the successor in this
-window's own cell and delivers the card (or, when it is older or missing, the
+window's own cell and delivers the card (or, if older or missing, the
 transcript's location). Once the successor accepts, the routes, supervisor role
 and watches are its own, and the old window closes when it is idle with an empty
 composer and no open form, leaving its cell and name to the successor. The
 successor replies with its accept command's `say=` line, which says why an old
 window is still open; it closes by itself once that clears. If work arrives first, run the same command again; the same successor receives the
-newer card. A failed start leaves the session as it was. For a live session a
+newer card. A failed start leaves the session as it was. For a session a
 supervisor or user names, `--from <세션> --kind <하네스>` does the same.
 
 A nonce-bounded idle card request is answered with the card itself

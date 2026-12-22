@@ -2857,6 +2857,15 @@ def _take_seat_name(duty, identity):
         _HERDR_SESSION = old_server
 
 
+def _retire_screen_reason(pane, harness, seat, seen=None):
+    """What the window's own screen (a draft, a form, no screen) withholds an exit for, else ``""``."""
+    lines = _read_screen(pane, seat=seat, seen=seen)
+    if lines:
+        return _native_trust_reason(harness, lines) or _screen_ready(harness, lines) or ""
+    # A shell seat's own reason for no screen (too large, an editor open) is the wait's.
+    return _shell_screen_reason(pane, seat=seat) or "screen-unavailable"
+
+
 def retire_waits_on(duty_id):
     """What an accepted retire waits on now (``""``: nothing), by the checks the retire makes itself."""
     global _HERDR_SESSION
@@ -2870,10 +2879,16 @@ def retire_waits_on(duty_id):
         turn, source = _retire_turn(state, ident, booked)
         if reason or turn not in {"idle", "done"}:
             return reason or f"agent-{turn}-{source}"
+        if identity["session_id"] not in {"-", ident["session_id"]}:
+            return "target-identity-changed"
         readiness = _pane_readiness(identity["pane"], state, expected_harness=identity["harness"],
                                     expected_pane=identity["pane"], expected_sid=ident["session_id"],
                                     purpose="retire", unselected_seat=booked)
-        return "" if readiness.state == "ready" else readiness.reason
+        if readiness.state != "ready":
+            return readiness.reason
+        foreground = _retire_foreground(identity["pane"], identity["harness"])
+        return ("foreground-unverified" if foreground is None else
+                _retire_screen_reason(identity["pane"], identity["harness"], _retire_seat(foreground)))
     finally:
         _HERDR_SESSION = old_server
 
@@ -3647,10 +3662,7 @@ def cmd_retire(args):
         return finish("foreground-changed", pending=True)
     seat = _retire_seat(identity)
     seen = {}  # the seat's screen epoch: the last look before the first key compares it
-    lines = _read_screen(pane, seat=seat, seen=seen)
-    # A shell seat's own reason for no screen (too large, an editor open) is the wait's.
-    screen_reason = ((_native_trust_reason(harness, lines) or _screen_ready(harness, lines)) if lines
-                     else _shell_screen_reason(pane, seat=seat) or "screen-unavailable")
+    screen_reason = _retire_screen_reason(pane, harness, seat, seen)
     if screen_reason:
         return finish(screen_reason, pending=True)
     # A tmux pane in a mode, with input off or synchronized takes no keys: nothing is

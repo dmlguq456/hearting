@@ -158,6 +158,14 @@ class OneCommandTest(OwnSeatBase):
         self.assertEqual((self.queued, self.bodies, self.store.list(), self._pending_count()), ([], [], [], 0))
         self.assertEqual(self._lineage_rows("w1:p2"), [])
 
+    def test_a_claude_window_outside_the_session_shell_asks_for_its_first_input(self):
+        answer = lambda *a, **k: print("prompted=queued target=w1:p2 to_harness=claude via=claude-native "  # noqa: E731
+                                       "reason=awaiting-native-callback") or 0
+        with mock.patch.object(self.steward, "cmd_prompt", side_effect=answer):
+            code, lines, _err = self.hand_off()
+        self.assertEqual((code, lines[-1]), (0, "say=이 자리에 새 세션을 열었습니다. 새 창에 한마디 입력하시면 "
+                                                "카드를 이어받고, 이 창은 저절로 닫힙니다."))
+
     def test_the_line_says_why_the_old_window_is_still_open(self):
         self.assertEqual(self.hand_off()[0], 0)
         for waits, why in (("draft", "입력창에 쓰던 글이 있습니다"), ("agent-working-herdr-corroboration", "앞 세션이 아직 일하는 중입니다"),
@@ -174,14 +182,22 @@ class OneCommandTest(OwnSeatBase):
         _line, row = self.accept()
         duty_id = row["acceptance"]["retire_id"]
         ready = lambda state, reason="": SimpleNamespace(state=state, reason=reason, blockers=())  # noqa: E731
-        with mock.patch.object(self.steward, "_pane_send") as sent:
-            for state, answer, expected in (("working", ready("ready"), "agent-working"), ("idle", ready("blocked", "draft"), "draft"),
-                                            ("idle", ready("ready"), "")):
+        with mock.patch.object(self.steward, "_pane_send") as sent, \
+             mock.patch.object(self.steward, "_retire_seat", return_value=None), \
+             mock.patch.object(self.steward, "_read_screen", return_value=["a screen"]):
+            for state, answer, screen, expected in (
+                    ("working", ready("ready"), None, "agent-working-herdr-corroboration"),
+                    ("idle", ready("blocked", "registered-process-live"), None, "registered-process-live"),
+                    ("idle", ready("ready"), "draft", "draft"), ("idle", ready("ready"), None, "")):
                 self.states["w1:p1"] = state
-                with mock.patch.object(self.steward, "_pane_readiness", return_value=answer) as asked:
-                    self.assertTrue(self.steward.retire_waits_on(duty_id).startswith(expected))
+                with mock.patch.object(self.steward, "_pane_readiness", return_value=answer) as asked, \
+                     mock.patch.object(self.steward, "_native_trust_reason", return_value=None), \
+                     mock.patch.object(self.steward, "_screen_ready", return_value=screen):
+                    self.assertEqual(self.steward.retire_waits_on(duty_id), expected)
                 if state == "idle":
                     self.assertEqual(asked.call_args.kwargs["purpose"], "retire")
+            self.identities["w1:p1"]["session_id"] = "someone-else"
+            self.assertEqual(self.steward.retire_waits_on(duty_id), "target-identity-changed")
             self.assertEqual(self.steward.retire_waits_on(duty_id + "-none"), "agent-agent-not-found-herdr-corroboration")
         sent.assert_not_called()
 
@@ -216,6 +232,19 @@ class OneCommandTest(OwnSeatBase):
             line, code = self.runner.accept_handoff(row["ref"], caller)
         self.assertEqual(code, 0, line)
         self.assertEqual(peer_message.pending_delivery_recipient(peer_message._read_pending(row["ref"]))["session_id"], "successor")
+
+    def test_a_command_run_outside_its_window_accepts_by_the_window_its_session_is_in(self):
+        # OpenCode runs a tool command in its shared service: the caller's seat is no pane there.
+        self.assertEqual(self.hand_off("claude", "opencode")[0], 0)
+        row, = self._pending_handoffs()
+        caller = (self.tidy.Seat("project", "k", harness="opencode"), "opencode", "successor")
+        for pane, accepted in ((None, False), ("w1:p7", False), ("w1:p2", True)):
+            with self.subTest(pane=pane), mock.patch.object(self.steward, "_proven_pane", return_value=pane):
+                if accepted:
+                    self.assertEqual(self.runner.accept_handoff(row["ref"], caller)[1], 0)
+                else:
+                    with self.assertRaisesRegex(ValueError, "handoff-successor-seat-mismatch"):
+                        self.runner.accept_handoff(row["ref"], caller)
 
     def test_a_card_for_a_running_peer_keeps_its_meaning(self):
         self.seat("claude", "codex")

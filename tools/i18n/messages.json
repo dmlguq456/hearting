@@ -4550,6 +4550,10 @@
    "en": "This session took over the seat. The old window stays open because it could not be confirmed ({reason}).",
    "ko": "이 자리를 이어받았습니다. 앞 창은 확인하지 못해 열어 둡니다({reason})."
   },
+  "handoff.say.needs_input": {
+   "en": "A new session is open in this seat. Type anything into its window and it takes the card; this window then closes by itself.",
+   "ko": "이 자리에 새 세션을 열었습니다. 새 창에 한마디 입력하시면 카드를 이어받고, 이 창은 저절로 닫힙니다."
+  },
   "handoff.say.not_sent": {
    "en": "The card did not reach the new session, so this window stays open ({reason}).",
    "ko": "새 세션에 카드를 넘기지 못했습니다. 이 창은 닫히지 않습니다({reason})."
