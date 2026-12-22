@@ -109,14 +109,18 @@ submitted turn; a focus report is no key and restarts no quiet time.
 
 What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`
 and Esc, or a draft and Ctrl-C, left an empty box "maybe a draft" until the window's next prompt,
-and a retire and four messages waited for it). In all three harnesses that is the caret on the
-first cell of a one-row box, since it stands after everything typed, or the native's own faint
-placeholder, which only an empty box shows. So the clearing key need not be known. A caret that was
-moved back (Left, Home, Up, a click) may stand before blanks that do not show; the host keeps only
-that from the keys (`composer-keys.cjs`), and such a box, a row or more of blanks, or a box after a
-key of unknown effect (Claude's Ctrl-S puts the draft away and shows an empty box, until a turn gives
-it back) stays unproven. An Enter on blanks alone and Ctrl-J submit nothing in any of the three, so
-neither ends that doubt. OpenCode's focus can leave the composer while the composer still reads
+and a retire and four messages waited for it). The box is found first, from its first row to its
+closing rule, footer or border, in all three harnesses alike. Anything that shows in it besides the
+native's own placeholder is a draft, whatever the caret and the keys say; a box with an end missing
+is not read. Only a box where nothing shows is then told from a draft of blanks: by the native's own
+faint placeholder, which only an empty box has, or by the caret on the first cell of a one-row box,
+since it stands after everything typed. So the clearing key need not be known. A caret that was
+moved back (Left, Home, Up, a click) may stand before blanks; the host keeps only that from the keys
+(`composer-keys.cjs`), and such a box, or one after a key of unknown effect, stays unproven. An Enter
+on blanks alone and Ctrl-J submit nothing in any of the three, so neither ends that doubt. A draft
+Claude's Ctrl-S put away holds the window as long as Claude says so over the box: only the person's
+own Enter gives it back, not a background task's turn. (OpenCode keeps its stashed prompts in a file
+that outlives the window.) OpenCode's focus can leave the composer while the composer still reads
 empty (a dialog such as `/models` over the transcript, its terminal pane): there every key and click
 since the last submitted turn needs the caret in the composer. For
 delivery a Claude session record that says `shell` (the turn ended while a background shell

@@ -3199,7 +3199,7 @@ async function lifecycle(req) {
   stoppedAt=req.event==='stop'||req.event==='idle'?Date.now():0;
   if(req.event==='prompt'||req.event==='submit') {
     if(harness==='codex')codexPickerInput=0;
-    submitted=lastEnter;composer.turn();state='working';empty=false;
+    submitted=lastEnter;state='working';empty=false;
     if(upgradeNote==='scrollback'){upgradeNote='';queueProjection();}
     if(currentDelivery){deliveries.set(currentDelivery,'submitted');releaseHeld(currentDelivery,true);rebuildDisplay();}
   } else if(req.event==='stop'||req.event==='idle') { state='idle';empty=false;setImmediate(()=>{detectRelease();checkRelease();}); }

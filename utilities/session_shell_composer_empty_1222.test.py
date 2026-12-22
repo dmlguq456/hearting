@@ -53,8 +53,9 @@ for(const [want,...keys] of [
   // It may stand before blanks alone, which show as an empty box.
   ['blanks','  ',L],['blanks','  ',HOME],['blanks','  ',HOME,BS],['blanks','\u3000',HOME],['blanks','\u00a0',L],['blanks','a b',L,BS],['blanks',UP,BS],
   ['blanks','a b',HOME,'\x1b[3~'],['blanks','  ','\x1bb'],['blanks','  ','\x1b[<0;5;5M'],['blanks','\n\n',UP],['blanks','  ',HOME,'\x1b[F'],
-  // Claude's Ctrl-S puts the draft away: no later key but a turn ends that doubt.
-  ['odd','abc','\x13'],['odd','abc','\x13','x',BS],['odd','abc','\x13','/model','\r'],['odd','\x1bq'],['odd','\x1b[27u'],
+  // Claude's Ctrl-S puts the draft away, until the person's own Enter takes a text and gives it back.
+  ['odd','abc','\x13'],['odd','abc','\x13','x',BS],['odd','abc','\x13','\r'],['','abc','\x13','/model','\r'],
+  ['','abc','\x13','\x13','\x03'],['blanks','  ','\x13','\x13',HOME],['odd','abc','\x13','def','\x13'],['odd','abc','\x13','\x13','\x13'],['odd','\x1bq'],['odd','\x1b[27u'],
 ]) a.equal(run(...keys).doubt,want,JSON.stringify(keys));
 // A wheel turn, a pointer move and a page key move no caret.
 a.equal(run('  ','\x1b[<64;5;5M','\x1b[<35;5;5M','\x1b[<0;5;5m','\x1b[5~','\x1b[Z').doubt,'');
@@ -62,7 +63,6 @@ a.equal(run('  ','\x1b[<64;5;5M','\x1b[<35;5;5M','\x1b[<0;5;5m','\x1b[5~','\x1b[
 for(const [want,...keys] of [[true],[true,'go'],[true,'go '],[true,'/model'],[true,UP],[true,'\t'],[false,'  '],[false,'  ',HOME],[false,'\n'],[false,'\u3000']])
   a.equal(run(...keys,'\r').taken,want,JSON.stringify(keys));
 a.equal(run('a b',L,BS,'\r').doubt,'');
-const put=run('abc','\x13').c;put.turn();a.equal(put.doubt(),'');
 // A pasted byte is text whatever it is; a paste of blanks is blanks.
 const paste=make();for(const byte of Buffer.from('\t\r\n\x13'))paste.byte(byte,true);paste.escape(L,false);a.equal(paste.doubt(),'moved');
 paste.byte(0x7f,false);a.equal(paste.doubt(),'blanks');   // a pasted text goes as a whole
@@ -89,6 +89,23 @@ def codex(*box, dim=""):
 def opencode(*box, agent="Build · hearting-fixture Hearting fixture"):
     return ["     OK 1", "", "  ┃", *("  ┃  " + row for row in box), "  ┃", "  ┃  " + agent,
             "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", "  /tmp/workspace:master        ctrl+p commands"]
+
+
+def drawn(harness, text, width):
+    """``(rows of cells, first row, first column, rows of the box)``: the box ``width`` columns wide as each
+    harness draws it, a long row wrapped at the edge and every row after the first two columns in."""
+    def cells(row, faint=False):
+        return [(char, faint) for char in row]
+    wrapped = [row[at:at + width - 4] for row in text.split("\n") for at in range(0, max(1, len(row)), width - 4)]
+    if harness == "opencode":
+        rows = [cells(row) for row in ("     OK 1", "", "  ┃", *("  ┃  " + row for row in wrapped), "  ┃", "  ┃  Build · m", "  ╹" + "▀" * width, "  /tmp")]
+        return rows, 3, 5, len(wrapped)
+    marker, rule = {"claude": ("❯", [cells("─" * width)]), "codex": ("›", [])}[harness]
+    rows = [cells(marker + " go"), [], *rule, *(cells((marker + " " if n == 0 else "  ") + row) for n, row in enumerate(wrapped))]
+    top = 2 + len(rule)
+    if harness == "codex" and not text:
+        rows[top] += cells("Ask Codex to do anything", True)
+    return rows + (rule or [[]]) + [cells("  footer · master")], top, 2, len(wrapped)
 
 
 class ScreenJudgmentTest(unittest.TestCase):
@@ -131,6 +148,50 @@ class ScreenJudgmentTest(unittest.TestCase):
                 with self.subTest(case=name, harness=harness):
                     self.assertNotEqual(self.judge(harness, draw(*box), down, right, doubt), "empty")
 
+    def test_no_text_that_shows_reads_empty_wherever_the_caret_and_whatever_the_keys(self):
+        texts = ["a", " a", "    return value", "       deep", "\u3000한글", "한글", "one\ntwo", "\n\nlast", "  \n  x", "first\n\n\n",
+                 "abc\n❯ ", "abc\n› ", "abc\n┃ ", "❯ ", "› x", "┃", "abc\n❯ \n" + "─" * 20, "─" * 60, "    " + "word     " * 9,
+                 " " * 30 + "far", "x" + " " * 60 + "y", "Ask anything", self.HOLDER, 'Try "fix lint errors"', "draft stashed"]
+        for harness in session_shell.HARNESSES:
+            for text in texts:
+                for width in (24, 70):
+                    rows, top, left, tall = drawn(harness, text, width)
+                    spots = [None, *((x, y) for y in range(top, top + tall) for x in range(left, left + width))]
+                    for block in (False, True):   # Claude draws its caret as a cell in reverse video
+                        for spot in spots if not block else spots[1:] if harness == "claude" else ():
+                            cells = [list(row) for row in rows]
+                            if block and spot[0] < len(cells[spot[1]]):
+                                cells[spot[1]][spot[0]] = (*cells[spot[1]][spot[0]], True)
+                            for doubt in ("", "moved", "blanks", "odd"):
+                                for touched in (True, False):
+                                    found = duties._draft_state(harness, cells, touched=touched, caret=spot, doubt=doubt)
+                                    self.assertNotEqual(found, "empty", (harness, text, width, spot, doubt, touched))
+
+    def test_the_same_boxes_with_nothing_in_them_read_empty(self):
+        for harness in session_shell.HARNESSES:
+            for width in (24, 70):
+                rows, top, left, _tall = drawn(harness, "", width)
+                for doubt, touched in (("", True), ("moved", True), ("", False)):
+                    with self.subTest(harness=harness, width=width, doubt=doubt, touched=touched):
+                        self.assertEqual(duties._draft_state(harness, rows, touched=touched, caret=(left, top), doubt=doubt), "empty")
+
+    def test_a_note_past_the_box_is_not_in_it_and_a_box_with_an_end_missing_is_unknown(self):
+        wide = opencode("")
+        wide[3] = wide[3].ljust(60) + "/path/to/project:main"
+        self.assertEqual(self.judge("opencode", wide, 0, 0), "empty")
+        self.assertEqual(self.judge("opencode", [row for row in wide if "╹" not in row], 0, 0), "nonempty")   # no edge: it may be a draft
+        self.assertEqual(self.judge("claude", claude("")[:-3], 0, 0), "unknown")
+        self.assertEqual(self.judge("codex", codex("", dim=self.HOLDER)[:5], 0, 0), "unknown")
+        self.assertEqual(self.judge("codex", codex(""), 0, 0, touched=False), "unknown")   # no placeholder
+
+    def test_claudes_note_that_a_draft_is_put_away_keeps_the_box_held(self):
+        for note in ("draft stashed", "ctrl+y to paste del… · draft stashed"):
+            rows = claude("")
+            rows[3] = " " * 30 + note
+            for doubt in ("", "moved"):
+                for touched in (True, False):
+                    self.assertEqual(self.judge("claude", rows, 0, 0, doubt, touched), "nonempty")
+
     def test_text_that_reads_like_the_placeholder_is_a_draft(self):
         for harness, rows in (("claude", claude('Try "fix lint errors"')), ("codex", codex(self.HOLDER)), ("opencode", opencode("Ask anything"))):
             for right, doubt in ((12, ""), (0, "moved")):
@@ -138,7 +199,6 @@ class ScreenJudgmentTest(unittest.TestCase):
                     self.assertNotEqual(self.judge(harness, rows, 0, right, doubt), "empty")
 
     def test_a_key_of_unknown_effect_proves_nothing_even_after_an_enter(self):
-        # Claude's Ctrl-S: the draft is put away and the box looks empty.
         for touched in (True, False):
             for harness, rows in (("claude", claude("")), ("claude", claude("", dim="Try this")), ("codex", codex("", dim=self.HOLDER)), ("opencode", opencode(""))):
                 with self.subTest(harness=harness, touched=touched):
@@ -163,6 +223,52 @@ class ScreenJudgmentTest(unittest.TestCase):
 
 class LiveWindowTest(AnswerReachesIdleShellTest):
     """The host of each harness over a synthetic native whose Esc empties its composer."""
+
+    def refuses(self, rig, name, message=None):
+        """The window stays held past the quiet time: no exit key goes in, nor a waiting message."""
+        rig.wait(lambda: rig.status().get("hold") == "draft", name + " was not read as a draft")
+        self.assertIs(rig.status().get("empty"), False)
+        self.assertEqual(self.exit_keys(rig, "retire:" + name).get("reason"), "not-idle-empty")
+        if message:
+            prompts = len(rig.prompts())
+            for _ in range(3):
+                self.assertEqual(session_shell.deliver_pending(message, "claude", SID).get("reason"), "not-idle-empty")
+            self.assertEqual(len(rig.prompts()), prompts)
+
+    def waiting_message(self, body):
+        return _peer_module().prepare_peer_message(body, {"harness": "codex", "session_id": "synthetic-sender"},
+                                                   {"harness": "claude", "session_id": SID}, defer=True)[1]
+
+    def test_a_text_that_starts_with_blanks_holds_the_window_with_the_caret_before_it(self):
+        for harness in session_shell.HARNESSES:
+            with self.subTest(harness=harness):
+                rig = ShellRig(self, ENTRY, "indented-" + harness, harness).start()
+                rig.type("    return value\x01")
+                rig.wait_for(b"return value", "the draft never painted")
+                self.refuses(rig, "indented", self.waiting_message("PEER-INDENTED") if harness == "claude" else None)
+                self.assertIn("    return value", rig.screen())
+                rig.stop()
+
+    def test_a_text_whose_last_row_is_the_marker_holds_the_window(self):
+        for harness, marker in (("claude", "❯"), ("codex", "›"), ("opencode", "┃")):
+            with self.subTest(harness=harness):
+                rig = ShellRig(self, ENTRY, "marker-" + harness, harness).start()
+                rig.type("\x1b[200~IMPORTANT-DRAFT\r%s \x1b[201~" % marker)
+                rig.wait_for(b"IMPORTANT-DRAFT", "the draft never painted")
+                self.refuses(rig, "marker", self.waiting_message("PEER-MARKER") if harness == "claude" else None)
+                self.assertIn("IMPORTANT-DRAFT", rig.screen())
+                rig.stop()
+
+    def test_a_put_away_draft_holds_the_window_through_a_turn_the_person_did_not_send(self):
+        rig = ShellRig(self, ENTRY, "put-away").start()
+        rig.type("bgtask\r")
+        rig.wait(lambda: rig.prompts(), "the turn never ran")
+        rig.type("PUT-AWAY\x13")
+        rig.wait_for(b"draft stashed", "Ctrl-S never put the draft away")
+        rig.wait_for(b"DONE_NOTICE", "the background task's own turn never ran")
+        self.refuses(rig, "put-away", self.waiting_message("PEER-PUT-AWAY"))
+        rig.type("\x13")   # the person takes it back: it was there all along
+        rig.wait(lambda: "❯ PUT-AWAY" in rig.screen(), "the draft never came back")
 
     def exit_keys(self, rig, ref):
         """A retire's first key, as the host checks and sends it; nothing here ends the native."""

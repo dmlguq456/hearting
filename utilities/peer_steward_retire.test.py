@@ -9502,7 +9502,7 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
         import session_shell as shell
 
         self.server = self._AppServer()
-        self.codex_screen = [[["›", False]], []]
+        self.codex_screen = [[["› ", False], ["Ask Codex to do anything", True]], []]
         self.shell_events = []
         sid = "codex-thread"
         native = {"pid": os.getpid(), "start": "1"}
@@ -9517,7 +9517,7 @@ const {event, state, sequence, native, sid} = JSON.parse(fs.readFileSync(0, 'utf
 const noop = () => {};
 const host = {state, sequence, sid, harness: 'codex', token: 'fixture-token', rootNative: native,
   processRow: pid => pid === native.pid ? native : null, descends: () => true, sameTerminal: () => true,
-  lastEnter: 0, composer: {turn: noop}, clock: 0, currentDelivery: null, upgradeNote: '', projection: noop, queueDisplay: noop,
+  lastEnter: 0, clock: 0, currentDelivery: null, upgradeNote: '', projection: noop, queueDisplay: noop,
   status: () => ({}), setImmediate: noop};
 vm.createContext(host);
 vm.runInContext(code, host);

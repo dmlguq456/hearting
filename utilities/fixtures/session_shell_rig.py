@@ -96,6 +96,15 @@ def fill():
     rows=['\u2500'*size.columns if n%3==0 else '\ud55c\uae00'*(size.columns//4) if n%3==1
           else '\x1b[2m'+('dim transcript '*size.columns)[:size.columns]+'\x1b[22m' for n in range(size.lines-5)]
     return ''.join(row+'\r\n' for row in rows)
+def caret(draft,margin):
+    # Its rows, the caret saved after the last one or, after Ctrl-A (`home`), before it.
+    *above,row=draft.split('\n')
+    return ''.join(line+'\r\n'+margin for line in above)+('\x1b7'+row if home else row+'\x1b7')
+stashed='';home=False
+def notice():
+    # A background task's end starts a turn the person did not send (Claude's task notification).
+    global last
+    event('prompt');last='DONE_NOTICE';paint(draft);event('stop')
 def paint(draft=''):
     # The caret stays right after the draft, as in the three real composers (`\x1b7` ... `\x1b8`).
     if menu and harness=='opencode':
@@ -108,8 +117,9 @@ def paint(draft=''):
         else:box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
     elif harness=='claude':
         # `ARI_NATIVE_SUGGEST`: Claude's dim suggestion in an empty composer (not a draft).
+        # A draft's later rows stand two columns in; the note over the box says that Ctrl-S put one away.
         hint=os.environ.get('ARI_NATIVE_SUGGEST','') if not draft else ''
-        box='\u276f '+draft+'\x1b7'+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'+'\x1b8'
+        box=(' '*30+'draft stashed\r\n'+'\u2500'*18+'\r\n' if stashed else '')+'\u276f '+caret(draft,'  ')+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'+'\x1b8'
     elif harness=='codex':
         hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
         box='\u203a '+draft+'\x1b7'+hint+'\r\n\r\n'+'\x1b8'
@@ -120,7 +130,7 @@ def paint(draft=''):
             hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
             help_row='  ← for agents · ? for shortcuts' if not draft else ''
             box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}\x1b7{hint}\r\n\r\n  {sid}\r\n{help_row}\x1b8'
-    else:box='\u2503  '+draft+'\x1b7\r\n\u2503  Build  synthetic-model\r\n\x1b8'
+    else:box='\u2503  '+caret(draft,'\u2503  ')+'\r\n\u2503  Build  synthetic-model\r\n\x1b8'
     prefix='\x1b[2J\x1b[H'+fill()
     if os.environ.get('ARI_CODEX_MODEL') and last.startswith('• '):
         at=os.get_terminal_size().lines-4-last.count('\n')
@@ -183,7 +193,7 @@ while True:
         if pasting:
             end=buffer.find('\x1b[201~')
             if end<0:draft+=buffer;buffer='';break
-            draft+=buffer[:end];buffer=buffer[end+6:];pasting=False;paint(draft);continue
+            draft+=buffer[:end].replace('\r','\n');buffer=buffer[end+6:];pasting=False;paint(draft);continue
         if buffer.startswith('\x1b[200~'):pasting=True;buffer=buffer[6:];continue
         if buffer=='\x1b':
             # A lone Esc (its own key, not the start of a sequence) dismisses an open menu.
@@ -217,13 +227,19 @@ while True:
             # screen: taken, never painted.
             buffer=buffer[key.end():];continue
         char,buffer=buffer[0],buffer[1:]
+        home=char=='\x01'
+        if home:paint(draft);continue
+        if char=='\x13':   # Claude's Ctrl-S puts the draft away, and gives it back to an empty composer
+            stashed,draft=(draft,'') if draft else ('',stashed);paint(draft);continue
         if char=='\x7f':draft=draft[:-1];paint(draft);continue
         if char!='\r':
             if mode=='lag' and warmed:
                 paint(draft);time.sleep(float(os.environ.get('ARI_NATIVE_LAG','1.5')))
             draft+=char if char>=' ' or char=='\n' else '';paint(draft);continue
-        line,draft=draft,''
+        line,draft,stashed=draft,stashed,''   # the person's own Enter gives a put-away draft back
         history.append(line)
+        if line=='bgtask':
+            import threading;threading.Timer(4,notice).start()
         if line=='warm':
             event('prompt');last='DONE_warm';paint();event('stop');warmed=True;continue
         if mode=='slow' and line.startswith('slow'):
@@ -241,7 +257,7 @@ while True:
         event('prompt')
         note(number=prompts,prompt=line,context=context)
         last='• Model changed to gpt-b high' if os.environ.get('ARI_CODEX_BODY_REPLY') else 'DONE_PROMPT_%d'%prompts
-        paint()
+        paint(draft)
         # The turn ended with dynamic workflows still running: Claude leaves the `busy` it wrote at
         # the turn's start past the stop callback (12-15), a moment after it.
         if line=='bgworkflow':time.sleep(0.02)
