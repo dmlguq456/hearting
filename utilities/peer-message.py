@@ -5696,6 +5696,10 @@ _OPENCODE_TRANSPORT_RECEIPTS = frozenset({"opencode-prompt-inflight", "context-a
                                           "context-api-accepted"})
 
 
+# What a session-shell window leaves on a row it types into its session (in flight, then submitted).
+_WINDOW_TYPED_RECEIPTS = frozenset({"session-shell-inflight", "claude-pty-prompt-submitted"})
+
+
 def _opencode_transport_owns_receipt(row, recipient):
     """Is ``row`` the OpenCode plugin's own send into ``recipient``'s session?
 
@@ -6361,6 +6365,16 @@ def _v2_pending_window(rows, receipt_after, pending_after):
     return window
 
 
+def _with_window_text(row):
+    """A listed row that this session's shell window typed, with the text it typed (``window_text``).
+
+    The window types the visible form, not the sealed ``text``, so the plugin finds the row in the
+    conversation by this. Never persisted."""
+    if row.get("state") not in ("queued", "unverified") or row.get("receipt") not in _WINDOW_TYPED_RECEIPTS:
+        return row
+    return dict(row, window_text=pasted_text(row))
+
+
 def cmd_pending(args):
     recipient = {"harness": args.to_harness, "session_id": args.to_session_id}
     if _valid_transfer_endpoint(recipient):
@@ -6421,7 +6435,7 @@ def cmd_pending(args):
         cursors = getattr(args, "v2_window", None)
         if recipient["harness"] == "opencode" and cursors is not None:
             rows = _v2_pending_window(rows, *cursors)
-        print(json.dumps(rows[:5], ensure_ascii=False))
+        print(json.dumps([_with_window_text(row) for row in rows[:5]], ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):

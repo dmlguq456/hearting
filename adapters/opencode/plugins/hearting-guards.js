@@ -3340,9 +3340,25 @@ function nativeMessageTime(info) {
 // text, else the sealed text itself. History matching uses this same text, so a
 // late row's send and its receipt compare equal. The sealed text stays `row.text`
 // for the reserve byte check and for guidance parsing.
+// A row the shell window typed is listed with the text it typed (`window_text`).
 function peerSendText(row) {
+  if (row?.window_text) return row.window_text
   return row && typeof row.delay_header === "string" && row.delay_header
     && typeof row.text === "string" ? row.delay_header + row.text : row?.text
+}
+
+// The earliest native message (ms) that can be this row's. A one-line text can repeat in a
+// conversation, so a row the window typed counts only from its hand-over.
+function peerSentSince(row) {
+  return Number(row.window_text ? row.handed_over_at : row.created) * 1000 - 2000
+}
+
+// A row the shell window typed is received by the prompt callback of that message. When the
+// session ran without this plugin then, no callback came (12-21: an answer stayed `queued` and its
+// question open): the message found in the conversation goes to the same receive now.
+function receiveWindowTyped(ctx, sid, row, message) {
+  spawnPeerNotice(sid, promptText(message), baseDir(ctx))
+  pendingPeerTrace(ctx, sid, "receipt", "window-typed-receive", { refs: [row.ref] })
 }
 
 async function pendingPeerDelivery(ctx, sid) {
@@ -3502,13 +3518,13 @@ async function pendingPeerDelivery(ctx, sid) {
         })
         continue
       }
-      const created = Number(row.created) * 1000
       const matches = messages.filter((m) => m?.info?.sessionID === sid && m.info.role === "user"
         && promptText(m) === peerSendText(row)
-        && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-          && nativeMessageTime(m.info) >= created - 2000)))
+        && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+          && nativeMessageTime(m.info) >= peerSentSince(row))))
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (!mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         const consumed = messages.some((m) => m?.info?.sessionID === sid && m.info.role === "assistant"
@@ -3706,8 +3722,8 @@ async function pendingPeerDeliveryV2(ctx, sid) {
   }
   const exact = (messages, row) => messages.filter((m) => m?.info?.sessionID === sid
     && m.info.role === "user" && promptText(m) === peerSendText(row)
-    && (!row.no_trailer || (nativeMessageTime(m.info) > 0
-      && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
+    && (!(row.no_trailer || row.window_text) || (nativeMessageTime(m.info) > 0
+      && nativeMessageTime(m.info) >= peerSentSince(row))))
   try {
     // The in-process native read comes first: only this directory's root session
     // reaches the helper. A definite other-directory or child answer is kept.
@@ -3787,6 +3803,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
+        if (row.window_text) { receiveWindowTyped(ctx, sid, row, matches[0]); continue }
         const mid = matches[0].info.id
         if (typeof mid !== "string" || !mid || (row.actual_message_id && row.actual_message_id !== mid)) continue
         if (row.state === "queued") {
