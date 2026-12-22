@@ -211,6 +211,14 @@ def _default_jobs():
         return None
 
 
+def _replace_in_place(tmp, path):
+    """`os.replace` into a directory that a sealed spec revision keeps read-only."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
+    from artifact_spec_storage import owner_writable  # noqa: E402
+    with owner_writable(os.path.dirname(path)):
+        os.replace(tmp, path)
+
+
 def open_registry_routes(jobs):
     """Route ids that an open/running registry attempt still writes for."""
     if jobs is None:
@@ -771,7 +779,7 @@ def _apply_link(root, group, link, primary_path, st_p, pfd, staging):
                 (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                 or now_p.st_ino != st_p.st_ino or not _same(now_p, primary)):
             return "changed-during-apply"
-        os.replace(tmp, path)
+        _replace_in_place(tmp, path)
         tmp = None
     finally:
         if tmp is not None:
@@ -1015,7 +1023,7 @@ def _revert_path(root, group, link, stage):
         now = _lstat(path)
         if now.st_ino != primary_ino:
             return "changed-during-revert"
-        os.replace(tmp, path)
+        _replace_in_place(tmp, path)
         tmp = None
     finally:
         os.close(src)

@@ -918,6 +918,13 @@ Changed public files store full bytes; new history slots can reuse a matching
 old PRD at a different source path. Single-component logical behavior is preserved
 while versioned physical storage and its separate size metrics can change.
 
+A committed spec revision is read-only on disk, files and directories, so an
+edit fails where it is made; spec changes go through publication. Publication
+seals the new revision and the earlier revisions it still reads files from,
+including ones published before sealing. A size or hash mismatch names the file,
+the recorded size and digest, and any copy in the reference that still holds the
+recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
+
 ## Internal files (no reader duty)
 
 - `.runtime/artifact-producer/v1/artifact-meta-state.json` (`artifact-meta-state/v1`):

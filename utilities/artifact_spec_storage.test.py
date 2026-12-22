@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 from pathlib import Path
 import json
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,6 +69,55 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.revision(self.new, self.previous, self.previous, sequence=2)
         self.assert_complete(self.previous)
 
+    def broken(self, raw):
+        self.revision(self.new, self.previous, self.previous, sequence=2)
+        source = self.base / 'revisions' / self.new / 'topic/prd.md'
+        source.write_bytes(raw)
+        return source
+
+    def test_size_drift_names_the_file_both_sizes_and_the_copy_that_restores_it(self):
+        recorded = self.previous['topic/prd.md']
+        source = self.broken(recorded + b'edited in place\n')
+        copy = self.base / 'current/topic/prd.md'
+        copy.parent.mkdir(parents=True); copy.write_bytes(recorded)
+        source.chmod(0o444)
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        line = str(caught.exception)
+        self.assertNotIn('\n', line)
+        for expected in ('physical source size/type mismatch', f'{source} is {len(recorded) + 16} B',
+                         f'recorded {len(recorded)} B {storage._digest(recorded)}', f'the recorded bytes are in {copy}'):
+            self.assertIn(expected, line)
+        # The line's own command is the whole recovery.
+        subprocess.run(line.split('then: ', 1)[1], shell=True, check=True)
+        self.assert_complete(self.previous)
+
+    def test_hash_drift_finds_the_copy_another_revision_holds(self):
+        recorded = self.previous['topic/prd.md']
+        self.broken(recorded.upper())
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        self.assertIn('physical source bytes mismatch', str(caught.exception))
+        self.assertIn(f'is {len(recorded)} B {storage._digest(recorded.upper())}', str(caught.exception))
+        self.assertIn(f"the recorded bytes are in {self.base / 'revisions' / self.old / 'topic/prd.md'}",
+                      str(caught.exception))
+
+    def test_drift_without_a_surviving_copy_says_so_and_offers_no_command(self):
+        source = self.broken(b'short')
+        (self.base / 'revisions' / self.old / 'topic/prd.md').write_bytes(b'also changed')
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        self.assertIn(f'{source} is 5 B', str(caught.exception))
+        self.assertIn('no copy with the recorded bytes', str(caught.exception))
+        self.assertNotIn('chmod', str(caught.exception))
+
+    def test_missing_and_undeclared_files_are_named(self):
+        self.revision(self.new, {**self.previous, 'extra': b'undeclared'}, self.previous, sequence=2)
+        (self.base / 'revisions' / self.new / 'topic/prd.md').unlink()
+        with self.assertRaises(P.ProducerError) as caught:
+            self.read()
+        self.assertIn("missing ['topic/prd.md'], undeclared ['extra']", str(caught.exception))
+
     def test_tampered_physical_source_never_returns_an_empty_success(self):
         logical = dict(self.previous)
         self.revision(self.new, {}, logical, sequence=2,
@@ -86,7 +136,10 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         source.unlink(); source.symlink_to(outside)
         self.revision(self.new, {}, self.previous, sequence=2,
             stored_in={name: self.old for name in self.previous})
-        with self.assertRaises(P.ProducerError):self.read()
+        with self.assertRaises(P.ProducerError) as caught:self.read()
+        # A copy-over command would write through the link, so none is offered.
+        self.assertIn(str(source), str(caught.exception))
+        self.assertNotIn('chmod', str(caught.exception))
 
     def test_extra_physical_bytes_not_in_the_inventory_are_rejected(self):
         self.revision(self.new, {**self.previous, 'extra': b'undeclared'}, self.previous, sequence=2)
