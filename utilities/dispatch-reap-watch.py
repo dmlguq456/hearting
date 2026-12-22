@@ -231,7 +231,7 @@ def watch(args: argparse.Namespace) -> int:
                 continue
         if ended:
             break
-        if args.run_until and time.time() >= args.run_until:
+        if 0 < getattr(args, "run_until", 0) <= time.time():
             # Opened to answer by a time: past it the worker is stopped as a cancel stops it, and looked at again until it is gone.
             stop_past_end(args.jobs, args.attempt_id)
             time.sleep(recheck)

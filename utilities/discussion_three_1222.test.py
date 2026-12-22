@@ -323,8 +323,9 @@ class Guests(Three):
     def test_3_the_same_model_opens_nothing_and_says_why(self):
         self.begin()
         for asked, setup, words in (
-                ("temporary:opencode", {}, "opencode: [e5]와 같은 모델"), ("temporary:codex", {"limits": {"gpt-6.1-terra": "limited(5h)"}}, "codex: 사용량이 막힘"),
+                ("temporary:opencode", {}, "opencode: [e5]와 같은 모델"), ("temporary:codex", {"limits": {"gpt-6.1-terra": "limit"}}, "codex: 사용량이 막힘"),
                 ("temporary:codex", {"models": {D[1]: "gpt-6.2-sol", B[1]: "gpt-6.1-terra"}}, "codex: [e5]와 같은 모델"),
+                ("temporary:codex", {"limits": {"gpt-6.1-terra": "unusable"}}, "codex: 쓸 수 있는 모델이 없음"),
                 ("temporary:claude", {"models": {A[1]: ""}}, "claude: [83]의 모델을 읽지 못함"), ("temporary:cobol", {}, "cobol: 여기서 쓰지 않음")):
             with self.subTest(asked=asked, setup=setup):
                 self.limits, self.models = setup.get("limits", {}), {**MODELS, **setup.get("models", {})}
@@ -430,6 +431,23 @@ class Guests(Three):
         lacking = [one["id"] for one in records if (pm._read_pending(one["said"][0]["transfer_ref"]) or {}).get("state") != "received"]
         state = discussion_rounds.heard(records, lacking)
         return "모두 받음 ✓" if state is True else state
+
+
+class Limits(unittest.TestCase):
+    def test_3_a_usage_limit_is_told_from_a_model_nobody_has(self):
+        import dispatch_capacity_evidence as evidence
+        asked = []
+        for state, held in (("ok", ""), ("limited(5h)", "limit"), ("limited(provider-model-unverified:fixture-unavailable)", "unusable"),
+                            ("limited(profile-not-set)", "unusable")):
+            with mock.patch.object(evidence, "usage_jobs", lambda: "/x"), mock.patch.object(
+                    evidence, "usage_states", lambda jobs, **by: asked.append(by) or {"opencode": state}):
+                self.assertEqual(G._limit("opencode", None, "glm-5.2"), held)
+        self.assertEqual(asked[0], {"profile": None, "models": {"opencode": "glm-5.2"}})
+
+    def test_3_one_model_by_any_of_its_names(self):
+        self.assertEqual({G.model_key(name) for name in ("claude-opus-5-6", "Opus 5.6 (1M context)", "claude-opus-5-6[1m]")}, {"opus 5.6"})
+        self.assertEqual(G.model_key("opencode-go/glm-5.2"), G.model_key("glm-5.2"))
+        self.assertEqual(len({G.model_key(name) for name in ("claude-sonnet-5-6", "claude-opus-5-6", "gpt-6.2-sol", "")}), 4)
 
 
 class Watched(unittest.TestCase):

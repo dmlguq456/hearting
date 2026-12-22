@@ -63,7 +63,7 @@ def is_guest(endpoint):
 # -- who it is ----------------------------------------------------------------------------------------------------
 
 def model_key(name):
-    """One name for a model whichever way it is written (``claude-opus-5-6``, ``Opus 5.6 (1M context)``)."""
+    """One name for a model whichever way it is written: its id, its provider's, or the name a screen shows with its context window."""
     from fleet.render_cells import _clean_model, _dispatch_display_model
     name = re.sub(r"\[[^\]]*\]\Z", "", str(name or "").strip()).rsplit("/", 1)[-1]
     return (_clean_model(_dispatch_display_model(name)) or "").casefold()
@@ -111,10 +111,11 @@ def _models(harness):
 
 
 def _limit(harness, profile, model):
-    """The usage limit that holds ``model`` now, "" for none."""
+    """What keeps ``model`` from being started now: ``limit`` (usage), ``unusable`` (its provider does not have it, or that cannot be told;
+    ``profile`` None, a harness the person named: not asked, as a pinned start does not), "" for nothing."""
     from dispatch_capacity_evidence import usage_jobs, usage_states
     state = str(usage_states(usage_jobs(), profile=profile, models={harness: model}).get(harness, ""))
-    return state if state.startswith("limited") else ""
+    return "" if not state.startswith("limited") else "unusable" if re.search(r"provider-model-|profile-not-set", state) else "limit"
 
 
 def seat(harness, members):
@@ -136,11 +137,11 @@ def seat(harness, members):
         for profile, model in _models(one):
             if model_key(model) in running:
                 same = same or running[model_key(model)]
-            elif _limit(one, profile, model):
-                limit = model
+            elif held := _limit(one, None if harness else profile, model):
+                limit = limit or held
             else:
                 return {"harness": one, "profile": profile, "model": model}
-        why.append(t("discuss.guest.why.limit", harness=one) if limit
+        why.append(t("discuss.guest.why." + limit, harness=one) if limit
                    else t("discuss.guest.why.same", harness=one, name=same) if same else t("discuss.guest.why.off", harness=one))
     raise Refused(" · ".join(why))
 

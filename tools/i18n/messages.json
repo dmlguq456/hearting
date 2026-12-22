@@ -1354,6 +1354,10 @@
    "en": "{harness}: which model [{name}] runs could not be read",
    "ko": "{harness}: [{name}]의 모델을 읽지 못함"
   },
+  "discuss.guest.why.unusable": {
+   "en": "{harness}: no model it can use",
+   "ko": "{harness}: 쓸 수 있는 모델이 없음"
+  },
   "discuss.many": {
    "en": "more than one line starts with \"{line}\"; nothing was written:",
    "ko": "「{line}」로 시작하는 줄이 여럿이라 아무것도 적지 않았습니다:"

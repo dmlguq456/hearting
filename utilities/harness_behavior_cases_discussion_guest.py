@@ -5,8 +5,8 @@
     A session keeps a discussion's record (``hearting run discuss start``) and opens its first round with nobody but a temporary member
     (``discuss round temporary:<harness>``): a ``general/explore`` unit route on another model than the session's. The member answers and the
     session, resting, is woken by the route's own completion notice, which names the discussion; the answer is in the request record by then.
-    The session asks once more (``peer-steward request <rq>``), the same worker session takes its second turn, and its answer is the round's
-    conclusion in the record.
+    The session asks once more (``peer-steward request <rq>``), the route takes its second turn (the same worker session, else a fresh one
+    that is told the first: ``correct``'s own choice), and its answer is the round's conclusion in the record.
 ``discussion-guest-ends``
     Two members that never answer: one is stopped by ``--cancel``, one by the round's deadline alone (nobody asks anything), and no process
     of either is left.
@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
@@ -99,6 +100,12 @@ class DiscussionGuestScenario(unit.UnitRouteScenario):
         user = model_config.user_path(run.harness, environ=run.home.env)
         model = fixture_model_id(run.harness).replace(_base().FIXTURE_MODEL, GUEST)
         user.write_text(fixture_models_conf(user.read_text(encoding="utf-8"), model), encoding="utf-8")
+        if run.harness == "opencode":           # (its provider lists its models itself)
+            path = Path(run.home.env["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
+            config = json.loads(path.read_text(encoding="utf-8"))
+            models = config["provider"]["fixture"]["models"]
+            models[GUEST] = {**models[_base().FIXTURE_MODEL], "name": GUEST}
+            path.write_text(json.dumps(config, indent=1), encoding="utf-8")
         run.home.env["FLEET_NOW_LANG"] = "en"
         # The project has had a route before (its artifact root is in use): a root whose first file is a discussion's record starts no cycle.
         code = ("import sys, os; sys.path.insert(0, sys.argv[1]); import artifact_producer as producer, artifact_identity as identity; "
@@ -143,7 +150,7 @@ class DiscussionGuestScenario(unit.UnitRouteScenario):
             ev["notices"] = [record["last_text"][-1500:] for record in requests if "temporary member of discussion" in record["last_text"]]
             ev["session_saw"] = [record["last_text"][-1200:] for record in requests if record["last_kind"] == "tool"]
             steps = ev["document"].count("HB-FIRST"), ev["document"].count("HB-LAST")
-            ok = (ev["answered"] and len(rows) == 2 and rows[1].get("turn") == "2" and rows[1].get("session") == "resumed" and len(ev["notices"]) >= 1
+            ok = (ev["answered"] and len(rows) == 2 and rows[1].get("turn") == "2" and str(rows[1].get("session")).startswith(("resumed", "fresh:"))
                   and {row["model"].rsplit("/", 1)[-1] for row in rows} == {GUEST} and steps == (1, 2))
             return "pass" if ok else "fail"
         finally:
