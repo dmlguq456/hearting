@@ -2114,6 +2114,46 @@ class ReplacementTest(unittest.TestCase):
             self._sr_retry_admission({**candidate, 'attempt_id':'att-child-duplicate'})
         self.assertEqual(caught.exception.reason, 'retry-already-claimed')
 
+    def _one_shot_owners(self, successor):
+        """Both owners launched on the route's own `one-shot` node: the route is on their
+        rows, with no launch binding (a `solo` route at quick or with declared reviews)."""
+        self.route['nodes']=[{'id':'one-shot','worker_type':'owner','unit':'_kernel/owner','dispatch_depth':1}]
+        self.path.write_text(json.dumps(self.route))
+        rows=R._rows(self.jobs.read_text().splitlines())
+        for aid in ('att-source', successor['attempt_id']):
+            fields, meta=rows[aid]
+            fields[5]=','.join(k+'='+v for k,v in {
+                **{k:v for k,v in meta.items() if not k.startswith('owner_route_')},
+                'route_file':str(self.path), 'route_id':'rt-test', 'route_hash':'sha256:test',
+                'route_node':'one-shot'}.items())
+        self.jobs.write_text(''.join('\t'.join(fields)+'\n' for fields,_ in rows.values()))
+
+    def test_a_restarted_one_shot_owner_starts_the_review_the_reboot_ended_and_the_next_stage(self):
+        # 2026-12-22, rt-e0b73ae3706b37fa: a reboot ended the owner and its running review. The
+        # replacement owner finished the work, and its start of that review was refused as
+        # `retry-predecessor-binding-mismatch`: only a launch binding was read as an owner's route.
+        _, candidate, successor=self._sr_child_retry()
+        self._one_shot_owners(successor)
+        original=self.jobs.read_bytes()
+        for changes in ({'parent_attempt_id':'att-unrelated'}, {'route_node':'test'},
+                        {'route_hash':'sha256:other'}, {'route_id':'rt-other'}):
+            with self.subTest(changes=changes), self.assertRaises(D.DispatchContractError) as caught:
+                self._sr_retry_admission({**candidate, **changes})
+            self.assertEqual(caught.exception.reason, 'retry-predecessor-binding-mismatch')
+        # A row whose route file no longer holds that route proves no relation.
+        self.path.write_text(json.dumps({**self.route, 'route_hash':'sha256:rewritten'}))
+        with self.assertRaises(D.DispatchContractError):
+            self._sr_retry_admission(candidate)
+        self.path.write_text(json.dumps(self.route))
+        self.assertEqual(self.jobs.read_bytes(), original)
+        following={k:v for k,v in candidate.items() if k!='automatic_retry_of'}
+        following.update(attempt_id='att-following', route_node='test')
+        for meta in (candidate, following):
+            row='now\topen\t'+str(self.root)+'\t'+str(self.root)+'\t'+meta['route_node']+'\t'+','.join(
+                k+'='+v for k,v in meta.items())
+            self.assertTrue(D.claim_attempt_row(self.jobs, meta['attempt_id'], row, launch=True))
+            self.assertEqual(R._rows(self.jobs.read_text().splitlines())[meta['attempt_id']][1]['launch_claimed'], '1')
+
     def test_sr_child_retry_keeps_same_parent_and_follows_multiple_owner_generations(self):
         child, candidate, successor=self._sr_child_retry()
         self._sr_retry_admission({**candidate, 'parent_attempt_id':child['parent_attempt_id']})

@@ -280,9 +280,10 @@ def _retry_parent_matches(source, candidate, jobs, lines) -> bool:
 
     The parent follows the replacement lineage (``parent_attempt_succeeded``)
     on one route; across a verified continuation route each parent owner is
-    bound to its own route. Launch admission prepares these lineage and route
-    observations outside the registry lock, then pins their exact dependency
-    rows at commit.
+    bound to its own route, whether its row holds a launch binding or it runs
+    the route's own ``one-shot`` node. Launch admission prepares these lineage
+    and route observations outside the registry lock, then pins their exact
+    dependency rows at commit.
     """
     previous, current = source.get("parent_attempt_id"), candidate.get("parent_attempt_id")
     if previous == current:
@@ -296,7 +297,7 @@ def _retry_parent_matches(source, candidate, jobs, lines) -> bool:
     if not all(routes[0]) or not all(routes[1]) or not source.get("route_node"):
         return False
     from dispatch_replacement import _rows
-    from owner_route_binding import OwnerRouteBindingError, resolve_owner_route_lifecycle
+    from owner_route_binding import OwnerRouteBindingError, current_owner_route
     from route_authority import parent_attempt_succeeded
     rows = _rows(lines)
     try:
@@ -305,7 +306,7 @@ def _retry_parent_matches(source, candidate, jobs, lines) -> bool:
             if (owner.get("worker_type") != "owner" or owner.get("dispatch_depth") != "1"
                     or owner.get("registered_worker") != "1"):
                 return False
-            binding, _ = resolve_owner_route_lifecycle(
+            binding, _ = current_owner_route(
                 jobs, owner_attempt_id=parent, registry_rows=list(rows.values()))
             if binding is None or (binding.route_id, binding.route_hash) != route:
                 return False

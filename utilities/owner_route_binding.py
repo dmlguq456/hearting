@@ -114,6 +114,8 @@ CURRENT_ROUTE_STATUSES = frozenset({
     "owner-route-launch-binding", "owner-route-post-launch-attachment",
     "owner-route-advance-current",
 })
+# `current_owner_route` alone answers this: the route is on the owner's row, with no binding record.
+NODE_BOUND_ROUTE_STATUS = "owner-route-node-binding"
 
 
 # One owner pass (``record_walk_scope``): directory components that are only ancestors of a
@@ -782,17 +784,32 @@ def default_owner_route_file(jobs: str | Path | None = None, environ=None) -> st
     registry = jobs or environ.get("AGENT_DISPATCH_JOBS") or ""
     if not owner_attempt_id or not registry:
         raise OwnerRouteBindingError("owner-route-default-outside-owner")
-    current, status = resolve_owner_route_lifecycle(registry, owner_attempt_id=owner_attempt_id)
-    if current is None and status == "owner-route-binding-absent":
-        node_bound = _node_bound_owner_route(registry, owner_attempt_id)
-        if node_bound is not None:
-            return node_bound.route_file
-    if current is None or status not in CURRENT_ROUTE_STATUSES:
+    current, status = current_owner_route(registry, owner_attempt_id=owner_attempt_id)
+    if current is None or status not in CURRENT_ROUTE_STATUSES | {NODE_BOUND_ROUTE_STATUS}:
         raise OwnerRouteBindingError(f"owner-route-default-unresolved:{status}")
     return current.route_file
 
 
-def _node_bound_owner_route(jobs: str | Path, owner_attempt_id: str) -> OwnerRouteBinding | None:
+def current_owner_route(jobs: str | Path, *, owner_attempt_id: str,
+                        registry_rows: list[tuple[list[str], dict[str, str]]] | None = None,
+                        ) -> tuple[OwnerRouteBinding | None, str]:
+    """The route an owner works on now, however it was launched.
+
+    `resolve_owner_route_lifecycle`, and for an owner with neither a launch binding nor an
+    attachment the route its own row names (`_node_bound_owner_route`).
+    """
+    current, status = resolve_owner_route_lifecycle(
+        jobs, owner_attempt_id=owner_attempt_id, registry_rows=registry_rows)
+    if current is None and status == "owner-route-binding-absent":
+        node_bound = _node_bound_owner_route(jobs, owner_attempt_id, registry_rows=registry_rows)
+        if node_bound is not None:
+            return node_bound, NODE_BOUND_ROUTE_STATUS
+    return current, status
+
+
+def _node_bound_owner_route(jobs: str | Path, owner_attempt_id: str, *,
+                            registry_rows: list[tuple[list[str], dict[str, str]]] | None = None,
+                            ) -> OwnerRouteBinding | None:
     """The one route of an owner launched on its route's owner node, or None for any other row.
 
     Such an owner (a `serial_attempt_route` owner: quick, the middle cell) carries its route by
@@ -802,7 +819,8 @@ def _node_bound_owner_route(jobs: str | Path, owner_attempt_id: str) -> OwnerRou
     refused rather than trusted.
     """
     try:
-        _, meta = _owner_snapshot(Path(jobs).expanduser().resolve(strict=False), owner_attempt_id)
+        _, meta = _owner_snapshot(Path(jobs).expanduser().resolve(strict=False), owner_attempt_id,
+                                  rows=registry_rows)
     except OwnerRouteBindingError:
         return None
     sealed = tuple(meta.get(key, "") for key in ("route_file", "route_id", "route_hash", "route_node"))
