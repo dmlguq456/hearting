@@ -62,7 +62,7 @@ if unread == "process":
         if process and process["name"] == harness: raise OSError("there and unread")
         return process
     process_row.live = live
-print(json.dumps(peer_address.presence(harness, sid)))
+print(json.dumps([peer_address.resolve(target) for target in sys.argv[4:]] or peer_address.presence(harness, sid)))
 '''
 
 
@@ -99,6 +99,16 @@ class FindTest(dispatch.MacTest):
         for unread in ("list", "process"):
             with self.subTest(unread=unread):
                 self.assertEqual(self.ask(ASK, "claude", ALPHA, unread), "unknown")
+
+    def test_a_name_or_a_window_nobody_was_seen_under_is_not_called_absent_by_an_unread_table(self):
+        self.session("claude", ALPHA, "alpha", "w1:p1")
+        found = [[{"harness": "claude", "session_id": ALPHA, **pane}, None] for pane in ({}, {"pane": "w1:p1"})]
+        self.assertEqual(self.ask(ASK, "claude", "", "", "alpha", "w1:p1", "beta", "w1:p2"),
+                         [*found, [None, "target-name-not-found"], [None, "target-pane-unresolved"]])
+        for unread in ("list", "process"):
+            with self.subTest(unread=unread):
+                self.assertEqual(self.ask(ASK, "claude", "", unread, "alpha", "w1:p1"),
+                                 [[None, "target-observation-unavailable"]] * 2)
 
     def test_a_codex_whose_listener_cannot_be_read_leaves_its_thread_unknown(self):
         # No lsof answers on the fixture's Mac: the thread this window shows cannot be told.

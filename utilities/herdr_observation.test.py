@@ -628,6 +628,19 @@ class NativeStatusTest(unittest.TestCase):
             "named", "w1:p9", "opencode", "sid", self.pid, self.start,
             max_age=1.0, now=105.0))
 
+    def test_the_record_command_opencode_waits_for_loads_no_dispatch_contract(self):
+        # OpenCode stands still for each status change until this command ends, and kills it at 750 ms.
+        done = subprocess.run([sys.executable, "-X", "importtime", observation.__file__, "record-native-turn"],
+                              input=json.dumps(self.row), capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        loaded = {line.rpartition("|")[2].strip() for line in done.stderr.splitlines()}
+        self.assertIn("process_row", loaded)
+        self.assertNotIn("dispatch_contract", loaded)
+        self.assertEqual(observation._native_status_path("named", "w1:p9", "opencode", "sid").read_text(), json.dumps(
+            {"schema_version": 1, "endpoint": "named", "pane": "w1:p9", "harness": "opencode", "session_id": "sid",
+             "pid": self.pid, "pid_start": self.start, "pid_namespace": observation.process_namespace_identity(),
+             "status": "idle", "observed_at": 100.0}, separators=(",", ":")))
+
     def test_stale_process_birth_never_writes_or_reads_native_state(self):
         stale = dict(self.row, pid_start="1")
         self.assertFalse(observation.record_native_status(stale))
