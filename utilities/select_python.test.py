@@ -58,8 +58,14 @@ class OldPythonFirst(unittest.TestCase):
         text = re.sub(r"(?<=:)/(?=(?:opt|usr|Library)/)", f"{self.tmp}/machine/", selector.read_text())
         self.assertIsNone(re.search(r":/(?:opt|usr|Library)/", text))
         selector.write_text(text)
-        (self.home / ".claude").mkdir(parents=True)
-        (self.home / ".claude/hooks").symlink_to(self.root / "hooks")
+        # The installed shape: the adapter's own wrappers stand in front of the hooks they call.
+        (self.home / ".claude/hooks").mkdir(parents=True)
+        (self.home / ".claude/utilities").symlink_to(self.root / "utilities")
+        for entry in (ROOT / "adapters/claude/hooks").iterdir():
+            shared = entry.is_symlink() and entry.resolve() == ROOT / "hooks" / entry.name
+            (self.home / ".claude/hooks" / entry.name).symlink_to(self.root / "hooks" / entry.name if shared else entry)
+        (self.home / ".local/share/hearting").mkdir(parents=True)
+        (self.home / ".local/share/hearting/current").symlink_to(self.root)
         (self.home / ".codex").mkdir()
         (self.home / ".codex/hearting").symlink_to(self.root)
 
@@ -93,6 +99,7 @@ class OldPythonFirst(unittest.TestCase):
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("AGENT_", "HEARTING_PYTHON", "CLAUDE_", "CODEX_"))}
         env.update(HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.home / ".claude"),
+                   XDG_DATA_HOME=str(self.home / ".local/share"),
                    PATH=":".join(map(str, (*path, self.bin))), PYTHONDONTWRITEBYTECODE="1", **extra)
         return env
 
