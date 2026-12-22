@@ -6902,10 +6902,11 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                              cleanup="complete")
                 return
             # A missing record is the waiting carrier's to make. While the
-            # armed hook is alive it is that carrier and this pass leaves the
-            # row to it; once the hook is gone this retained duty is its
-            # successor and makes the record through the same shared creator.
-            if (holder and (arm or {}).get("state") != "lapsed"
+            # armed hook watches the row it is that carrier and this pass leaves
+            # the row to it; once the hook is gone, or has ended this row's arm
+            # and lives on for another row, this retained duty is its successor
+            # and makes the record through the same shared creator.
+            if (holder and (arm or {}).get("state") not in {"lapsed", "ended"}
                     and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
                 return
             from dispatch_completion_join import ensure_completion_record
@@ -6948,8 +6949,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
     if transferred_is_current and transferred and transferred.get("state") in {"queued", "unverified"}:
         return  # The existing message courier owns this accepted/ambiguous send.
-    # A `lapsed` arm is not watched, even while its holder carries another row's wake.
-    if (not notice_id and holder and (arm or {}).get("state") != "lapsed"
+    # A `lapsed` or `ended` arm is not watched, even while its holder carries another row's wake.
+    if (not notice_id and holder and (arm or {}).get("state") not in {"lapsed", "ended"}
             and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
         return
     old_server = _HERDR_SESSION

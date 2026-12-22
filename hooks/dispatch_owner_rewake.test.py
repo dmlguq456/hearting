@@ -2670,32 +2670,48 @@ class CarrierOneClaimGateTest(unittest.TestCase):
         self.assertIn("systemMessage", stdout)
         self.assertEqual(calls, {"sleep": 2, "ask": 3})
 
-    def test_an_unapproved_result_lapses_the_arm_at_the_main_deadline_and_a_later_arm_wakes_once(self):
-        # No hook successor and no approval for a long while: the hook waits inside its one main
-        # deadline (no side limit), writes nothing, and lapses its arm with the reason it was
-        # waiting for. A later arm, once the result is approved, makes the one record and wakes once.
+    def test_an_unapproved_result_ends_the_hook_at_the_longest_step_and_its_duty_makes_the_one_record(self):
+        # No approval for a long while: the hook asks, backing off, and writes nothing. Once the
+        # creator has backed off to its longest step the hook ends its arm without a word, long
+        # before its main deadline, and no later call arms a second hook for the attempt. The duty
+        # it retained goes on asking and makes the one record once the result is approved.
         self._open_row()
         self.assertTrue(D.close_attempt_row(self.jobs, "att-owner-1", "completed-marker"))
         root = self.jobs.resolve(strict=False).parent
-        waiting = JOIN.RecordOutcome(None, "admission-pending", True)
         clock = iter(range(0, 100_000_000, 20))
         with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
-             mock.patch.object(rewake, "ensure_completion_record", return_value=waiting) as ask, \
+             mock.patch.dict(rewake.ensure_completion_record.__globals__,
+                             owner_delivery_admission=lambda *_row: "pending"), \
+             mock.patch.object(rewake, "ensure_completion_record", wraps=rewake.ensure_completion_record) as ask, \
              mock.patch.object(rewake.time, "sleep", side_effect=lambda _s: None), \
              mock.patch.object(rewake.time, "monotonic", side_effect=lambda: float(next(clock))), \
              mock.patch.dict(rewake.os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "3600"}):
             code, stdout, stderr = self._run_main()
-        self.assertEqual((code, stdout), (0, ""))
+        self.assertEqual((code, stdout, stderr), (0, "", ""))
         self.assertGreater(ask.call_count, 3)
         self.assertEqual(list((root / "pending-delivery").glob("*/*.json")), [])
         exits = [json.loads(line) for path in self.root.rglob("*.exits.jsonl")
                  for line in path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(exits[-1]["reason"], "record-wait-timeout:admission-pending")
-        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY):
-            code, stdout, stderr = self._run_main()
-        self.assertEqual(code, 2)
-        self.assertIn("systemMessage", stdout)
-        self.assertEqual(len(list((root / "pending-delivery").glob("*/*.json"))), 1)
+        self.assertEqual(exits[-1]["reason"], "record-left-to-retained-duty")
+        arm = rewake._read_arm(rewake.arm_path(self.jobs, "att-owner-1"))
+        self.assertEqual((arm["state"], arm["arms"]), ("ended", 1))
+        with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY), \
+             mock.patch.object(rewake, "_observe_carrier", side_effect=AssertionError("must not arm again")):
+            self.assertEqual(self._run_main(), (0, "", ""))
+        spec = importlib.util.spec_from_file_location("retained_steward_test", ROOT / "utilities/peer-steward.py")
+        steward = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(steward)
+        import peer_address
+        store = rewake.peer_obligations.ObligationStore(self.root)
+        duty, = store.list(kinds={"registered-batch"})
+        self.assertEqual(duty["state"], "pending")
+        with mock.patch.dict(sys.modules, {"_retained_rewake": rewake}), \
+             mock.patch.object(peer_address, "presence", return_value="present"), \
+             mock.patch.object(steward, "_current_shell_binding", return_value=(None, "attachment-unavailable")):
+            for _pass in range(2):
+                steward._resume_registered_obligation(store.get(duty["id"]), store)
+        record, = (root / "pending-delivery").glob("*/*.json")
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["state"], "pending")
 
     def test_a_record_claimed_elsewhere_is_not_waited_for(self):
         self._open_row()

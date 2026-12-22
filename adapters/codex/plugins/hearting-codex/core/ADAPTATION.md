@@ -858,7 +858,7 @@ call did not make it (the owner closed itself while its process was still
 draining, or the result was not yet approved), by the one carrier that waits for
 that execution: the Claude rewake hook, from inside its wait, because the
 settlement that wait looks for is made by the same call (its retained successor after the hook
-dies), the Codex completion observer, or, for OpenCode, the per-execution duty
+ends), the Codex completion observer, or, for OpenCode, the per-execution duty
 the resident runner already resumes, retained when the execution launches (and
 at the parent session's next activation for an execution launched before that
 retention existed); the OpenCode turn carrier itself only delivers records that
@@ -868,8 +868,12 @@ idempotent `materialize_after_terminal_close`; its settlement and approval
 checks still decide whether the record may exist, so an unapproved result
 becomes no record, claim or body however often a carrier asks. The reason a
 record was not made is written once to the existing pending-delivery log and
-kept on the carrier's own duty or observation, and the carrier keeps waiting
-inside its existing deadline.
+kept on the carrier's own duty or observation, and the carrier keeps asking
+inside its existing deadline. The Claude rewake hook stops sooner: once the
+creator has backed off to its longest step and no open notice of that attempt is
+left to announce, the hook ends that attempt's arm without a word, and the duty
+it retained with the resident runner keeps asking and delivers the completion
+when the record exists.
 Hooks read the runner-published recipient inbox and public run states instead of
 re-deriving global dispatch state. Missing or inaccessible PID evidence stays
 unknown; no prompt callback, Fleet reader, or exact-attempt request runs an
