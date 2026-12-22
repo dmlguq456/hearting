@@ -759,7 +759,9 @@ project, newest first, with the page title, the work (campaign and item from
 the source path and `meta.json`), arrival and a link only to a checked copy;
 older than
 seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
-only, and no auto-reload. An `index.html` it did not write is left alone, and a
+only, and no auto-reload. When another hand-over rewrote the list meanwhile,
+it is read and made again, so neither page's row is lost. An `index.html` it
+did not write is left alone, and a
 list that cannot be written is one output line, never a failed hand-over.
 Outside folders are counted for at most five seconds after their names are
 read, so a large one (or `"dir": "~"`, which lists the whole home folder) never
