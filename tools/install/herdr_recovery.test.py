@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -431,23 +432,71 @@ class SnapshotRestoreTests(Fixture):
         target = claude / f"{CLAUDE_ID}.jsonl"
         target.write_text(json.dumps({"sessionId": "someone-else"}) + "\n")
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-id-mismatch")
-        target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + '\n{"truncated": ')
+        target.write_text('{"sessionId": "' + CLAUDE_ID)          # not one complete line yet
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-incomplete")
         # destructive-ok: reason=replace the fixture conversation with a symlink case; boundary=`target` conversation file inside this test's temp root
         target.unlink()
         target.symlink_to(self.root / "outside.jsonl")
         (self.root / "outside.jsonl").write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
         self.assertEqual({o["pane"]: o["reason"] for o in self.snapshot()["omissions"]}["1"], "payload-unreadable")
-        with mock.patch.object(rec, "PAYLOAD_MAX_BYTES", 10):
-            # destructive-ok: reason=replace the fixture conversation with an oversize case; boundary=`target` conversation file inside this test's temp root
-            target.unlink()
-            target.write_text(json.dumps({"sessionId": CLAUDE_ID}) + "\n")
-            env = dict(self.host["env"])
-            result = rec.snapshot(backup_root=str(self.backup), env=env)
-        self.assertEqual({o["pane"]: o["reason"] for o in result["omissions"]}["1"], "payload-oversize")
         (Path(self.host["env"]["HEARTING_FAKE_OC_DIR"]) / f"{OPENCODE_ID}.json").write_text(json.dumps({"info": {"id": "ses_other"}}))
         omitted = {(o["pane"], o["reason"]) for o in self.snapshot()["omissions"]}
         self.assertIn(("1", "payload-id-mismatch"), omitted)          # the opencode pane (also pane "1")
+
+    def restored_payload(self, snap, native_id=CLAUDE_ID):
+        """The conversation as another host reads it: the dry run calls it ready and `--apply` stages these bytes."""
+        other = self.make_host(f"r{len(self.gens())}")
+        into = other["base"] / "restored"
+        dry = self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), expect=0)
+        self.assertEqual({p["native_id"]: p["payload"] for p in dry["panes"]}[native_id], "ready")
+        self.cli(other, "restore", "--bundle", snap["backup_path"], "--into", str(into), "--apply", expect=0)
+        return into / "native" / "claude" / "projects" / "-work-proj" / f"{native_id}.jsonl"
+
+    def test_a_conversation_larger_than_the_old_limit_is_captured_without_loading_it(self):
+        self.install_conversations(self.host)
+        target = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        line = json.dumps({"sessionId": CLAUDE_ID, "pad": "x" * (1 << 20)}).encode() + b"\n"
+        with open(target, "wb") as handle:
+            for _ in range(300):
+                handle.write(line)
+        self.assertGreater(target.stat().st_size, 300 * 1024 * 1024)
+        tracemalloc.start()
+        try:
+            snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})       # only the conversation that never existed
+        self.assertLess(peak, 32 * 1024 * 1024)
+        self.assertEqual(self.restored_payload(snap).stat().st_size, target.stat().st_size)
+
+    def test_a_conversation_being_written_is_captured_up_to_its_last_complete_line(self):
+        self.install_conversations(self.host)
+        target = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        said = b"".join(json.dumps({"sessionId": CLAUDE_ID, "n": n}).encode() + b"\n" for n in range(3))
+        target.write_bytes(said + b'{"sessionId": "' + CLAUDE_ID.encode())        # the fourth line is half written
+        line = rec._Jsonl.line
+
+        def write_meanwhile(checker, data):
+            with open(target, "ab") as handle:                                     # ... and it grows while copied
+                handle.write(b"#")
+            line(checker, data)
+
+        with mock.patch.object(rec._Jsonl, "line", write_meanwhile):
+            snap = rec.snapshot(backup_root=str(self.backup), env=dict(self.host["env"]))
+        self.assertEqual({o["pane"] for o in snap["omissions"]}, {"5"})
+        self.assertEqual(self.restored_payload(snap).read_bytes(), said)
+        whole = said + json.dumps({"sessionId": CLAUDE_ID, "n": 3}).encode() + b"\n"
+        target.write_bytes(whole)
+        self.assertEqual(self.restored_payload(self.snapshot()).read_bytes(), whole)      # the next one catches up
+
+    def test_a_line_a_host_crash_left_unreadable_never_drops_the_conversation(self):
+        self.install_conversations(self.host)
+        target = Path(self.host["env"]["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        said = json.dumps({"sessionId": CLAUDE_ID}).encode() + b"\n"
+        damaged = said + b"\0" * 2313 + b"\n" + said
+        target.write_bytes(damaged)
+        self.assertEqual(self.restored_payload(self.snapshot()).read_bytes(), damaged)    # kept as the runtime left it
 
     def test_missing_worktree_cwd_and_runtime_are_reported_not_hidden(self):
         self.install_conversations(self.host)

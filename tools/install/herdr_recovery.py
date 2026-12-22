@@ -48,7 +48,6 @@ RUNTIMES = ("claude", "codex", "opencode")
 # Smaller of 64 KiB and the memory body limit (protocol_v2.MAX_STRING_BYTES, 512 KiB).
 RECORD_MAX_BYTES = 64 * 1024
 STATE_MAX_BYTES = 4 * 1024 * 1024
-PAYLOAD_MAX_BYTES = 256 * 1024 * 1024
 MAX_WORKSPACES, MAX_TABS, MAX_PANES, MAX_DEPTH = 128, 64, 256, 64
 DEFAULT_MAX_AGE_MINUTES = 60
 # Save cadence: knobs of the one shared policy (env or flags), never per-host entries.
@@ -589,20 +588,22 @@ def native_roots(env) -> dict[str, Path]:
 
 
 class _Jsonl:
-    """Streaming JSONL validator: every complete line parses; ends on a line boundary or valid JSON."""
+    """Streaming check of a conversation's complete lines: it holds conversation lines and names the pane's ID.
+
+    A line that is not JSON is kept as it is and does not refuse the conversation. A host that stops mid-write
+    leaves such a line (often NUL bytes) in the middle of the file for good, and the runtime that wrote the file
+    still reopens it."""
 
     def __init__(self, native_id: str, runtime: str):
-        self.id, self.runtime, self.carry, self.matched, self.lines, self.first_ok = native_id, runtime, b"", 0, 0, None
+        self.id, self.runtime, self.matched, self.lines, self.first_ok = native_id, runtime, 0, 0, None
 
-    def _line(self, line: bytes) -> None:
-        if not line.strip():
-            return
+    def line(self, line: bytes) -> None:
         try:
             doc = json.loads(line)
-        except ValueError as exc:
-            raise RecoveryError("payload-incomplete", "line is not JSON") from exc
+        except ValueError:
+            return
         if not isinstance(doc, dict):
-            raise RecoveryError("payload-incomplete", "line is not an object")
+            return
         self.lines += 1
         if self.runtime == "claude" and doc.get("sessionId") == self.id:
             self.matched += 1
@@ -610,20 +611,20 @@ class _Jsonl:
             meta = doc.get("payload") if doc.get("type") == "session_meta" else None
             self.first_ok = bool(isinstance(meta, dict) and meta.get("id") == self.id)
 
-    def feed(self, chunk: bytes) -> None:
-        data = self.carry + chunk
-        *lines, self.carry = data.split(b"\n")
-        for line in lines:
-            self._line(line)
-
     def finish(self) -> None:
-        self._line(self.carry)
         if not self.lines:
-            raise RecoveryError("payload-incomplete", "empty")
+            raise RecoveryError("payload-incomplete", "no complete conversation line")
         if self.runtime == "claude" and not self.matched:
             raise RecoveryError("payload-id-mismatch", "no line carries the pane's native ID")
         if self.runtime == "codex" and not self.first_ok:
             raise RecoveryError("payload-id-mismatch", "rollout metadata names another ID")
+
+
+def _is_json(line: bytes) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except ValueError:
+        return False
 
 
 def _find_files(runtime: str, root: Path, native_id: str) -> list[Path]:
@@ -659,35 +660,46 @@ def _copy_validated(src: Path, dest: Path, runtime: str, native_id: str, retries
 
 
 def _copy_validated_once(src: Path, dest: Path, runtime: str, native_id: str, retries: int) -> dict:
+    """Copy the conversation up to its last complete line, one chunk at a time.
+
+    A conversation is append-only and usually being written: what was there when the copy began is copied, a
+    line still being written is left for the next generation, and growth during the copy is not a failure."""
     for _ in range(retries):
         fd, before = _open_regular(src)
-        validator, digest, size = _Jsonl(native_id, runtime), hashlib.sha256(), 0
+        validator, digest, size, carry, left = _Jsonl(native_id, runtime), hashlib.sha256(), 0, b"", before.st_size
         try:
-            if before.st_size > PAYLOAD_MAX_BYTES:
-                raise RecoveryError("payload-oversize", f"{before.st_size} bytes")
             with open(dest, "xb") as out, os.fdopen(os.dup(fd), "rb") as handle:
                 os.chmod(dest, 0o600)
-                while True:
-                    chunk = handle.read(1 << 20)
+
+                def keep(data: bytes) -> None:
+                    nonlocal size
+                    size += len(data)
+                    digest.update(data)
+                    out.write(data)
+
+                while left:
+                    chunk = handle.read(min(1 << 20, left))
                     if not chunk:
                         break
-                    size += len(chunk)
-                    if size > PAYLOAD_MAX_BYTES:
-                        raise RecoveryError("payload-oversize", "growing past the limit")
-                    digest.update(chunk)
-                    validator.feed(chunk)
-                    out.write(chunk)
+                    left -= len(chunk)
+                    *lines, carry = (carry + chunk).split(b"\n")
+                    for line in lines:
+                        validator.line(line)
+                        keep(line + b"\n")
+                if carry and _is_json(carry):    # a finished file may lack its last newline
+                    validator.line(carry)
+                    keep(carry)
                 out.flush()
                 os.fsync(out.fileno())
             after = os.fstat(fd)
         finally:
             os.close(fd)
-        if size == before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns:
+        if not left and after.st_size >= before.st_size:
             validator.finish()
             return {"size": size, "sha256": digest.hexdigest()}
-        # destructive-ok: reason=discard this attempt's unstable partial copy before retrying; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively ("xb") by this call
+        # destructive-ok: reason=discard this attempt's partial copy of a file that shrank before retrying; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively ("xb") by this call
         dest.unlink()
-    raise RecoveryError("payload-unstable", "changed while copying")
+    raise RecoveryError("payload-unstable", "the conversation shrank while copying")
 
 
 def _capture_opencode(binary: str, native_id: str, dest: Path, env) -> dict:
@@ -698,8 +710,6 @@ def _capture_opencode(binary: str, native_id: str, dest: Path, env) -> dict:
         raise RecoveryError("payload-unreadable", "opencode export did not run") from exc
     if done.returncode != 0 or not done.stdout:
         raise RecoveryError("payload-not-found", "opencode export returned nothing")
-    if len(done.stdout) > PAYLOAD_MAX_BYTES:
-        raise RecoveryError("payload-oversize", "export")
     try:
         doc = json.loads(done.stdout)
     except ValueError as exc:

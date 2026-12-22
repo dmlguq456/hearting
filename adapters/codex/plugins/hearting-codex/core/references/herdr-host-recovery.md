@@ -49,9 +49,15 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
 * **Native IDs.** Every pane's `agent_session` is kept exactly (runtime, `id`, source, value). A reference that
   Herdr itself would drop (duplicate ID, non-ID kind, bad value) is recorded as `mapping-invalid` with its reason.
   `mapping-only` means the ID is preserved but no conversation was captured (`payload-not-found`,
-  `payload-ambiguous`, `payload-incomplete`, `payload-id-mismatch`, `payload-oversize`, `payload-unstable`,
-  `payload-unreadable`, `payload-unsupported`, `payload-skipped`); `resume-eligible` means a verified payload is in
+  `payload-ambiguous`, `payload-incomplete`, `payload-id-mismatch`, `payload-unstable`, `payload-unreadable`,
+  `payload-unsupported`, `payload-skipped`); `resume-eligible` means a verified payload is in
   the bundle. Claude is read from `$CLAUDE_CONFIG_DIR` or `~/.claude`, Codex from `$CODEX_HOME` or `~/.codex`.
+* **Conversations of any size, also while they are written.** There is no size limit; a conversation is copied in
+  small chunks, never held in memory whole. What was in the file when the copy began is captured up to its last
+  complete line, and the next generation catches up. A line inside the file that a stopped host left unreadable
+  (NUL bytes) is kept as it is and does not drop the conversation. `payload-incomplete` is left for a file without
+  one complete conversation line. A changed conversation is stored whole again, so a very large one costs its full
+  size in every kept generation; size the backup root and the retention for that.
 * **Workflow state is not transferred.** Route registries, attempts, receipts and resource jobs are not part of a
   recovery; every check reports `workflow-state-not-transferred`. Reconcile an original route through the normal
   resume path after the conversation is reopened.
