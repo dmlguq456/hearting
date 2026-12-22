@@ -879,8 +879,8 @@
    "ko": "창 관리"
   },
   "connect.herdr.absent": {
-   "en": "Core work runs without herdr. After the computer restarts, only herdr brings the windows back.",
-   "ko": "herdr 없이도 핵심 작업은 됩니다. 컴퓨터를 다시 켰을 때 창 되살리기는 herdr에서만 됩니다."
+   "en": "Core work runs without herdr. After the computer restarts, Hearting brings the windows back only with herdr.",
+   "ko": "herdr 없이도 핵심 작업은 됩니다. 컴퓨터를 다시 켰을 때 하팅이 창을 되살려 주는 것은 herdr를 쓸 때뿐입니다."
   },
   "connect.herdr.blocked": {
    "en": "command not found. Install it, then run: hearting connect herdr",
