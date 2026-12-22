@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""`hearting connect` / `disconnect`, and what a first policy file connects."""
+"""`hearting connect` / `disconnect`, what a first policy file connects, and Herdr's own line."""
 from __future__ import annotations
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -15,10 +17,13 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+import bootstrap
 import dispatch_settings
 import distribution
 import fixture_env
+import fleet_config
 import harness_connect
+import herdr_integration
 import installer
 import routing_config
 
@@ -30,7 +35,29 @@ OUT = {"claude": """echo '{"loggedIn": false}'; exit 1""", "codex": "echo 'Not l
        "opencode": "echo 'No credentials'"}
 
 
-class ConnectTest(unittest.TestCase):
+# A user manager and a Herdr reduced to what connecting asks of them; a non-empty `fail-<verb>` file refuses it.
+SYSTEMCTL = """#!/bin/sh
+echo "$*" >> "{state}/systemctl"
+[ -s "{state}/fail-$2" ] && {{ echo "refused $2" >&2; exit 1; }}
+wants="$XDG_CONFIG_HOME/systemd/user/default.target.wants"
+case "$2" in
+  enable) mkdir -p "$wants" && ln -sf "../$3" "$wants/$3" ;;
+  disable) rm -f "$wants/$3" ;;
+  is-enabled) [ -L "$wants/$3" ] ;;
+  is-active) [ -s "{state}/active" ] ;;
+  show-environment) echo PATH=/usr/bin:/bin ;;
+esac
+"""
+HERDR = """#!/bin/sh
+[ "$1" = --version ] && {{ echo "herdr 0.9.5"; exit; }}
+echo "$*" >> "{state}/herdr"
+[ ! -s "{state}/fail-$2" ]
+"""
+
+
+class Home(unittest.TestCase):
+    """A private home whose agent CLIs, Herdr and systemd are stand-ins."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="harness-connect-test-")
         self.addCleanup(self.tmp.cleanup)
@@ -46,12 +73,20 @@ class ConnectTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.path = Path(env["XDG_CONFIG_HOME"]) / "hearting" / "dispatch-defaults.yaml"
         self.activated = []
+        self.state = Path(self.tmp.name) / "stand-ins"
+        self.state.mkdir()
+        self.command("systemctl", SYSTEMCTL.format(state=self.state))
+        self.command("loginctl", f"#!/bin/sh\ncat {self.state}/linger\n")
+        (self.state / "linger").write_text("yes\n")
+
+    def command(self, name, text):
+        path = self.bin / name
+        path.write_text(text)
+        path.chmod(0o755)
 
     def cli(self, name, signed=True):
-        path = self.bin / name
-        path.write_text(f"#!/bin/sh\ncase \"$1\" in --version) echo '{VERSION[name]}';; "
-                        f"*) {(SIGNED if signed else OUT)[name]};; esac\n")
-        path.chmod(0o755)
+        self.command(name, f"#!/bin/sh\ncase \"$1\" in --version) echo '{VERSION[name]}';; "
+                           f"*) {(SIGNED if signed else OUT)[name]};; esac\n")
 
     def policy(self, enabled, text=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,6 +98,8 @@ class ConnectTest(unittest.TestCase):
     def enabled(self):
         return self.read()["harnesses"]["enabled"]
 
+
+class ConnectTest(Home):
     def connect(self, name, files=ALL, code=0):
         def activate(runtime):
             self.activated.append(runtime)
@@ -81,7 +118,7 @@ class ConnectTest(unittest.TestCase):
         self.policy(["claude"])
         shown = harness_connect.status(ALL)
         self.assertEqual(shown["exit"], 0)
-        head, claude, codex, opencode, *hints = shown["lines"]
+        head, claude, codex, opencode, *hints = shown["lines"][:shown["lines"].index("")]   # Herdr's table follows
         self.assertEqual(head.split(), ["하네스", "설치", "로그인", "하팅에", "연결"])
         self.assertEqual(claude.split(), ["claude", "✓", "2.1.80", "✓", "●", "연결됨"])
         self.assertEqual(codex.split(), ["codex", "✓", "0.48.0", "✕", "○", "끊김"])
@@ -108,7 +145,7 @@ class ConnectTest(unittest.TestCase):
         self.cli("claude")
         with mock.patch.object(harness_connect, "_signed_in", return_value=None):
             self.policy(["claude"])
-            self.assertIn("확인하지 못했습니다", harness_connect.status(ALL)["lines"][-1])
+            self.assertIn("확인하지 못했습니다", "".join(harness_connect.status(ALL)["lines"]))
             self.policy(["codex"])
             self.assertEqual(self.connect("claude")["status"], "connected")   # the person asked; dispatch checks again
 
@@ -235,7 +272,7 @@ class ConnectTest(unittest.TestCase):
         lines = harness_connect.first(ALL, ALL)["lines"]
         self.assertEqual(self.enabled(), ["claude"])
         self.assertIn("설치와 로그인이 확인된 것을 연결했습니다: claude", lines[-2])
-        self.assertIn("codex login", lines[-3])
+        self.assertIn("codex login", lines[lines.index("") - 1])
         self.assertNotIn("warning=", self.findings())
 
     def test_only_the_runtimes_being_installed_are_connected(self):
@@ -270,6 +307,233 @@ class ConnectTest(unittest.TestCase):
         self.assertIn("codex", lines[-2])
         broken = {"runtimes": ["codex"], "report": {"routing_config": {"status": "created"}}}
         self.assertEqual(distribution._first_connection(Path(self.tmp.name), broken), [])
+
+
+class HerdrTest(Home):
+    """Herdr's line: Hearting's previous-conversation key in its settings, and its start at boot."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("HARNESS_SCHEDULER_NO_ACTIVATE", "HERDR_CONFIG_PATH"):
+            os.environ.pop(name, None)
+        os.environ["HARNESS_TEST_PLATFORM"] = "linux"
+        config = self.path.parents[1]
+        self.toml, self.fleet = config / "herdr/config.toml", config / "hearting/fleet.json"
+        self.unit = config / "systemd/user" / herdr_integration.AUTOSTART_UNIT
+        self.cli("claude")
+        self.policy(["claude"])
+        bootstrap.install_launchers()          # the key runs ~/.local/bin/hearting
+        self.command("herdr", HERDR.format(state=self.state))
+
+    def flag(self, name, on=True):
+        (self.state / name).write_text("on" if on else "")
+
+    def run_cli(self, *args):
+        """The command itself: `(exit, lines, the --json answer)`; nothing here starts or stops a Herdr."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            code = installer.main([*args, "--json"])
+        asked = (self.state / "systemctl").read_text().split() if (self.state / "systemctl").exists() else []
+        self.assertFalse({"start", "stop", "restart", "kill"} & set(asked))
+        answer = json.loads(said.getvalue())
+        self.assertEqual(code, answer["exit"])
+        return code, answer["lines"], answer
+
+    def shown(self):
+        """The row and the hints of the status table, and the same values in `--json`."""
+        _code, lines, answer = self.run_cli("connect")
+        _blank, head, row, *hints = lines[lines.index(""):]
+        self.assertEqual(head.split(), ["창", "관리", "설치", "자동", "시작", "하팅에", "연결"])
+        return row.split(), hints, {key: answer["herdr"][key] for key in ("installed", "autostart", "connected")}
+
+    def update(self):
+        """What an install and an update do for the key."""
+        return installer._ensure_herdr_history_key(bootstrap.install_launchers())["status"]
+
+    # -- the line in the table --------------------------------------------------------------
+    def test_the_table_reads_connected_boot_off_and_absent(self):
+        self.run_cli("connect", "herdr")
+        self.assertEqual(self.shown(), (["herdr", "✓", "0.9.5", "✓", "●", "연결됨"], [],
+                                        {"installed": True, "autostart": True, "connected": True}))
+        herdr_integration.set_autostart(False)
+        self.assertEqual(self.shown(), (["herdr", "✓", "0.9.5", "○", "●", "연결됨"],
+                                        ["  herdr는 부팅 때 저절로 뜨지 않습니다: hearting connect herdr"],
+                                        {"installed": True, "autostart": False, "connected": True}))
+        herdr_integration.restore_history_key()
+        row, hints, _values = self.shown()
+        self.assertEqual((row[-2:], hints), (["○", "끊김"], ["  herdr는 연결할 수 있습니다: hearting connect herdr"]))
+        (self.bin / "herdr").unlink()
+        row, hints, values = self.shown()
+        self.assertEqual((row, values), (["herdr", "—", "없음", "—", "—"],
+                                         {"installed": False, "autostart": None, "connected": False}))
+        self.assertIn(harness_connect.HERDR_INSTALL, hints[1])
+        self.assertEqual(len(hints), 3)
+
+    def test_a_computer_that_cannot_hold_autostart_is_not_told_to_set_it(self):
+        self.update()
+        self.flag("fail-show")
+        self.assertEqual(self.shown(), (["herdr", "✓", "0.9.5", "—", "●", "연결됨"], [],
+                                        {"installed": True, "autostart": None, "connected": True}))
+
+    def test_both_tables_stand_in_the_same_columns(self):
+        lines = harness_connect.status(ALL)["lines"]
+        heads = [line.partition("하팅에 연결")[0] for line in lines if "하팅에 연결" in line]
+        cells = [sum(2 if harness_connect.unicodedata.east_asian_width(char) in "WF" else 1 for char in head)
+                 for head in heads]
+        self.assertEqual(cells, [2 + sum(harness_connect.COLUMNS)] * 2)
+
+    # -- connect ----------------------------------------------------------------------------
+    def test_connect_hangs_the_key_and_the_start_at_boot(self):
+        code, lines, answer = self.run_cli("connect", "herdr")
+        self.assertEqual((code, answer["status"]), (0, "connected"))
+        self.assertEqual(lines[0], "  herdr  설치 ✓ · 이전 대화 키 ✓ · 자동 시작 ✓  →  연결됨")
+        self.assertIn("저절로 떠서", lines[1])
+        self.assertIn("prefix+shift+h", lines[2])
+        self.assertIn('/.local/bin/hearting run session_history"', self.toml.read_text())
+        self.assertIn("ExecStart=", self.unit.read_text())
+        self.assertFalse(self.fleet.exists())              # nothing to say: no settings file is made
+        self.assertEqual(self.run_cli("connect", "herdr")[1:][0], ["  herdr  이미 연결돼 있습니다."])
+
+    def test_a_computer_that_waits_for_the_first_login_says_so(self):
+        (self.state / "linger").write_text("no\n")
+        self.assertIn("loginctl enable-linger", self.run_cli("connect", "herdr")[1][-1])
+
+    def test_connect_without_herdr_names_the_install_and_installs_nothing(self):
+        (self.bin / "herdr").unlink()
+        code, lines, answer = self.run_cli("connect", "herdr")
+        self.assertEqual((code, answer["reason"], len(lines)), (3, "not-installed", 2))
+        self.assertIn(harness_connect.HERDR_INSTALL, lines[1])
+        self.assertFalse(self.toml.exists() or self.unit.exists())
+
+    def test_a_key_that_is_taken_stays_and_autostart_is_still_set(self):
+        self.toml.parent.mkdir(parents=True)
+        self.toml.write_text('[[keys.command]]\nkey = "prefix+shift+h"\n')
+        before = self.toml.read_bytes()
+        code, lines, answer = self.run_cli("connect", "herdr")
+        self.assertEqual((code, answer["status"], len(lines)), (3, "partial", 2))
+        self.assertEqual(lines[0], "  herdr  설치 ✓ · 이전 대화 키 ✕ · 자동 시작 ✓  →  끊김")
+        self.assertIn("이미 다른 데 쓰입니다: " + str(self.toml), lines[1])
+        self.assertEqual((self.toml.read_bytes(), self.unit.exists()), (before, True))
+
+    def test_settings_herdr_refuses_and_a_missing_launcher_are_named(self):
+        self.flag("fail-check")
+        self.assertIn("rolled-back-check-failed", self.run_cli("connect", "herdr")[1][1])
+        self.flag("fail-check", False)
+        (Path.home() / ".local/bin/hearting").unlink()
+        self.assertIn("hearting 명령이 없거나", self.run_cli("connect", "herdr")[1][1])
+
+    def test_someone_elses_service_file_stays_and_the_key_is_still_set(self):
+        self.unit.parent.mkdir(parents=True)
+        self.unit.write_text("[Service]\nExecStart=/bin/true\n")
+        code, lines, _answer = self.run_cli("connect", "herdr")
+        self.assertEqual((code, len(lines)), (0, 2))
+        self.assertEqual(lines[0], "  herdr  설치 ✓ · 이전 대화 키 ✓ · 자동 시작 ✕  →  연결됨")
+        self.assertIn("그대로 두었습니다: " + str(self.unit), lines[1])
+        self.assertEqual(self.unit.read_text(), "[Service]\nExecStart=/bin/true\n")
+
+    def test_without_a_user_manager_the_key_is_set_and_one_line_says_what_is_left(self):
+        self.flag("fail-show")
+        code, lines, _answer = self.run_cli("connect", "herdr")
+        self.assertEqual((code, len(lines)), (0, 2))
+        self.assertEqual(lines[0], "  herdr  설치 ✓ · 이전 대화 키 ✓ · 자동 시작 —  →  연결됨")
+        self.assertIn("systemd", lines[1])
+        self.assertFalse(self.unit.exists())
+        self.flag("fail-show", False)
+        self.flag("fail-enable")
+        self.assertIn("자동 시작을 걸지 못했습니다: refused enable", self.run_cli("connect", "herdr")[1][-1])
+
+    # -- disconnect -------------------------------------------------------------------------
+    def test_disconnect_takes_back_only_what_connect_set(self):
+        self.toml.parent.mkdir(parents=True)
+        self.toml.write_text('[keys]\nprefix = "ctrl+a"\n')
+        before = self.toml.read_bytes()
+        self.run_cli("connect", "herdr")
+        code, lines, answer = self.run_cli("disconnect", "herdr")
+        self.assertEqual((code, answer["status"]), (0, "disconnected"))
+        self.assertEqual(lines, ["  herdr  →  끊김. 자동 시작과 이전 대화 키를 거뒀습니다. 다시 잇기: hearting connect herdr",
+                                 "  Herdr와 떠 있는 창은 그대로입니다."])
+        self.assertEqual((self.toml.read_bytes(), self.unit.exists()), (before, False))
+        self.assertEqual(self.run_cli("disconnect", "herdr")[1], ["  herdr  연결돼 있지 않습니다."])
+
+    def test_a_herdr_that_runs_from_the_service_keeps_its_file_and_that_is_said(self):
+        self.run_cli("connect", "herdr")
+        self.flag("active")
+        code, lines, _answer = self.run_cli("disconnect", "herdr")
+        self.assertEqual((code, self.unit.exists()), (0, True))
+        self.assertIn("다음 부팅까지 남습니다", lines[-1])
+        self.assertIs(self.shown()[2]["autostart"], False)
+        self.flag("active", False)
+        self.assertIn("자동 시작을 거뒀습니다", self.run_cli("disconnect", "herdr")[1][0])
+        self.assertFalse(self.unit.exists())
+
+    def test_what_could_not_be_taken_back_is_not_called_disconnected(self):
+        self.run_cli("connect", "herdr")
+        self.toml.write_text(self.toml.read_text().replace("description =", "# mine\ndescription ="))
+        code, lines, answer = self.run_cli("disconnect", "herdr")
+        self.assertEqual((code, answer["status"]), (1, "failed"))
+        self.assertEqual(lines[0], "  herdr  자동 시작을 거뒀습니다.")
+        self.assertIn("이전 대화 키를 거두지 못했습니다", lines[1])
+
+    # -- the choice stays -------------------------------------------------------------------
+    def test_an_update_does_not_bring_the_key_back_until_connect_does(self):
+        self.assertEqual(self.update(), "reloaded")        # with nothing written, as before
+        self.fleet.write_text('{\n  "title_language": "ko",\n  "sync_status_dir": "/x"\n}\n')
+        before = self.fleet.read_bytes()
+        self.run_cli("disconnect", "herdr")
+        self.assertEqual(self.update(), "skipped-disconnected")
+        self.assertFalse(self.toml.exists())
+        self.assertEqual(json.loads(self.fleet.read_text()),
+                         {"title_language": "ko", "sync_status_dir": "/x", "herdr": "disconnected"})
+        self.assertEqual(fleet_config.validate()["status"], "valid")
+        self.run_cli("connect", "herdr")
+        self.assertEqual((self.fleet.read_bytes(), self.update()), (before, "unchanged"))
+
+    def test_a_choice_that_cannot_be_kept_takes_nothing_away(self):
+        self.run_cli("connect", "herdr")
+        self.fleet.write_text("not json")
+        code, lines, _answer = self.run_cli("disconnect", "herdr")
+        self.assertEqual(code, 1)
+        self.assertIn("설정을 저장하지 못했습니다", lines[0])
+        self.assertEqual(self.shown()[2], {"installed": True, "autostart": True, "connected": True})
+        self.assertEqual(self.fleet.read_text(), "not json")
+
+    def test_an_update_never_sets_autostart_by_itself(self):
+        self.update()
+        self.assertFalse(self.unit.exists() or (self.state / "systemctl").exists())
+        lines = harness_connect.first(["claude"], ALL)["lines"]      # Hearting was here before: only shown
+        self.assertIn("  herdr는 부팅 때 저절로 뜨지 않습니다: hearting connect herdr", lines)
+        self.assertFalse(self.unit.exists())
+
+    # -- a first install --------------------------------------------------------------------
+    def first(self):
+        _code, lines, answer = self.run_cli("connect", "--first", "claude")
+        return lines, answer["herdr"]
+
+    def test_a_first_install_connects_herdr_when_it_is_here(self):
+        lines, herdr = self.first()
+        self.assertTrue(herdr["connected"] and herdr["autostart"])
+        self.assertEqual(lines[-2], "  설치와 로그인이 확인된 것을 연결했습니다: claude, herdr")
+        self.assertEqual(self.enabled(), ["claude"])                 # Herdr is no harness
+
+    def test_a_first_install_without_herdr_shows_the_row_and_moves_on(self):
+        (self.bin / "herdr").unlink()
+        lines, _herdr = self.first()
+        self.assertEqual(lines[lines.index("") + 2].split(), ["herdr", "—", "없음", "—", "—"])
+        self.assertEqual(lines[-2], "  설치와 로그인이 확인된 것을 연결했습니다: claude")
+
+    def test_a_first_install_keeps_an_earlier_disconnect(self):
+        self.run_cli("disconnect", "herdr")
+        self.assertFalse(self.first()[1]["connected"] or self.unit.exists())
+
+    def test_no_trouble_with_herdr_stops_a_first_install(self):
+        self.flag("fail-check")
+        self.flag("fail-enable")
+        lines, _herdr = self.first()
+        self.assertIn("자동 시작을 걸지 못했습니다", lines[-3])
+        self.assertTrue(lines[-2].endswith(": claude"))
+        with mock.patch.object(harness_connect, "herdr_state", side_effect=RuntimeError("broken")):
+            code, lines, _answer = self.run_cli("connect", "--first", "claude")
+        self.assertEqual((code, lines[-2]), (0, "  설치와 로그인이 확인된 것을 연결했습니다: claude"))
 
 
 if __name__ == "__main__":

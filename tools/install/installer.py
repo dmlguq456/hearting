@@ -63,6 +63,8 @@ def _ui_text(key):
 
 
 def _ensure_herdr_history_key(launcher_results, *, dry_run=False):
+    if fleet_config.herdr_disconnected():   # `hearting disconnect herdr`; only connect undoes it
+        return {"status": "skipped-disconnected", "changed": False}
     row = next((item for item in launcher_results if item.get("name") == "hearting"), None)
     allowed = {"created", "unchanged", "migrated-legacy"}
     if dry_run:
@@ -73,6 +75,11 @@ def _ensure_herdr_history_key(launcher_results, *, dry_run=False):
     if not dry_run and (not target.is_symlink() or not target.exists()):
         return {"status": "skipped-launcher", "changed": False}
     return herdr_integration.ensure_history_key(str(target), dry_run=dry_run)
+
+
+def _hang_herdr_history_key():
+    """The same key, for `hearting connect`: the launchers stand already."""
+    return _ensure_herdr_history_key(bootstrap.install_launchers(dry_run=True))
 
 
 def _autostart_text(result):
@@ -162,12 +169,13 @@ def build_parser():
 
     # Which agent CLIs Hearting may give work to: `harnesses.enabled`, by name.
     p_connect = sub.add_parser(
-        "connect", help="Show each agent CLI's install, sign-in and connection, or connect one")
-    p_connect.add_argument("harness", nargs="?", choices=RUNTIMES)
+        "connect", help="Show each agent CLI's install, sign-in and connection, and Herdr's, or connect one")
+    p_connect.add_argument("harness", nargs="?", choices=[*RUNTIMES, "herdr"])
     p_connect.add_argument("--first", nargs="+", choices=RUNTIMES, help=argparse.SUPPRESS)  # the release installer's last step
     p_connect.add_argument("--json", action="store_true")
-    p_disconnect = sub.add_parser("disconnect", help="Stop giving new work to one agent CLI")
-    p_disconnect.add_argument("harness", choices=RUNTIMES)
+    p_disconnect = sub.add_parser(
+        "disconnect", help="Stop giving new work to one agent CLI, or take Hearting's key and boot start out of Herdr")
+    p_disconnect.add_argument("harness", choices=[*RUNTIMES, "herdr"])
     p_disconnect.add_argument("--json", action="store_true")
 
     # Memory exchange policy: one portable file every adapter reads, plus the
@@ -596,7 +604,8 @@ def cmd_install(args):
     if not any_blocked and routing["status"] == "created":
         try:
             lines.extend(harness_connect.first(
-                runtimes, {*installed_runtimes("global"), *runtimes}, color=_color(args))["lines"])
+                runtimes, {*installed_runtimes("global"), *runtimes},
+                hang_key=_hang_herdr_history_key if first_install else None, color=_color(args))["lines"])
         except Exception as exc:  # noqa: BLE001 -- never a reason for an install to fail
             lines.append(f"harness connection: unchanged ({exc})")
     if exit_code == EXIT_OK:
@@ -1797,9 +1806,11 @@ def _color(args) -> bool:
 def cmd_connect(args):
     files = installed_runtimes("global")
     if args.first:
-        return harness_connect.first(args.first, files, color=_color(args))
+        return harness_connect.first(args.first, files, hang_key=_hang_herdr_history_key, color=_color(args))
     if args.harness is None:
         return harness_connect.status(files, color=_color(args))
+    if args.harness == "herdr":
+        return harness_connect.connect_herdr(_hang_herdr_history_key, color=_color(args))
 
     def activate(runtime):
         return cmd_runtime(build_parser().parse_args(
@@ -1809,6 +1820,8 @@ def cmd_connect(args):
 
 
 def cmd_disconnect(args):
+    if args.harness == "herdr":
+        return harness_connect.disconnect_herdr(color=_color(args))
     return harness_connect.disconnect(args.harness, color=_color(args))
 
 
