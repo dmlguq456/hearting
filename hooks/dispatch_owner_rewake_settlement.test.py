@@ -122,9 +122,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             code = rewake._observe_carrier(self.launch, claim, {})
         return code, stderr.getvalue()
 
-    def arm(self, attempt_id):
-        """The arm a hook process that starts now takes. Every hook is a new process: the one
-        before it is gone, and so is all it remembered."""
+    def hook_process_gone(self, attempt_id):
         for memory in (rewake._RECORD_MEMOS, rewake._PROBE_DIRECTORY_MTIME, rewake._PROBE_NEXT_DEADLINE_NS):
             memory.clear()
         path = rewake.arm_path(self.jobs, attempt_id)
@@ -132,6 +130,11 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             held = json.loads(path.read_text(encoding="utf-8"))
             held["holder"] = ["999999999", "1", rewake._process_identity(os.getpid())[2]]
             path.write_text(json.dumps(held), encoding="utf-8")
+
+    def arm(self, attempt_id):
+        """The arm a hook process that starts now takes. Every hook is a new process: the one
+        before it is gone, and so is all it remembered."""
+        self.hook_process_gone(attempt_id)
         claim = rewake.claim_arm(self.jobs, attempt_id, SESSION, fresh=True)
         self.assertIsInstance(claim, rewake.ArmClaim)
         return claim
@@ -196,8 +199,8 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
                 self.duty(), rewake.peer_obligations.ObligationStore(self.state))
 
     def assert_the_completion_arrives_once(self):
-        shown = [self.prompt(text).count(self.meta["delivery_id"]) > 0 for text in ("다음 말", "그다음 말")]
-        self.assertEqual(shown, [True, False])
+        shown = [self.times_received(self.turn(text)) for text in ("다음 말", "그다음 말")]
+        self.assertEqual(shown, [1, 0])
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def transcript(self, *events):
@@ -224,6 +227,11 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         return stdout.getvalue()
 
     def stop(self):
+        """The model's last words, and the Stop hook that turn then runs; what the hook adds."""
+        self.replies = getattr(self, "replies", 0) + 1
+        self.transcript({"type": "assistant", "message": {
+            "id": "msg-%d" % self.replies, "content": [{"type": "text", "text": "알겠습니다."}]}})
+
         class Out(io.StringIO):
             flushed = False
 
@@ -231,7 +239,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
                 self.flushed = True
         out = Out()
         with mock.patch.object(boundary_hook, "_STARTED", time.monotonic()):   # one process per Stop
-            boundary_hook.handle_stop(self.payload("Stop"), out)
+            boundary_hook.handle_stop(self.payload("Stop", last_assistant_message="알겠습니다."), out)
         return out.getvalue()
 
     @staticmethod
@@ -252,13 +260,21 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
                         *({"type": "queue-operation", "operation": "dequeue"} for _note in notes))
 
     def taken(self, note):
-        """Claude Code puts one notification into the turn: the prompt hook runs first, then the
-        transcript shows the notification. Returns everything the model reads for it."""
+        """Claude Code puts one notification, or what a person typed, into the turn: the prompt hook runs
+        first, then the transcript shows it and what the hook added. Returns everything the model reads for it."""
         context = self.prompt(note)
-        self.transcript({"type": "user", "origin": {"kind": "task-notification", "producer": "session-task"},
-                         "promptSource": "system", "turnOrigin": "task_notification",
-                         "message": {"content": note}})
+        self.transcript({"type": "user", "message": {"content": note}, **({
+            "origin": {"kind": "task-notification", "producer": "session-task"}, "promptSource": "system",
+            "turnOrigin": "task_notification"} if note.startswith("<task-notification>") else {})})
+        if context:
+            self.transcript({"type": "attachment", "attachment": {
+                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+                "content": [json.loads(context)["hookSpecificOutput"]["additionalContext"]]}})
         return [note, context]
+
+    def turn(self, note):
+        """The whole turn ``note`` opens, the model's reply and its Stop included."""
+        return [*self.taken(note), self.stop()]
 
     def times_received(self, read):
         return sum(self.meta["delivery_id"] in text for text in read)
@@ -305,7 +321,9 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(body.count("HEARTING_RECEIPT_V1"), 1)
         self.assertEqual(self.records()[0]["state"], "sent-ambiguous")
-        self.assertEqual(self.prompt(self.notification(body)), "")   # the turn the wake opens
+        note, added = self.taken(self.notification(body))   # the turn the wake opens
+        self.assertEqual((added, self.records()[0]["state"]), ("", "sent-ambiguous"))   # the model has not replied yet
+        self.assertEqual(self.times_received([note, self.stop()]), 1)
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def test_a_wake_queued_behind_a_long_tool_is_not_carried_again_by_the_prompts_taken_with_it(self):
@@ -340,7 +358,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.transcript({"type": "user", "message": {"content": [
             {"type": "text", "text": "[Request interrupted by user for tool use]"}]}})
         with self.lease_expired():
-            self.assertIn(self.meta["delivery_id"], self.prompt("어떻게 됐어?"))
+            self.assertEqual(self.times_received(self.turn("어떻게 됐어?")), 1)
         self.assertEqual(self.records()[0]["state"], "acked")
 
     def check_a_wake_taken_with_another_notification_is_read_once(self, opener):
@@ -400,15 +418,15 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             read = self.taken(self.BACKGROUND_TASK)
             self.transcript(failed)
             self.assertEqual(self.times_received(read), 0)
-            read += [self.prompt("어떻게 됐어?"), self.prompt("그다음 말")]
+            read += [*self.turn("어떻게 됐어?"), *self.turn("그다음 말")]
         self.assertEqual(self.times_received(read), 1)
         self.assertEqual(self.records()[0]["state"], "acked")
-        self.assertTrue(self.records()[0]["acked_by"].startswith("session-sweep:"))
+        self.assertTrue(self.records()[0]["acked_by"].startswith("native-receipt:claude:"))
 
     def test_a_completion_no_wake_was_sent_for_is_still_carried_by_a_notifications_prompt(self):
         self.assertEqual(self.wait(), ("ready", "terminal-quiescent"))
         self.assertEqual(self.records()[0]["state"], "pending")
-        self.assertEqual(self.times_received(self.taken(self.BACKGROUND_TASK)), 1)
+        self.assertEqual(self.times_received(self.turn(self.BACKGROUND_TASK)), 1)
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def test_a_person_who_goes_on_first_gets_the_completion_and_the_hook_stays_silent(self):
@@ -417,7 +435,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
 
         def person_types():
             if self.records() and not shown:
-                shown.append(self.prompt("어떻게 됐어?"))
+                shown.append("".join(self.turn("어떻게 됐어?")))
 
         code, body = self.carry(person_types)
         self.assertEqual(len(shown), 1)
@@ -437,7 +455,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             if code != 2:
                 break
             notices.append(body)
-            self.prompt(self.notification(body))
+            self.turn(self.notification(body))
         self.assertEqual((code, body), (0, ""))
         self.assertIn(last_notice, notices[-1])          # told before the hook left, and
         self.assertEqual(len(notices), len(set(notices)))   # each notice once
@@ -463,7 +481,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual((code, body.count("HEARTING_RECEIPT_V1")), (2, 1))
         self.assertIn(self.meta["delivery_id"], body)
         self.assertNotIn("can never complete", body)
-        self.assertEqual(self.prompt(self.notification(body)), "")
+        self.assertEqual(self.times_received(self.turn(self.notification(body))), 1)
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
         named = json.loads(closure.read_text(encoding="utf-8"))
         self.assertEqual((named["summary"], named["terminal_owner_attempt_id"]),
@@ -497,13 +515,37 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual((code, body.count("HEARTING_RECEIPT_V1")), (2, 1))
         self.assertEqual(self.records()[0]["state"], "sent-ambiguous")
 
+    def test_the_first_command_of_a_turn_a_notice_opened_arms_the_wait_again(self):
+        """The notice's record closes on the model's reply, and that first command is the reply. The hook that settles
+        records runs beside the one that arms, so arming waits for neither it nor the next command. A turn that died
+        before any reply has no command, and what then looks (a reopened session) does not announce it again."""
+        self.longest_step(1.0)
+        self.refuse("needs-owner")
+        code, body = self.carry(retained=True)
+        self.assertEqual((code, self.arm_state(self.owner)), (2, "gate-wake-sent"))
+        self.hook_process_gone(self.owner)
+        self.taken(self.notification(body))
+        rows = mock.patch.object(rewake, "_session_owner_states_in_child", return_value=[(self.owner, 5.0, "done")])
+        rows.start()   # the fixture's row carries no launch marks for the registry scan
+        self.addCleanup(rows.stop)
+        reopened = rewake.registry_launch(self.payload("SessionStart", source="resume"))
+        self.assertEqual((type(reopened).__name__, reopened.reason), ("ArmRefusal", "gate-open"))
+        self.tool_running()
+        self.tool_returned()
+        with mock.patch.object(rewake.peer_obligations, "ensure_normal_runner", return_value=True):
+            launch, claim = rewake.registry_launch(self.payload(
+                "PostToolUse", tool_name="Bash", tool_input={"command": "git status"}, tool_response={"stdout": "clean"}))
+        self.assertEqual((launch.attempt_id, launch.armed, self.arm_state(self.owner)),
+                         (self.owner, "registry-rearm", "waiting"))
+        rewake.settle_arm(claim, "lapsed")
+
     def test_a_hook_that_could_not_retain_the_duty_does_not_leave_the_run_to_it(self):
         self.longest_step(1.0)
         self.refuse("needs-owner")
         with mock.patch.object(rewake.peer_obligations, "retain_registered_completion", side_effect=OSError):
             code, body = self.carry(retained=True)
             self.assertEqual(code, 2)
-            self.prompt(self.notification(body))
+            self.turn(self.notification(body))
             with mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "3"}):
                 self.assertEqual(self.carry(retained=True), (0, ""))
         self.assertEqual(self.arm_state(self.owner), "lapsed")   # the next call watches it again
@@ -540,7 +582,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual(chosen[0].attempt_id, self.owner)   # its open notice first
         code, body = self.carry_claimed(chosen[1], retained=True)
         self.assertEqual(code, 2)
-        self.prompt(self.notification(body))
+        self.turn(self.notification(body))
         seen = []
 
         def meanwhile():

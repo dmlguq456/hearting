@@ -7,6 +7,10 @@ is resting with an empty input; anywhere else the record stays pending so the tu
 of PR #1647 (RV-PR1647-1115), run with the real runner, the real hooks and a fake shell host
 and lease clock, in and outside a shell. Each completion must reach the model once; only
 the orders the documentation names (an API error that skips Stop) need a person.
+
+The transcript is written as Claude Code writes it: what a hook added, then the model's reply,
+or the API error that stands in its place. A turn that dies of a usage limit (12-23 07:35) has
+the completion in the conversation and no reply after it.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -49,7 +53,15 @@ SEQUENCES = {
     "hook died, no tool": [
         ("arm", "A"), ("done", "A"), ("at", 2), ("runner",), ("at", 22), ("stop",), ("rest", 12)],
     # The turn ends in an API error (no Stop): inside a shell the resting shell takes it.
-    "hook died, API error": [("arm", "A"), ("done", "A"), ("at", 5), ("tool",), ("rest", 10)],
+    "hook died, API error": [("arm", "A"), ("done", "A"), ("at", 5), ("tool",), ("dies",), ("rest", 10)],
+}
+# The turn a completion is carried into dies of a usage limit: how it got there, the shell it needs, and how often
+# anybody but the person's own prompt carried it.
+DEAD_TURNS = {
+    "the rewake's turn": ([("arm", "A"), ("done", "A"), ("limit", True), ("wake", "A"), ("stop",)], ("in", "out"), 1),
+    "a typed prompt's turn": ([("done", "A"), ("limit", True), ("typed",)], ("in", "out"), 0),
+    "the turn of the copy the shell put in": ([("arm", "A"), ("done", "A"), ("at", 5), ("limit", True), ("rest",)],
+                                              ("in",), 1),
 }
 # Orders no Stop reaches and no resting shell exists for: the next input carries the completion.
 NEEDS_A_PERSON = {("hook died, API error", "out")}
@@ -79,8 +91,9 @@ def run_sequence(shell, steps):
         steward = _load(ROOT / "utilities" / "peer-steward.py", "ccs_steward")
         items = {"A": sc.items[0], "B": sc.items[1]}
         sc.transcript_path().write_text("", encoding="utf-8")
-        log, injected = [], []
+        log, injected, looks = [], [], {}
         shell_state = {"idle": False}
+        limit, replies = {"on": False}, []
         claims = {}
         binding = {"harness": "claude", "sid": sid, "incarnation": "i1", "host_pid": 4242,
                    "host_start": "1", "native_pid": 4243, "native_start": "1",
@@ -121,7 +134,20 @@ def run_sequence(shell, steps):
                         body["hookSpecificOutput"]["additionalContext"]
             return text
 
+        def model(*blocks):
+            """The model's next reply, or the API error Claude Code writes in its place while the limit is on."""
+            died = {"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429} if limit["on"] else {}
+            replies.append(1)
+            sc.transcript({"type": "assistant", **died, "message": {
+                "id": "msg-%d" % len(replies), "role": "assistant", "model": "<synthetic>" if died else "claude-fixture",
+                "content": [{"type": "text", "text": "You've hit your limit"}] if died else list(blocks)}})
+            return not died
+
         def tool():
+            if not model({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "true"}}):
+                return
+            sc.transcript({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}})
             text = hook("post-tool", sc.payload("PostToolUse", tool_name="Bash",
                                                 tool_input={"command": "true"}))
             if text:
@@ -132,7 +158,10 @@ def run_sequence(shell, steps):
         def stop():
             active = False
             for _ in range(4):
-                text = hook("stop", sc.payload("Stop", **({"stop_hook_active": True} if active else {})))
+                if not model({"type": "text", "text": "Done."}):
+                    return   # a turn that ends in an API error runs no Stop
+                text = hook("stop", sc.payload("Stop", last_assistant_message="Done.",
+                                               **({"stop_hook_active": True} if active else {})))
                 if text:
                     sc.transcript({"type": "user", "isMeta": True,
                                    "message": {"content": "Stop hook feedback:\n" + text}})
@@ -251,6 +280,24 @@ def run_sequence(shell, steps):
                     tool()
                 elif op == "stop":
                     stop()
+                elif op == "limit":
+                    limit["on"] = step[1]
+                elif op == "dies":
+                    limit["on"] = True
+                    model()
+                    limit["on"] = False
+                elif op in ("typed", "note"):
+                    shell_state["idle"] = False
+                    sc.clock[0] += 5 * S
+                    prompt("a person goes on." if op == "typed" else
+                           "<task-notification>\n<summary>Background command done</summary>\n</task-notification>",
+                           person=op == "typed", label=op)
+                    stop()
+                elif op == "look":
+                    record = pending.read(sc.state, sid, items["A"]["delivery_id"])
+                    looks[step[1]] = {"shown": len([r for r in log if r["c"] == "A"]), "state": record["state"],
+                                      "duties": [duty["state"] for duty in peer_obligations.ObligationStore(
+                                          sc.jobs.parent).list(kinds={"registered-batch"})]}
                 elif op == "rest":
                     shell_state["idle"] = True
                     for _ in range(6):
@@ -262,7 +309,8 @@ def run_sequence(shell, steps):
         done = {s[1] for s in steps if s[0] == "done"}
         return {key: {"roads": [r["carrier"] for r in log if r["c"] == key and not r["person"]],
                       "person": len([r for r in log if r["c"] == key and r["person"]]),
-                      "final": (pending.read(sc.state, sid, items[key]["delivery_id"]) or {}).get("state")}
+                      "final": (pending.read(sc.state, sid, items[key]["delivery_id"]) or {}).get("state"),
+                      **({"looks": looks} if looks else {})}
                 for key in sorted(done)}
 
 
@@ -288,6 +336,26 @@ class RunnerHeldCompletionTest(unittest.TestCase):
                     got = run_sequence(shell, SEQUENCES[name])
                     last = got["B" if "B" in got else "A"]
                     self.assertEqual(last["roads"], ["stop"])
+
+    def test_a_completion_whose_turn_died_unread_stays_open_and_is_not_carried_again(self):
+        """12-23 07:35: the wake was in the conversation, the model call met the usage limit, and the record had been
+        closed 0.3 s before that call. Now the record waits, however long, for a reply of the model; nobody brings the
+        completion into that conversation again, and the reply to whatever comes next closes it."""
+        three_days = 3 * 86400 // 6
+        for name, (steps, shells, carried) in DEAD_TURNS.items():
+            for shell in shells:
+                for after in ("typed", "note"):
+                    with self.subTest(carried_into=name, shell=shell, after=after):
+                        got = run_sequence(shell, [
+                            *steps, ("look", "dead"), ("rest", 60), ("rest", three_days), ("look", "days later"),
+                            ("limit", False), (after,), ("look", "answered"), ("rest", 60)])["A"]
+                        for when in ("dead", "days later"):
+                            self.assertEqual((got["looks"][when]["shown"], got["looks"][when]["state"] in {
+                                "claimed", "sent-ambiguous"}), (1, True), (when, got))
+                            self.assertNotIn("complete", got["looks"][when]["duties"], (when, got))
+                        self.assertEqual((got["looks"]["answered"]["shown"], got["looks"]["answered"]["state"]),
+                                         (1, "acked"), got)
+                        self.assertEqual((len(got["roads"]), got["person"], got["final"]), (carried, 1 - carried, "acked"))
 
 
 if __name__ == "__main__":

@@ -560,7 +560,10 @@ def registry_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
         # lock every one of a long session's ended arms re-read the registry row and
         # re-observed the lineage, ~40ms each, so one Bash call held the shared lock
         # ~700 times for ~23s of CPU and the session's hooks queued behind it (2026-11-17).
-        claim = _settled_arm(path) or claim_arm(jobs, attempt_id, session, fresh=fresh)
+        claim = _settled_arm(path)
+        if claim is None:
+            _settle_answered_gate(path, jobs, session, payload)
+            claim = claim_arm(jobs, attempt_id, session, fresh=fresh)
         if isinstance(claim, ArmRefusal):
             # Keep the receipt-named attempt's reason above any other's
             # (review R2 M2): the notice must say why *that* start did not arm.
@@ -610,7 +613,10 @@ def boundary_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
         path = arm_path(jobs, attempt_id)
         if not fresh and not path.exists():
             continue
-        claim = _settled_arm(path) or claim_arm(jobs, attempt_id, session, fresh=fresh)  # see `registry_launch`
+        claim = _settled_arm(path)   # see `registry_launch`
+        if claim is None:
+            _settle_answered_gate(path, jobs, session, payload)
+            claim = claim_arm(jobs, attempt_id, session, fresh=fresh)
         if isinstance(claim, ArmRefusal):
             refusal = refusal or claim
             continue
@@ -864,6 +870,28 @@ def _gate_record_open(jobs: Path, session: str, delivery_id: object) -> bool:
     if not isinstance(record, dict):
         return True
     return record.get("state") in pending_delivery.OPEN_STATES
+
+
+def _settle_answered_gate(path: Path, jobs: Path, session: str, payload: object) -> None:
+    """Close the gate record a spent wake announced once the model has answered it.
+
+    The command that calls this hook is such an answer. The hook that also settles it runs beside this one, and the
+    boundary they share may be the last before the gate is answered, so the arm must not depend on which is first."""
+
+    arm = _read_arm(path)
+    if (arm or {}).get("state") != "gate-wake-sent":
+        return
+    try:
+        from dispatch_recipient_receipt import settle_native_receipt
+        from dispatch_session_sweep import claude_hook_evidence
+        root = jobs.resolve(strict=False).parent
+        storage = (_row_metadata(jobs, arm.get("attempt_id")) or {}).get("parent_sid") or session
+        record = pending_delivery.read(root, storage, arm["gate_delivery_id"])
+        if record is not None and record.get("state") in pending_delivery.OPEN_STATES:
+            settle_native_receipt(root, storage, "claude", session, record, claude_hook_evidence(payload, session),
+                                  acked_by=f"native-receipt:claude:{session}")
+    except (OSError, KeyError, TypeError, ValueError, pending_delivery.PendingDeliveryError):
+        pass   # it stays open, and the next boundary looks again
 
 
 def _row_metadata(jobs: Path, attempt_id: object) -> dict[str, str] | None:
@@ -2022,10 +2050,10 @@ def _gate_notices(
                 pending_delivery.reclaim(
                     root, recipient_key, delivery_id, now_ns=time.monotonic_ns()
                 )
-            pending_delivery.claim(
+            record = {**record, "attempts": pending_delivery.claim(
                 root, recipient_key, delivery_id, claim_owner=claim_owner,
                 lease_seconds=CLAIM_LEASE_SECONDS, require_generation_proof=False,
-            )
+            )["attempts"]}
         except pending_delivery.PendingDeliveryError:
             continue
         from dispatch_notice_state import keep_claim

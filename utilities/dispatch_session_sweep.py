@@ -771,11 +771,10 @@ def sweep_deliver(
     whose lease (``claimed``/``sent-ambiguous``) has expired, WITHOUT a
     generation proof: Claude is measured-unsupported for that proof, and the
     accepted trade is at-least-once delivery on a real prompt. Expired claims
-    remain recoverable; the carrier emits at most once per prompt. Each record is then
-    acked by the caller once its bounded receipt has been injected into the
-    session's own turn -- an injection into ``additionalContext`` is
-    synchronous with the recipient's next inference, unlike the async rewake
-    carrier, so acking there is the recipient consuming the token.
+    remain recoverable; the carrier emits at most once per prompt. The caller then
+    holds each record its context showed (:func:`hold_stop_sends`) until a model
+    reply follows it: the inference that would read an ``additionalContext`` can
+    still die on an API error.
 
     ``select``, when given, is a predicate on an addressed record: a record it
     rejects is not claimed here and stays with its existing carriers.
@@ -2055,6 +2054,8 @@ def release_claims(session_id: str, batches, recipient_kind: str, *, reason: str
 
 # The send source a Claude Stop `block` reason leaves on each record it showed.
 CLAUDE_STOP_SEND_SOURCE = "claude-stop-block"
+# The send source a prompt or tool hook's context leaves.
+CONTEXT_SEND_SOURCE = "prompt-context-rendered"
 # A handed-back record is claimable again after the courier retry base delay.
 STOP_RELEASE_SETTLE_SECONDS = pending_delivery.COURIER_RETRY_BASE_SECONDS
 
@@ -2072,17 +2073,21 @@ def claude_hook_evidence(payload, session_id: str):
     if not isinstance(transcript_path, str):
         return None
     from dispatch_recipient_receipt import claude_transcript_evidence
-    return claude_transcript_evidence(
+    evidence = claude_transcript_evidence(
         transcript_path=transcript_path, session_id=session_id,
         runtime_home=os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude"))
+    if evidence and payload.get("hook_event_name") == "Stop" and payload.get("last_assistant_message"):
+        # The turn ended on this reply, which the transcript may not hold yet; a turn an API error ends runs no Stop.
+        evidence = {**evidence, "bindings": sorted({*evidence["bindings"], *evidence["unanswered"]}), "unanswered": []}
+    return evidence
 
 
 def claude_receipt_observer(payload, session_id: str):
     """A ``sweep_deliver`` receipt observer for one Claude hook call, or ``None``.
 
     Re-reads the transcript only when it changed (size and mtime). On a prompt that
-    is itself a Stop-hook notification (the turn it woke), that prompt's receipts
-    count too: the model reads it in the same request as this hook's context.
+    is itself a delivery (a Stop-hook notification's turn, a copy the shell typed), that
+    prompt's receipts count too: the model is about to read it with this hook's context.
     """
     if not isinstance(payload, dict):
         return None
@@ -2090,7 +2095,7 @@ def claude_receipt_observer(payload, session_id: str):
     if not isinstance(transcript_path, str):
         return None
     from dispatch_recipient_receipt import claude_prompt_bindings
-    prompt = claude_prompt_bindings(payload.get("prompt"))
+    prompt = claude_prompt_bindings(payload.get("prompt"), session_id)
     cache = {"signature": object(), "evidence": None}
 
     def observe(_root=None, _storage=None, _record=None):
@@ -2105,22 +2110,24 @@ def claude_receipt_observer(payload, session_id: str):
             except (OSError, RuntimeError, TypeError, ValueError):
                 evidence = None
             if prompt and isinstance(evidence, dict):
-                evidence = {**evidence, "bindings": sorted(
-                    {*map(tuple, evidence.get("bindings") or ()), *prompt})}
+                evidence = {**evidence, "unanswered": sorted({*evidence["unanswered"], *prompt})}
             cache.update(signature=signature, evidence=evidence)
         return cache["evidence"]
 
     return observe
 
 
-def hold_stop_sends(session_id: str, batches, recipient_kind: str) -> None:
-    """Keep what a flushed Stop `block` reason showed open until it is taken.
+def hold_stop_sends(session_id: str, batches, recipient_kind: str, *,
+                    source: str = CLAUDE_STOP_SEND_SOURCE) -> None:
+    """Keep what a flushed Stop `block` reason, or a prompt or tool hook's context, showed open until it is taken.
 
     Claude Code may override a block and end the turn (its consecutive-Stop
-    cap), so printing the reason is not the model reading it. Each shown record
-    stays this process's open claim as ``sent-ambiguous`` with the Stop as its
+    cap), and the turn may die before the model replies (a usage limit), so printing
+    is not the model reading it. Each shown record
+    stays this process's open claim as ``sent-ambiguous`` with ``source`` as its
     send source; :func:`settle_stop_sends` ACKs it once the session's native
-    record holds its receipt, or hands it back at a new prompt. A record that cannot be held
+    record holds its receipt and a reply after it, or hands it back at a new prompt
+    that finds it in no conversation. A record that cannot be held
     is handed back pending now (shown twice rather than marked unseen received).
     """
     owner_prefix = f"session-sweep:{recipient_kind}:{os.getpid()}:"
@@ -2138,7 +2145,7 @@ def hold_stop_sends(session_id: str, batches, recipient_kind: str) -> None:
                     continue
                 identity = pending_delivery.received_ack_identity(fresh, storage, delivery_id)
                 event_id = hashlib.sha256((delivery_id + "\0" + owner).encode("utf-8")).hexdigest()
-                pending_delivery.record_send(root, storage, delivery_id, source=CLAUDE_STOP_SEND_SOURCE,
+                pending_delivery.record_send(root, storage, delivery_id, source=source,
                                              event_id=event_id, expected_identity=identity)
                 pending_delivery.mark_sent_ambiguous(root, storage, delivery_id, claim_owner=owner,
                                                      expected_identity=identity)
@@ -2149,11 +2156,11 @@ def hold_stop_sends(session_id: str, batches, recipient_kind: str) -> None:
 
 def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
                       new_prompt: bool = False, deadline_ns: int | None = None) -> int:
-    """Settle the records an earlier Stop `block` showed; returns how many.
+    """Settle the records an earlier Stop `block` or hook context showed; returns how many.
 
-    A record is ACKed only when its exact receipt is in ``evidence``, this
-    session's native Claude record read at this boundary: its body reached the
-    conversation. A record not found there stays held within the turn and is
+    A record is ACKed only when its exact receipt and a model reply after it are in
+    ``evidence``, this session's native Claude record read at this boundary: the model read
+    it. One without the reply stays held. A record not found there stays held within the turn and is
     looked for again at the next boundary; at a new prompt (``new_prompt``) it
     is handed back pending so this boundary shows it again.
     """
@@ -2172,7 +2179,7 @@ def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
         for record in records:
             timeline = record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
             if (record.get("state") != "sent-ambiguous"
-                    or timeline.get("last_send_source") != CLAUDE_STOP_SEND_SOURCE):
+                    or timeline.get("last_send_source") not in {CLAUDE_STOP_SEND_SOURCE, CONTEXT_SEND_SOURCE}):
                 continue
             storage = record.get(STORAGE_KEY) or session_id
             delivery_id = record["delivery_id"]
@@ -2444,7 +2451,7 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
             try:
                 event_id = hashlib.sha256((delivery_id + "\0" + acked_by).encode("utf-8")).hexdigest()
                 pending_delivery.record_send(root, storage, delivery_id,
-                    source="prompt-context-rendered", event_id=event_id)
+                    source=CONTEXT_SEND_SOURCE, event_id=event_id)
             except (pending_delivery.PendingDeliveryError, OSError):
                 pass  # Timestamp observation is advisory; it never withholds an exact ACK.
             updated = pending_delivery.ack(root, storage, delivery_id, acked_by=acked_by)
@@ -2574,12 +2581,13 @@ def _replaced_notice_line(record: dict, row, previous_sid: str) -> str:
 
 
 def _receipt_shown_here(evidence, session_id: str, record: dict, storage_recipient: str) -> bool:
-    """Whether this session's own native transcript holds the record's exact receipt marker."""
+    """Whether this session's own native transcript holds the record's exact receipt marker, answered yet or not."""
     if (not isinstance(evidence, dict) or evidence.get("harness") != "claude"
             or evidence.get("session_id") != session_id):
         return False
     from dispatch_recipient_receipt import binding_digest
-    bindings = {tuple(item) for item in evidence.get("bindings") or () if isinstance(item, (list, tuple))}
+    bindings = {tuple(item) for key in ("bindings", "unanswered") for item in evidence.get(key) or ()
+                if isinstance(item, (list, tuple))}
     return (record.get("delivery_id"), binding_digest(record, storage_recipient)) in bindings
 
 
@@ -2588,8 +2596,9 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
     """Completions of the sessions a plain `/clear` replaced in this pane, which this runtime can no
     longer deliver.
 
-    Read-only. The earlier sessions are the ones `session_tidy.plain_clear_predecessors` reads from
-    the pane's seat ledger: this session must have started with `source == "clear"`, and the walk
+    Read-only, but for one receipt: a completion the earlier session's model had already answered when
+    `/clear` came is settled here instead of told again. The earlier sessions are the ones
+    `session_tidy.plain_clear_predecessors` reads from the pane's seat ledger: this session must have started with `source == "clear"`, and the walk
     goes back while each replaced session started with `clear` too; a `resume`, `select`, `fork` or
     `startup` start (or anything else) ends it, because that session may come back and take its own
     completions. Nothing is written to the ledger or to any lineage. A record qualifies only when it is still
@@ -2636,6 +2645,7 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     # Loaded only once an open completion of an earlier session exists: the common
                     # prompt has none, and this module is the heavier import.
                     from dispatch_completion_join import current_attempt_row, is_recorded_parent_runtime
+                    from dispatch_recipient_receipt import UNANSWERED, conversation_evidence, settle_native_receipt
                     row = current_attempt_row(jobs, attempts[0])
                     meta = row.metadata if row is not None else {}
                     if (row is None or row.status != "done" or meta.get("parent_sid") != previous_sid
@@ -2650,6 +2660,14 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     if handover.effective_parent(meta, jobs) != previous_sid:
                         continue
                     carried = record.get("state") != "pending"
+                    if carried:
+                        read = settle_native_receipt(
+                            Path(root), previous_sid, "claude", previous_sid, record,
+                            conversation_evidence("claude", previous_sid, record, previous_sid,
+                                                  cwd=str(meta.get("parent_cwd") or "")),
+                            acked_by=f"native-receipt:claude:{previous_sid}")
+                        if read["received"] and read["reason"] != UNANSWERED:
+                            continue
                     received = carried and _receipt_shown_here(evidence, session_id, record, previous_sid)
                     found.append(ReplacedSessionNotice(
                         Path(root), jobs, dict(meta), record,

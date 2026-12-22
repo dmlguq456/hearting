@@ -452,14 +452,19 @@ def settle_stop_records(payload):
                           deadline_ns=time.monotonic_ns() + int(remaining * 1e9))
 
 
-def settle_tool_boundary_records(session_id, batches, shown):
-    """ACK what the flushed context showed; hand anything else back pending."""
+def settle_tool_boundary_records(session_id, batches, shown, payload=None):
+    """Hold what the flushed context showed until the transcript has a model reply after it (ACK it at once where no
+    transcript can be read); hand anything else back pending."""
     if str(_UTILITIES_DIR) not in sys.path:
         sys.path.insert(0, str(_UTILITIES_DIR))
-    from dispatch_session_sweep import ack_delivered, release_claims
+    from dispatch_session_sweep import (
+        CONTEXT_SEND_SOURCE, ack_delivered, claude_hook_evidence, hold_stop_sends, release_claims)
     if not shown:
         release_claims(session_id, batches, _CLAUDE_RECIPIENT_KIND,
                        reason="claude-tool-boundary-unshown")
+        return
+    if claude_hook_evidence(payload, session_id) is not None:
+        hold_stop_sends(session_id, batches, _CLAUDE_RECIPIENT_KIND, source=CONTEXT_SEND_SOURCE)
         return
     for root, records in batches:
         with contextlib.suppress(Exception):
@@ -756,7 +761,7 @@ def main(exit_guard=False):
                                                   stream=out)
                 finally:
                     if owed:
-                        settle_tool_boundary_records(session_id, owed, out.flushed)
+                        settle_tool_boundary_records(session_id, owed, out.flushed, payload)
                     if out.flushed:
                         note_turn_received(payload, owed, _peer_items(shown))
     elif mode == "stop":

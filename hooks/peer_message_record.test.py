@@ -566,7 +566,8 @@ class StopFollowThroughTest(_BaseTest):
             row_revisions={self.ATTEMPT: "deadbeef"})
 
     def _rewake_delivered(self):
-        """The transcript Claude Code writes when the rewake's notification reaches the model."""
+        """The transcript Claude Code writes when the rewake's notification reaches the model, and the model's reply:
+        the first tool call of that turn."""
         from claude_project_dir import encode_project_dir
         from dispatch_recipient_receipt import receipt_marker
         owner = "claude-async-rewake:1:1"
@@ -583,7 +584,9 @@ class StopFollowThroughTest(_BaseTest):
         path.write_text(json.dumps({
             "type": "user", "sessionId": self.SID, "origin": {"kind": "task-notification",
             "producer": "session-task"}, "promptSource": "system", "turnOrigin": "task_notification",
-            "message": {"content": note}}) + "\n", encoding="utf-8")
+            "message": {"content": note}}) + "\n" + json.dumps({
+            "type": "assistant", "sessionId": self.SID, "message": {"id": "msg-1", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash"}]}}) + "\n", encoding="utf-8")
         self.transcript = str(path)
 
     transcript = None
