@@ -182,7 +182,7 @@ process.stdout.write(JSON.stringify(cases.map(c=>{
   const v=pv.render({width:c.width??40,height:c.height??44,side:c.side??true,fill:true,harness:c.harness??'claude',model:c.model,state:'idle',frame:1,
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:false,tab:c.tab??'requests'});
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,
-    popup:c.popup?pv.messagesBody({model:c.model,columns:c.popup}).map(r=>r.map(p=>p.text).join('')):null};
+    popup:c.popup?pv.messagesEntries({model:c.model,columns:c.popup,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]).map(r=>r.map(p=>p.text).join('')):null};
 })));
 """
 
@@ -530,6 +530,22 @@ class Popup(Case):
                 self.assertNotIn(waiting, member_text)
                 self.assertNotIn(gone, member_text)
 
+    def test_the_followups_delivery_is_the_one_read(self):
+        records = two(["partial", "followup"])
+        views = views_for("74", records)
+        views[0]["rows"]["tr-rq-77aa01-f"] = {"state": "pending", "held": {"reason": "draft"}}
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+            opener, = render({"model": model_for("74", views), "width": 32, "popup": 72})
+        panel = "\n".join(inside(r) for r in box_rows(opener["rows"], "DISCUSSION"))
+        self.assertIn("[d4] 전달 대기", panel)
+        self.assertNotIn("최종 답", panel)
+        box, = boxes("74", views)
+        self.assertIsNone(box["next"])
+        views[0]["rows"]["tr-rq-77aa01-f"] = {"state": "received"}
+        box, = boxes("74", views)
+        self.assertNotIn("delivery", box["members"][0])
+        self.assertEqual(([e["tag"] for e in box["next"]["who"]], box["next"]["word"]), (["d4"], "최종 답"))
+
     def test_9_the_popup_reads_it_by_time(self):
         views = views_for("74", three(["partial", "followup", "final"], ["partial"])) + [plain()]
         model = model_for("74", views)
@@ -778,28 +794,28 @@ class PopupPlace(Case):
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),pv=require(process.argv[2]);
 const src=fs.readFileSync(process.argv[1],'utf8'),cut=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
 const model=JSON.parse(process.argv[3]),c={panelModel:model,panelView:pv,cellWidth:undefined,cols:120,epoch:0,empty:false,actionLines:[],table:null,
-  block:{focused:false,leave(){}},statusPopup:null,statusGeneration:0,resetTableInput(){},heldStop(){},listed:()=>false,tableKind:k=>k,
+  block:{focused:false,leave(){}},statusPopup:null,statusGeneration:0,resetTableInput(){},heldStop(){},listed:k=>k==='MESSAGES',displayConfiguration:{},statusList:require(require('node:path').join(require('node:path').dirname(process.argv[1]),'status-list.cjs')),tableKind:k=>k,
   rankedRoutes:()=>[],routeFirst:()=>null,askTable(){},queueDisplay(){},blockAction(){},stewardTable(){},stewardAsk(){}};
 vm.createContext(c);
-vm.runInContext(cut('function openPopup(','// What a routes popup shows')+'this.openPopup=openPopup;this.at=()=>table;',c);
-const columns=pv.popupWidth(120,'MESSAGES')-4,body=pv.messagesBody({model,columns}),rows=body.map(r=>r.map(p=>p.text).join(''));
-const first=rows.findIndex(r=>r.startsWith('← [da]'));
+vm.runInContext(cut('function messagesListing(','// The status popup is on its list screen')+cut('function openPopup(','// What a routes popup shows')+'this.openPopup=openPopup;this.at=()=>table;',c);
+const columns=pv.popupWidth(120,'MESSAGES')-4,body=pv.messagesEntries({model,columns}),rows=body.flatMap(e=>e.rows).map(r=>r.map(p=>p.text).join(''));
+const first=rows.findIndex(r=>r.startsWith('  ← [da]'));
 assert(first>60,rows.join('\n'));
-assert.equal(body.starts.requests,first);
-c.openPopup('MESSAGES');assert.equal(c.at().scroll,first,'a press on a request or a message opens on the requests');
-c.openPopup('MESSAGES','discussion:rq-1a2b3c');assert.equal(c.at().scroll,0,'a press on the box opens on its discussion');
+// (12-22: the popup is a list: its group's name stands on the first row, the request chosen under it)
+c.openPopup('MESSAGES');assert.deepEqual([c.at().scroll,c.at().sel],[first-1,'i:rq-aaaaaa'],'a press on the section opens on the requests');
+c.openPopup('MESSAGES','discussion:rq-1a2b3c');assert.deepEqual([c.at().scroll,c.at().sel],[0,'h:discussion:rq-1a2b3c'],'a press on the box opens on its discussion');
 console.log('ok');
 """
         done = host_run(script, json.dumps(model, ensure_ascii=False))
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
-        # Every row of the box presses `popup:MESSAGES:discussion:<id>`; a request row still `popup:MESSAGES`.
+        # Every row of the box presses `popup:MESSAGES:discussion:<id>`; a request row `popup:MESSAGES:request:<id>` (12-22).
         view, = render({"model": model})
         rows = box_rows(view["rows"], "DISCUSSION")
         first = view["rows"].index(rows[0])
         for at in range(first, first + len(rows)):
             self.assertEqual({h["action"] for h in view["hits"] if h["row"] == at}, {"popup:MESSAGES:discussion:rq-1a2b3c"}, at)
         request = next(i for i, row in enumerate(view["rows"]) if "← [da]" in row)
-        self.assertEqual({h["action"] for h in view["hits"] if h["row"] == request}, {"popup:MESSAGES"})
+        self.assertEqual({h["action"] for h in view["hits"] if h["row"] == request}, {"popup:MESSAGES:request:rq-aaaaaa"})
 
     def test_13_with_no_request_row_it_opens_at_the_top(self):
         # Messages and no request row: the discussions stay first on screen (one waits for this window's turn).
@@ -811,14 +827,14 @@ console.log('ok');
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),pv=require(process.argv[2]);
 const src=fs.readFileSync(process.argv[1],'utf8'),cut=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
 const model=JSON.parse(process.argv[3]),c={panelModel:model,panelView:pv,cellWidth:undefined,cols:120,epoch:0,empty:false,actionLines:[],table:null,
-  block:{focused:false,leave(){}},statusPopup:null,statusGeneration:0,resetTableInput(){},heldStop(){},listed:()=>false,tableKind:k=>k,
+  block:{focused:false,leave(){}},statusPopup:null,statusGeneration:0,resetTableInput(){},heldStop(){},listed:k=>k==='MESSAGES',displayConfiguration:{},statusList:require(require('node:path').join(require('node:path').dirname(process.argv[1]),'status-list.cjs')),tableKind:k=>k,
   rankedRoutes:()=>[],routeFirst:()=>null,askTable(){},queueDisplay(){},blockAction(){},stewardTable(){},stewardAsk(){}};
 vm.createContext(c);
-vm.runInContext(cut('function openPopup(','// What a routes popup shows')+'this.openPopup=openPopup;this.at=()=>table;',c);
-const body=pv.messagesBody({model,columns:pv.popupWidth(120,'MESSAGES')-4});
-assert.equal(body.starts.requests,undefined);
-assert(body.map(r=>r.map(p=>p.text).join('')).some(r=>r.startsWith('← [da]')));
-c.openPopup('MESSAGES');assert.equal(c.at().scroll,0,'messages alone: the popup opens at the top, the discussions first');
+vm.runInContext(cut('function messagesListing(','// The status popup is on its list screen')+cut('function openPopup(','// What a routes popup shows')+'this.openPopup=openPopup;this.at=()=>table;',c);
+const body=pv.messagesEntries({model,columns:pv.popupWidth(120,'MESSAGES')-4});
+assert(!body.some(e=>/^i:rq-/.test(e.key||'')));
+assert(body.flatMap(e=>e.rows).map(r=>r.map(p=>p.text).join('')).some(r=>r.startsWith('  ← [da]')));
+c.openPopup('MESSAGES');assert.deepEqual([c.at().scroll,c.at().sel],[0,'h:discussion:rq-1a2b3c'],'messages alone: the popup opens at the top, the discussions first');
 console.log('ok');
 """
         done = host_run(script, json.dumps(model, ensure_ascii=False))

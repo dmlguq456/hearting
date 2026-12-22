@@ -126,18 +126,18 @@ Fleet는 이 기계의 모든 Claude Code, Codex, OpenCode 세션과 하팅이 �
 사용자를 기다리는지가 보입니다.
 
 <p align="center">
-  <img src="docs/fleet/overview.png" alt="같은 순간의 Fleet OVERVIEW: Claude Code, Codex, OpenCode에 걸친 네 프로젝트의 세션 여덟. 세션 [4f]는 Rate limiting을 46%에서 돌리고, Codex 세션 [b2]는 [4f]를 위한 Test run에서 40개 중 31개 통과, [9c]는 답을 기다린다. 아래에는 열린 route 둘과 단계 줄 staged 2/4 execute, staged 2/4 eval-asr." width="100%">
+  <img src="docs/fleet/overview.png" alt="같은 순간의 Fleet OVERVIEW: Claude Code, Codex, OpenCode에 걸친 네 프로젝트의 세션 여덟. 세션 [4f]는 Rate limiting을 46%에서 돌리고, Codex 세션 [b2]는 [4f]의 요청에 일부만 답했으며, [d1]이 감독하는 [e8]이 바로 아래 서고, [9c]는 답을 기다린다. 아래에는 열린 route 둘과 단계 줄 staged 2/4 execute, staged 2/4 eval-asr." width="100%">
 </p>
 <p align="center"><sub>같은 순간의 Fleet OVERVIEW: 이 기계의 모든 세션을 프로젝트별로 봅니다.</sub></p>
 
 | 화면 | 알려 주는 것 |
 |---|---|
-| **OVERVIEW** | 프로젝트별로 묶은 모든 세션과, 프로젝트마다 열린 요청, 사용자 답을 기다리는 질문, 최근 결과. 세션마다 하네스, 모델, 남은 문맥, 지금 하는 일과 지난 시간. 펼치면 내가 마지막으로 입력한 말과 받은 메시지가 나옵니다. |
+| **OVERVIEW** | 프로젝트별로 묶은 모든 세션과, 프로젝트마다 열린 요청, 사용자 답을 기다리는 질문, 최근 결과. 세션마다 하네스, 모델, 남은 문맥, 지금 하는 일과 지난 시간. 감독받는 세션은 감독 바로 아래에 들여 쓰고, `LINK`는 열린 관계 중 가장 급한 하나를 적습니다: `→` 답을 기다리는 요청, `←` 답해야 할 요청, `⚑` 감독하는 세션, 나머지는 `+N`(창이 좁으면 `LINK`부터 빠집니다). 펼치면 내가 마지막으로 입력한 말과 받은 메시지가 나옵니다. |
 | **ROUTES** | 요청마다 지금 하는 쪽과 지금 위치(owner가 혼자 하면 `code(quick)`, 단계마다 작업자를 띄우면 `code(standard) · staged 3/7: execute`)와 그 아래에서 도는 작업자. |
 | **QUESTIONS** | 사용자의 답이나 승인을 기다리는 모든 에이전트와 언제부터인지, 어떻게 답하는지. 하네스가 답 경로를 주면 Fleet에서 바로 답하고, 아니면 해당 세션으로 안내합니다. |
 | **RESOURCES** | 이 기계와 설정한 호스트의 CPU, 메모리, GPU별 사용량과 각 GPU 프로세스를 가진 세션. |
 | **PEERS** | 메시지, 요청, 감독, 이어받음으로 이어진 세션들과 종류마다 가장 최근의 이어짐. |
-| **그 밖의 화면** | HISTORY, MEMORY, MODELS · SYSTEM. 프로젝트를 고르면 현황, 남은 일, route, 결과가 나옵니다. |
+| **그 밖의 화면** | HISTORY, 그리고 왼쪽 맨 아랫줄의 MODELS · MEMORY · SYSTEM. RESOURCES는 그 위의 상자를 눌러 열고, **Tab**은 모든 화면을 차례로 돕니다. 프로젝트를 고르면 현황, 남은 일, route, 결과가 나옵니다. |
 
 <table>
   <tr>

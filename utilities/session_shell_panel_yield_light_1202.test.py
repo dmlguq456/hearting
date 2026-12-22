@@ -110,7 +110,8 @@ const maskText=s=>{let r=s.replace(/›/g,'─');
   if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
   r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
   return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
-const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
+// (12-22: a request row's press names its request, `popup:MESSAGES:request:<id>`, an intended difference too: it is read as the old press, its place as it is.)
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h.action?.startsWith('popup:MESSAGES:request:')?{...h,action:'popup:MESSAGES'}:h;
 const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(settings?{...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),hits:v.hits.filter(h=>h.action!=='steward')}:{rows:v.rows.map((r,i)=>i?renamed(undress(r)):unflag(r)).filter(r=>!REQUEST_ROW(r)).map(r=>maskText(r.map(p=>p.text).join(''))),
   hits:v.hits.filter(h=>h.action!=='steward').map(normHit),routeArea:v.routeArea||null})).digest('hex');
 // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)

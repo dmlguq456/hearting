@@ -709,12 +709,8 @@ def codex_pane_sessions(sessions, panes=None, runner=subprocess.run, *, force_cu
 
 
 def _ppid_of(pid):
-    try:
-        with open("/proc/%d/stat" % int(pid)) as f:
-            data = f.read()
-        return int(data[data.rindex(")") + 1:].split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
+    from . import procscan
+    return procscan._ppid_of(pid)
 
 
 def pid_in_panes(pid, shells, fg, max_depth=6, ppid_of=None):

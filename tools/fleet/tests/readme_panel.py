@@ -86,17 +86,23 @@ def _request(rid, title, state, requester, recipient, updated, revisions, report
             "reports": list(reports), "body": body}
 
 
-def _requests(now):
-    """The request records each demo session is a party to (``_request_views``)."""
+def open_request(now):
+    """The request still open in the demo: [4f] asked [b2] for the API tests, half answered."""
     four_f = {"harness": "claude", "session_id": API, "name": "web-api-4f"}
     b2 = {"harness": "codex", "session_id": API_REVIEW, "name": "web-api-b2"}
-    tests = _request(
+    return _request(
         "rq-7d21c4", "Test run", "partial", four_f, b2, _ago(now, 2),
         [{"n": 1, "label": "", "state": "current", "transfer_ref": "t-demo-1"}],
         [{"n": 1, "kind": "partial", "revision": 1, "at": _ago(now, 2), "transfer_ref": "t-demo-2",
           "result": "31 of 40 suites pass; 9 still running", "remaining": "9 suites"}],
         body="Re-run the API test suites on feat/rate-limit and report the result.\n"
              "A partial report is fine while suites are still running.")
+
+
+def _requests(now):
+    """The request records each demo session is a party to (``_request_views``)."""
+    tests = open_request(now)
+    four_f, b2 = tests["requester"], tests["recipient"]
     review = _request(
         "rq-3a90e1", "Review the pagination fix", "final", four_f, b2, _ago(now, 19),
         [{"n": 1, "label": "", "state": "current", "transfer_ref": "t-demo-3"}],
@@ -434,7 +440,7 @@ def unreceived_lines(world, sid):
 _NODE = r"""
 const fs=require('node:fs');
 const [viewPath,blockPath]=process.argv.slice(1);
-const view=require(viewPath),create=require(blockPath);
+const view=require(viewPath),create=require(blockPath),list=require(require('node:path').join(require('node:path').dirname(viewPath),'status-list.cjs'));
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const plain=part=>({text:part.text,fg:part.foreground??null,bg:part.background??null,
   dim:part.dim===true,bold:part.bold===true,reverse:part.reverse===true});
@@ -457,7 +463,7 @@ function sections(m,block,table){
 }
 function tableGuide(m,kind,expanded=true){
   const label=(name,fallback)=>m.labels?.[name]||fallback;
-  const own=kind==='ROUTE'?label('popup_route','↑↓ route · Enter open'):'';
+  const own=kind==='ROUTE'?label('popup_route','↑↓ route · Enter open'):kind==='MESSAGES'?label('popup_status','↑↓ · Enter open'):'';
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
   return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
 }
@@ -496,7 +502,7 @@ function tableTitle(m,kind,table){
       const names=sections(base,block,table),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
       let title,body;
       if(table){
-        const all=table.kind==='MESSAGES'?[...view.messagesBody({model:base,columns:inner,cellWidth}),
+        const all=table.kind==='MESSAGES'?[...list.layout(view.messagesEntries({model:base,columns:inner,cellWidth,configuration}),{sel:'',fold:new Set(),items:new Set()},{width:inner,measure:cellWidth}).rows,
           ...(table.lines||[]).slice(0,room).map(text=>[{text,dim:true}])]:tableParts(table.result||{});
         const fits=room-tableGuide(base,table.kind).length;
         const place=all.length>Math.max(1,fits)?`1/${all.length}`:'';

@@ -1918,21 +1918,24 @@ def _append_transition_row(seat, row: dict) -> None:
     """Atomically publish one fsynced transition before any predecessor is retired.
 
     Rewriting the bounded seat ledger from its complete newline-terminated prefix also
-    discards a torn tail left by an older append writer. A failed staged write/fsync never
-    changes the canonical ledger, so a retry still sees the predecessor as holder.
+    discards a torn tail left by a stopped write; a whole last record that lost only its
+    newline stays. A failed staged write/fsync never changes the canonical ledger, so a
+    retry still sees the predecessor as holder.
     """
     st = _st()
     path = st._ledger_path(seat)
     st.ensure_dir(path.parent)
     st._reject_symlink(path)
-    payload = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     current = st.read_bytes(path)
     if current is None:
         if path.exists() or path.is_symlink():
             raise OSError("unable to read seat ledger before transition")
         current = b""
     complete_end = current.rfind(b"\n") + 1
-    replacement = current[:complete_end] + payload
+    tail = st._parse_ledger_lines(current[complete_end:])
+    replacement = current[:complete_end] + "".join(
+        json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
+        for item in [*(tail if tail.usable else ()), row]).encode("utf-8")
     tmp = _write_fsynced_temp(path, replacement)
     try:
         st._reject_symlink(path)

@@ -219,7 +219,7 @@ const maskText=s=>{let r=s.replace(/›/g,'─');
   if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
   r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
   return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
-const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:{...h,action:h.action.replace(/^(popup:MESSAGES):request:.*/,'$1')};   // (12-22: a request row's press names its request)
 const out=given.cases.map(c=>{
   const args={width:c.width,height:c.height,side:c.side??true,fill:true,state:'working',harness:'codex',frame:2,model:given.models[c.model],
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
@@ -273,7 +273,7 @@ def counts(view):
     """What the middles show, five counts: route rows, request rows (in the requests box), MESSAGES rows, BACKLOG rows, MEM rows."""
     area = view.get("routeArea") or {"top": -1, "bottom": -2}
     inside = lambda row: area["top"] <= row <= area["bottom"]
-    return (route_rows(view), rows_of(view, lambda action, row: action == "popup:MESSAGES" and inside(row)),
+    return (route_rows(view), rows_of(view, lambda action, row: action.startswith("popup:MESSAGES") and inside(row)),
             rows_of(view, lambda action, row: action == "popup:MESSAGES" and not inside(row)),
             rows_of(view, lambda action, row: action.startswith("popup:BACKLOG")), rows_of(view, lambda action, row: action.startswith("popup:MEM")))
 
@@ -386,7 +386,7 @@ class WorkTabBoxes(unittest.TestCase):
             _, rows, hits = under_tab_row(view)
             self.assertFalse(any("REQUEST" in row or "─ request" in row or "← [" in row or "→ [" in row or re.search(r" \+\d+ ─", row)
                                  for row in rows), where)
-            self.assertFalse({h["action"] for h in hits} & {"popup:MESSAGES", "tab:requests"}, where)
+            self.assertFalse([h["action"] for h in hits if h["action"].startswith(("popup:MESSAGES", "tab:requests"))], where)
             # where routes stand, they stand in their zones' boxes
             self.assertTrue(all("DIRECT" in h or "DISPATCH" in h for _, h in heads(view["rows"])), (where, view["rows"]))
             was, now = route_rows(old[where + ("work",)]), route_rows(view)

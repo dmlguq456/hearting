@@ -244,6 +244,12 @@ def _default_rows(config, enabled, name) -> dict:
     return {key: value for key, value in (("profiles", profiles), ("allocation", allocation)) if value}
 
 
+def _with(enabled, name) -> list:
+    """`enabled` with `name` in it: at its own place in a list kept in the usual order, else last."""
+    usual = [other for other in RUNTIMES if other == name or other in enabled]
+    return usual if [other for other in usual if other != name] == enabled else [*enabled, name]
+
+
 def connect(name: str, files, activate, *, color=False) -> dict:
     """Connect one CLI: it must be here and signed in; Hearting's own files are put in place."""
     t, paint = translator(), painter(color)
@@ -271,13 +277,14 @@ def connect(name: str, files, activate, *, color=False) -> dict:
             return {}
         added = _default_rows(config, enabled, name)
         seated[:] = added
-        return {"harnesses": {"enabled": [*enabled, name]}, **added}
+        return {"harnesses": {"enabled": _with(enabled, name)}, **added}
 
     try:
         saved = dispatch_settings.set_sections(plan, label="harnesses")
     except (dispatch_settings.DispatchSettingsError, OSError, RuntimeError) as exc:
         return _result("connect", name, "failed", 1, ["  " + title + "  " + t("connect.failed", reason=str(exc))])
-    if saved["status"] == "unchanged":
+    # (with its files just put in place it is connected now, also where the file already named it)
+    if saved["status"] == "unchanged" and name in files:
         return _result("connect", name, "unchanged", 0, ["  " + title + "  " + t("connect.already")], save=saved)
     login_mark = paint("✓", GOOD) if seen["signed_in"] else paint("?", DIM)
     marks = " · ".join(f"{t(key)} {mark}" for key, mark in (

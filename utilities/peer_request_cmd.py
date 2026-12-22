@@ -360,7 +360,7 @@ def _paired_request(args, steward, me, record, *, body=None):
                          and not pr.revision_of(item, 2)]
                 code = max(codes) if codes else _refuse(head, "request-closed")
                 if "summary" not in root.get("discussion_pair", {}):
-                    print(records[0]["discussion_pair"]["summary"])
+                    print(pr.discussion_summary_text(records[0]["discussion_pair"]["summary"]))
                 return code
             body = _read_body(args).rstrip("\n") if body is None else body
             if getattr(args, "synthesis", False):
@@ -1003,7 +1003,7 @@ def _show_pair(steward, record, me, *, allow_next):
     records = pr.settle_discussion(record)
     pair = records[0]["discussion_pair"]
     if "summary" in pair:
-        print(pair["summary"])
+        print(pr.discussion_summary_text(pair["summary"]))
     elif allow_next and len(records) == 2 and all(item["state"] in pr._CLOSED_STATES for item in records):
         print("next=" + pr.discussion_synthesis_command(record["id"]))
     elif allow_next and any(item["state"] in pr._CLOSED_STATES and not pr.discussion_partial(item)

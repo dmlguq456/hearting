@@ -448,6 +448,12 @@ def _new_global_install(scope):
             and not state.exists() and not state.is_symlink())
 
 
+def _ensure_routing(targets, *, dry_run=False):
+    """The first policy file names every runtime already installed here, not only the ones this
+    command names: an older install without the file keeps giving work to all of them."""
+    return routing_config.ensure({*installed_runtimes("global"), *targets}, dry_run=dry_run)
+
+
 def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False):
     try:
         result = session_shell_install.ensure(dry_run=dry_run, default_enabled=default_enabled)
@@ -490,7 +496,7 @@ def cmd_install(args):
     any_blocked = any(result["blocked"] for result in results)
 
     if not any_blocked:
-        routing = routing_config.ensure(runtimes, dry_run=args.dry_run)
+        routing = _ensure_routing(runtimes, dry_run=args.dry_run)
         lines.append(
             "routing-config: " + routing["status"] + " " + routing["path"]
             + " enabled=" + ",".join(routing["enabled"])
@@ -593,7 +599,8 @@ def cmd_install(args):
         lines.extend("  " + line for line in user_config.lines(user_config_rows))
 
     exit_code = EXIT_BLOCKED if any_blocked else EXIT_FAIL if bootstrap_failed else EXIT_OK
-    if not any_blocked and routing["status"] == "created":
+    # Only a first install picks by sign-in; an older one keeps every runtime it already used.
+    if first_install and not any_blocked and routing["status"] == "created":
         try:
             lines.extend(harness_connect.first(
                 runtimes, {*installed_runtimes("global"), *runtimes}, color=_color(args))["lines"])
@@ -1569,7 +1576,7 @@ def cmd_runtime(args):
             shared_launchers = bootstrap.install_launchers(dry_run=True)
             history_key = _ensure_herdr_history_key(shared_launchers)
             lines.append(f"herdr history key: {history_key['status']}")
-            routing = routing_config.ensure(targets)
+            routing = _ensure_routing(targets)
             lines.append(
                 "routing-config: " + routing["status"] + " " + routing["path"]
                 + " enabled=" + ",".join(routing["enabled"])

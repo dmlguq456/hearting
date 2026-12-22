@@ -103,8 +103,8 @@ Ordinary keys stay with the native CLI. A section opens in a popup in the
 middle of the window (the native area and the panel together), never by
 itself: the question editor for QUESTIONS (up to 132 cells wide; the window less 4 where that is narrower), Fleet's own table at the popup's
 width for ROUTE (up to 196 cells; the other table popups up to 116, text 76) (a route unfolded with its failure reason whole, Enter for its
-page with its paths), the status document for STATUS (a campaign page Hearting generates opens on its list: a folded heading `▸`, an open one `▾`, the chosen line `▶`; BACKLOG's board groups the same way), this session's story for NOW, and the requests and
-messages whole for MESSAGES. A route's page starts at the upper edge of the popup area while it reads.
+page with its paths), the status document for STATUS (a campaign page Hearting generates opens on its list: a folded heading `▸`, an open one `▾`, the chosen line `▶`; BACKLOG's board groups the same way), this session's story for NOW, and the list of requests and
+messages for MESSAGES. A route's page starts at the upper edge of the popup area while it reads.
 On a route's page, **e** (or a press on those words) opens its **work basis**: which saved memory each worker was
 handed in the input kept for it, what that memory says now, and how it changed. A worker with no kept input reads
 unknown. An earlier mention confirms only what appeared in that earlier input. The panel shows a correction
@@ -127,6 +127,7 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | **e** | On a route's page: its work basis; again (or **Enter**, **Esc**) back to the page |
 | **↑/↓**, **Enter** | In NOW: choose a line of the story (oldest first, the latest NOW at the bottom; a prompt's own NOW values fold under it and open with it). **Enter** reads that part of the conversation in the popup and again goes back to the list; on a route line it opens that route's page, on a question or message line that section's popup. Nothing is sent to the agent's window. A very long story shows `… N earlier lines` on top where the oldest were left out |
 | **k/a/d/o**, **t**, **/** | On the BACKLOG board: group by kind, area, date or topic (a backlog with a topic opens on topic), show one state, find a title (**Tab** first an area's name, again a topic's) |
+| **↑/↓**, **Enter** | In MESSAGES: choose a request or a message; **Enter** (or a press) opens it in place and closes it again. **PgDn** reads a long one to its end |
 | **p** | Fold the panel into the strip, or open a folded one (the popup closes) |
 | **f** | Open Fleet in the same window; **Ctrl+]** closes it and returns |
 | **r**, **w** | The MESSAGES popup; this repository's open work |
@@ -235,14 +236,16 @@ follows the other session to a successor only when Hearting's lineage confirms
 the handover.
 
 In the panel, every open request has rows in the route box's `request` zone, under its own rule:
-`→ [b2] codex gpt-5.5 high   2m`, its title, then `partial answer`; a request row opens the MESSAGES popup. The
-popup shows it whole, requests first: the
-parties and number, `REV`, `DELIVERY` (`sent`, `delivered`, `seen`; `awaiting delivery` and why while the other window has not taken it in, as `peer-steward show` says), `WORK`
+`→ [b2] codex gpt-5.5 high   2m`, its title, then `partial answer`; a request row opens the MESSAGES popup on that request. The
+popup is a list in groups, each with its count: **To answer**, **Waiting**, **Done**, **Messages** (a group with nothing is not shown). A request
+takes two rows, its title with its state and age, then its latest answer or the first words of its body; `to answer` and `partly answered` are
+yellow, and only those still need you. **Enter** or a press opens one in place: the
+parties and number, `REV`, the delivery (`sent`, `delivered`, `seen`; `awaiting delivery` and why while the other window has not taken it in, as `peer-steward show` says), `WORK`
 (`open`, `partial answer`, `final answer`, `rejected`, `cancelled`, with what is
-left), `LAST`, `REPORTS`, and the body; its arrow is the route box's request color. A closed request stays 15 minutes after it closed, sent or received, its result first and then the way it went (`✓ ←` answered, `✕ →` rejected or cancelled; the result green or red, the arrow the request color; at 36 cells its time gives way); a sent one
+left), every report, and the body. A closed request stays 15 minutes after it closed, sent or received; on the panel its result stands first and then the way it went (`✓ ←` answered, `✕ →` rejected or cancelled; the result green or red, the arrow the request color; at 36 cells its time gives way); a sent one
 stays longer until its last answer has been seen.
 
-A message you sent that has not gone into the other window reads the same in `MESSAGES` (`→ [b2] · awaiting delivery · text stands in its input …`): the first words always show, the reason as far as the row reaches, and the `MESSAGES` popup shows it whole.
+A message you sent that has not gone into the other window reads the same in `MESSAGES` (`→ [b2] · awaiting delivery · text stands in its input …`): the first words always show, the reason as far as the row reaches, and the `MESSAGES` popup shows it whole when you open the message.
 
 <p align="center">
   <img src="fleet/requests.png" alt="Two panels: in its route box, under the request rule, the session that asked shows an arrow to [b2] with its harness, model, and effort, Test run, partial answer, and a finished review, its check mark followed by the arrow it went; in its route box, under the request rule, the session that was asked shows an arrow from [4f] with its harness, model, and effort, Test run, partial answer." width="80%">
