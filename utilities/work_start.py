@@ -3165,8 +3165,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     owner_choice = route_authority.decide_continuation(route, action="owner", jobs=jobs,
         status=status, metadata=metadata, facts={"answered": bool(dispatch_replacement._retained_corrections(jobs, aid)),
             "observed": route_authority.observed_stop(status, metadata, jobs)})
-    if owner_choice.state == "answer" and not replacement.get("parked_gate"):
-        owner_stop = route_authority.answerable_owner_end(status, metadata)
+    owner_stop = route_authority.answerable_owner_end(status, metadata)
+    if (owner_choice.state == "answer" and owner_stop in {"FAIL", "BLOCKED"}
+            and not replacement.get("parked_gate")):
         # It stopped for an answer no declared gate carries. The answer, sent to it, is the way on
         # (an answered stop is a pause, so a spent replacement budget does not end it).
         report = _owner_report(route, metadata)

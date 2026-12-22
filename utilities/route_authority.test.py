@@ -2616,6 +2616,16 @@ class U7RuntimeEndRuleTest(unittest.TestCase):
             facts={"process": SimpleNamespace(state="live", reason="pid"), "reachable": True})
         self.assertEqual((choice.allowed, choice.state, choice.next_action), (True, "running", "handback"))
 
+    def test_runtime_dead_owner_without_a_verdict_is_not_an_answer_wait(self):
+        # The runtime ended under this owner; it issued no FAIL/BLOCKED of its
+        # own, so `start` must not be told "owner-failed, a person decides".
+        # The replacement path (or its settlement wait) carries the answer.
+        choice = RA.decide_continuation(action="owner", status="done", metadata=self.OWNER, facts={})
+        self.assertEqual((choice.state, choice.reason), ("settle", "owner-settlement-pending"))
+        answered = RA.decide_continuation(action="owner", status="done", metadata=self.OWNER,
+            facts={"answered": True})
+        self.assertEqual((answered.allowed, answered.state), (True, "continue"))
+
     def test_readable_result_or_unlaunched_or_cancelled_not_resumed(self):
         for change in ({"note": "dead-worker-blocked", "failure_class": "blocked"},
                        {"note": "dead-worker-fail", "failure_class": "fail"},

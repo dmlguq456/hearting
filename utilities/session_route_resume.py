@@ -9,7 +9,9 @@ launched whose work is still running: `capability-route.py start --route <file>`
 A route that was only composed, or whose owner already ended, stays for a person's
 own `start`. Every existing gate (verify, route-chain record, start receipt,
 human-gate) runs unchanged; nothing here decides ownership. Failures are recorded
-for diagnosis and never reach the resumed session or the existing notice flow.
+for diagnosis; a start the route itself refused (its result state is
+`needs-attention`, exit code still 0) also reaches the resumed session once through
+the existing notice flow, so a blocked takeover is never recorded as started.
 """
 from __future__ import annotations
 
@@ -194,6 +196,21 @@ def _record(harness, sid, results):
     os.replace(tmp, path)
 
 
+def _start_result(stdout):
+    """The start result's JSON object (the first stdout line that is one), or None."""
+    for line in (stdout or "").splitlines():
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            value = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("state"), str):
+            return value
+    return None
+
+
 def _start_one(route_file):
     command = [sys.executable, str(_utilities() / "capability-route.py"), "start", "--route", route_file]
     entry = {"route_file": route_file}
@@ -201,14 +218,49 @@ def _start_one(route_file):
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=START_TIMEOUT)
         entry["returncode"] = done.returncode
-        entry["state"] = "started" if done.returncode == 0 else "refused"
+        result = _start_result(done.stdout)
         if done.returncode != 0:
+            entry["state"] = "refused"
             entry["reason"] = (done.stderr or done.stdout or "").strip()[-300:]
+        elif result is not None and result.get("state") == "needs-attention":
+            # `start` reports a refusal in its result state and still exits 0;
+            # the exit code alone would record a blocked takeover as started.
+            entry["state"] = "needs-attention"
+            entry["result_state"] = result["state"]
+            entry["reason"] = str(result.get("reason") or result.get("next_step")
+                                  or "start needs attention")[:300]
+            if result.get("required_action"):
+                entry["required_action"] = result["required_action"]
+        else:
+            entry["state"] = "started"
+            if result is not None:
+                entry["result_state"] = result["state"]
     except subprocess.TimeoutExpired:
         entry.update(returncode=None, state="timeout", reason=f"start exceeded {START_TIMEOUT}s")
     except OSError as exc:
         entry.update(returncode=None, state="error", reason=str(exc)[:300])
     return entry
+
+
+def _notify_blocked(harness, sid, entry):
+    """Tell the reopened session once that this route's takeover was blocked.
+
+    The existing notice path dedupes by key, so repeating the takeover keeps the
+    one notice; a failure to notify never fails the walk.
+    """
+    try:
+        import session_notice
+        route_id = entry.get("route_id") or "route-free"
+        reason = entry.get("reason") or entry.get("state")
+        session_notice.notify(
+            harness, sid, key=f"route-resume-blocked:{route_id}",
+            subject="route resume blocked",
+            text=(f"Resuming route {route_id} when this session reopened was blocked "
+                  f"({reason}). Run its resume_command once the cause clears."),
+            required_action=entry.get("required_action") or "read-notice",
+            route_id=route_id)
+    except Exception:
+        pass
 
 
 def run(harness, sid):
@@ -223,6 +275,8 @@ def run(harness, sid):
             entry["route_id"] = json.loads(Path(route_file).read_text()).get("route_id")
         except (OSError, ValueError, AttributeError):
             entry["route_id"] = None
+        if entry["state"] == "needs-attention":
+            _notify_blocked(harness, sid, entry)
         results.append(entry)
     try:
         _record(harness, sid, results)

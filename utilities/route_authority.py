@@ -879,8 +879,12 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 return ContinuationDecision(True, "retained", next_action="correct")
             if facts.get("answered"):
                 return ContinuationDecision(True, "continue", next_action="start")
-            return ContinuationDecision(False, "answer", "owner-" +
-                ("blocked" if stopped == "BLOCKED" else "failed"), "correct")
+            if stopped:
+                return ContinuationDecision(False, "answer", "owner-" +
+                    ("blocked" if stopped == "BLOCKED" else "failed"), "correct")
+            # A runtime end with no FAIL/BLOCKED verdict of its own is not a
+            # person-answer stop: fall through so the caller shows the
+            # replacement refusal's real reason (or the settlement wait).
         if action == "owner-input":
             return ContinuationDecision(False, "wait" if status in {"open", "running"} else "settle",
                 "owner-input-unsupported", "same-command" if status in {"open", "running"} else "settle",
