@@ -874,7 +874,7 @@ def _supervised_owner(args: argparse.Namespace) -> bool:
 
 def initialize_supervised_owner_input(args: argparse.Namespace, jobs: Path) -> None:
     WRAPPER_COMMON.initialize_owner_input_when(
-        args, jobs, supervised=_supervised_owner(args), input_kind="opencode-active-turn")
+        args, jobs, supervised=_supervised_owner(args), input_kind="opencode-next-turn")
 
 
 def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -> str:

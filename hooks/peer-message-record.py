@@ -677,10 +677,9 @@ def _is_helper_process():
 def hand_over_owner_corrections(exit_guard=False):
     """The one thing a worker receives here: a registered owner's queued `correct` texts, in its running turn.
 
-    Claude runs this at every tool end of the owner's process, and the OpenCode plugin calls it the same way.
-    The supervisor's input file is read first, so a call with nothing queued for this session loads nothing
-    else; `dispatch_owner_input.hand_over_in_turn` decides and keeps the receipt. A subagent's call names the
-    owner's session too, with its own `agent_id`.
+    Claude runs this at every tool end of the owner's process. The supervisor's input file is read first, so a
+    call with nothing queued for this session loads nothing else; `dispatch_owner_input.hand_over_in_turn`
+    decides and keeps the receipt. A subagent's call names the owner's session too, with its own `agent_id`.
     """
     lease = os.environ.get("AGENT_DISPATCH_SUPERVISOR_LEASE_FILE")
     if not lease or os.environ.get("AGENT_DISPATCH_WORKER_TYPE") != "owner":

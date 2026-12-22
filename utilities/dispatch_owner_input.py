@@ -267,7 +267,8 @@ def _owner_waits_on_review(metadata):
 def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=None, jobs=None):
     reachable = live if reachable is None else reachable
     phase = owner_phase or _owner_phase(value["attempt_id"], jobs)
-    # An owner started by an earlier release names a `-next-turn` transport: its hooks hand nothing over.
+    # A `-next-turn` transport hands nothing to a running turn: OpenCode, an owner started by an earlier
+    # release, and a turn that only closes the work.
     in_turn = value["transport"].endswith("-active-turn")
     timing = ({"running-turn": "active-turn", "unknown": "phase-unavailable"}.get(phase, "next-owner-turn")
               if in_turn and live else "next-owner-turn")
@@ -838,27 +839,27 @@ def _claim(path, value, mode, thread_id):
 
 
 def hand_over_in_turn(session_id, write, *, deadline):
-    """The queued corrections of the owner whose tool call just ended, given to that running turn once.
+    """The queued corrections of the Claude owner whose tool call just ended, given to that running turn once.
 
-    Called inside the owner's own process tree by its tool-end hook (Claude ``PostToolUse``, the OpenCode
-    plugin). Only the native session its supervisor bound takes them: a stage worker, a helper or an OpenCode
-    child is another session, and the hook drops a Claude subagent's call. ``write(text)`` adds the text to the call's result and returns once it is
-    flushed. Claim, write and receipt share the input lock, so a hook stopped in between leaves ``sending``,
-    which the supervisor closes as ``delivery-unknown`` and nothing sends again. Past ``deadline``
-    (``time.monotonic()``) nothing is claimed: it waits for the next call or turn.
+    Called inside the owner's own process tree by its ``PostToolUse`` hook. Only the native session its
+    supervisor bound takes them: a stage worker or a helper is another session, and the hook drops a
+    subagent's call. ``write(text)`` prints the hook context, which Claude keeps beside the tool result and in
+    the session's history, and returns once it is flushed. Claim, write and receipt share the input lock, so a
+    hook stopped in between leaves ``sending``, which the supervisor closes as ``delivery-unknown`` and nothing
+    sends again. Past ``deadline`` (``time.monotonic()``) nothing is claimed: it waits for the next call or turn.
     """
     jobs, attempt = os.environ["AGENT_DISPATCH_JOBS"], os.environ["AGENT_DISPATCH_ATTEMPT_ID"]
     row, target = _target(jobs, attempt)
     if not supervisor_lease_is_held(jobs, row.metadata):
         return False
     with _locked(jobs, attempt) as (path, value):
-        if not _bound(value, target) or value["thread_id"] != session_id or not value["accepting"]:
+        if (not _bound(value, target) or value["thread_id"] != session_id or not value["accepting"]
+                or not value["transport"].endswith("-active-turn")):
             return False
         text = OwnerInput.text([item for item in value["requests"] if item["state"] == "queued"])
-        if row.metadata.get("harness") == "claude":
-            from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS, overflow_pointer
-            if len(text) > CLAUDE_CONTEXT_CHARS:   # Claude cuts a longer hook context itself
-                text = overflow_pointer(text, path.parent.parent, CLAUDE_CONTEXT_CHARS)
+        from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS, overflow_pointer
+        if len(text) > CLAUDE_CONTEXT_CHARS:   # Claude cuts a longer hook context itself
+            text = overflow_pointer(text, path.parent.parent, CLAUDE_CONTEXT_CHARS)
         if not text or time.monotonic() >= deadline:
             return False
         items = _claim(path, value, "active-turn", session_id)
@@ -907,6 +908,13 @@ class OwnerInput:
     def reopen(self):
         with self.state() as (path, value):
             value["accepting"] = True
+            _write(path, value)
+
+    def closing_turn(self):
+        """The turn that starts now only closes the work and can act on no correction: none is handed to it,
+        and what arrives stays queued until ``close`` tells the sender it was not delivered."""
+        with self.state() as (path, value):
+            value["transport"] = value["transport"].replace("-active-turn", "-next-turn")
             _write(path, value)
 
     def bind_initial_thread(self, thread):

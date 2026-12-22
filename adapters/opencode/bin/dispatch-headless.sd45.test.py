@@ -367,7 +367,7 @@ class OpenCodeSupervisedOwner(unittest.TestCase):
                               WH.shell_command(args, Path("/tmp/p.txt"), Path("/tmp/l.log")))
                 with mock.patch("dispatch_owner_input.initialize_owner_input") as init:
                     WH.initialize_supervised_owner_input(args, Path("/tmp/jobs.log"))
-                    init.assert_called_once_with(Path("/tmp/jobs.log"), "att-quick", "opencode-active-turn")
+                    init.assert_called_once_with(Path("/tmp/jobs.log"), "att-quick", "opencode-next-turn")
         # nothing else changes: a standard+ owner with no route, a partial tuple or another node is one-shot as before
         for overrides in (dict(intensity="standard"), dict(intensity="strong"),
                           dict(intensity="standard", **{**route, "route_node": "execute"}),
@@ -398,7 +398,7 @@ class OpenCodeSupervisedOwner(unittest.TestCase):
     def test_registration_opens_input_only_for_a_supervised_owner(self):
         with mock.patch("dispatch_owner_input.initialize_owner_input") as init:
             WH.initialize_supervised_owner_input(self.args(), Path("/tmp/jobs.log"))
-            init.assert_called_once_with(Path("/tmp/jobs.log"), "att-quick", "opencode-active-turn")
+            init.assert_called_once_with(Path("/tmp/jobs.log"), "att-quick", "opencode-next-turn")
         with mock.patch("dispatch_owner_input.initialize_owner_input") as init:
             WH.initialize_supervised_owner_input(self.args(dispatch_depth=2), Path("/tmp/jobs.log"))
             init.assert_not_called()

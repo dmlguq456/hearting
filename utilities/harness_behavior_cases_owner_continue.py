@@ -24,9 +24,18 @@ dispatch wrapper and supervisor; the model is the loopback fixture.
 
 ``owner-correct-in-turn``
     ``capability-route.py correct`` sent while the owner's first turn is inside one long tool call. On Claude and
-    OpenCode that call is a native subagent whose own command is running: the subagent's next request must not
-    carry the text, the owner's next request must, and the turn that got it is the only one. On Codex (no tool
-    socket here) the model's answer is held instead and the text is steered into the running turn as before.
+    OpenCode that call is a native subagent whose own command is running, and the subagent must never carry the
+    text. On Claude the owner's next request carries it and the turn stays the only one; on OpenCode it stays
+    queued and opens the next turn. On Codex (no tool socket here) the model's answer is held instead and the
+    text is steered into the running turn. Everywhere the receipt must match what the model got: `accepted`
+    only once a request carried the text, and exactly once in the last request.
+
+``owner-correct-in-turn-big-result`` (Claude, OpenCode)
+    The same, with a subagent result over the size at which the harness cuts a tool result.
+
+``owner-correct-in-turn-code-mode`` (OpenCode)
+    The same, with the correction waiting while a tool runs inside `execute`, whose inner results the model
+    never sees.
 """
 from __future__ import annotations
 
@@ -468,11 +477,15 @@ class OwnerContinueAnswerHeadlessScenario(HeadlessParent, OwnerContinueAnswerSce
 
 class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
     name = "owner-correct-in-turn"
-    summary = ("A correction sent while the owner's turn is inside one tool call reaches that same turn once, when "
-               "the call ends; a native subagent's own call does not take it and no further turn is opened for it.")
+    summary = ("A correction sent while the owner's turn is inside one tool call reaches the model exactly once: in "
+               "that same turn when the call ends (Claude, Codex) or with the next turn (OpenCode). Its receipt says "
+               "no more than that, and a native subagent's own call does not take it.")
     TEXT = "HB-OC-CORRECT stop waiting for the machine and write it down as not measured."
     MARK = "HB-OC-CORRECT"
     SUB = "SCENARIO-OC-SUB run the one command you are given and answer done"
+    harnesses = ("claude", "codex", "opencode")
+    sub_answer = "done"
+    code_mode = False      # the call in which the correction waits is `execute` around another tool
 
     def gate(self, run, name):
         """A command that says it runs and ends when the driver lets it."""
@@ -509,17 +522,23 @@ class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
                         raise ValueError("fixture report escaped its artifact root")
                     report.parent.mkdir(parents=True, exist_ok=True)
                     report.write_text("corrected\n", encoding="utf-8")
+                elif cell.code_mode and step == 1:
+                    return Reply(shell="echo the session is bound")
+                elif cell.code_mode and step == 2:
+                    return Reply(tool=("execute", {"code": "await tools.opencode.list_mcp_resources({}); "
+                                                           "return 'inner call ended'"}), gate=cell.held)
                 elif step == 1:
                     from harness_behavior_cases_subagent_redirect import SEAM_AGENT, spawn_call
                     # A built-in agent Hearting's subagent hook leaves native (`native_subagent_redirect.NAMES`).
                     agent = "claude" if run.harness == "claude" else SEAM_AGENT[run.harness]
                     return Reply(shell=spawn_call(agent, cell.SUB))
-                elif step == 2:
+                elif step == (3 if cell.code_mode else 2):
                     return Reply(shell=cell.gate(run, "second") + f"; mkdir -p {shlex.quote(str(Path(target).parent))} && "
                                  f"echo corrected > {shlex.quote(target)}")
                 return Reply(f"artifact: {target}\nverdict: PASS\nblocker: none")
             if cell.SUB in text and run.harness != "codex":
-                return Reply(shell=cell.gate(run, "first")) if note("subagent", record) == 1 else Reply("done")
+                return Reply(shell=cell.gate(run, "first")) if note("subagent", record) == 1 else \
+                    Reply(cell.sub_answer)
             return Reply("Nothing new.")
         return answer
 
@@ -549,10 +568,15 @@ class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
 
     def drive(self, run):
         ev, root = run.evidence, run.home.root
+        if run.harness not in self.harnesses:
+            run.note("this harness has no such call here")
+            return "not-applicable"
+        in_turn = run.harness != "opencode"     # OpenCode takes it with the next turn (core/ADAPTATION.md §7.1)
+        held = run.harness == "codex" or self.code_mode
         try:
             self.ask(run, START)
-            reached = (lambda: any(who == "owner" for who, *_ in self.seen)) if run.harness == "codex" else \
-                (root / "first.running").exists
+            asked = lambda: sum(row[0] == "owner" for row in self.seen)   # noqa: E731
+            reached = (lambda: asked() >= (2 if self.code_mode else 1)) if held else (root / "first.running").exists
             ended = lambda: any(r["status"] in TERMINAL_STATES for r in self.owner_rows())   # noqa: E731
             if self.owner_rows():
                 wait_for(lambda: reached() or ended(), 90, 0.5)
@@ -564,33 +588,33 @@ class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
             ev["sent"] = self.correct(run, attempt, "--message-file", str(root / "correct.md"))
             state = lambda: (ev.setdefault("reads", []).append(self.correct(run, attempt))   # noqa: E731
                              or ((ev["reads"][-1].get("requests") or [{}])[0].get("state")))
+            ev["state_before"] = None if run.harness == "codex" else state()
             if run.harness == "codex":
                 ev["state_in_turn"] = wait_for(lambda: state() == "accepted" and "accepted", 30, 1)
                 self.held.set()
             else:
-                ev["state_inside_the_call"] = state()
+                self.held.set()
                 (root / "first.go").touch()
                 second = wait_for(lambda: (root / "second.running").exists(), 120, 0.5)
                 ev["state_in_turn"] = state() if second else "second-call-never-ran"
                 (root / "second.go").touch()
             done = self.wait_owner(1)
-            ev["state_at_the_end"] = state()
-            ev["seen"] = self.seen
+            ev["state_at_the_end"], ev["seen"] = state(), self.seen
             logs = [p for p in self.jobs.parent.rglob("*.jsonl") if attempt in p.name or SLUG in p.name]
-            ev["turns"] = sum(line.count('"dispatch.supervisor.turn-started"') + line.count('"turn.started"')
-                              for p in logs for line in p.read_text(encoding="utf-8", errors="replace").splitlines())
+            ev["turns"] = sum(len(re.findall(r'"dispatch\.supervisor\.turn[.-]started"', p.read_text(
+                encoding="utf-8", errors="replace"))) for p in logs)
             ev["rows"] = [self.row_view(r) for r in self.owner_rows()]
             owner = [row for row in self.seen if row[0] == "owner"]
             first = next((row for row in owner if row[2]), None)
-            ok = (bool(done) and len(ev["rows"]) == 1 and ev["state_in_turn"] == "accepted"
+            ok = (bool(done) and len(ev["rows"]) == 1 and ev["state_in_turn"] == ("accepted" if in_turn else "queued")
                   and ev["state_at_the_end"] == "turn-completed" and owner[-1][3] == 1
-                  and sum(row[2] for row in owner) == 1
+                  and sum(row[2] for row in owner) == 1 and ev["turns"] == (1 if in_turn else 2)
+                  and first is not None and first[1] == ("tool" if run.harness == "claude" else "user")
+                  and ev["state_before"] in (None, "queued")
+                  and sum(row[0] == "subagent" for row in self.seen) == (0 if held else 2)
                   and not any(row[3] for row in self.seen if row[0] == "subagent"))
-            if run.harness != "codex":
-                ok = (ok and ev["state_inside_the_call"] == "queued" and first is not None and first[1] == "tool"
-                      and len(owner) == 3 and sum(row[0] == "subagent" for row in self.seen) == 2)
             run.note(f"in_turn={ev['state_in_turn']} end={ev['state_at_the_end']} turns={ev['turns']} "
-                     f"seen={[row[:3] for row in self.seen]}")
+                     f"seen={[tuple(row) for row in self.seen]}")
             return "pass" if ok else "fail"
         finally:
             self.held.set()
@@ -600,6 +624,20 @@ class OwnerCorrectInTurnScenario(HeadlessParent, OwnerContinueScenario):
             ev["parent_outputs"] = [text[-6000:] for text in self.parent_outputs]
 
 
+class OwnerCorrectBigResultScenario(OwnerCorrectInTurnScenario):
+    name = "owner-correct-in-turn-big-result"
+    summary = "The same, with a subagent result over the size at which the harness cuts a tool result."
+    harnesses = ("claude", "opencode")
+    sub_answer = "\n".join(f"report line {i:05d} " + "x" * 90 for i in range(700))
+
+
+class OwnerCorrectCodeModeScenario(OwnerCorrectInTurnScenario):
+    name = "owner-correct-in-turn-code-mode"
+    summary = "The same, with the correction waiting while a tool runs inside OpenCode's `execute`."
+    harnesses = ("opencode",)
+    code_mode = True
+
+
 SCENARIOS = [OwnerContinueScenario, OwnerContinueMissingScenario, OwnerContinueAnswerScenario,
              OwnerContinueHeadlessScenario, OwnerContinueMissingHeadlessScenario, OwnerContinueAnswerHeadlessScenario,
-             OwnerCorrectInTurnScenario]
+             OwnerCorrectInTurnScenario, OwnerCorrectBigResultScenario, OwnerCorrectCodeModeScenario]

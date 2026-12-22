@@ -1456,8 +1456,11 @@ def main(argv: list[str] | None = None) -> int:
             input_thread = read_binding(args) or "pending-native-session"
         else:
             input_thread = session_id
+        # Claude's own tool-end hook hands a correction to the running turn. OpenCode takes it with the next
+        # turn: a text its plugin adds to a tool result or one model request can be lost (core/ADAPTATION.md §7.1).
         control = OwnerInput(args.jobs, args.parent_attempt_id, input_thread,
-                             args.runtime_harness + "-active-turn", emit)
+                             "claude-active-turn" if args.runtime_harness == "claude" else
+                             args.runtime_harness + "-next-turn", emit)
         if turn_transport == "stream-json":
             stream_session = ClaudeStreamSession(args, session_id, resume=bool(saved_session))
         recovered = read_supervisor_phase_state(
@@ -1541,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
                 turn_kwargs["owner_input"] = control
             if pending_handoff_intent is None:
                 next_prompt = control.prepare(next_prompt)
+            else:
+                control.closing_turn()
             result, process_rc = run_turn(
                 args,
                 session_id,
