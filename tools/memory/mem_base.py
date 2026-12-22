@@ -220,24 +220,24 @@ def _folder_label_above(cwd):
     return ""
 
 
-def _decode_enc_cwd(enc):
-    """Resolve an encoded cwd to an existing absolute path, or return None."""
+def _enc_cwd_folders(enc):
+    """Yield every existing folder an encoded cwd fits; ``/``, ``.`` and ``_`` all became ``-``."""
     if not enc or not enc.startswith("-"):
-        return None
+        return
     def walk(cur, rem, depth):
         if depth > 64:               # Bound malformed input and symlink loops.
-            return None
-        if rem == "":
-            return cur if cur.is_dir() else None
-        if not rem.startswith("-"):   # Remaining components start with a separator.
-            return None
+            return
+        if rem and not rem.startswith("-"):   # Remaining components start with a separator.
+            return
         body = rem[1:]
         if body == "":
-            return cur if cur.is_dir() else None
+            if cur.is_dir():
+                yield cur
+            return
         try:
             children = sorted(p.name for p in cur.iterdir())
         except Exception:
-            return None
+            return
         for name in children:
             # Encode one component without a leading separator, by both rules:
             # Claude Code's projects-dir names and the legacy `enc_cwd` keys.
@@ -245,13 +245,15 @@ def _decode_enc_cwd(enc):
                 if body == e:
                     cand = cur / name
                     if cand.is_dir():
-                        return cand
+                        yield cand
                 elif body.startswith(e + "-"):
-                    r = walk(cur / name, body[len(e):], depth + 1)  # Remaining text begins with '-'.
-                    if r is not None:
-                        return r
-        return None
-    return walk(Path("/"), enc, 0)
+                    yield from walk(cur / name, body[len(e):], depth + 1)  # Remaining text begins with '-'.
+    yield from walk(Path("/"), enc, 0)
+
+
+def _decode_enc_cwd(enc):
+    """Resolve an encoded cwd to the first existing absolute path it fits, or return None."""
+    return next(_enc_cwd_folders(enc), None)
 
 
 def _event_cwd(raw):
@@ -1449,9 +1451,16 @@ def _emit_reattribute_result(result, json_output):
                      "undone", "already-undone")
 
 
+_FOLDER_MOVE_WARNING = (
+    "every device that shares this memory must already run a release that has this command; "
+    "on an older one (up to v4.125.2), receiving a move can stop its memory exchange for every project")
+
+
 def _emit_folder_move(result, json_output):
     """Print one `reattribute --folder` outcome; True unless it was refused or put off."""
     state, moves = result["state"], result["migrations"]
+    if moves:
+        result["warning"] = _FOLDER_MOVE_WARNING
     if json_output:
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
     elif state == "refused":
@@ -1466,11 +1475,16 @@ def _emit_folder_move(result, json_output):
         for item in moves:
             note = f" ({item['reason']})" if item.get("reason") else ""
             print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}")
+        for item in result.get("overlaps", ()):
+            print(f"  overlap, not moved: {item['record_count']} records from {item['from']}")
+            print("    this name fits folders of different projects: " + ", ".join(item["folders"]))
+            print("    if the records belong here, add --from " + item["from"])
+        if moves:
+            print("  note: " + _FOLDER_MOVE_WARNING)
         if state == "no-op":
             print("  nothing to move")
         elif state == "planned":
-            print("  nothing was changed. Move them with --apply once every device that shares this memory "
-                  "reads folder labels; an older release stops seeing moved records.")
+            print("  nothing was changed; move them with --apply")
         elif state == "deferred":
             print("  run `mem sync`, then the same command again for the names not moved")
         undo = [item["migration_id"] for item in moves if item["state"] == "applied"]
@@ -1562,9 +1576,9 @@ def _repository_rekey_metadata(payload):
         return None
     if phase == "undo":
         targets = metadata.get("apply_op_ids")
-        if (not isinstance(targets, list) or len(targets) != 1
-                or not isinstance(targets[0], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", targets[0])):
+        if (not isinstance(targets, list) or not targets
+                or any(not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{64}", target)
+                       for target in targets)):
             return None
     return metadata
 
@@ -1657,6 +1671,12 @@ def _repository_prior_state(con, record_id, head_id, cache=None):
     return dict(states[record_id]) if states and record_id in states else None
 
 
+def _repository_settled_state(con, record_id, heads, cache=None):
+    """The one state every head of a record holds, or None when they differ."""
+    states = [_repository_prior_state(con, record_id, head, cache) for head in heads or ()]
+    return states[0] if states and all(state == states[0] for state in states) else None
+
+
 def _repository_state_is_rekey(prior, post, *, old, current):
     if not isinstance(prior, dict) or not isinstance(post, dict):
         return False
@@ -1675,8 +1695,7 @@ def _validate_repository_apply_group(con, migration_id):
         return None
     first = objects[0]["metadata"]
     common = {key: first[key] for key in
-              ("migration_id", "old", "current", "evidence", "batch_count", "phase",
-               "backup_sha256")}
+              ("migration_id", "old", "current", "evidence", "batch_count", "phase")}
     batches = {}
     all_records = []
     all_ids = set()
@@ -1687,7 +1706,7 @@ def _validate_repository_apply_group(con, migration_id):
         if any(metadata[key] != value for key, value in common.items()):
             return None
         index = metadata["batch_index"]
-        if index in batches or obj["result"] not in ("local", "folded"):
+        if obj["result"] not in ("local", "folded"):
             return None
         if (payload.get("kind") != "rekey" or payload.get("schema_minor") != 1
                 or protocol_v2.serving_project(payload) != common["current"]):
@@ -1697,6 +1716,13 @@ def _validate_repository_apply_group(con, migration_id):
         elif payload.get("project_key") != logical_project:
             return None
         mutations = payload.get("mutations", ())
+        twin = batches.get(index)
+        if twin is not None:
+            # Two devices made this same move before they exchanged: one move.
+            if any(payload[key] != twin["payload"][key] for key in ("frontiers", "mutations")):
+                return None
+            twin["op_ids"].append(obj["op_id"])
+            continue
         mutation_ids = [item.get("record_id") for item in mutations]
         if (not mutation_ids or mutation_ids != sorted(mutation_ids)
                 or len(mutation_ids) != len(set(mutation_ids))
@@ -1708,9 +1734,7 @@ def _validate_repository_apply_group(con, migration_id):
         for mutation in mutations:
             rid = mutation["record_id"]
             heads = _repository_frontier_heads(payload, rid)
-            if not heads or len(heads) != 1:
-                return None
-            prior = _repository_prior_state(con, rid, heads[0], prior_cache)
+            prior = _repository_settled_state(con, rid, heads, prior_cache)
             post = mutation.get("post_state")
             if not _repository_state_is_rekey(
                     prior, post, old=common["old"], current=common["current"]):
@@ -1720,7 +1744,7 @@ def _validate_repository_apply_group(con, migration_id):
             post_states[rid] = dict(post)
             all_records.append((rid, heads))
         all_ids.update(mutation_ids)
-        batches[index] = {**obj, "record_ids": mutation_ids,
+        batches[index] = {**obj, "op_ids": [obj["op_id"]], "record_ids": mutation_ids,
                           "frontiers": frontiers,
                           "prior_states": prior_states,
                           "post_states": post_states}
@@ -1731,11 +1755,11 @@ def _validate_repository_apply_group(con, migration_id):
     ) != migration_id:
         return None
     ordered = [batches[index] for index in range(common["batch_count"])]
-    return {**common, "batches": ordered,
+    return {**common, "backup_sha256": first["backup_sha256"], "batches": ordered,
             "project_key": logical_project,
             "record_ids": sorted(all_ids),
             "record_ids_digest": _repository_rekey_ids_digest(all_ids),
-            "operation_ids": [item["op_id"] for item in ordered]}
+            "operation_ids": [op_id for item in ordered for op_id in item["op_ids"]]}
 
 
 def _validate_repository_undo_group(con, apply_group):
@@ -1758,7 +1782,7 @@ def _validate_repository_undo_group(con, apply_group):
         elif metadata["backup_sha256"] != backup_sha256:
             return None
         target = apply_group["batches"][index]
-        if (metadata["apply_op_ids"] != [target["op_id"]]
+        if (metadata["apply_op_ids"] != target["op_ids"]
                 or payload.get("kind") != "rekey" or payload.get("schema_minor") != 1
                 or protocol_v2.serving_project(payload) != apply_group["old"]
                 or payload.get("project_key") != apply_group["project_key"]):
@@ -1769,7 +1793,7 @@ def _validate_repository_undo_group(con, apply_group):
             return None
         for mutation in mutations:
             rid = mutation["record_id"]
-            if (_repository_frontier_heads(payload, rid) != [target["op_id"]]
+            if (_repository_frontier_heads(payload, rid) != target["op_ids"]
                     or mutation.get("post_state") != target["prior_states"][rid]):
                 return None
         batches[index] = {**obj, "record_ids": mutation_ids}

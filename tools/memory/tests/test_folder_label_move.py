@@ -21,7 +21,9 @@ def path_name(folder):
     return re.sub(r"[/._]", "-", str(folder))
 
 
-class FolderLabelMoveTest(unittest.TestCase):
+class LabelledFolders:
+    """Two stores and one synchronized folder at a different path on each device."""
+
     tearDown = fixtures.MemTwoServerSyncTest.tearDown
     _environment = fixtures.MemTwoServerSyncTest._environment
     _activate_fresh = fixtures.MemTwoServerSyncTest._activate_fresh
@@ -29,7 +31,6 @@ class FolderLabelMoveTest(unittest.TestCase):
 
     def setUp(self):
         fixtures.MemTwoServerSyncTest.setUp(self)
-        # The same synchronized folder, at a different path on each device.
         self.folders = {"a": self.root / "disk one" / "work_docs", "b": self.root / "cloud" / "Docs"}
         for folder in self.folders.values():
             (folder / "2026.12" / "talk").mkdir(parents=True)
@@ -79,6 +80,8 @@ class FolderLabelMoveTest(unittest.TestCase):
     def _move(self, name="a", *args, **options):
         return json.loads(self._ok(name, "reattribute", "--folder", "--apply", "--json", *args, **options).stdout)
 
+
+class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
     # --- two devices -----------------------------------------------------
 
     def test_one_labelled_folder_at_two_paths_is_one_project_after_an_exchange(self):
@@ -110,9 +113,14 @@ class FolderLabelMoveTest(unittest.TestCase):
         plan = self._ok("a", "reattribute", "--folder").stdout
         self.assertIn("nothing was changed", plan)
         self.assertIn("planned: 1 records from " + path_name(sub), plan)
+        self.assertIn("can stop its memory exchange for every project", plan)
         self.assertEqual(self._records("a"), before["a"])
 
-        receipt = self._move()
+        result = self._ok("a", "reattribute", "--folder", "--apply", "--json")
+        receipt = json.loads(result.stdout)
+        self.assertIn("can stop its memory exchange for every project", receipt["warning"])
+        for item in receipt["migrations"]:       # known even if the command ends before its summary
+            self.assertRegex(result.stderr, rf"\[rekey\] 1 records {re.escape(item['from'])}→.*migration={item['migration_id']}")
         self.assertEqual((receipt["state"], receipt["to"]), ("applied", "id:" + LABEL))
         self.assertEqual({(item["from"], item["record_count"]) for item in receipt["migrations"]},
                          {(path_name(self.folders["a"]), 1), (path_name(sub), 1)})

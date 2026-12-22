@@ -105,7 +105,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `delete <id> [--force]` | User-initiated single-record deletion. Pending records require prior consumption or explicit `--force`. |
 | `graduate <id> [--to durable]` | Move a whitelisted working record to durable. |
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
-| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them). See "Folder labels". |
+| `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), or one the list shows as an overlap. See "Folder labels". |
 | `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
@@ -126,20 +126,36 @@ before. A Git repository keeps its own name (remote, or the label at its own roo
 - **Copying a labelled folder** copies its name: the copy is the same project, since a synchronized copy and a new
   project started from a copy look alike. To make the copy a separate project, delete its label or write a new name.
 
-Labelling alone hides the memories stored under the path name until they are moved (steps 2 to 5), so do not leave a long
-gap between the steps:
+**Update every device first.** An older release (up to v4.125.2, any without `mem reattribute --folder`) that receives a
+move can stop its whole memory exchange: once two or more old names were gathered under one label, `mem sync` there can
+end with `serving project has conflicting repository identities`, and nothing is sent or received for any project until
+that device is updated. It also stops seeing the moved records and keeps storing new ones under the old name. The command
+cannot see which release the other devices run, so check each one yourself before `--apply`.
 
-1. Update every device that shares the memory to a release that reads folder labels. An older release still computes the
-   path name: it stops seeing moved records, and keeps storing new ones under the old name.
+Labelling alone hides the memories stored under the path name until they are moved (steps 2 to 5), so do not leave a long
+gap between the steps. Until the last step is done, do not work in that folder on another device: a record changed there
+in the meantime becomes a conflict and is hidden until `mem conflicts` and `mem resolve` settle it.
+
+1. Check that every device that shares the memory runs a release with `mem reattribute --folder`.
 2. Label the folder on one device and wait until the synchronized copies on the others have the file.
 3. Run `mem sync` on every device, so no unsent change is left under an old name.
 4. In the folder on one device, run `mem reattribute --folder`, read the list, then run it again with `--apply`.
-5. Run `mem sync` there, then on the others. On a device whose copy had its own path name, repeat step 4: only that
-   device can tell which folder the name belonged to. Running it again later also collects anything stored late.
+5. Run `mem sync` there, then on the others. Only after that, on a device whose copy had its own path name, repeat step
+   4: only that device can tell which folder the name belonged to. Running it again later also collects anything stored
+   late.
 
-To go back, run the printed `mem reattribute --undo …`, `mem sync` on every device, and delete the label. A folder that
-gains a Git remote after it was labelled is named by the remote; keep the label file and run the same `--folder` command
-there to bring its memories along.
+**Overlaps.** A path name writes `/`, `.` and `_` all as `-`, so `work/notes` and `work_notes` have the same name. When a
+name fits folders of different projects, the list shows it as an overlap with those folders and `--apply` leaves it
+alone. Run `mem recall` in the unlabelled folder to see whose records they are; if they belong here, add `--from <name>`.
+The name moves as a whole.
+
+**To go back,** run the printed `mem reattribute --undo …`, `mem sync` on every device, and delete the label. If the
+command was cut off, the `[rekey]` line of each finished move has its number (`migration=`). Memories written while the
+label was there were not moved, so they stay under the label's name and are not visible after it is deleted; put the same
+label back to see them.
+
+A folder that gains a Git remote after it was labelled is named by the remote; keep the label file and run the same
+`--folder` command there to bring its memories along.
 
 ## Herdr recovery record
 

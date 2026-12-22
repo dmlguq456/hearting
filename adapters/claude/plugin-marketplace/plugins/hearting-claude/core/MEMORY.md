@@ -27,9 +27,12 @@
   no command creates that label. `reattribute --folder` lists the memories
   still stored under the folder's path names, `--apply` moves them through the
   same `rekey` as a repository rename, and `reattribute --undo` moves them
-  back. Move only after every device that shares the memory can read folder
-  labels: an older release keeps computing the path name, so it stops seeing
-  moved records and stores new ones under the old name. The order is in
+  back. A path name that also fits a folder of another project is listed as an
+  overlap and moves only when `--from` names it. **Moving is safe only once
+  every device that shares the memory runs a release with this command.** An
+  older one (up to v4.125.2) that receives a move can stop its memory exchange
+  for every project, not only this one; it also stops seeing the moved records
+  and stores new ones under the old name. The order is in
   `tools/memory/README.md` ("Folder labels").
 - **Repository rename:** foreground `mem sync`, the existing `reattribute`
   command, and eligible routine exchange follow a GitHub rename only when the

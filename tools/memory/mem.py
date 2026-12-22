@@ -85,8 +85,8 @@ from mem_base import (  # noqa: F401
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
-    _emit_folder_move, _emit_reattribute_result, _ENTITY_PATTERNS, _env_int, _event_cwd,
-    _exchange_clean_reason,
+    _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
+    _event_cwd, _exchange_clean_reason,
     _exchange_main_session, _exchange_mode, _exchange_num, _exchange_read_due,
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
     _extract_entities, _first_line, _folder_label, _folder_label_above, _fts_available, _git_rc,
@@ -106,7 +106,8 @@ from mem_base import (  # noqa: F401
     _repository_rekey_manifest_id,
     _repository_rekey_metadata, _repository_rekey_objects, _repository_rekey_reason,
     _repository_rekey_status, _repository_rename_evidence, _repository_rename_evidence_status,
-    _repository_state_is_rekey, _repository_undo_refusal, _resolved_blocked_map, _row_to_meta,
+    _repository_settled_state, _repository_state_is_rekey, _repository_undo_refusal,
+    _resolved_blocked_map, _row_to_meta,
     _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
@@ -6209,11 +6210,13 @@ def _repository_find_backup(digest_value):
 
 
 def _folder_move_sources(con, current, label, asked):
-    """``({old name: record count}, {asked name: why not})`` for one labelled folder.
+    """``({old name: record count}, {asked name: why not}, [overlapping names])``.
 
     Every stored path name is computed again here, so a subfolder that now
-    answers to the label is included. ``asked`` adds names whose folder is not
-    on this device; one that is another project here stays where it is.
+    answers to the label is included. A name that also fits a folder of another
+    project may hold that project's records, so it moves only when ``asked``.
+    ``asked`` also adds names whose folder is not on this device; one that is
+    only another project here stays where it is.
     """
     counts = dict(con.execute(
         "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
@@ -6221,23 +6224,27 @@ def _folder_move_sources(con, current, label, asked):
     if current.startswith("git:"):
         old = "id:" + label
         return ({old: counts[old]} if old in counts else {},
-                {name: "folder-has-a-git-address" for name in asked})
-    moves, refused = {}, {}
+                {name: "folder-has-a-git-address" for name in asked}, [])
+    moves, refused, overlaps = {}, {}, []
     for name in sorted({*counts, *asked}):
         if name.startswith(("git:", "id:")) or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
             continue
         path = name.removeprefix("root:")
-        here = _canonical_cwd_key(path)
-        if here == current or name in asked:
-            if name not in counts:
-                refused[name] = "no-records"
-            elif here != current and (here != path or _decode_enc_cwd(path) is not None):
-                refused[name] = "another-project-on-this-device"
-            else:
-                moves[name] = counts[name]
-    return moves, refused
+        folders = ([Path(path)] if path.startswith("/") and Path(path).is_dir()
+                   else list(_enc_cwd_folders(path)))
+        projects = {project_key(folder) for folder in folders}
+        if name in asked and name not in counts:
+            refused[name] = "no-records"
+        elif projects == {current} or (name in asked and (current in projects or not projects)):
+            moves[name] = counts[name]
+        elif name in asked:
+            refused[name] = "another-project-on-this-device"
+        elif current in projects:
+            overlaps.append({"from": name, "record_count": counts[name],
+                             "folders": [str(folder) for folder in folders]})
+    return moves, refused, overlaps
 
 
 def move_folder_memories(asked=(), *, apply=False, json_output=False):
@@ -6257,12 +6264,13 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         return _emit_folder_move(result, json_output)
     con = get_con()
     try:
-        moves, refused = _folder_move_sources(con, current, label, set(asked))
+        moves, refused, overlaps = _folder_move_sources(con, current, label, set(asked))
     finally:
         con.close()
     if refused:
         result.update(reason="names-not-movable", refused=refused)
         return _emit_folder_move(result, json_output)
+    result["overlaps"] = overlaps
     backup = None
     for old, count in moves.items():
         item = {"state": "planned", "from": old, "record_count": count}
@@ -6314,10 +6322,14 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
             return result if return_result else 0
         if any(row[1] == "profile" for row in rows):
             raise sync_v2.SyncInvariantError("repository rekey cannot move profiles")
-        frontiers = {}
+        frontiers, head_states = {}, {}
         for rid in ids:
-            heads = con.execute("SELECT project_key,op_id FROM sync_frontier WHERE record_id=?", (rid,)).fetchall()
-            if len(heads) != 1 or any(key != old for key, _ in heads) \
+            heads = con.execute("SELECT project_key,op_id FROM sync_frontier WHERE record_id=? ORDER BY op_id",
+                                (rid,)).fetchall()
+            # Equal heads (the same change made on two devices) are settled too.
+            if not heads or any(key != old for key, _ in heads) \
+                    or (len(heads) > 1 and _repository_settled_state(
+                        con, rid, [head for _, head in heads], head_states) is None) \
                     or con.execute("SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL", (rid,)).fetchone():
                 # Let ordinary sync reconcile or expose these variants first.
                 # A rename must never prevent the sync needed to settle them.
@@ -6327,7 +6339,7 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
                           "record_count": 0, "record_ids": [], "operation_ids": [],
                           "backup": backup}
                 return result if return_result else 0
-            frontiers[rid] = [heads[0][1]]
+            frontiers[rid] = [head for _, head in heads]
         prior = {rid: _record_state(con, rid) for rid in ids}
         batches = _repository_rekey_batches(ids, prior, frontiers)
         manifest_records = [(rid, frontiers[rid]) for rid in ids]
@@ -6355,7 +6367,8 @@ def _rekey_project(old, current, evidence, *, return_result=False, automatic=Fal
                   "record_count": len(ids), "record_ids": ids,
                   "record_ids_digest": _repository_rekey_ids_digest(ids),
                   "operation_ids": operation_ids, "backup": backup}
-        sys.stderr.write(f"[rekey] {len(ids)} records {old}→{current}; backup={backup['path']}\n")
+        sys.stderr.write(f"[rekey] {len(ids)} records {old}→{current}; migration={migration_id}; "
+                         f"backup={backup['path']}\n")
         return result if return_result else len(ids)
     finally:
         con.close()
@@ -6449,9 +6462,9 @@ def _undo_repository_rekey(migration_id, backup=None):
             return _repository_undo_refusal(
                 migration_id, "incomplete-or-invalid-undo", apply_group)
         if any((row := con.execute(
-                "SELECT result FROM sync_applied WHERE op_id=?", (batch["op_id"],)
+                "SELECT result FROM sync_applied WHERE op_id=?", (op_id,)
         ).fetchone()) is None or row[0] not in ("local", "folded")
-                for batch in apply_group["batches"]):
+                for batch in apply_group["batches"] for op_id in batch["op_ids"]):
             con.rollback()
             return _repository_undo_refusal(migration_id, "migration-changed", None)
         for batch in apply_group["batches"]:
@@ -6468,14 +6481,13 @@ def _undo_repository_rekey(migration_id, backup=None):
                     "SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL",
                     (rid,),
                 ).fetchone()
-                if (heads != [(apply_group["current"], batch["op_id"])]
+                if (heads != [(apply_group["current"], op_id) for op_id in batch["op_ids"]]
                         or conflict or live != expected):
                     con.rollback()
                     return _repository_undo_refusal(
                         migration_id, "affected-record-changed", apply_group)
         inverse_operation_ids = []
         for index, batch in enumerate(apply_group["batches"]):
-            target = batch["op_id"]
             con.executemany(
                 "UPDATE records SET cwd_origin=? WHERE id=?",
                 ((apply_group["old"], rid) for rid in batch["record_ids"]))
@@ -6484,7 +6496,7 @@ def _undo_repository_rekey(migration_id, backup=None):
                         "current": apply_group["current"],
                         "evidence": apply_group["evidence"],
                         "batch_index": index, "batch_count": len(apply_group["batches"]),
-                        "apply_op_ids": [target],
+                        "apply_op_ids": batch["op_ids"],
                         "backup_sha256": backup["sha256"]}
             _capture_v2_operation(
                 con, "rekey", post_ids=batch["record_ids"],
@@ -12015,7 +12027,8 @@ def _cli_main():
     ra.add_argument("--folder", action="store_true",
                     help="list the memories the current folder's label should hold (read-only without --apply)")
     ra.add_argument("--from", dest="from_names", metavar="NAME", action="append", default=[],
-                    help="with --folder: also an old path name whose folder is not on this device (see `orphans`)")
+                    help="with --folder: also this old path name, whose folder is not on this device "
+                         "(see `orphans`) or which the list shows as an overlap")
     ra.add_argument("--apply", action="store_true", help="with --folder: move them")
     ra.add_argument("--json", dest="json_output", action="store_true")
 
