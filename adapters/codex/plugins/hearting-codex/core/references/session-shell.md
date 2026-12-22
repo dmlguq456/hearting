@@ -105,9 +105,24 @@ they change nothing on screen, so after their two quiet seconds the reading alon
 them (11-16: a window kept messages for hours after an Esc). Keys that may have typed, or
 brought a past prompt or a suggestion back (Up, Down, Right, End), and the native has not
 painted after (an unechoed CSI u key) wait for its next paint or
-submitted turn; a focus report is no key and restarts no quiet time. OpenCode's keys always
-wait for the next submitted turn: its focus can leave the composer while the composer still
-reads empty (a dialog such as `/models` over the transcript, its terminal pane). For
+submitted turn; a focus report is no key and restarts no quiet time.
+
+What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`
+and Esc, or a draft and Ctrl-C, left an empty box "maybe a draft" until the window's next prompt,
+and a retire and four messages waited for it). The box is found first, from its first row to its
+closing rule, footer or border, in all three harnesses alike. Anything that shows in it besides the
+native's own placeholder is a draft, whatever the caret and the keys say; a box with an end missing
+is not read. Only a box where nothing shows is then told from a draft of blanks: by the native's own
+faint placeholder, which only an empty box has, or by the caret on the first cell of a one-row box,
+since it stands after everything typed. So the clearing key need not be known. A caret that was
+moved back (Left, Home, Up, a click) may stand before blanks; the host keeps only that from the keys
+(`composer-keys.cjs`), and such a box, or one after a key of unknown effect, stays unproven. An Enter
+on blanks alone and Ctrl-J submit nothing in any of the three, so neither ends that doubt. A draft
+Claude's Ctrl-S put away holds the window as long as Claude says so over the box: only the person's
+own Enter gives it back, not a background task's turn. (OpenCode keeps its stashed prompts in a file
+that outlives the window.) OpenCode's focus can leave the composer while the composer still reads
+empty (a dialog such as `/models` over the transcript, its terminal pane): there every key and click
+since the last submitted turn needs the caret in the composer. For
 delivery a Claude session record that says `shell` (the turn ended while a background shell
 it started still runs) is at rest as `idle` is; tidy and Fleet read that record as before.
 A start or selection (a resume picker's Enter, `/clear`,
@@ -115,7 +130,7 @@ OpenCode's plugin reload), or OpenCode's return to its home route (`/new`: its d
 counts the bytes up to the last Enter as submitted, as delivery readiness does; keys after
 that Enter are settled as above. A window with no selected session (OpenCode on its home
 route) reads its own composer only to take its first input (the host asks nothing else about
-input there), so a click or keys after that Enter keep it waiting for the next submitted turn;
+input there), by the same caret after a click or keys;
 OpenCode's plugin reload (deselect, then select of the
 same session, no keys between) keeps an open popup. The owner starts the successor from the same installed path. The old host stops
 reading, withdraws its binding and writes a private seed: the native screen
@@ -598,6 +613,31 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
   작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip keep the route
   lines.
+  **Discussion with the person** (12-22, the person: "실질적으로 사용자과 토론을 하는 라우팅도 그닥 없는듯", then direction 가 of the pictures,
+  「대화가 곧 토의」): this session's discussion record (`hearting run discuss`, `core/WORKFLOW.md` §0.2.1) stands in the same box among the
+  direction checks, after the ones still open: `⇄ <title>`, then `정해진 것 N: <the newest>`, `이견 N · …` (yellow) and `열린 것 N: a · b`,
+  each only where the record has one. `⇄N` counts it while it is open. Once ended: `✓ <title>`, `끝`, the same lines and `로드맵: …`, for an
+  hour. The box takes no answer; a press opens the record in a popup (`DISCUSSION`, no section of the ←→ cycle; read when it opens and again
+  when the record changes). Every word is the record's own (`fleet.discussion_record`, read only): the session finds its record by a pointer
+  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. Short of
+  rows `열린 것` goes first, then `이견`, then the boxes from the last.
+  **A topic with rounds** (12-22, the person: "토론을 계속 하나로 이어가는 기능을 만들자", then 「대화창에서만」 on the pictures): the same box
+  says where the newest discussion between sessions of that topic stands. While it runs: `2차 · 도는 중` on the top line, `[83] ─ [c2]`, the
+  round before it (`1차 결론 …`), the person's last words (`내 말씀 「…」`) with where they are (`→ 2차에 넣음 · 둘 다 받음 ✓`, only by the
+  exact receipt; before it the delivery's own word, `전달됨`), a session its opening has not reached, and `다음 [c2] 답할 차례`. Between
+  rounds: `2차 결론`, the last three rounds' conclusions, `이견 N · …`, and `말씀하시면 3차로 이어집니다` or the words that wait (`→ 3차를 열
+  때 함께 전함`). A round that ended without a conclusion says so and why (`결론 없이 끝남 · 마감이 지남`). Short of rows the earlier
+  conclusions and `말씀하시면 …` go first, then where the words are, then the numbers and `이견`, then `다음`; the title, the person's words and
+  the last conclusion stay with the box. The topic's discussions stand nowhere else in this window's tabs (`topic` on their request rows; the
+  bottom layout keeps the row, which opens the topic); the other session's window draws its box in `소통` as below. A press opens the rounds,
+  the newest first: the words and what was said by time while one runs, then each one's conclusion and dissent with `▸ 오간 말 N` folded (a
+  press on it, or Enter for all), `지금까지` (what is decided, disputed and open) and the record as written. It takes no words. Rows come from
+  the record and, for this session's own rounds, their request records (`utilities/discussion_rounds.py`); where those are not there
+  (another server) the record alone tells the ended ones, and no receipt is claimed. A record without rounds is drawn as above.
+  Between three (12-22, picture 3): `[83] ─ [c2] [e5]  새로 들어옴`, the last words only in the first round of one no earlier round had. A
+  temporary member has no number: `[codex 임시]`, in its harness's color. `다음` names everybody who is to answer, and `[83] 종합할 차례` once
+  all have. The words read `모두 받음 ✓` only when everybody has them; else a row under them says who has not (`[c2] 아직 [codex 임시] 다음
+  차례`). A member that could not answer reads `[codex 임시] 답하지 못함 · 사용량이 막힘`. The opened record has the three voices by time.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
   독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
   in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):
@@ -1665,11 +1705,12 @@ person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데", the
 is none. Unfolded, one row each, newest first, sent and received alike: `⇄` a discussion, else the request's own mark; the number, the title,
 how it ended (`concluded`, `replied`, `answered`, `rejected`, `cancelled`; a discussion that ended with no conclusion says so by its word,
 `deadline`, `cancelled`, `done`) and when (the time today, else the day); a discussion's conclusion on a second row. Opened, each reads as it
-did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are. It is
+did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are; once
+the requests tab has no other row that opens the popup, `MESSAGES` stands there alone with `Past` after it, and a press opens it. It is
 the popup's one reading (`popup`, `kind: past`), made only as the person gets there: how many when the popup opens (again when the panel's
 `requests_past` mark says that changed), the rows once unfolded, thirty at a time (`+N more ▸`), one's deliveries and body once it is opened;
-`⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. Then the peer
-delivery reading `r`. On every list screen PgDn reads a chosen line longer than the
+`⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. `r` there reads the
+deliveries' own records under the list (12-22: only then, as every message says its delivery in a word). On every list screen PgDn reads a chosen line longer than the
 screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (12-22: the same list over the saved records, MEM above). The bottom line lists the sections with
 something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
@@ -1775,7 +1816,7 @@ reads the mouse included; whatever follows an Esc, in the same read or within it
 25 ms, other than `[` or `O` (an arrow or function key) is the popup's, neither closing
 it nor reaching the native: Alt/Option+Enter puts a line break in a written answer and
 Alt+B/F/D/Backspace are its word keys (11-26); any other Alt+letter and Esc then a control
-byte are dropped, and a second Esc closes it and is dropped; a paste enters a free-text answer row, its end mark `ESC[201~` read whole wherever it is split, and a paste that stalls (a second with no byte) goes on: its rest is its text, and a press then is no press (the panel's reader keeps reading the paste); only a key pressed then (a read holding one key, nothing after it for 0.15 s: Enter, Esc) ends it and is that key, and a `Ctrl+]` so pressed (one inside the pasted bytes is left out with them) closes the popup even mid paste; after such a key only the paste's bulk is dropped (up to its end mark, at a new paste, or a second after the last read dropped), never the native's, while a read holding one key (a press too) goes its way; the popup's input state, a paste under way, a key's front and the Esc waited on, ends with the popup, closed or opened again); a lone Escape,
+byte are dropped, and a second Esc closes it and is dropped (12-23: an Esc that begins a sequence of its own, a focus report or a paste's start, is no second Esc: the first one closes the popup and the sequence reaches the native whole); a paste enters a free-text answer row, its end mark `ESC[201~` read whole wherever it is split, and a paste that stalls (a second with no byte) goes on: its rest is its text, and a press then is no press (the panel's reader keeps reading the paste); only a key pressed then (a read holding one key, nothing after it for 0.15 s: Enter, Esc) ends it and is that key, and a `Ctrl+]` so pressed (one inside the pasted bytes is left out with them) closes the popup even mid paste; after such a key only the paste's bulk is dropped (up to its end mark, at a new paste, or a second after the last read dropped), never the native's, while a read holding one key (a press too) goes its way; the popup's input state, a paste under way, a key's front and the Esc waited on, ends with the popup, closed or opened again); a lone Escape,
 `Ctrl+]`, its `✕` or a press outside it closes it
 and returns to the native input and cursor (the drag and release that follow that
 press are the popup's too; one lone Esc within a second of the Esc that closed it is

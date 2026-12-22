@@ -126,21 +126,49 @@ class RuntimeUnavailable(ValueError):
     """Node or npm is missing, so the panel cannot be prepared on this host yet."""
 
 
-def _entry():
-    spec = importlib.util.spec_from_file_location("hearting_shell_entry", _source() / "entry.py")
+def _entry(directory=None):
+    spec = importlib.util.spec_from_file_location("hearting_shell_entry", (directory or _source()) / "entry.py")
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     return module
 
 
-def _runtime(module):
+def _finder():
+    """This installer's own ``entry.py``, to find and record Node.
+
+    ``AGENT_HOME`` can still name an older release (a session opened before an
+    update). Its ``entry.py`` keys the assets but may know nothing of this.
+    """
+    return _entry(Path(__file__).resolve().parents[2] / "utilities" / "session-shell")
+
+
+def _runtime(finder):
     """``(node, npm, env)`` for the asset build; ``env`` is None when PATH already has that Node."""
-    node = module.find_node()
+    node = finder.find_node()
     if not node or node == shutil.which("node"):
         return node, shutil.which("npm"), None
     # The installer's copy: npm is its neighbour and finds its own node through PATH.
     directory = os.path.dirname(node)
     path = os.pathsep.join(p for p in (directory, os.environ.get("PATH")) if p)
     return node, shutil.which("npm", path=path), dict(os.environ, PATH=path)
+
+
+def installed_node():
+    """A Node already on this host that can build the panel (usable, with npm), else None."""
+    finder = _finder()
+    node, npm, _env = _runtime(finder)
+    return node if node and npm and not finder._below_minimum(node) else None
+
+
+def _record_node():
+    """Keep the Node the assets were just built with: a later caller's PATH may miss it."""
+    finder = _finder()
+    node = finder.find_node()
+    if not node or finder._below_minimum(node):
+        return
+    path, payload = finder.node_record(), (finder.real_node(node) + "\n").encode()
+    before = safe_fs.capture_state(path, include_payload=True)
+    if before.kind != "file" or before.payload != payload:
+        _write(path, payload, expected=before)
 
 
 def _ready(target):
@@ -154,27 +182,26 @@ def panel_gap():
     """Why an enabled panel would not open in a new window: None, ``node``, ``npm`` or ``not_ready``."""
     if not _client().policy()[0]:
         return None
-    module = _entry()
-    node, npm, _env = _runtime(module)
+    finder = _finder()
+    node, npm, _env = _runtime(finder)
     if not node:
         return "node"
     try:
-        ready = _ready(module.asset_root(node))
+        ready = _ready(_entry().asset_root(node))
     except (OSError, subprocess.SubprocessError):
         ready = False
     if ready and any((_bin() / harness).is_file() for harness in HARNESSES):
         return None
-    if module._below_minimum(node):
+    if finder._below_minimum(node):
         return "node"
     return "not_ready" if npm else "npm"
 
 
 def prepare_assets(*, dry_run=False, timeout=None):
-    module = _entry()
-    node, npm, env = _runtime(module)
+    node, npm, env = _runtime(_finder())
     if not node or not npm:
         raise RuntimeUnavailable("session shell runtime unavailable; native launchers remain in use")
-    target = module.asset_root(node)
+    target = _entry().asset_root(node)
     if _ready(target):
         return target
     if dry_run:
@@ -232,6 +259,7 @@ def ensure(*, dry_run=False, enabled=None, default_enabled=False, timeout=None):
             if before.kind != "file" or launcher.read_bytes() != data:
                 _write(launcher, data, 0o755, expected=before)
         profile = _profile(True)
+        _record_node()
         if seed_default:
             _write(client.policy_path(), b'{"enabled":true}\n', expected=policy_before)
     return {"status": "planned" if dry_run else "enabled", "changed": profile["changed"],

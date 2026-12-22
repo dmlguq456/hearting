@@ -3143,9 +3143,10 @@ for(const motion of ['rule','scanners'])for(const [state,f] of [['working',5],['
     def node(self, script, name):
         # (12-02, the work tab's boxes: a side panel's tab also lays out the other tabs to ask whether the frame's three rows let their middle
         # stand larger, so a script of many heights takes two to three times as long as before. 12-02, the yield made light: measured again,
-        # the slowest, the bottom rows' scene, takes 7 s here; the limit is between three and four times that.)
+        # the slowest, the bottom rows' scene, takes 7 s here. 12-22: on a CI runner beside three other suites two scenes ran past 25 s and passed
+        # alone; the limit only stops a script that hangs, so it is 50 s.)
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell" / name)],
-                                capture_output=True, text=True, timeout=25)
+                                capture_output=True, text=True, timeout=50)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mouse_packets_do_not_rewrite_typing_or_pasted_mouse_text(self):

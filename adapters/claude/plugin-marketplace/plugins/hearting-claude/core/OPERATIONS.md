@@ -678,12 +678,12 @@ empty, and a log pass ran since that start. A group of rows that
 share an attempt or route id moves only as a whole, when every row ended (the
 last write of its attempt log, else its registration) at least 14 days ago,
 belongs to a route closed at least 14 days ago (a row with no route keys has none
-to wait for, unless its owner bound a route after launch), owes no parent delivery, has no
-attempt log left and, if it started, left its route's completion markers. Rows
-go byte-exact to `<state root>/archive/registry-<YYYY-MM>/` (read by
-`dispatch-registry.py inventory --include-archive`) and are synced there before
+to wait for, unless its owner bound a route after launch), owes no parent delivery and has
+no attempt log left. Rows go byte-exact to `<state root>/archive/registry-<YYYY-MM>/`
+(read by `dispatch-registry.py inventory --include-archive`) and are synced there before
 the registry is replaced under its lock; uncertain evidence keeps a row live.
-A closed-route replay puts its rows back first, and
+Whether a continuation ran is read there too. A closed-route replay or a
+correction puts its rows back first, and
 `python3 <AGENT_HOME>/utilities/dispatch_registry_archive.py restore [--id <id>]`
 puts archived rows back in time order; rows that still qualify move again at
 the next pass. `dispatch-wait.sh --attempt-id` on a moved attempt answers from its
@@ -892,8 +892,20 @@ Before delivery, the supervisor atomically commits the bounded receipt payload,
 deterministic receipt id and digest, exact attempt set, and row revisions. A
 restart reuses that committed payload and identity. The receiving runtime
 acknowledges the exact receipt after its turn completes; a different receipt
-cannot be consumed by a stale turn. Harvest inspects or reconciles the worker
-record and does not acknowledge notification delivery. Neither a missing harvest
+cannot be consumed by a stale turn. A supervised owner's harvest inspects or
+reconciles the worker record and does not acknowledge notification delivery. A
+parent session's own read does, where the command printed the result: the `start`
+receipt that carries it, an exact-attempt harvest that prints its verdict and
+artifact, and closing a finished route ack the one record the carriers deliver
+from, so the same completion does not arrive again after the parent went on.
+`status`, and a harvest that prints only the registry row, show that the work
+ended and not its result, so the delivery stays owed. That reader is the session that answers
+for the attempt; a dispatched worker, a native sub-session and runtime code that
+runs `start` itself leave the delivery owed. A parent may close the route before
+the owner's completion is settled: the settlement of those same terminal results
+adds its names to that closure and goes on, and the completion counts as read by
+the session that closed the route. A closure over another execution's result
+still stops the settlement. Neither a missing harvest
 command nor an unchanged worker row authorizes repeated model turns or owner
 termination. The common controller commits exact terminal evidence before
 delivering completion and retains unresolved closure, child recovery, and parent
@@ -1059,13 +1071,31 @@ launch-input binding belong to that round; earlier terminal attempts and sealed
 inputs remain intact. The census counts exact attempts regardless of display slugs.
 Conflicting terminal evidence preserves that result and receipt while pausing
 automatic consumption. `dispatch-registry.py resolve-terminal-conflict` previews
-the exact row and prints its `apply_command`, which carries that row's digest
-(`--expected-row-sha256`); the parent's review report (`--review-evidence <report>`)
-releases consumption.
+the exact row. When the committed result can be kept it prints an `apply_command`,
+which carries that row's digest (`--expected-row-sha256`); the parent's review
+report (`--review-evidence <report>`) releases consumption. When it prints none, a
+recorded PASS does not stand and a new review of the node decides.
 A different conflict invalidates that disposition; classifier ranks grant no override.
 
+One reviewer's own last word is not such a conflict. When a review attempt that
+published a PASS ends with a finished FAIL, its row becomes that FAIL; the PASS stays
+in `prior_*` and in its numbered marker, and the next review becomes the current one.
+The conflict above is kept when the PASS was already used: its receipt was sealed for
+a parent session, its owner or route has ended, or a stage that depends on the review
+has started. A row closed by an owner's ruling is not changed.
+
 An explicit FAIL or BLOCKED in bound completion evidence cannot publish a
-normal success marker. Structured verdict evidence and a review report's declared
+normal success marker, and neither can a registered reviewer's report whose verdict
+cannot be read. The runtime reads one heading line of the report,
+`## Verdict: PASS` or `## Verdict: FAIL` (`평결` for `Verdict`), or a structured
+`verdict`; without one, only the attempt's own PASS handoff completes the review.
+A FAIL or BLOCKED heading that opens a report stands. Where the report keeps earlier
+rounds, it gives way to a PASS heading only in a later numbered round (`Round N`,
+written below or above) or in this attempt's own section (its attempt id in the heading
+or an `Attempt:` line); a passing item, a numbered subsection or a closed verdict line
+does not withdraw it. Past the opening, a reviewer's own report is read the same way, and
+where the order cannot be told the verdict is unread and the handoff decides.
+Structured verdict evidence and a review report's declared
 result share this rule; an evidence-bound owner closure keeps its separate,
 reduced-independence meaning. A legacy marker that committed BLOCKED evidence
 does not make that review a PASS. The existing terminal-conflict review may
@@ -1291,7 +1321,7 @@ A legacy hash collision is diagnostic
    - **A review gate names its reviewer, and a self-review is degraded, not refused (SD-OPEN-41(b), SD-94 extension):** the completion marker of a `review-worker` node records `reviewer_kind` (`registered-worker` | `native-subagent` | `owner-inline`), `review_independence`, and the reviewer's identity; name it with `complete --reviewer-attempt <att>` (row must carry `worker_type=review`) or `--reviewer-subagent <transcript>` (readable file, digest recorded). A failed claim downgrades to `owner-inline` with a typed `reviewer_downgrade_reason` and never refuses; the `§0.5` completion card must then say the gate was not independently reviewed. A fresh unregistered review completion records its current input digest, epoch, manifest and exact attempt through the common writer for source, document, design and artifact reviews. Native review retains its transcript identity and independence; owner-inline review stays degraded. Unavailable checks and user-accepted limits remain unverified with reasons in the completion report, without claiming a test PASS or requiring a FAIL-only owner-closure record. Before a new completion, that writer checks the existing canonical head against its exact numbered history, then immutable review history by evidence SHA: a missing, unreadable, foreign or different history for an existing canonical head (even a source-unknown legacy one) is a typed refusal before any marker or history write, while a pending history ahead of the head or a head awaiting replay is not refused for that reason; a prior unknown source stays unknown, and evidence bound to another digest or epoch cannot be rebound, even from a copied path. An exact attempt replay returns its original historical marker; current currency still decides whether it is stale. This check prevents previously recorded evidence from borrowing a new source binding, but does not prove which source the reviewer actually read or that previously unseen evidence is truthful. Evidence revision alone does not create a review. A stale review and its dependent completions are rerun, while unrelated current siblings remain reusable.
    - **A deterministic check is not a reviewer re-invocation (BC-AMI-SMOKE-ROUND-CAP-1109):** the verdict-round cap limits how often a model reviewer is called again; it leaves the way to run a deterministic gate in place. When a `hash-bound-smoke` node's registered rounds are spent or verdict-less-bound and no owner closure applies, the refusal names `required_action=run-deterministic-check` instead of an unresolved-verification report and prints the existing commands: `smoke-attestation.py attest` on the current inputs under `verification-background-lease.py`, `smoke-attestation.py verify`, and `capability-route complete --inline` with that attestation. The marker records `reviewer_kind=owner-inline` with degraded independence, and the completion card says so. Without a fresh passing attestation the check stays unverified, and full-run verifies the attestation again before launch. No registered round, approval, counter reset or registry edit is added; model-review gates keep their existing recovery.
    - **A route-free registered review worker (SD-OPEN-40, kept for compatibility):** a new independent review opens a unit route that keeps its report (`compose --start --unit qa/code-review`, §5.10c). `dispatch-owner.py` still accepts `--dispatch-depth 1 --worker-type review` alongside the owner tuple, and then requires `--unit` to name a catalog persona (never `_kernel/owner` or `_kernel/resource`) and refuses `--route-evidence` — a route node's reviewer is launched by stage dispatch with its node binding, and one node must have one launch path. The owner tuple is unchanged, including its refusal of a caller-supplied `--unit`.
-   - **Lost post-exit watcher:** reconcile and join repeat the existing exact drain observation when a detached worker and its recorded reap watcher have both disappeared before a receipt was written. The recording namespace's authority over that process identity, an empty governed group and an empty tagged-descendant scan authorize the existing exact-row compare-and-set. It writes the watcher's ordinary drain fields, then the terminal classifier completes the work. Live processes, unavailable observations, foreign namespaces and a changed row retain their existing wait or refusal; no manual reaper command, retry or replacement is required.
+   - **Lost post-exit watcher:** reconcile and join repeat the existing exact drain observation when a detached worker and its recorded reap watcher have both disappeared before a receipt was written. The recording namespace's authority over that process identity, an empty governed group and an empty tagged-descendant scan authorize the existing exact-row compare-and-set. It writes the watcher's ordinary drain fields, then the terminal classifier completes the work. Live processes, unavailable observations, foreign namespaces and a changed row retain their existing wait or refusal; no manual reaper command, retry or replacement is required. The runner's settlement pass takes that watcher's last step for an open depth-1 unit, review or frame row that has a parent to tell: only when the process proof already shows the end and the watcher is gone too (a host reboot ends both). An unproven end keeps the row open.
    - **Standalone worker completion:** a route-free registered depth-1 review or stage launched by the main session uses its exact attempt as its pending-delivery scope (`review:<attempt>`/`_review` or `stage:<attempt>`/`_stage`, with the existing no-parent sentinel). This is a delivery identity, not a route binding, stage completion proof, or write grant. Route-bound workers retain their declared identity, and incomplete depth-2 stage identity is still refused. On 2026-10-08 a standalone first-NOW verification stage finished, but its empty delivery identity prevented the parent notification; the existing terminal materializer handles this shape for all harnesses without another courier or recovery step.
    - **Legacy preview recovery:** an actual launch refused for an unraised preview gate may raise its question outside the jobs lock after proving the current predecessor marker, exact attempt readiness, and artifact. The launch stays refused; dry-run/preclaim stay read-only. Missing proof or carrier yields a typed recovery failure.
    - **Route-free reviewer report binding:** a registered depth-1 review may write durable output only when the caller opts into `--review-output` and the canonical jobs registry proves one unique open `worker_type=review` row with the sealed attempt/depth/transport/surface/unit/capability/worktree/artifact-root/cycle/producer axes and the exact output digest. The wrapper validates the cycle and its sealed route before registry mutation, and jobs carries only a canonical URL-safe base64 locator rather than a raw path whose comma, tab, or newline could change metadata fields. The binding authorizes that one `artifacts/plans/**` report file; it never fabricates route or marker evidence, promotes source-write rights, or permits sibling/foreign targets. A reviewer without the opt-in remains stdout-only. After the fenced process identity is published, only report launches drop the jobs lock for producer admission; they then reacquire it and revalidate the exact row, identity, status, and parent before releasing the launch fence, while ordinary launches retain the prior lock boundary. Schema-v2 report leases combine the exact launch identity with a summary-owned flock under the artifact root, so authorization and completed/abandoned sealing depend on the governed lifetime even when the worker PID is not visible across namespaces. Missing, released, expired, malformed, tampered, foreign-replay, or unlocked evidence fails closed; legacy schema-v1 leases retain their read-only compatibility behavior and are not report-write evidence. For detached reviews, the registered identity remains the finite watchdog; governor reservation transfer is proved against its separately sealed fence/runner child. On timeout, TERM, INT, or admission failure, the watchdog drains the exact child group and attempt-tagged descendants (including new sessions) before releasing the review lease. Unknown namespace or process evidence never authorizes cleanup or lease release. The launcher allows this bounded cleanup to finish before escalation; Linux parent-death signalling alone is not descendant-group cleanup.
@@ -1511,6 +1541,9 @@ current authority unresolved and is retried without changing the ledger; exact
 historical receipts still settle their original delivery. A seat-ledger record that a
 stopped machine left torn (zero bytes, or cut off part-way) is dropped alone and the
 records around it are read; any other damage leaves the lineage unresolved.
+A handover file (`session-tidy/handover/<seat>.json`) that cannot be read leaves unknown
+only a session that another one may have replaced at that seat with no recorded handover.
+Its routes wait (`handover-unreadable`, naming the file); every other route goes on.
 Fleet joins the current
 recipient's harness and session together, and incomplete pending observations
 leave its absence count unknown. A run notice that names only the
@@ -1563,9 +1596,12 @@ quick and solo as well as standard+ — runs under its harness supervisor, so th
 same command reaches all of them. Registration opens the input channel: a
 correction sent after `--register` and before the first consumer attaches is
 queued and handed to the first turn (a relaunch of a never-claimed row keeps
-that queue). Codex uses its existing App Server connection to steer an active
-turn; Claude and OpenCode retain the input for the next turn of the same
-session. Pending input takes precedence over automatic stage advancement and
+that queue). While the owner's turn runs, the input joins it when its current
+tool call ends: Codex steers the turn over its existing App Server connection,
+and Claude adds it beside the finished call's result through the owner's own
+tool-end hook. A running command is not cut short for it, and with no further
+tool call it goes with the next turn of the same session, as every correction to
+an OpenCode owner does (`core/ADAPTATION.md` §7.1). Pending input takes precedence over automatic stage advancement and
 terminal closure. A transport receipt proves delivery, not implementation; an
 interrupted send remains unknown (`delivery-unknown`) and is handed back through
 the existing supervision notice carrier. A host whose supervisor probe does not
@@ -2372,7 +2408,9 @@ notice tells a human to inspect and recover it. A deterministic producer
 finalize refusal (the same recorded route lineage, or for `output-invalid` the
 same named files) is held the same way: when the route lineage, those files or
 the installed runtime changes, a later join or finish invocation judges it
-again.
+again. A closure judged again after that completion's own delivery is over
+(received, expired or pruned) writes the parent nothing, whatever it finds: an
+old closure or a route file that is gone is not news.
 A pending batch duty older than the 14-day obligation retention is closed as
 `expired` only when every attempt it watches, and every replacement or retry
 row that continues one of them, is proven ended and process-quiescent by the
@@ -3464,6 +3502,8 @@ For retirement, registered work held by the session blocks exit while a process
 is live, the current attempt on an open route can still await an answer or
 execution, or a result for the session is still in delivery. An open route with
 a BLOCKED owner can still await an answer after its result is acknowledged.
+A stage is the work of the session that holds its owner now, so a handed-over
+owner takes its running stages along.
 Retire waits if it cannot verify the process, route or current delivery records.
 If both attempts failed before launch and the workflow ended, the carrier
 can use the route's explicit close to settle the original failure notice.
@@ -3986,12 +4026,15 @@ interrupted, stage workers stay with their owner, and a replacement of the owner
 the receiver. From then on anyone else's `start`, `correct` or `close` changes nothing and names
 the holder, whatever became of the owner; what the runtime starts later on its own (a usage-limit
 resume, a lost owner's continuation) starts and reports as the holder at that time, and the end
-of the session that handed it on no longer closes it. It moves only to a session proven live on the same harness that has not held
-it. Completions that arrive together (one parent cycle, a frame pair) do so per session:
-each session receives together what it holds of them now, and waits only for that. A
-completion the sender already received is not delivered to the receiver again: the sender still
-settles it from its own native record, and an item its Codex queue holds unread moves to the
-receiver's. A route that was
+of the session that handed it on no longer closes it. It moves to any session proven live, on
+the same harness or another, and may come back to one that held it before; what changes is the
+session its results go to, and its workers keep their harness and model. Completions that arrive
+together (one parent cycle, a frame pair) do so per session: each session receives together what
+it holds of them now, and waits only for that. A completion the sender already received is not
+delivered to the receiver again: whoever looks first, it is settled from the native record of the
+session that received it, by that session's harness, and an item its Codex queue holds unread is
+taken out of it. The receiver's window, closed and reopened, starts the route again as the window
+that launched a route does. A route that was
 stopped, closed without its proof, closed automatically or cannot be read stays where it is.
 With several routes, either all move or none does, and each one that cannot prints its own
 refusal line. Refusals end with `hint=` when there is advice to show. When the route moved but the request
@@ -4056,11 +4099,38 @@ section shows no line there, and the whole text opens with a press. Cancelling e
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
 
+A discussion between two sessions can be a round of a topic (12-22): `hearting run
+discuss round <address> "<question>"` opens it as this section says, with `topic` on its
+request record (the topic's document, the round's number), and `discuss round <rq-id>` or
+`discuss start "<title>" --round <rq-id>` names one its opener already has, running or
+ended. Only what the opener named is a round. The person's words go into the one that runs
+with `discuss say`: one sealed message (role `said`) that uses no turn, keeps the state and
+the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
+receipt's word. Where a discussion is settled its conclusion, remaining disagreement,
+evidence and gist go into the document. One that closed without a final answer is written
+so, and words that had not arrived wait for the next round. A round between three (`--with
+<address>`) is the discussion between three above: its first record alone carries `topic`,
+the words go to both and stand in the round once everybody has them, else they wait for the
+next. The synthesis is its conclusion; without one the document says so. A place named
+`temporary` or `temporary:<harness>` is a temporary member (`utilities/discussion_guest.py`):
+a read-only unit route (§5.10c) whose first turn is that side's partial answer and whose
+second, started by the opener's one follow-up through `correct --route`, is its final one. It
+starts before anything is sent, on a model neither the opener nor another member runs; when
+none can be had nothing opens and the line says why. The runtime seals each answer from the
+route's report, once, and the route's completion notice names the discussion, so nobody
+copies it or waits for it. Words said while it works go with its next turn. One that fails or
+meets a usage limit is shown so, its route is closed, and the discussion goes on with who is
+left. A cancel closes its route, and at the deadline the watcher its worker already has stops
+it (`--run-until`). A document that cannot be
+written leaves the settlement as it is and is written by a later settlement, `show`,
+`discuss` command or runner pass.
+
 People see a discussion apart from ordinary requests (display only): the shell
 panel's `소통` (`Talk`) tab draws one `DISCUSSION` box for it (a three-session one's
 two records together) with each session's turns, whose turn is next and, once it
 ended, the conclusion, remaining disagreement and evidence; the receiving window's
-notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`.
+notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`. In its opener's
+window a round of a topic stands in the work tab's box of that topic alone.
 
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting

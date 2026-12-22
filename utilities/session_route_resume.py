@@ -28,6 +28,8 @@ import sys
 import time
 import types
 
+import process_row
+
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test
 except ImportError:  # a partial tree without it: no record
@@ -105,6 +107,8 @@ def open_routes(harness, sid, *, jobs=None):
     The dispatch registry then keeps only a route with no outcome yet that this
     session launched and whose latest owner (or, without one, any attempt) is
     `open`/`running`. A composed-only route has no attempt and is left alone.
+    A route handed to this session counts too: it holds the route, though nothing of
+    its own ledger names one it has not started itself.
     """
     _tools()
     from fleet import route_chain
@@ -117,8 +121,18 @@ def open_routes(harness, sid, *, jobs=None):
     view = registry_view(registry)
     session = types.SimpleNamespace(harness=harness, session_id=sid, session_aliases=[])
     seen, found = set(), []
-    for line in route_chain.session_lines(session, full_history=True):
-        path = line.get("route_file")
+    paths = [line.get("route_file") for line in route_chain.session_lines(session, full_history=True)]
+    try:
+        from dispatch_seat_handover import handed_route_holders, lineage_graph
+        graph = lineage_graph()   # whether a session in `unread` still holds its routes is unknown
+        handed = sorted((held["ts"], rid) for rid, held in handed_route_holders(graph).items()
+                        if (held["harness"], held["session_id"]) == (harness, sid) and (harness, sid) not in graph.unread)
+    except (OSError, ValueError, TypeError):
+        handed = []  # an unreadable hand-off starts nothing; the next opening looks again
+    for _ts, rid in handed:
+        metas = [record.completion_metadata() for record in view.route_alias_candidates(rid)]
+        paths += [meta.get("owner_route_file") or meta.get("route_file") for meta in metas]
+    for path in paths:
         if not isinstance(path, str) or path in seen:
             continue
         seen.add(path)
@@ -296,12 +310,7 @@ def _launch_key(pid):
     keeps pid and birth, so it is automatically the same opening, and every
     other opening — even one whose hook was cancelled twice — is a new one.
     """
-    start = None
-    try:
-        start = (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19].decode()
-    except (OSError, ValueError, IndexError):
-        pass
-    return {"pid": pid, "start": start}
+    return {"pid": pid, "start": (process_row.row(pid) or {}).get("start")}
 
 
 def _claim_once(harness, sid, launch):
@@ -329,6 +338,8 @@ def _claim_once(harness, sid, launch):
 
 
 def _direct_children(pid):
+    if sys.platform == "darwin":
+        return sorted(process_row.children(pid) or ())
     children = []
     try:
         entries = list(Path("/proc").iterdir())
@@ -347,10 +358,12 @@ def _direct_children(pid):
 
 
 def _looks_like(harness, pid):
+    argv = process_row.argv(pid)
+    if argv and argv[0] and Path(argv[0].decode("utf-8", "replace")).name == harness:
+        return True
+    if sys.platform == "darwin":
+        return process_row.name(pid) == harness
     try:
-        argv0 = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")[0]
-        if argv0 and Path(argv0.decode("utf-8", "replace")).name == harness:
-            return True
         return (Path("/proc") / str(pid) / "comm").read_text().strip() == harness
     except OSError:
         return False
@@ -385,7 +398,7 @@ def _wait_sid(harness, parent_pid, timeout=None):
                 sid = _proven_sid(harness, pid)
                 if sid:
                     return sid
-        if not Path("/proc", str(parent_pid)).exists() and not _direct_children(parent_pid):
+        if not process_row.exists(parent_pid) and not _direct_children(parent_pid):
             return None
         if time.monotonic() >= deadline:
             return None
@@ -428,9 +441,11 @@ def _start_result(stdout):
 def _start_one(route_file, env=None):
     command = [sys.executable, str(_utilities() / "capability-route.py"), "start", "--route", route_file]
     entry = {"route_file": route_file}
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=START_TIMEOUT, env=env)
+                              timeout=START_TIMEOUT,
+                              env={**(os.environ if env is None else env), RUNTIME_READER_ENV: "1"})
         entry["returncode"] = done.returncode
         result = _start_result(done.stdout)
         if done.returncode != 0:

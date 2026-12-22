@@ -176,7 +176,8 @@ from dispatch_contract_process import (  # noqa: F401
     process_identity_disposition, process_identity_is_live, process_launch_cgroup,
     process_launch_identity, process_namespace_identity, process_namespace_pids,
     orphan_unobservable, process_environ,
-    process_observation, process_start_ticks, process_state, process_table_scan_scope,
+    process_observation, process_start_ticks, process_state, process_table_scan_outside,
+    process_table_scan_scope,
     process_unified_cgroup, ProcessTableScan, prove_attempt_quiescence,
     quiescence_record_scope,
     recorded_pid_namespace_state, remove_supervisor_lease, residue_live_pids,
@@ -259,7 +260,7 @@ from dispatch_contract_rows import (  # noqa: F401
     launch_orphan_watch, launch_reap_watch, probe_owner_supervision,
     reap_watcher_state, reconcile_attempt_terminal, reconcile_local_registry, RefusedChainClose,
     resolve_attempt_cleanup, resolve_residue_drain, resolve_terminal_conflict,
-    SupervisionProbe, terminal_attempt_never_started, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
+    SupervisionProbe, terminal_attempt_never_started, unwatched_end_proven, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
 )
 
 # Moved classes report the module they were defined in before the split, so

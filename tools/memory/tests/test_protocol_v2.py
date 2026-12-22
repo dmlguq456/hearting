@@ -553,6 +553,37 @@ class AggregateFoldLimitsTest(unittest.TestCase):
                 fold_operations([operation])
         self.assertEqual(backpressure.exception.code, "fold-work-limit")
 
+    def test_a_large_history_walks_once_for_a_pair_it_asks_about_again(self):
+        import protocol_v2
+
+        def add(counter, replica, *parents):
+            return make_operation(replica_id=replica, counter=counter, record_id=RECORD,
+                                  body=f"{replica}-{counter}", parents=parents, frontier=parents)
+
+        root = add(1, REPLICA_A)
+        left = [add(1, REPLICA_B, root["op_id"])]
+        right = [add(1, REPLICA_C, root["op_id"])]
+        for counter in range(2, 12):
+            left.append(add(counter, REPLICA_B, left[-1]["op_id"]))
+            right.append(add(counter, REPLICA_C, right[-1]["op_id"]))
+        joined = add(2, REPLICA_A, *sorted((left[-1]["op_id"], right[-1]["op_id"])))
+        operations = [root, *left, *right, joined]
+        small = fold_operations(operations)
+        with mock.patch.object(protocol_v2, "MAX_FOLD_OPERATIONS", 0):
+            large = fold_operations(operations)
+            budget = protocol_v2._WorkBudget()
+            ancestry = protocol_v2._AncestryIndex(large.classification.operations, budget)
+            for ancestor, descendant, answer in ((root, joined, True), (left[3], right[-1], False)):
+                costs = []
+                for _ in range(3):
+                    before = budget.remaining
+                    self.assertIs(ancestry.is_ancestor(ancestor["op_id"], descendant["op_id"]), answer)
+                    costs.append(before - budget.remaining)
+                self.assertGreater(costs[0], 5)
+                self.assertEqual(costs[1:], [1, 1])
+        self.assertEqual((large.records, large.frontiers, large.blocked, large.materialized_digest),
+                         (small.records, small.frontiers, small.blocked, small.materialized_digest))
+
     def test_computed_frontier_over_sixty_four_is_a_hard_diagnostic(self):
         concurrent = [
             make_operation(

@@ -40,6 +40,8 @@ prompt_hook = _load("dispatch_owner_rewake_settlement_prompt", ROOT / "hooks/dis
 boundary_hook = _load("dispatch_owner_rewake_settlement_boundary", ROOT / "hooks/peer-message-record.py")
 steward = _load("dispatch_owner_rewake_settlement_steward", ROOT / "utilities/peer-steward.py")
 OWNER = _load("dispatch_owner_rewake_settlement_owner", ROOT / "utilities/dispatch_terminal_commit.test.py")
+import dispatch_completion_join as JOIN  # noqa: E402
+import peer_address  # noqa: E402
 pending = rewake.pending_delivery
 
 SESSION = "fixture-parent"
@@ -76,10 +78,11 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         return [] if record is None else [record]
 
     @contextlib.contextmanager
-    def runner(self, between=lambda: None):
+    def runner(self, between=lambda: None, *, retained=False):
         """The resident runner's readiness pass, run between two looks of the waiting hook.
 
-        ``between`` stands for whatever else happens in the session meanwhile."""
+        ``between`` stands for whatever else happens in the session meanwhile; ``retained``
+        lets the hook leave its real completion duty in the runner's store."""
         from dispatch_contract import process_start_ticks
         from peer_read_context import PeerReadContext
         from runtime_observation import ObservationContext
@@ -98,7 +101,8 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
 
         with mock.patch.object(rewake.shared_readiness, "wake_runner"), \
              mock.patch.object(rewake.peer_obligations, "ensure_normal_runner", return_value=True), \
-             mock.patch.object(rewake.peer_obligations, "retain_registered_completion"), \
+             (contextlib.nullcontext() if retained else
+              mock.patch.object(rewake.peer_obligations, "retain_registered_completion")), \
              mock.patch.object(rewake.time, "sleep", side_effect=one_pass):
             yield
 
@@ -106,16 +110,95 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         with self.runner():
             return rewake._wait_for_shared_attempt(self.launch)
 
-    def carry(self, between=lambda: None):
+    def carry(self, between=lambda: None, *, retained=False):
         """The whole hook process for this run: ``(exit code, what Claude Code is handed)``."""
-        claim = rewake.claim_arm(self.jobs, self.owner, SESSION, fresh=True)
-        self.assertIsInstance(claim, rewake.ArmClaim)
+        return self.carry_claimed(self.arm(self.owner), between, retained=retained)
+
+    def carry_claimed(self, claim, between=lambda: None, *, retained=False):
         stdout, stderr = io.StringIO(), io.StringIO()
-        with self.runner(between), \
+        with self.runner(between, retained=retained), \
              mock.patch.object(rewake, "_incarnation_binding_matches", return_value=True), \
              mock.patch.object(rewake.sys, "stdout", stdout), mock.patch.object(rewake.sys, "stderr", stderr):
             code = rewake._observe_carrier(self.launch, claim, {})
         return code, stderr.getvalue()
+
+    def arm(self, attempt_id):
+        """The arm a hook process that starts now takes. Every hook is a new process: the one
+        before it is gone, and so is all it remembered."""
+        for memory in (rewake._RECORD_MEMOS, rewake._PROBE_DIRECTORY_MTIME, rewake._PROBE_NEXT_DEADLINE_NS):
+            memory.clear()
+        path = rewake.arm_path(self.jobs, attempt_id)
+        if path.exists():
+            held = json.loads(path.read_text(encoding="utf-8"))
+            held["holder"] = ["999999999", "1", rewake._process_identity(os.getpid())[2]]
+            path.write_text(json.dumps(held), encoding="utf-8")
+        claim = rewake.claim_arm(self.jobs, attempt_id, SESSION, fresh=True)
+        self.assertIsInstance(claim, rewake.ArmClaim)
+        return claim
+
+    def arm_state(self, attempt_id):
+        return rewake._read_arm(rewake.arm_path(self.jobs, attempt_id))["state"]
+
+    def last_exit(self):
+        path = rewake.arm_path(self.jobs, self.owner).with_suffix(".exits.jsonl")
+        return json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["reason"]
+
+    def longest_step(self, seconds):
+        """The creator's longest backoff step, shortened: a real one is reached after ~5 minutes."""
+        for module in (JOIN, rewake):
+            shorter = mock.patch.object(module, "RECORD_WAIT_BACKOFF_CAP_SECONDS", seconds)
+            shorter.start()
+            self.addCleanup(shorter.stop)
+
+    def close_first(self, **by):
+        """The route is closed before the owner's own settlement; returns the closure's path."""
+        routes = OWNER.owner_route_binding.ROUTE
+        route_file = Path(self.meta.get("owner_route_file") or self.meta["route_file"])
+        route = json.loads(route_file.read_text(encoding="utf-8"))
+        closed, _created = routes.close_route(
+            route, route_file, summary="paused by the parent", jobs=self.jobs, **by)
+        self.assertIs(closed["terminal_gate_proven"], True)
+        return routes.outcome_path(route_file)
+
+    def refuse(self, why):
+        """Make the settlement refuse until the parent acts; returns that act."""
+        routes = OWNER.owner_route_binding.ROUTE
+        route_file = Path(self.meta.get("owner_route_file") or self.meta["route_file"])
+        route = json.loads(route_file.read_text(encoding="utf-8"))
+        if why == "blocked":   # the parent closed the route first, over another execution's result
+            closure = self.close_first()
+            other = json.loads(closure.read_text(encoding="utf-8"))
+            for row in other["terminal_gates"].values():
+                row["marker_digest"] = "0" * 64
+            closure.write_text(json.dumps(other), encoding="utf-8")
+            return closure.unlink
+        markers = {path: path.read_text(encoding="utf-8") for path in
+                   routes.completion_dir(route["route_id"], jobs=self.jobs).glob("*.json")}
+        self.assertTrue(markers)
+        for path in markers:
+            path.unlink()
+        return lambda: [path.write_text(text, encoding="utf-8") for path, text in markers.items()]
+
+    def duty(self):
+        """The completion duty the hook retained with the resident runner for this run."""
+        duty, = [item for item in rewake.peer_obligations.ObligationStore(self.state).list(
+                    kinds={"registered-batch"})
+                 if item["intent"]["identity"]["attempt_id"] == self.owner]
+        return duty
+
+    def runner_resumes_the_duty(self):
+        """The runner's own pass over that duty, its backoff run out; the parent sits in no Hearting
+        shell, so a record it makes waits there for the next prompt."""
+        steward._RETAINED_RECORD_MEMO.clear()
+        with mock.patch.object(steward, "_current_shell_binding", return_value=(None, "no-shell")), \
+             mock.patch.object(peer_address, "presence", return_value="present"):
+            steward._resume_registered_obligation(
+                self.duty(), rewake.peer_obligations.ObligationStore(self.state))
+
+    def assert_the_completion_arrives_once(self):
+        shown = [self.prompt(text).count(self.meta["delivery_id"]) > 0 for text in ("다음 말", "그다음 말")]
+        self.assertEqual(shown, [True, False])
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def transcript(self, *events):
         with self.transcript_path.open("a", encoding="utf-8") as handle:
@@ -249,6 +332,140 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertIn(self.meta["delivery_id"], shown[0])
         self.assertEqual((code, body), (0, ""))
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    # 2026-12-22: four hooks held four finished runs for up to six hours each (2.1GB) after the
+    # parent had been told their settlement was refused, and none of those refusals ever passed.
+
+    def check_a_refused_run_is_left_to_the_duty(self, why, last_notice):
+        self.longest_step(1.0)   # reached by the very first refusal, the one that opens the notice
+        put_right = self.refuse(why)
+        notices = []
+        while len(notices) < 5:
+            code, body = self.carry(retained=True)
+            if code != 2:
+                break
+            notices.append(body)
+            self.prompt(self.notification(body))
+        self.assertEqual((code, body), (0, ""))
+        self.assertIn(last_notice, notices[-1])          # told before the hook left, and
+        self.assertEqual(len(notices), len(set(notices)))   # each notice once
+        self.assertEqual((self.arm_state(self.owner), self.last_exit()), ("ended", "record-left-to-retained-duty"))
+        self.assertEqual(rewake._settled_arm(rewake.arm_path(self.jobs, self.owner)).reason, "ended")
+        self.assertEqual(self.records(), [])
+        self.runner_resumes_the_duty()
+        self.assertEqual((self.records(), self.duty()["state"]), ([], "unknown"))   # still asking
+        put_right()
+        self.runner_resumes_the_duty()
+        self.assertEqual([record["state"] for record in self.records()], ["pending"])
+        self.assert_the_completion_arrives_once()
+
+    def test_a_run_whose_route_the_parent_closed_first_is_left_to_the_duty_after_its_notices(self):
+        self.check_a_refused_run_is_left_to_the_duty("blocked", "can never complete")
+
+    def test_a_run_whose_route_was_closed_first_over_its_own_result_is_brought_once(self):
+        # Nothing is refused here: the settlement goes on over that closure. It does not say who
+        # closed the route, so nobody is known to have the result and the hook's wake brings it.
+        self.longest_step(1.0)
+        closure = self.close_first()
+        code, body = self.carry(retained=True)
+        self.assertEqual((code, body.count("HEARTING_RECEIPT_V1")), (2, 1))
+        self.assertIn(self.meta["delivery_id"], body)
+        self.assertNotIn("can never complete", body)
+        self.assertEqual(self.prompt(self.notification(body)), "")
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+        named = json.loads(closure.read_text(encoding="utf-8"))
+        self.assertEqual((named["summary"], named["terminal_owner_attempt_id"]),
+                         ("paused by the parent", self.owner))
+
+    def test_a_run_whose_parent_took_its_result_by_closing_the_route_wakes_nobody(self):
+        self.longest_step(1.0)
+        self.close_first(closed_by_session=SESSION)   # what the parent's own `close` command records
+        self.assertEqual(self.carry(retained=True), (0, ""))
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["acked_by"]),
+                         ("acked", "parent-read:" + SESSION))
+        self.assertEqual(self.prompt("다음 말").count(self.meta["delivery_id"]), 0)
+
+    def test_a_run_whose_marker_is_missing_is_left_to_the_duty_after_its_notice(self):
+        self.check_a_refused_run_is_left_to_the_duty("needs-owner", "closure is pending")
+
+    def test_a_refusal_that_passes_before_the_longest_step_still_ends_in_the_hooks_own_wake(self):
+        contract = OWNER.T.dispatch_contract
+        from dispatch_contract_process import ProcessQuiescence
+        real, asked = contract.attempt_process_quiescence, []
+        self.longest_step(8.0)   # refusals at 0 and 1 seconds, the answer at 3; the step is reached at 7
+
+        def draining(*args, **kwargs):
+            asked.append(len(self.records()))
+            return (ProcessQuiescence("live", "attempt-process-group-live") if len(asked) <= 2
+                    else real(*args, **kwargs))
+
+        with mock.patch.object(contract, "attempt_process_quiescence", side_effect=draining):
+            code, body = self.carry(retained=True)
+        self.assertEqual(asked[:3], [0, 0, 0])
+        self.assertEqual((code, body.count("HEARTING_RECEIPT_V1")), (2, 1))
+        self.assertEqual(self.records()[0]["state"], "sent-ambiguous")
+
+    def test_a_hook_that_could_not_retain_the_duty_does_not_leave_the_run_to_it(self):
+        self.longest_step(1.0)
+        self.refuse("needs-owner")
+        with mock.patch.object(rewake.peer_obligations, "retain_registered_completion", side_effect=OSError):
+            code, body = self.carry(retained=True)
+            self.assertEqual(code, 2)
+            self.prompt(self.notification(body))
+            with mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "3"}):
+                self.assertEqual(self.carry(retained=True), (0, ""))
+        self.assertEqual(self.arm_state(self.owner), "lapsed")   # the next call watches it again
+
+    OTHER = "att-still-open"
+
+    def hold_both(self):
+        """The arms one turn-end hook takes: this closed run and another that is still open."""
+        if self.OTHER not in self.jobs.read_text(encoding="utf-8"):
+            fields = JOIN.current_attempt_row(self.jobs, self.owner).raw.split("\t")
+            kept = {key: value for key, value in self.meta.items() if key.startswith("parent_") or key in {
+                "attempt_schema_version", "execution_surface", "transport", "fallback_hop", "harness"}}
+            kept.update(attempt_id=self.OTHER, worker_type="owner", dispatch_depth="1",
+                        launch_claimed="1", launch_started="1")
+            with self.jobs.open("a", encoding="utf-8") as handle:
+                handle.write("\t".join([fields[0], "open", *fields[2:4], "still-open",
+                                        ",".join(f"{key}={value}" for key, value in kept.items())]) + "\n")
+        return [(rewake.Launch(attempt_id, self.jobs, SESSION), self.arm(attempt_id))
+                for attempt_id in (self.OTHER, self.owner)]
+
+    def test_a_hook_holding_several_runs_makes_the_closed_ones_record(self):
+        claims = self.hold_both()
+        with self.runner(retained=True):
+            chosen = rewake._first_due(claims)
+        self.assertEqual((chosen[0].attempt_id, len(self.records())), (self.owner, 1))
+        self.assertEqual((self.arm_state(self.owner), self.arm_state(self.OTHER)), ("waiting", "lapsed"))
+        self.assertEqual(self.carry_claimed(chosen[1], retained=True)[0], 2)
+
+    def test_a_hook_holding_several_runs_leaves_the_refused_one_to_the_duty_and_waits_on(self):
+        self.longest_step(1.0)
+        put_right = self.refuse("needs-owner")
+        with self.runner(retained=True):
+            chosen = rewake._first_due(self.hold_both())
+        self.assertEqual(chosen[0].attempt_id, self.owner)   # its open notice first
+        code, body = self.carry_claimed(chosen[1], retained=True)
+        self.assertEqual(code, 2)
+        self.prompt(self.notification(body))
+        seen = []
+
+        def meanwhile():
+            # The hook lives on for the open run; the duty does not wait for it to die.
+            if self.arm_state(self.owner) == "ended" and not seen:
+                seen.append(self.arm_state(self.OTHER))
+                put_right()
+                self.runner_resumes_the_duty()
+                seen.append([record["state"] for record in self.records()])
+
+        claims = self.hold_both()
+        with mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "10"}), \
+             self.runner(meanwhile, retained=True):
+            self.assertIsNone(rewake._first_due(claims))
+        self.assertEqual(seen, ["waiting", ["pending"]])
+        self.assertEqual((self.arm_state(self.owner), self.arm_state(self.OTHER)), ("ended", "lapsed"))
+        self.assert_the_completion_arrives_once()
 
 
 if __name__ == "__main__":

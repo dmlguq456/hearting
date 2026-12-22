@@ -2956,7 +2956,7 @@ class _Takeover:
                     mock.patch.object(check, '_agents', return_value=[]), \
                     mock.patch.object(check, '_session_liveness', return_value='ended'), \
                     mock.patch.object(self.ho, 'lineage_graph', return_value=SimpleNamespace(
-                        ledger_rows={self.seat.key: [row]}, ledger_keys={})), \
+                        ledger_rows={self.seat.key: [row]}, ledger_keys={}, unread_seats=frozenset())), \
                     mock.patch.object(self.ho, '_chain_end', return_value=(self.A[1] + '2', 'successor')), \
                     mock.patch.object(self.ho, 'read_snapshot', return_value=None), \
                     mock.patch.object(self.tidy, 'tidy_lineage_edge',

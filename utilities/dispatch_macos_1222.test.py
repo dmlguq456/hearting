@@ -6,8 +6,8 @@ Real processes on this machine, seen as a Mac shows them (``fixtures/macos_host.
 environment of Apple's own programs. The three things this has to show:
 
 1. the launch identity is complete, so the worker is released (``UnitRouteTest``);
-2. when the work ends the cleanup watch ends and nothing of it is left (``UnitRouteTest``,
-   ``AdapterStartTest``, ``ReapWatchTest``, ``ForegroundParentTest``, ``VerificationLeaseTest``);
+2. when the work ends, or is told to, the cleanup watch ends and nothing of it is left (``UnitRouteTest``,
+   ``AdapterStartTest``, ``ReapWatchTest``, ``StopTest``, ``ForegroundParentTest``, ``VerificationLeaseTest``);
 3. no live work is called dead only because there is no ``/proc`` (``LivenessTest``).
 """
 import os, sys  # noqa: E401
@@ -140,15 +140,11 @@ class ProcessRowTest(unittest.TestCase):
             buffer, answers.get(f"f{flavor}", {}).get((pid, arg) if flavor == 3 else pid, b""))
         return mock.patch.object(process_row, "_library", return_value=library)
 
-    def test_unique_ids_and_the_coalition_are_read_at_their_offsets(self):
-        unique = bytes(16) + struct.pack("=QQ", 9001, 1) + bytes(24)
+    def test_the_coalition_and_the_memory_are_read_at_their_offsets(self):
         task = struct.pack("=QQ", 1 << 40, 4096) + bytes(80)
-        with self.reads(f17={10: unique}, f20={10: struct.pack("=5Q", 77, 78, 0, 0, 0)}, f4={10: task}):
+        with self.reads(f20={10: struct.pack("=5Q", 77, 78, 0, 0, 0)}, f4={10: task}):
             self.assertEqual((process_row.resident_bytes(10), process_row.resident_bytes(11)), (4096, None))
-            self.assertEqual(process_row.started_by(10), (9001, 1))
-            self.assertEqual(process_row.coalition(10), 77)
-            self.assertIsNone(process_row.started_by(11))
-            self.assertIsNone(process_row.coalition(11))
+            self.assertEqual((process_row.coalition(10), process_row.coalition(11)), (77, None))
 
     def test_a_zombie_is_present_a_missing_process_is_missing_and_an_unread_one_is_neither(self):
         zombie = bytearray(136)
@@ -333,6 +329,21 @@ class ReapWatchTest(MacTest):
         self.assertEqual(self.own(), {})
 
     ORPHAN = "subprocess.run(['/bin/sh', '-c', '/bin/sleep 300 & exit 0'], start_new_session=True)"
+    LATE_EXEC = "subprocess.run(['/bin/sh', '-c', '(/bin/sleep 1; exec /bin/sleep 300) & exit 0'], start_new_session=True)"
+
+    def test_an_apple_orphan_is_unknown_whether_its_parent_ended_before_or_after_its_exec(self):
+        for left in (self.ORPHAN, self.LATE_EXEC):
+            with self.subTest(left=left):
+                self.start(sys.executable, "-c", "import subprocess\n" + left, env={TAG: "att-x"}).wait(30)
+                (orphan,) = wait_for(lambda: [pid for pid, line in self.own().items() if line.startswith("/bin/sleep 300")], 20)
+                self.assertEqual(self.ask('''
+import json, sys, process_row as R
+pid = int(sys.argv[1])
+try: told = [word.decode() for word in R.lineage_environ(pid)]
+except PermissionError: told = "unknown"
+print(json.dumps([R.row(pid)["parent"], told, R.coalition(pid) == 7000]))
+''', orphan), [1, "unknown", True])
+                self.end_all()
 
     def test_an_apple_orphan_nobody_can_attribute_is_named_and_left_alone_once_the_work_finished(self):
         meta, watcher = self.leave(self.ORPHAN)
@@ -356,14 +367,100 @@ class ReapWatchTest(MacTest):
                                   "print(json.dumps([q.state, q.blocker.split('=')[0]]))", json.dumps(meta)),
                          ["unverifiable", "blocker_pid"])
 
-    def test_what_launchd_or_another_application_started_never_holds_the_work(self):
-        for origin in ("launchd", "application"):
-            with self.subTest(origin=origin):
-                _meta, watcher = self.leave(
-                    f"import os; os.environ[{macos_host.ORIGIN!r}] = {origin!r}; " + self.ORPHAN, finished=False)
-                self.assertEqual(watcher.wait(30), 0)
-                self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
-                self.assertNotIn("attempt_descendant_residue", self.row())
+    def test_what_launchd_started_for_another_application_never_holds_the_work(self):
+        _meta, watcher = self.leave(
+            f"import os; os.environ[{macos_host.ORIGIN!r}] = 'application'; " + self.ORPHAN, finished=False)
+        self.assertEqual(watcher.wait(30), 0)
+        self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
+        self.assertNotIn("attempt_descendant_residue", self.row())
+
+    def test_an_apple_program_older_than_the_work_never_holds_it_though_they_share_an_application(self):
+        # The terminal application itself: launchd's child, and every session in it has its coalition.
+        self.start("/bin/sh", "-c", "/bin/sleep 300 & exit 0", start_new_session=True).wait(30)
+        time.sleep(1.1)  # a start is told in whole seconds
+        _meta, watcher = self.leave("", finished=False)
+        self.assertEqual(watcher.wait(30), 0)
+        self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
+
+
+class StopTest(MacTest):
+    """(2) A worker told to stop stops, whatever Apple program its own process group holds."""
+
+    LEAVE = "import subprocess, sys, time\nsubprocess.run(['/bin/sh', '-c', '/bin/sleep %d & exit 0'])\n"
+    ASK = '''
+import json, sys
+import route_parent_close as P
+jobs, attempt, resources = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+P._known_resources = lambda *_: resources
+agents, observed, _kept = P._classify_agent_processes(P._rows(P.jobs_path(jobs))[attempt][1], resources)
+answer = P.stop_attempt(attempt, jobs=jobs)
+print(json.dumps([sorted(pid for pid, _start in agents), observed,
+                  [answer[key] for key in ("state", "status", "stopped_attempts", "pending_attempts")]]))
+'''
+
+    def left(self, seconds):
+        """The one ``/bin/sleep <seconds>`` its parent left behind."""
+        (pid,) = wait_for(lambda: [pid for pid, line in self.own().items() if line.startswith(f"/bin/sleep {seconds} ")], 20)
+        return pid
+
+    def worker(self, code):
+        """An open worker that runs ``code`` in a session of its own, in a private registry."""
+        self.attempt, self.jobs = unique_attempt_id("att-stop"), self.root / "jobs.log"
+        worker = self.start(sys.executable, "-c", code, env={TAG: self.attempt}, start_new_session=True,
+                            stdin=subprocess.PIPE, text=True)
+        self.addCleanup(worker.stdin.close)
+        rows = (("owner", ROW.replace("depth=2", "depth=1").replace("type=stage", "type=owner") + ",attempt_id=att-owner"),
+                ("worker", ",".join((ROW, f"attempt_id={self.attempt},parent_attempt_id=att-owner,launch_lifecycle=detached",
+                                     *(f"{key}={value}" for key, value in self.identity(worker.pid).items())))))
+        self.jobs.write_text("".join(f"2026-12-23T00:00:00Z\topen\t/repo\t/wt\t{slug}\t{words}\n" for slug, words in rows))
+        return worker
+
+    def stop(self, resources=()):
+        return self.ask(self.ASK, self.jobs, self.attempt, json.dumps(resources),
+                        env={"HARNESS_STATE_ROOT": str(self.root / "state"), TAG: "att-owner"})
+
+    STOPPED = property(lambda self: ["cancelled", "done", [self.attempt], []])
+
+    def test_a_stop_ends_the_worker_and_the_apple_orphan_in_its_group(self):
+        worker = self.worker(self.LEAVE % 300 + "time.sleep(300)\n")
+        orphan = self.left(300)
+        self.assertEqual(os.getpgid(orphan), worker.pid)
+        self.assertEqual(self.stop(), [sorted((worker.pid, orphan)), True, self.STOPPED])
+        worker.wait(10)
+        self.assertEqual(self.own(), {})
+
+    def test_an_orphan_that_outlived_its_worker_is_ended_too(self):
+        worker = self.worker(self.LEAVE % 300 + "sys.stdin.readline()\n")
+        orphan = self.left(300)
+        worker.communicate("go\n", timeout=30)
+        self.assertEqual(self.stop(), [[orphan], True, self.STOPPED])
+        self.assertEqual(self.own(), {})
+
+    def test_a_compute_run_and_the_orphan_it_left_keep_running(self):
+        # A registered run starts in a session of its own, so nothing of it is ever in the worker's group.
+        payload = ("import os; os.environ['HEARTING_COMPUTE_RUN_ID'] = 'run-1'; subprocess.Popen([sys.executable, '-c', "
+                   + repr(self.LEAVE % 301 + "time.sleep(300)\n") + "], start_new_session=True)\n")
+        worker = self.worker(self.LEAVE % 300 + payload + "time.sleep(300)\n")
+        orphan, kept = self.left(300), self.left(301)
+        run = os.getpgid(kept)
+        self.assertNotEqual(run, worker.pid)
+        agents, observed, _answer = self.stop([{"kind": "compute", "run_id": "run-1", "state": "running", "record": "-"}])
+        self.assertEqual((agents, observed), (sorted((worker.pid, orphan)), True))
+        worker.wait(10)
+        self.assertEqual(set(self.own()), {run, kept})
+
+    def test_another_users_process_in_the_group_still_leaves_the_stop_unknown(self):
+        # Without the fixture's mark it reads as a `sudo` child does: its group, and nothing else.
+        worker = self.worker("import subprocess, time\nsubprocess.run(['/bin/sleep', '302'], env={})\n")
+
+        def foreign():
+            return [int(name) for name in filter(str.isdigit, os.listdir("/proc")) if int(name) != worker.pid
+                    and process_row.row(int(name)) and process_row.row(int(name))["pgid"] == worker.pid]
+
+        (other,) = wait_for(foreign, 20)
+        self.addCleanup(lambda: other in foreign() and os.kill(other, signal.SIGKILL))
+        self.assertEqual(self.stop()[1:], [False, ["termination-pending", "open", [], [self.attempt]]])
+        self.assertIsNone(worker.poll())
 
 
 class OrphanWatchTest(MacTest):
@@ -489,6 +586,7 @@ for event in ({"type": "item.completed", "item": {"type": "agent_message", "text
         env = {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "HOME": str(root), "AGENT_HOME": str(ROOT),
                "AGENT_ARTIFACT_ROOT": str(root / ".agent_reports"), "AGENT_DISPATCH_JOBS": str(jobs), "FAKE_RAN": str(root / "ran"),
                "AGENT_DISPATCH_ATTEMPT_ID": "att-parent", "XDG_STATE_HOME": str(root / "state"),
+               "FLEET_TITLE_DISABLE": "1",  # a title is asked of a real CLI on PATH, with its model
                "XDG_CONFIG_HOME": str(root / "config")}
         return ([sys.executable, "-c", cls.WRAPPER, str(ROOT), adapter, json.dumps(argv)],
                 {"cwd": repo, "env": env, "capture_output": True, "text": True, "timeout": 120}, jobs, attempt)
@@ -534,14 +632,19 @@ class VerificationLeaseTest(MacTest):
     LEASE = (sys.executable, str(ROOT / "utilities/verification-background-lease.py"), "--timeout", "60")
 
     def test_the_command_keeps_its_result_and_a_detached_process_ends_with_it(self):
-        left = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', \"import subprocess; "
-                "subprocess.run(['/bin/sleep', '300'])\"], start_new_session=True); print('ran'); sys.exit(3)")
+        # The command ends only once the Apple program is up: one that starts while its parent is being
+        # ended is an orphan nobody saw, which the lease cannot tell (process_row.lineage_environ).
+        left = ("import subprocess, sys; up = subprocess.Popen([sys.executable, '-c', \"import subprocess; "
+                "sleep = subprocess.Popen(['/bin/sleep', '300'], stdout=-3, stderr=-3); print(sleep.pid, flush=True); sleep.wait()\"],"
+                " start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True);"
+                " print(up.pid, up.stdout.readline().strip()); sys.exit(3)")
         for option in ((), ("--require-subreaper",)):
             with self.subTest(option=option):
                 done = subprocess.run([*self.LEASE, *option, "--", sys.executable, "-c", left], env=self.env,
                                       capture_output=True, text=True, timeout=60)
-                self.assertEqual((done.returncode, done.stdout), (3, "ran\n"), done.stderr)
-                self.assertIn("verification-scope-ended", done.stderr)
+                self.assertEqual(done.returncode, 3, done.stderr)
+                ended = done.stderr.partition("verification-scope-ended pids=")[2].split("\n")[0].split(",")
+                self.assertEqual(sorted(ended), sorted(done.stdout.split()), done.stderr)
                 self.assertEqual(self.own(), {})
 
     def test_an_opencode_start_reads_its_version_and_a_stalled_inspection_is_ended(self):
@@ -575,7 +678,7 @@ class UnitRouteTest(MacTest):
             subprocess.run(["git", "-C", str(project), *words], check=True, capture_output=True)
         env = {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "AGENT_HOME": str(ROOT), "HOME": str(self.root),
                "XDG_STATE_HOME": str(self.root / "state"), "XDG_CONFIG_HOME": str(self.root / "config"),
-               "FAKE_RAN": str(ran), "CLAUDE_CODE_SESSION_ID": SESSION, "CLAUDECODE": "1"}
+               "FAKE_RAN": str(ran), "CLAUDE_CODE_SESSION_ID": SESSION, "CLAUDECODE": "1", "FLEET_TITLE_DISABLE": "1"}
         done = subprocess.run([sys.executable, str(ROOT / "utilities/capability-route.py"), "compose", "--start", "--unit",
                                "general/explore", "--slug", "mac-unit", "--prompt-file", "brief.txt", "--pin", "worker=claude"],
                               cwd=project, env={**self.env, **env}, capture_output=True, text=True, timeout=180)

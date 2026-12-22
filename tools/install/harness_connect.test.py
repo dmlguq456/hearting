@@ -141,6 +141,28 @@ class ConnectTest(Home):
                     hint = harness_connect._hint({"harness": name, **row, **change}, t)
                     self.assertIn(said, hint) if said else self.assertIsNone(hint)
 
+    def test_the_settings_window_reads_the_same_rows_and_lines(self):
+        for name in ALL:
+            self.bin = Path(self.tmp.name) / f"cli-{name}"      # a folder of its own: this CLI is not there yet
+            self.bin.mkdir()
+            with self.subTest(name=name), mock.patch.dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin"):
+                other = next(h for h in ALL if h != name)
+                self.cli(other)
+                self.policy([other])
+                self.assertEqual({key: harness_connect.readings(ALL)[name][key] for key in ("installed", "connected", "why", "login")},
+                                 {"installed": False, "connected": False, "why": "absent", "login": harness_connect.LOGIN[name]})
+                self.assertIn(harness_connect.readings(ALL)[name]["hint"], self.connect(name)["lines"][0])   # what connect would say
+                self.cli(name, signed=False)
+                read = harness_connect.readings(ALL)[name]
+                self.assertEqual(read["why"], "login")
+                self.assertIn("  " + read["hint"], harness_connect.status(ALL)["lines"])
+                self.cli(name)
+                self.assertEqual(harness_connect.readings(ALL)[name]["why"], "ready")
+                self.connect(name)
+                self.assertEqual([harness_connect.readings(files)[name]["why"] for files in (ALL, (other,))], [None, "files"])
+        self.policy([], text="schema_version: 3\nharnesses:\n  enabled: []\n")
+        self.assertEqual(harness_connect.readings(ALL), {})
+
     def test_a_cli_that_does_not_answer_is_unknown_not_signed_out(self):
         self.cli("claude")
         with mock.patch.object(harness_connect, "_signed_in", return_value=None):

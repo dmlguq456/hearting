@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -750,7 +751,7 @@ class CompletionMarkerTest(unittest.TestCase):
                     if registered_after_observation else "2026-07-19T00:00:00Z")
         review = evidence.parent / "_internal" / "plan_reviews" / "round_1.md"
         review.parent.mkdir(parents=True, exist_ok=True)
-        review.write_text("plan-check passes the amended plan\n", encoding="utf-8")
+        review.write_text("## Verdict: PASS\n\nplan-check passes the amended plan\n", encoding="utf-8")
         self.write_row("open", "plan-check-r1", "att-consumed-pc", "worker_type=review",
                        node_id="plan-check", ts=launched)
         ROUTE.complete_node(route, nodes["plan-check"], "plan-check", review, self.jobs, "att-consumed-pc")
@@ -809,7 +810,7 @@ class CompletionMarkerTest(unittest.TestCase):
             launched = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             review = evidence.parent / "_internal" / "plan_reviews" / "round_1.md"
             review.parent.mkdir(parents=True, exist_ok=True)
-            review.write_text("plan-check consumes B\n", encoding="utf-8")
+            review.write_text("## Verdict: PASS\n\nplan-check consumes B\n", encoding="utf-8")
             self.write_row("open", "plan-check-r1", "att-auto-consumed-pc",
                            "worker_type=review", node_id="plan-check", ts=launched)
             ROUTE.complete_node(route, nodes["plan-check"], "plan-check", review,
@@ -898,7 +899,7 @@ class CompletionMarkerTest(unittest.TestCase):
                 attempt_id = f"att-source-consumer-{node_id}"
                 evidence = _plan_evidence.parent / "_internal" / "source-revision" / f"{node_id}.md"
                 evidence.parent.mkdir(parents=True, exist_ok=True)
-                evidence.write_text(f"{node_id} consumed the current source\n", encoding="utf-8")
+                evidence.write_text(f"## Verdict: PASS\n\n{node_id} consumed the current source\n", encoding="utf-8")
                 self.write_source_bound_row("open", node_id, attempt_id,
                                            node_id=node_id, ts=launched)
                 result = self.complete(route_path, node_id, evidence,
@@ -2399,7 +2400,7 @@ class CompletionMarkerTest(unittest.TestCase):
         node = by_id["plan-check"]
         self.write_row("open", "plan-check-r1", "att-census-pc-r1", "worker_type=review", node_id="plan-check")
         evidence = self.base / "plan-check.md"
-        evidence.write_text("plan-check passes\n", encoding="utf-8")
+        evidence.write_text("## Verdict: PASS\n\nplan-check passes\n", encoding="utf-8")
         with mock.patch.dict(os.environ, self.base_env(), clear=True):
             marker, _ = ROUTE.complete_node(route, node, "plan-check", evidence, self.jobs, "att-census-pc-r1")
         self.assertEqual(marker.get("round_census"), {
@@ -3475,7 +3476,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "review-pass", "att-original-pass", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-original-pass")
         passed = self.base / "review-pass.md"
-        passed.write_text("independent PASS on original plan\n")
+        passed.write_text("## Verdict: PASS\n\nindependent PASS on original plan\n")
         result = self.complete(path, "plan-check", passed, jobs=self.jobs, attempt_id="att-original-pass")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         plan.write_text("corrected plan\n")
@@ -3585,7 +3586,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "plan-check-r1", "att-stale-r1", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-stale-r1")
         passed = self.base / "plan-check-pass.md"
-        passed.write_text("round 1: PASS\n", encoding="utf-8")
+        passed.write_text("## Verdict: PASS\n\nround 1\n", encoding="utf-8")
         first = self.complete(route_path, "plan-check", passed, jobs=self.jobs, attempt_id="att-stale-r1")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(json.loads((directory / "plan-check.json").read_text())["attempt_id"], "att-stale-r1")
@@ -3606,7 +3607,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.write_row("running", "plan-check-r1", "att-old-r1", "worker_type=review", node_id="plan-check")
         self._reap_real_process("att-old-r1")
         passed = self.base / "plan-check-pass.md"
-        passed.write_text("round 1: PASS\n", encoding="utf-8")
+        passed.write_text("## Verdict: PASS\n\nround 1\n", encoding="utf-8")
         self.assertEqual(self.complete(route_path, "plan-check", passed, jobs=self.jobs,
                                        attempt_id="att-old-r1").returncode, 0)
         r2 = self.review_blocking_row("att-old-r2", 2)
@@ -3929,6 +3930,111 @@ class CompletionMarkerTest(unittest.TestCase):
     def deliveries(self):
         import dispatch_pending_delivery as P
         return sorted(P.record_directory(self.base, self.LOST_WATCHER_SID).glob("delivery-*.json"))
+
+    # A depth-1 leg (unit, review, frame) whose watcher cannot close it -------------
+    # (12-22: a reboot ends the worker and its watcher together. The runner settled only
+    # owners, so a review unit from 11-27 was still open 25 days later, its parent untold.)
+    def dead_leg(self, attempt_id, *, worker_type="review", result=True, rebooted=True,
+                 watcher=None, **changes):
+        import resource_run_registry as R
+        if getattr(self, "leg_template", None) is None:
+            self.leg_template = self.lost_watcher_attempt("att-leg-template") and self.read_row("att-leg-template")[1]
+            self.leg_route = ROUTE.compose_route(
+                capability=None, capability_mode=None, shape=None, graph=None, slug="dead-leg",
+                cwd=self.repo, artifact_root=self.artifact, unit="qa/code-review", spec_read="fixture",
+                unassigned=True, registered_headless_evidence={"candidates": [{
+                    "harness": "claude", "surface": "registered-headless", "transport": "headless",
+                    "status": "supported", "probe_source": "fixture", "probe_time": "2026-10-08T00:00:00Z"}]})
+            self.write_route(self.leg_route, self.leg_route["route_id"] + ".json")
+        node = self.leg_route["nodes"][0]
+        log = self.base / f"{attempt_id}.claude.jsonl"
+        log.write_text(Path(self.leg_template["log_file"]).read_text() if result else "", encoding="utf-8")
+        meta = {**self.leg_template, "attempt_id": attempt_id, "log_file": str(log),
+                "dispatch_depth": "1", "worker_type": worker_type, "launch_started": "1",
+                "capability": "unit", "route_file": str(self.current_route_file), "parent_attempt_id": None,
+                "route_id": self.leg_route["route_id"], "route_hash": self.leg_route["route_hash"],
+                "registry_digest": self.leg_route["registry_digest"], "route_node": node["id"],
+                "completion_gate": node["completion_gate"],
+                **({"reap_watch_pid": str(watcher)} if watcher else {}), **changes}
+        staged = self.base / "jobs.next"      # a registry write replaces the file, as the real writer does
+        staged.write_text("\t".join((
+            "2026-07-19T00:00:00Z", "open", str(self.repo), str(self.repo), "leg",
+            ",".join(f"{key}={value}" for key, value in meta.items() if value is not None))) + "\n",
+            encoding="utf-8")
+        staged.replace(self.jobs)
+        state = self.artifact / ".runtime/model-worker-governor/state.json"
+        state.unlink(missing_ok=True)
+        if rebooted:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text(json.dumps({"claims": {"token": {"claimant_identity": {
+                "pid": int(meta["pid"]), "starttime": meta["pid_start"],
+                "pid_namespace": int(re.search(r"[0-9]+", meta["pid_ns"]).group()),
+                "boot_id": "10000094-0000-4000-8000-0000000000a3",
+                "boot_host": R.boot_identity()["boot_host"]}}}}), encoding="utf-8")
+        return meta
+
+    def runner_pass(self, times=2):
+        import dispatch_batch_obligations as B
+        import peer_obligations
+        context = B.OwnerSettlementReadContext()
+        self.addCleanup(context.close)
+        with mock.patch.dict(os.environ, self.base_env(), clear=True), \
+             mock.patch.object(peer_obligations, "service_script", return_value=(self.base / "none.py", {}, None)), \
+             mock.patch.object(peer_obligations, "ensure_normal_runner"):
+            for _ in range(times):
+                B.ensure_observers(self.jobs, settlement_context=context)
+
+    def told(self):
+        """Every notice stored for the parent: its attempts and its kind (a completion has none)."""
+        return [(record["attempt_ids"], record["receipt"].get("kind"))
+                for record in (json.loads(path.read_text()) for path in self.deliveries())]
+
+    def test_runner_closes_a_leg_a_reboot_ended_and_tells_its_parent_once(self):
+        # The recorded watcher PID belongs to another live process now, as after a reboot.
+        reused = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(reused.wait, 5)
+        self.addCleanup(reused.kill)
+        for worker_type in ("review", "support", "frame"):
+            for result, note in ((False, "dead-"), (True, "completed-marker")):
+                with self.subTest(worker_type=worker_type, result=result):
+                    for path in self.deliveries():
+                        path.unlink()
+                    attempt = f"att-leg-{worker_type}-{int(result)}"
+                    # A PASS of a real unit also completes its artifact cycle, which this fixture has not.
+                    self.dead_leg(attempt, worker_type=worker_type, result=result, watcher=reused.pid,
+                                  workflow_completion=None if result else "runtime-v1")
+                    self.runner_pass()
+                    status, meta = self.read_row(attempt)
+                    self.assertEqual(status, "done", meta)
+                    self.assertTrue(meta["note"].startswith(note), meta["note"])
+                    self.assertEqual(self.told(), [([attempt], None)])  # and no stall notice beside it
+
+    def test_runner_closes_a_leg_only_when_nobody_else_will(self):
+        watcher = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(watcher.wait, 5)
+        self.addCleanup(watcher.kill)
+        worker = D.process_launch_identity(watcher.pid)
+        cases = (
+            ("its-watcher-still-runs", dict(watcher=watcher.pid), "open"),
+            ("its-wrapper-may-close-it", dict(launch_lifecycle="foreground-scoped"), "open"),
+            ("its-process-lives", dict(worker), "open"),
+            ("no-process-was-recorded", dict(pid=None, pid_start=None, pgid=None), "open"),
+            ("no-parent-to-tell", dict(parent_sid=None), "open"),
+            ("its-watcher-is-gone", {}, "done"),
+        )
+        for name, changes, expected in cases:
+            with self.subTest(name):
+                for path in self.deliveries():
+                    path.unlink()
+                self.dead_leg("att-leg-held", rebooted=False, **changes)
+                before = self.jobs.read_bytes()
+                self.runner_pass(times=1)
+                self.assertEqual(self.read_row("att-leg-held")[0], expected)
+                if expected == "open":
+                    self.assertEqual(self.jobs.read_bytes(), before)
+                    self.assertNotIn((["att-leg-held"], None), self.told())
+                else:
+                    self.assertEqual(self.told(), [(["att-leg-held"], None)])
 
     def test_readiness_takes_the_step_of_a_lost_reap_watcher(self):
         route = self.lost_watcher_attempt("att-lost-watcher")

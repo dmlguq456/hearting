@@ -155,7 +155,13 @@ class StewardScenarioTest(unittest.TestCase):
                 with self.subTest(harness=harness, step=step["label"]):
                     for paragraph in ("about work you started", "polling loop", "re-invocation"):
                         self.assertNotIn(paragraph, step["text"])
+                    # The measured tree speaks Korean; 0 would mean the header was not recognized.
+                    self.assertGreater(step["fixed_header_chars"], 0)
                     self.assertLessEqual(step["fixed_header_chars"], 170)
+        # The English wording of the same header keeps the same limit and stays free of them.
+        self.assertLessEqual(len(sweep.NOTICE_DELIVERY_HEADER), 170)
+        for paragraph in ("about work you started", "polling loop", "re-invocation"):
+            self.assertNotIn(paragraph, sweep.NOTICE_DELIVERY_HEADER)
 
 
 # The notice header v4.32.4 shipped (frozen bytes): what it already sent is still recognized.

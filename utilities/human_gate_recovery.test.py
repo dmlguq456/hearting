@@ -454,6 +454,7 @@ class M4LeaseRecovery(GatewayFixture):
         self.assertEqual(row["state"], "claimed")
         self.assertEqual(row["claim_owner"], self.watcher.owner)
         self.assertGreater(row["claim_deadline_ns"], CF.time.monotonic_ns())
+        self.clock = CF.time.monotonic_ns()  # the claim is on the real clock; setUp's reading predates it
         self.one()
         self.assertEqual(self.record(), row)
         self.assertEqual(self.transport_calls, 1)

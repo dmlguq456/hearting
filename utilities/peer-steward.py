@@ -67,10 +67,11 @@ from types import SimpleNamespace
 _UTILITIES_DIR = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(_UTILITIES_DIR))
-from dispatch_contract import (pidfd_open, process_start_ticks, resolve_agent_home,
+from dispatch_contract import (pidfd_open, process_namespace_identity, process_start_ticks, resolve_agent_home,
                                resolve_dispatch_state_root)  # noqa: E402
 from parent_next_directive import steward_fields  # noqa: E402
 import peer_obligations  # noqa: E402
+import process_row  # noqa: E402
 from process_row import descriptor_path  # noqa: E402
 import shared_readiness  # noqa: E402
 import dispatch_batch_obligations  # noqa: E402
@@ -151,7 +152,7 @@ from peer_steward_duties import (  # noqa: F401
     _external_obligation_signature, _external_obligation_snapshot,
     _external_obligation_snapshot_unchanged, _herdr_lags, _lineage_components,
     _live_recipients, _marker_remainder, _native_trust_reason, _obligation_retry_fingerprint,
-    _open_run_ids, _opencode_left_text, _peer_history_order,
+    _open_run_ids, _peer_history_order,
     _prefill_live_inboxes, _prefill_recipient_inbox, _prompt_carrier_note, _proven_session,
     _prune_received_peer_history, _publish_lineage_rows_duty, _publish_peer_indexes,
     _publish_run_states, _publish_steward_relations, _purge_retired_archives, _REF_LOCK_NAME,
@@ -1256,13 +1257,8 @@ def _pane_is_managed(pane):
         pid = process.get("pid")
         if not pid:
             continue
-        try:
-            with open("/proc/%d/environ" % int(pid), "rb") as fh:
-                raw = fh.read()
-        except Exception:
-            continue
         if any(entry.startswith(_MANAGED_ENV_MARK.encode() + b"=")
-               for entry in raw.split(b"\0")):
+               for entry in process_row.environ(pid) or ()):
             return True
     return False if processes else None
 
@@ -3253,12 +3249,15 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
             _schedule_message_obligation(row, "")
             return True
     tail = f" handover={handover}" if handover else ""
-    body = (f"[retire] {retired_name} normal-exit{tail} — the retire you booked "
-            "has completed; continue with the successor seat.")
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    # A window with no name is told by its pane address; "-" only when no pane is known either.
+    named = retired_name if retired_name not in (None, "", "-") else identity.get("pane") or "-"
+    body = _retire_text(
+        "notice.retire.result",
+        "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
+        "continue with the successor seat.", name=named, tail=tail)
     receipt = "retire-complete"
     if outcome != "normal-exit":
-        identity = (duty.get("intent") or {}).get("identity") or {}
-        named = retired_name if retired_name not in (None, "", "-") else identity.get("pane")
         if outcome == "held":
             receipt = "retire-held"
             body = _retire_text(
@@ -5124,7 +5123,7 @@ def cmd_watch_run(args):
             target_start = expected_agent.get("pid_start")
             target_ns = expected_agent.get("pid_namespace")
             if (type(target_pid) is int and target_start and target_ns
-                    and target_ns == os.readlink("/proc/self/ns/pid")):
+                    and target_ns == process_namespace_identity()):
                 if native_lifetime(expected_agent.get("harness"),
                                    expected_agent.get("session_id"),
                                    pid=target_pid, pid_start=target_start,
@@ -6007,9 +6006,9 @@ def _prompt_foreground_proof(pane, harness, expected_sid):
     pid, start = foreground["pid"], foreground["start"]
     if _proc_start_ticks(pid) != start:
         return None
+    namespace = process_namespace_identity(pid)
     try:
-        namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        if (namespace != os.readlink("/proc/self/ns/pid")
+        if (not namespace or namespace != process_namespace_identity()
                 or _proc_start_ticks(pid) != start
                 or not attachment and _prompt_process_session(pane, harness, info) != (expected_sid, None)):
             return None
@@ -6248,7 +6247,7 @@ def _watch_readiness_result(target, native_state, identity, result, server, *,
             or current.get("pane_id") not in {identity.get("pane"), "-"}
             or current.get("pid") != expected_pid
             or str(current.get("pid_start") or "") != expected_start
-            or current.get("pid_namespace") != os.readlink("/proc/self/ns/pid")):
+            or current.get("pid_namespace") != process_namespace_identity()):
         return SimpleNamespace(state="unknown", reason="shared-readiness-native-identity-changed")
     native_identity = {
         "harness": identity["harness"], "session_id": identity["session_id"],
@@ -6961,6 +6960,19 @@ def _registered_runtime_disposition(metadata):
         return None
 
 
+def _sent_by_another_duty(record, owner, store, recipient):
+    """Whether another duty of this same completion already sent it to ``recipient`` and that transfer is still on its
+    way. Each session that held the job may have left a duty; the lease of one says nothing about its transfer."""
+    sender = str(record.get("claim_owner") or "")
+    if record.get("state") != "sent-ambiguous" or not sender.startswith("retained-rewake:") or sender == owner:
+        return False
+    ref = ((store.get(sender.removeprefix("retained-rewake:")) or {}).get("observation") or {}).get("transfer_ref")
+    transfer = (peer_message._read_pending(ref) if ref else None) or {}
+    to = transfer.get("to") or {}
+    return ((to.get("harness"), to.get("session_id")) == recipient
+            and transfer.get("state") in {"pending", "queued", "unverified"})
+
+
 def _resume_registered_obligation(duty, store, *, read_context=None):
     """Wake an exact restored recipient through the existing durable peer courier."""
     intent = duty.get("intent") or {}
@@ -7096,10 +7108,11 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                              cleanup="complete")
                 return
             # A missing record is the waiting carrier's to make. While the
-            # armed hook is alive it is that carrier and this pass leaves the
-            # row to it; once the hook is gone this retained duty is its
-            # successor and makes the record through the same shared creator.
-            if (holder and (arm or {}).get("state") != "lapsed"
+            # armed hook watches the row it is that carrier and this pass leaves
+            # the row to it; once the hook is gone, or has ended this row's arm
+            # and lives on for another row, this retained duty is its successor
+            # and makes the record through the same shared creator.
+            if (holder and (arm or {}).get("state") not in {"lapsed", "ended"}
                     and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
                 return
             from dispatch_completion_join import ensure_completion_record
@@ -7142,8 +7155,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             return
     if transferred_is_current and transferred and transferred.get("state") in {"queued", "unverified"}:
         return  # The existing message courier owns this accepted/ambiguous send.
-    # A `lapsed` arm is not watched, even while its holder carries another row's wake.
-    if (not notice_id and holder and (arm or {}).get("state") != "lapsed"
+    if not notice_id and intent["carrier"] == "codex-native-queue" and recipient_harness == "codex":
+        import dispatch_batch_obligations
+        if dispatch_batch_obligations.courier_open(jobs, row.attempt_id):
+            return  # Its courier follows a Codex receiver itself; two senders would queue two copies.
+    # A `lapsed` or `ended` arm is not watched, even while its holder carries another row's wake.
+    if (not notice_id and holder and (arm or {}).get("state") not in {"lapsed", "ended"}
             and rewake._holder_alive(holder) and rewake._holder_alive(parent)):
         return
     old_server = _HERDR_SESSION
@@ -7224,7 +7241,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             _schedule_message_obligation(transferred, pane)
             return
         if not notice_id and row.status in {"open", "running"}:
-            records, _ = addressed_records(jobs.parent, intent["carrier"], recipient_sid)
+            records, _ = addressed_records(jobs.parent, parent_completion(recipient_harness)["carrier"], recipient_sid)
             record = next((r for r in records if row.attempt_id in (r.get("attempt_ids") or [])
                            and (is_human_gate_record(r) or
                                 r.get("receipt", {}).get("kind") == "supervision")), None)
@@ -7252,6 +7269,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if not (status.get("ok") and status.get("state") == "idle" and status.get("empty")):
                 return
         owner = "retained-rewake:" + duty["id"]
+        if record and _sent_by_another_duty(record, owner, store, (recipient_harness, recipient_sid)):
+            return
         if record and record.get("state") in {"claimed", "sent-ambiguous"}:
             pending.reclaim(jobs.parent, storage_recipient, delivery_id,
                             now_ns=time.monotonic_ns())
@@ -8259,7 +8278,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                     # pending so the notice TTL can end it like any other.
                     if (record.get("state") == "claimed"
                             and type(record.get("claim_deadline_ns")) is int
-                            and time.monotonic_ns() >= record["claim_deadline_ns"]):
+                            and not pending.claim_is_live(record)):
                         try:
                             pending.reclaim(root, storage_sid, record["delivery_id"],
                                             now_ns=time.monotonic_ns())
@@ -8646,8 +8665,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         # Only a verified still-pending transfer explains a legacy
                         # sent-ambiguous preparation; native ambiguity stays held.
                         if fresh.get("state") == "claimed" or prior and fresh.get("state") == "sent-ambiguous":
-                            deadline = fresh.get("claim_deadline_ns")
-                            if type(deadline) is not int or time.monotonic_ns() < deadline:
+                            if (type(fresh.get("claim_deadline_ns")) is not int
+                                    or pending.claim_is_live(fresh)):
                                 return
                             fresh = pending.reclaim(root, storage_sid, fresh["delivery_id"],
                                                     now_ns=time.monotonic_ns())
@@ -9208,9 +9227,10 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
                 read_context = PeerReadContext(registry_append_only=True)
                 observation_context = ObservationContext()
                 try:
-                    _reconcile_readiness_observations(
-                        store, duties, read_context=read_context,
-                        observation_context=observation_context, incarnation=incarnation)
+                    with _observation_process_scope():
+                        _reconcile_readiness_observations(
+                            store, duties, read_context=read_context,
+                            observation_context=observation_context, incarnation=incarnation)
                 except Exception:
                     pass
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
@@ -9699,14 +9719,13 @@ def _peer_reference_access_evidence(harness, sid, *, binding=None, native_owner=
             pid, start = native_owner
         else:
             return None
-        argv = [part.decode("utf-8", "replace") for part in
-                Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0") if part]
+        argv = [part.decode("utf-8", "replace") for part in process_row.argv(int(pid)) or () if part]
         evidence = {
             "schema": "peer-read-access-observation-v1",
             "observed_at": time.monotonic(),
             "recipient": {"harness": harness, "session_id": sid},
             "local_process": {"pid": int(pid), "start": str(start), "argv": argv,
-                              "pid_namespace": os.readlink(f"/proc/{int(pid)}/ns/pid")},
+                              "pid_namespace": process_namespace_identity(int(pid))},
         }
         return evidence if peer_message._reference_access_evidence_valid(evidence, recipient) else None
     except Exception:
@@ -9804,7 +9823,7 @@ def _codex_submission(sid, binding, pane, native_owner=None):
         if not in_pane or not session_shell._codex_current_root(pid, birth, sid):
             raise QueueDeliveryError("target-native-process-changed")
         # The seat's own native cells, never the framed pane with the shell's panel around them.
-        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or [], first_input=True):
+        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or []):
             raise QueueDeliveryError(reason)
         if _retire_pane_info(pane, timeout=0.25) != info or _proc_start_ticks(pid) != birth:
             raise QueueDeliveryError("target-native-process-changed")
@@ -9848,8 +9867,8 @@ def _window_first_input(identity):
     if identity.get("session_id") is not None or not isinstance(seat, list) or len(seat) != 2:
         return None
     try:
-        namespace = os.readlink(f"/proc/{int(seat[0])}/ns/pid")
-    except (OSError, ValueError, TypeError):
+        namespace = process_namespace_identity(int(seat[0]))
+    except (ValueError, TypeError):
         return None
     proof = {"schema": "peer-first-input-process-v1", "harness": identity.get("harness"),
              "pid": seat[0], "start": str(seat[1] or ""), "pid_namespace": namespace, "pane_id": pane}
@@ -11361,7 +11380,7 @@ def build_parser():
     p_request.add_argument("--synthesis", action="store_true", help=argparse.SUPPRESS)
     p_request.add_argument("--deadline", type=int, default=None, help="earlier discussion deadline as a Unix timestamp (default: 30 minutes)")
     p_request.add_argument("--route", action="append", default=None, metavar="ROUTE_ID",
-                           help="also hand this route you hold to the receiver (repeatable; same harness)")
+                           help="also hand this route you hold to the receiver (repeatable; any harness)")
     p_request.set_defaults(func=cmd_request)
 
     p_report = sub.add_parser("report", help="report on a request you received (final unless --partial)")

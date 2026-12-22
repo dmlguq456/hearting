@@ -1,11 +1,21 @@
 // Optional selected-session lifecycle; no question, peer or prompt classification.
 import net from 'node:net';
 import {readFileSync} from 'node:fs';
+// This process's start as the host reads it. macOS has no /proc: the host's own reader answers there.
+function ownStart(){
+  if(process.platform==='darwin'){
+    const reader=process.env.HEARTING_SHELL_PROCESS_ROW;
+    return process.getBuiltinModule('node:module').createRequire(reader)(reader).processRow(process.pid)?.start;
+  }
+  const stat=readFileSync('/proc/self/stat','utf8');
+  return stat.slice(stat.lastIndexOf(') ')+2).trim().split(/\s+/)[19];
+}
 export default {id:'hearting.session-shell',setup(ctx) {
   const endpoint=process.env.HEARTING_SHELL_SOCKET,token=process.env.HEARTING_SHELL_TOKEN;
   if(!endpoint||!token)return;
-  const stat=readFileSync('/proc/self/stat','utf8');
-  const start=stat.slice(stat.lastIndexOf(') ')+2).trim().split(/\s+/)[19];
+  let start;
+  try{start=ownStart();}catch{}
+  if(!start)return;  // the host takes no report without it; OpenCode itself goes on
   let sid='',disposed=false,generation=0,chain=Promise.resolve();
   let displayObservation={},displaySequence=0;
   function display(request){

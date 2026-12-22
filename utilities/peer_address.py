@@ -30,6 +30,8 @@ import re
 import sys
 from pathlib import Path
 
+import process_row
+
 HARNESSES = ("claude", "codex", "opencode")
 _SID = re.compile(r"^[A-Za-z0-9._-]{1,256}$")
 _TAG = re.compile(r"^\[([0-9a-fA-F]{2})\]$")
@@ -45,11 +47,13 @@ def _tools_path():
 
 def _environ(pid):
     try:
-        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
-    except (OSError, ValueError, TypeError):
+        raw = process_row.environ(int(pid))
+    except (ValueError, TypeError):
+        return None
+    if raw is None:
         return None
     env = {}
-    for item in raw.split(b"\0"):
+    for item in raw:
         key, sep, value = item.partition(b"=")
         if sep:
             env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
@@ -128,6 +132,34 @@ def _shell_rows():
         return []
 
 
+class NativeSessions(list):
+    """The live sessions read. ``unread`` names the harnesses that may have one more: a session
+    missing from the table is then unknown, not absent."""
+
+    unread = frozenset()
+
+
+def _own_pids(found):
+    """The pids of this uid's live processes, read now; what cannot be read is noted in ``found``."""
+    listed = process_row.own_pids() if sys.platform == "darwin" else process_row.pids()
+    if listed is None:
+        found.unread = frozenset(HARNESSES)
+        return
+    uid = os.getuid()
+    for pid in listed:
+        try:
+            if sys.platform == "darwin":
+                if process_row.live(pid) is None:
+                    continue
+            elif os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+        except OSError:
+            if sys.platform == "darwin":  # there and unread: it may be any harness's
+                found.unread = frozenset(HARNESSES)
+            continue
+        yield pid
+
+
 def native_sessions():
     """Live user-facing native TUIs of this uid: ``{harness, sid, pid, env}``.
 
@@ -136,7 +168,7 @@ def native_sessions():
     A registered worker or a service process is never a peer seat.
     """
     from pane_ownership import _native_session, _native_user_tui, _registered_worker, _runtime
-    found, seen = [], set()
+    found, seen = NativeSessions(), set()
     # A shell attachment is itself birth-bound proof of its native session process.
     for binding in _shell_rows():
         if binding.get("sid") == "-" and binding.get("harness") != "opencode":
@@ -153,19 +185,8 @@ def native_sessions():
         found.append({"harness": binding["harness"], "sid": sid, "pid": pid, "env": env,
                       "binding": binding})
         seen.add(pid)
-    uid = os.getuid()
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.isdigit() or int(entry) in seen:
-            continue
-        pid = int(entry)
-        try:
-            if os.stat(f"/proc/{pid}").st_uid != uid:
-                continue
-        except OSError:
+    for pid in _own_pids(found):
+        if pid in seen:
             continue
         harness, service = _runtime(pid)
         if harness not in HARNESSES or service or not _native_user_tui(pid, harness):
@@ -177,8 +198,18 @@ def native_sessions():
         env = _environ(pid)
         if env is None:
             continue
+        if harness == "codex" and not sid and sys.platform == "darwin":
+            from fleet.collectors import codex
+            if codex._tcp_listener_snapshot(0) is None:
+                # Its thread is told by the listener it holds, and no listener could be read.
+                found.unread |= {"codex"}
         found.append({"harness": harness, "sid": sid, "pid": pid, "env": env, "binding": None})
     return found
+
+
+def _not_found(sessions, reason):
+    """``(None, reason)`` when every session was read; an incomplete table cannot say it is not there."""
+    return None, "target-observation-unavailable" if getattr(sessions, "unread", ()) else reason
 
 
 def _registry_name(harness, sid):
@@ -213,6 +244,8 @@ def presence(harness, sid, *, sessions=None):
             from fleet.collectors import codex
             if codex.process_for_thread(sid):
                 return "present"
+        if harness in getattr(sessions, "unread", ()):
+            return "unknown"
     except Exception:
         return "unknown"
     # Not observed live. Callers that act on absence (expiry) still prove the
@@ -314,12 +347,15 @@ def window_seat(target, endpoint, sessions=None):
     ``sid`` is ``""`` while that session's id is not seen; ``sessions`` is one already-read
     ``native_sessions()`` table."""
     try:
+        sessions = native_sessions() if sessions is None else sessions
         matches = pane_sessions(target, endpoint, sessions)
     except Exception:
         return None, "target-observation-unavailable"
     seats = {(row["harness"], row["sid"]) for row in matches}
-    if len(seats) != 1:
-        return None, "target-pane-ambiguous" if seats else "target-pane-unresolved"
+    if not seats:
+        return _not_found(sessions, "target-pane-unresolved")
+    if len(seats) > 1:
+        return None, "target-pane-ambiguous"
     return (*next(iter(seats)), matches), None
 
 
@@ -382,12 +418,11 @@ def _started_window(target, started, endpoint, sessions, unselected):
         binding = row.get("binding") or {}
         birth = binding.get("native_start") if binding.get("native_pid") == row["pid"] else None
         if birth is None:
-            import process_row
             birth = (process_row.row(row["pid"]) or {}).get("start")
         if [row["pid"], str(birth or "")] == [process[0], str(process[1])]:
             found[pane] = seat
     if len(found) != 1:
-        return (None, "target-name-ambiguous") if found else (None, "target-name-not-found")
+        return (None, "target-name-ambiguous") if found else _not_found(sessions, "target-name-not-found")
     pane = next(iter(found))
     return _resolve_pane(pane, endpoint, unselected=unselected)
 
@@ -409,7 +444,7 @@ def _resolve_name(target, *, started=None, endpoint=None, unselected=False):
                 return _started_window(target, started, endpoint, sessions, unselected)
             except Exception:
                 return None, "target-observation-unavailable"
-        return None, "target-name-not-found"
+        return _not_found(sessions, "target-name-not-found")
     return _follow_parked(_identity(*next(iter(seats)))), None
 
 

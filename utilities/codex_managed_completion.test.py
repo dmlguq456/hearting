@@ -1889,7 +1889,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
         self.assertEqual([call.kwargs["delivery_target"] for call in deliver.call_args_list],
                          [SESSION, "successor-thread"])
         self.assertEqual([call.kwargs["allow_enqueue"] for call in deliver.call_args_list],
-                         [True, False])
+                         [True, True], "accepted by the old thread's queue only: the new one is given it once")
 
     def test_unchanged_delivery_uses_bounded_exponential_idle_observations(self):
         module = load_completion_module()
@@ -2335,7 +2335,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
              mock.patch.object(module, "current_session_children", return_value=[row]), \
              mock.patch.object(module.pending_delivery, "read", return_value=ledger_record), \
-             mock.patch.object(module.pending_delivery, "claim") as claim, \
+             mock.patch.object(module.pending_delivery, "claim", return_value=ledger_record) as claim, \
              mock.patch.object(module.pending_delivery, "release_claim") as release, \
              mock.patch.object(module.pending_delivery, "mark_sent_ambiguous") as ambiguous, \
              mock.patch.object(module.pending_delivery, "ack_received",
@@ -2393,7 +2393,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                  "thread": {"id": "successor-thread", "cwd": "/tmp/repo"}}) as rpc, \
              mock.patch.object(module, "current_session_children", return_value=[row]), \
              mock.patch.object(module.pending_delivery, "read", return_value=ledger_record) as read, \
-             mock.patch.object(module.pending_delivery, "claim") as claim, \
+             mock.patch.object(module.pending_delivery, "claim", return_value=ledger_record) as claim, \
              mock.patch.object(module.pending_delivery, "release_claim"), \
              mock.patch.object(module.pending_delivery, "mark_sent_ambiguous"), \
              mock.patch.object(module.pending_delivery, "ack_received",
@@ -2409,11 +2409,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
         self.assertEqual(rpc.call_args_list[0].args[2], {"threadId": "successor-thread"})
         self.assertEqual(send.call_args.kwargs["thread_id"], "successor-thread")
         self.assertEqual(send.call_args.kwargs["client_message_id"], client_id)       # the same stable id
-        consumed.assert_called_once()
-        self.assertEqual(consumed.call_args.args[:3],
-                         (Path("/tmp/app-server.sock"), SESSION, client_id))
-        self.assertEqual(consumed.call_args.kwargs["timeout"], 5.0)
-        self.assertIsNotNone(consumed.call_args.kwargs["session"])
+        consumed.assert_not_called()    # what the old thread read is `keep_claim`'s to find (HandedOnQueueTest)
         self.assertEqual({call.args[1] for call in read.call_args_list}, {SESSION})
         self.assertEqual(claim.call_args.args[1], SESSION)
         self.assertEqual(ack_received.call_args.args[1], SESSION)
@@ -2535,7 +2531,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 "thread": {"id": SESSION, "cwd": "/tmp/repo"}}), \
              mock.patch.object(module, "current_session_children", return_value=[row]), \
              mock.patch.object(module.pending_delivery, "read", return_value=ledger_record), \
-             mock.patch.object(module.pending_delivery, "claim") as claim, \
+             mock.patch.object(module.pending_delivery, "claim", return_value=ledger_record) as claim, \
              mock.patch.object(module.pending_delivery, "release_claim") as release, \
              mock.patch.object(module.pending_delivery, "mark_sent_ambiguous") as ambiguous, \
              mock.patch.object(module.pending_delivery, "ack_received",
@@ -2678,6 +2674,39 @@ class NativeQueueDeliveryTest(unittest.TestCase):
             expected_states=("pending", "claimed", "sent-ambiguous"),
         )
         send.assert_not_called()
+
+    def test_native_queue_takes_over_a_claim_made_before_a_reboot_at_once(self) -> None:
+        module = load_completion_module()
+        pending = module.pending_delivery
+        for uptime_ahead, sends in ((0, 0), (80 * 3600 * 10**9, 1)):
+            with self.subTest(uptime_ahead=uptime_ahead), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                jobs = root / "jobs.log"
+                jobs.touch()
+                receipt = {"schema_version": 1, "kind": "supervision",
+                           "owner_attempt_id": "att-owner", "sealed_batch_id": "batch-exact"}
+                delivery_id = "delivery-" + "a" * 32
+                watcher_record(module, root, delivery_id, receipt)
+                args = SimpleNamespace(queue_socket=root / "private.sock", jobs=jobs,
+                    parent_session_id=SESSION, sealed_batch_id="batch-exact", interval=0.1)
+                watcher = module.NoticeWatcher(args, {"att-owner"}, capability=None)
+                with mock.patch.object(pending.time, "monotonic_ns",
+                                       return_value=time.monotonic_ns() + uptime_ahead):
+                    pending.claim(root, SESSION, delivery_id, claim_owner="old-notice",
+                        lease_seconds=300, require_generation_proof=True,
+                        live_recipient_generation=(SESSION, "1"), jobs=jobs)
+                with mock.patch.object(module.notice_receipt, "validate_pending_record"), \
+                     mock.patch.object(module.notice_receipt, "context", return_value={
+                         "additionalContext": {"notice": {"value": "typed notice"}}}), \
+                     mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="notice-id"), \
+                     mock.patch.object(module, "queue_target", return_value=SESSION), \
+                     mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
+                         side_effect=native_add_result({"status": "queued"})) as send, \
+                     mock.patch.object(module.codex_queue_delivery, "_known_consumed", return_value=None), \
+                     mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]):
+                    with contextlib.suppress(pending.PendingDeliveryError):
+                        watcher._one(pending.record_path(root, SESSION, delivery_id))
+                self.assertEqual(send.call_count, sends)
 
     def test_native_queue_notice_stays_unacked_while_exact_item_is_pending(self) -> None:
         module = load_completion_module()
@@ -3464,11 +3493,11 @@ class HandedOnQueueTest(unittest.TestCase):
             "%s=%s" % item for item in self.meta.items()) + "\n")
         self.queue, self.history, self.refuse = {self.OLD: [], self.NEW: []}, {self.OLD: {}, self.NEW: {}}, set()
         queue = self.module.codex_queue_delivery
-        for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed)):
+        for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed),
+                            ("received_texts", lambda _path, thread, delivery: [
+                                text for text in self.history[thread].values() if delivery in text])):
             patch = mock.patch.object(queue, name, value)
             patch.start(), self.addCleanup(patch.stop)
-        keep = mock.patch("dispatch_notice_state.keep_claim", return_value=True)
-        keep.start(), self.addCleanup(keep.stop)
 
     def rpc(self, _path, method, params, **_kwargs):
         thread = params["threadId"]

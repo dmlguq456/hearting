@@ -9218,6 +9218,41 @@ class RouteLineageBindingTest(ProducerTestBase):
         self._continuation(successor)
         self.assertFalse(P._closed_unexecuted_continuation(self.root, successor))
 
+    def test_a_continuation_whose_rows_moved_to_the_archive_still_reads_as_started(self):
+        """A settled continuation leaves the registry without completion markers; it must not turn into a
+        never-run candidate, which would lose its place in the cycle. The real pass moves the rows."""
+        import dispatch_registry_archive as A
+        begin = self._root_route("moved-continuation")
+        self._publish_root(begin)
+        started = self._begin(begin)
+        moved = self._continuation(begin)
+        record = P.read_cycle_record(self.root, started["cycle_id"])
+        route_file = R.canonical_route_path(self.root, moved["route_id"])
+        R.close_route(moved, route_file, summary="ended without a proven gate")
+
+        def verdicts():
+            return (P._unexecuted_continuation(self.root, moved), P._closed_unexecuted_continuation(self.root, moved),
+                    P.cycle_route_admission(self.root, record, begin, finalize=True).allow)
+        never_ran = verdicts()
+        self.assertEqual(never_ran, (True, True, True))
+        settled = (f"2026-10-09T00:00:00Z\tdone\t{R.ROOT}\t{R.ROOT}\tchild\troute_id={moved['route_id']},"
+                   f"route_hash={moved['route_hash']},route_file={route_file},attempt_id=att-moved,"
+                   f"launch_started=1,log_file={self.jobs.parent}/no-such.log\n")
+        self.jobs.write_text(settled + "2026-10-09T00:00:00Z\topen\t/w\t/w\tother\tattempt_id=att-other\n")
+        ran = verdicts()
+        self.assertEqual(ran, (False, False, False))
+        later = time.time_ns() + 30 * 86400 * 1_000_000_000
+        self.assertEqual(A.sweep(self.jobs, now_ns=later, force=True)["removed"], 1)
+        self.assertNotIn("att-moved", self.jobs.read_text())
+        self.assertFalse(R.completion_dir(moved["route_id"], jobs=self.jobs).exists())
+        self.assertEqual(verdicts(), ran)
+        # An archive that cannot be read is unknown, never "this route did not run".
+        rows, = (self.jobs.parent / "archive").glob("registry-*/rows.jsonl")
+        rows.unlink()
+        self.assertEqual(verdicts(), never_ran)          # the archived row was the only proof
+        rows.mkdir()                                     # reading it is an OSError
+        self.assertEqual(verdicts(), ran)
+
     def _publish_root(self, route):
         path = R.canonical_route_path(self.root, route["route_id"])
         R.write_once(path, route)

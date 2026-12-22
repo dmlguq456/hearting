@@ -1085,8 +1085,7 @@ def _capture_v2_operation(con, kind, *, post_ids=(), tombstones=None,
     prior_states = dict(prior_states or {})
     lineage = (dict(lineage_access) if lineage_access is not None else
                _lineage_access_times(
-                   con, set(prior_states) | set(post_ids) | set(tombstones),
-                   live_ids=set(prior_states)))
+                   con, set(prior_states) | set(post_ids) | set(tombstones)))
     prior_states = {
         rid: _with_lineage_access(_canonical_record_state(state), rid, lineage)
         for rid, state in prior_states.items()
@@ -5485,6 +5484,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
                 print(f"[supersede] refused preference origin downgrade: "
                       f"{new_origin or 'none'} cannot replace {old_origin}")
                 return False
+        prior_states = {record: _record_state(con, record) for record in (rid, by_rid)}
         con.execute(
             "UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
             (target, target, today(), rid))
@@ -5493,7 +5493,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         operation = _capture_v2_operation(
             con, "supersede", post_ids=[rid, by_rid],
             edges={rid: {"source": rid, "target": target, "scope": namespace}},
-            reason="supersede",
+            prior_states=prior_states, reason="supersede",
         )
         if before_commit is not None:
             before_commit(con, operation["op_id"])
@@ -9145,6 +9145,10 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
     confirm) but skips ``migrate``, the full ``index_build(rebuild=True)``, and
     the duplicate scan. ``apply_expiry`` (write-triggered runs only) makes the
     working-record expiry real; a read-triggered run only receives and exports.
+
+    With a remote, expiry waits until the peers' operations are folded. A
+    deletion written before a peer's deletion of the same record arrives is
+    concurrent with it: the two void each other and the record comes back.
     """
     identity_con = get_con()
     try:
@@ -9176,7 +9180,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
     n = 0
     phases = {
         "migrate": "pending",
-        "lifecycle": "pending",
+        "lifecycle": "not-reached" if apply_expiry or not routine else "skipped",
         "index": "pending",
         "compatibility-export": "pending",
         "remote-fetch-validate": "pending",
@@ -9186,6 +9190,26 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         "remote-push": "pending",
         "remote-confirm": "pending",
     }
+
+    def expire_working():
+        if phases["lifecycle"] != "not-reached":
+            return
+        try:
+            with contextlib.redirect_stdout(sink):
+                lifecycle(apply=True, dup_scan=not routine)
+            phases["lifecycle"] = "ok"
+        except Exception as e:
+            phases["lifecycle"] = "failed"
+            sys.stderr.write(f"[sync] lifecycle failed; continuing: {e}\n")
+
+    def local_phase_failed(status):
+        for phase in phases:
+            if phase.startswith("remote-") and phases[phase] == "pending":
+                phases[phase] = "not-reached"
+        status.update(common, status="hard-failure", reason="local-phase-failed",
+                      exit_code=2)
+        return _emit_sync(status, json_output)
+
     with contextlib.redirect_stdout(sink):
         if routine:
             phases["migrate"] = "skipped"
@@ -9197,15 +9221,8 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
             except Exception as e:
                 phases["migrate"] = "failed"
                 sys.stderr.write(f"[sync] migrate failed; continuing: {e}\n")
-        if routine and not apply_expiry:
-            phases["lifecycle"] = "skipped"
-        else:
-            try:
-                lifecycle(apply=True, dup_scan=not routine)
-                phases["lifecycle"] = "ok"
-            except Exception as e:
-                phases["lifecycle"] = "failed"
-                sys.stderr.write(f"[sync] lifecycle failed; continuing: {e}\n")
+        if not early_policy.get("allowed"):
+            expire_working()
         if not routine:
             try:
                 index_build(rebuild=True)
@@ -9232,12 +9249,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
               "transport": "v2", "dump_push": False, "phases": phases,
               "repository_rekeys": _repository_rekey_status(repair_outcomes)}
     if any(outcome == "failed" for outcome in phases.values()):
-        for phase in phases:
-            if phase.startswith("remote-") and phases[phase] == "pending":
-                phases[phase] = "not-reached"
-        status.update(common, status="hard-failure", reason="local-phase-failed",
-                      exit_code=2)
-        return _emit_sync(status, json_output)
+        return local_phase_failed(status)
     if not policy["enabled"] and policy.get("reason"):
         for phase in phases:
             if phase.startswith("remote-"):
@@ -9262,6 +9274,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
 
     root, remote, ref, dump_repo = _sync_exchange_config()
     if not remote:
+        expire_working()
         return _emit_sync({**common, "status": "hard-failure", "exit_code": 2,
                            "reason": "remote-url-unavailable"}, json_output)
     try:
@@ -9303,6 +9316,17 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         phases["remote-fetch-validate"] = "ok"
         result = _ingest_and_fold_snapshot(snapshot, ref)
         phases["remote-fold"] = "ok"
+        expire_working()
+        if phases["lifecycle"] == "failed":
+            con = get_con()
+            try:
+                status = sync_v2.sync_status(con, policy=policy)
+            finally:
+                con.close()
+            return local_phase_failed(status)
+        if phases["lifecycle"] == "ok":
+            # Publish the new deletions in this pass, before a peer repeats them.
+            pending = pending_operations()
         # Observe the current shared state before authoring an automatic rename;
         # otherwise a stale local row can race a peer's ordinary resolution.
         if not result.quarantined and not result.deferred:
@@ -9425,6 +9449,13 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
             if phases[phase] == "pending":
                 phases[phase] = "failed" if not failure_marked else "not-reached"
                 failure_marked = True
+        if phases["lifecycle"] == "not-reached":
+            # Nothing was received: expire this store's own view, as without a
+            # remote. The next exchange settles any overlap with a peer.
+            expire_working()
+            with contextlib.redirect_stdout(sink):
+                export_dump()
+                _commit_dump()
         con = get_con()
         try:
             status = sync_v2.sync_status(con, policy=policy)

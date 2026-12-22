@@ -113,7 +113,8 @@ def register(flags):
         print(f"HB-REGISTERED harness={harness} session_source={source} nothing-launched")
         return
     if "solo" in flags:
-        harness, sid, source = CONF["harness"], CONF["launcher"], "launcher"  # another session's launch
+        # Another session's launch, on this window's harness or the one the scenario names.
+        harness, sid, source = CONF.get("launcher_harness") or CONF["harness"], CONF["launcher"], "launcher"
     carrier = parent_completion(harness).get("carrier", "")
     jobs.parent.mkdir(parents=True, exist_ok=True)
     child = subprocess.Popen(["sleep", "900"], start_new_session=True, stdin=subprocess.DEVNULL,

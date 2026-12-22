@@ -495,6 +495,8 @@ def demand_value(*keys: str) -> dict:
 # ---------------------------------------------------------------------------
 
 HERMETIC_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ")
+# The home, state and temp roots a child starts with; each is a folder of the lab.
+CHILD_ROOT_KEYS = ("HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR")
 
 
 def _expand(value, work: str):
@@ -947,6 +949,13 @@ def observe_producer() -> dict:
 
 
 def main_child(argv) -> int:
+    # A child does not re-enter the runner's isolation, so what it inherited must be the lab's
+    # own: it starts in the lab folder (``Lab.fresh``/``Lab.resume``).
+    lab = Path.cwd().resolve()
+    outside = {key: os.environ.get(key) for key in CHILD_ROOT_KEYS
+               if not Path(os.environ.get(key) or "/").resolve().is_relative_to(lab)}
+    if outside:
+        raise SystemExit("child roots outside the lab %s: %s" % (lab, outside))
     fixture_root, scratch, now, demand = argv[0], argv[1], float(argv[2]), json.loads(argv[3])
     mode = argv[4] if len(argv) > 4 else "fresh"
     cache_home = argv[5] if len(argv) > 5 else None
@@ -1028,6 +1037,16 @@ class Lab:
     def child_env(self) -> dict:
         env = {key: os.environ[key] for key in HERMETIC_ENV_KEYS if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # Without the marker every child re-enters tools/run-tests.py --direct-run and compiles
+        # everything again. The roots that re-entry gave it are handed on with the marker, and
+        # the runner's bytecode cache (filled by this process's own imports) is read, not written.
+        env["HEARTING_TEST_ISOLATED"] = "1"
+        if "PYTHONPYCACHEPREFIX" in os.environ:
+            env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"]
+        for key in CHILD_ROOT_KEYS:
+            root = self.base / "child-roots" / key.lower()
+            root.mkdir(parents=True, exist_ok=True)
+            env[key] = str(root)
         return env
 
     def fresh(self, fixture_root, now: float, demand: dict) -> dict:

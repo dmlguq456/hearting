@@ -2851,6 +2851,32 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0][1:], ("claude", "new-sid"))
 
+    def test_retire_result_is_worded_in_the_language_and_names_a_nameless_window_by_pane(self):
+        for language, expected in (
+                ("en", "[retire] w1:pOld normal-exit handover=1 — the retire you booked has completed; "
+                       "continue with the successor seat."),
+                ("ko", "[retire] w1:pOld normal-exit handover=1 — 예약하신 은퇴가 끝났습니다. 후임 자리에서 이어서 진행하세요.")):
+            with self.subTest(language), tempfile.TemporaryDirectory() as root, \
+                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": root, "FLEET_NOW_LANG": language}):
+                store, duty = self.booking(predecessor="opencode", successor="claude")
+                ident = {**duty["intent"]["identity"], "name": "-"}
+                with contextlib.ExitStack() as stack:
+                    for patcher in self._cleanup_mocks():
+                        stack.enter_context(patcher)
+                    peer_steward._finish_retire_cleanup(store, duty, ident, ident["foreground"])
+                rows = self._retire_pending_rows(duty["id"])
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["text"].splitlines()[0], expected)
+                # The next language books the same duty id; its result would otherwise reuse this row.
+                (peer_steward.peer_message._pending_dir() / (rows[0]["ref"] + ".json")).unlink()
+                store._record_path(duty["id"]).unlink()
+        with self.subTest("no name and no pane"), tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"XDG_STATE_HOME": root, "FLEET_NOW_LANG": "en"}):
+            store, duty = self.booking(predecessor="opencode", successor="claude")
+            requester = peer_steward._retire_result_requester(duty, duty["intent"]["identity"])
+            peer_steward._retain_retire_result(requester, {"id": duty["id"], "intent": {}}, None)
+            self.assertTrue(self._retire_pending_rows(duty["id"])[0]["text"].startswith("[retire] - normal-exit"))
+
     def test_booked_retire_result_announced_once_when_completion_reprocessed(self):
         store, duty = self.booking(predecessor="opencode", successor="claude")
         foreground = duty["intent"]["identity"]["foreground"]
@@ -8130,26 +8156,31 @@ class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
             self._resume_with_agents(store.get(duty["id"]), store)
         self.assertEqual(read()["state"], "expired")
 
-    def test_an_arm_its_live_holder_lapsed_does_not_keep_the_retained_wake_waiting(self):
+    def test_an_arm_its_live_holder_let_go_does_not_keep_the_retained_wake_waiting(self):
         # RV-PR1565 required 2 (1b): one boundary wait holding several rows lapses the
         # rows it did not wake for and lives on carrying another; it watches them no more.
+        # The same holds for a row it ended because its record is the retained duty's to make.
         import dispatch_completion_join as join
 
         rewake = self._retained_rewake()
         live = list(rewake._process_identity(os.getpid()))
-        store, duty, row, record, _root, _route_id, _route_hash = self._registered_duty(
-            "att-d3-lapsed", pid=999999999, start="123456789", ns=live[2])
-        arm = rewake.arm_path(self.jobs_path, "att-d3-lapsed")
-        arm.parent.mkdir(parents=True, exist_ok=True)
-        arm.write_text(json.dumps({"schema": 1, "attempt_id": "att-d3-lapsed",
-                                   "session_id": row.metadata["parent_sid"], "holder": live,
-                                   "runtime": live, "state": "lapsed", "arms": 2,
-                                   "gate_delivery_id": None}), encoding="utf-8")
-        with mock.patch.object(join, "reconcile_pending_delivery",
-                               side_effect=AssertionError("global sweep")):
-            self._resume_with_agents(duty, store)
-        self.assertEqual(join.pending_delivery.read(
-            self.jobs_path.parent, row.metadata["parent_sid"], record["delivery_id"])["state"], "expired")
+        for state in ("lapsed", "ended"):
+            with self.subTest(state=state):
+                attempt = "att-d3-" + state
+                store, duty, row, record, _root, _route_id, _route_hash = self._registered_duty(
+                    attempt, pid=999999999, start="123456789", ns=live[2])
+                arm = rewake.arm_path(self.jobs_path, attempt)
+                arm.parent.mkdir(parents=True, exist_ok=True)
+                arm.write_text(json.dumps({"schema": 1, "attempt_id": attempt,
+                                           "session_id": row.metadata["parent_sid"], "holder": live,
+                                           "runtime": live, "state": state, "arms": 2,
+                                           "gate_delivery_id": None}), encoding="utf-8")
+                with mock.patch.object(join, "reconcile_pending_delivery",
+                                       side_effect=AssertionError("global sweep")):
+                    self._resume_with_agents(duty, store)
+                self.assertEqual(join.pending_delivery.read(
+                    self.jobs_path.parent, row.metadata["parent_sid"], record["delivery_id"])["state"],
+                    "expired")
 
     def test_closed_route_without_runtime_pid_is_not_required(self):
         import dispatch_completion_join as join
@@ -9502,7 +9533,7 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
         import session_shell as shell
 
         self.server = self._AppServer()
-        self.codex_screen = [[["›", False]], []]
+        self.codex_screen = [[["› ", False], ["Ask Codex to do anything", True]], []]
         self.shell_events = []
         sid = "codex-thread"
         native = {"pid": os.getpid(), "start": "1"}

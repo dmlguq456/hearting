@@ -968,7 +968,9 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
             harness = endpoint.get("harness") if endpoint.get("harness") in ("claude", "codex", "opencode") else "other"
             tag = tag_of(endpoint.get("harness"), endpoint.get("session_id"))
             name = str(tag).strip("[]") if tag else sanitize_title(str(endpoint.get("name") or ""))[:16] or "?"
-            return {"tag": name, "key": "hb_" + harness if tag else "dim", **({"me": True} if me else {})}
+            # (12-22: a temporary member, `discussion_guest`, has no number: its harness's name and 「임시」, in that harness's color)
+            guest = str(endpoint.get("session_id") or "").startswith("temporary-")
+            return {"tag": name, "key": "hb_" + harness if tag or guest else "dim", **({"me": True} if me else {})}
         opener = entry(opener_end)
         # The sessions in it, the root's first: each with its own record (a second record not opened yet has none).
         members = [(record.get("recipient") or {}, record) for record in records]
@@ -1028,7 +1030,9 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
                 waiting_final.append(entry(endpoint))
         next_turn = None
         if not done:
-            stuck = any(closed(record) and not any(r.get("kind") == "partial" for r in _discussion_answers(record))
+            # (12-22: a temporary member that could not answer is out, and the discussion goes on with who is left)
+            stuck = any(closed(record) and not (record.get("guest") and record["state"] == "rejected")
+                        and not any(r.get("kind") == "partial" for r in _discussion_answers(record))
                         for _endpoint, record in members if record)
             if three and (all(record is not None and closed(record) for _e, record in members) or stuck):
                 next_turn = ([opener], word("discussion_synthesis"))
@@ -1106,6 +1110,10 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
                     said.append(word("discussion_remaining") + " " + tagged(report["remaining"]))
                 steps.append((float(report.get("at") or 0), {"who": entry(endpoint), "text": " · ".join(said),
                                                              "key": "lvl_r" if kind == "reject" else "loc_repo"}))
+            # 12-22: the person's words the opener put into it (`peer_request_cmd.say`), between the turns.
+            for item in record.get("said") or ():
+                steps.append((float(item.get("at") or 0), {"who": opener, "text": "%s 「%s」" % (word("discussion_said"), item.get("text") or ""),
+                                                           "key": "loc_repo", "to": [entry(endpoint)]}))
             # (A cancel after a new revision cancelled that ordinary request, not the discussion.)
             cancel = record.get("cancel") if isinstance(record.get("cancel"), dict) and record["id"] not in revised else None
             if cancel:
@@ -1149,7 +1157,8 @@ def discussion_rows(views, now, tag_of, own=None, past=False):
         rows.append((done, not mine_next, opened, {
             "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note, **ended,
             "opener": opener, "members": turns,
-            "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1]} if next_turn else None),
+            "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1], **(
+                {"key": "synthesis"} if next_turn[1] == word("discussion_synthesis") else {})} if next_turn else None),
             "lines": lines,
             "popup": {"head": head + ("" if done else " · " + note), "timeline": timeline, "body": body_lines[:_REQUEST_BODY_LINES],
                       "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening"),
@@ -1983,12 +1992,15 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "allocation_pref_weight allocation_share_claude allocation_share_codex allocation_share_opencode "
             "allocation_strategy allocation_window allocation_worker_pref appearance attempts "
             "back choose cols context_window effort empty find follow hours interval_hint keys loading "
-            "minutes model models none panel people pick_hint placement "
+            "minutes model none panel people pick_hint placement "
             "policy_absent policy_count policy_edit policy_hint policy_keys policy_result policy_summary "
             "policy_title policy_translating preview preview_all preview_hide scenes_keys "
             "profiles restore rows save save_failed "
             "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
             "window_group "
+            # 12-22: the settings window's harness connections (the words the command has too follow below).
+            "connect_adjust connect_login_first connection files_in_place harness_off in_terminal usage "
+            "why_absent why_files why_login why_unknown "
         ).split()),
         "settings", "settings_title", "checking", "work", "no_work", "routes",
         "results", "details", "back", "apply", "cancel", "defaults", "layout", "width",
@@ -2001,7 +2013,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # A route's work basis, opened from its page.
         "popup_basis", "popup_basis_open",
         # 11-17: the NOW popup's keys.
-        "popup_now", "popup_now_page",
+        "popup_now", "popup_now_page", "popup_discussion",
         # 11-21: the status popup's keys on its list screen (the document read whole has the keys every popup has).
         "popup_status",
         # 11-26: the BACKLOG board's keys (scheme A: k/a/d group, t state, / find, Home/End); 11-29 adds o (topic).
@@ -2039,6 +2051,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     # 12-10 (the memo board's line keys, part 3): the keys while its input line stands (`Enter 넣기 · Esc 그만 · … · 60칸까지`).
     from .session_board import LINE_CELLS
     labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
+    # 12-22: the settings window's harness rows say what `hearting connect` says, in its own lines.
+    labels.update({"connect_" + key.rpartition(".")[2]: ui_text("connect." + key) for key in (
+        "on", "off", "absent", "files", "head.harness", "head.installed", "head.signed_in", "head.connected")})
     # Fixed words are English in every language (spec rule 3).
     # 12-18: the folded finished-results button's words (templates: the panel owns the counts).
     labels["results_more"] = ui_text("fleet.session_panel.results_more")

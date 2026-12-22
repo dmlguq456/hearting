@@ -1202,17 +1202,22 @@ def supervise(
         jobs_path = Path(jobs_env).expanduser().resolve() if jobs_env else None
         model_recorded = False
         source = log_path
+        # Set by a step that has just read the whole registry: OpenCode's source lookup,
+        # Claude's model record, and every harness's title refresh (its provider choice).
+        registry_read = False
         while True:
             live, terminal_reason = _proc_live(target_pid, target_start)
             resolved = _summary_source(log_path, source_cache, runtime_home=runtime_home,
                                        attempt_cwd=attempt_cwd)
             if resolved is not None and resolved != source:
                 source = resolved
+                registry_read = True
                 state.update(summary_source=str(source))
                 if not rewrite_state():
                     return 0
             if harness == "claude" and jobs_path and resolved is not None and not model_recorded:
                 model_recorded = _record_resolved_model(source, jobs_path, attempt_id, model_cursor)
+                registry_read = registry_read or model_recorded
             size = _log_signature(source)[0] if resolved is not None else 0
             if size and time.monotonic() >= first_eligible:
                 previous = _read_sidecar(harness, sid)
@@ -1221,6 +1226,7 @@ def supervise(
                         harness, sid, source, phase="initial", debounce=0, priority=True, prompt_path=prompt,
                         refresh_source=source_cache.get("refresh_source"), runtime_home=runtime_home)
                     if initial_requested:
+                        registry_read = True
                         state.update(last_refresh_phase="initial", last_refresh_at=time.time())
                         if not rewrite_state():
                             return 0
@@ -1235,11 +1241,17 @@ def supervise(
                             debounce=periodic_debounce, priority=False, prompt_path=prompt,
                             refresh_source=source_cache.get("refresh_source"), runtime_home=runtime_home,
                         ):
+                            registry_read = True
                             state.update(last_refresh_phase="periodic", last_refresh_at=time.time())
                             if not rewrite_state():
                                 return 0
             if not live:
                 break
+            if registry_read:
+                # Those reads keep nothing, but the freed heap stays with this process until handed back.
+                from peer_obligations import release_freed_memory
+                release_freed_memory(min_interval=0.0)
+                registry_read = False
             time.sleep(max(0.05, poll))
 
         # Give late supervisor announcements/transcripts the existing bounded final
@@ -1336,6 +1348,9 @@ def _read_exact_row(jobs: Path, attempt_id: str) -> tuple[list[str], dict[str, s
     except OSError:
         return None
     for line in lines:
+        # Only this attempt's rows are parsed: each parsed row stays in the shared parse cache.
+        if f"attempt_id={attempt_id}" not in line:
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue

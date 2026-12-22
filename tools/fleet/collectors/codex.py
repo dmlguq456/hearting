@@ -1860,6 +1860,13 @@ def _tcp_listener_snapshot(port, scan=None):
     snapshots together reuse a single walk of every process instead of one walk
     per port. A caller re-observing passes a fresh one.
     """
+    if sys.platform == "darwin":
+        from .procscan import process_row
+        shared = {} if scan is None else scan
+        if "macos_listeners" not in shared:
+            shared["macos_listeners"] = process_row.tcp_listeners()
+        table = shared["macos_listeners"]
+        return None if table is None else table.get(port, (frozenset(), frozenset()))
     ports = scan.setdefault("ports", {}) if scan is not None else None
     if ports is not None and port in ports:
         return ports[port]

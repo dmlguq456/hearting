@@ -224,13 +224,13 @@ from artifact_producer_refresh import (  # noqa: F401
     _cycle_ids_with_records, _drop_unpublished_snapshot, _evaluate_provisional_completion,
     _fingerprint, _historical_handoff_completion_context, _history_published,
     _keep_prescan_digests, _leaf_terminal_additions, _manifest_bundle_directories,
-    _manifest_terminal_source_digest, _Prescan, _prescan_cycle, _prescan_holds,
+    _manifest_terminal_source_digest, _observe_retired, _Prescan, _prescan_cycle, _prescan_holds,
     _prescan_misses, _prescan_open_cycle, _provisional_completion_context,
     _provisional_completion_holds, _provisional_completion_projection, _pruned_directory,
     _publish_refresh, _read_refresh_state, _recheck_candidate, _reclassified_artifact_ids,
     _refresh_cursor_path, _refresh_cycle_locked, _refresh_cycle_observed,
     _refresh_journal_resume, _refresh_lock, _refresh_state_dir, _refresh_state_path,
-    _refreshed_document, _RefreshScan, _remember_scan, _reread_misses, _scan_cycle_facts,
+    _refreshed_document, _RefreshScan, _remember_scan, _reread_misses, _RetiredTree, _scan_cycle_facts,
     _StaleScan, _UNLIMITED, _walk_sorted, _write_refresh_state, REFRESH_ABSENCE_CHECK_FLOOR,
     REFRESH_ADMISSION_WAIT_SECONDS, refresh_cycle, REFRESH_DIR, REFRESH_MAX_HASH_BYTES,
     REFRESH_MAX_SECONDS, REFRESH_MAX_WALK_ENTRIES, refresh_sweep, RefreshBudget,
@@ -1235,6 +1235,13 @@ class _PrepareBeginIndex(Exception):
         self.reopen_event = reopen_event
 
 
+def open_empty_root(root: Path, allocator: Optional[artifact_identity.IdAllocator] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """The first writing into an artifact root with nothing in it opens it: a cycle's (`begin`), or a discussion's record (`discuss.py`)."""
+    alloc = allocator or artifact_identity.IdAllocator()
+    return activate(root, repository_id=alloc.allocate("repository"), artifact_root_id=alloc.allocate("artifact_root"),
+                    activation_kind="bootstrap-empty-root", adopt_existing_identity=True, now=now)
+
+
 def _begin_cycle_record_once(
     root: Path,
     *,
@@ -1304,12 +1311,7 @@ def _begin_cycle_record_once(
             raise ProducerError("producer-binding-required", "route-cycle-absent")
         # D-73: bootstrap-first identity. MUST stay above the admission lock at
         # :547 -- activate() acquires the same lock and would self-deadlock.
-        activate(root,
-                 repository_id=alloc.allocate("repository"),
-                 artifact_root_id=alloc.allocate("artifact_root"),
-                 activation_kind="bootstrap-empty-root",
-                 adopt_existing_identity=True,
-                 now=now)
+        open_empty_root(root, alloc, now=now)
     elif klass["state"] == "inactive-with-legacy":
         if not journal_requested:
             fallback = legacy_fallback_state(root, now=now, classification=klass)
