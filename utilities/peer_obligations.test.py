@@ -1559,8 +1559,8 @@ class ObligationStoreTest(unittest.TestCase):
         seen = []
 
         def wake(root):
-            fd = self.store._lock("message-new")  # the producer holds no lock over its wake
-            os.close(fd)
+            with (self.store.root / "message-new.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the producer holds no lock over its wake
             seen.append((root, [duty["id"] for duty in obligations.ObligationStore(
                 self.store.state_root).list(fast_active_only=True)]))
 
