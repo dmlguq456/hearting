@@ -2000,6 +2000,34 @@ class CodexPair(Received, Cases, unittest.TestCase):
     def test_a_completion_claimed_once_and_unread_at_a_clear(self):
         self.claimed_once("cleared-unread", "clear:B", "")
 
+    def test_what_the_runner_sends_while_a_hand_off_takes_the_old_copy_back_is_not_forgotten(self):
+        """B2 is given the route while B's copy is still unread, and a runner pass sends B2 its own between the
+        hand-off's look at the duties and its write: the duty keeps that message, so no later pass sends another."""
+        listed = peer_obligations.ObligationStore.list
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                self.queue.clear()
+                name, passes = "overlap-%s" % overlap, []
+                meta = self.finished(name)
+                self.assertEqual(self.hand(B, "rt-" + name)[0], 0)
+                self.lease_ends()
+                self.runner_sends(meta)
+                self.assertEqual(len(self.queue[B]), 1)
+                self.lease_ends()
+
+                def listing(store, *args, **kwargs):
+                    found = listed(store, *args, **kwargs)
+                    if overlap and not passes and sys._getframe(1).f_code.co_name == "_has_completion":
+                        passes.append(self.runner_sends(meta))
+                    return found
+                with mock.patch.object(peer_obligations.ObligationStore, "list", listing):
+                    self.assertEqual(self.hand(B2, "rt-" + name, who=B)[0], 0)
+                self.assertEqual(len(passes), overlap)
+                for _pass in range(3):
+                    self.lease_ends()
+                    self.runner_sends(meta)
+                self.assertEqual([len(self.queue.get(sid, ())) for sid in (B, B2)], [0, 1])
+
     def test_a_gate_raised_while_the_courier_runs_reaches_whoever_holds_the_route(self):
         """A stage of the running route asks the person (`workflow-supervisor.py gate --block`). The runner leaves a
         Codex holder's notices to the open courier, so that courier's own watch puts the question into the holder's
