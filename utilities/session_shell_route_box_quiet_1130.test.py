@@ -408,13 +408,13 @@ for(let height=60;height>=10;height--){
 }
 """)
 
-    def test_the_messages_popup_keeps_its_one_row_form(self):
+    def test_the_messages_popup_says_each_state_on_the_head_row(self):
         self.node(r"""
-const rows=view.messagesBody({model:model([partial,rejected]),columns:72,cellWidth:cells}).map(r=>Array.isArray(r)?str(r):String(r));
+const rows=view.messagesEntries({model:model([{...partial,state:'partial'},rejected]),columns:72,cellWidth:cells}).flatMap(e=>e.rows).map(str);   // (12-22: a list, a request's title and state on its first row)
 const head=rows.find(s=>s.includes('[a3]'));
-assert(head&&head.includes('popup colors across the themes · partial answer'),rows.join('\n'));
+assert(head&&/popup colors across the themes +partly answered /.test(head),rows.join('\n'));
 const red=rows.find(s=>s.includes('[d2]'));
-assert(red&&red.includes('a request that was refused · rejected'),rows.join('\n'));
+assert(red&&/a request that was refused +rejected /.test(red),rows.join('\n'));
 """)
 
 
@@ -473,8 +473,9 @@ for(const width of [32,36,50]){
 // a roomy row keeps the reason after the delivery word
 {const out=lines(draw([{...rows[0],title:'Fix it'}],140,40)),at=out.findIndex(s=>s.includes('Fix it'));
  assert(out[at].includes(rows[0].status),out.join('\n'));}
-// the MESSAGES popup's row reads the whole reason (and the request's own details do too)
-const body=view.messagesBody({model:model(rows),columns:140,cellWidth:cells}).map(r=>Array.isArray(r)?str(r):String(r));
+// the MESSAGES popup reads the whole reason in the opened request (and the request's own details do too)
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const body=opened({model:model(rows),columns:140,cellWidth:cells}).map(str);
 assert(body.some(s=>s.includes(rows[0].status)),body.join('\n'));
 """)
         self.assertIn(rows[0]["status"], [d[1] for d in rows[0]["details"]])

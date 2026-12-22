@@ -2367,11 +2367,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     for request in panel["requests"]:
         # Painted as a route's doer is: the same harness, model and effort keys.
         request["paint"] = route_paint(request)
-    # 11-15: a request body's markdown tables read aligned in the MESSAGES popup (its rows two cells in,
-    # at the popup's width); its other lines stay the strings the popup wraps as before.
+    # 11-15: a request body's markdown tables read aligned in the MESSAGES popup (12-22: its rows six cells in, behind the
+    # opened request's bar, at the popup's width); its other lines stay the strings the popup wraps as before.
     from fleet.explorer.transcript import table_parts
     for request in panel["requests"]:
-        parts = table_parts(request.get("body") or (), max(8, (table_columns or popup_columns or columns) - 2))
+        parts = table_parts(request.get("body") or (), max(8, (table_columns or popup_columns or columns) - 6))
         if any(isinstance(item, list) for item in parts):
             # One item a row: a line the popup wraps (``str``), or a drawn table row (painted parts).
             request["body_parts"] = [row for item in parts for row in

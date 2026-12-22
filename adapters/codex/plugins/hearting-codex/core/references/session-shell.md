@@ -745,7 +745,7 @@ pair, a loop, the owner's raw strip, stages past the sixteen the panel holds, mo
 the top edge). A route the panel holds no leg band for (an older backend's record, more than six legs, a projection that had to shed these values to
 keep every session's route details) is drawn as before 11-27: its stage boxes for a staged route, else its panel box (as is a first screen that cannot be
 drawn); the
-box's top line the routes popup, the table; a request row the MESSAGES popup).
+box's top line the routes popup, the table; a request row the MESSAGES popup, on that request, open: 12-22).
 
 - QUESTIONS (11-16, the person: "질문은 이전처럼 그냥 붉은색 블록으로 감싸는게 모양은 제일 나아" / "붉은 바운더리
   말이야"): one thin rounded box like the route box's (v4.33.1's question box, restored: no ground is painted), its
@@ -908,8 +908,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   number, harness, title, ` · ` status, the age at the right edge. Short of
   cells the age goes first, then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
-  the native area and in the MESSAGES popup's head a request takes that one-row form (one
-  drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most (beside the
+  the native area a request takes that one-row form (`requestForms`). The MESSAGES popup lists all requests delivered to the panel. The `request` zone shows three at most (beside the
   native area the work tab has none and the requests tab shows them all: Tabs, above), in the
   same order when scrolled. Received open or partial requests come first, then sent requests answered, refused or withdrawn in
   the last 15 minutes, then the rest in the backend's order. The rest count as `+N` on the zone rule or the ROUTE lower border
@@ -1196,14 +1195,15 @@ table and route page (owner, evidence summary, paths) for them.
 The MESSAGES section shows the latest peer messages (`←` received
 from the exact session's retained received inputs, `→` sent from this session's
 own ledger shard and its 200-character summary), one row each beside the native area (11-26, panel B: the arrow, the number, the text's first
-line and the time at the right end), two under it (the head and the text's first line, below); the MESSAGES popup reads each with its head (the
+line and the time at the right end), two under it (the head and the text's first line, below; in the MESSAGES popup a message is one row and
+reads whole opened, 12-22). The head is the
 arrow in its direction's color, the other session's number, then dim harness,
 `HH:MM` today or `MM-DD`, the record's kind and a sent one's delivery state:
 `delivered`/`sent` dim, `not delivered` when delivery is unknown (no age) in the caution color,
 `failed` red. An outgoing message still pending or held in the Codex queue reads `awaiting delivery` and why,
-whole in the popup, on a row of its own where the head's row is too short) and, two cells in, the text in the body color from its first
+whole in the popup where the message is opened) and the text stands in the body color from its first
 meaningful words (leading bracket frames and heading marks left out, nothing
-else changed), the newest first; the panel draws the same head and that text's first line. Five
+else changed), the newest first. Five
 show in the panel at most, however many rows are left (`MESSAGES +2` counts the rest); short of
 rows they take the one-row form, then fewer show from the
 oldest. Two limits differ: the source keeps a received input's first 384
@@ -1628,8 +1628,24 @@ QUESTIONS (the question editor),
 ROUTE (Fleet's own table: the backend's `popup` reading draws
 Fleet's `draw_routes` with one route unfolded and Fleet's route page into a grid of
 the popup's width and sends the painted cells, Fleet's row tints left out; narrow,
-Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (the requests and messages whole, then
-the peer delivery reading `r`) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
+Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (12-22, the person: "하팅 패널을 열어서 요청 히스토리가 잘
+구분이 안되네", then the picked sketch "목록으로": a list, the STATUS and BACKLOG list screen itself (`status-list.cjs`) over the values the panel
+already holds (`messagesEntries`; nothing is read for it). The discussions stand first, whole, as they were. Then the groups that have
+something, each under its name and count: `To answer` (received, open or partly answered), `Waiting` (sent, not finished), `Done` (answered,
+rejected, cancelled), `Messages` (newest first). A request is two rows: the way it went, the other session's number in its harness's color (a
+repository other than this window's after it), the title in bold (`…` where it goes on), its state and its age at the right end; then its
+latest answer (`My answer: …`, `Answer: …`), else the first point of its body, else its first line. The state is this session's side of it: `to
+answer` and `partly answered` in the caution color, the only states so colored; `answered` (this session did) and `replied` (the other did)
+behind a `✓`; a sent one still open keeps the backend's word (`sent`, `awaiting delivery`, `partial answer`), a rejected or cancelled one its
+word in the failure color, its arrow after the `✕`. A message is one row: the arrow, the number, its first meaningful words, a sent one's
+delivery state and the time. ↑↓ move, Enter or a press opens and closes one in place, several at once. Opened, behind a bar: the whole title
+where the head row cut it; the parties, the number with `REV`, the delivery and its reason in one line (the harness's name too where no hue is
+shown: mono, eight colors, `NO_COLOR`); `WORK` and `LAST` where they say more than the head row; every answer; the body whole, its tables
+drawn, an empty row where it has one. Nothing the popup showed before is left out, and only what is open is laid out. It opens on the
+first request, its group's name on the first row (with no request at the top); a request row pressed on the panel (`popup:MESSAGES:request:<id>`)
+opens it on that request, chosen and open; a discussion's box on that discussion. Short of cells the repository goes, then the age (read
+opened), then the title. After the messages, the peer delivery reading `r`. On every list screen PgDn reads a chosen line longer than the
+screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
 something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
 the next or previous one (QUESTIONS among them, when it is listed). In the question popup ←→ only move the place in the typed text: while a
