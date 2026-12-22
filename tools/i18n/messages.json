@@ -1470,6 +1470,10 @@
    "en": "a discussion is open here already: {title} ({path})",
    "ko": "이 세션에 열린 논의가 이미 있습니다: {title} ({path})"
   },
+  "discuss.backlog_note": {
+   "en": "discussion record {path} · {roadmap}",
+   "ko": "토의 기록 {path} · {roadmap}"
+  },
   "discuss.count.decided": {
    "en": "decided {n}",
    "ko": "정해진 것 {n}"
@@ -1585,6 +1589,10 @@
   "discuss.next.ended": {
    "en": "next: give the person the record's path; the first roadmap line starts as any other work does. To go on discussing: hearting run discuss start --file \"{path}\"",
    "ko": "다음: 기록의 자리를 사용자에게 알려 드리세요. 로드맵의 첫 일은 여느 작업처럼 엽니다. 논의를 이어 가려면: hearting run discuss start --file \"{path}\""
+  },
+  "discuss.next.ended_later": {
+   "en": "next: give the person the record's path. What starts now starts as any other work does; what is left for later goes on the backlog as one job: {command} (to go on discussing: hearting run discuss start --file \"{path}\")",
+   "ko": "다음: 기록의 자리를 사용자에게 알려 드리세요. 지금 시작하는 일은 여느 작업처럼 열고, 미루는 일은 백로그에 이 한 줄로 이으세요: {command} (논의를 이어 가려면: hearting run discuss start --file \"{path}\")"
   },
   "discuss.next.exact": {
    "en": "next: run it again with that line's whole words in --replaces (hearting run discuss prints the record)",
