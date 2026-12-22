@@ -71,6 +71,7 @@ const out=given.cases.map(c=>{
     brief:briefOf(d),background:'dark',configuration,folded:c.folded??false};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
+  args.tabGap=false;   // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
   const v=pv.render(args),rows=v.rows.map(r=>r.map(p=>p.text).join(''));
   if(c.digest)return {digest:crypto.createHash('sha256').update(JSON.stringify({rows:v.rows,hits:v.hits})).digest('hex')};
   if(c.lean)return {rows,hits:v.hits};

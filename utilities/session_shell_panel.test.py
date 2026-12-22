@@ -506,9 +506,10 @@ assert(/^│  REPO   project \(topic 🚧 3\) +│$/.test(rows[1])&&!rows[1].inc
 // (11-26, panel B: the SESSION head is a rule without a word, right under the REPO row.)
 // (11-27: no CTX row; the context reading ends the MODEL row at the right edge.)
 assert(/^│ ─+ │$/.test(rows[2])&&/^│  MODEL  fixture high +42% │$/.test(rows[3])&&!rows.slice(0,8).some(s=>/^│  CTX /.test(s))&&rows.filter(s=>/^│ ─+ │$/.test(s)).length===1,rows.join('\n'));   // (12-01: the thin rule over the last row belongs to MESSAGES, so the work tab has the SESSION rule alone.)
-// (12-01: the tab row stands under NOW, then one empty row, then the route box. 12-02: that row is the tab row's rule, `━` under the shown tab.)
+// (12-01: the tab row stands under NOW, then one empty row, then the route box. 12-02: that row is the tab row's rule, `━` under the shown tab.
+// 12-22: one empty row stands over the tab row.)
 // (12-02, the work tab's boxes: these routes carry no zone, so the box reads `3 DISPATCH` where it read `3 ROUTE`; this goes for the box's finders below too.)
-assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&/작업( \d+)? │/.test(rows[6])&&/^│ ━+─+ +│$/.test(rows[7])&&rows[8].includes('╭─ 3 DISPATCH'),rows.join('\n'));
+assert(rows[4].startsWith('│  TITLE  SESSION_TITLE')&&rows[5].startsWith('│  NOW    NOW_LINE')&&/^│ +│$/.test(rows[6])&&/작업( \d+)? │/.test(rows[7])&&/^│ ━+─+ +│$/.test(rows[8])&&rows[9].includes('╭─ 3 DISPATCH'),rows.join('\n'));
 const r=rows.findIndex(s=>s.includes('╭─ 3 DISPATCH ')),rb=rows.findIndex(s=>s.startsWith('│ ╰'));
 assert(r>0&&rb>r&&rows.slice(r,rb).filter(s=>s.includes('ROUTE_')).length===3&&!rows.some(s=>s.includes('MESSAGE')),rows.join('\n'));
 // Spec rules 24, 38 (11-18, route row 5; 11-30: the CTX ends the who row): beside the native area a route
@@ -523,8 +524,8 @@ const m=rows.findIndex(s=>s.startsWith('│ MESSAGES'));
 assert(rows.at(-2).includes('7d 60%')&&/^│ MESSAGES(?: \+\d+)? +│$/.test(rows[m])&&!rows.some(s=>s.includes('ROUTE')),rows.join('\n'));
 assert(rows[m+1].startsWith('│  ← [e7] MESSAGE_1')&&rows[m+2].startsWith('│  ← [e7] MESSAGE_2')&&rows[m+3].startsWith('│  ← [e7] MESSAGE_3'),rows.join('\n'));
 // (12-02: with tabs no thin rule stands over the last row, so the RESOURCES and USAGE rows stand alike in every tab: the last message is right above it.)
-// (12-02: under the tab row its rule, where the empty row stood)
-assert(m+4===rows.length-2&&/^│ [━─]+ +│$/.test(rows[7])&&rows.slice(8,m).every(s=>/^│ +│$/.test(s)),'MESSAGES keeps to the bottom, the spare rows stand above it\n'+rows.join('\n'));
+// (12-02: under the tab row its rule, where the empty row stood; 12-22: one empty row over the tab row)
+assert(m+4===rows.length-2&&/^│ +│$/.test(rows[6])&&/^│ [━─]+ +│$/.test(rows[8])&&rows.slice(9,m).every(s=>/^│ +│$/.test(s)),'MESSAGES keeps to the bottom, the spare rows stand above it\n'+rows.join('\n'));
 for(const s of rows)assert.equal(cells(s),40,s);
 rows=work;
 // The questions section sits first, above the route box (11-15; 11-16 a thin rounded box like the route's): its top

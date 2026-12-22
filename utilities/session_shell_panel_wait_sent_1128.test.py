@@ -76,7 +76,8 @@ const old=new Module(dir+'/panel-view.cjs');old.filename=dir+'/panel-view.cjs';o
 const was=old.exports,shell=require(dir+'/panel-view.cjs');
 // (12-22) An idle frame takes its harness's color: those cells (`rest`) hold that color and are compared as the neutral line they were.
 const unrest=r=>r.map(p=>{if(!p.rest)return p;assert.equal(p.foreground,shell.FACES.dark.rest[p.rest]);const {rest,...q}=p;return {...q,foreground:null,dim:true};});
-const now={...shell,render:args=>{const v=shell.render(args);return {...v,rows:v.rows.map(unrest)};}};
+// (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
+const now={...shell,render:args=>{const v=shell.render({...args,tabGap:false});return {...v,rows:v.rows.map(unrest)};}};
 // (12-07, panel supervision piece D) The head as it stood before the steward button: its `⚐` (no fixture here is a steward), the
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;

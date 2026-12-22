@@ -466,7 +466,7 @@ function tabView(tab,model,on,boxes){
   // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[],...withoutDirections(base,boxed)},discussions:boxed,directions};
 }
-function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work',directionBoxes},fromTab=false){
+function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work',directionBoxes,tabGap=true},fromTab=false){
   if(settings)return require('./settings-popup.cjs').draw({width,height,settings,model,configuration,cellWidth,background,ground});
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
   folded=folded===true;
@@ -940,7 +940,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // `{word, has_doc, items: [{mark, text, key}], total}` (the host's; no artifact root: neither); a document that is not there is dim, and pressable.
     const docOf=v=>v&&typeof v==='object'&&clean(v.word).trim()?v:null;
     const statusDoc=docOf(model.status_doc),backlogDoc=docOf(model.backlog_doc);
-    const topActions=new Map();
+    const topActions=new Map();let tabGapAt=-1;
     // One bottom-layout button of a document at a stage (0: word, count and `›`; 1: word and `›`; 2: `›`), its pieces.
     const listTotalOf=doc=>Math.max(0,Math.min(Number.isInteger(doc.total)?doc.total:0,99999));
     // 11-22 (the person: "알파벳 하나가 아니라 그래도 적절히 3~4자로 약어든 단어든 붙이는게 맞지"): a BACKLOG item's sort word and its colour (colours of the table the panel has).
@@ -1161,6 +1161,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(made.at>inner&&talk)made=tabRow(0,{req:false,rec:false},0,0);
         const spans=made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner),shown=spans.find(s=>s.action==='tab:'+view.tab);
         const end=Math.min(inner,made.at+1),l=shown?shown.left:end,r=shown?shown.right+1:end;
+        // 12-22 (the person: "NOW와 작업|소통|기록 쪽에 한칸 간격 두고"): one empty row parts the head from the tab row; in a low window it is
+        // the first of the frame's rows to go (`keepTabGap`), so nothing else there gives a row for it.
+        // (A window with no title and no NOW has none: nothing separate stands under MODEL there.)
+        if(tabGap&&(title||now)){tabGapAt=top.length;top.push([]);}
         topActions.set(top.length,spans);top.push(cut(made.parts,inner));
         spacers.add(top.length);topActions.set(top.length,spans);
         top.push([{...text('─'.repeat(l),'dim'),role:'frame'},{...text('━'.repeat(r-l),'loc_repo'),dim:false},{...text('─'.repeat(end-r),'dim'),role:'frame'}].filter(p=>p.text));
@@ -2546,8 +2550,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const questionRowsIn=()=>boxedQuestions()?within(questionRows):questionRows();
     const sectionRows=s=>s.name==='QUESTIONS'?questionRowsIn():s.rows(take[s.name]);
     const sectionSize=s=>s.disc?discSize():s.name==='SCHEDULED'?schedSize():s.shell?shellSize():!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
-    const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
-    let keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
+    const core=top.length-(tabGapAt<0?0:1)-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
+    let keepTabGap=tabGapAt>=0,keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
     // 11-16 (the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을 USAGE로 해서 넣자"): the
     // panel's bottom is the USAGE section: its name row (the thin rule above the last row, now named), then
     // one row for each harness (Claude, Codex, OpenCode, Fleet's header order): the harness's name dim, then the
@@ -2914,7 +2918,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-16 (the person: "MEM과 가장 하단을 구분하는 줄이 필요"): beside the native area a thin rule (a section
     // head's rule, its color) parts the bottom sections (MESSAGES, MEM) from the last row (5h/7d, the gear and
     // the fold button); short of rows it goes before any content row.
-    const need=()=>core+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
+    const need=()=>core+(keepTabGap?1:0)+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
       +(keepOptional?optional.size:0)+listNeed()+SECTIONS.reduce((n,s)=>n+sectionSize(s),0)+footRule()+1;
     const budget=rows;
     // Short of rows (spec rule 34 (b), 11-15): the empty rows, the rule above the last row (11-16) and a
@@ -2952,14 +2956,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows. (12-11: its
     // head then carries the one-row summary, which stays to the end: it goes last of the content, before 5h/7d only.)
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary,keepTabGap]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]=v.slice(22,31);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary,keepTabGap]=v.slice(22,32);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
+    give(()=>keepTabGap,()=>{keepTabGap=false;},()=>{keepTabGap=true;});
     give(()=>keepSpacers,()=>{keepSpacers=false;},()=>{keepSpacers=true;});
     if(!usageOn)give(()=>!!footBase(),()=>{keepFootRule=false;},()=>{keepFootRule=true;});
     // (12-01: a route title's second rows, the middle's, give way on their own, just before the head's further rows, `keepExtra`, the frame's;
@@ -3070,41 +3075,74 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(overBudget()){if(family)stuck.add(family);restore(was);}
       }
     };
-    if(view.tabs){overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    const untouched=choices();
+    const frameLadder=gap=>{
+      restore(untouched);keepTabGap=gap&&tabGapAt>=0;
+      if(view.tabs){middlePhase=false;overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    };
     // 12-02 (the person, on the work tab's route box falling to one row a route with empty rows left in a low window: "낮은 창에서 3줄을 내줌"):
     // the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle
     // where that lets the work tab's middle stand larger. The work tab's ladder, run without and with them, decides it; another tab asks the work
     // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes. (12-02, the work tab's boxes: the requests
     // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
-    const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
-    const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
-    let key=null;if(spare&&!fromTab)try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}
-    if(spare&&!fromTab&&(key===null||yielded.key!==key||yielded.measure!==cellWidth))
-      yielded={key,measure:cellWidth,gives:TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},true))};
-    // (12-08: a tab asked for its empty rows lays the frame out as the tab that asks did, `gives` and all.)
-    let gives=fromTab?.room?spare&&fromTab.gives:spare&&!fromTab&&yielded.gives;
-    if(gives)bare();
-    ladder();giveBack();
-    if(spare&&!gives&&!fromTab?.room&&middleNeed()<whole){
-      const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
-      gives=middleNeed()>shown;if(!gives)restore(laid);
-    }
+    // 12-22 (the empty row over the tab row, `keepTabGap`): the frame is laid out with it and, where the tab row's rule would give way (`gives`), again
+    // without it, so that row never costs another; a tab that is asked answers for both at once, and both answers are kept, so the same screen
+    // drawn again asks no other tab.
+    const bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
+    let key,spare=false,gives=false;
+    const ask=()=>{
+      if(key===undefined){key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}}
+      if(key===null||yielded.key!==key||yielded.measure!==cellWidth){
+        const found={gap:false,none:false};
+        for(const t of TABS)if(t!==view.tab&&!(found.gap&&found.none)){const said=render({...arguments[0],tab:t,height},true);found.gap||=said.gap;found.none||=said.none;}
+        yielded={key,measure:cellWidth,...found};
+      }
+      return keepTabGap?yielded.gap:yielded.none;
+    };
+    const layOut=gap=>{
+      frameLadder(gap);
+      const atFrame=choices(),whole=middleNeed();
+      spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
+      // (12-08: a tab asked for its empty rows lays the frame out as the tab that asks did, `gives` and all.)
+      gives=fromTab?.room?spare&&fromTab.gives:spare&&!fromTab&&ask();
+      if(gives)bare();
+      ladder();giveBack();
+      if(spare&&!gives&&!fromTab?.room&&middleNeed()<whole){
+        const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
+        gives=middleNeed()>shown;if(!gives)restore(laid);
+      }
+      return !!gives;
+    };
     // 12-16 (the review of #2530): a direction box the rows could not hold does not stand, and its route goes back to the route rows, its line
     // and its press as they were; the layout is made again with the boxes it drew. The routes of the checks without a box must then stand in
     // the route box's window, else one box fewer; with none the layout is the one before the boxes, so no check is lost by them (fewer each
     // time, so it ends).
-    if(view.tabs&&view.tab==='work'&&discussions.length){
+    const boxesHeld=()=>{
+      if(!view.tabs||view.tab!=='work'||!discussions.length)return null;
       const drawn=kept.DISCUSSION?Math.min(take.DISC_BOXES,discussions.length):0;
-      if(drawn<discussions.length)return render({...arguments[0],directionBoxes:drawn},fromTab);
+      if(drawn<discussions.length)return drawn;
       const lined=new Set(routeRows.map(x=>x.action));
       const rest=(view.directions||[]).slice(drawn).map(d=>'popup:ROUTE:'+d.id).filter(a=>lined.has(a));
       if(rest.length){
         const scrolling=routeLimit<routeRows.length,offset=scrolling?Math.max(0,Math.min(routeRows.length-routeLimit,Math.trunc(Number(routeScroll)||0))):0;
         const seen=new Set(kept.ROUTE?routeOrder().slice(offset,offset+routeLimit).map(x=>x.action):[]);
-        if(rest.some(a=>!seen.has(a)))return render({...arguments[0],directionBoxes:drawn-1},fromTab);
+        if(rest.some(a=>!seen.has(a)))return drawn-1;
       }
+      return null;
+    };
+    if(fromTab===true){
+      const gives=layOut(true),fewer=boxesHeld(),gap=fewer===null?gives:render({...arguments[0],directionBoxes:fewer},true).gap;
+      if(tabGapAt<0)return {gap,none:gap};
+      const bareGives=layOut(false),less=boxesHeld();
+      return {gap,none:less===null?bareGives:render({...arguments[0],directionBoxes:less},true).none};
     }
-    if(fromTab===true)return !!gives;
+    layOut(fromTab?.room?fromTab.gap:true);
+    let boxes=boxesHeld();
+    if(boxes!==null)return render({...arguments[0],directionBoxes:boxes},fromTab);
+    if(keepTabGap&&!keepSpacers){
+      layOut(false);boxes=boxesHeld();
+      if(boxes!==null)return render({...arguments[0],tabGap:false,directionBoxes:boxes},fromTab);
+    }
     // 11-22 (the person's STATUS and BACKLOG lists under REPO; one rule): the lists are the first to give way and nothing else gives way for them. The rest stands as it stands
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
@@ -3155,7 +3193,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     }
     const order=[];
     top.forEach((row,i)=>{
-      if(heldRows.has(i))return;
+      if(heldRows.has(i)||i===tabGapAt&&!keepTabGap)return;
       if(!keepLists&&listRows.has(i))return;
       if(!keepLists&&i===repoAt&&repoButtons){order.push({parts:repoButtons.parts,groups:topGroups.get(i),action:repoButtons.actions});return;}
       if(!keepMetaGap&&sessionAt>=0&&i===sessionAt+1&&sessionRule)order.push({parts:ruleParts(inner)});
@@ -3239,7 +3277,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     if(room>0&&view.tabs&&!fromTab){
       let key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear(),gives]);}catch{}
       if(key===null||roomed.key!==key||roomed.measure!==cellWidth)
-        roomed={key,measure:cellWidth,room:Math.min(...TABS.filter(t=>t!==view.tab).map(t=>{const left=render({...arguments[0],tab:t,height},{room:true,gives});return Number.isInteger(left)?left:0;}))};
+        roomed={key,measure:cellWidth,room:Math.min(...TABS.filter(t=>t!==view.tab).map(t=>{const left=render({...arguments[0],tab:t,height},{room:true,gives,gap:keepTabGap});return Number.isInteger(left)?left:0;}))};
       room=Math.min(room,roomed.room);
     }
     if(room>0){const was=resourceLines().length;resGpus=room;lower.splice(resourceEnd-was,was,...resourceLines().map(parts=>({parts})));}

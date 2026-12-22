@@ -543,7 +543,9 @@ shape at the panel's bottom (they read under SESSION; they belong to neither gro
 the repository and the session together (and the two buttons), then GIT, PEERS, then the title and NOW row and the route box.
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
-native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
+native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in, one empty row over it, 12-22, the
+person: "NOW와 작업|소통|기록 쪽에 한칸 간격 두고": the panel is the one a row lower with that row added, alike in every tab, and where the tab
+row would lose its rule for it, or a low window has no row for it, or no title and no NOW stand over it, it does not stand; the row under the tab row then parts it from
 QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 소통 N ⇄N• │ 기록` (the screen language's names; English
 `Work N │ Talk N ⇄N• │ Records`; 12-16, the person: "요청 탭의 이름도 고치는게 좋겠어", then 「탭 이름 「소통」 (권장)」: `요청`/`Requests`
 before), the shown tab bright and bold, the others in the same
