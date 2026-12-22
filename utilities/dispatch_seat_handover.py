@@ -3310,6 +3310,7 @@ def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, grap
     sender holds all of them and the route can still go on; else :class:`RouteAssignmentRefused`."""
     import route_parent_close
     from capability_route_verify import verify_route
+    from dispatch_attempt_policy import committed_outcome
     from dispatch_notice_state import closed_outcome
     tips, before = {}, set()          # each job's latest attempt; everyone who held the route
     for status, meta in latest.values():
@@ -3329,7 +3330,7 @@ def _route_jobs(route: str, sender: tuple, receiver_sid: str, latest: dict, grap
     except (ValueError, KeyError, TypeError, OSError):
         closed = None
     if (closed is None or closed.get("autoclose") or closed.get("terminal_gate_proven", True) is not True
-            or all(status in {"cancelled", "killed"} or route_parent_close.row_requested(end, jobs)
+            or all(committed_outcome(status, end) == "cancelled" or route_parent_close.row_requested(end, jobs)
                    for status, end in ends)):
         raise RouteAssignmentRefused(("route-closed", route))
     logical, last = {(_jobs_key(jobs), *job) for job in tips}, 0.0

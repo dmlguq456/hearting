@@ -536,7 +536,7 @@ class Cases:
     def test_every_refused_route_says_why_and_nothing_moves(self):
         good = self.team("good")
         self.team("foreign", parent=C)
-        self.team("stopped", stage="done", status="cancelled")
+        self.team("stopped", stage="done", status="done", note="fleet-kill", failure_class="cancelled")
         rc, out = self.hand(B, "rt-foreign", "rt-good", "rt-stopped")
         self.assertEqual((rc, out.splitlines()), (1, [
             self.refused("route-not-held", "rt-foreign", "hint=only the session that holds the route now can hand it over"),
@@ -693,7 +693,7 @@ class Cases:
     def test_a_route_with_no_later_turn_is_refused(self):
         hint = "hint=this route cannot take a later request; start new work from the receiver"
         cases = {"auto": dict(outcome={"autoclose": True}), "gate": dict(outcome={"terminal_gate_proven": False}),
-                 "stopped": dict(row={"status": "cancelled"}),
+                 "stopped": dict(outcome={"closed": False}, row={"note": "fleet-kill", "failure_class": "cancelled"}),
                  "stopping": dict(outcome={"closed": False}, row={"status": "running", "parent_close_requested": "1"})}
         for name, case in cases.items():
             doc, _ = self.route(name, **case.get("outcome", {}))
