@@ -74,7 +74,7 @@ while :; do
   [ -n "$PARENT" ] && set -- "$@" --parent "$PARENT"
   [ -n "$SLUG" ] && set -- "$@" --slug "$SLUG"
   [ -n "$ATTEMPT_ID" ] && set -- "$@" --attempt-id "$ATTEMPT_ID"
-  ready_out=$(python3 "$READINESS" "$@" 2>&1)
+  ready_out=$("${HEARTING_PYTHON:-python3}" "$READINESS" "$@" 2>&1)
   ready_rc=$?
   if [ "$ready_rc" -eq 0 ]; then
     echo "✓ selected children are semantic-terminal and execution-quiescent — complete; no harvest required (exit 0)"
@@ -82,7 +82,7 @@ while :; do
   fi
   if [ "$ready_rc" -eq 3 ]; then
     # A group leg its passed peers' start continues: that start comes first (the owner notice's line).
-    printf '%s\n' "$ready_out" | python3 -c 'import json, sys
+    printf '%s\n' "$ready_out" | "${HEARTING_PYTHON:-python3}" -c 'import json, sys
 receipts = [json.loads(line) for line in sys.stdin if line.startswith("{")]
 for start in dict.fromkeys(c["next_command"] for r in receipts for c in r.get("children") or () if c.get("next_command")):
     print(start)' 2>/dev/null

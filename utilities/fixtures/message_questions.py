@@ -238,7 +238,7 @@ class MessageQuestionFixture:
             # `chat.message` first asks the guidance its system context carries, with the very
             # Python call written in the plugin, then receives the text.
             plugin = (root / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
-            call = json.loads(re.search(r'const guidance = spawnSync\(\s*"python3",\s*\["-c", ("(?:[^"\\]|\\.)*")\]',
+            call = json.loads(re.search(r'const guidance = spawnSync\(\s*process\.env\.HEARTING_PYTHON \|\| "python3",\s*\["-c", ("(?:[^"\\]|\\.)*")\]',
                                         plugin).group(1))
             guidance = subprocess.run([sys.executable, "-B", "-c", call], cwd=root, text=True,
                 env=dict(os.environ, AGENT_HOME=str(root)), capture_output=True, timeout=15,

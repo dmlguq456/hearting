@@ -2059,6 +2059,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
         maker = maker_owner_prompt(route)
         import dispatch_stage_advance
+        from route_lineage import begins_own_cycle
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
         stages = [n for n in nodes if _dispatchable_stage(n)]
         worktree = getattr(args, "worktree", None) or route.get("cwd")
@@ -2138,7 +2139,8 @@ def owner_route_steps_prompt(args, environ) -> str:
                 lines.append(f"   If run inline: `{inline_complete_command(node['id'], evidence)}`")
             plan_input = next((name for name in node.get("inputs") or []
                                if isinstance(name, str) and Path(name).name == "plan.md"), None)
-            if node.get("subdivision") and plan_input and output_dir:
+            # A correction of closed work has its own cycle: the plan, and the slices it declared, stay in the earlier one.
+            if node.get("subdivision") and plan_input and output_dir and not begins_own_cycle(route):
                 plan_path = _resolved_paths(output_dir, [plan_input])[0]
                 command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/dispatch-batch.py"),
                                       "--parallel-group", node["id"], "--slices", plan_path, "--start"])

@@ -818,6 +818,170 @@
    "en": "unknown",
    "ko": "모름"
   },
+  "connect.absent": {
+   "en": "not found",
+   "ko": "없음"
+  },
+  "connect.already": {
+   "en": "is already connected.",
+   "ko": "이미 연결돼 있습니다."
+  },
+  "connect.blocked.files": {
+   "en": "was not connected: Hearting could not put its files in place for it. Its own message:",
+   "ko": "연결하지 않았습니다. 하팅 쪽 파일을 놓지 못했습니다. 그때 나온 글:"
+  },
+  "connect.blocked.install": {
+   "en": "command not found. Install it and sign in ({login}), then run: hearting connect {name}",
+   "ko": "명령이 없습니다. 설치하고 로그인한({login}) 뒤 hearting connect {name}"
+  },
+  "connect.done": {
+   "en": "It is a candidate from the next assignment on. Running work and open conversations are unchanged.",
+   "ko": "다음 배정부터 후보가 됩니다. 도는 작업과 대화 세션은 그대로입니다."
+  },
+  "connect.failed": {
+   "en": "the setting was not saved: {reason}",
+   "ko": "설정을 저장하지 못했습니다: {reason}"
+  },
+  "connect.files": {
+   "en": "Hearting files",
+   "ko": "하팅 쪽 파일"
+  },
+  "connect.first.change": {
+   "en": "See or change this: hearting connect",
+   "ko": "보기 · 바꾸기: hearting connect"
+  },
+  "connect.first.confirmed": {
+   "en": "Connected what is installed and signed in: {names}",
+   "ko": "설치와 로그인이 확인된 것을 연결했습니다: {names}"
+  },
+  "connect.first.unconfirmed": {
+   "en": "No sign-in was confirmed, so these are connected for now and get work once signed in: {names}",
+   "ko": "로그인이 확인된 것이 없어 우선 모두 연결해 두었습니다. 로그인하면 일을 맡습니다: {names}"
+  },
+  "connect.head.autostart": {
+   "en": "autostart",
+   "ko": "자동 시작"
+  },
+  "connect.head.connected": {
+   "en": "connected to Hearting",
+   "ko": "하팅에 연결"
+  },
+  "connect.head.harness": {
+   "en": "harness",
+   "ko": "하네스"
+  },
+  "connect.head.installed": {
+   "en": "installed",
+   "ko": "설치"
+  },
+  "connect.head.signed_in": {
+   "en": "signed in",
+   "ko": "로그인"
+  },
+  "connect.head.windows": {
+   "en": "windows",
+   "ko": "창 관리"
+  },
+  "connect.herdr.absent": {
+   "en": "Core work runs without herdr. After the computer restarts, Hearting brings the windows back only with herdr.",
+   "ko": "herdr 없이도 핵심 작업은 됩니다. 컴퓨터를 다시 켰을 때 하팅이 창을 되살려 주는 것은 herdr를 쓸 때뿐입니다."
+  },
+  "connect.herdr.blocked": {
+   "en": "command not found. Install it, then run: hearting connect herdr",
+   "ko": "명령이 없습니다. 설치한 뒤 hearting connect herdr"
+  },
+  "connect.herdr.boot_failed": {
+   "en": "Autostart was not set: {reason}",
+   "ko": "자동 시작을 걸지 못했습니다: {reason}"
+  },
+  "connect.herdr.boot_off": {
+   "en": "herdr does not start by itself at boot: hearting connect herdr",
+   "ko": "herdr는 부팅 때 저절로 뜨지 않습니다: hearting connect herdr"
+  },
+  "connect.herdr.boot_taken": {
+   "en": "Autostart was not set: this file is not Hearting's, so it was left as it is: {path}",
+   "ko": "자동 시작을 걸지 못했습니다. 하팅이 만든 파일이 아니어서 그대로 두었습니다: {path}"
+  },
+  "connect.herdr.done": {
+   "en": "The next time the computer starts, Herdr starts by itself and brings the windows and conversations back.",
+   "ko": "다음에 컴퓨터가 켜지면 Herdr가 저절로 떠서 창과 대화를 되살립니다."
+  },
+  "connect.herdr.install": {
+   "en": "Install: {command}",
+   "ko": "설치: {command}"
+  },
+  "connect.herdr.key": {
+   "en": "previous-conversation key",
+   "ko": "이전 대화 키"
+  },
+  "connect.herdr.key_failed": {
+   "en": "The previous-conversation key was not set ({reason}). Look at Herdr's settings: {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다({reason}). Herdr 설정을 확인해 주세요: {path}"
+  },
+  "connect.herdr.key_launcher": {
+   "en": "The previous-conversation key was not set: the hearting command it runs is missing or not Hearting's: {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다. 키가 부를 hearting 명령이 없거나 하팅의 것이 아닙니다: {path}"
+  },
+  "connect.herdr.key_taken": {
+   "en": "The previous-conversation key was not set: prefix+shift+h already does something else in {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다. prefix+shift+h가 이미 다른 데 쓰입니다: {path}"
+  },
+  "connect.herdr.linger": {
+   "en": "Until your first login it waits; to remove that wait: loginctl enable-linger",
+   "ko": "다만 첫 로그인까지는 기다립니다. 기다리지 않게 하려면: loginctl enable-linger"
+  },
+  "connect.herdr.no_boot": {
+   "en": "Autostart cannot be set on this computer yet (no systemd user manager). After it starts, run herdr once and the windows come back.",
+   "ko": "이 컴퓨터에서는 자동 시작을 아직 걸 수 없습니다(systemd 사용자 관리자 없음). 컴퓨터를 켠 뒤 herdr를 한 번 실행하면 창이 되살아납니다."
+  },
+  "connect.herdr.now": {
+   "en": "Open windows stay as they are. Previous conversations: prefix+shift+h",
+   "ko": "지금 떠 있는 창은 그대로입니다. 이전 대화 열기: prefix+shift+h"
+  },
+  "connect.herdr.then": {
+   "en": "Then: hearting connect herdr",
+   "ko": "그다음: hearting connect herdr"
+  },
+  "connect.hint.absent": {
+   "en": "{name} is connected, but its command was not found, so it gets no work. Install it, or: hearting disconnect {name}",
+   "ko": "{name}는 연결돼 있지만 명령이 없어 일을 맡지 못합니다. 설치하거나 hearting disconnect {name}"
+  },
+  "connect.hint.files": {
+   "en": "{name} is connected, but Hearting's files are not in place for it: hearting connect {name}",
+   "ko": "{name}는 연결돼 있지만 하팅 쪽 파일이 없습니다: hearting connect {name}"
+  },
+  "connect.hint.login": {
+   "en": "{name} needs a sign-in: {login}, then hearting connect {name}",
+   "ko": "{name}는 로그인이 필요합니다: {login} 뒤 hearting connect {name}"
+  },
+  "connect.hint.login_connected": {
+   "en": "{name} is connected, but not signed in, so it gets no work: {login}",
+   "ko": "{name}는 연결돼 있지만 로그인이 없어 일을 맡지 못합니다: {login}"
+  },
+  "connect.hint.ready": {
+   "en": "{name} can be connected: hearting connect {name}",
+   "ko": "{name}는 연결할 수 있습니다: hearting connect {name}"
+  },
+  "connect.hint.unknown": {
+   "en": "{name} did not answer the sign-in check; look again: hearting connect",
+   "ko": "{name}의 로그인은 확인하지 못했습니다. 다시 보기: hearting connect"
+  },
+  "connect.off": {
+   "en": "disconnected",
+   "ko": "끊김"
+  },
+  "connect.on": {
+   "en": "connected",
+   "ko": "연결됨"
+  },
+  "connect.seated": {
+   "en": "It had no place in the tiers, so it got the usual one (change it: panel ⚙ → Allocation → Tier candidates).",
+   "ko": "등급별 후보에 자리가 없어 기본 자리를 넣었습니다(바꾸기: 패널 ⚙ → 배분 → 등급별 후보)."
+  },
+  "connect.unreadable": {
+   "en": "The dispatch settings could not be read: {reason}",
+   "ko": "배분 설정을 읽지 못했습니다: {reason}"
+  },
   "conversation.cannot_read": {
    "en": "cannot be read",
    "ko": "읽을 수 없습니다"
@@ -1253,6 +1417,50 @@
   "direction.notice_single": {
    "en": "[Direction notice] The review left nothing to ask, so work started without asking{option}. If anything needs fixing, let me know in your next message.",
    "ko": "[방향 통지] 검토가 물을 것을 남기지 않아 묻지 않고 시작했습니다{option}. 고칠 점이 있으면 다음 말로 알려 주세요."
+  },
+  "disconnect.already": {
+   "en": "is not connected.",
+   "ko": "연결돼 있지 않습니다."
+  },
+  "disconnect.done": {
+   "en": "disconnected. Work it already took runs to its end. To connect it again: hearting connect {name}",
+   "ko": "끊김. 이미 받아들인 작업은 끝까지 갑니다. 다시 잇기: hearting connect {name}"
+  },
+  "disconnect.herdr.boot_left": {
+   "en": "Autostart was not taken back: {reason}",
+   "ko": "자동 시작을 거두지 못했습니다: {reason}"
+  },
+  "disconnect.herdr.done": {
+   "en": "disconnected. {took} To connect it again: hearting connect herdr",
+   "ko": "끊김. {took} 다시 잇기: hearting connect herdr"
+  },
+  "disconnect.herdr.file_stays": {
+   "en": "Herdr runs from that autostart now, so its file stays, switched off. To remove the file too, after the next boot: hearting disconnect herdr",
+   "ko": "지금 Herdr가 그 자동 시작으로 떠 있어, 꺼 둔 서비스 파일은 다음 부팅까지 남습니다. 파일까지 지우려면 부팅 뒤 한 번 더: hearting disconnect herdr"
+  },
+  "disconnect.herdr.kept": {
+   "en": "Herdr and its open windows stay as they are.",
+   "ko": "Herdr와 떠 있는 창은 그대로입니다."
+  },
+  "disconnect.herdr.key_left": {
+   "en": "The previous-conversation key was not taken back ({reason}). Look at Herdr's settings: {path}",
+   "ko": "이전 대화 키를 거두지 못했습니다({reason}). Herdr 설정을 확인해 주세요: {path}"
+  },
+  "disconnect.herdr.took_autostart": {
+   "en": "Autostart was taken back.",
+   "ko": "자동 시작을 거뒀습니다."
+  },
+  "disconnect.herdr.took_both": {
+   "en": "Autostart and the previous-conversation key were taken back.",
+   "ko": "자동 시작과 이전 대화 키를 거뒀습니다."
+  },
+  "disconnect.herdr.took_key": {
+   "en": "The previous-conversation key was taken back.",
+   "ko": "이전 대화 키를 거뒀습니다."
+  },
+  "disconnect.last": {
+   "en": "is the last one connected and stays. Connect another first: hearting connect",
+   "ko": "마지막으로 남은 연결이라 끊을 수 없습니다. 먼저 다른 하네스를 이어 주세요: hearting connect"
   },
   "discuss.added": {
    "en": "written under {part}",
@@ -3638,6 +3846,22 @@
    "en": "Layout",
    "ko": "배치"
   },
+  "fleet.session_panel.mem_answer": {
+   "en": "Chosen",
+   "ko": "고른 답"
+  },
+  "fleet.session_panel.mem_global": {
+   "en": "all projects",
+   "ko": "모든 프로젝트"
+  },
+  "fleet.session_panel.mem_today": {
+   "en": "Today",
+   "ko": "오늘"
+  },
+  "fleet.session_panel.mem_yesterday": {
+   "en": "Yesterday",
+   "ko": "어제"
+  },
   "fleet.session_panel.message_delivered": {
    "en": "delivered",
    "ko": "전달됨"
@@ -3958,6 +4182,10 @@
    "en": "answered",
    "ko": "답함"
   },
+  "fleet.session_panel.request_row_concluded": {
+   "en": "concluded",
+   "ko": "결론 남"
+  },
   "fleet.session_panel.request_row_mine": {
    "en": "My answer",
    "ko": "내 답"
@@ -4021,6 +4249,18 @@
   "fleet.session_panel.requests_messages": {
    "en": "Messages",
    "ko": "메시지"
+  },
+  "fleet.session_panel.requests_past": {
+   "en": "Past",
+   "ko": "지난 것"
+  },
+  "fleet.session_panel.requests_past_days": {
+   "en": "last 7 days",
+   "ko": "최근 7일"
+  },
+  "fleet.session_panel.requests_past_talks": {
+   "en": "discussions {n}",
+   "ko": "토론 {n}"
   },
   "fleet.session_panel.requests_wait": {
    "en": "Waiting",
@@ -5318,6 +5558,14 @@
    "en": "The session restarted while work was unfinished. Continue from the existing conversation and verify stopped background work before retrying it.",
    "ko": "재시작으로 끊겼습니다. 기존 대화에서 하던 일을 이어 가세요. 중단된 백그라운드 작업은 상태를 확인한 뒤 다시 실행하세요."
   },
+  "retire.result.gone": {
+   "en": "[retire] {name} target-already-gone{tail} — the retire you booked is closed: that session had already ended (last wait: {waited}).",
+   "ko": "[retire] {name} target-already-gone{tail} — 예약하신 은퇴를 닫았습니다. 그 세션은 이미 끝나 있었습니다(마지막 대기 까닭: {waited})."
+  },
+  "retire.result.held": {
+   "en": "[retire] {name} is still open: it got input after its handoff card ({waited}), so the retire you booked will not run on that card. Ask it for a new handoff, or close its window by hand after reading what it added.",
+   "ko": "[retire] {name}은(는) 아직 열려 있습니다. 인계 카드 뒤에 입력이 더 들어와({waited}) 예약하신 은퇴는 그 카드로는 실행되지 않습니다. 새 인계를 받거나, 덧붙은 내용을 확인한 뒤 창을 직접 닫으세요."
+  },
   "retire.wait.background": {
    "en": "the session still has background work; run the same retire again after it finishes",
    "ko": "세션에 아직 백그라운드 작업이 있습니다. 끝난 뒤 같은 retire를 다시 부르세요"
@@ -5325,6 +5573,10 @@
   "retire.wait.bindings-unknown": {
    "en": "the work assigned to this session could not be read",
    "ko": "이 세션에 맡긴 일의 기록을 읽지 못했습니다"
+  },
+  "retire.wait.card": {
+   "en": "the session got input after its handoff card, so this booking does not run on that card; ask it for a new handoff",
+   "ko": "인계 카드 뒤에 그 세션에 입력이 더 들어왔습니다. 이 예약은 그 카드로는 실행되지 않으니 새 인계를 받으세요"
   },
   "retire.wait.changed": {
    "en": "the session in that window changed after the request; run the same retire again to check the current one",

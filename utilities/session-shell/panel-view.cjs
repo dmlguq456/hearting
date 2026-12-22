@@ -2211,13 +2211,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     // 11-26 (panel B): beside the native area a message is one row: the arrow, the other session's number, its first meaningful text, and its time
     // at the right end (dim); short of cells the text is cut. Its harness, kind and delivery state are in the MESSAGES popup.
-    // 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): a text that goes on past its row takes a second row as a MEM record's does (`memSplit`,
+    // 12-02 (the person: "요청에서 메시지도 마찬가지 맥락으로"): a text that goes on past its row takes a second row as a MEM record's does (`splitRow`,
     // two cells further in, `…` where it goes on); short of rows the oldest messages' second rows go first (`msgTwo`). Both rows open MESSAGES.
     const messageRowsOf=(m,two)=>narrow(()=>{
       const lead=[arrowOf(m),text(' '),text(String(m.who||''),'loc_repo'),text(' ')],when=clean(String(m.when||'')).trim(),time=when?[text(when,'dim')]:[];
       const room=inner-size(lead)-(time.length?1+size(time):0);
       if(room<4)return [cut([...lead,text(bodyOf(m),'loc_repo')],inner)];
-      const [first,rest]=two&&size([text(bodyOf(m))])>room?memSplit(clean(bodyOf(m)),room):[bodyOf(m),''];
+      const [first,rest]=two&&size([text(bodyOf(m))])>room?splitRow(clean(bodyOf(m)),room,measure):[bodyOf(m),''];
       const body=cut([text(first,'loc_repo')],room);
       return [[...lead,...body,pad(inner-size([...lead,...body,...time])),...time],...(rest?[[pad(2),...cut([text(rest,'loc_repo')],inner-2)]]:[])];
     }).map(row=>[pad(1),...row]);
@@ -2236,7 +2236,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // its head has no `›`.
     // 11-20 (the person: "메모리 내용은 한줄로 바꾸고 (지금은 두줄이네) 메시지 처럼 팝업이 가능하게"): a record is one row, as a message's one-row form
     // (`messageLine`): its mark, age and kind dim, then the headline in the body color (`…` where it goes on; the kind goes first where the
-    // headline would be left under 14 cells). A press on it opens the MEM popup (below, `memoryBody`: the record whole).
+    // headline would be left under 14 cells). A press on it opens the MEM popup (below, `memoryEntries`) on that record.
     // 11-27 (the person: "그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"): the kind word alone takes its group's color (`memGroupKey`); the
     // mark, the age, the cells and the order are as they were.
     // 12-01: the kind word stays on every row or goes from every row (it goes when any row would leave its headline under 14 cells), so the rows
@@ -2254,12 +2254,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // further in (under the age, the mark's column left clear): the rest, broken at a blank past the first row's first third, `…` where it goes on.
     // Short of rows the oldest records' second rows go first (`memTwo`). Both rows open the record's popup (`popup:MEM:<n>`).
     let memTwo=MEM_MAX;
-    const memSplit=(value,room)=>{const g=graphemes(value);let used=0,end=0,blank=0;
-      for(;end<g.length&&used+measure(g[end])<=room;end++){if(/\s/.test(g[end])&&used*3>=room)blank=end;used+=measure(g[end]);}
-      const at=end<g.length&&!/\s/.test(g[end])&&blank?blank:end;return [g.slice(0,at).join('').trimEnd(),g.slice(at).join('').trimStart()];};
     const memRows=(m,i)=>{
       const two=i<memTwo&&narrow(()=>{const lead=memLead(m,memKind()),room=inner-size(lead);if(room<4||measure(m.text)<=room)return null;
-        const [first,rest]=memSplit(m.text,room);return [[...lead,text(first,'loc_repo')],[pad(2),...cut([text(rest,'loc_repo')],inner-2)]];});
+        const [first,rest]=splitRow(m.text,room,measure);return [[...lead,text(first,'loc_repo')],[pad(2),...cut([text(rest,'loc_repo')],inner-2)]];});
       return (two?two.map(row=>[pad(1),...row]):[memLine(m)]).map(row=>Object.assign(row,{action:'popup:MEM:'+i}));
     };
     // 12-01 (panel tabs): the records tab's STATUS and BACKLOG, as the head listed them (STATUS its head alone, BACKLOG its head and the
@@ -3702,34 +3699,63 @@ function makeWrapText(measure,text,clean){
     return out;
   };
 }
-// 11-20 (the person: "메모리 내용은 한줄로 바꾸고 ... 메시지 처럼 팝업이 가능하게"): the MEM popup's rows, drawn as the MESSAGES popup's: the records the
-// panel's model holds (`memory_items`, newest first), each its head (`◆ project · decision · 10m`: `◆` durable or `◇` working, its scope, kind and age,
-// dim), its headline whole in the body color two cells in, and its body (the record's snippet the backend carried, never anything else) under it.
-// `rows.starts` is the row each record starts at, for the popup that opens on a pressed record.
-function memoryBody({model={},columns=72,cellWidth}={}){
+// `value` in two: what fits in `room` cells, broken at a blank past the row's first third, and the rest.
+function splitRow(value,room,measure){
+  const g=graphemes(value);let used=0,end=0,blank=0;
+  for(;end<g.length&&used+measure(g[end])<=room;end++){if(/\s/.test(g[end])&&used*3>=room)blank=end;used+=measure(g[end]);}
+  const at=end<g.length&&!/\s/.test(g[end])&&blank?blank:end;
+  return [g.slice(0,at).join('').trimEnd(),g.slice(at).join('').trimStart()];
+}
+// 12-22 (the person: "팝업 보드쪽 가독성을 높이는 작업은 계속 필요하겠어", then the picked sketch): the MEM popup as entries of the list screen
+// (`status-list.cjs`): the records by day (`Today 54 ───`), each two rows: its mark, its kind in its group's color, its title (bold) and, of a
+// global one, that at the right end; then what a decision chose, else how the title goes on, else its body's start. `open` holds the keys of the opened ones: only their
+// bodies are laid out, behind a bar, in their own line breaks, going on from what the head row says (a title it cut stands whole).
+// `records` is the backend's list; until it comes, or where it could not be read (`failed`), the panel's own five stand with that said under them.
+// Short of cells the global mark goes, then the kind, from every row together, and the opened rows say them. Keys: `i:mem:<id>`.
+function memoryEntries({model={},records=null,failed=false,columns=72,cellWidth,open=new Set(),now=new Date()}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
-  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
-  const wrapText=makeWrapText(measure,text,clean);
-  const out=[];out.starts=[];
-  for(const m of (Array.isArray(model.memory_items)?model.memory_items:[]).filter(m=>m&&typeof m==='object'&&clean(m.text).trim())){
-    if(out.length)out.push([]);
-    out.starts.push(out.length);
-    const mark=m.tier==='durable'?'◆':m.tier==='working'?'◇':'·';
-    const scope=clean(m.scope).trim(),kind=clean(m.kind).trim();
-    const words=[mark,scope,kind,clean(m.age).trim()].filter(Boolean);
-    const head=words.join(' · ').replace(/^(.) · /,'$1 '),key=kind?memGroupKey(m.group):'';
-    // 11-27: the kind word in its group's color (the panel's MEM row's), the rest of the head dim as before.
-    const at=key?(scope?2:1):-1;
-    if(at>0){const before=words.slice(0,at).join(' · ').replace(/^(.) · /,'$1 ')+(at===1?' ':' · '),after=words.slice(at+1);
-      out.push([text(before,'dim'),text(kind,key),text(after.length?' · '+after.join(' · '):'','dim')].filter(part=>part.text));}
-    else out.push([text(head,'dim')]);
-    const title=clean(m.text).trim(),body=clean(m.body).trim();
-    // (a body that goes on from the headline, a record with no headline of its own, is read once, whole.)
-    if(!body.startsWith(title))out.push(...wrapText(title,'loc_repo',columns));
-    if(body&&body!==title)out.push(...wrapText(body,body.startsWith(title)?'loc_repo':'dim',columns));
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' '),label=(name,fallback)=>model.labels?.[name]||fallback;
+  const wrapText=makeWrapText(measure,text,clean),size=parts=>parts.reduce((n,p)=>n+measure(p.text),0);
+  const clip=(value,limit)=>{if(measure(value)<=limit)return value;let out='',used=0;for(const c of value){const w=measure(c);if(used+w>limit-1)break;out+=c;used+=w;}return limit>0?out.trimEnd()+'…':'';};
+  const dayOf=back=>{const d=new Date(now.getFullYear(),now.getMonth(),now.getDate()-back);return [d.getFullYear(),d.getMonth()+1,d.getDate()].map(n=>String(n).padStart(2,'0')).join('-');};
+  const today=dayOf(0),yesterday=dayOf(1);
+  const dayName=day=>day===today?label('mem_today','Today'):day===yesterday?label('mem_yesterday','Yesterday'):day.startsWith(today.slice(0,5))?day.slice(5):day.slice(2)||'·';
+  const list=(records||(Array.isArray(model.memory_items)?model.memory_items:[]).map(m=>({...m,lines:[m?.text]}))).filter(m=>Array.isArray(m?.lines)&&clean(m.lines[0]).trim());
+  const waiting=records?null:text(failed?label('popup_unread','could not read'):'⠏ '+label('popup_loading','loading'));
+  const LEAD='    │ ',LEAST=14,wide=Math.max(0,...list.map(m=>measure(clean(m.kind)))),kinds=columns-6-wide>=LEAST;
+  const everywhere=label('mem_global','all projects'),marked=columns-(kinds?6+wide:4)-2-measure(everywhere)>=LEAST;
+  const entries=[],days=[];
+  for(const m of list){const day=String(m.day||'');if(days.at(-1)?.day!==day)days.push({day,items:[]});days.at(-1).items.push(m);}
+  for(const {day,items} of days){
+    // (the panel's five are not a day's count)
+    const head=[{...text(dayName(day),'loc_repo'),bold:true},text(records?' '+items.length+' ':' ')];
+    if(entries.length)entries.push({rows:[[]]});
+    entries.push({rows:[[...head,text('─'.repeat(Math.max(0,columns-size(head))))]]});
+    for(const m of items){
+      const key='i:mem:'+m.id,kind=clean(m.kind),global=m.scope==='global',decided=typeof m.answer==='string',opened=open.has(key);
+      const lead=[{text:'  '},text((m.tier==='durable'?'◆':m.tier==='working'?'◇':'·')+' '),...(kinds?[text(kind,memGroupKey(m.group)||'dim'),text(' '.repeat(wide-measure(kind)+2))]:[])];
+      const right=global&&marked?[text('  '+everywhere)]:[],room=Math.max(1,columns-size(lead)-size(right)),title=clean(m.lines[0]).trim();
+      const [first,rest]=decided?[clip(title,room),'']:splitRow(title,room,measure);
+      const said=[kinds?'':kind,global&&!marked?everywhere:''].filter(Boolean).join(' · ');
+      const rows=[[...lead,{...text(first,'loc_repo'),bold:true},text(' '.repeat(Math.max(0,room-measure(first)))),...right]];
+      if(decided){const word=label('mem_answer','Chosen')+': ';rows.push([text('        '),text(word),text(clip(clean(m.answer),columns-9-measure(word)),'lvl_g')]);}
+      else if(!opened){const on=(rest||m.lines.slice(1).join(' ')).slice(0,4*columns).replace(/\s+/g,' ').trim();if(on)rows.push([text('        '),text(clip(clean(on),columns-9))]);}
+      const more=()=>{
+        if(waiting)return [[text(LEAD),waiting]];
+        const out=[],shown=[decided?first===title?'':title:rest,...m.lines.slice(1)].map(clean),from=shown.findIndex(line=>line.trim());
+        for(let i=from;from>=0&&i<shown.length;i++){
+          const line=shown[i].trim(),indent=Math.min(shown[i].length-shown[i].trimStart().length,Math.floor(columns/2));
+          out.push(...(line?wrapText(line,i===m.answer_at?'lvl_g':'loc_repo',columns,LEAD+' '.repeat(indent)):[[text(LEAD)]]));
+        }
+        if(said)out.push(...wrapText(said,'dim',columns,LEAD));
+        return out;
+      };
+      entries.push({key,rows,...(waiting||said||rest||m.lines.length>1||first!==title?{lazy:true}:{}),...(opened?{more:more()}:{})});
+    }
   }
-  return out.length?out:[[text('·')]];
+  if(waiting)entries.push(...(entries.length?[{rows:[[]]}]:[]),{rows:[[waiting]]});
+  return entries.length?entries:[{rows:[[text('·')]]}];
 }
 // 12-08: the SHELL popup's rows, drawn from the rows the panel already holds (`shells`): each command's mark, name and time,
 // then its command, start time and output file (where known, dim) and the last lines of its output, two cells in.
@@ -3811,7 +3837,11 @@ function resultsBody({model={},columns=72,cellWidth,configuration={}}={}){
 // their rows are made (`more`; the others say `lazy`, that there is something to open), each behind a bar: whatever the head row does not say
 // (the parties, the number and its revision, the delivery in one line; WORK and LAST where they say more), every answer, and the text whole.
 // Keys: `h:discussion:<id>`, `i:<request id>`, `i:m:<message>`.
-function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configuration={}}={}){
+// 12-22 (the person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데", then the picked sketch): under them all, folded, what closed in the last
+// seven days and is not above any more (`past`, the host's own reading: `{items, rows, whole, open, most, reading, unread}`, null where there
+// is none): `▸ 지난 것 6 · 최근 7일 · 토론 2 ───` (`h:past`), open one row each, newest first (`i:past:<id>`), a discussion's conclusion on a
+// second; `+N more ▸` (`a:past`) past the most shown. One opened has the rows it had above, a discussion's as a running one's.
+function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configuration={},past=null}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' '),label=(name,fallback)=>model.labels?.[name]||fallback;
@@ -3828,12 +3858,13 @@ function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configura
   const entry=e=>e&&typeof e==='object'&&clean(e.tag).trim()?e:null;
   const numbers=list=>list.filter(entry).flatMap((e,i)=>[...(i?[text(' ')]:[]),number(e)]);
   const apart=()=>{if(entries.length)entries.push({rows:[[]]});};
-  for(const d of discussions){
+  // (`columns`: the rows' own width; `title`: with its title over them)
+  const discussionRows=(d,columns,title=true)=>{
     const out=[];
     const popup=d.popup&&typeof d.popup==='object'?d.popup:{},mark=clean(d.mark).trim()||(d.done===true?'✓':'⇄');
     const titled=wrapText(clean(d.title).trim()||d.id,'loc_repo',Math.max(6,columns-2),'  ').map(row=>row.map(p=>({...p,bold:true})));
     if(titled.length)titled[0]=[text(mark,mark==='✓'?'lvl_g':mark==='✕'?'lvl_r':'zone_request'),text(' '),...titled[0].slice(1)];
-    out.push(...titled);
+    if(title)out.push(...titled);
     if(clean(popup.head).trim())out.push(...wrapText(clean(popup.head).trim(),'dim',columns,''));
     const opener=entry(d.opener),members=(Array.isArray(d.members)?d.members:[]).filter(entry);
     if(opener||members.length)out.push([...(opener?[number(opener),text('  '),text('─','dim'),...(members.length?[text(' ')]:[])]:[]),...numbers(members)]);
@@ -3872,8 +3903,9 @@ function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configura
       for(const value of body)out.push(...wrapText(value,'loc_repo',columns));
       if(popup.body_more)out.push([text('  …')]);
     }
-    apart();entries.push({key:'h:discussion:'+d.id,rows:out});
-  }
+    return out;
+  };
+  for(const d of discussions){apart();entries.push({key:'h:discussion:'+d.id,rows:discussionRows(d,columns)});}
   // The other session's number in its harness's color; where no hue is shown (mono, eight colors, NO_COLOR) the opened rows name the harness.
   const bare=veil(configuration,{colors:model.colors??256,noColor:model.no_color===true})===null;
   // (one with no number reads by its name, at most 16 cells of it: a message's opened row has it whole)
@@ -3898,7 +3930,8 @@ function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configura
   };
   // A request's details are `[label, value, tone]` in the backend's own words; the first, with no label, is `<from> → <to> · <number>`.
   const L=Object.fromEntries([['revision','REV'],['delivery','DELIVERY'],['work','WORK'],['last','LAST'],['reports','REPORTS']].map(([name,word])=>[name,label('request_label_'+name,word)]));
-  const requestItem=q=>{
+  // (`bold`: its title; a past one's is not)
+  const requestParts=(q,bold=true)=>{
     const mine=q.side?q.side==='in':q.way==='←'||q.kind==='request-in',details=list(q.details).filter(Array.isArray),of=name=>details.filter(d=>d[0]===name).map(d=>String(d[1]??''));
     const closed=q.glyph==='✓'||q.glyph==='✕',way=q.way==='→'||q.way==='←'?q.way:mine?'←':'→',refused=q.kind==='request-rejected'||q.glyph==='✕';
     // (an answered one's `✓` leaves its way to its state, `답함` or `답 옴`; a refused or withdrawn one keeps the arrow after its `✕`)
@@ -3907,7 +3940,7 @@ function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configura
       :mine?text(q.state==='partial'?label('request_row_partial','partly answered'):label('request_row_open','to answer'),'lvl_y'):text(q.status_head||q.status,'loc_repo');
     const harness=clean(q.paint?.harness?.text||q.harness).trim();
     const head=headRow({way:mark,name:who(q.who,harness),repo:clean(q.repo).trim(),
-      title:{...text(q.title||q.id,'loc_repo'),bold:true},state,when:clean(q.age).trim()});
+      title:{...text(q.title||q.id,'loc_repo'),...(bold?{bold:true}:{})},state,when:clean(q.age).trim()});
     // The second row: the latest answer without its count and kind, else the body's first point, else its first words.
     const answer=of(L.reports).at(-1),lines=list(q.body).map(line=>clean(line).trim()).filter(line=>line&&!line.startsWith('|'));
     const said=answer!==undefined?label(mine?'request_row_mine':'request_row_theirs',mine?'My answer':'Answer')+': '+answer.replace(/^\d+ (?:\S+ · (?=.))?/,'')
@@ -3933,8 +3966,10 @@ function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configura
       if(q.body_more)rows.push([text(LEAD+'…')]);
       return rows;
     };
-    return item('i:'+q.id,[head.row,...(said?[[text('        '),text(clip(said,columns-9))]]:[])],more);
+    return {row:head.row,said,more};
   };
+  const under=said=>said?[[text('        '),text(clip(said,columns-9))]]:[];
+  const requestItem=q=>{const {row,said,more}=requestParts(q);return item('i:'+q.id,[row,...under(said)],more);};
   const requests=withoutDiscussions(model.requests,discussions).filter(q=>q&&typeof q.id==='string');
   const done=q=>q.kind==='request-done'||q.kind==='request-rejected',asked=q=>q.kind==='request-in';
   group(label('requests_answer','To answer'),requests.filter(asked).map(requestItem));
@@ -3948,6 +3983,27 @@ function messagesEntries({model={},columns=72,cellWidth,open=new Set(),configura
       state:delivery?text(delivery[2]||delivery[0],delivery[1]||'dim'):text(''),when:clean(m.when).trim()});
     return item(key,[head.row],()=>[...bar([measure(clean(m.who).trim())>NAME?clean(m.who).trim():'',bare?harness:'',clean(m.kind).trim(),head.when,delivery?delivery[0]:''].filter(Boolean).join(' · '),'dim'),...bar(whole,'loc_repo')]);
   }));
+  if(past){
+    const word=(name,fallback,n='')=>label(name,fallback).replace('{n}',String(n)),unread=label('popup_unread','could not read');
+    const items=list(past.items),talks=items.filter(p=>p.talk).length;
+    const facts=past.items?[items.length,word('requests_past_days','last 7 days'),...(talks?[word('requests_past_talks','discussions {n}',talks)]:[])].join(' · '):past.unread?'· '+unread:'⠏';
+    const line=mark=>{const head=[text(mark+' '),{...text(word('requests_past','Past'),'loc_repo'),bold:true},text(' '+facts+' ')];
+      return [[...head,text('─'.repeat(Math.max(0,columns-size(head))))]];};
+    apart();entries.push({key:'h:past',group:'past',fold:true,rows:line('▸'),alt:line('▾')});
+    const shown=past.open?items.slice(0,past.most):[];
+    for(const {id} of shown){
+      const p=past.rows[id];if(!p)continue;
+      const key='i:past:'+id,whole=past.whole[id],later=[[text(LEAD+(whole===null?unread:'⠏'))]];
+      if(!p.talk){entries.push(item(key,[requestParts(p,false).row],()=>whole?requestParts(whole,false).more():later));continue;}
+      const head=headRow({way:[text('⇄','zone_request')],name:list(p.who).filter(entry).flatMap((e,i)=>[...(i?[text(' ')]:[]),text('['),text(clean(e.tag),e.key||'dim'),text(']')]),
+        title:{...text(p.title||id,'loc_repo'),bold:true},state:text(p.state),when:clean(p.when).trim()});
+      entries.push(item(key,[head.row,...under(p.said)],()=>whole?[...(head.cut?bar(p.title,'loc_repo').map(([lead,...row])=>[lead,...row.map(part=>({...part,bold:true}))]):[]),
+        ...discussionRows(whole,Math.max(1,columns-size([text(LEAD)])),false).map(row=>[text(LEAD),...row])]:later));
+    }
+    const rest=items.length-shown.length,missing=shown.some(({id})=>past.rows[id]===undefined);
+    if(past.open&&(missing||!past.items))entries.push({rows:[[text('  '+(past.unread?unread:'⠏'))]]});
+    if(past.open&&past.items&&rest>0)entries.push({key:'a:past',group:'past:more',rows:[[{text:'  '},text(word('requests_past_more','+{n} more',rest)+' ▸')]]});
+  }
   return entries.length?entries:[{rows:[[text('·')]]}];
 }
 // 11-18: the ROUTE popup's first screen, before its own reading comes: the panel's route box (this same `render`'s
@@ -4211,7 +4267,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesEntries,memoryBody,shellBody,scheduledBody,resultsBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesEntries,memoryEntries,shellBody,scheduledBody,resultsBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

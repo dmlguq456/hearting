@@ -25,7 +25,7 @@ from dispatch_contract import (
     evidence_digest, evidence_change_history_path, _evidence_mtime_text, evidence_currency,
     gate_currency, original_review_self_claim, review_self_disposition_origin,
     review_self_disposition_subject, review_self_disposition_lineage, parse_registry_metadata,
-    resolve_agent_home, validate_attempt_metadata,
+    resolve_agent_home, same_registry, validate_attempt_metadata,
 )
 from codex_dispatch_terminal import REVIEW_BLOCKING_NOTE, inspect_terminal_attempt
 
@@ -1156,7 +1156,7 @@ def _review_input_revision_records(route, node_id, jobs):
             record = json.loads(path.read_text(encoding="utf-8"))
             if (not isinstance(record, dict) or record.get("schema_version") != 1 or record.get("route_id") != route["route_id"]
                     or record.get("route_hash") != route["route_hash"] or record.get("node_id") != node_id
-                    or record.get("jobs") != str(Path(jobs).resolve())
+                    or not same_registry(record.get("jobs"), jobs)
                     or path.name != f"{len(records) + 1:06d}.json"
                     or record.get("previous_digest") != (_sha256_record(records[-1]) if records else None)):
                 raise ValueError("review-input-revision-history-invalid")

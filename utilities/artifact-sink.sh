@@ -79,7 +79,7 @@ if [ -n "$artifact_root$repository_id$campaign_id$cycle_id$artifact_id$artifact_
   umask 077
   receipt=$(mktemp "${TMPDIR:-/tmp}/artifact-receipt.XXXXXX") || exit 70
   trap 'rm -f -- "$receipt"' EXIT HUP INT TERM
-  python3 "$sink_dir/artifact_receipt.py" --emit-v3 --out "$receipt" \
+  "${HEARTING_PYTHON:-python3}" "$sink_dir/artifact_receipt.py" --emit-v3 --out "$receipt" \
     --artifact-root "$artifact_root" --completed-at "$completed_at" \
     --repository-id "$repository_id" --campaign-id "$campaign_id" \
     --cycle-id "$cycle_id" --artifact-id "$artifact_id" \
@@ -122,7 +122,7 @@ fi
 umask 077
 receipt=$(mktemp "${TMPDIR:-/tmp}/artifact-receipt.XXXXXX") || exit 70
 trap 'rm -f -- "$receipt"' EXIT HUP INT TERM
-python3 - "$receipt" "$source_path" "$source_capability" "$project_root" "$completed_at" "$bundle_id" "$bundle_version" "$entrypoint" <<'PY'
+"${HEARTING_PYTHON:-python3}" - "$receipt" "$source_path" "$source_capability" "$project_root" "$completed_at" "$bundle_id" "$bundle_version" "$entrypoint" <<'PY'
 import json, os, sys
 from datetime import datetime
 target, source, capability, root, completed_at, bundle_id, version, entrypoint = sys.argv[1:]

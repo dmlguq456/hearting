@@ -74,7 +74,9 @@ def _cairn_register_config():
 def _herdr_history_key():
     path = herdr_integration._history_path()
     return {"status": "valid" if herdr_integration.history_key_available() else "absent",
-            "ok": True, "path": str(path), "detail": "optional managed previous-conversation command"}
+            "ok": True, "path": str(path),
+            "detail": "disconnected by choice; hearting connect herdr" if fleet_config.herdr_disconnected()
+            else "optional managed previous-conversation command"}
 
 
 def _session_shell_policy():

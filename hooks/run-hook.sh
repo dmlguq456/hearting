@@ -10,6 +10,7 @@ interpreter=$1
 hook=$2
 shift 2
 case $0 in */*) dir=${0%/*} ;; *) dir=. ;; esac   # no dirname process per hook
+select_python=$dir/../utilities/select-python.sh
 if [ -n "${AGENT_HOME:-}" ] && [ -f "$AGENT_HOME/core/CORE.md" ]; then
   dir=$AGENT_HOME/hooks
 fi
@@ -23,6 +24,19 @@ if [ -z "${PYTHONPYCACHEPREFIX:-}" ] && [ -z "${PYTHONDONTWRITEBYTECODE:-}" ]; t
     export PYTHONPYCACHEPREFIX
   fi
   unset _state_root
+fi
+# Hooks run on the one chosen Python (3.11 or newer). Without one the hook is skipped with
+# the reason: exit 1 is shown and never blocks, where a hook's exit 2 would.
+if [ -f "$select_python" ]; then
+  . "$select_python"
+  if [ -n "$HEARTING_PYTHON_ERROR" ]; then
+    echo "hearting: hook $hook skipped: $HEARTING_PYTHON_ERROR" >&2
+    exit 1
+  fi
+  case $interpreter:$hook in
+    python3:*) interpreter=$HEARTING_PYTHON ;;
+    exec:*.py) [ ! -x "$dir/$hook" ] || interpreter=$HEARTING_PYTHON ;;
+  esac
 fi
 if [ "$interpreter" = exec ]; then
   exec "$dir/$hook" "$@"

@@ -47,6 +47,12 @@ bypass 모드로 돌고, 같은 안내가 allowlist로 바꾸는 파일을 알�
 규칙이 있으면, 그 규칙이 이제 OpenCode에도 적용된다는 안내가 하나 더 나옵니다. 끄는
 법은 같은 절에 있습니다.
 
+처음 설치할 때는 설치와 로그인이 확인된 에이전트 CLI만 연결하고, 무엇을 연결했는지
+보여 줍니다. 나중에 더하거나 빼려면 그 CLI에 로그인한 뒤 `hearting connect codex`,
+또는 `hearting disconnect codex`를 실행하세요. `hearting connect`만 치면 셋의 상태가
+나옵니다. herdr가 있으면 `hearting connect herdr`가 부팅 때 herdr를 띄워 창을
+되살리게 합니다. 처음 설치 때도 이렇게 잇고, `disconnect`로 되돌립니다.
+
 `runtime doctor`는 PyYAML이나 herdr처럼 빠진 선택 요소가 있으면 그것과, 그것
 없이 안 되는 일을 알려 줍니다. herdr에 대한 줄은 이 따라 하기와 상관없습니다.
 
