@@ -373,6 +373,17 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             read.append(self.stop())
         self.assertEqual(self.times_received(read), 1)
 
+    def test_a_completion_whose_hook_died_before_its_wake_is_made_up_by_that_turns_stop(self):
+        self.tool_running()
+        with mock.patch.object(rewake, "emit_receipt", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            self.carry()
+        self.assertEqual(self.records()[0]["state"], "claimed")   # claimed, and nothing was sent
+        self.queued(self.BACKGROUND_TASK)
+        with self.lease_expired():
+            self.assertEqual(self.times_received(self.taken(self.BACKGROUND_TASK)), 0)
+            self.assertEqual(self.times_received([self.stop()]), 1)
+
     def test_a_wake_lost_with_the_session_is_carried_by_the_sweep_of_the_next_typed_prompt(self):
         # The turn fails and the session is gone with its queue. What opens the resumed one is a
         # notification whose turn fails before any Stop too; the person's next prompt still gets

@@ -117,8 +117,8 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
     # one it did not deliver. Carrying it here showed the queued wake's completion twice.
     turn_running = bool((observed or {}).get("turn_running"))
     # A turn a notification opens takes every notification that waited with it, and each one's
-    # prompt hook runs before the transcript shows the next. A completion the asyncRewake already
-    # sent may be the next one, so it is left to that turn as at a tool boundary (2026-12-23).
+    # prompt hook runs before the transcript shows the next. A completion the rewake hook has
+    # claimed may be the next one, so it is left to that turn as at a tool boundary (2026-12-23).
     notified = (_event_name(payload) == "UserPromptSubmit"
                 and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"))
     if _event_name(payload) == "UserPromptSubmit":
