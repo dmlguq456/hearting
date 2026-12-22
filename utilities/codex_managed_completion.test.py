@@ -2406,7 +2406,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
              mock.patch("peer_obligations.retain_registered_completion", return_value=True):
             result = module.deliver_to_native_queue(args, receipt, {"att-one"})
         self.assertEqual(result["status"], "accepted")
-        self.assertEqual(rpc.call_args.args[2], {"threadId": "successor-thread"})
+        self.assertEqual(rpc.call_args_list[0].args[2], {"threadId": "successor-thread"})
         self.assertEqual(send.call_args.kwargs["thread_id"], "successor-thread")
         self.assertEqual(send.call_args.kwargs["client_message_id"], client_id)       # the same stable id
         consumed.assert_called_once()
@@ -3369,6 +3369,10 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
                 if mode == 'current':
                     self.assertEqual(len(sent), 1)
                     self.assertTrue(all((d in sent[0]['message'] for d in ids)))
+                elif mode == 'already-away':
+                    # A sibling handed on before the batch was read is not in it: only the rest is sent.
+                    self.assertEqual([[d in item['message'] for d in ids] for item in sent], [[True, False]])
+                    self.assertEqual(pending.read(root, sid, ids[1])['state'], 'pending')
                 else:
                     self.assertEqual(sent, [], 'an expanded sibling batch must not send any member whose current recipient differs')
                     for index, did in enumerate(ids):
@@ -3385,7 +3389,7 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
     def test_current_batch_positive(self):
         self.case('current')
 
-    def test_already_reassigned_sibling_must_withhold_whole_batch(self):
+    def test_an_already_reassigned_sibling_is_left_out_and_the_rest_is_sent(self):
         self.case('already-away')
 
     def test_later_member_check_cannot_leave_first_member_authority_stale(self):
@@ -3412,6 +3416,177 @@ def _notice_fixture():
         sys.modules[name] = module
         spec.loader.exec_module(module)
     return sys.modules[name]
+
+
+class HandedOnQueueTest(unittest.TestCase):
+    """`request --route` moves a route whose completion Codex already accepted into the sender's queue.
+
+    Real pending records, registry and seat ledger; only the App Server is a small in-memory one."""
+
+    OLD, NEW = "thread-old", "thread-new"
+
+    def setUp(self):
+        import dispatch_pending_delivery as pending
+        import dispatch_seat_handover as handover
+        from route_identity import route_hash
+        self.module, self.pending, self.handover = load_completion_module(), pending, handover
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.jobs = self.root / "jobs.log"
+        env = mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(self.jobs), "XDG_STATE_HOME": str(self.root / "state")})
+        env.start(), self.addCleanup(env.stop)
+        handover._LINEAGE_GRAPH_CACHE.clear()
+        self.attempt, self.delivery = "att-handed", "delivery-" + "7" * 32
+        route = {"route_id": "rt-handed", "nodes": [{"id": "one-shot"}]}
+        route["route_hash"] = route_hash(route)
+        path = self.root / "rt-handed.json"
+        path.write_text(json.dumps(route))
+        self.receipt = {"schema_version": 2, "state": "ready", "parent_attempt_id": "att-parent", "job_registry": str(self.jobs),
+                        "delivery_classification": "success", "children": [{
+                            "attempt_id": self.attempt, "status": "done", "readiness": "ready", "reason": "terminal-complete",
+                            "required_action": "advance-completed", "harness": "codex", "delivery_classification": "success"}]}
+        record = pending.create(
+            self.root, recipient_kind="codex-native-queue", recipient_key=self.OLD, delivery_id=self.delivery,
+            session_generation="", session_generation_supported="0", attempt_ids=[self.attempt], parent_attempt_id="att-parent",
+            route_id="rt-handed", route_node="one-shot", receipt=self.receipt,
+            receipt_digest=pending._canonical_receipt_digest(self.receipt), row_revisions={self.attempt: "revision"})
+        self.meta = {
+            "attempt_id": self.attempt, "attempt_schema_version": "2", "execution_surface": "registered-headless",
+            "launch_claimed": "1", "launch_outcome": "reaped-before-publish", "dispatch_depth": "1", "registered_worker": "1",
+            "worker_type": "owner", "parent_sid": self.OLD, "parent_harness": "codex", "harness": "codex",
+            "parent_attempt_id": "att-parent", "route_file": str(path), "route_id": "rt-handed", "route_hash": route["route_hash"],
+            "route_node": "one-shot", "delivery_intent": "1", "delivery_intent_at_ns": str(time.monotonic_ns()),
+            "failure_class": "pass", "note": "completed-marker", "delivery_id": self.delivery,
+            "parent_completion_delivery": "codex-native-queue", "delivery_recipient_kind": "codex-native-queue",
+            "delivery_row_revision": "revision", "delivery_receipt_digest": record["receipt_digest"]}
+        self.jobs.write_text("2026-12-22T00:00:00Z\tdone\t/repo\t/wt\towner\t" + ",".join(
+            "%s=%s" % item for item in self.meta.items()) + "\n")
+        self.queue, self.history, self.refuse = {self.OLD: [], self.NEW: []}, {self.OLD: {}, self.NEW: {}}, set()
+        queue = self.module.codex_queue_delivery
+        for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed)):
+            patch = mock.patch.object(queue, name, value)
+            patch.start(), self.addCleanup(patch.stop)
+        keep = mock.patch("dispatch_notice_state.keep_claim", return_value=True)
+        keep.start(), self.addCleanup(keep.stop)
+
+    def rpc(self, _path, method, params, **_kwargs):
+        thread = params["threadId"]
+        if (method, thread) in self.refuse:
+            raise self.module.codex_queue_delivery.QueueDeliveryError("queue-rpc-refused:%s:-32600:unavailable" % method)
+        if method == "thread/read":
+            return {"thread": {"id": thread, "cwd": "/repo"}}
+        if method == "thread/queue/list":
+            return {"data": list(self.queue[thread])}
+        if method == "thread/queue/add":
+            item = dict(params, id="item-%s-%d" % (thread, len(self.queue[thread])))
+            self.queue[thread].append(item)
+            return {"queuedSubmission": item}
+        if method == "thread/queue/delete":
+            kept = [item for item in self.queue[thread] if item["id"] != params["queuedSubmissionId"]]
+            deleted, self.queue[thread] = len(kept) < len(self.queue[thread]), kept
+            return {"deleted": deleted}
+        return {"data": []}
+
+    def known_consumed(self, _path, thread, client_id, *, expected_message=None, **_kwargs):
+        text = self.history[thread].get(client_id)
+        if text is None or (expected_message is not None and text != expected_message):
+            return None
+        return {"id": "turn-" + thread, "status": "completed", "items": [
+            {"type": "userMessage", "clientId": client_id, "content": [{"type": "text", "text": text}]}]}
+
+    def reads(self, thread):
+        """The thread goes idle and takes everything in its queue."""
+        for item in self.queue[thread]:
+            self.history[thread][item["clientUserMessageId"]] = item["input"][0]["text"]
+        self.queue[thread] = []
+
+    def observer(self, seconds=0.4):
+        """A courier process of its own (one a time budget or a release replaced), for a few passes."""
+        args = SimpleNamespace(queue_socket=self.root / "app.sock", thread_id=self.OLD, jobs=self.jobs, timeout=seconds,
+                               delivery_retry_interval=0.05)
+        with mock.patch.object(self.module.codex_queue_delivery, "DeliverySession", lambda *_a, **_k: mock.Mock()):
+            return self.module.deliver_to_native_queue(args, self.receipt, {self.attempt})
+
+    def hand_on(self):
+        seat = self.handover._assignment_seat("codex", self.NEW)
+        self.handover._append_transition_row(seat, {
+            "ts": time.time(), "harness": "codex", "sid": self.NEW, "event": "handover", "source": "assign",
+            "from": {"harness": "codex", "sid": self.OLD}, "bindings": [self.handover.binding_of(self.jobs, self.meta)]})
+        self.assertEqual(self.handover.effective_parent(self.meta, self.jobs), self.NEW)
+
+    def got(self):
+        """How many copies each thread has read or will read."""
+        return tuple(len(self.queue[thread]) + len(self.history[thread]) for thread in (self.OLD, self.NEW))
+
+    def state(self):
+        return self.pending.read(self.root, self.OLD, self.delivery)["state"]
+
+    def test_an_unread_item_leaves_the_senders_queue_for_the_receivers(self):
+        self.observer()
+        self.assertEqual((self.got(), self.state() != "acked"), ((1, 0), True), "accepted by the sender's queue, not read")
+        self.hand_on()
+        self.observer()
+        self.assertEqual(self.got(), (0, 1))
+        self.reads(self.OLD), self.reads(self.NEW)
+        self.observer()
+        self.assertEqual((self.got(), self.state()), ((0, 1), "acked"))
+
+    def test_an_item_the_sender_read_is_settled_and_sent_to_nobody(self):
+        self.observer()
+        self.reads(self.OLD)
+        self.hand_on()
+        self.assertEqual(self.observer()["status"], "accepted")
+        self.assertEqual((self.got(), self.state()), ((1, 0), "acked"))
+
+    def test_the_same_courier_moves_the_item_it_queued_itself(self):
+        real, passes = self.module._native_queue_delivery_once, []
+
+        def hand_on_after_the_first_pass(*args, **kwargs):
+            passes.append(kwargs["allow_enqueue"])
+            if len(passes) == 2:
+                self.hand_on()
+                kwargs["delivery_target"] = self.NEW
+            return real(*args, **kwargs)
+        with mock.patch.object(self.module, "_native_queue_delivery_once", hand_on_after_the_first_pass):
+            self.observer(1.2)
+        self.assertGreaterEqual(len(passes), 2)
+        self.assertEqual((passes[0], passes[1], self.got()), (True, False, (0, 1)))
+
+    def test_an_item_taken_at_that_moment_is_not_sent_as_well(self):
+        self.observer()
+        self.hand_on()
+        real = self.rpc
+
+        def read_first(path, method, params, **kwargs):
+            if method == "thread/queue/delete":
+                self.reads(self.OLD)
+            return real(path, method, params, **kwargs)
+        with mock.patch.object(self.module.codex_queue_delivery, "_rpc", read_first):
+            self.observer()
+        self.assertEqual((self.got(), self.state()), ((1, 0), "acked"))
+
+    def test_a_queue_that_cannot_be_listed_never_loses_the_completion(self):
+        self.observer()
+        self.hand_on()
+        self.refuse.add(("thread/queue/list", self.OLD))        # e.g. a cleared window's thread, no longer loaded
+        self.observer()
+        self.assertEqual(len(self.queue[self.NEW]), 1)
+
+    def test_the_receivers_own_prompt_takes_it_out_of_the_senders_queue(self):
+        """The receiver's prompt hook can carry the record before the courier's next pass."""
+        import codex_queue_dispatch
+        import dispatch_session_sweep as sweep
+        self.observer()
+        self.hand_on()
+        records, _count = sweep.sweep_deliver(self.root, "codex-native-queue", self.NEW)
+        self.assertEqual([record["delivery_id"] for record in records], [self.delivery])
+        with mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=self.root / "app.sock"), \
+                mock.patch("codex_queue_delivery.DeliverySession") as session, \
+                mock.patch("codex_queue_delivery._rpc", self.rpc):
+            session.return_value.__enter__.return_value = None
+            self.assertEqual(sweep.ack_delivered(self.root, self.NEW, records, acked_by="codex-native-prompt:" + self.NEW), 1)
+        self.assertEqual((self.got(), self.state()), ((0, 0), "acked"), "nothing is left for the sender to read")
 
 
 class NoticeWatcherIdentityTest(unittest.TestCase):
