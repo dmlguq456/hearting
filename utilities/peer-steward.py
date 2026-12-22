@@ -9015,9 +9015,10 @@ def _runner_readiness_loop(state_root, lock_fd, incarnation, stop_event):
                 read_context = PeerReadContext(registry_append_only=True)
                 observation_context = ObservationContext()
                 try:
-                    _reconcile_readiness_observations(
-                        store, duties, read_context=read_context,
-                        observation_context=observation_context, incarnation=incarnation)
+                    with _observation_process_scope():
+                        _reconcile_readiness_observations(
+                            store, duties, read_context=read_context,
+                            observation_context=observation_context, incarnation=incarnation)
                 except Exception:
                     pass
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):

@@ -1426,6 +1426,7 @@ def _stop_resources(value, resources, protected_resources, ledger):
     return pending
 
 
+@DC.process_table_scan_outside()      # a join inside an observer's pass reaches this
 def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=None):
     """Same controller for close, join and post-exit recovery; bounded per pass.
 
