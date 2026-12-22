@@ -1563,9 +1563,12 @@ quick and solo as well as standard+ — runs under its harness supervisor, so th
 same command reaches all of them. Registration opens the input channel: a
 correction sent after `--register` and before the first consumer attaches is
 queued and handed to the first turn (a relaunch of a never-claimed row keeps
-that queue). Codex uses its existing App Server connection to steer an active
-turn; Claude and OpenCode retain the input for the next turn of the same
-session. Pending input takes precedence over automatic stage advancement and
+that queue). While the owner's turn runs, the input joins it when its current
+tool call ends: Codex steers the turn over its existing App Server connection,
+and Claude adds it beside the finished call's result through the owner's own
+tool-end hook. A running command is not cut short for it, and with no further
+tool call it goes with the next turn of the same session, as every correction to
+an OpenCode owner does (`core/ADAPTATION.md` §7.1). Pending input takes precedence over automatic stage advancement and
 terminal closure. A transport receipt proves delivery, not implementation; an
 interrupted send remains unknown (`delivery-unknown`) and is handed back through
 the existing supervision notice carrier. A host whose supervisor probe does not

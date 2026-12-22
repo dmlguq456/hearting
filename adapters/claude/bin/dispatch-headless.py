@@ -891,7 +891,7 @@ def resolve_completion_delivery(args: argparse.Namespace) -> str:
 
 def initialize_supervised_owner_input(args: argparse.Namespace, jobs: Path) -> None:
     WRAPPER_COMMON.initialize_owner_input_when(
-        args, jobs, supervised=args.resolved_completion_delivery == "session-resume-supervised", input_kind="claude-next-turn")
+        args, jobs, supervised=args.resolved_completion_delivery == "session-resume-supervised", input_kind="claude-active-turn")
 
 
 def completion_lease_path(args: argparse.Namespace) -> Path:

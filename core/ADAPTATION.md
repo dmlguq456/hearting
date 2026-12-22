@@ -465,9 +465,19 @@ live unless its optional `--stop-resources` selects the exactly linked runs.
 An interrupted close is continued by the existing execution observers. No
 adapter adds a cancellation command, reason requirement or approval step.
 
-Owner corrections are accepted independently of delivery. Codex active-turn
-steering is only accepted after a matching turn response; Claude and OpenCode
-next-turn transports deliver on a later owner turn. An owner parked on model
+Owner corrections are accepted independently of delivery. A correction sent
+while the owner's turn runs goes into that turn when its current tool call ends:
+Codex steers the turn (accepted only after a matching turn response), and on
+Claude the owner's own tool-end hook adds it as hook context beside that call's
+result (`dispatch_owner_input.hand_over_in_turn`). Only the native session bound
+to the attempt takes it, never a stage worker or a native subagent; what no tool
+call took goes with the next owner turn, and a turn that only closes the work
+takes none, so its sender is told it was not delivered. OpenCode delivers with
+the next owner turn: measured on 2.0.32, a text its plugin appends to a tool
+result is dropped when OpenCode cuts a result over 51,200 bytes or 2,000 lines
+after the hook, or when the call ran inside `execute`; and one put into a model
+request (`context` hook) is in that request only, "not persisted history"
+(https://opencode.ai/docs/build/plugins/server). An owner parked on model
 children receives a queued correction at the next checkpoint of the same
 30-second join pieces that carry resource attention
 (`join_with_resource_attention`): the children are not delivered, keep running
