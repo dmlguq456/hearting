@@ -90,6 +90,31 @@ class OwnSeatBase(without_its_tests(base.SupervisedHandoffTest)):
             raise ValueError(err.strip() or lines)
         return "\n".join(lines), peer_message._read_pending(row["ref"])
 
+    def takes_up(self, name, parent="predecessor"):
+        """A route ``parent`` starts, really running: this process stands in for its worker."""
+        from dispatch_contract import process_start_ticks
+        meta = {"attempt_id": "att-" + name, "dispatch_depth": "1", "worker_type": "owner", "parent_sid": parent,
+                "parent_harness": self.old, "route_id": "rt-" + name, "route_hash": "sha256:" + name,
+                "route_node": "owner", "pid": os.getpid(), "pid_start": process_start_ticks(os.getpid())}
+        with self.jobs_path.open("a") as handle:
+            handle.write("now\trunning\t0\tjob\tlog\t" + ",".join("%s=%s" % kv for kv in meta.items()) + "\n")
+        return meta
+
+    def assign(self, meta, giver, receiver):
+        """The row ``request --route`` leaves once ``giver``'s route is ``receiver``'s."""
+        self.handover._append_transition_row(self.handover._assignment_seat(self.old, receiver), {
+            "ts": self.tidy.now_epoch(), "harness": self.old, "sid": receiver, "event": "handover", "source": "assign",
+            "from": {"harness": self.old, "sid": giver}, "bindings": [self.handover.binding_of(self.jobs_path, meta)]})
+
+    def holders(self, *metas):
+        return [self.handover.effective_parent(meta, self.jobs_path) for meta in metas]
+
+    def keeps_open(self):
+        """What the retire's own look at the old window's work still waits for."""
+        blockers, _status = self.steward.peer_obligations.bound_work_for_pane(
+            "w1:p1", self.old, "predecessor", jobs=self.jobs_path, retiring=True)
+        return [b.reason for b in blockers if type(b).__name__ == "RetireWorkBlocker"]
+
     def finish(self, row):
         """The booked retire's own close and follow-up, over a predecessor whose shell came back."""
         duty = self.store.get(row["acceptance"]["retire_id"])
@@ -232,6 +257,39 @@ class OneCommandTest(OwnSeatBase):
         self.assertEqual(duty["intent"]["handoff_ref"], newest["ref"])
         self.assertTrue(self.steward._same_seat_handoff(duty))
 
+    def test_running_it_again_hands_on_what_was_started_since(self):
+        self.assertEqual(self.hand_off()[0], 0)
+        _line, row = self.accept()
+        since, got = self.takes_up("since"), self.takes_up("got", parent="other")
+        self.assign(got, "other", "predecessor")
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual((self.holders(since, got), self.keeps_open()),
+                         (["predecessor"] * 2, ["registered-process-live"] * 2), "a replay moves nothing more")
+        self._advance(1)
+        self.assertEqual(self._run(["handoff", "--text", "진행 중: 그 뒤에 띄운 일까지"])[0], 0)
+        self.assertEqual(len(self.start_calls), 1)
+        newest = max(self._pending_handoffs(), key=lambda row: row["handoff"]["prompt_seq"])
+        self.runner.accept_handoff(newest["ref"], (self.tidy._pane_seat_of("w1:p2"), "claude", "successor"))
+        self.assertEqual((self.holders(since, got), self.keeps_open()), (["successor"] * 2, []))
+        self.assertFalse(self.handover.lineage_graph().binding_conflicts)
+
+    def test_a_successor_that_was_cleared_is_handed_the_newer_card(self):
+        self.assertEqual(self.hand_off()[0], 0)
+        self.accept()
+        with mock.patch("pane_ownership.verified_pane", return_value="w1:p2"):  # the runtime's own start hook
+            self.tidy.run_hook("claude", "start", "cleared", source="clear", cwd=str(self.tmp_root),
+                               env={"HERDR_PANE_ID": "w1:p2"}, emit=lambda _text: None)
+        self.assertEqual(self.handover.session_successor("predecessor", harness="claude"), ("cleared", "claude"))
+        self.identities["w1:p2"]["session_id"] = self.successor_sid = "cleared"
+        since = self.takes_up("since")
+        self._advance(1)
+        code, lines, err = self._run(["handoff", "--text", "진행 중: 새 카드"])
+        self.assertEqual((code, len(self.start_calls)), (0, 1), (lines, err))
+        line, row = self.accept(sid="cleared")
+        self.assertIn("retire=reserved", line)
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual((self.holders(since), self.keeps_open()), (["cleared"], []))
+
     def test_a_new_codex_the_first_hook_could_not_bind_accepts_all_the_same(self):
         self.seat("codex", "codex")
         self.successor_sid = None
@@ -280,7 +338,7 @@ class WatchBase(OwnSeatBase):
     def setUp(self):
         super().setUp()
         s, self.child = self.steward, {"status": "working", "mark": "t1", "seen": True, "ended": False}
-        real_popen, real_ended = s.subprocess.Popen, s._session_ended
+        real_popen, real_seen = s.subprocess.Popen, s._session_liveness
         self.over = set()
 
         def resolve(target, **_kwargs):
@@ -306,7 +364,8 @@ class WatchBase(OwnSeatBase):
                       mock.patch.object(peer_steward_native, "native_lifetime", lifetime),
                       base.patch_split(s, "_pid_identity_ok", side_effect=lambda pid, start: isinstance(pid, int)),
                       mock.patch.object(s, "_wake_watch_observer", return_value=True),  # it would signal this process
-                      mock.patch.object(s, "_session_ended", lambda h, sid: sid in self.over or real_ended(h, sid)),
+                      mock.patch.object(s, "_session_liveness",
+                                        lambda h, sid: "ended" if sid in self.over else real_seen(h, sid)),
                       mock.patch.object(peer_message, "_check_on", return_value=True)):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -469,6 +528,10 @@ class TakenBackTest(WatchBase):
         sent, duty = self.after_accepting(over=[], window_gone=True)
         self.assertEqual((sent, duty["state"]), ([], "cancelled"))
 
+    def test_a_successor_resumed_in_another_process_has_not_ended(self):
+        with mock.patch("fleet.collectors.steward.session_liveness", return_value="live"):
+            self.assertEqual(self.after_accepting(over=[], window_gone=True)[0], ["w1:p1"])
+
     def test_a_successor_not_confirmed_over_changes_nothing(self):
         self.assertEqual(self.after_accepting(over=[])[0], ["w1:p1"])
 
@@ -493,6 +556,11 @@ class TakenBackTest(WatchBase):
         self.assertEqual(self.hand_off()[0], 0)
         first = self.accept()[1]["acceptance"]["retire_id"] if accepted else None
         self.over = {"successor"}
+        # The old window goes on: it starts a route, is given one, and gives one of its own away.
+        later, got, gave = self.takes_up("later"), self.takes_up("got", parent="other"), self.takes_up("gave")
+        self.assign(got, "other", "predecessor")
+        self.assign(gave, "predecessor", "other")
+        self.assertEqual(self.keeps_open(), ["registered-process-live"] * 2)
         self.identities["w1:p3"] = dict(self.identities["w1:p2"], session_id="second", pane="w1:p3",
                                         foreground={"pid": 33, "start": "303"})
         self.successor_sid, self.successor_pane = "second", "w1:p3"
@@ -508,7 +576,7 @@ class TakenBackTest(WatchBase):
         self.assertEqual((code, len(self.start_calls)), (0, 2), (lines, err))
         line, row = self.accept(sid="second", pane="w1:p3")
         self.assertIn("retire=reserved", line)
-        self.assertEqual(self.handover.effective_parent(meta, self.jobs_path), "second")
+        self.assertEqual((self.holders(meta, later, got, gave), self.keeps_open()), (["second"] * 3 + ["other"], []))
         self.assertEqual((len(self.handover.resolved_steward_relations("claude", "second")),
                           self.handover.resolved_steward_relations("claude", "predecessor")
                           + self.handover.resolved_steward_relations("claude", "successor")), (1, []))
@@ -516,8 +584,16 @@ class TakenBackTest(WatchBase):
         if first:
             self.assertEqual(self.store.get(first)["state"], "cancelled")
         self.assertEqual(self.store.get(row["acceptance"]["retire_id"])["intent"]["requester"]["session_id"], "second")
+        own = self.takes_up("own")
         self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-        self.assertEqual(self.handover.effective_parent(meta, self.jobs_path), "second")
+        self.assertEqual(self.holders(meta, later, got, gave, own), ["second"] * 3 + ["other", "predecessor"])
+        self._advance(1)
+        with mock.patch.object(self.steward, "_proven_pane", return_value="w1:p3"):  # once more, to the same one
+            self.assertEqual(self._run(["handoff", "--text", "진행 중: 세 번째 카드"])[0], 0)
+        _line, row = self.accept(sid="second", pane="w1:p3")
+        self.assertEqual((self.holders(meta, later, got, gave, own), self.keeps_open()),
+                         (["second"] * 3 + ["other", "second"], []))
+        self.assertFalse(self.handover.lineage_graph().binding_conflicts)
         self.assertEqual([argv[-3:] for argv in self.finish(row)[0]], [["rename", "w1:p3", "backlog"]])
 
 
@@ -575,6 +651,27 @@ class RunningRoute(without_its_tests(routes.Cases)):
         self.finish("att-live")
         self.completion(meta)
         self.assertEqual((self.sweep(A), self.sweep(B), self.sweep(B)), ([], ["att-live"], []))
+
+    def test_what_a_taken_back_window_took_up_reports_to_the_next_successor_once(self):
+        A, B, C, D, h = routes.A, routes.B, routes.C, routes.D, self.harness
+
+        def retire(target, pane, **how):
+            return routes.handover.record_retire_handover(A, h, target, h, jobs=self.jobs,
+                                                          successor_seat=routes.st._pane_seat_of(pane), **how)
+        mine = self.team("mine")
+        retire(B, "w1:pB")
+        later, got, gave = self.team("later"), self.team("got", parent=D), self.team("gave")
+        self.hand(A, "rt-got", who=D), self.hand(D, "rt-gave")  # the real ``request --route``
+        self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave)], [B, A, A, D])
+        for _ in range(2):  # the send and the acceptance both record it
+            retire(C, "w1:pC", after=(h, B))
+        self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave)], [C, C, C, D])
+        self.assertFalse(routes.handover.lineage_graph().binding_conflicts)
+        for meta in (mine, later, got, gave):
+            self.finish(meta["attempt_id"])
+            self.completion(meta)
+        self.assertEqual([sorted(self.sweep(sid)) for sid in (A, B, C, D, C)],
+                         [[], [], ["att-got", "att-later", "att-mine"], ["att-gave"], []])
 
 
 for _old, _new in PAIRS:  # one case each: every one needs its own state root

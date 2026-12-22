@@ -3067,15 +3067,15 @@ _HEIR_ENDED = "handoff-successor-ended"  # confirmed: the handoff was taken back
 def _heir_ended(heir):
     """Whether the session now in ``heir``'s place (itself, or its own confirmed successor) is over.
 
-    The census has no answer while some other runtime is starting; the window process sealed with
-    the handoff still tells then that ``heir``'s window is gone."""
+    The census has no answer while some other runtime is starting; only then does the window process
+    sealed with the handoff tell that ``heir``'s window is gone. A resumed session has another one."""
     import dispatch_seat_handover as handover
     held = handover.resolve_recipient("seat-successor", session=heir["session_id"], harness=heir["harness"])
     if held.state == "unreadable":
         return False
-    window = heir.get("foreground") or {}
-    return _session_ended(held.harness, held.session_id) or (
-        held.state == "no-handover" and _handoff_lifetime_valid(window)
+    window, seen = heir.get("foreground") or {}, _session_liveness(held.harness, held.session_id)
+    return seen == "ended" or (
+        seen == "unknown" and held.state == "no-handover" and _handoff_lifetime_valid(window)
         and not _pid_identity_ok(window["pid"], window["start"]))
 
 
@@ -3084,11 +3084,14 @@ def _end_heirless_retire(store, duty):
                         observation={"phase": "cancelled", "reason": _HEIR_ENDED})
 
 
-def end_heirless_retires(source):
-    """Drop what a handoff booked for ``source``'s window; the caller confirmed its successor ended."""
+def end_heirless_retires(source, heir=None):
+    """Drop what a handoff booked for ``source``'s window; the caller confirmed its successor ended, or that
+    ``heir``, ``(harness, sid)``, sits there now (a /clear): only what another session asked for is dropped then."""
     store = peer_obligations.ObligationStore()
     for duty in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"}):
-        if duty["intent"].get("handoff_ref") and _same_retire_source(duty["intent"].get("identity") or {}, source):
+        asked = duty["intent"].get("requester") or {}
+        if (duty["intent"].get("handoff_ref") and (asked.get("harness"), asked.get("session_id")) != heir
+                and _same_retire_source(duty["intent"].get("identity") or {}, source)):
             _end_heirless_retire(store, duty)
 
 
@@ -3184,16 +3187,21 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
     return store, duty
 
 
-def _session_ended(harness, session_id):
-    """True only when the Fleet census proves this exact session ended."""
+def _session_liveness(harness, session_id):
+    """``live``, ``ended`` or ``unknown``: what the Fleet census proves of this exact session."""
     try:
         tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
         from fleet.collectors.steward import session_liveness
-        return session_liveness(harness, session_id, agents=()) == "ended"
+        return session_liveness(harness, session_id, agents=())
     except Exception:  # noqa: BLE001 -- doubt keeps the notification owed
-        return False
+        return "unknown"
+
+
+def _session_ended(harness, session_id):
+    """True only when the Fleet census proves this exact session ended."""
+    return _session_liveness(harness, session_id) == "ended"
 
 
 def _retire_result_requester(duty, identity):

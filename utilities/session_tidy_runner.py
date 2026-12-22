@@ -1791,7 +1791,7 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             try:
                 relation = handover.record_retire_handover(
                     sender_sid, sender_harness, successor_candidate["session_id"],
-                    successor_candidate["harness"], env=os.environ, after=after,
+                    successor_candidate["harness"], env=os.environ, after=after, again=same_seat,
                     successor_seat=st._pane_seat_of(successor_candidate["pane"],
                         endpoint=st._endpoint_scope(os.environ)) if successor_candidate.get("pane") else
                         st.session_seat(st.seat_for_project(successor_candidate["harness"], ""),
@@ -2028,18 +2028,20 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
     if same_seat:
         import dispatch_seat_handover as handover
         heir = handover.resolve_recipient("seat-successor", session=p_sid, harness=p_harness)
+        own_window = {"server": steward._HERDR_SESSION or "default", "pane": p_pane,
+                      "harness": p_harness, "session_id": p_sid}
         if heir.state == "confirmed" and steward._session_ended(heir.harness, heir.session_id):
             # That handoff was taken back by closing its window: this one starts over from there. Asked
             # once: the runtime starting below can leave the same question unanswered for a moment.
             after = [heir.harness, heir.session_id]
-            steward.end_heirless_retires({"server": steward._HERDR_SESSION or "default", "pane": p_pane,
-                                          "harness": p_harness, "session_id": p_sid})
+            steward.end_heirless_retires(own_window)
         elif heir.state == "confirmed":
             kind, target = None, steward._proven_pane(heir.harness, heir.session_id)
             if target is None:  # handed on already, to a session with no window now: open no second one
                 return _supervised_line(source=source_label, source_state=state, card=card_status,
                                         transcript=transcript_status,
                                         verdict="prompted=false reason=handoff-source-not-holder"), 5
+            steward.end_heirless_retires(own_window, (heir.harness, heir.session_id))
     if kind is not None:
         start_args = argparse.Namespace(
             name=name or steward.successor_placeholder(kind, p_sid), kind=kind, pane=None, beside=p_pane,
