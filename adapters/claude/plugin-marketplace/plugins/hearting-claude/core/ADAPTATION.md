@@ -855,7 +855,8 @@ recipients and prunes terminal retention; it makes no completion record.
 A completion record is made by the terminal close's first call and, when that
 call did not make it (the owner closed itself while its process was still
 draining, or the result was not yet approved), by the one carrier that waits for
-that execution: the Claude rewake hook (its retained successor after the hook
+that execution: the Claude rewake hook, from inside its wait, because the
+settlement that wait looks for is made by the same call (its retained successor after the hook
 dies), the Codex completion observer, or, for OpenCode, the per-execution duty
 the resident runner already resumes, retained when the execution launches (and
 at the parent session's next activation for an execution launched before that
@@ -922,7 +923,12 @@ documented and are never read as state. Claude's `PostToolUse`
 (`hooks/peer-message-record.py post-tool`) hands the running turn the notices and peer
 messages owed to it through the same shared sweep and claim as its prompt carrier, but no
 completion: it only settles a completion the transcript already shows received and counts
-it for the follow-through, so one completion is shown once. The supplement is its `Stop`
+it for the follow-through, so one completion is shown once. Claude Code also runs the prompt
+hooks for each prompt or notification it takes from its queue at a tool boundary, before the
+transcript shows any of them. The prompt sweep (`hooks/dispatch-session-sweep.py`) reads from
+the transcript whether the turn is still running (its last message is a tool call or a tool
+result) and then keeps that same rule, so a completion queued behind a long tool is not carried
+a second time by the prompts taken with it. The supplement is its `Stop`
 (`peer-message-record.py stop`): it carries every completion the transcript does not show
 received (the rewake was not armed, the queue dropped it, the hook died) and what a prompt
 boundary could not show whole through Claude's documented `decision: block`, as Codex's

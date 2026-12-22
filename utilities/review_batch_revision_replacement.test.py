@@ -32,6 +32,9 @@ class DocumentReviewBatchCLI(DocumentReviewBatchFixture):
     def test_a_plan_changed_without_a_revision_ends_in_the_integrity_refusal_then_revise_opens_both(self):
         self._case_test_a_plan_changed_without_a_revision_ends_in_the_integrity_refusal_then_revise_opens_both()
 
+    def test_both_plan_reviews_passed_then_unrevised_plan_change_names_revise(self):
+        self._case_test_both_plan_reviews_passed_then_unrevised_plan_change_names_revise()
+
     def test_a_plan_revision_while_a_gap_waits_opens_both_legs_on_the_new_plan(self):
         self._case_test_a_plan_revision_while_a_gap_waits_opens_both_legs_on_the_new_plan()
 

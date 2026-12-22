@@ -41,6 +41,25 @@ def readability_event(prd: Path, preimage: bytes | None, postimage: bytes, route
         return {**base,"error":f"{type(exc).__name__}: {exc}"[:200]},f"prd-readability: check skipped ({type(exc).__name__})"
 
 
+def writes_spec(scopes) -> bool:
+    return any(scope == "spec" or scope.startswith("spec/") for scope in scopes or ())
+
+
+def scope_refusal(route: dict, node_id: str) -> dict:
+    """Say which node may write and who can run it: a worker bound to another node cannot."""
+    writers = [node["id"] for node in route.get("nodes") or () if writes_spec(node.get("write_scope"))]
+    fix = "no node of this route may write it"
+    if writers:
+        fix = "run it with --node " + " or --node ".join(writers)
+        bound = os.environ.get("AGENT_ROUTE_NODE")
+        if bound and bound not in writers:
+            fix = (f"this worker is bound to node {bound}, so the route owner runs it with --node "
+                   + " or --node ".join(writers))
+    return {"status": "blocked", "reason": "route-node-scope-mismatch", "route_id": route.get("route_id"),
+            "node_id": node_id, "detail": f"node {node_id} has no spec/ write scope; {fix}. "
+                                          "Any 'gate-off' line is a notice, not the cause of this refusal."}
+
+
 def select_seed_reference(artifact: Path, receipt: dict | None, *, reference_id: str | None = None,
                           key: str | None = None):
     """Resolve a shared spec once; an existing receipt owns its original base."""
@@ -682,7 +701,7 @@ def main():
         emit({"status":"blocked","reason":exc.reason,"detail":str(exc),"route_id":exc.route_id,"route_file":args.route},args.events); return 65
     if (artifact_journal.target(artifact, route_for_spec["route_id"])
             and route_for_spec.get("spec_touch")
-            and any(s == "spec" or s.startswith("spec/") for s in node_for_spec["write_scope"])):
+            and writes_spec(node_for_spec["write_scope"])):
         prepared = PRODUCER.begin(artifact, route_file=Path(args.route), capability=route_for_spec["capability"],
             intensity=route_for_spec["effective_intensity"], require_cycle=True)
         promoted_env = prepared.get("env") or {}
@@ -703,9 +722,8 @@ def main():
     if context and context.route and context.node:
         if not context.output_dir:
             emit({"status":"blocked","reason":"artifact-cycle-unbound","route_id":context.route.get("route_id")},args.events); return 65
-        if not any(scope=="spec" or scope=="spec/**" or scope.startswith("spec/")
-                   for scope in context.write_scope):
-            emit({"status":"blocked","reason":"route-node-scope-mismatch","route_id":context.route.get("route_id")},args.events); return 65
+        if not writes_spec(context.write_scope):
+            emit(scope_refusal(context.route,args.node),args.events); return 65
         spec_base=context.output_dir/"spec"; spec_layout="cycle"
     else:
         try: spec_base,spec_layout=PRODUCER.resolve_output_dir(artifact,"spec")
@@ -727,15 +745,16 @@ def main():
         emit({"status":"blocked","reason":exc.reason,"detail":str(exc),"route_id":exc.route_id,"route_file":args.route},args.events); return 65
     if not route.get("spec_touch"):
         emit({"status":"blocked","reason":"spec-touch-not-declared","route_id":route["route_id"],"route_file":args.route},args.events); return 65
-    if not any((scope[:-3] if scope.endswith("/**") else scope)=="spec" or (scope[:-3] if scope.endswith("/**") else scope).startswith("spec/") for scope in node["write_scope"]):
-        emit({"status":"blocked","reason":"route-node-scope-mismatch","route_id":route["route_id"],"node_id":node["id"]},args.events); return 65
+    if not writes_spec(node["write_scope"]):
+        emit(scope_refusal(route,node["id"]),args.events); return 65
     node_components = PRODUCER.spec_scope_components(node["write_scope"])
     if node_components is not None:
         if not component and len(node_components) == 1:
             component = node_components[0]
             spec_root = spec_base/component
         if not component or component.split("/", 1)[0] not in node_components:
-            emit({"status":"blocked","reason":"route-node-scope-mismatch","route_id":route["route_id"],"node_id":node["id"]},args.events); return 65
+            emit({"status":"blocked","reason":"route-node-scope-mismatch","route_id":route["route_id"],"node_id":node["id"],
+                  "detail":f"spec component {component or '(none)'} is outside this node's components {sorted(node_components)}"},args.events); return 65
     lock_path=artifact/".pipeline-lock"; lock_path.parent.mkdir(parents=True,exist_ok=True)
     with lock_path.open("a+",encoding="utf-8") as lock:
         blocked=False

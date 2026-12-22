@@ -3,7 +3,7 @@
 // 11-15 (panel polish 4, spec rule 47): how the open panel shows that this session runs, picked by
 // the setting `rule motion` (`rule`, the default; `border`; `scanners`; `off`), and the values to tune.
 // `rule`: the outer frame stands still and lit at step BORDER_LIT of `FACES.*.orbit` (0 the brightest;
-// the still idle frame is the plain gray), and a light passes over the head rule: RULE_PEAK brightest
+// a still idle frame is its harness's color one step back, `FACES.*.rest`), and a light passes over the head rule: RULE_PEAK brightest
 // cells in its middle and RULE_FADE cells on each side one shade down each, out past one end and back
 // in RULE_SCAN spinner frames (100 ms each: 26 = 2.6 s), then the dark rule rests RULE_REST frames
 // (10 = 1 s) and the light comes in again on the same side.
@@ -108,6 +108,10 @@ const FACES={
     // its Fleet hue (`hb_*`: Claude orange 209, Codex lavender 147, OpenCode sky 153) one step down, so a name reads
     // as a label and never louder than its numbers. Claude's 166 is about 15 L* below 209.
     harnessName:{claude:166,codex:104,opencode:110},
+    // 12-22 (the person: "Idle 상태일때 완전한 회색이아니라 원래 컬러를 어둡게"; of three drawn steps, "2단계로"): the frame of an idle session is its
+    // harness's running color (209, 147, 153) taken down to L* 44, about 10 under the neutral frame gray, so the hue stays and the frame
+    // recedes from a running one. `rest` is the 256-color step picked by hand to keep the three hues apart, `restRGB` the 24-bit color.
+    rest:{claude:130,codex:61,opencode:24},restRGB:{claude:'#9e543b',codex:'#646491',opencode:'#566a7e'},
     // 11-18 (the person: "패널 스캐너 동작도"): while a session works, the moving frame and the head rule's light take the
     // session's harness color instead of the vanilla ramp: the same steps (the arc's four, the head rule's five, the wave's two
     // ends), each a step of that harness's hue (`orbit` brightest first: a lit tint of the harness color, the color, two steps
@@ -127,6 +131,8 @@ const FACES={
     // (The light face: the deep hues 166, 25, 31 (L* 54.7, 40, 52.3). Codex's name is the step lighter, 68 (L* 56.7); Claude's deep orange
     // and OpenCode's deep sky have more contrast on white than their base hues, so their names are the head's own deep hue.)
     harnessName:{claude:166,codex:68,opencode:31},
+    // (On white a darker line would read stronger than a running one, so the idle frame recedes toward the ground instead: L* 60.)
+    rest:{claude:137,codex:104,opencode:67},restRGB:{claude:'#c3806a',codex:'#7591c9',opencode:'#6897ae'},
     // 11-18 (PEERS: this window's number is its deep hue bold, every other window's one step back, "나머지는 컬러도 조금 어둡게"):
     // on white the step back is the lighter one. Claude uses base orange 209 here and deep 166 for its own number. Codex 68 (its name's own,
     // 16.8 from 25), OpenCode 66 (4.0 on white, 14.3 from 31, 23.5 from Codex's 68). Only PEERS reads it; the USAGE names keep `harnessName`.
@@ -194,6 +200,8 @@ function orbitTone(part,F,colors,harness=''){
   }
   return F.breath[Math.max(0,Math.min(F.breath.length-1,k))];
 }
+// An idle session's frame color on a face, for its harness (undefined for a harness the face has no color for).
+const restTone=(F,harness,colors)=>colors>256&&F.restRGB&&F.restRGB[harness]!==undefined?F.restRGB[harness]:F.rest?F.rest[harness]:undefined;
 function appearance(rows,configuration={},{colors=256,noColor=false,background='',harness='',ground=''}={}){
   const cfg={...defaults,...configuration},theme=['terminal','light','mono'].includes(cfg.theme)?cfg.theme:'terminal';
   if(noColor)return rows;
@@ -205,6 +213,9 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     let foreground=Number.isInteger(part.foreground)&&part.foreground>=0||/^#[0-9a-f]{6}$/i.test(String(part.foreground))?part.foreground:null,dim=part.dim===true,bold=part.bold===true;
     // Spec rule 25: a frame or route box in a state color reads as the plain line where no hue is shown.
     const role=theme==='mono'&&part.role==='frame-state'?'frame':theme==='mono'&&part.role==='route-dead'?'route':part.role||'';
+    // Spec rule 25: an idle session's frame (`rest`: its harness) takes that harness's color one step back, on its face (an unknown
+    // face the dark face's). Mono, `NO_COLOR` and fewer than 256 colors keep the neutral line.
+    const rest=role==='frame'&&part.rest&&theme!=='mono'&&full?restTone(FACES[known||'dark'],part.rest,colors):undefined;
     // (Box lines never turn bold: weight changes a line's stroke and, in some terminals, its width.)
     if(role==='route-dead')bold=false;
     // Spec rule 50 (d): Git's `↑N`/`↓N` keep Fleet's green and red only where the panel shows
@@ -247,6 +258,7 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     // Spec rule 22: on a known face each line takes its role's color with or
     // without a shade (frame 244/243, route 245/243, messages 242/245); an
     // unknown face keeps the terminal's own, mono keeps no hue.
+    else if(rest!==undefined){foreground=rest;dim=false;}
     else if(LINES.has(role)&&known&&theme!=='mono'){foreground=F[role];dim=false;}
     // 12-18: a button's tint is the popup chosen row's ground (the one named value, `chosen` in
     // each face) wherever hue can be shown; mono, NO_COLOR and eight colors draw the bracketed
@@ -254,7 +266,8 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
     const buttonBg=role==='button'&&theme!=='mono'?popupTone(F,'chosen',colors):undefined;
     if(shade){
       // On a shade nothing is dimmed on top: secondary text and lines take their own color.
-      if(LINES.has(role)){foreground=F[role];dim=false;}
+      if(rest!==undefined){/* kept as it is */}
+      else if(LINES.has(role)){foreground=F[role];dim=false;}
       else if(role==='title'){foreground=F.title;dim=false;}
       // A kind word's bracket keeps its field's hue and its weight step (quick dim) on a shade too, as a zone rule's line does
       // its zone's (11-27).
@@ -454,7 +467,7 @@ function tabView(tab,model,on,boxes){
   // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[],...withoutDirections(base,boxed)},discussions:boxed,directions};
 }
-function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work',directionBoxes},fromTab=false){
+function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work',directionBoxes,tabGap=true},fromTab=false){
   if(settings)return require('./settings-popup.cjs').draw({width,height,settings,model,configuration,cellWidth,background,ground});
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
   folded=folded===true;
@@ -928,7 +941,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // `{word, has_doc, items: [{mark, text, key}], total}` (the host's; no artifact root: neither); a document that is not there is dim, and pressable.
     const docOf=v=>v&&typeof v==='object'&&clean(v.word).trim()?v:null;
     const statusDoc=docOf(model.status_doc),backlogDoc=docOf(model.backlog_doc);
-    const topActions=new Map();
+    const topActions=new Map();let tabGapAt=-1;
     // One bottom-layout button of a document at a stage (0: word, count and `›`; 1: word and `›`; 2: `›`), its pieces.
     const listTotalOf=doc=>Math.max(0,Math.min(Number.isInteger(doc.total)?doc.total:0,99999));
     // 11-22 (the person: "알파벳 하나가 아니라 그래도 적절히 3~4자로 약어든 단어든 붙이는게 맞지"): a BACKLOG item's sort word and its colour (colours of the table the panel has).
@@ -1149,6 +1162,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(made.at>inner&&talk)made=tabRow(0,{req:false,rec:false},0,0);
         const spans=made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner),shown=spans.find(s=>s.action==='tab:'+view.tab);
         const end=Math.min(inner,made.at+1),l=shown?shown.left:end,r=shown?shown.right+1:end;
+        // 12-22 (the person: "NOW와 작업|소통|기록 쪽에 한칸 간격 두고"): one empty row parts the head from the tab row; in a low window it is
+        // the first of the frame's rows to go (`keepTabGap`), so nothing else there gives a row for it.
+        // (A window with no title and no NOW has none: nothing separate stands under MODEL there.)
+        if(tabGap&&(title||now)){tabGapAt=top.length;top.push([]);}
         topActions.set(top.length,spans);top.push(cut(made.parts,inner));
         spacers.add(top.length);topActions.set(top.length,spans);
         top.push([{...text('─'.repeat(l),'dim'),role:'frame'},{...text('━'.repeat(r-l),'loc_repo'),dim:false},{...text('─'.repeat(end-r),'dim'),role:'frame'}].filter(p=>p.text));
@@ -2536,8 +2553,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const questionRowsIn=()=>boxedQuestions()?within(questionRows):questionRows();
     const sectionRows=s=>s.name==='QUESTIONS'?questionRowsIn():s.rows(take[s.name]);
     const sectionSize=s=>s.disc?discSize():s.name==='SCHEDULED'?schedSize():s.shell?shellSize():!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
-    const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
-    let keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
+    const core=top.length-(tabGapAt<0?0:1)-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
+    let keepTabGap=tabGapAt>=0,keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
     // 11-16 (the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을 USAGE로 해서 넣자"): the
     // panel's bottom is the USAGE section: its name row (the thin rule above the last row, now named), then
     // one row for each harness (Claude, Codex, OpenCode, Fleet's header order): the harness's name dim, then the
@@ -2904,7 +2921,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // 11-16 (the person: "MEM과 가장 하단을 구분하는 줄이 필요"): beside the native area a thin rule (a section
     // head's rule, its color) parts the bottom sections (MESSAGES, MEM) from the last row (5h/7d, the gear and
     // the fold button); short of rows it goes before any content row.
-    const need=()=>core+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
+    const need=()=>core+(keepTabGap?1:0)+(keepExtra?extra.size:0)+(keepGit?gitRows.size-(keepHeld?0:heldGitRows):0)+(keepSpacers?spacers.size:0)+(keepMetaGap?metaGaps.size:0)
       +(keepOptional?optional.size:0)+listNeed()+SECTIONS.reduce((n,s)=>n+sectionSize(s),0)+footRule()+1;
     const budget=rows;
     // Short of rows (spec rule 34 (b), 11-15): the empty rows, the rule above the last row (11-16) and a
@@ -2942,14 +2959,15 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows. (12-11: its
     // head then carries the one-row summary, which stays to the end: it goes last of the content, before 5h/7d only.)
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary,keepTabGap]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]=v.slice(22,31);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary,keepTabGap]=v.slice(22,32);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
     give(()=>side&&resHosts>0,()=>{resHosts--;},()=>{resHosts++;});
+    give(()=>keepTabGap,()=>{keepTabGap=false;},()=>{keepTabGap=true;});
     give(()=>keepSpacers,()=>{keepSpacers=false;},()=>{keepSpacers=true;});
     if(!usageOn)give(()=>!!footBase(),()=>{keepFootRule=false;},()=>{keepFootRule=true;});
     // (12-01: a route title's second rows, the middle's, give way on their own, just before the head's further rows, `keepExtra`, the frame's;
@@ -3060,41 +3078,71 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(overBudget()){if(family)stuck.add(family);restore(was);}
       }
     };
-    if(view.tabs){overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    const untouched=choices();
+    const frameLadder=gap=>{
+      restore(untouched);keepTabGap=gap&&tabGapAt>=0;
+      if(view.tabs){middlePhase=false;overBudget=()=>frameNeed()>budget;ladder();giveBack();overBudget=()=>need()>budget;middlePhase=true;}
+    };
     // 12-02 (the person, on the work tab's route box falling to one row a route with empty rows left in a low window: "낮은 창에서 3줄을 내줌"):
     // the frame's three rows without a word (the empty row under the tab row, the rule under REPO, the GIT row's held place) give way to the middle
     // where that lets the work tab's middle stand larger. The work tab's ladder, run without and with them, decides it; another tab asks the work
     // tab (`fromTab`), so the frame stays alike in every tab. Where the middle stands whole nothing changes. (12-02, the work tab's boxes: the requests
     // stand in the requests tab alone, so any tab's middle standing larger gives them: each tab decides for itself and asks the others.)
-    const atFrame=choices(),whole=middleNeed(),bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
-    const spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
-    let key=null;if(spare&&!fromTab)try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}
-    if(spare&&!fromTab&&(key===null||yielded.key!==key||yielded.measure!==cellWidth))
-      yielded={key,measure:cellWidth,gives:TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},true))};
-    // (12-08: a tab asked for its empty rows lays the frame out as the tab that asks did, `gives` and all.)
-    let gives=fromTab?.room?spare&&fromTab.gives:spare&&!fromTab&&yielded.gives;
-    if(gives)bare();
-    ladder();giveBack();
-    if(spare&&!gives&&!fromTab?.room&&middleNeed()<whole){
-      const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
-      gives=middleNeed()>shown;if(!gives)restore(laid);
-    }
+    // 12-22 (the empty row over the tab row, `keepTabGap`): the frame is laid out with it and, where the tab row's rule would give way (`gives`), again
+    // without it, so that row never costs another; the other tabs are asked about the layout at hand only, and each answer is kept, so the same
+    // screen drawn again asks no other tab.
+    const bare=()=>{keepSpacers=keepMetaGap=keepHeld=false;};
+    let key,spare=false,gives=false;
+    const ask=()=>{
+      if(key===undefined){key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear()]);}catch{}}
+      if(key===null||yielded.key!==key||yielded.measure!==cellWidth)yielded={key,measure:cellWidth};
+      const gap=keepTabGap,said=gap?'withGap':'without';
+      yielded[said]??=TABS.some(t=>t!==view.tab&&render({...arguments[0],tab:t,height},gap?'gap':true));
+      return yielded[said];
+    };
+    const layOut=gap=>{
+      frameLadder(gap);
+      const atFrame=choices(),whole=middleNeed();
+      spare=view.tabs&&(keepSpacers||keepMetaGap||keepGit&&heldGitRows>0);
+      // (12-08: a tab asked for its empty rows lays the frame out as the tab that asks did, `gives` and all.)
+      gives=fromTab?.room?spare&&fromTab.gives:spare&&!fromTab&&ask();
+      if(gives)bare();
+      ladder();giveBack();
+      if(spare&&!gives&&!fromTab?.room&&middleNeed()<whole){
+        const shown=middleNeed(),laid=choices();restore(atFrame);bare();ladder();giveBack();
+        gives=middleNeed()>shown;if(!gives)restore(laid);
+      }
+      return !!gives;
+    };
     // 12-16 (the review of #2530): a direction box the rows could not hold does not stand, and its route goes back to the route rows, its line
     // and its press as they were; the layout is made again with the boxes it drew. The routes of the checks without a box must then stand in
     // the route box's window, else one box fewer; with none the layout is the one before the boxes, so no check is lost by them (fewer each
     // time, so it ends).
-    if(view.tabs&&view.tab==='work'&&discussions.length){
+    const boxesHeld=()=>{
+      if(!view.tabs||view.tab!=='work'||!discussions.length)return null;
       const drawn=kept.DISCUSSION?Math.min(take.DISC_BOXES,discussions.length):0;
-      if(drawn<discussions.length)return render({...arguments[0],directionBoxes:drawn},fromTab);
+      if(drawn<discussions.length)return drawn;
       const lined=new Set(routeRows.map(x=>x.action));
       const rest=(view.directions||[]).slice(drawn).map(d=>'popup:ROUTE:'+d.id).filter(a=>lined.has(a));
       if(rest.length){
         const scrolling=routeLimit<routeRows.length,offset=scrolling?Math.max(0,Math.min(routeRows.length-routeLimit,Math.trunc(Number(routeScroll)||0))):0;
         const seen=new Set(kept.ROUTE?routeOrder().slice(offset,offset+routeLimit).map(x=>x.action):[]);
-        if(rest.some(a=>!seen.has(a)))return render({...arguments[0],directionBoxes:drawn-1},fromTab);
+        if(rest.some(a=>!seen.has(a)))return drawn-1;
       }
+      return null;
+    };
+    // (asked by another tab: `true` about the layout without that row, `'gap'` about the one with it.)
+    if(fromTab===true||fromTab==='gap'){
+      const gives=layOut(fromTab==='gap'),fewer=boxesHeld();
+      return fewer===null?gives:render({...arguments[0],directionBoxes:fewer},fromTab);
     }
-    if(fromTab===true)return !!gives;
+    layOut(fromTab?.room?fromTab.gap:true);
+    let boxes=boxesHeld();
+    if(boxes!==null)return render({...arguments[0],directionBoxes:boxes},fromTab);
+    if(keepTabGap&&!keepSpacers){
+      layOut(false);boxes=boxesHeld();
+      if(boxes!==null)return render({...arguments[0],tabGap:false,directionBoxes:boxes},fromTab);
+    }
     // 11-22 (the person's STATUS and BACKLOG lists under REPO; one rule): the lists are the first to give way and nothing else gives way for them. The rest stands as it stands
     // in a window without them (the layout above); the lists take the empty rows and, short of those, rows MESSAGES and MEM fold (both keep their head and one row), in this order:
     // the empty rows, the BACKLOG items (3, 2, 1, none: only the empty rows are theirs), MESSAGES and MEM folding, the STATUS items (they may stand on what was folded), then the two heads
@@ -3145,7 +3193,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     }
     const order=[];
     top.forEach((row,i)=>{
-      if(heldRows.has(i))return;
+      if(heldRows.has(i)||i===tabGapAt&&!keepTabGap)return;
       if(!keepLists&&listRows.has(i))return;
       if(!keepLists&&i===repoAt&&repoButtons){order.push({parts:repoButtons.parts,groups:topGroups.get(i),action:repoButtons.actions});return;}
       if(!keepMetaGap&&sessionAt>=0&&i===sessionAt+1&&sessionRule)order.push({parts:ruleParts(inner)});
@@ -3229,7 +3277,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     if(room>0&&view.tabs&&!fromTab){
       let key=null;try{key=JSON.stringify([{...arguments[0],frame:0},summary,typeof sent==='function'?sent():0,new Date().getFullYear(),gives]);}catch{}
       if(key===null||roomed.key!==key||roomed.measure!==cellWidth)
-        roomed={key,measure:cellWidth,room:Math.min(...TABS.filter(t=>t!==view.tab).map(t=>{const left=render({...arguments[0],tab:t,height},{room:true,gives});return Number.isInteger(left)?left:0;}))};
+        roomed={key,measure:cellWidth,room:Math.min(...TABS.filter(t=>t!==view.tab).map(t=>{const left=render({...arguments[0],tab:t,height},{room:true,gives,gap:keepTabGap});return Number.isInteger(left)?left:0;}))};
       room=Math.min(room,roomed.room);
     }
     if(room>0){const was=resourceLines().length;resGpus=room;lower.splice(resourceEnd-was,was,...resourceLines().map(parts=>({parts})));}
@@ -3265,13 +3313,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // An unknown state has no glyph; an unknown number is left out.
   const own=LIVE[state];
   // Spec rule 25: the outer frame takes the color of that state: running and waiting
-  // their Fleet session key, idle and an unknown state the neutral frame gray (the
-  // terminal's dim on an unknown face). Route failures and results stay on their own
-  // rows' marks; the question box keeps its rose.
+  // their Fleet session key, idle its harness's color one step back (`rest`), an unknown
+  // state or harness the neutral frame gray (the terminal's dim on an unknown face). Route
+  // failures and results stay on their own rows' marks; the question box keeps its rose.
   const color=own&&own[1]!=='g_work_off'?own[1]:'dim';
   // Under `rule` the running frame's line stands lit and still (BORDER_LIT of the face's ramp).
   const frameText=v=>ruleMoving&&/^[─│┌┐└┘]+$/.test(v)?{...text(v,'g_spin'),role:'orbit',tone:'arc',level:BORDER_LIT}:
-    {...text(v,color),role:color==='dim'?'frame':'frame-state'};
+    {...text(v,color),role:color==='dim'?'frame':'frame-state',...(own&&color==='dim'&&harnessName?{rest:harnessName}:{})};
   // Spec rule 29, 35 (a): a steward's `⚑` alone blinks in Fleet's steward pink
   // (`tag_steward` ↔ `tag_steward_dim`) on the panel's one beat, idle or not; without
   // color, bold ↔ plain. Its number keeps the steward color without blinking, as on

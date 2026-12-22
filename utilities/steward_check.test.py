@@ -912,11 +912,11 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
             self.assertEqual(SC._open_work("claude", SID), (["#1425 review"], []))
         observed.assert_called_once_with("/repo/wt")
 
-    def test_another_living_stewards_obligation_is_not_offered_here(self):
-        # An obligation record names its maker session in its entities. While that
-        # steward lives (or its end is unproven), this check does not offer the
-        # record; the maker's own, an ended maker's, and makerless records stay,
-        # and a non-obligation record is never filtered this way.
+    def test_another_sessions_obligation_is_not_offered_here(self):
+        # An obligation record names its maker session in its entities. Another
+        # session's record is not this steward's work, whether that session lives
+        # or has ended; its own and makerless records stay, and a non-obligation
+        # record is never filtered this way.
         holder = SimpleNamespace(harness="claude", session_id=SID, cwd="/repo/wt")
         other = SimpleNamespace(harness="claude", session_id="sid-steward-B", cwd="/repo/wt")
         ended = SimpleNamespace(harness="codex", session_id="sid-steward-C", cwd="/repo/wt")
@@ -937,10 +937,11 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
         liveness = {"sid-steward-B": "live", "sid-steward-C": "ended", "sid-steward-D": "unknown"}
         with mock.patch.object(SC, "_collector", return_value=collector), \
                 mock.patch.object(session_work, "observe", return_value=(rows, [])), \
+                mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")), \
                 mock.patch.object(SC, "_session_liveness",
                                   side_effect=lambda h, s, agents=None, observation=None: liveness.get(s, "unknown")):
             work, decisions = SC._open_work("claude", SID)
-        self.assertEqual(work, ["own", "ended maker", "no maker", "backlog by other"])
+        self.assertEqual(work, ["own", "no maker", "backlog by other"])
 
     def test_unknown_or_ambiguous_cwd_reads_no_backlog(self):
         rows = [SimpleNamespace(harness="claude", session_id=SID, cwd="/a"),
@@ -2809,6 +2810,88 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
                                                   rows=self.REQUEST_ROWS)
                 self.assertEqual(work, [self.REQUEST_ROWS[0][3]])
 
+    ANSWERED = ("rq-a6325c", "rq-3b894b", "rq-16c118")
+
+    def test_an_obligation_whose_requests_all_have_their_final_answer_is_not_remaining_work(self):
+        """12-18: another steward's ended record (no entities, three answered requests) was
+        counted as this steward's work and offered as "assign now" every interval."""
+        for request_id in self.ANSWERED:
+            self.write_request(request_id, "final", requester="sid-steward-2d")
+        headline = "감독은 조사({}), 안내 수정({}), 설치 확인({})의 결과를 남기기로 했다".format(*self.ANSWERED)
+        rows = (("a1", "unresolved-obligation", "[]", headline),
+                ("a2", "unresolved-obligation", "[]", "주인 없이 열린 일"),
+                ("a3", "backlog", "[]", f"{self.ANSWERED[0]}에서 나온 고칠 일"))
+        work, sent = self.request_scene(rows)
+        self.assertEqual(sorted(work), sorted([rows[1][3], rows[2][3]]))
+        self.assertNotIn("감독은 조사", sent["text"])
+
+    def test_an_obligation_stays_work_while_one_of_its_requests_is_not_answered(self):
+        self.write_request(self.ANSWERED[0], "final", requester="sid-steward-2d")
+        rows = (("a1", "unresolved-obligation", "[]", "결과를 모으기로 함 ({}, {})".format(*self.ANSWERED[:2])),)
+        for state in ("open", "rejected", None):   # unanswered, refused, and no record at all
+            with self.subTest(state=state):
+                if state:
+                    self.write_request(self.ANSWERED[1], state, requester="sid-steward-2d")
+                else:
+                    (self.tmp / "peer-messages" / "requests" / f"{self.ANSWERED[1]}.json").unlink()
+                with mock.patch.object(SC, "_running_routes", lambda ids, sid: set()), \
+                        mock.patch("dispatch_seat_handover.session_successor", return_value=("", "")):
+                    work, _ = self.real_open_work(project=f"proj-{state}", rows=rows)
+                self.assertEqual(work, [rows[0][3]])
+
+    def test_an_ended_makers_record_is_known_from_its_requests_and_a_predecessors_stays_own(self):
+        """An ended session leaves the registry rows; its requests still name it. A record
+        this session wrote before its own /clear follows to this session."""
+        ended, old = "0c1d2e3f-ended", "7a8b9c0d-before-clear"
+        self.write_request(self.REQUEST, "open", requester=ended, recipient=old)
+        index = self.tmp / "peer-messages" / "requests" / "index.json"
+        index.write_text(json.dumps({"schema": "peer-request-index-v2", "parties": {
+            self.REQUEST: [f"{HARNESS}:{ended}", f"{HARNESS}:{old}"]}}), encoding="utf-8")
+        index.chmod(0o600)
+        rows = (("e1", "unresolved-obligation", "[]", "끝난 세션의 약속", [ended[:8]]),
+                ("e2", "unresolved-obligation", "[]", "/clear 전의 내 약속", [old[:8]]),
+                ("e3", "unresolved-obligation", "[]", "살아 있는 내 약속", [SID]))
+        work, _ = self.request_scene(rows, successors={old: (SID, HARNESS)})
+        self.assertEqual(sorted(work), sorted(row[3] for row in rows[1:]))
+
+    def test_a_target_waiting_on_its_own_running_route_is_not_offered_work(self):
+        """12-18: a target whose launched route was running was told to "assign now"."""
+        import dispatch_supervision
+        routes = {"sid-busy": self.ROUTE_RUNNING, "sid-over": self.ROUTE_FINISHED}
+
+        def parented(sid):
+            return tuple(SimpleNamespace(
+                status="open", completion_metadata=lambda route=route: {"owner_route_id": route})
+                for owner, route in routes.items() if owner == sid)
+
+        def running(_jobs, ids, parents):
+            return {route for owner, route in routes.items()
+                    if owner in parents and route in ids and route == self.ROUTE_RUNNING}
+        view = SimpleNamespace(completeness_reason="not-under-test", record_count=2,
+                               completion_parent_records=parented)
+        targets = [{"name": name, "harness": "codex", "session_id": sid}
+                   for name, sid in (("busy", "sid-busy"), ("over", "sid-over"))]
+        rows = (("w1", "unresolved-obligation", "[]", "첫째 일"),
+                ("w2", "unresolved-obligation", "[]", "둘째 일"))
+        for flagged in (True, False):
+            with self.subTest(flagged=flagged), \
+                    mock.patch.object(SC, "_registry_view", return_value=view), \
+                    mock.patch.object(SC, "_preboot_unfinished", return_value=([], 0)), \
+                    mock.patch.object(dispatch_supervision, "running_route_ids", running), \
+                    mock.patch("peer_steward_native.native_agent",
+                               return_value={"result": {"agent": {"agent_status": "idle"}}}), \
+                    mock.patch.object(SC, "_session_liveness", return_value="live"), \
+                    mock.patch.object(SC, "_end_observation", return_value=None), \
+                    mock.patch.object(SC, "_observe_lab", return_value={}):
+                seen = self.real_open_work(project=f"proj-{flagged}", rows=rows, observe_role={
+                    "role_targets": lambda *a, **k: targets, "role_flag": lambda *a, **k: flagged,
+                    "_peer_message_module": lambda: None})
+                actions = SC.next_actions(seen, {}, T0)
+                assigned = [action for action in actions if "assign now" in action]
+                self.assertEqual(len(assigned), 1, actions)
+                self.assertTrue(assigned[0].startswith("[over] waiting"), actions)
+                self.assertEqual(sum(action.startswith("open: ") for action in actions), 1, actions)
+
     def test_parity_register_rows_are_not_steward_work(self):
         """PR #1443 review P1: register rows stay on the Fleet screen, not in every check."""
         from fleet.collectors import memory
@@ -2872,8 +2955,7 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         sessions = [SimpleNamespace(cwd=str(self.tmp / "proj"), harness=HARNESS, session_id=SID),
                     SimpleNamespace(cwd="/old/place/proj/subdir", harness="claude",
                                     session_id=foreign_sid)]
-        rows = (("own1", "unresolved-obligation", "[]", "신원 모를 세션의 미결 작업",
-                 [foreign_sid[:8]]),)
+        rows = (("own1", "backlog", "[]", "신원 모를 세션의 미결 작업", [foreign_sid[:8]]),)
         work, _ = self.real_open_work(rows=rows, sessions=sessions)
         self.assertEqual(work, ["신원 모를 세션의 미결 작업"])
         self.assertIsNone(SC._same_repository(

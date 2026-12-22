@@ -70,7 +70,8 @@ def _explorer_output_reader():
         return OutputReader()
 
 
-_EXPLORER_INTERVALS = {"session": None, "seats": 20.0, "models": 60.0, "panes": 5.0}
+_EXPLORER_INTERVALS = {"session": None, "seats": 20.0, "models": 60.0, "panes": 5.0,
+                       "now": 1.0}         # read only while a row's ``지금 보기`` window is open
 
 
 def _explorer_lite_view(snapshot):

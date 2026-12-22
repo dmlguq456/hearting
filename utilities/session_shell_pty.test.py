@@ -864,7 +864,7 @@ function selected(file){return new Promise((resolve,reject)=>{
    const waitingLooks=readings.filter(r=>r.number>waitStart&&r.number<=waitEnd.number&&r.value?.word==='waiting')
      .map(r=>[r.number<w2.number,[...new Set(r.value.looks)]]);
    Object.assign(borderMotion,{w1:w1.value,w2:w2.value,waiting_looks:waitingLooks,wait_paints:waitPaints.map(r=>r.paint)});
-   // Idle: the still neutral frame, nothing sent for it.
+   // Idle: the still frame, nothing sent for it.
    const idleStart=paints.received;
    await send('turn-close\r');await firstState(idleStart,'idle','DONE_turn-close');
    await sleep(300);const i1=await sample();
@@ -1319,8 +1319,8 @@ class SessionShellPTYTest(unittest.TestCase):
         waits=self.beats(result['wait_paints'])
         self.assertTrue(1<=len(waits)<=2,len(waits))
         for chunk in waits:self.assertTrue(set(self.written_cells(chunk))<=self.frame_cells(w1))
-        # Idle: the still neutral frame; nothing is sent for it.
-        self.assertTrue(set(i1['looks'])<={'b','t'},i1['looks']);self.assertEqual(i1['looks'],i2['looks'])
+        # Idle: the still frame in this harness's color one step back (12-22, `FACES.dark.rest.claude`); nothing is sent for it.
+        self.assertEqual(set(i1['looks']),{'p130','t'},i1['looks']);self.assertEqual(i1['looks'],i2['looks'])
         self.assertEqual(self.beats(result['idle_paints']),[])
         return {'wait_beats':len(waits),'wait_bytes':[len(c.encode()) for c in waits]}
 
