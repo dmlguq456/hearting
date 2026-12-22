@@ -1763,7 +1763,7 @@ function openPopup(name,open='',page=false){
   if(name==='ROUTE'&&!table.loaded)Object.assign(table,routeFirst(table)||{});
   if(block.focused)block.leave();
   if(name==='MESSAGES'){
-    blockAction('r');
+    // (12-22: the deliveries' own records, `peer-message ref=…`, are read under the list by `r` alone: each message says its delivery already)
     askPast(table);
     messagesOpen(table,open);
   }
