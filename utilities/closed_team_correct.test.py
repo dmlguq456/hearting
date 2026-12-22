@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import artifact_identity  # noqa: E402
 import artifact_producer as P  # noqa: E402
+import dispatch_registry_archive as ARCHIVE  # noqa: E402
 import start_receipt  # noqa: E402
 import work_start as W  # noqa: E402
 from review_source_subject import is_implementation_review, is_source_test, seal_attempt  # noqa: E402
@@ -253,14 +254,16 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.assertEqual((new["source_route_id"], [node["id"] for node in new["nodes"]]),
                          (self.route["route_id"], ["execute", "impl-review", "test", "report"]))
 
-    def cli(self, text, route=None):
-        """`capability-route.py correct --route <closed route> --message-file <text>`; the start is recorded."""
+    def cli(self, text, given=None):
+        """`capability-route.py correct --route <closed route> --message-file <text>` (no message when `text` is
+        None); the start is recorded."""
         message = self.base / "message.md"
-        message.write_text(text)
+        message.write_text(text or "")
         out, err = io.StringIO(), io.StringIO()
         started = {"state": "running", "parent_next": "end-turn"}
-        with mock.patch.object(sys, "argv", ["capability-route.py", "correct", "--route", str(self.path),
-                                             "--message-file", str(message), "--jobs", str(self.jobs)]), \
+        with mock.patch.object(sys, "argv", ["capability-route.py", "correct", "--route", given or str(self.path),
+                                             *(["--message-file", str(message)] if text is not None else []),
+                                             "--jobs", str(self.jobs)]), \
                 mock.patch.object(W, "start_work", side_effect=lambda route, path, jobs, **_: {
                     **started, "route_id": route["route_id"], "route_file": str(path)}) as start, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -281,6 +284,142 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.assertIn(f"route_followed={new['route_id']} from={self.route['route_id']}", err)
         self.assertIn("owner_attempt_default=att-running-owner", err)
         self.assertEqual((len(self.made()), starts), (1, 0))
+
+    def archive(self):
+        """Every row moved to the registry archive, as weeks after the close; returns the archive's rows file."""
+        ARCHIVE._archive(self.jobs.parent, self.jobs, self.jobs.read_text().splitlines(), 1)
+        self.jobs.write_text("")
+        segment, = (self.jobs.parent / "archive").glob("registry-*/rows.jsonl")
+        return segment
+
+    @contextlib.contextmanager
+    def unreadable(self, segment):
+        saved = segment.read_bytes()
+        segment.unlink()
+        segment.mkdir()                                  # reading it is an OSError
+        yield
+        segment.rmdir()
+        segment.write_bytes(saved)
+
+    def archive_reads(self):
+        """Counts reads of the registry archive while the real one still runs."""
+        return mock.patch.object(ARCHIVE, "archived_rows", wraps=ARCHIVE.archived_rows)
+
+    def test_an_archived_closed_route_takes_a_correction_and_never_reads_as_without_an_owner(self):
+        import unit_continue as UC
+        code, receipt, _err, starts = self.cli(None)
+        looked = (code, receipt, starts)
+        segment = self.archive()
+        with self.unreadable(segment):
+            code, receipt = self.correct()
+            self.assertEqual((code, receipt["reason"]), (69, "registry-archive-unreadable"), receipt)
+            for given in (None, "att-first-owner"):      # the route, or the old owner's own id
+                for text in (TEXT, None):
+                    with self.subTest(given=given, text=text):
+                        code, receipt, err, starts = self.cli(text, given)
+                        self.assertEqual((code, receipt["state"], receipt["reason"], starts),
+                                         (69, "not-admitted", "registry-archive-unreadable", 0), err)
+        self.assertEqual((self.made(), self.launched, UC.entries(self.jobs, self.route["route_id"])), ([], [], []))
+        for given in (None, "att-first-owner"):          # only a look: the same answer as before the move
+            with self.subTest(given=given):
+                self.jobs.write_text("")
+                code, receipt, _err, starts = self.cli(None, given)
+                self.assertEqual((code, receipt, starts), looked)
+                self.assertEqual(W._rows(self.jobs)["att-first-owner"][0], "done")
+        self.jobs.write_text("")
+        code, receipt = self.correct()                   # the same command, once the archive reads again
+        self.assertEqual((code, receipt["continues_route_id"], len(self.launched)), (0, self.route["route_id"], 1), receipt)
+
+    def test_a_route_with_no_row_anywhere_still_has_no_owner_and_a_live_one_reads_no_archive(self):
+        with self.archive_reads() as reads:
+            self.cli(None)
+            self.assertEqual(W.start_work(self.route, self.path, self.jobs)["state"], "completed")
+            self.assertEqual(self.correct()[0], 0)
+        reads.assert_not_called()
+        self.jobs.write_text("")                         # no archive, no row
+        self.assertIsNone(self.correct("Another thing."))
+        with self.assertRaisesRegex(ValueError, "route-owner-unregistered"):
+            self.cli(None)
+
+    def test_a_start_of_an_archived_closed_route_answers_its_result_or_says_the_archive_is_unread(self):
+        outcome = self.path.with_suffix(".outcome.json")
+        outcome.write_text(json.dumps({**json.loads(outcome.read_text()), "terminal_owner_attempt_id": "att-first-owner"}))
+        live = W.start_work(self.route, self.path, self.jobs)
+        self.assertEqual(live["state"], "completed", live)
+        segment = self.archive()
+        with self.unreadable(segment):
+            receipt = W.start_work(self.route, self.path, self.jobs)
+        self.assertEqual((receipt["state"], receipt["reason"], receipt["next_action"]),
+                         ("needs-attention", "registry-archive-unreadable", "same-command"), receipt)
+        self.assertIn("Run the same command again", start_receipt.next_line(receipt))
+        self.assertEqual(W.start_work(self.route, self.path, self.jobs), live)
+        segment.unlink()
+        self.jobs.write_text("")                         # the archive reads and has no such row: as before
+        receipt = W.start_work(self.route, self.path, self.jobs)
+        self.assertIn("closed-route-owner-missing", json.dumps(receipt))
+
+    def test_a_review_taken_over_from_an_archived_route_goes_on_with_its_rounds(self):
+        """The closed route's rows leave the registry while a continuation reviews: every reader of the review
+        history answers as before the move, and none reads the archive while the rows are still live."""
+        import base64
+        import dispatch_contract
+        import review_input
+        import review_round_cap
+        import review_source_subject
+        import worker_bootstrap
+        node_module = review_input._dispatch_node_module()
+        resumed = R.build_continuation_route(self.route, resume_from_node="impl-review", requested_boundary="impl-review",
+                                             reason="resumed", artifact_root=self.root)
+        target = R.canonical_route_path(self.root, resumed["route_id"])
+        R.publish_continuation_route(resumed, self.route, target)
+        node = next(item for item in resumed["nodes"] if item["id"] == "impl-review")
+        output = Path(self.cycle["cycle_dir"]) / "artifacts"
+        report = output / node["outputs"][0]
+        passed = self.jobs.read_text()
+        blocked = "".join(
+            line.replace("note=completed-marker", "note=completed-review-blocking")
+                .replace("failure_class=pass", "failure_class=review-blocked").rstrip("\n")
+            + f",review_artifact_b64={base64.urlsafe_b64encode(str(report).encode()).decode().rstrip('=')}"
+              f",review_artifact_sha256={'0' * 64}\n"
+            if "\tatt-first-impl-review\t" in line else line for line in passed.splitlines(True))
+        self.jobs.write_text("")
+        self.row("att-second-owner", "open", dispatch_depth="1", worker_type="owner", owner_route_id=resumed["route_id"])
+        owner = self.jobs.read_text()
+
+        def judged():
+            worker_bootstrap._LINEAGE_CACHE.clear()
+            rows = worker_bootstrap._lineage_rows(resumed, self.jobs)
+            return {
+                "history": {name: [(status, meta["attempt_id"]) for status, meta in found] for name, found in rows.items()},
+                "round": node_module.admit_round(resumed, node, self.jobs, record_auto_revisions=False).budget,
+                "part of the stage": node_module.subsession_purpose(self.jobs, resumed, node, "chain", "planned"),
+                "after the last round": review_round_cap.recovery_fields(
+                    "review-worker", route=resumed, node=node, jobs=self.jobs, route_file=target),
+                "changed source": review_source_subject.source_epoch(   # from the rows alone: no marker beside them
+                    resumed, node, "sha256:changed", self.base / "no-markers" / resumed["route_id"], jobs=self.jobs),
+                "next report": dispatch_contract.reopened_output_path(resumed, node, self.jobs, output)}
+        for name, rows in (("passed", passed), ("blocked", blocked)):
+            with self.subTest(name):
+                if name == "blocked":                    # a review that blocks leaves no completion marker
+                    for marker in R.completion_dir(self.route["route_id"], jobs=self.jobs).glob("impl-review*.json"):
+                        marker.unlink()
+                self.jobs.write_text(rows + owner)
+                with self.archive_reads() as reads:
+                    live = judged()
+                reads.assert_not_called()
+                self.assertEqual(live["changed source"], 1)
+                if name == "blocked":
+                    self.assertEqual((live["round"].next_round, live["part of the stage"]), (2, "gap-retry"))
+                    self.assertNotIn(live["next report"], (None, str(report)))
+                else:
+                    self.assertEqual(live["after the last round"]["subject_pass_attempt_ids"], "att-first-impl-review")
+                self.jobs.write_text(rows)
+                segment = self.archive()
+                self.jobs.write_text(owner)
+                self.assertEqual(judged(), live)
+                segment.unlink()                         # no archived row either: refused, as before
+                with self.assertRaisesRegex(ValueError, "reuse-evidence"):
+                    judged()
 
     def test_the_earlier_cycle_still_refreshes_and_seals_on_its_own(self):
         self.correct()

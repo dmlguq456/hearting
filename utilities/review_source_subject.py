@@ -16,6 +16,8 @@ import stat
 import subprocess
 import time
 
+from dispatch_registry_archive import moved_rows
+
 SCHEMA_VERSION = 1
 _SAFE_ID = re.compile(r"att-[A-Za-z0-9._-]{1,240}\Z")
 _EXCLUDED_PARTS = frozenset({
@@ -1240,6 +1242,7 @@ def source_epoch(route: dict, node: dict, digest: str, completion_dir: str | Pat
         lines = []
     except OSError as exc:
         raise SourceSubjectError("review-source-registry-unreadable", str(jobs_path)) from exc
+    lines = [*moved_rows(jobs_path, lines, route_by_id), *lines]
     if isinstance(family, str) and family.startswith("document:"):
         latest_digest = None
         latest_epoch = 0
@@ -1607,7 +1610,8 @@ def marker_currency(route: dict, node: dict, marker: dict, completion_dir: str |
         jobs_path = _currency_registry_path(route, completion_dir, jobs)
         rows = []
         try:
-            for line in jobs_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            lines = jobs_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in [*moved_rows(jobs_path, lines, [route.get("route_id")]), *lines]:
                 fields = line.split("\t")
                 if len(fields) != 6:
                     continue

@@ -2118,7 +2118,20 @@ def _lineage_index(read_context=None):
 
 
 def resolve_recipient(question, *, metadata=None, jobs=None, session="", harness="", read_context=None):
-    """Answer each recipient question from the common qualified observation."""
+    """Answer each recipient question from the common qualified observation.
+
+    An observation that cannot be read is looked at once more and that answer stands: another
+    session writing its ledger under the first read leaves the lineage readable. Ownership,
+    continuation and delivery all judge from this one answer.
+    """
+    asked = {"metadata": metadata, "jobs": jobs, "session": session, "harness": harness,
+             "read_context": read_context}
+    result = _observe_recipient(question, **asked)
+    return _observe_recipient(question, **asked) if result.state == "unreadable" else result
+
+
+def _observe_recipient(question, *, metadata, jobs, session, harness, read_context):
+    """One observation of ``resolve_recipient``'s answer."""
     metadata = metadata or {}
     notice = question in {"provenance", "attempt-parent", "owner-session"}
     registered = str((metadata.get("session_id") if notice else metadata.get("parent_sid")) or session or "")

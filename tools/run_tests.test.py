@@ -1869,6 +1869,33 @@ class ChildStderrDiagnosticsFixture(RunTestsFixtureBase):
             self.assertIn("why", runner.collect_child_stderr(env))
             self.assertEqual(runner.collect_child_stderr(env), "")
 
+    def test_a_suites_temporary_folder_is_removed_while_its_helper_still_writes_there(self):
+        # A command a test runs leaves a detached helper that keeps writing under the fixture's
+        # folder; the folder's removal ends it first instead of failing with "Directory not empty".
+        (self.root / "utilities").mkdir(exist_ok=True)
+        lifetime = ROOT / "utilities" / "detached_lifetime.py"
+        (self.root / "utilities" / "detached_lifetime.py").symlink_to(lifetime)  # a Hearting tree
+        write_suite(self.root, "leftover.test.py", f"""
+            import os, subprocess, sys, tempfile, time
+            WRITER = ("import os, sys\\nn = 0\\nwhile True:\\n    n += 1\\n"
+                      "    d = os.path.join(os.environ['STATE'], 'pycache', str(n % 50))\\n"
+                      "    os.makedirs(d, exist_ok=True); open(os.path.join(d, 'f%d' % n), 'w').close()\\n")
+            COMMAND = ("import subprocess, sys; sys.path.insert(0, {str(lifetime.parent)!r}); "
+                       "import detached_lifetime; detached_lifetime.bind(subprocess.Popen("
+                       "[sys.executable, '-c', sys.argv[1]], start_new_session=True, "
+                       "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))")
+            for _ in range(3):
+                with tempfile.TemporaryDirectory() as folder:
+                    state = os.path.join(folder, "state")
+                    subprocess.run([sys.executable, "-c", COMMAND, WRITER], check=True,
+                                   env={{"PATH": os.environ["PATH"], "STATE": state}})
+                    while not os.path.isdir(os.path.join(state, "pycache", "49")):
+                        time.sleep(0.01)
+                assert not os.path.exists(folder), folder
+        """)
+        result, rows = self.run_fixture([], extra_args=["--retries", "0"])
+        self.assertEqual(rows[0]["verdict"], "PASS", result.stdout + result.stderr)
+
     def test_stderr_written_during_owned_process_settlement_is_in_the_result(self):
         runner = load_runner_module()
         with tempfile.TemporaryDirectory() as td:

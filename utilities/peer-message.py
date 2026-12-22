@@ -5097,10 +5097,8 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         or evidence.get("lifetime") != "ended"):
                     return "changed"
                 try:
-                    from peer_steward_native import native_lifetime
-                    if native_lifetime(effective.get("harness"),
-                                       effective.get("session_id")) != "ended":
-                        return "unknown"
+                    # The lineage answers first: a session with a confirmed successor is
+                    # refused without the fresh process walk its end proof takes.
                     import dispatch_seat_handover as handover
                     graph = handover.lineage_graph()
                     _end, disposition = handover._chain_end(
@@ -5108,6 +5106,10 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                     if disposition == "successor":
                         return "changed"
                     if disposition != "self":
+                        return "unknown"
+                    from peer_steward_native import native_lifetime
+                    if native_lifetime(effective.get("harness"),
+                                       effective.get("session_id")) != "ended":
                         return "unknown"
                 except Exception:
                     return "unknown"
@@ -6261,7 +6263,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 if ObligationStore().get("delay-" + row["ref"]):
                     continue
                 from peer_request import suppress_sender_delay_notice
-                if suppress_sender_delay_notice(current):
+                if suppress_sender_delay_notice(current, overdue=True):
                     continue
                 _save_pending(dict(current, sender_notice_at=now, sender_notice_receipt="context-unverified"))
         except BlockingIOError:

@@ -139,7 +139,7 @@ def lineage_unreadable_wait(meta=None, jobs=None, *, cause="", read_context=None
     if not cause and meta.get("parent_sid"):
         from dispatch_seat_handover import resolve_recipient
         cause = resolve_recipient("job-holder", metadata=meta, jobs=jobs, read_context=read_context).reason
-    cause = str(cause or "").removeprefix("handover-unreadable:") or "readable again on a second look"
+    cause = str(cause or "").removeprefix("handover-unreadable:") or "readable again now"
     record = ", ".join(part for part in (
         "attempt " + meta["attempt_id"] if meta.get("attempt_id") else "",
         "registered parent " + meta["parent_sid"] if meta.get("parent_sid") else "") if part)

@@ -649,6 +649,31 @@ class UnreceivedWindowRequestTest(_Home):
         self.assertEqual(pm._read_pending(ref), original)
         self.assertEqual(len(self.notices()), 1)
 
+    def test_a_submitted_first_input_whose_native_ended_tells_its_sender_once(self):
+        code, line = self.prompt("first look")
+        self.assertEqual(code, 0, line)
+        (row,) = self.rows()
+        ref = row["ref"]
+        self.assertEqual(row["state"], "queued")
+        self.assertIn("handed_over_at", row)
+        SCHEDULE(row, self.pane, pane=self.pane)
+        store = peer.peer_obligations.ObligationStore()
+        duty = store.get("message-" + ref)
+        self.children[1].stdin.close()  # the native ends before its receipt
+        self.children[1].wait(timeout=5)
+        with mock.patch.object(peer, "_schedule_message_obligation", SCHEDULE):
+            peer._resume_message_obligation(duty, store)
+        self.assertEqual(store.get(duty["id"])["observation"]["reason"], "first-input-process-dead")
+        (notice,) = self.notices()
+        self.assertEqual(notice["refs"], ["delay-notice:" + ref, ref])
+        # The runner's next pass finds the original cancelled; this notice is still owed.
+        with mock.patch.object(pm, "deliver_pending_codex", return_value=None):
+            for duty_id in ("delay-" + ref, "message-" + notice["ref"]):
+                peer._resume_message_obligation(store.get(duty_id), store)
+                self.assertNotIn(store.get(duty_id)["state"], ("complete", "cancelled"), duty_id)
+        self.assertIsNone(peer._ensure_sender_delay_notice_if_due(pm._read_pending(ref)))
+        self.assertEqual(len(self.notices()), 1)
+
     def test_failed_close_notice_keeps_the_original_warning(self):
         pr, request_id = self.held_request()
         (row,) = self.rows()

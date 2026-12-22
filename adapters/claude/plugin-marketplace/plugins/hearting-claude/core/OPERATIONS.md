@@ -682,8 +682,8 @@ to wait for, unless its owner bound a route after launch), owes no parent delive
 no attempt log left. Rows go byte-exact to `<state root>/archive/registry-<YYYY-MM>/`
 (read by `dispatch-registry.py inventory --include-archive`) and are synced there before
 the registry is replaced under its lock; uncertain evidence keeps a row live.
-Whether a continuation ran is read there too. A closed-route replay or a
-correction puts its rows back first, and
+Whether a continuation ran and its earlier routes' reviews are read there
+too. A closed-route replay or a correction puts its rows back first, and
 `python3 <AGENT_HOME>/utilities/dispatch_registry_archive.py restore [--id <id>]`
 puts archived rows back in time order; rows that still qualify move again at
 the next pass. `dispatch-wait.sh --attempt-id` on a moved attempt answers from its
@@ -3563,7 +3563,10 @@ user's response directly owns the release record. `hearting run questions` lists
 waits Fleet's QUESTIONS view shows, with each question, choices and recommended answer;
 the steward obtains the person's decision through the appropriate question surface,
 then sends the chosen answer with `hearting run questions answer <id>`, the same
-release path Fleet uses.
+release path Fleet uses. `hearting run questions close <id>` withdraws the asking session's
+own question; one whose asker is proved ended with no live successor (ownerless) can also be
+closed by another session or a person at a shell, which stays on its record. Nothing closes
+by itself.
 Ordinary message questions are registered by `hearting run questions ask`; their
 private S4 source belongs to the exact harness and session, even when several
 sessions share one project or pane seat. Replacing a question affects only that
@@ -3987,14 +3990,21 @@ one carrier.
   receiver's receipt closes it. A queued ref is not a receipt; only exact bound
   native history or the receiver callback marks it received. An ambiguous or
   timed-out write is not typed again.
-- A row whose endpoint was not proven (`receipt=peer-endpoint-unverified`) is
-  outside this class: no carrier can deliver it, so it keeps none and remains the
-  sender's one-hour notice target. After one hour the sender is notified for
-  pending messages. Skip a new warning for the original or a follow-up of a
-  cancelled request revision when the requester cancelled it or automatic
-  closure recorded its notice to the requester. If the closure notice failed
-  or the cancellation is unclear, keep the warning. Delivery receipts and
-  warnings already issued stay unchanged.
+- A row whose endpoint was not proven (`receipt=peer-endpoint-unverified`) is outside
+  this class: no carrier can deliver it, so it keeps none and remains the sender's
+  one-hour notice target. After one hour the sender is notified for pending messages.
+  Nobody is warned, by that notice or a cancellation's, about a message the request
+  ledger sent by itself (its re-ask reminder, its expiry or window-closed notice).
+  Skip that one-hour warning for a row the recipient's native I/O already took
+  (`queued` with `handed_over_at`; a Codex queue held behind an interrupted turn still
+  waits); if its delivery is then cancelled because the recipient ended, the sender is
+  still told, and that notice is delivered although the original's duty is closed.
+  Skip a new warning for a request original whose revision got a report (a report does
+  not answer its follow-ups). Skip it too for the original or a follow-up of a
+  cancelled request revision when the requester cancelled it or automatic closure
+  recorded its notice to the requester. If the closure notice failed or the
+  cancellation is unclear, keep the warning. Delivery receipts and warnings already
+  issued stay unchanged.
 
 `peer-steward.py prompt` prints `prompted=queued` while the ref is pending or
 accepted by a native queue, and `prompted=true` only with the exact native
