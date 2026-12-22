@@ -357,7 +357,9 @@ prose is not read), a Claude subagent transcript that grows while the worker wai
 tool command that started after the last event and still runs, for at most as long as one
 command may (the 50-minute headless command ceiling); a command that outlives it is quiet
 and the advisory names its program; the same advisory may identify an exact terminal result whose
-existing route settlement or completion marker remains pending. Normal long
+existing route settlement or completion marker remains pending, once nobody live is left to take
+it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
+within the same two windows. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
