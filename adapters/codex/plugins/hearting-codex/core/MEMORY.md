@@ -18,6 +18,12 @@
   | DB records with `type=preference`, the cross-project user-preference source of truth | durable/global | `analyze-user` → `mem add durable preference` → background exchange after the write; workers receive relevant preferences read-only through `bootstrap-context` |
 
 - **Remote convergence:** Git carries only deterministic immutable v2 operations under `protocol/v2/ops/<prefix>/<op_id>.json`. It never carries a live database, WAL, mutable append log, or correctness-bearing dump. The logical shared state is the pure fold of the complete validated operation set; arrival order, Git topology, batch order, and wall clock are not semantic precedence. Routine synchronization uses a private dedicated exchange path outside every project tree and local configuration root, disables repository hooks and attributes/filter behavior, and stages only allowlisted protocol objects. The home directory is not itself such a project tree even when a session was opened there: it is an ancestor of every default runtime path, so counting it would exclude the shipped exchange location from itself and leave no usable default. Its descendants remain eligible, and a home that genuinely is synchronized needs an explicit exchange path outside it. It never runs from that checkout as an agent instruction-discovery directory and never creates or edits project rules, skills, hooks, settings, ignores, or attributes. Access recency is server-local: reading a record moves its local `last_accessed` and authors no operation, so an operation's prior and post state carry the value that record's own lineage already states rather than the live row's. Digesting the live row instead made a destructive operation's prior evidence unmatchable for any record anyone had read since it was last written, blocking that operation permanently and stalling the whole store's convergence (2026-08-21 field failure).
+- **Folders outside Git:** a record's project is the Git remote, else a
+  repository marker, else the folder's own path. A folder several machines mount
+  at different paths keeps one project when its top holds a
+  `.hearting-path-root` file stating that folder's canonical absolute path;
+  every mount then yields the same key and no stored record moves. The person
+  places the file; nothing creates it.
 - **Repository rename:** foreground `mem sync`, the existing `reattribute`
   command, and eligible routine exchange follow a GitHub rename only when the
   old and current remotes resolve to the same numeric repository ID and the

@@ -305,6 +305,18 @@ print(mem.project_key('$PLAIN_3E'))
   && ok "③e: plain non-git dir → bare enc_cwd (no prefix)" \
   || bad "③e: got '$pkey_3e' expected '$expected_3e'"
 
+# Sub-case (f): one shared folder reached through two mount paths
+TMP_BASE_3F="$(mktemp -d)"
+SHARED_3F="$TMP_BASE_3F/disk/user/me"; mkdir -p "$SHARED_3F/work/회의_자료" "$TMP_BASE_3F/home" "$TMP_BASE_3F/Users"
+ln -s "$TMP_BASE_3F/disk" "$TMP_BASE_3F/home/nas"; ln -s "$TMP_BASE_3F/disk" "$TMP_BASE_3F/Users/nas"
+key_3f() { PYTHONPATH="$ROOT/tools/memory" python3 -c "import mem,sys; print(mem.project_key(sys.argv[1]))" "$1"; }
+[ "$(key_3f "$TMP_BASE_3F/home/nas/user/me/work/회의_자료")" != "$(key_3f "$TMP_BASE_3F/Users/nas/user/me/work/회의_자료")" ] \
+  && ok "③f: without a root file two mount paths stay two keys" || bad "③f: keys already equal"
+printf '/home/nas/user/me\n' > "$SHARED_3F/.hearting-path-root"
+[ "$(key_3f "$TMP_BASE_3F/Users/nas/user/me/work/회의_자료")" = "-home-nas-user-me-work-회의-자료" ] \
+  && [ "$(key_3f "$TMP_BASE_3F/home/nas/user/me/work/회의_자료")" = "-home-nas-user-me-work-회의-자료" ] \
+  && ok "③f: a root file gives both mounts the canonical key" || bad "③f: keys differ with a root file"
+
 rm -rf "$REPO_3A" "$WT_3B" "$REPO_3C_MOVED" "$REPO_3D" "$WT_3D" "$PLAIN_3E"
 rm -rf "$STORE_3" "$PROJ_3"
 

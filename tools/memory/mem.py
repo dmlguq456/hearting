@@ -111,6 +111,7 @@ from mem_base import (  # noqa: F401
     _utf8_prefix, _v2_restore_candidate, _validate_apid_state,
     _validate_repository_apply_group, _validate_repository_undo_group,
     _visible_conflict_projects, _with_lineage_access, _write_actor, _WRITE_EVENT_CWD_UNSET,
+    shared_path,
     ApidCapacityError, artifact_root, AUTO_DUMP_MSG_PREFIX, BOOTSTRAP_MAX_RESULTS, canonical_repo_topics,
     repo_topic,
     BOOTSTRAP_MAX_UTF8_BYTES, BOOTSTRAP_TYPE_FENCE, CANDIDATE_BODY_MAX_CHARS,
@@ -623,9 +624,9 @@ def project_key(cwd=None, seed=False):
             val = _seed_marker(marker)
             if val:
                 return "id:" + val
-        return "root:" + enc_cwd(root)
+        return "root:" + enc_cwd(shared_path(root))
     # Legacy non-git fallback: bare encoded cwd with no prefix.
-    return enc_cwd(cwd)
+    return enc_cwd(shared_path(cwd))
 
 
 def _canonical_cwd_key(raw, cache=None):

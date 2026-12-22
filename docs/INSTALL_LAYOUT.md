@@ -92,6 +92,14 @@ remote holds only immutable operation objects under `protocol/v2/ops/`, never
 executable content, so the exchange repository is a data channel and never an
 instruction source.
 
+Records from a folder that is not a Git repository are filed under its path. If
+two machines mount the same folder at different paths, put one line at the top
+of it so both file under the path the first machine uses:
+
+```bash
+echo /srv/shared/me > /srv/shared/me/.hearting-path-root
+```
+
 ## User model configuration
 
 Every adapter ships its release default at

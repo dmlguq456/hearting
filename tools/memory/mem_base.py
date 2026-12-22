@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from artifact_root_selection import select_artifact_root
 from claude_project_dir import encode_project_dir_component
@@ -121,6 +122,24 @@ def enc_cwd(path):
     # so stored rows stay addressable. It is NOT Claude Code's projects-dir
     # name for every path; locate that with `encode_project_dir`.
     return re.sub(r"[/._]", "-", str(path))
+
+
+def shared_path(path):
+    """Spell ``path`` the way its nearest shared root names itself.
+
+    One ``.hearting-path-root`` file at the top of a folder several machines
+    mount holds that folder's canonical absolute path, so every mount of it
+    yields one memory key. Without the file the path is returned unchanged.
+    """
+    path = Path(path)
+    for folder in (path, *path.parents):
+        try:
+            root = (folder / ".hearting-path-root").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if root.startswith("/"):
+            return Path(unicodedata.normalize("NFC", str(Path(root) / path.relative_to(folder))))
+    return path
 
 
 def _git_rc(args, cwd):
