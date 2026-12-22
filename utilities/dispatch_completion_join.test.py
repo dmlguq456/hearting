@@ -8133,11 +8133,12 @@ class SettlingReceiptNoticeTest(unittest.TestCase):
 
 
 class RegisteredDeliveryExpiryHelperTest(unittest.TestCase):
-    def _completed_delivery(self, root, attempt, pid, start, ns=None):
+    def _completed_delivery(self, root, attempt, pid, start, ns=None, extra=""):
         jobs = root / "jobs.log"
         row = ReconcilePendingDeliveryTest()._row(attempt, ancestry=(str(pid), str(start)))
         if ns is not None:
             row += f",parent_runtime_ns={ns}"
+        row += extra
         jobs.write_text(row + "\n", encoding="utf-8")
         self.assertTrue(D.close_attempt_row(jobs, attempt, "completed-marker"))
         self.assertIsNotNone(JOIN.materialize_after_terminal_close(jobs, attempt))
@@ -8385,23 +8386,31 @@ class RegisteredDeliveryExpiryHelperTest(unittest.TestCase):
                 self.assertEqual(result, "expired")
                 self.assertLess(order.index("expired"), order.index("adopted"), order)
 
-    def test_unreadable_snapshot_keeps_first_binding_effect_protected(self):
+    def test_unreadable_snapshot_protects_only_what_its_own_seat_may_have_handed_on(self):
         import dispatch_seat_handover as handover
 
-        with tempfile.TemporaryDirectory() as tmp:
-            jobs, metadata, record = self._completed_delivery(
-                Path(tmp), "att-first-binding-unreadable", 999999999, "123456789")
-            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(tmp) / "state"),
-                                              "HARNESS_STATE_ROOT": str(Path(tmp) / "state" / "hearting")}):
-                snapshot_dir = handover._snapshot_dir()
-                snapshot_dir.mkdir(parents=True, exist_ok=True)
-                (snapshot_dir / "malformed.json").write_text("{", encoding="utf-8")
-                result = JOIN.expire_pending_for_dead_recipient(
-                    jobs, metadata, record, attempt_id="att-first-binding-unreadable")
-                self.assertEqual(result, "protected")
-                retained = JOIN.pending_delivery.read(
-                    jobs.parent, metadata["parent_sid"], record["delivery_id"])
-                self.assertEqual(retained["state"], "pending")
+        for followed, settled, state in ((True, "protected", "pending"), (False, "expired", "expired")):
+            with self.subTest(followed=followed), tempfile.TemporaryDirectory() as tmp:
+                jobs, metadata, record = self._completed_delivery(
+                    Path(tmp), "att-first-binding-unreadable", 999999999, "123456789",
+                    extra=",worker_type=owner,route_hash=sha256:" + "a" * 64)
+                self.assertTrue(handover.eligible_row(metadata))
+                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(tmp) / "state"),
+                                                  "HARNESS_STATE_ROOT": str(Path(tmp) / "state" / "hearting")}):
+                    snapshot_dir = handover._snapshot_dir()
+                    snapshot_dir.mkdir(parents=True, exist_ok=True)
+                    (snapshot_dir / "malformed.json").write_text("{", encoding="utf-8")
+                    ledger = snapshot_dir.parent / "sessions" / "malformed.jsonl"
+                    ledger.parent.mkdir()
+                    ledger.write_text("".join(json.dumps(
+                        {"ts": ts, "harness": "claude", "sid": sid, "event": "start"}) + "\n"
+                        for ts, sid in ((1, metadata["parent_sid"] if followed else "someone"), (2, "next"))))
+                    result = JOIN.expire_pending_for_dead_recipient(
+                        jobs, metadata, record, attempt_id="att-first-binding-unreadable")
+                    self.assertEqual(result, settled)
+                    retained = JOIN.pending_delivery.read(
+                        jobs.parent, metadata["parent_sid"], record["delivery_id"])
+                    self.assertEqual(retained["state"], state)
 
     def test_binding_mutex_contention_skips_without_changing_delivery(self):
         import dispatch_seat_handover as handover

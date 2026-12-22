@@ -1511,6 +1511,9 @@ current authority unresolved and is retried without changing the ledger; exact
 historical receipts still settle their original delivery. A seat-ledger record that a
 stopped machine left torn (zero bytes, or cut off part-way) is dropped alone and the
 records around it are read; any other damage leaves the lineage unresolved.
+A handover file (`session-tidy/handover/<seat>.json`) that cannot be read leaves unknown
+only a session that another one followed at that seat with no recorded handover. Its
+routes wait (`handover-unreadable`, naming the file); every other route goes on.
 Fleet joins the current
 recipient's harness and session together, and incomplete pending observations
 leave its absence count unknown. A run notice that names only the

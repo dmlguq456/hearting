@@ -6977,8 +6977,11 @@ class SeatHandoverTest(TidyCase):
             snapshot = self.handover.read_snapshot(seat.key)
             snapshot["bindings"] = [{}]
             st.atomic_write_json(self.handover._snapshot_path(seat.key), snapshot)
-            self.assertEqual(self.handover.resolve_recipient("job-holder", metadata=meta, jobs=self.jobs).state,
-                             "unreadable")
+            holder = lambda: self.handover.resolve_recipient("job-holder", metadata=meta, jobs=self.jobs)  # noqa: E731
+            self.assertEqual((holder().state, holder().session_id), ("confirmed", "sid-B"), "the ledger records it")
+        self.start("sid-C")
+        with self.iso.patched_environ():
+            self.assertEqual((holder().state, holder().session_id), ("unreadable", ""), "whether B handed on is unknown")
 
     def test_the_twelve_job_cap_keeps_every_attempt_for_each_selected_job(self):
         self.row("att-active-1", node="active-one")
@@ -7978,7 +7981,7 @@ class SeatHandoverTest(TidyCase):
 
     def test_a_broken_state_never_restores_the_registered_parent(self):
         meta = self.row("att-1")
-        with mock.patch.object(self.handover, "_all_snapshots", side_effect=OSError("boom")):
+        with mock.patch.object(self.handover, "_unread_snapshots", side_effect=OSError("boom")):
             self.assertEqual(self.handover.effective_parent(meta, self.jobs), "")
 
     def test_markerless_role_only_clear_handoff_reaches_c_through_all_three_harnesses(self):
@@ -8144,7 +8147,7 @@ class SeatHandoverTest(TidyCase):
                 {"harness": "unknown", "name": "-"}, "explicit", "1", source="explicit"))
             self.assertEqual(self.snapshot(), 0)
             seat = self.seat()
-            with mock.patch.object(self.handover, "_all_snapshots", side_effect=OSError("unrelated global snapshot")), \
+            with mock.patch.object(self.handover, "_snapshot_seat_keys", side_effect=OSError("unrelated global snapshot")), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(pm.cmd_release(SimpleNamespace(harness="claude", session_id="sid-A")), 0)
             self.assertFalse(pm.steward_marker_path("claude", "sid-A").exists())
@@ -8565,8 +8568,7 @@ class StewardMirrorTest(TidyCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     def discovery(self, keys):
-        return mock.patch.object(self.handover, "_all_snapshots",
-                                 return_value=[{"seat": {"key": key}} for key in keys])
+        return mock.patch.object(self.handover, "_snapshot_seat_keys", return_value=set(keys))
 
     def test_historical_physical_release_collapses_only_exact_mirrors(self):
         sys.path.insert(0, str(ROOT / "tools"))

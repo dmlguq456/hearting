@@ -1415,7 +1415,10 @@ def _record_tidy_clear_succession_locked(seat: Seat, harness: str, sid: str, now
         if graph is not None:
             _end, state = handover._chain_end(graph, harness, old)
             target, target_state = handover._chain_end(graph, harness, sid)
-            if state != "self" or target_state == "unresolved" or target == old:
+            # An unreadable handover file leaves ``old`` unresolved only for want of the record made here.
+            unrecorded = (harness, old) in graph.unread and not any(
+                edge[:2] == (harness, old) for edge in graph.edges)
+            if not (state == "self" or unrecorded) or target_state == "unresolved" or target == old:
                 return False
         if any(row.get("event") == "succession" and row.get("harness") == harness
                and row.get("sid") == sid and row.get("from") == old

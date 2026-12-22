@@ -878,7 +878,7 @@ Session and prompt bridges retain `hookSpecificOutput.additionalContext` for opt
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. Native Codex queue delivery keeps its current thread identity, stable queue submission, and exact pending/history reconciliation; the shared parent change does not alter that transport.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). Native Codex queue delivery keeps its current thread identity, stable queue submission, and exact pending/history reconciliation; the shared parent change does not alter that transport.
 
 ## Resume and model fallback
 
