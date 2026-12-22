@@ -169,7 +169,14 @@ Operating steps (all reversible):
    `conversation-conflict` and stays as is; OpenCode payloads go through `opencode import`), and writes
    references only for panes whose payload is present, so Herdr launches exactly those IDs and opens them idle.
    Destination credentials are provisioned separately.
-7. **Rollback:** stop only the isolated endpoint (`NEW_ROOT/attach.sh server stop`), then remove `NEW_ROOT`.
+7. **Continue the routes:** sessions opened through `NEW_ROOT/attach.sh` use the restored registry
+   (`XDG_STATE_HOME=NEW_ROOT/xdg-state`), so a supervisor reopened with its exact ID still owns the work it started,
+   and its ordinary `start` continues each route: an owner that was running on the source is closed as `host-reboot`
+   and replaced once, and completed stages are reused. That needs step 6: `--source-fenced` is recorded in
+   `dispatch/recovered-from.json` as the word that the source host stopped, for the boots it had when the state was
+   saved and no later one. Without it those owners stay `process-boot-unverifiable`. Worktrees, artifact roots and
+   route files are not in a generation; they must be reachable at the same absolute paths (shared storage).
+8. **Rollback:** stop only the isolated endpoint (`NEW_ROOT/attach.sh server stop`), then remove `NEW_ROOT`.
    Installed native payload files can be removed by their path; originals and bundles are never modified.
 
 Scheduler example (user systemd; identical on every eligible host, all policy values come from the shared

@@ -31,6 +31,7 @@ from split_module_fixture import patch_split
 os.environ.setdefault("HEARTING_CAPACITY_PROBE_CLI", os.devnull)  # never ask a real Claude login
 
 ARM = CA.arm  # setUp replaces it; the answer-kept tests below arm for real
+REAL_QUIESCENCE = D.attempt_process_quiescence
 LIMITED = "resets 2099-01-01 00:00 (UTC)"
 FREE = "resets 2020-01-01 00:00 (UTC)"
 
@@ -502,6 +503,80 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertEqual(len(self.calls), 3, result)
         self.assertEqual(result["state"], "running", result)
         self.assertEqual(self.rows()[self.replacement_id(second)][1]["automatic_retry_of"], second)
+
+    # -- the host itself died: its registry was restored on another one -------------
+    SOURCE_BOOT = "10000094-0000-4000-8000-0000000000a3"
+    SOURCE_HOST = "f" * 32 + ":source"
+
+    def _owner_restored_elsewhere(self, *, fenced, owner_boot=SOURCE_BOOT, later_boot=None):
+        """An owner that was running on the source when its state was saved; `self.jobs` is the restored registry.
+
+        `later_boot` is what the shared governor state says once the source has come back."""
+        import importlib
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "install"))
+        recovery = importlib.import_module("herdr_recovery")
+        import resource_run_registry as runs
+        governor = self.root / "artifacts" / ".runtime" / "model-worker-governor" / "state.json"
+        governor.parent.mkdir(parents=True)
+        claim = lambda boot: governor.write_text(json.dumps({"claims": {"token": {"claimant_identity": {  # noqa: E731
+            "pid": 99999999, "starttime": "456", "pid_namespace": 4026531836,
+            "boot_id": boot, "boot_host": self.SOURCE_HOST}}}}))
+        claim(owner_boot)
+        self.jobs = self.root / "source" / "hearting" / "dispatch" / "jobs.log"
+        self.jobs.parent.mkdir(parents=True)
+        self.reseed(note="registered", failure_class="pass", pid="99999999", pid_start="456", pgid="99999999",
+                    pid_ns="pid:[4026531836]", pid_scope="host-visible", owner_route_id="rt-cap",
+                    owner_route_hash="sha256:cap", route_file=str(self.path))
+        self.set_status("att-owner", "open", launch_outcome="spawned", launch_claimed="1")
+        env = {k: v for k, v in os.environ.items() if k not in {"HARNESS_STATE_ROOT", "AGENT_DISPATCH_JOBS"}}
+        env["XDG_STATE_HOME"] = str(self.root / "source")
+        saved, restored = self.root / "saved", self.root / "restored"
+        saved.mkdir(), restored.mkdir()
+        with mock.patch.object(runs, "boot_identity", return_value={"boot_id": self.SOURCE_BOOT, "boot_host": self.SOURCE_HOST}):
+            state, _ = recovery._capture_state(saved, self.root, None, env)
+        self.assertEqual(state["status"], "captured")
+        recovery._stage_state(saved, restored, env, fenced=fenced)
+        if later_boot:
+            claim(later_boot)
+        self.jobs = restored / "xdg-state" / "hearting" / "dispatch" / "jobs.log"
+        patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(restored / "xdg-state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("HARNESS_STATE_ROOT", "AGENT_DISPATCH_JOBS"):
+            os.environ.pop(name, None)
+        real = {"att-owner": REAL_QUIESCENCE}            # the successor is only registered by the mocked launcher
+        patcher = patch_split(D, "attempt_process_quiescence", side_effect=lambda meta, **kw: real.get(
+            meta.get("attempt_id"), self.quiescence)(meta, **kw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from dispatch_completion_join import exact_attempt_row, reconcile_exact_dead_attempt
+        return reconcile_exact_dead_attempt(self.jobs, exact_attempt_row(self.jobs, "att-owner"))
+
+    def test_an_owner_that_died_with_its_host_is_replaced_from_the_registry_restored_on_another(self):
+        source_jobs = self.root / "source" / "hearting" / "dispatch" / "jobs.log"
+        settled = self._owner_restored_elsewhere(fenced=True)
+        self.assertEqual((settled["closed"], settled["reason"]), (True, "host-reboot"))
+        before = source_jobs.read_bytes()
+        result = self.start()
+        self.assertEqual(result["state"], "running", result)
+        self.assertEqual(self.rows()[self.replacement_id()][1]["automatic_retry_of"], "att-owner")
+        self.assertEqual(self.start()["state"], "running")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(source_jobs.read_bytes(), before)
+
+    def test_a_boot_the_source_journal_lost_is_known_from_the_claims_saved_with_it(self):
+        settled = self._owner_restored_elsewhere(fenced=True, owner_boot="10000077-0000-4000-8000-000000000086")
+        self.assertEqual((settled["closed"], settled["reason"]), (True, "host-reboot"))
+
+    def test_a_restored_owner_is_not_dead_without_the_persons_word_or_on_a_later_boot(self):
+        later = "10000088-0000-4000-8000-000000000097"            # the source came back and runs new work
+        for case in ({"fenced": False}, {"fenced": True, "later_boot": later}):
+            with self.subTest(case=case):
+                self.tearDown(), self.doCleanups(), self.setUp()
+                settled = self._owner_restored_elsewhere(**case)
+                self.assertEqual((settled["closed"], settled["reason"]), (False, "process-boot-unverifiable"))
+                self.assertEqual(self.start()["state"], "needs-attention")
+                self.assertEqual((self.calls, self.claims()), ([], []))
 
     def test_a_crashed_owner_is_replaced_by_the_bound_carrier_not_a_tick(self):
         # rt-6c92471ab05995bf: the owner's process exited 70 before any result.

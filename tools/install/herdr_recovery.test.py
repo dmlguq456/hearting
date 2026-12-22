@@ -804,7 +804,8 @@ class DispatchStateTests(Fixture):
 
     @staticmethod
     def files(root):
-        return {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+        return {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*")
+                if p.is_file() and not p.is_symlink() and p.name != "recovered-from.json"}
 
     def test_state_is_saved_checked_and_unpacked_below_the_new_root_only(self):
         before = tree_state(self.live)
@@ -822,6 +823,8 @@ class DispatchStateTests(Fixture):
         self.assertEqual(self.files(root), {
             "dispatch/jobs.log": "row-1\n", "dispatch/workflow/rt-1/state.json": '{"n": 1}',
             "dispatch/completion/rt-1/execute.json": '{"passed": true}', "human-waits/wait.json": '{"question": 1}'})
+        source, = json.loads((root / "dispatch" / "recovered-from.json").read_text())["sources"]
+        self.assertEqual((source["jobs"], source["fenced"]), (str(self.live / "dispatch" / "jobs.log"), False))
         self.assertEqual((root / "distribution.json").resolve(), self.state_dir(other) / "distribution.json")
         self.assertTrue((into / "xdg-state" / "neighbour").is_symlink())
         self.assertIn(f"XDG_STATE_HOME={into / 'xdg-state'}", (into / "attach.sh").read_text())
