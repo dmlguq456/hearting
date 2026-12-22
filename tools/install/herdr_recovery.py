@@ -723,45 +723,57 @@ def _opencode_command(binary: str, env, verb: str, *options) -> list[str]:
     return [binary, "session", verb, *([] if status.startswith("http") else ["--standalone"]), *options]
 
 
-def _capture_opencode(binary: str, native_id: str, dest: Path, env) -> dict:
-    fd = os.open(dest, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        with os.fdopen(fd, "w+b") as out:           # a file: OpenCode cuts its output short on a pipe
-            try:
-                done = subprocess.run([*_opencode_command(binary, env, "export"), native_id], stdout=out,
-                                      stderr=subprocess.DEVNULL, timeout=120, env=dict(env), stdin=subprocess.DEVNULL,
-                                      cwd=tempfile.gettempdir())
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise RecoveryError("payload-unreadable", "opencode export did not run") from exc
-            out.seek(0)
-            data = out.read()
-            os.fsync(out.fileno())
-        if done.returncode != 0 or not data:
-            raise RecoveryError("payload-not-found", "opencode export returned nothing")
+def _export_opencode(binary: str, native_id: str, env) -> bytes:
+    with tempfile.TemporaryFile() as out:           # a file: OpenCode cuts its output short on a pipe
         try:
-            doc = json.loads(data)
-        except ValueError as exc:
-            raise RecoveryError("payload-incomplete", "export is not JSON") from exc
-        info = doc.get("info") if isinstance(doc, dict) else None
-        if not isinstance(info, dict) or info.get("id") != native_id:
-            raise RecoveryError("payload-id-mismatch", "export names another ID")
-    except BaseException:
-        with contextlib.suppress(OSError):
-            # destructive-ok: reason=remove this call's own unusable export; boundary=the single `dest` file under the caller's `.stage-<hex>` directory, created exclusively by this call
-            dest.unlink()
-        raise
-    return {"size": len(data), "sha256": _sha(data)}
+            done = subprocess.run([*_opencode_command(binary, env, "export"), native_id], stdout=out,
+                                  stderr=subprocess.DEVNULL, timeout=120, env=dict(env), stdin=subprocess.DEVNULL,
+                                  cwd=tempfile.gettempdir())
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RecoveryError("payload-unreadable", "opencode export did not run") from exc
+        out.seek(0)
+        data = out.read()
+    if done.returncode != 0 or not data:
+        raise RecoveryError("payload-not-found", "opencode export returned nothing")
+    try:
+        doc = json.loads(data)
+    except ValueError as exc:
+        raise RecoveryError("payload-incomplete", "export is not JSON") from exc
+    info = doc.get("info") if isinstance(doc, dict) else None
+    if not isinstance(info, dict) or info.get("id") != native_id:
+        raise RecoveryError("payload-id-mismatch", "export names another ID")
+    return data
 
 
-def capture_payload(entry: dict, index: int, stage: Path, env) -> dict:
-    """Capture one conversation into ``stage``; raises RecoveryError(code) when it cannot."""
+def _link_held(held, size: int, sha256, dest: Path) -> bool:
+    """Hard-link the previous generation's copy when it is these very bytes; ``sha256()`` hashes the local ones.
+
+    The digest in the previous manifest was counted while that copy was written and stands for it: reading the
+    store back is what a slow store cannot afford on every save."""
+    if not held or held[1]["size"] != size or held[1]["sha256"] != sha256():
+        return False
+    try:
+        os.link(held[0], dest)
+    except OSError:                       # a store without hard links gets a new copy
+        return False
+    return True
+
+
+def capture_payload(entry: dict, index: int, stage: Path, env, held=None) -> dict:
+    """Capture one conversation into ``stage``; raises RecoveryError(code) when it cannot.
+
+    ``held`` is ``(path, payload)`` of the same conversation in the previous generation: an unchanged one is
+    linked, neither written again nor read from the store."""
     runtime, native = entry["runtime"], entry["native_id"]
     if runtime == "opencode":
         binary = shutil.which("opencode", path=env.get("PATH"))
         if not binary:
             raise RecoveryError("payload-unsupported", "opencode is not installed here")
         member = f"conversations/{index:03d}-opencode.json"
-        info = _capture_opencode(binary, native, stage / member, env)
+        data = _export_opencode(binary, native, env)
+        info = {"size": len(data), "sha256": _sha(data)}
+        if not _link_held(held, info["size"], lambda: info["sha256"], stage / member):
+            _write_private(stage / member, data)
         return {"member": member, "relpath": f"{native}.json", **info}
     root = native_roots(env)[runtime]
     candidates = _find_files(runtime, root, native)
@@ -769,9 +781,14 @@ def capture_payload(entry: dict, index: int, stage: Path, env) -> dict:
         raise RecoveryError("payload-not-found", f"no {runtime} file for the ID under the effective root")
     if len(candidates) > 1:
         raise RecoveryError("payload-ambiguous", f"{len(candidates)} files carry the ID")
-    member = f"conversations/{index:03d}-{runtime}.jsonl"
-    info = _copy_validated(candidates[0], stage / member, runtime, native)
-    return {"member": member, "relpath": candidates[0].relative_to(root).as_posix(), **info}
+    member, source = f"conversations/{index:03d}-{runtime}.jsonl", candidates[0]
+    fd, st = _open_regular(source)
+    os.close(fd)
+    if _link_held(held, st.st_size, lambda: _file_sha(source), stage / member):
+        info = {key: held[1][key] for key in ("size", "sha256")}
+    else:
+        info = _copy_validated(source, stage / member, runtime, native)
+    return {"member": member, "relpath": source.relative_to(root).as_posix(), **info}
 
 
 # ---------------------------------------------------------------- dispatch state
@@ -783,7 +800,9 @@ STATE_JOBS = "dispatch/jobs.log"
 # new conversation), and worker logs (a missing log reads as "no result", which is what a stopped host leaves).
 STATE_SKIP = frozenset(f"dispatch/{name}" for name in (
     "homes", "logs", "opencode-runtime", "project-runtimes", "reusable-runtimes", "recovered-from.json"))
-LOGIN_RE = re.compile(r"^(auth|\.?credentials?|\.netrc)(\.[A-Za-z0-9]+)?$|\.(pem|key)$", re.I)
+# Login files by name, with any backup or temporary ending (`auth.json.bak`, `.credentials.json.tmp-1`, `.env.local`).
+LOGIN_RE = re.compile(r"^\.?(auth|credentials?|tokens?|secrets?)([.~_-].*)?$|^\.(env|netrc)([.~_-].*)?$|"
+                      r"\.(pem|key)([.~_-].*)?$", re.I)
 STATE_MEMBER_RE = r"state/(jobs\.log\.gz|index\.json\.gz|pack-\d{6}\.tar\.gz)"
 
 
@@ -837,8 +856,9 @@ def _state_index(folder: Path) -> dict:
         return json.load(handle)
 
 
-def _held_packs(previous, ns: Path) -> tuple[dict, dict]:
-    """``(index, packs)`` of the previous generation that this one can build on; empty when it holds none.
+def _held_packs(previous, ns: Path, stage: Path) -> tuple[dict, dict]:
+    """``(index, packs)`` of the previous generation that this one builds on, hard-linked into ``stage``; empty when
+    it holds none. Only the index is read from the store.
 
     A pack is dropped, and what is still current in it packed again, once less than half of it is current."""
     if not previous or previous[1]["schema"] != BUNDLE_SCHEMA or previous[1]["workflow_state"]["status"] != "captured":
@@ -854,9 +874,13 @@ def _held_packs(previous, ns: Path) -> tuple[dict, dict]:
         if len(packs) > STATE_PACK_LIMIT:
             largest = max(packs, key=lambda name: index["packs"][name])
             packs = {largest: packs[largest]}
-        packs = {name: item for name, item in packs.items() if _file_sha(folder / item["path"]) == item["sha256"]}
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError, RecoveryError):
         return {}, {}                     # unreadable there: this generation packs everything itself
+    for name, item in list(packs.items()):
+        try:
+            os.link(folder / item["path"], stage / item["path"])
+        except OSError:                   # a store without hard links: its files are packed again from this host
+            del packs[name]
     return index, packs
 
 
@@ -873,16 +897,19 @@ def _capture_state(stage: Path, ns: Path, previous, env) -> tuple[dict, list[dic
         return {"status": "not-captured", "reason": "no-registry"}, []
     folder = stage / "state"
     os.mkdir(folder, 0o700)
-    with os.fdopen(jobs_fd, "rb") as source, _private_gzip(folder / "jobs.log.gz") as out:
-        left = jobs_st.st_size
+    members, artifact_roots, rows, carry, left = [], set(), 0, b"", jobs_st.st_size
+    with os.fdopen(jobs_fd, "rb") as source, _private_gzip(folder / "jobs.log.gz", members) as out:
         while left and (chunk := source.read(min(1 << 20, left))):
             left -= len(chunk)
-            out.write(chunk)
-    index, packs = _held_packs(previous, ns)
+            whole, newline, carry = (carry + chunk).rpartition(b"\n")      # a row still being appended is left out
+            out.write(whole + newline)
+            rows += len(whole + newline)
+            artifact_roots.update(re.findall(rb"[\t,]artifact_root=([^,\t\n]+)", whole))
+    index, packs = _held_packs(previous, ns, stage)
     held = index.get("files", {})
     number = max((int(name[5:11]) for name in index.get("packs", {})), default=0) + 1
     fresh, files, raw = f"pack-{number:06d}.tar.gz", {}, 0
-    with _private_gzip(folder / fresh) as stream, tarfile.open(fileobj=stream, mode="w|", format=tarfile.GNU_FORMAT) as tar:
+    with _private_gzip(folder / fresh, members) as stream, tarfile.open(fileobj=stream, mode="w|", format=tarfile.GNU_FORMAT) as tar:
         for rel, st in _state_files(root):
             known = held.get(rel)
             if known and known[3] in packs and known[:2] == [st.st_size, st.st_mtime_ns]:
@@ -901,41 +928,29 @@ def _capture_state(stage: Path, ns: Path, previous, env) -> tuple[dict, list[dic
             tar.addfile(info, io.BytesIO(data))
             files[rel] = [len(data), st.st_mtime_ns, stat.S_IMODE(st.st_mode), fresh]
             raw += len(data)
-    for name, item in packs.items():
-        old, new = ns / previous[0] / item["path"], stage / item["path"]
-        try:
-            os.link(old, new)
-        except OSError:                   # a store without hard links holds its own copy
-            shutil.copyfile(old, new)
-            os.chmod(new, 0o600)
     sizes = {**{name: index["packs"][name] for name in packs}, fresh: raw}
-    boot, boots = _source_boots(folder / "jobs.log.gz")
-    with _private_gzip(folder / "index.json.gz") as out:
+    boot, boots = _source_boots(artifact_roots)
+    with _private_gzip(folder / "index.json.gz", members) as out:
         out.write(canonical({"jobs": str(root / STATE_JOBS), "boot_host": boot.get("boot_host"), "boots": sorted(boots),
                              "earlier": _utility("dispatch_contract_roots").recovered_sources(root / "dispatch"),
                              "packs": sizes, "files": files}))
-    members = [{"path": f"state/{name}", "size": os.lstat(folder / name).st_size, "sha256": _file_sha(folder / name),
-                "role": "dispatch-state"} for name in ("jobs.log.gz", "index.json.gz", fresh)]
     members += [{**item, "role": "dispatch-state"} for item in packs.values()]
     _fsync_dir(folder)
-    return {"status": "captured", "files": len(files) + 1, "bytes": sum(f[0] for f in files.values()) + jobs_st.st_size,
-            "written_bytes": raw + jobs_st.st_size, "jobs": str(root / STATE_JOBS)}, members
+    return {"status": "captured", "files": len(files) + 1, "bytes": sum(f[0] for f in files.values()) + rows,
+            "written_bytes": raw + rows, "jobs": str(root / STATE_JOBS)}, members
 
 
-def _source_boots(registry: Path) -> tuple[dict, set]:
+def _source_boots(artifact_roots: set[bytes]) -> tuple[dict, set]:
     """``(this host's boot identity, its boots so far)``: the journal's, plus those the saved attempts were claimed
-    under. A host that stops hard can lose a whole boot from its journal."""
+    under in their artifact roots. A host that stops hard can lose a whole boot from its journal."""
     runs = _utility("resource_run_registry")
     boot = runs.boot_identity()
     if not boot:
         return {}, set()
-    boots, roots = {boot["boot_id"], *runs.local_boot_history(boot["boot_id"])}, set()
-    with gzip.open(registry, "rt", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            roots.update(re.findall(r"[\t,]artifact_root=([^,\t\n]+)", line))
-    for root in roots:
+    boots = {boot["boot_id"], *runs.local_boot_history(boot["boot_id"])}
+    for root in artifact_roots:
         with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-            state = json.loads((Path(root) / ".runtime" / "model-worker-governor" / "state.json").read_text())
+            state = json.loads((Path(os.fsdecode(root)) / ".runtime" / "model-worker-governor" / "state.json").read_text())
             for claim in state["claims"].values() if isinstance(state.get("claims"), dict) else ():
                 identity = claim.get("claimant_identity") or {}
                 if identity.get("boot_host") == boot["boot_host"] and isinstance(identity.get("boot_id"), str):
@@ -943,14 +958,33 @@ def _source_boots(registry: Path) -> tuple[dict, set]:
     return boot, boots
 
 
+class _Counted:
+    """Count the size and digest of what is written to ``raw``, so a new file need not be read back."""
+
+    def __init__(self, raw):
+        self.raw, self.size, self.digest = raw, 0, hashlib.sha256()
+
+    def write(self, data) -> int:
+        self.size += len(data)
+        self.digest.update(data)
+        return self.raw.write(data)
+
+    def flush(self) -> None:
+        self.raw.flush()
+
+
 @contextlib.contextmanager
-def _private_gzip(path: Path):
+def _private_gzip(path: Path, members: list[dict]):
+    """A new compressed dispatch state member; its manifest entry is added to ``members`` once it is written."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "wb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as out:
+        counted = _Counted(raw)
+        with gzip.GzipFile(filename="", mode="wb", fileobj=counted, compresslevel=1, mtime=0) as out:
             yield out
         raw.flush()
         os.fsync(raw.fileno())
+    members.append({"path": f"state/{path.name}", "size": counted.size, "sha256": counted.digest.hexdigest(),
+                    "role": "dispatch-state"})
 
 
 def _unpack_state(bundle: Path, target: Path) -> dict:
@@ -1143,7 +1177,10 @@ def _workflow(doc: dict) -> dict:
 
 
 def verify_bundle(path: Path, *, full=True) -> tuple[dict, str]:
-    """Verify one generation directory. Returns ``(manifest, manifest sha256)`` or raises."""
+    """Verify one generation directory. Returns ``(manifest, manifest sha256)`` or raises.
+
+    ``full`` reads every file back and compares its digest: for a person's `check --bundle` and for a restore.
+    Scheduled work passes ``full=False`` (manifest, inventory and sizes), because reading the store can be slow."""
     try:
         st = os.lstat(path)
     except OSError as exc:
@@ -1183,17 +1220,6 @@ def list_generations(ns: Path) -> list[tuple[str, dict]]:
                     continue
     out.sort(key=lambda item: (item[1]["captured_at"], item[0]), reverse=True)
     return out
-
-
-def latest_verified(ns: Path) -> tuple[str, dict, str] | None:
-    """Newest generation whose members all match their digests."""
-    for name, _ in list_generations(ns):
-        try:
-            doc, digest = verify_bundle(ns / name, full=True)
-            return name, doc, digest
-        except RecoveryError:
-            continue
-    return None
 
 
 def _prune(ns: Path, keep_recent, keep_daily) -> list[str]:
@@ -1412,10 +1438,11 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
         stage = ns / f".stage-{secrets.token_hex(6)}"
         os.mkdir(stage, 0o700)
         try:
-            doc, manifest_bytes = _build_generation(stage, ns, src_json, source, identity, endpoint, env, when,
-                                                    layout_only, previous)
+            doc, _ = _build_generation(stage, ns, src_json, source, identity, endpoint, env, when,
+                                       layout_only, previous)
             gen = doc["generation"]
-            verify_bundle(stage, full=True)          # a generation is published only once every digest matches
+            # Digests were counted while writing; what is left to check is that every file has its whole size.
+            verified, manifest_digest = verify_bundle(stage, full=False)
             # destructive-ok: reason=publish the verified staging directory as a new generation; boundary=this call's own `ns/.stage-<hex>` directory renamed to a fresh generation name inside the namespace lock
             os.rename(stage, ns / gen)
         except BaseException:
@@ -1423,7 +1450,6 @@ def snapshot(*, session=None, source_root=None, session_json=None, backup_root=N
             shutil.rmtree(stage, ignore_errors=True)
             raise
         _fsync_dir(ns)
-        verified, manifest_digest = verify_bundle(ns / gen, full=False)
         pruned = _prune(ns, policy["keep_recent"], policy["keep_daily"])
         cs = {**cs, "full_generation": gen, "full_digest": portable_digest(verified["state"], verified["mapping"]),
               "full_fingerprint": fingerprint, "full_at": verified["captured_at"], "checked_at": _iso(when)}
@@ -1512,6 +1538,8 @@ def _light_record(ns, cs, latest, state, mapping_now, digest, saved_at, source, 
 
 def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when, layout_only, previous):
     raw = None
+    held = {(e["runtime"], e["native_id"]): (ns / previous[0] / e["payload"]["member"], e["payload"])
+            for e in previous[1]["mapping"] if e.get("payload")} if previous else {}
     for _ in range(3):
         raw, st = read_stable(src_json, STATE_MAX_BYTES)
         try:
@@ -1533,12 +1561,11 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
                 omissions.append({"pane": entry["pane"], "reason": entry["reason"]})
                 continue
             try:
-                payload = capture_payload(entry, index, stage, env)
+                payload = capture_payload(entry, index, stage, env, held.get((entry["runtime"], entry["native_id"])))
             except RecoveryError as exc:
                 entry["reason"] = exc.code if exc.code.startswith("payload-") else "payload-unreadable"
                 omissions.append({"pane": entry["pane"], "reason": entry["reason"]})
                 continue
-            _reuse_identical(previous, ns, stage, payload)
             entry.update(status="resume-eligible", payload=payload)
             entry.pop("reason", None)
             members.append({"path": payload["member"], "size": payload["size"], "sha256": payload["sha256"],
@@ -1575,27 +1602,6 @@ def _build_generation(stage, ns, src_json, source, identity, endpoint, env, when
     _write_private(stage / "manifest.json", data)
     _fsync_dir(stage)
     return doc, data
-
-
-def _reuse_identical(previous, ns, stage, payload) -> None:
-    """Hard-link an unchanged payload from the previous generation (copy stays when linking fails)."""
-    if not previous:
-        return
-    for item in previous[1]["members"]:
-        if item["sha256"] == payload["sha256"] and item["size"] == payload["size"] and item["role"].startswith("conversation"):
-            old, new = ns / previous[0] / item["path"], stage / payload["member"]
-            tmp = new.with_name(new.name + ".link")
-            try:
-                if _file_sha(old) != payload["sha256"]:
-                    return
-                os.link(old, tmp)
-                # destructive-ok: reason=swap the hard-linked payload into place of this call's own copy; boundary=`new` under this call's own `.stage-<hex>` directory, replaced by the `.link` temp created just above
-                os.replace(tmp, new)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    # destructive-ok: reason=remove this call's own failed hard-link temp file; boundary=the single `<member>.link` file under this call's own `.stage-<hex>` directory
-                    tmp.unlink()
-            return
 
 
 def summarize(doc: dict) -> dict:
@@ -1790,7 +1796,7 @@ def check_bundle(path, env, *, require_complete=False) -> dict:
             "summary": summarize(doc), "findings": _compat(doc["state"], doc["mapping"], env, _workflow(doc)),
             "workflow_state": _workflow(doc),
             "producer": doc["producer"], "captured_at": doc["captured_at"], "omissions": doc["omissions"],
-            "ages": {"transcript_saved_age_minutes": _age_minutes(_parse_iso(doc["captured_at"]), _now())}}
+            "checked": "every file read back", "ages": {"transcript_saved_age_minutes": _age_minutes(_parse_iso(doc["captured_at"]), _now())}}
 
 
 def _classify(doc) -> str:
@@ -1826,7 +1832,8 @@ def _compat(state: dict, mapping: list[dict], env, workflow: dict) -> list[dict]
 
 def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, require_complete=False,
                  env=None, now=None, mem_cli=None) -> dict:
-    """Newest verified generation of this host, plus the three distinct ages.
+    """Newest generation of this host with every file at its recorded size, plus the three distinct ages. A schedule
+    runs this, so no file is read back; ``check_bundle`` does that.
 
     Freshness is judged by the last tick that confirmed the saved state still covers the source, not by the age of
     the newest generation: an idle host takes no new generation and must not read as stale. A host with no tick
@@ -1839,11 +1846,12 @@ def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_
     if not ns.is_dir():
         return {"status": "no-verified-generation", "exit": 1, "backup_path": str(ns),
                 "detail": "no snapshot has been taken for this host and endpoint"}
-    latest = latest_verified(ns)
-    if latest is None:
+    generations = list_generations(ns)
+    if not generations:
         return {"status": "no-verified-generation", "exit": 1, "backup_path": str(ns),
                 "detail": "no generation verifies"}
-    name, doc, digest = latest
+    name, doc = generations[0]
+    digest = verify_bundle(ns / name, full=False)[1]
     when = _now(now)
     cs = _cadence_load(ns)
     age = (when - _parse_iso(doc["captured_at"])).total_seconds() / 60
@@ -1859,7 +1867,8 @@ def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_
             "captured_at": doc["captured_at"], "age_minutes": round(age, 1), "max_age_minutes": max_age_minutes,
             "stale_basis": basis, "ages": ages, "remote": _own_remote(identity, endpoint, env, mem_cli, when),
             "complete": doc["complete"], "manifest_sha256": digest, "summary": summarize(doc),
-            "omissions": doc["omissions"], "workflow_state": _workflow(doc)}
+            "omissions": doc["omissions"], "workflow_state": _workflow(doc),
+            "checked": "manifest and file sizes (`check --bundle PATH` reads every file back)"}
 
 
 def _own_remote(identity, endpoint, env, mem_cli, when) -> dict:
@@ -1990,7 +1999,8 @@ def restore(*, into, bundle=None, record=None, apply=False, enable_native_resume
         raise RecoveryError("usage", "pass exactly one of --bundle or --record", exit_code=64)
     if enable_native_resume != source_fenced:
         raise RecoveryError("usage", "--enable-native-resume and --source-fenced go together: the first turns on "
-                            "Herdr's native resume, the second asserts the source session is stopped or fenced",
+                            "Herdr's native resume, the second says the source host is stopped, so all that ran there "
+                            "counts as ended",
                             exit_code=64)
     if enable_native_resume and not apply:
         raise RecoveryError("usage", "--enable-native-resume only applies with --apply", exit_code=64)
@@ -2200,8 +2210,9 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("check", help="Verify a generation (or the newest one) and the compatibility of this host")
     group = p.add_mutually_exclusive_group(required=True)
-    group.add_argument("--bundle", help="Generation directory in the restricted store")
-    group.add_argument("--latest", action="store_true", help="Newest verified generation of this host and endpoint")
+    group.add_argument("--bundle", help="Generation directory in the restricted store; every file is read back")
+    group.add_argument("--latest", action="store_true",
+                       help="Newest generation of this host and endpoint; manifest and file sizes only, for a schedule")
     p.add_argument("--session", help="Herdr session name for --latest")
     p.add_argument("--backup-root")
     p.add_argument("--max-age-minutes", type=int, default=DEFAULT_MAX_AGE_MINUTES)
@@ -2225,7 +2236,8 @@ def add_parsers(session_sub, parser_class) -> None:
     p.add_argument("--enable-native-resume", action="store_true",
                    help="Turn on Herdr native resume in the isolated config and install payloads (needs --source-fenced)")
     p.add_argument("--source-fenced", action="store_true",
-                   help="Assert the source Herdr session is stopped or fenced off")
+                   help="Say that the source host is stopped, not only its Herdr: everything that was running there on "
+                        "its boots up to this generation counts as ended, and `start` replaces those owners")
     p.add_argument("--json", action="store_true")
 
 
@@ -2323,6 +2335,8 @@ def render_lines(cmd: str, r: dict) -> list[str]:
         lines.append(f"  record: {r['record']['status']} {r['record'].get('detail', '')}".rstrip())
         if r["record"].get("remote"):
             lines.append(f"  {_remote_line(r['record']['remote'])}")
+    if r.get("checked"):
+        lines.append(f"  checked: {r['checked']}")
     if r.get("pruned"):
         lines.append(f"  pruned {len(r['pruned'])} older generation(s)")
     return lines

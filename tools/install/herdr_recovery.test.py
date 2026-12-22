@@ -10,11 +10,13 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
 import copy
 import datetime as dt
 import fcntl
 import hashlib
 import json
+import re
 import shutil
 import signal
 import sqlite3
@@ -96,6 +98,37 @@ def pane_node(n):
 
 def split(direction, ratio, first, second):
     return {"Split": {"direction": direction, "ratio": ratio, "first": first, "second": second}}
+
+
+_OPENED = None
+
+
+def _note_open(event, args):
+    if event == "open" and _OPENED is not None and isinstance(args[0], (str, bytes, os.PathLike)):
+        _OPENED.append((os.fsdecode(args[0]), args[1], args[2] or 0))
+
+
+sys.addaudithook(_note_open)
+
+
+@contextlib.contextmanager
+def store_reads(store: Path):
+    """``{path below the store: its size}`` of every store file opened for reading inside the block: an upper bound of
+    the bytes read from there. Opening is seen below every reader (`open`, `os.open`, `gzip`, `shutil`)."""
+    global _OPENED
+    _OPENED, seen = [], {}
+    try:
+        yield seen
+    finally:
+        opened, _OPENED = _OPENED, None
+        for name, mode, flags in opened:
+            path = Path(os.path.abspath(name))
+            writes_only = flags & os.O_ACCMODE == os.O_WRONLY and "+" not in (mode or "")
+            if path.is_relative_to(store) and not writes_only and not flags & os.O_DIRECTORY and path.name != ".lock":
+                parts = path.relative_to(store).parts       # <identity>/<endpoint>/<generation or stage>/<member>
+                member = "/".join(parts[3:]) or parts[-1]
+                final = next(iter(store.glob(f"*/*/gen-*/{member}")), path) if not path.exists() else path
+                seen[member] = seen.get(member, 0) + (final.stat().st_size if final.exists() else 0)
 
 
 class Fixture(unittest.TestCase):
@@ -689,11 +722,11 @@ class SnapshotRestoreTests(Fixture):
         calls = []
         original = rec.capture_payload
 
-        def flaky(entry, index, stage, env_):
+        def flaky(entry, index, *rest):
             calls.append(index)
             if len(calls) == 2:
                 raise OSError("disk went away")
-            return original(entry, index, stage, env_)
+            return original(entry, index, *rest)
 
         with mock.patch.object(rec, "capture_payload", flaky):
             with self.assertRaises(OSError):
@@ -788,8 +821,8 @@ class SnapshotRestoreTests(Fixture):
         self.assertEqual(identity, rec.snapshot_identity(env))
 
 
-class DispatchStateTests(Fixture):
-    """The attempt registry and route records travel with a generation and unpack below the new root only."""
+class DispatchStateFixture(Fixture):
+    """A host with conversations and a small dispatch state."""
 
     def setUp(self):
         super().setUp()
@@ -815,6 +848,10 @@ class DispatchStateTests(Fixture):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         return path
+
+
+class DispatchStateTests(DispatchStateFixture):
+    """The attempt registry and route records travel with a generation and unpack below the new root only."""
 
     def unpacked(self, bundle, name):
         """Restore on another host that has its own live state; returns the new root and that host."""
@@ -878,11 +915,34 @@ class DispatchStateTests(Fixture):
         self.assertEqual(self.files(root), {
             "dispatch/jobs.log": "row-1\nrow-2\n", "dispatch/workflow/rt-1/state.json": '{"n": 22}',
             "dispatch/workflow/rt-2/state.json": '{"n": 3}', "dispatch/completion/rt-1/execute.json": '{"passed": true}'})
-        # A pack damaged in the store is not built on again: the next generation packs those files itself.
+        # A pack damaged in the store is found by the check that reads every file back. Without the generations that
+        # share it, the next one packs those files from this host again.
         (second / kept).write_bytes(bytes((second / kept).stat().st_size))
+        for generation in (first, second):
+            self.assertEqual(self.cli(self.host, "check", "--bundle", str(generation), expect=1)["status"], "bundle-corrupt")
+            shutil.rmtree(generation)
         third = Path(self.snapshot()["backup_path"])
-        self.assertFalse((third / kept).exists())
         self.assertEqual(self.files(self.unpacked(third, "c")[0] / "xdg-state" / "hearting"), self.files(root))
+
+    def test_a_store_without_hard_links_is_written_again_and_never_read(self):
+        env = dict(self.host["env"])
+        rec.snapshot(backup_root=str(self.backup), env=env)
+        with mock.patch.object(rec.os, "link", side_effect=OSError("not supported")), store_reads(self.backup) as read:
+            again = rec.snapshot(backup_root=str(self.backup), env=env)
+        self.assertEqual(set(read), {"manifest.json", "cadence.json", "state/index.json.gz"})
+        rec.verify_bundle(Path(again["backup_path"]), full=True)
+
+    def test_a_row_still_being_appended_and_backup_login_names_are_left_out(self):
+        self.put("dispatch/jobs.log", "row-1\nrow-2\nrow-3 half")
+        for name in ("auth.json.bak", ".credentials.json.tmp-1a2b", ".env", ".env.local", "token.json", "tokens.json~", "host.pem.old"):
+            self.put(f"dispatch/execution-access/{name}", AUTH_SENTINEL)
+        for name in ("author.json", "tokenizer.json", "environment.json"):            # names that only begin alike
+            self.put(f"dispatch/execution-access/{name}", "{}")
+        snap = self.snapshot()
+        root = self.unpacked(snap["backup_path"], "b")[0] / "xdg-state" / "hearting"
+        self.assertEqual((root / "dispatch" / "jobs.log").read_text(), "row-1\nrow-2\n")
+        self.assertEqual(sorted(p.name for p in (root / "dispatch" / "execution-access").iterdir()),
+                         ["author.json", "environment.json", "tokenizer.json"])
 
     def test_packs_are_merged_before_they_pile_up(self):
         with mock.patch.object(rec, "STATE_PACK_LIMIT", 3):
@@ -925,6 +985,73 @@ class DispatchStateTests(Fixture):
         self.cli(self.host, "restore", "--bundle", str(bundle), "--into", str(into), "--apply", expect=0)
         self.assertFalse((into / "xdg-state").exists())
         self.assertNotIn("XDG_STATE_HOME", (into / "attach.sh").read_text())
+
+
+class StoreReadTests(DispatchStateFixture):
+    """The store can be slow to read: only a person's `check --bundle` and a restore read what a generation holds."""
+
+    SMALL = {"manifest.json", "cadence.json"}
+    HELD = re.compile(r"conversations/|state/pack-|state/jobs")
+
+    def setUp(self):
+        super().setUp()
+        self.env = dict(self.host["env"])
+        self.claude = Path(self.env["CLAUDE_CONFIG_DIR"]) / "projects" / "-work-proj" / f"{CLAUDE_ID}.jsonl"
+        with open(self.claude, "ab") as handle:
+            handle.write((json.dumps({"sessionId": CLAUDE_ID, "pad": "x" * 4096}).encode() + b"\n") * 512)
+        self.put("dispatch/workflow/rt-1/big.json", os.urandom(1 << 19).hex())
+
+    def save(self):
+        with store_reads(self.backup) as read:
+            snap = rec.snapshot(backup_root=str(self.backup), env=self.env)
+        return Path(snap["backup_path"]), read
+
+    def held_bytes(self, bundle):
+        return sum(m["size"] for m in self.manifest(bundle)["members"])
+
+    def test_a_save_reads_no_conversation_and_no_pack_back(self):
+        first, read = self.save()
+        self.assertEqual(set(read), self.SMALL)                              # its own manifest, to check the inventory and sizes
+        self.assertLess(sum(read.values()), self.held_bytes(first) / 100)
+        rec.verify_bundle(first, full=True)                                  # what was counted while writing is right
+        second, read = self.save()
+        self.assertEqual({name for name in read if self.HELD.match(name)}, set())
+        self.assertEqual(set(read), self.SMALL | {"state/index.json.gz"})
+        # Nothing changed: every conversation and the earlier pack are the very same files.
+        self.assertEqual(len(list(first.glob("conversations/*"))), 3)
+        for old in (*first.glob("conversations/*"), first / "state" / "pack-000001.tar.gz"):
+            self.assertEqual(old.stat().st_ino, (second / old.relative_to(first)).stat().st_ino)
+        with open(self.claude, "ab") as handle:                              # one conversation grows a little
+            handle.write(json.dumps({"sessionId": CLAUDE_ID}).encode() + b"\n")
+        third, read = self.save()
+        self.assertEqual({name for name in read if self.HELD.match(name)}, set())
+        same = {p.name for p in second.glob("conversations/*") if p.stat().st_ino == (third / "conversations" / p.name).stat().st_ino}
+        self.assertEqual(same, {"001-codex.jsonl", "002-opencode.json"})
+        self.assertEqual((third / "conversations" / "000-claude.jsonl").read_bytes(), self.claude.read_bytes())
+        rec.verify_bundle(third, full=True)
+
+    def test_the_scheduled_check_reads_the_manifest_and_a_persons_check_reads_everything(self):
+        bundle, _ = self.save()
+        with store_reads(self.backup) as read:
+            latest = rec.check_latest(backup_root=str(self.backup), env=self.env)
+        self.assertEqual((latest["exit"], set(read)), (0, self.SMALL))
+        self.assertLess(sum(read.values()), self.held_bytes(bundle) / 100)
+        with store_reads(self.backup) as read:
+            rec.check_bundle(bundle, self.env)
+        self.assertGreaterEqual(sum(read.values()), self.held_bytes(bundle))
+        with store_reads(self.backup) as read:
+            rec.restore(into=str(self.make_host("b")["base"] / "r"), bundle=str(bundle), env=self.env)
+        self.assertGreaterEqual(sum(read.values()), self.held_bytes(bundle))
+        # A file cut short is seen by its size, one changed in place by the check that reads it.
+        held = bundle / "conversations" / "000-claude.jsonl"
+        whole = held.read_bytes()
+        held.write_bytes(whole[:-1] + b"#")
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["exit"], 0)
+        with self.assertRaises(rec.RecoveryError) as ctx:
+            rec.check_bundle(bundle, self.env)
+        self.assertEqual(ctx.exception.code, "bundle-corrupt")
+        held.write_bytes(whole[:-1])
+        self.assertEqual(rec.check_latest(backup_root=str(self.backup), env=self.env)["status"], "no-verified-generation")
 
 
 class RecordTests(Fixture):

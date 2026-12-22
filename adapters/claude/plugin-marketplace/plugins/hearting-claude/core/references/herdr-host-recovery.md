@@ -41,11 +41,17 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
   `backup-root-unresolved`, a missing mount `backup-root-unavailable` (both exit 3), a repository or report tree, or
   a root not owned by you or writable by others, `backup-root-insecure`. Each generation lives in
   `<root>/<identity>/<endpoint>/gen-…`, where the identity is short hostname plus a machine-id digest derived at
-  run time, directories are 0700 and files 0600. A generation is renamed into place only after every digest
-  matches; a failed or partial run leaves the previous generation as the newest verified one.
-* **Retention.** `--keep-recent N` keeps the newest N verified generations and `--keep-daily D` also the newest of
-  each of the last D UTC days. Pruning runs only after a newer verified generation was published, inside the same
-  namespace lock and namespace, and never removes the newest verified one; unverifiable generations are neither
+  run time, directories are 0700 and files 0600. A generation is renamed into place only once every file it
+  lists is there at its whole size; a failed or partial run leaves the previous generation as the newest one.
+* **The store may be slow to read.** Saving and `check --latest` never read back what a generation holds: digests are
+  counted while a file is written, an unchanged conversation is recognized by the size and digest of the file on this
+  host and hard-linked, and the scheduled check compares the manifest with the file sizes. Every file is read back
+  and compared with its digest by `check --bundle PATH`, for a person to run, and by `restore`. If that reports
+  `bundle-corrupt`, remove the generations it refuses; later ones share an unchanged file with them until then, and
+  the next save writes it from this host again.
+* **Retention.** `--keep-recent N` keeps the newest N whole generations and `--keep-daily D` also the newest of
+  each of the last D UTC days. Pruning runs only after a newer generation was published, inside the same
+  namespace lock and namespace, and never removes the newest one; generations with missing or short files are neither
   counted nor deleted.
 * **Native IDs.** Every pane's `agent_session` is kept exactly (runtime, `id`, source, value). A reference that
   Herdr itself would drop (duplicate ID, non-ID kind, bad value) is recorded as `mapping-invalid` with its reason.
@@ -63,7 +69,7 @@ hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no
 * **Dispatch state.** A generation holds `dispatch/` (the attempt registry `jobs.log`, launch inputs, completion
   markers, claims, deliveries) and `human-waits/` of the Hearting state root. Left out: worker homes and runtimes
   (they hold logins, and an owner that ended with its host is replaced by a new conversation), worker logs, lock
-  files and login files. Only files new or changed since the previous generation are read and written, into one new
+  files, login files (by name, with their backup and temporary copies) and a registry row still being appended. Only files new or changed since the previous generation are read and written, into one new
   pack; the earlier packs are hard-linked, and a pack that is mostly outdated is written again. `check` and `restore`
   say how much is held (`dispatch state: …`) or report `workflow-state-not-transferred` with the reason
   (`no-registry`, `skipped`, `state-unreadable`, `older-generation`, `bundle-unavailable`). A state that cannot be
@@ -121,8 +127,8 @@ Retention (`--keep-recent`, `--keep-daily`) applies to full generations only.
 
 A bad value is refused as `policy-invalid` (exit 64), never guessed. Every tick result echoes the effective knobs.
 
-**A failed or partial capture never replaces the last good state.** A generation is published only after every digest
-matches; a record is written only after its generation verified; a failed publication leaves the last record and the
+**A failed or partial capture never replaces the last good state.** A generation is published only once every
+file is there at its whole size; a record is written only after its generation verified; a failed publication leaves the last record and the
 last generation untouched and the next tick retries. A full generation whose record failed is published by the next
 tick as a record pointing at it.
 
@@ -164,8 +170,9 @@ Operating steps (all reversible):
 5. **Open the recovered layout:** `NEW_ROOT/attach.sh` starts an isolated Herdr (it clears `HERDR_*` first); live
    sessions and their state files are untouched, and two daemons never share one writable state file. Panes come
    back as shells in their saved cwd; reopen a conversation with the printed exact-ID command.
-6. **Native resume (opt in):** only when the source session is stopped or fenced, add `--enable-native-resume
-   --source-fenced` (both together). That turns on Herdr's native resume in the isolated config, installs the
+6. **Native resume (opt in):** only when the source **host** is stopped, not only its Herdr, add
+   `--enable-native-resume --source-fenced` (both together). Everything that was running there on the boots up to this
+   generation then counts as ended; workers still alive on the source would be started a second time here. That turns on Herdr's native resume in the isolated config, installs the
    verified payloads into the normal native homes by exclusive create (an existing different file is a
    `conversation-conflict` and stays as is; OpenCode payloads go through OpenCode's own import), and writes
    references only for panes whose payload is present, so Herdr launches exactly those IDs and opens them idle.
