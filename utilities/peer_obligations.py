@@ -3457,6 +3457,10 @@ class ObligationStore:
                             "native_request_context_conflict"):
                     if key in current_observation:
                         observation[key] = current_observation[key]
+                if "retire_held_told" in current_observation:
+                    # A later wait replaces the observation, not what was already reported.
+                    observation.setdefault("retire_held_told",
+                                           current_observation["retire_held_told"])
                 current_prepared = current_observation.get("continuation_prepared")
                 if isinstance(current_prepared, dict):
                     observation["continuation_prepared"] = current_prepared

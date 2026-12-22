@@ -15,7 +15,7 @@
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 AGENT_HOME="${AGENT_HOME:-$("$SCRIPT_DIR/agent-home.sh")}"
-python3 - "$SCRIPT_DIR" "$AGENT_HOME" "${1:-}" <<'PY'
+"${HEARTING_PYTHON:-python3}" - "$SCRIPT_DIR" "$AGENT_HOME" "${1:-}" <<'PY'
 import os
 from pathlib import Path
 import sys

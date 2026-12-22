@@ -220,7 +220,8 @@ hearting run capability-route compose --start --shape solo --capability autopilo
   보인다. 안의 `direct`(내가 직접)·`dispatch`(내가 띄운 일)·`request`
   (주고받은 요청) 구역과, 예약 작업 줄(`◷` 예정, `✓` 실행됨, `✕` 실패)이
   여기 있다. 소통 탭에는 세션 간 토론 상자와 주고받은 요청·메시지가
-  보인다. 기록 탭은 저장된 기억과 백로그를 보여 주며, 새 기억이
+  보인다. 끝나고 사라진 토론과 요청은 MESSAGES 팝업(`r`) 맨 아래 「지난 것」에서
+  7일 동안 다시 읽는다. 기록 탭은 저장된 기억과 백로그를 보여 주며, 새 기억이
   저장되면 점이 붙는다.
 - **RESOURCES**: 호스트별 CPU·GPU 사용량과 메모리, 어느 세션이 GPU를 잡고
   있는지(`[12]` 같은 번호). 처음엔 접혀 있고, `RESOURCES`를 누르면 펼친다.

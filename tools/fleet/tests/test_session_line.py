@@ -519,17 +519,13 @@ class CommonSessionLineTest(unittest.TestCase):
         at10, at8 = (datetime.datetime(2026, 11, 12, 10, 0, 0).timestamp(),
                      datetime.datetime(2026, 11, 12, 8, 0, 0).timestamp())
         self.assertEqual(session_panel.session_memory_items({"memory_recent": recent}, now),
-                         [{"kind": "correction", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide", "at": at10},
-                          {"kind": "done", "age": "2h 3m", "text": "body line", "tier": "", "scope": "", "body": "", "group": "", "at": at8},
-                          {"kind": "decision", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide", "at": at10}])
+                         [{"id": "", "day": "2026-11-12", "kind": "correction", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "group": "guide", "at": at10},
+                          {"id": "", "day": "2026-11-12", "kind": "done", "age": "2h 3m", "text": "body line", "tier": "", "scope": "", "group": "", "at": at8},
+                          {"id": "", "day": "2026-11-12", "kind": "decision", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "group": "guide", "at": at10}])
         self.assertEqual(len(session_panel.session_memory_items({"memory_recent": recent * 3}, now)), 5)   # (11-18: three; 12-02: the newest five)
-        # 11-20 (the MEM popup): the record's body is the snippet the journal keeps, 600 characters at most and one line of printable text;
-        # nothing where it is the headline itself, a `superseded_by=` pointer or empty.
-        long_row = {**row, "snippet": "줄 하나\n줄 둘\x07 " + "가" * 700}
-        body = session_panel.session_memory_items({"memory_recent": [long_row]}, now)[0]["body"]
-        self.assertEqual((len(body), body.startswith("줄 하나 줄 둘"), "\n" in body, "\x07" in body), (session_panel.MEMORY_BODY, True, False, False))
-        for snippet in ("route rows read who first", "superseded_by=x", ""):
-            self.assertEqual(session_panel.session_memory_items({"memory_recent": [{**row, "snippet": snippet}]}, now)[0]["body"], "")
+        # 12-22: the record's id, for the MEM popup to open on it (a supersede's row names its replacement); the panel carries no body.
+        self.assertEqual([item["id"] for item in session_panel.session_memory_items(
+            {"memory_recent": [{**row, "id": "a"}, {**row, "id": "a", "headline_id": "b"}]}, now)], ["a", "b"])
         # 11-15 (panel polish 5): the record's own tier and scope names; any other value is none.
         named = [{**row, "tier": "durable", "scope": "project"}, {**row, "tier": "working", "scope": "global"},
                  {**row, "tier": "permanent", "scope": "repo"}]

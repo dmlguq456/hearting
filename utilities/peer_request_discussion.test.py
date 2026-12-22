@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import socketserver
+import subprocess
 import threading
 import time
 import unittest
@@ -25,7 +26,8 @@ fixture = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = fixture
 _SPEC.loader.exec_module(fixture)
 pr, pm, steward = fixture.pr, fixture.peer_message, fixture.peer_steward
-A, B, D = fixture.A, fixture.B, fixture.D
+A, B, C, D = fixture.A, fixture.B, fixture.C, fixture.D
+ROOT = Path(__file__).resolve().parents[1]
 import peer_request_cmd as pc  # noqa: E402
 import session_shell  # noqa: E402
 
@@ -303,6 +305,143 @@ class DiscussionTest(fixture.Fixture):
         self.assertTrue(record["reports"][0]["late"])
         pr.maintain(record["discussion_deadline"] + 1)
         self.assertEqual(pr.load(rq)["state"], "open")
+
+
+class BusyRowReceiptTest(fixture.Fixture):
+    """A Claude window's prompt hook receives while the sender still writes ``queued`` under the row lock."""
+
+    def setUp(self):
+        super().setUp()
+        pm.note_display_ready({"harness": C[0], "session_id": C[1]})
+
+    def steward(self, who, *argv):
+        self.caller = who
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = steward.main(argv)
+        self.assertEqual(rc, 0, output.getvalue())
+        return output.getvalue()
+
+    def open(self):
+        rq = pc._field(self.steward(A, "request", "cee", "opening question", "--discussion"), "request")
+        return rq, pr.load(rq)["revisions"][0]["transfer_ref"]
+
+    def type_into_window(self, ref):
+        """The window courier's steps up to its ``queued`` mark: the claimed row and the typed text."""
+        who = {"harness": C[0], "session_id": C[1]}
+        row = pm.reserve_pending_herdr(ref, who, receipt="session-shell-inflight")
+        shown = pm.pasted_text(row)
+        self.assertIsNotNone(pm.begin_pending_write(row, recipient=who, receipt="session-shell-inflight"))
+        return row, shown
+
+    def payload(self, prompt):
+        return {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "prompt_id": "p1",
+                "session_id": C[1], "cwd": str(self.root)}
+
+    def prompt_hook(self, prompt):
+        """The hook's own ``main`` in this process, on this fixture's peer-message module."""
+        path = ROOT / "hooks" / "peer-message-record.py"
+        spec = importlib.util.spec_from_file_location("busy_row_prompt_hook", path)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        output = io.StringIO()
+        with mock.patch.object(hook, "_read_stdin_json", return_value=self.payload(prompt)), \
+                mock.patch.object(hook, "_peer_message_module", return_value=pm), \
+                mock.patch.object(hook, "sweep_undelivered", return_value=[]), \
+                mock.patch.object(sys, "argv", [str(path), "prompt"]), \
+                contextlib.redirect_stdout(output):
+            hook.main()
+        return output.getvalue()
+
+    def state_and_notices(self, ref):
+        row = pm._read_pending(ref)
+        notices = [record for record in pm._iter_records()
+                   if record.get("transfer_ref") == ref and record.get("kind") == "notice"]
+        return row["state"], row["receipt"], len(notices)
+
+    def deliver_while_the_mark_holds_the_row(self, ref):
+        row, shown = self.type_into_window(ref)
+        holding, met, marked = threading.Event(), threading.Event(), []
+        fsync, locked = os.fsync, pm._locked_pending_file
+
+        def mark():
+            marked.append(pm.mark_pending_prompt_queued(ref, row["rpc_claim"]))
+
+        worker = threading.Thread(target=mark)
+
+        def slow_fsync(fd):
+            if threading.current_thread() is worker:
+                holding.set()
+                met.wait(20)  # the mark's own write lasts until the hook has met its lock
+            return fsync(fd)
+
+        def meet(path):
+            try:
+                return locked(path)
+            except BlockingIOError:
+                if path.name == ".lock-" + ref:
+                    met.set()
+                raise
+
+        # The limit itself is checked below; here a loaded machine may finish the mark late.
+        with mock.patch.object(os, "fsync", slow_fsync), \
+                mock.patch.object(pm, "_locked_pending_file", meet), \
+                mock.patch.object(pm, "_RECEIVE_LOCK_WAIT_S", 30.0):
+            worker.start()
+            try:
+                self.assertTrue(holding.wait(20))
+                output = self.prompt_hook(shown)
+                self.assertTrue(met.is_set(), "the hook never met the held lock")
+            finally:
+                met.set()
+                worker.join(20)
+        self.assertEqual(marked, [True])
+        self.assertIn(ref, output)
+        self.assertEqual(self.state_and_notices(ref), ("received", "exact-peer-ref", 1))
+
+    def answer(self, rq, **answer):
+        rc, out = self.run_cmd(C, steward.cmd_report, rq=rq, rev=1, **answer)
+        self.assertEqual(rc, 0, out)
+        return pr.load(rq)
+
+    def test_opening_received_under_a_held_lock_takes_each_answer(self):
+        for kind, answer in (("final", {"result": "answer"}), ("partial", {"result": "half", "partial": True}),
+                             ("reject", {"reject": "not mine"})):
+            with self.subTest(kind=kind):
+                rq, ref = self.open()
+                self.deliver_while_the_mark_holds_the_row(ref)
+                self.assertEqual([report["kind"] for report in self.answer(rq, **answer)["reports"]], [kind])
+
+    def test_followup_received_under_a_held_lock_takes_the_last_answer(self):
+        for kind, answer in (("final", {"result": "answer"}), ("reject", {"reject": "not mine"})):
+            with self.subTest(kind=kind):
+                rq, ref = self.open()
+                self.assertTrue(self.ack(ref, C))
+                partial = self.answer(rq, result="half", partial=True)["reports"][0]
+                self.assertTrue(self.ack(partial["transfer_ref"], A))
+                self.steward(A, "request", rq, "one more check")
+                self.deliver_while_the_mark_holds_the_row(pr.load(rq)["revisions"][0]["followups"][0])
+                self.assertEqual([report["kind"] for report in self.answer(rq, **answer)["reports"]],
+                                 ["partial", kind])
+
+    def test_lock_held_past_the_limit_ends_the_hook_inside_its_own_timeout(self):
+        settings = json.loads((ROOT / "adapters/claude/settings.json").read_text(encoding="utf-8"))
+        timeout = next(hook["timeout"] for group in settings["hooks"]["UserPromptSubmit"]
+                       for hook in group["hooks"] if "peer-message-record.py prompt" in hook["command"])
+        _rq, ref = self.open()
+        row, shown = self.type_into_window(ref)
+        self.assertTrue(pm.mark_pending_prompt_queued(ref, row["rpc_claim"]))
+        with pm.pending_lock(ref):
+            started = time.monotonic()
+            run = subprocess.run([sys.executable, str(ROOT / "hooks/peer-message-record.py"), "prompt"],
+                                 input=json.dumps(self.payload(shown)), text=True, capture_output=True,
+                                 timeout=60, cwd=str(self.root))
+            took = time.monotonic() - started
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(ref, run.stdout)
+        self.assertGreaterEqual(took, pm._RECEIVE_LOCK_WAIT_S)
+        self.assertLess(took, timeout)
+        self.assertEqual(self.state_and_notices(ref), ("queued", "claude-pty-prompt-submitted", 0))
 
 
 if __name__ == "__main__":

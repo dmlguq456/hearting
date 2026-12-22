@@ -17,6 +17,7 @@ import time
 # never shadows a caller's.
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.append(str(Path(__file__).resolve().parent))
+import process_row  # noqa: E402
 from process_row import same_start  # noqa: E402
 
 
@@ -92,13 +93,35 @@ def _namespace_pid(proc: Path, pid: str) -> str | None:
     return None
 
 
+# macOS: a libproc read of a path on a network mount that stopped answering does not return.
+_PATH_READ_SECONDS = 2.0
+# macOS has one process table per host and no PID namespaces.
+_MACOS_NAMESPACE = "macos-host"
+
+
+def _macos(root: Path) -> bool:
+    """The live process table of a Mac; a caller's own ``proc_root`` is read as given."""
+    return sys.platform == "darwin" and root == Path("/proc")
+
+
+def _process_there(proc: Path) -> bool:
+    return process_row.exists(int(proc.name)) if _macos(proc.parent) else proc.exists()
+
+
+def _desktop_app(executable: str) -> bool:
+    """The Claude desktop app of a Mac (``Claude.app/Contents/MacOS/Claude``) runs no CLI conversation."""
+    return sys.platform == "darwin" and executable.endswith(".app/Contents/MacOS/Claude")
+
+
 def _native_claude_executable(executable: str) -> bool:
+    if _desktop_app(executable):
+        return False
     return (os.path.basename(executable).lower() in {"claude", "claude-code"}
             or "/claude/versions/" in executable.lower())
 
 
 def _claude_shaped_argv(argv: list[str]) -> bool:
-    if not argv:
+    if not argv or _desktop_app(argv[0]):
         return False
     argv0 = os.path.basename(argv[0]).lower()
     return (argv0 in {"claude", "claude-code", "claude bg-spare", "claude bg-pty-host"}
@@ -111,6 +134,12 @@ def _claude_shaped_argv(argv: list[str]) -> bool:
 
 def _runtime_identity(proc: Path):
     """Read process ownership and argv; disappeared processes are not candidates."""
+    if _macos(proc.parent):
+        process = process_row.live(int(proc.name))
+        return None if process is None else (
+            process["uid"], process["start"],
+            [item.decode("utf-8", "replace") for item in process["argv"] if item],
+            process_row.executable(process["pid"]))
     process_path = os.fspath(proc)
     try:
         process_uid = proc.stat().st_uid
@@ -329,7 +358,19 @@ def observe_process(pid, *, proc_root: str | os.PathLike = "/proc"):
         return None
     proc = Path(proc_root) / str(pid)
 
+    def read_macos():
+        process, executable = process_row.live(int(pid)), process_row.executable(int(pid))
+        if process is None or executable is None:
+            return None
+        argv = [os.fsdecode(item) for item in process["argv"]]
+        if (process["uid"] != os.geteuid() or not argv or not argv[0]
+                or sum(len(item) + 1 for item in process["argv"]) > 32768):
+            return None
+        return process["uid"], process["start"], process["parent"], argv, executable
+
     def read():
+        if _macos(proc.parent):
+            return read_macos()
         uid = proc.stat().st_uid
         with (proc / "stat").open(encoding="ascii") as handle:
             text = handle.read(8193)
@@ -449,7 +490,8 @@ def statusline_bindings(parent_pid, sid: str, home: str | os.PathLike, *,
             # A foreign owner is positive rejection. Other failed process
             # reads cannot establish that an existing claim became invalid.
             try:
-                foreign = (Path(proc_root) / str(pid)).stat().st_uid != os.geteuid()
+                foreign = (not _macos(Path(proc_root))  # there only this user's processes read
+                           and (Path(proc_root) / str(pid)).stat().st_uid != os.geteuid())
             except OSError:
                 foreign = False
             return None, None, "replace" if foreign else "unobserved"
@@ -526,6 +568,8 @@ def statusline_bindings(parent_pid, sid: str, home: str | os.PathLike, *,
 
 
 _REMOTE_FILESYSTEMS = frozenset(("nfs", "nfs4", "cifs", "smb3", "9p", "sshfs", "ceph", "glusterfs"))
+# macOS says per mount whether it is local; a mount that is not gets this one type.
+_MACOS_REMOTE = "nfs"
 
 
 def read_mount_table(mounts_path: str | os.PathLike = "/proc/mounts"):
@@ -534,7 +578,13 @@ def read_mount_table(mounts_path: str | os.PathLike = "/proc/mounts"):
     A caller that classifies many paths in one pass reads the table once and hands it to
     ``is_local_path(..., mount_table=table)``; the table is never kept between passes.
     The first row wins for a repeated mountpoint, as in the one-path read.
+    macOS has no such file: the kernel's own list, read without asking any mount.
     """
+    if sys.platform == "darwin" and Path(mounts_path) == Path("/proc/mounts"):
+        mounted = process_row.mounts()
+        return None if mounted is None else {
+            os.path.normpath(point): kind if local else _MACOS_REMOTE
+            for point, (kind, local) in mounted.items()}
     try:
         rows = Path(mounts_path).read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -548,6 +598,12 @@ def read_mount_table(mounts_path: str | os.PathLike = "/proc/mounts"):
 
 
 def _remote_mount(home: Path, mounts_path: Path, table=None) -> bool:
+    if sys.platform == "darwin":
+        # Resolving a path on a network mount that stopped answering does not return: a path
+        # written under one is remote before it is followed.
+        table = read_mount_table(mounts_path) if table is None else table
+        if table is None or _on_remote_mount(os.path.normpath(home), table):
+            return True
     try:
         home = home.resolve(strict=True)
     except OSError:
@@ -556,8 +612,11 @@ def _remote_mount(home: Path, mounts_path: Path, table=None) -> bool:
         table = read_mount_table(mounts_path)
     if table is None:
         return True
+    return _on_remote_mount(str(home), table)
+
+
+def _on_remote_mount(current: str, table) -> bool:
     # The longest mountpoint that is an ancestor of (or is) the path decides: walk up from the path.
-    current = str(home)
     while True:
         if current in table:
             return table[current] in _REMOTE_FILESYSTEMS
@@ -756,17 +815,25 @@ def _spare_waiting(proc: Path, home: Path, pid: str, start: str, claim: str) -> 
         return False
     else:
         return False
+    directory = os.path.dirname(claim)
     try:
-        cwd = os.readlink(proc / "cwd")
+        if _macos(proc.parent):
+            cwd = process_row.cwd(int(pid), _PATH_READ_SECONDS)
+            directory = os.path.realpath(directory)  # /tmp is a link there; the kernel names its target
+        else:
+            cwd = os.readlink(proc / "cwd")
         socket_info = os.lstat(claim)
     except OSError:
         return False
     return (stat.S_ISSOCK(socket_info.st_mode) and socket_info.st_uid == os.getuid()
-            and cwd == os.path.dirname(claim))
+            and cwd == directory)
 
 
 def _process_parent(proc: Path) -> tuple[str, str] | None:
-    """``(ppid, start ticks)`` from one stat read, or None when unreadable."""
+    """``(ppid, start token)`` from one reading, or None when unreadable."""
+    if _macos(proc.parent):
+        process = process_row.row(int(proc.name))
+        return None if process is None else (str(process["parent"]), process["start"])
     try:
         with open(os.fspath(proc) + "/stat", encoding="ascii") as source:
             text = source.read()
@@ -777,6 +844,30 @@ def _process_parent(proc: Path) -> tuple[str, str] | None:
     if close < 0 or len(fields) <= 19:
         return None
     return fields[1], fields[19]
+
+
+def _host_namespace(root: Path) -> str:
+    return _MACOS_NAMESPACE if _macos(root) else os.readlink(root / "self" / "ns" / "pid")
+
+
+def _census_pids(root: Path) -> list[str]:
+    """The pids a census reads; OSError when the list is unread. macOS: this user's own."""
+    if _macos(root):
+        own = process_row.own_pids()
+        if own is None:
+            raise OSError("process list unread")
+        return sorted(str(pid) for pid in own)
+    return sorted(item.name for item in root.iterdir() if item.name.isdecimal())
+
+
+def _process_context(proc: Path) -> tuple[str, list[bytes]]:
+    """``(PID namespace, environment entries)`` of one process; OSError when unread."""
+    if _macos(proc.parent):
+        environment = process_row.environ(int(proc.name))
+        if not environment:  # unread, or withheld by the kernel: its home is not known
+            raise OSError("process environment unread")
+        return _MACOS_NAMESPACE, environment
+    return os.readlink(proc / "ns" / "pid"), (proc / "environ").read_bytes().split(b"\0")
 
 
 def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
@@ -805,6 +896,10 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
     A ``--bg-pty-host`` adds no unresolved reason only while its direct child
     runs its exact command and is confirmed or such a waiting spare. Anything
     less exact stays incomplete; these rules only add holders, never remove one.
+
+    macOS reads this user's processes through ``process_row`` and judges them the
+    same way. Another user's process shows nothing there, so the
+    ``foreign-claude-shaped-process`` reason comes from ``ps``, which reads them all.
     """
     root = Path(proc_root)
     started = time.monotonic()
@@ -812,12 +907,18 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
     holders = ClaimedSessions()
     process_claims = []
     try:
-        host_namespace = os.readlink(root / "self" / "ns" / "pid")
-        if host_namespace != _INITIAL_PID_NAMESPACE:
+        host_namespace = _host_namespace(root)
+        if host_namespace not in (_INITIAL_PID_NAMESPACE, _MACOS_NAMESPACE):
             return False, holders, {"observer-not-in-initial-pid-namespace"}
-        pids = sorted(item.name for item in root.iterdir() if item.name.isdecimal())
+        pids = _census_pids(root)
     except OSError:
         return False, holders, {"proc-inventory-unavailable"}
+    if _macos(root):
+        foreign = process_row.foreign_commands()
+        if foreign is None:
+            reasons.add("foreign-processes-unread")
+        elif any(_claude_shaped_argv(words) for words in foreign):
+            reasons.add("foreign-claude-shaped-process")
     candidates = {}
     tap_indexes = {}
     remote_homes = {}
@@ -831,8 +932,7 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
                 "namespace": None, "native_sid": None, "own_claims": set()}
         found = seen["reasons"]
         try:
-            namespace = os.readlink(proc / "ns" / "pid")
-            environ = (proc / "environ").read_bytes().split(b"\0")
+            namespace, environ = _process_context(proc)
         except OSError:
             found.add("process-context-unreadable")
             return seen
@@ -858,8 +958,8 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
             # One mount table per census: every process naming this home has
             # the same answer, so read and match the table once per home.
             remote_homes[home_value] = _remote_mount(home, mounts_path)
-        if (not _owner_directory(home) or not _owner_directory(home / "sessions")
-                or remote_homes[home_value]):
+        if (remote_homes[home_value] or not _owner_directory(home)
+                or not _owner_directory(home / "sessions")):
             found.add("remote-config-home")
             return seen
         seen["candidate"] = (start, argv, home)
@@ -938,7 +1038,7 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
         try:
             identity = _runtime_identity(proc)
         except OSError:
-            if proc.exists():
+            if _process_there(proc):
                 reasons.add("process-identity-unreadable")
             continue
         if identity is None:
@@ -1071,7 +1171,7 @@ def claude_session_census(*, proc_root: str | os.PathLike = "/proc",
 
     if not reasons:
         try:
-            final_pids = sorted(item.name for item in root.iterdir() if item.name.isdecimal())
+            final_pids = _census_pids(root)
             final_candidates = {}
             for pid in final_pids:
                 identity = _runtime_identity(root / pid)
