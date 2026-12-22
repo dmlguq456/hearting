@@ -160,6 +160,9 @@ def _libproc(table):
     def listallpids(buffer, size):
         return write_pids(table.pids(), buffer, size)
 
+    def listpids(kind, uid, buffer, size):  # bytes written, unlike the two around it
+        return 4 * write_pids([pid for pid in table.pids() if table.mine(pid)], buffer, size)
+
     def listchildpids(pid, buffer, size):
         rows = ((child, table.mine(child)) for child in table.pids())
         return write_pids([child for child, fields in rows if fields and table.parent(fields) == pid], buffer, size)
@@ -170,8 +173,8 @@ def _libproc(table):
     def pidfdinfo(pid, descriptor, flavor, buffer, size):
         return 0
 
-    return _Library(proc_pidinfo=pidinfo, proc_listallpids=listallpids, proc_listchildpids=listchildpids,
-                    proc_pidpath=pidpath, proc_pidfdinfo=pidfdinfo)
+    return _Library(proc_pidinfo=pidinfo, proc_listallpids=listallpids, proc_listpids=listpids,
+                    proc_listchildpids=listchildpids, proc_pidpath=pidpath, proc_pidfdinfo=pidfdinfo)
 
 
 def _libc(table, real):
@@ -181,9 +184,10 @@ def _libc(table, real):
         fields = table.mine(pid)
         if fields is None or fields[0] == "Z":
             return None
-        executable = table.readlink(f"/proc/{pid}/exe")
         words = table.read(pid, "cmdline").split(b"\0")[:-1]
-        path = os.fsencode(executable)
+        # The kernel keeps the path given to exec. What stands behind /bin/sleep differs by distribution.
+        path = words[0] if words and words[0].startswith(b"/") else os.fsencode(table.readlink(f"/proc/{pid}/exe"))
+        executable = os.fsdecode(path)
         padded = path + b"\0" * (8 - len(path) % 8)
         apple = executable.startswith(_APPLE) and not Path(executable).name.startswith(_NOT_APPLE)
         environ = [] if apple and pid != os.getpid() else table.environ(pid)

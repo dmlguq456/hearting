@@ -29,7 +29,6 @@ try:  # ends a detached child with the test that started it; no-op outside tests
 except ImportError:  # a partial tree without it (e.g. a fixture release): no record
     def end_with_test(child):
         return child
-import process_row
 from dispatch_attempt_policy import (
     PaneObservation,
     RegisteredWorkObservation,
@@ -447,6 +446,7 @@ def service_script(relative_script: str | Path, service_current: str | Path | No
 
 def _proc_start_identity(pid: int):
     if sys.platform == "darwin":
+        import process_row
         try:
             found = process_row.observed(int(pid))[1]
         except (ValueError, TypeError):

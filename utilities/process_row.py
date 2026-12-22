@@ -235,8 +235,11 @@ def procargs_parts(raw: bytes) -> tuple[list[bytes], list[bytes]] | None:
 
 def _library(name):
     if name not in _native:
-        import ctypes
-        import ctypes.util
+        try:
+            import ctypes
+            import ctypes.util
+        except ImportError as exc:  # a Python that cannot look a library up reads nothing
+            raise OSError(str(exc)) from exc
         if name == "proc":
             library = ctypes.CDLL(ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib", use_errno=True)
             library.proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
