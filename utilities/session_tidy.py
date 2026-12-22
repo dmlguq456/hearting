@@ -59,6 +59,7 @@ supervisor's pane id gets no card, ledger line or notice.
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import contextvars
 import copy
@@ -1052,23 +1053,85 @@ def _handover_origin(row) -> Optional[tuple[str, str]]:
     return harness, origin
 
 
+# What JSON leaves unread when a record stops inside an escape, a number or a bare word.
+_CUT_TOKEN = re.compile(r"\s*|u[0-9a-fA-F]{0,4}|-|\.|[eE][+-]?|t(ru?)?|f(a(ls?)?)?|n(ul?)?"
+                        r"|Na?|-?I(n(f(i(n(it?)?)?)?)?)?")
+
+
+def _cut_off_record(piece: bytes) -> bool:
+    """Whether these bytes are the beginning of one JSON object and stop before it closes."""
+    try:
+        # A record can stop inside a character; bad bytes before the end are damage.
+        text = codecs.getincrementaldecoder("utf-8")().decode(piece)
+        if text.startswith("{"):
+            json.loads(text)
+    except json.JSONDecodeError as exc:
+        return (exc.msg.startswith("Unterminated string")
+                or _CUT_TOKEN.fullmatch(text, exc.pos) is not None)
+    except ValueError:
+        pass
+    return False
+
+
+def _joined_record(piece: bytes) -> Optional[dict]:
+    """The whole record an older writer put on the same line behind a cut-off one."""
+    start = piece.find(b'{"', 1)
+    while start > 0:
+        with contextlib.suppress(ValueError):
+            value = json.loads(piece[start:].decode("utf-8"))
+            # A cut-off record can also end on one of its own nested objects.
+            if {"ts", "harness", "sid"} <= value.keys() and _cut_off_record(piece[:start]):
+                return value
+        start = piece.find(b'{"', start + 1)
+    return None
+
+
+def _damaged_line_values(line: bytes) -> Iterator[tuple[object, bool]]:
+    """What one line that is not a JSON value still holds, as ``_ledger_values`` yields it."""
+    torn = b"\0" in line
+    for piece in line.split(b"\0"):
+        if not piece.strip():
+            continue
+        text = piece.decode("utf-8", "replace")
+        try:
+            value = json.loads(text)
+        except ValueError:
+            value = _joined_record(piece)
+            if value is not None:
+                yield value, True
+            elif not torn and not _cut_off_record(piece):
+                yield None, False
+            continue
+        if isinstance(value, dict) or not torn:
+            yield value, text.encode("utf-8") == piece
+
+
+def _ledger_values(raw: Optional[bytes]) -> Iterator[tuple[object, bool]]:
+    """Every ``(JSON value, sound)`` of a ledger's lines; damage yields ``(None, False)``.
+
+    A write the machine stopped in leaves zero bytes where its data never reached the disk, or a
+    record cut off part-way, and an older writer put the next record on that same line. Only that
+    fragment is lost: it yields nothing, and the whole records around it are read. No writer
+    produces a zero byte (JSON escapes it), so one always marks such a write.
+    """
+    for line in (raw or b"").split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except ValueError:
+            yield from _damaged_line_values(line)
+        else:
+            yield value, True
+
+
 def _parse_ledger_lines(raw: Optional[bytes], *, strict: bool = False) -> list[dict]:
     """Preserve observation health while parsing one ledger incarnation."""
     entries = _LedgerLines()
     entries.usable = raw is not None
-    if raw is not None:
-        try:
-            raw.decode("utf-8")
-        except UnicodeDecodeError:
+    for item, sound in _ledger_values(raw):
+        if not sound:
             entries.usable = False
-    for line in (raw or b"").decode("utf-8", "replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            entries.usable = False
-            continue
         if not isinstance(item, dict):
             entries.usable = False
             continue
@@ -1196,13 +1259,8 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
         ensure_dir(path.parent)
         _reject_symlink(path)
         if transition:
-            raw = read_bytes(path) or b""
             found = False
-            for line in raw.decode("utf-8", "replace").splitlines():
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
+            for row, _sound in _ledger_values(read_bytes(path)):
                 if (isinstance(row, dict)
                         and row.get("event") == entry.get("event")
                         and row.get("snapshot_id") == entry.get("snapshot_id")
@@ -1215,9 +1273,12 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
                     break
             if found:
                 continue
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, encoded)
+            # A write that stopped part-way left no newline; this record starts its own line.
+            size = os.fstat(fd).st_size
+            joined = size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+            os.write(fd, b"\n" + encoded if joined else encoded)
         finally:
             os.close(fd)
     _invalidate_ledger_read(seat)
@@ -2515,13 +2576,8 @@ def prepare_native_session_state(seat: Seat) -> bool:
         # Import only this author's old session rows; the physical ledger remains
         # intact and continues to serve pane-bound readers.
         source_ledger = state_root() / "sessions" / f"{source_key}.jsonl"
-        raw_ledger = read_bytes(source_ledger) or b""
         rows = []
-        for line in raw_ledger.decode("utf-8", "replace").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
+        for row, _sound in _ledger_values(read_bytes(source_ledger)):
             if not isinstance(row, dict):
                 continue
             exact = (row.get("harness"), row.get("sid")) == (harness, sid)

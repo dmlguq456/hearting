@@ -139,6 +139,9 @@ def next_line(receipt, parented=None):
     """
     if not isinstance(receipt, dict) or not receipt:
         return ""
+    if receipt.get("continues_route_id"):
+        rest = next_line({key: value for key, value in receipt.items() if key != "continues_route_id"}, parented)
+        return f"{rest} · the correction runs as new route {receipt.get('route_id')}" if rest else ""
     state = receipt.get("state")
     action = receipt.get("required_action")
     command = receipt.get("parent_next_command")

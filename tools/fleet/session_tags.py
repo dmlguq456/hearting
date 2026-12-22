@@ -207,11 +207,11 @@ def _keep(row, agents):
     """Release only proven exited reservations, never uncertain live processes."""
     pid, start = row.get("pid"), row.get("proc_start")
     if pid and start:
-        from .collectors.procscan import read_proc_start, is_terminal_state
+        from .collectors.procscan import read_proc_start, is_terminal_state, pid_visible
         actual = read_proc_start(pid)
         if actual is not None:
             return str(actual) == str(start)
-        return Path("/proc/%s" % pid).exists() and not is_terminal_state(pid)
+        return pid_visible(pid) and not is_terminal_state(pid)
     if agents is None or not row.get("pane_id"):
         return True
     unknown = False

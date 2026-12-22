@@ -818,6 +818,102 @@
    "en": "unknown",
    "ko": "모름"
   },
+  "connect.absent": {
+   "en": "not found",
+   "ko": "없음"
+  },
+  "connect.already": {
+   "en": "is already connected.",
+   "ko": "이미 연결돼 있습니다."
+  },
+  "connect.blocked.files": {
+   "en": "was not connected: Hearting could not put its files in place for it. Its own message:",
+   "ko": "연결하지 않았습니다. 하팅 쪽 파일을 놓지 못했습니다. 그때 나온 글:"
+  },
+  "connect.blocked.install": {
+   "en": "command not found. Install it and sign in ({login}), then run: hearting connect {name}",
+   "ko": "명령이 없습니다. 설치하고 로그인한({login}) 뒤 hearting connect {name}"
+  },
+  "connect.done": {
+   "en": "It is a candidate from the next assignment on. Running work and open conversations are unchanged.",
+   "ko": "다음 배정부터 후보가 됩니다. 도는 작업과 대화 세션은 그대로입니다."
+  },
+  "connect.failed": {
+   "en": "the setting was not saved: {reason}",
+   "ko": "설정을 저장하지 못했습니다: {reason}"
+  },
+  "connect.files": {
+   "en": "Hearting files",
+   "ko": "하팅 쪽 파일"
+  },
+  "connect.first.change": {
+   "en": "See or change this: hearting connect",
+   "ko": "보기 · 바꾸기: hearting connect"
+  },
+  "connect.first.confirmed": {
+   "en": "Connected what is installed and signed in: {names}",
+   "ko": "설치와 로그인이 확인된 것을 연결했습니다: {names}"
+  },
+  "connect.first.unconfirmed": {
+   "en": "No sign-in was confirmed, so these are connected for now and get work once signed in: {names}",
+   "ko": "로그인이 확인된 것이 없어 우선 모두 연결해 두었습니다. 로그인하면 일을 맡습니다: {names}"
+  },
+  "connect.head.connected": {
+   "en": "connected to Hearting",
+   "ko": "하팅에 연결"
+  },
+  "connect.head.harness": {
+   "en": "harness",
+   "ko": "하네스"
+  },
+  "connect.head.installed": {
+   "en": "installed",
+   "ko": "설치"
+  },
+  "connect.head.signed_in": {
+   "en": "signed in",
+   "ko": "로그인"
+  },
+  "connect.hint.absent": {
+   "en": "{name} is connected, but its command was not found, so it gets no work. Install it, or: hearting disconnect {name}",
+   "ko": "{name}는 연결돼 있지만 명령이 없어 일을 맡지 못합니다. 설치하거나 hearting disconnect {name}"
+  },
+  "connect.hint.files": {
+   "en": "{name} is connected, but Hearting's files are not in place for it: hearting connect {name}",
+   "ko": "{name}는 연결돼 있지만 하팅 쪽 파일이 없습니다: hearting connect {name}"
+  },
+  "connect.hint.login": {
+   "en": "{name} needs a sign-in: {login}, then hearting connect {name}",
+   "ko": "{name}는 로그인이 필요합니다: {login} 뒤 hearting connect {name}"
+  },
+  "connect.hint.login_connected": {
+   "en": "{name} is connected, but not signed in, so it gets no work: {login}",
+   "ko": "{name}는 연결돼 있지만 로그인이 없어 일을 맡지 못합니다: {login}"
+  },
+  "connect.hint.ready": {
+   "en": "{name} can be connected: hearting connect {name}",
+   "ko": "{name}는 연결할 수 있습니다: hearting connect {name}"
+  },
+  "connect.hint.unknown": {
+   "en": "{name} did not answer the sign-in check; look again: hearting connect",
+   "ko": "{name}의 로그인은 확인하지 못했습니다. 다시 보기: hearting connect"
+  },
+  "connect.off": {
+   "en": "disconnected",
+   "ko": "끊김"
+  },
+  "connect.on": {
+   "en": "connected",
+   "ko": "연결됨"
+  },
+  "connect.seated": {
+   "en": "It had no place in the tiers, so it got the usual one (change it: panel ⚙ → Allocation → Tier candidates).",
+   "ko": "등급별 후보에 자리가 없어 기본 자리를 넣었습니다(바꾸기: 패널 ⚙ → 배분 → 등급별 후보)."
+  },
+  "connect.unreadable": {
+   "en": "The dispatch settings could not be read: {reason}",
+   "ko": "배분 설정을 읽지 못했습니다: {reason}"
+  },
   "conversation.cannot_read": {
    "en": "cannot be read",
    "ko": "읽을 수 없습니다"
@@ -1253,6 +1349,18 @@
   "direction.notice_single": {
    "en": "[Direction notice] The review left nothing to ask, so work started without asking{option}. If anything needs fixing, let me know in your next message.",
    "ko": "[방향 통지] 검토가 물을 것을 남기지 않아 묻지 않고 시작했습니다{option}. 고칠 점이 있으면 다음 말로 알려 주세요."
+  },
+  "disconnect.already": {
+   "en": "is not connected.",
+   "ko": "연결돼 있지 않습니다."
+  },
+  "disconnect.done": {
+   "en": "disconnected. Work it already took runs to its end. To connect it again: hearting connect {name}",
+   "ko": "끊김. 이미 받아들인 작업은 끝까지 갑니다. 다시 잇기: hearting connect {name}"
+  },
+  "disconnect.last": {
+   "en": "is the last one connected and stays. Connect another first: hearting connect",
+   "ko": "마지막으로 남은 연결이라 끊을 수 없습니다. 먼저 다른 하네스를 이어 주세요: hearting connect"
   },
   "entrance.all_campaigns": {
    "en": "All campaigns",

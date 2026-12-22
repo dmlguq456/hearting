@@ -740,15 +740,15 @@ def policy_warnings(config):
 
     None of these reject the file: `normalize_policy` reads the file the way
     the warnings describe and the caller prints each line as `warning=<text>`.
-    W1 band names a disabled harness (ignored) · W2 one harness in several
-    bands (first band wins) · W3 OpenCode in a deep/balanced-deep primary band
-    · W4 deep/balanced-deep primary empty or disjoint (no quality-peer family)
-    · W5 a profile holds no enabled harness (all enabled harnesses become its
-    last resort) · W6 affinity, depth_affinity or harness_weights name a
-    disabled harness (that cell is ignored). A harness absent from a profile is
-    a normal "this profile does not use it", never a finding. W3/W4 only apply
-    while claude or codex is enabled: an OpenCode-only user has no
-    recommendation left to break.
+    W2 one harness in several bands (first band wins) · W3 OpenCode in a
+    deep/balanced-deep primary band · W4 deep/balanced-deep primary empty or
+    disjoint (no quality-peer family) · W5 a profile holds no enabled harness
+    (all enabled harnesses become its last resort). A harness absent from a
+    profile is a normal "this profile does not use it", never a finding, and so
+    is a row that names a disconnected harness: `hearting disconnect` keeps its
+    rows for the day it is connected again, and readers skip them until then.
+    W3/W4 only apply while claude or codex is enabled: an OpenCode-only user has
+    no recommendation left to break.
     """
     warnings = list(user_rules_opencode(config)[1])
     headless = config.get("headless")
@@ -768,10 +768,8 @@ def policy_warnings(config):
             for band, values in _band_lists(policy).items():
                 for h in values:
                     if h not in enabled:
-                        warnings.append(
-                            f"profiles.{name}.{band} names disabled harness {h!r}: ignored"
-                        )
-                    elif h in seen:
+                        continue
+                    if h in seen:
                         warnings.append(
                             f"profiles.{name} repeats {h!r} in {seen[h]} and {band}: "
                             f"keeping {seen[h]}"
@@ -786,7 +784,7 @@ def policy_warnings(config):
         if {"claude", "codex"} & set(enabled):
             for deep_band in ("deep", "balanced-deep"):
                 primary = (profiles.get(deep_band) or {}).get("primary")
-                if isinstance(primary, list) and "opencode" in primary:
+                if isinstance(primary, list) and "opencode" in primary and "opencode" in enabled:
                     warnings.append(
                         f"profiles.{deep_band}.primary includes opencode "
                         "(quality-peer bands are recommended to be claude/codex)"
@@ -806,36 +804,6 @@ def policy_warnings(config):
                         "harness: no quality-peer family (a parallel peer gate is recorded as "
                         "sole-gate-non-peer-harness instead of refused)"
                     )
-        capabilities = config.get("capabilities")
-        if isinstance(capabilities, dict):
-            for cap_name, stagemap in capabilities.items():
-                if not isinstance(stagemap, dict):
-                    continue
-                for stage_name, value in stagemap.items():
-                    if value in DISPATCHABLE_HARNESSES and value not in enabled:
-                        warnings.append(
-                            f"affinity {cap_name}.{stage_name} targets disabled harness "
-                            f"{value!r}: ignored"
-                        )
-    allocation = config.get("allocation")
-    if isinstance(allocation, dict):
-        for name in allocation.get("owner_order", []):
-            if name not in enabled:
-                warnings.append(f"allocation.owner_order names disabled harness {name!r}: ignored")
-        depth_affinity = allocation.get("depth_affinity")
-        if isinstance(depth_affinity, dict):
-            for key, value in depth_affinity.items():
-                if value in DISPATCHABLE_HARNESSES and value not in enabled:
-                    warnings.append(
-                        f"allocation.depth_affinity.{key} names disabled harness {value!r}: ignored"
-                    )
-        weights = allocation.get("harness_weights")
-        if isinstance(weights, dict):
-            for name in weights:
-                if name in DISPATCHABLE_HARNESSES and name not in enabled:
-                    warnings.append(
-                        f"allocation.harness_weights.{name} names a disabled harness: ignored"
-                    )
     return warnings
 
 
@@ -843,7 +811,8 @@ def normalize_policy(config):
     """Return the policy the readers should use: recommendation findings applied.
 
     Pure function over a structurally valid config (see `policy_warnings` for
-    W1/W2/W5/W6). W3/W4 change nothing here. The input is not mutated.
+    W2/W5): rows that name a disconnected harness are skipped, whichever block
+    they are in. W3/W4 change nothing here. The input is not mutated.
     """
     result = copy.deepcopy(config)
     headless = result.get("headless")

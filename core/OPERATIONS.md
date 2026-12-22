@@ -1508,7 +1508,10 @@ retained completion controllers.
 Confirmed session handover follows the unique tidy lineage, while the signed notice stays
 under the registered parent's storage key. Incomplete lineage observation leaves
 current authority unresolved and is retried without changing the ledger; exact
-historical receipts still settle their original delivery. Fleet joins the current
+historical receipts still settle their original delivery. A seat-ledger record that a
+stopped machine left torn (zero bytes, or cut off part-way) is dropped alone and the
+records around it are read; any other damage leaves the lineage unresolved.
+Fleet joins the current
 recipient's harness and session together, and incomplete pending observations
 leave its absence count unknown. A run notice that names only the
 session that launched the run follows that session's seat the same way: the
@@ -1804,8 +1807,15 @@ parent cycle) that its owner closed PASS takes a later request the same way: `co
 (`turn`, `continues_attempt_id`; a turn that is not admitted puts the closure back); the earlier turn, its report
 and records stay as they are and read as settled, the text is kept once (`already-asked` when it already ran), and
 another caller is refused. A stopped route takes no later request; a BLOCKED or FAIL route keeps its answer through
-the owner input path above. A route with review nodes keeps its review records and takes the new request as a new
-route. A shared Codex owner home drops session files no owner holds an hour after their last write.
+the owner input path above. A shared Codex owner home drops session files no owner holds an hour after their last
+write.
+
+A `team` route with an `execute` stage that closed PASS takes the same command. The closed route stays as it is; the
+request runs as one new route from `execute` with a fresh owner, in its own cycle under the closed one: the plan and
+its review are reused, the correction reaches the owner and every stage, and implementation review, test and report
+run again. The receipt names the new route (`continues_route_id` is the closed one). The same text is one route, and a
+later text sent to either route goes to the newest one. A leg of an approved plan, a `solo` route with a review and a
+team route without `execute` keep their records and take the new request as a new route.
 
 When a unit or owner resumes, Hearting compares preferences against the latest preserved delivery of each
 record in that session. A resumed input can show that nothing changed only if its dispatch facts reach the

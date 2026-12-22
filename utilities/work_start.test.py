@@ -1450,6 +1450,14 @@ class WorkStartTest(unittest.TestCase):
     def test_an_owner_whose_process_could_not_be_spawned_is_restarted_by_the_runtime(self):
         self._assert_restarted_by_the_runtime("child-launch-failed")
 
+    def test_an_owner_whose_registration_lost_a_race_is_restarted_by_the_runtime(self):
+        self._assert_restarted_by_the_runtime("attempt-registration-dependency-changed")
+
+    def test_a_registration_that_lost_a_race_says_the_same_start_can_pass(self):
+        step = self._refused("reason=attempt-registration-dependency-changed:att-x")["next_step"]
+        self.assertIn("temporary", step)
+        self.assertNotIn("refused again", step)
+
     def test_a_never_started_owner_with_a_permanent_cause_is_not_restarted_by_the_runtime(self):
         result = self._start_never_started("worker-route-binding-invalid")
         self.assertEqual((result["state"], result["reason"], result["required_action"]),

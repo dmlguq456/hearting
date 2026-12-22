@@ -45,6 +45,22 @@ def canonical_route_path(artifact_root: Any, route_id: str) -> Path:
 _LINEAGE_CONTEXT_KEYS = ("artifact_root", "cwd", "capability")
 
 
+# The supersession edge's `operation` of a route made for a later request on closed work.
+CORRECTION = "correction"
+
+
+def begins_own_cycle(route: Dict[str, Any]) -> bool:
+    """A correction of closed work writes into its own cycle; every other continuation goes on in its source's."""
+    return (route.get("source_route_supersession") or {}).get("operation") == CORRECTION
+
+
+def cycle_lineage(route: Dict[str, Any], *, artifact_root: Optional[Any] = None) -> List[Dict[str, Any]]:
+    """``route``'s verified lineage up to the route whose own cycle it works in (`begins_own_cycle`)."""
+    lineage = verified_route_lineage(route, artifact_root=artifact_root)
+    end = next((index for index, row in enumerate(lineage) if begins_own_cycle(row)), len(lineage))
+    return lineage[: end + 1]
+
+
 def verified_route_lineage(
     route: Dict[str, Any], *, artifact_root: Optional[Any] = None, observe: bool = False,
 ) -> List[Dict[str, Any]]:

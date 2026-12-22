@@ -111,7 +111,9 @@ terminal, call them by full path, for example
 Python 3.11 or later, with PyYAML installed for that interpreter
 (`python3 -m pip install --user pyyaml`, or your OS package such as
 `python3-yaml`). The installer stops with a clear message when `python3` is
-older than 3.11. It does not install PyYAML; `hearting runtime doctor` says
+older than 3.11. After installation, `hearting` and the hooks use another Python
+3.11 or later when the first `python3` on PATH is older, and say so in one line
+when there is none. The installer does not install PyYAML; `hearting runtime doctor` says
 when it is missing. Without it, work that starts with the planning step stops
 before planning, while a one-step direct change still runs.
 
