@@ -598,7 +598,7 @@ async function write(op,settings){
 
 ALL = ("claude", "codex", "opencode")
 SIGNED = {"claude": """echo '{"loggedIn": true}'""", "codex": "echo 'Logged in using ChatGPT'",
-          "opencode": "printf 'go  api  stored\\n'"}
+          "opencode": "echo '\u25cf  go api'"}   # (OpenCode 1; for 2 the check reads its login table and calls nothing)
 OUT = {"claude": """echo '{"loggedIn": false}'; exit 1""", "codex": "echo 'Not logged in'; exit 1",
        "opencode": "echo 'No credentials'"}
 LOGIN = {"claude": "claude auth login", "codex": "codex login", "opencode": "opencode auth login"}
@@ -643,7 +643,7 @@ class HarnessConnectionTest(unittest.TestCase):
         self.bin = self.root / "cli"
         self.bin.mkdir()
         env.update(PATH=f"{self.bin}:/usr/bin:/bin", FLEET_NOW_LANG="ko", TERM="xterm-256color", AGENT_ALLOCATION_POLICY_CALL="0")
-        for name in ("DISPATCH_DEFAULTS_CONFIG", "NO_COLOR", "HEARTING_WORKER_HOME"):
+        for name in ("DISPATCH_DEFAULTS_CONFIG", "NO_COLOR", "HEARTING_WORKER_HOME", "OPENCODE_RUNTIME_VERSION"):
             env.pop(name, None)
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
@@ -755,9 +755,12 @@ console.log(JSON.stringify({open:!!context.settings,index:context.settings.index
         self.assertEqual(json.loads(done.stdout), {"open": True, "index": 4, "asked": [["read", "harness-settings", True]]})
         self.policy(["claude"])
         self.open()
+        calls = lambda: {name: (self.root / f"{name}.calls").read_text().splitlines() for name in ALL}
+        asked = calls()
         self.js("for(const h of ['claude','codex','opencode']){into(h);lines();}")
-        for name in ALL:      # one version and one sign-in call each, however long the window stands
-            self.assertEqual(len((self.root / f"{name}.calls").read_text().splitlines()), 2, name)
+        self.assertEqual(calls(), asked)      # however long the window stands
+        for name in ALL:
+            self.assertEqual(len([call for call in asked[name] if call != "--version"]), 1, name)      # one sign-in question each
 
     def test_each_harness_connects_and_disconnects_on_save_and_the_rest_of_the_file_stays(self):
         text = self.render(ALL).replace("enabled: [claude, codex, opencode]", "enabled: [claude, codex, opencode]   # mine")

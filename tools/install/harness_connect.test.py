@@ -106,11 +106,12 @@ class ConnectTest(unittest.TestCase):
 
     def test_the_settings_window_reads_the_same_rows_and_lines(self):
         for name in ALL:
-            with self.subTest(name=name):
+            self.bin = Path(self.tmp.name) / f"cli-{name}"      # a folder of its own: this CLI is not there yet
+            self.bin.mkdir()
+            with self.subTest(name=name), mock.patch.dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin"):
                 other = next(h for h in ALL if h != name)
                 self.cli(other)
                 self.policy([other])
-                (self.bin / name).unlink(missing_ok=True)
                 self.assertEqual({key: harness_connect.readings(ALL)[name][key] for key in ("installed", "connected", "why", "login")},
                                  {"installed": False, "connected": False, "why": "absent", "login": harness_connect.LOGIN[name]})
                 self.assertIn(harness_connect.readings(ALL)[name]["hint"], self.connect(name)["lines"][0])   # what connect would say
