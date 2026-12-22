@@ -9,8 +9,9 @@ reads as another user's does on a Mac (nothing at all).
 
 What a Mac withholds is withheld here too: the environment of Apple's own programs
 (``/bin/sh``, ``/bin/sleep``), a zombie unless it is asked for, and the parent of an orphan
-(launchd adopts it). ``ORIGIN`` in a process's environment says where an orphan came from:
-``launchd`` itself, or another ``application``.
+(launchd adopts it, and from then on the kernel names launchd as its starter too, measured
+2026-12-22). ``ORIGIN=application`` in a process's environment makes an orphan one that
+launchd started for another job or application: only its coalition differs.
 """
 from __future__ import annotations
 
@@ -95,10 +96,9 @@ class _Table:
         return 7000 + self.came_from(pid, "application")
 
     def unique(self, pid, fields):
-        """``(own unique id, the unique id of the process that started it)``."""
-        if self.parent(fields) != 1:
-            return pid + 1000, int(fields[1]) + 1000
-        return pid + 1000, 1 if self.came_from(pid, "launchd") else 999
+        """``(own unique id, its parent's)``: launchd's 1 for every orphan, whoever started it."""
+        parent = self.parent(fields)
+        return pid + 1000, 1 if parent == 1 else parent + 1000
 
 
 class _Library:

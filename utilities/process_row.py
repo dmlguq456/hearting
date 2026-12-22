@@ -636,11 +636,11 @@ def _darwin_open_files(pid):
 
 # What dispatch asks on macOS to say that a worker started, still runs, or left nothing behind.
 # Layouts and rules read from XNU (<sys/proc_info.h>, bsd/kern/proc_info.c, kern_sysctl.c).
-# PROC_PIDUNIQIDENTIFIERINFO: 56 bytes, this process's unique id at 16 and at 24 the unique id
-# of the process that started it, which stays when launchd adopts an orphan.
 # PROC_PIDCOALITIONINFO: 40 bytes, the resource coalition first. launchd gives each job and
-# application its own coalition, and every descendant stays in it.
-_UNIQUEINFO, _UNIQUEINFO_SIZE = 17, 56
+# application its own coalition, and every descendant stays in it, an orphan too (measured
+# 12-22: two orphans had the coalition of the ssh session that started them, Dock another).
+# The kernel keeps no other word of who started an orphan: PROC_PIDUNIQIDENTIFIERINFO names
+# launchd for it as for launchd's own children (same measurement).
 _COALITIONINFO, _COALITIONINFO_SIZE = 20, 40
 # PROC_PIDTASKINFO: 96 bytes, the resident size at 8.
 _TASKINFO, _TASKINFO_SIZE = 4, 96
@@ -679,12 +679,6 @@ def observed(pid: int) -> tuple[str, dict | None]:
     return "inaccessible", None
 
 
-def started_by(pid: int) -> tuple[int, int] | None:
-    """macOS: ``(its unique id, the unique id of the process that started it)``; None when unread."""
-    raw = _darwin_info(pid, _UNIQUEINFO, _UNIQUEINFO_SIZE)
-    return None if raw is None else struct.unpack_from("=QQ", raw, 16)
-
-
 def coalition(pid: int) -> int | None:
     """macOS: the coalition of the launchd job or application the process belongs to; None when unread."""
     raw = _darwin_info(pid, _COALITIONINFO, _COALITIONINFO_SIZE)
@@ -703,9 +697,10 @@ def lineage_environ(pid: int) -> list[bytes]:
 
     The kernel shows no environment of Apple's own programs (``/bin/sh``, ``/bin/sleep``). A
     process starts with its parent's, so the nearest live ancestor that shows one answers for
-    it. A lineage that begins at launchd or at another user's process carries none of ours:
-    empty. FileNotFoundError when the process is gone; PermissionError when it cannot be told,
-    which is an Apple program whose own parent has ended.
+    it. A lineage that begins at another user's process carries none of ours: empty.
+    FileNotFoundError when the process is gone; PermissionError when it cannot be told: an
+    Apple program under launchd is an orphan or launchd's own, and only ``coalition`` tells
+    another application's.
     """
     visibility, process = observed(pid)
     if visibility == "missing" or process is not None and process["state"] == "Z":
@@ -717,9 +712,6 @@ def lineage_environ(pid: int) -> list[bytes]:
         if entries:
             return entries
         if process["parent"] <= _LAUNCHD:
-            launchd, own = started_by(_LAUNCHD), started_by(process["pid"])
-            if launchd is not None and own is not None and own[1] == launchd[0]:
-                return []
             break
         try:
             os.kill(process["parent"], 0)

@@ -140,15 +140,11 @@ class ProcessRowTest(unittest.TestCase):
             buffer, answers.get(f"f{flavor}", {}).get((pid, arg) if flavor == 3 else pid, b""))
         return mock.patch.object(process_row, "_library", return_value=library)
 
-    def test_unique_ids_and_the_coalition_are_read_at_their_offsets(self):
-        unique = bytes(16) + struct.pack("=QQ", 9001, 1) + bytes(24)
+    def test_the_coalition_and_the_memory_are_read_at_their_offsets(self):
         task = struct.pack("=QQ", 1 << 40, 4096) + bytes(80)
-        with self.reads(f17={10: unique}, f20={10: struct.pack("=5Q", 77, 78, 0, 0, 0)}, f4={10: task}):
+        with self.reads(f20={10: struct.pack("=5Q", 77, 78, 0, 0, 0)}, f4={10: task}):
             self.assertEqual((process_row.resident_bytes(10), process_row.resident_bytes(11)), (4096, None))
-            self.assertEqual(process_row.started_by(10), (9001, 1))
-            self.assertEqual(process_row.coalition(10), 77)
-            self.assertIsNone(process_row.started_by(11))
-            self.assertIsNone(process_row.coalition(11))
+            self.assertEqual((process_row.coalition(10), process_row.coalition(11)), (77, None))
 
     def test_a_zombie_is_present_a_missing_process_is_missing_and_an_unread_one_is_neither(self):
         zombie = bytearray(136)
@@ -333,6 +329,21 @@ class ReapWatchTest(MacTest):
         self.assertEqual(self.own(), {})
 
     ORPHAN = "subprocess.run(['/bin/sh', '-c', '/bin/sleep 300 & exit 0'], start_new_session=True)"
+    LATE_EXEC = "subprocess.run(['/bin/sh', '-c', '(/bin/sleep 1; exec /bin/sleep 300) & exit 0'], start_new_session=True)"
+
+    def test_an_apple_orphan_is_unknown_whether_its_parent_ended_before_or_after_its_exec(self):
+        for left in (self.ORPHAN, self.LATE_EXEC):
+            with self.subTest(left=left):
+                self.start(sys.executable, "-c", "import subprocess\n" + left, env={TAG: "att-x"}).wait(30)
+                (orphan,) = wait_for(lambda: [pid for pid, line in self.own().items() if line.startswith("/bin/sleep 300")], 20)
+                self.assertEqual(self.ask('''
+import json, sys, process_row as R
+pid = int(sys.argv[1])
+try: told = [word.decode() for word in R.lineage_environ(pid)]
+except PermissionError: told = "unknown"
+print(json.dumps([R.row(pid)["parent"], told, R.coalition(pid) == 7000]))
+''', orphan), [1, "unknown", True])
+                self.end_all()
 
     def test_an_apple_orphan_nobody_can_attribute_is_named_and_left_alone_once_the_work_finished(self):
         meta, watcher = self.leave(self.ORPHAN)
@@ -356,14 +367,20 @@ class ReapWatchTest(MacTest):
                                   "print(json.dumps([q.state, q.blocker.split('=')[0]]))", json.dumps(meta)),
                          ["unverifiable", "blocker_pid"])
 
-    def test_what_launchd_or_another_application_started_never_holds_the_work(self):
-        for origin in ("launchd", "application"):
-            with self.subTest(origin=origin):
-                _meta, watcher = self.leave(
-                    f"import os; os.environ[{macos_host.ORIGIN!r}] = {origin!r}; " + self.ORPHAN, finished=False)
-                self.assertEqual(watcher.wait(30), 0)
-                self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
-                self.assertNotIn("attempt_descendant_residue", self.row())
+    def test_what_launchd_started_for_another_application_never_holds_the_work(self):
+        _meta, watcher = self.leave(
+            f"import os; os.environ[{macos_host.ORIGIN!r}] = 'application'; " + self.ORPHAN, finished=False)
+        self.assertEqual(watcher.wait(30), 0)
+        self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
+        self.assertNotIn("attempt_descendant_residue", self.row())
+
+    def test_an_apple_program_older_than_the_work_never_holds_it_though_they_share_an_application(self):
+        # The terminal application itself: launchd's child, and every session in it has its coalition.
+        self.start("/bin/sh", "-c", "/bin/sleep 300 & exit 0", start_new_session=True).wait(30)
+        time.sleep(1.1)  # a start is told in whole seconds
+        _meta, watcher = self.leave("", finished=False)
+        self.assertEqual(watcher.wait(30), 0)
+        self.assertEqual(self.row()["launch_outcome"], "governed-process-group-drained")
 
 
 class OrphanWatchTest(MacTest):
@@ -489,6 +506,7 @@ for event in ({"type": "item.completed", "item": {"type": "agent_message", "text
         env = {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "HOME": str(root), "AGENT_HOME": str(ROOT),
                "AGENT_ARTIFACT_ROOT": str(root / ".agent_reports"), "AGENT_DISPATCH_JOBS": str(jobs), "FAKE_RAN": str(root / "ran"),
                "AGENT_DISPATCH_ATTEMPT_ID": "att-parent", "XDG_STATE_HOME": str(root / "state"),
+               "FLEET_TITLE_DISABLE": "1",  # a title is asked of a real CLI on PATH, with its model
                "XDG_CONFIG_HOME": str(root / "config")}
         return ([sys.executable, "-c", cls.WRAPPER, str(ROOT), adapter, json.dumps(argv)],
                 {"cwd": repo, "env": env, "capture_output": True, "text": True, "timeout": 120}, jobs, attempt)
@@ -575,7 +593,7 @@ class UnitRouteTest(MacTest):
             subprocess.run(["git", "-C", str(project), *words], check=True, capture_output=True)
         env = {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "AGENT_HOME": str(ROOT), "HOME": str(self.root),
                "XDG_STATE_HOME": str(self.root / "state"), "XDG_CONFIG_HOME": str(self.root / "config"),
-               "FAKE_RAN": str(ran), "CLAUDE_CODE_SESSION_ID": SESSION, "CLAUDECODE": "1"}
+               "FAKE_RAN": str(ran), "CLAUDE_CODE_SESSION_ID": SESSION, "CLAUDECODE": "1", "FLEET_TITLE_DISABLE": "1"}
         done = subprocess.run([sys.executable, str(ROOT / "utilities/capability-route.py"), "compose", "--start", "--unit",
                                "general/explore", "--slug", "mac-unit", "--prompt-file", "brief.txt", "--pin", "worker=claude"],
                               cwd=project, env={**self.env, **env}, capture_output=True, text=True, timeout=180)
