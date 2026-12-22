@@ -130,9 +130,6 @@ def _directory(jobs):
     return Path(jobs).resolve().parent / 'automatic-replacements'
 
 
-_ROWS_MEMO = [None, None]
-
-
 def registry_text(jobs):
     """The registry text as ``Path.read_text().splitlines()`` from the pass observation.
 
@@ -150,22 +147,14 @@ def registry_text(jobs):
 
 
 def _rows(lines):
-    """Registry rows by attempt id. Callers re-read the same registry many times in one
-    process (a deliver pass alone asks a claim's disposition, its projection and its
-    recovery state for the same generation), so the last parse is reused while the
-    lines are unchanged: the identical lines object -- ``registry_text`` under one
-    read scope or one cached registry view, whose stat signature already kept the
-    file from being read again -- hits at once, and equal fresh lines hit by
-    content. Each call gets copies of the cached fields and metadata, so a caller
-    mutating what it received cannot pollute the memo (values are strings), and the
-    same lines always answer the same rows. The memo holds the one last generation
-    only; the next different generation replaces it."""
-    lines = tuple(lines)
-    key, cached = _ROWS_MEMO
-    if cached is None or (key is not lines and key != lines):
-        cached = _parse_rows(lines)
-        _ROWS_MEMO[:] = [lines, cached]
-    return {aid: (list(fields), dict(meta)) for aid, (fields, meta) in cached.items()}
+    """Rows of exactly these lines by attempt id; each call owns the rows it gets.
+
+    A row whose text the shared index (``registry_rows``) already parsed is copied from
+    there instead of parsed again, so a process holds one parsed registry however often it
+    asks and nothing is kept for the next call. The answer comes from ``lines`` alone: a
+    row the index has not seen, or saw with other text, is parsed here."""
+    held = _REGISTRY_ROWS_MEMO[1] or {}
+    return _parse_rows(lines, known={fields[5]: meta for fields, meta in held.values()})
 
 
 _REGISTRY_ROWS_MEMO = [None, None, None]
@@ -174,12 +163,12 @@ _REGISTRY_ROWS_MEMO = [None, None, None]
 def registry_rows(jobs):
     """Read-only rows by attempt id of one registry file, parsed once per file generation.
 
-    For lookups that never change the rows (Fleet's per-tick notice checks). The
-    rows come from the shared registry view, so a generation another reader already
-    parsed is not split or parsed again, and a rewrite that kept the leading rows
-    keeps their rows. A file the view cannot answer exactly as ``read_text`` would
-    (other line separators, invalid UTF-8) is read and parsed as text, memoized by
-    its stat. Callers must not mutate the returned rows."""
+    For lookups that never change the rows: Fleet's per-tick notice checks and the
+    replacement controller's reads that are not of the lock holder's own lines. The rows
+    come from the shared registry view, so a generation another reader already parsed is
+    not split or parsed again, and a rewrite that kept the leading rows keeps their rows.
+    A file the view cannot answer exactly as ``read_text`` would (other line separators,
+    invalid UTF-8) is read and parsed as text, memoized by its stat. Callers must not mutate the returned rows."""
     path = Path(jobs)
     demand_replacement_rows()
     view = registry_view(path)
@@ -206,14 +195,17 @@ def registry_rows(jobs):
     return cached
 
 
-def _parse_rows(lines, *, keep_fields=True):
-    """Rows by attempt id: ``(fields, meta)``, or ``(line index, meta)`` without fields."""
+def _parse_rows(lines, *, keep_fields=True, known=None):
+    """Rows by attempt id: ``(fields, meta)``, or ``(line index, meta)`` without fields.
+
+    ``known`` maps a row's metadata text to its already parsed metadata."""
     result = {}
     for index, line in enumerate(lines):
         fields = line.split('\t')
         if len(fields) != 6:
             continue
-        meta = DC.parse_registry_metadata(fields[5])
+        held = known.get(fields[5]) if known else None
+        meta = DC.parse_registry_metadata(fields[5]) if held is None else dict(held)
         aid = meta.get('attempt_id')
         if aid:
             if aid in result:
@@ -1863,7 +1855,7 @@ def accept_terminal_delivery_duty(jobs, aid):
     """
     jobs = Path(jobs)
     try:
-        rows = _rows(registry_text(jobs))
+        rows = registry_rows(jobs)
     except (OSError, UnicodeError, DC.DispatchContractError):
         return None
     row = rows.get(aid)
@@ -1901,7 +1893,7 @@ def recovery_delivery_state(jobs, aid):
     conflicting evidence stays ``unknown`` for the normal recovery path.
     """
     try:
-        rows = _rows(registry_text(jobs))
+        rows = registry_rows(jobs)
         index = source_reservation(jobs, aid)
         row = rows.get(aid)
         if row is None:
@@ -3312,8 +3304,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
     `resume_capacity` is set only by an explicit `start`: a usage-limit stop is replaced
     when the person resumes, never by a supervisor tick, so no loop of automatic launches exists.
     """
-    lines = Path(jobs).read_text().splitlines()
-    rows = _rows(lines)
+    rows = registry_rows(jobs)  # shared: read only; `claim` judges its own rows under the lock
     if aid not in rows:
         return {'state':'unavailable','reason':'replacement-source-missing'}
     fields, source = rows[aid]
@@ -3321,7 +3312,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
         if not resume_capacity:
             return {"state": "not-applicable"}
         if not _refusal_reselect(jobs, aid, source) and not _identity_refusal_reentry(
-                jobs, lines, aid, allow_registered=True):
+                jobs, Path(jobs).read_text().splitlines(), aid, allow_registered=True):
             return {"state": "not-applicable"}
     unit = source.get('capability') == 'unit'
     if unit and not resume_capacity:
@@ -3373,7 +3364,7 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                 allow_frame_peer=(kind == "capacity" and source.get("worker_type") == "frame"))
             if unit:
                 _settle_terminal_cleanup(jobs, rows, aid, source)
-                fields, source = _rows(registry_text(jobs))[aid]
+                fields, source = registry_rows(jobs)[aid]
                 death_proof(fields, source, jobs=jobs)
             if hold:
                 if unit and (pin := route_authority.sealed_pin_harness(current_route, worker_type=source['worker_type'])):
@@ -3619,7 +3610,7 @@ def _require_replacement_target(jobs, source, target, record):
 
 def _replacement_projection(jobs, attempts):
     """One checked walk supplies both current projection and launched history."""
-    rows = _rows(registry_text(jobs))
+    rows = registry_rows(jobs)
     effective = set(attempts)
     projected = []
     history = {}

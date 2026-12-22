@@ -1177,6 +1177,107 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(effective, {record['replacement_attempt_id']})
         self.assertEqual(lineage[0]['replacement_attempt_id'], record['replacement_attempt_id'])
 
+    # -- the controller reads the shared registry index, not a parse of its own --------------------
+    def _controller_run(self):
+        """A dead source and a finished bystander through claim, launch, re-read and delivery."""
+        self.write({**self.meta, 'delivery_intent': '1'})
+        self.write({**self.meta, 'attempt_id': 'att-plain', 'note': 'completed-marker', 'failure_class': 'pass',
+                    'launch_outcome': 'spawned', 'launch_started': '1'}, append=True)
+        both, commands, answers = {'att-source', 'att-plain'}, [], []
+
+        def launcher(command, **_kwargs):
+            commands.append(command)
+            record = R._read(next((R._directory(self.jobs)/'claims').glob('*.json')))
+            self._successor(record, self.meta, 'open', launch_started='1')
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        def ask():
+            answers.append(copy.deepcopy(R.advance_batch(
+                self.jobs, both, authority_check=lambda *_: True, run=launcher)))
+            answers.append([R.recovery_delivery_state(self.jobs, aid) for aid in sorted(both)])
+            answers.append(sorted(R.verified_replacement_history(self.jobs, 'att-source')))
+
+        answers.append([R.recovery_delivery_state(self.jobs, aid) for aid in sorted(both)])
+        answers.append([copy.deepcopy(R.accept_terminal_delivery_duty(self.jobs, aid)) for aid in sorted(both)])
+        ask()   # launches the one successor
+        ask()   # finds it running
+        lines = self.jobs.read_text().splitlines()
+        D._atomic_registry_replace(self.jobs, [
+            line.replace('\topen\t', '\tdone\t') + ',failure_class=pass,note=completed-marker'
+            if '\topen\t' in line else line for line in lines])
+        ask()   # and finished
+        return answers, commands
+
+    def _recorded(self):
+        # The lineage sidecar holds inode numbers and times; every other file is a decision.
+        return {str(path.relative_to(self.root)): path.read_bytes() for path in sorted(self.root.rglob('*'))
+                if path.is_file() and path.name != 'jobs.log.lineage.json'}
+
+    def test_shared_rows_give_the_same_answers_and_records_as_a_parse_of_its_own(self):
+        import dispatch_registry_cache as cache
+        with tempfile.TemporaryDirectory() as kept:
+            shutil.copytree(self.root, Path(kept)/'root')
+            with mock.patch.object(R, 'registry_rows', side_effect=lambda jobs: R._parse_rows(
+                    Path(jobs).read_text().splitlines())):
+                expected, expected_commands = self._controller_run()
+            recorded = self._recorded()
+            for path in self.root.iterdir():
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            shutil.copytree(Path(kept)/'root', self.root, dirs_exist_ok=True)
+        cache.clear_cache()
+        answers, commands = self._controller_run()
+        self.assertEqual(answers, expected)
+        self.assertEqual(commands, expected_commands)
+        self.assertEqual(self._recorded(), recorded)
+        # What was compared is the whole write path: one claim, one launch, one projected successor.
+        self.assertEqual(len(commands), 1)
+        successor = commands[0][commands[0].index('--attempt-id') + 1]
+        self.assertEqual(answers[-3][0], {'att-plain', successor})
+        self.assertEqual([edge['replacement_attempt_id'] for edge in answers[-3][1]], [successor])
+        self.assertTrue([name for name in recorded if '/claims/' in name])
+
+    def test_the_controller_leaves_the_shared_rows_as_they_were(self):
+        seen, real = [], R.registry_rows
+
+        def watched(jobs):
+            rows = real(jobs)
+            if not any(rows is held for held, _ in seen):
+                seen.append((rows, copy.deepcopy(rows)))
+            return rows
+        with mock.patch.object(R, 'registry_rows', side_effect=watched):
+            self._controller_run()
+        self.assertGreater(len(seen), 2)   # one per registry generation the run read
+        for rows, before in seen:
+            self.assertEqual(rows, before)
+        self.assertEqual(R.registry_rows(self.jobs), R._parse_rows(self.jobs.read_text().splitlines()))
+
+    def test_a_finished_attempt_is_answered_from_the_shared_rows_alone(self):
+        self._controller_run()
+        with mock.patch.object(R, '_rows', side_effect=AssertionError('took its own copy of the registry')):
+            self.assertEqual(R.advance_batch(self.jobs, {'att-plain'}, authority_check=lambda *_: True),
+                             ({'att-plain'}, [], []))
+            self.assertIsNone(R.accept_terminal_delivery_duty(self.jobs, 'att-plain'))
+            self.assertEqual(R.recovery_delivery_state(self.jobs, 'att-plain'), 'none')
+            self.assertEqual(len(R.effective_attempts(self.jobs, {'att-source'})[1]), 1)
+
+    def test_the_controller_sees_a_registry_written_between_two_calls(self):
+        record = self.claim()
+        successor = record['replacement_attempt_id']
+        refused = lambda command, **_kw: SimpleNamespace(returncode=1, stdout='', stderr='')
+        batch = lambda **kw: R.advance_batch(self.jobs, {'att-source'}, authority_check=lambda *_: True, **kw)
+        effective, lineage, attention = batch(run=refused)
+        self.assertEqual((effective, lineage, attention[0]['reason']),
+                         ({'att-source'}, [], 'replacement-launch-pending'))
+        no_launch = mock.Mock(side_effect=AssertionError('launched twice'))
+        self._successor(record, self.meta, 'open', launch_started='1')          # appended in place
+        effective, lineage, attention = batch(run=no_launch)
+        self.assertEqual((effective, lineage[0]['replacement_attempt_id'], attention), ({successor}, successor, []))
+        kept = [line for line in self.jobs.read_text().splitlines() if successor not in line.split('attempt_id=')[1]]
+        D._atomic_registry_replace(self.jobs, kept)                              # replaced by a new file
+        self.assertEqual(R.effective_attempts(self.jobs, {'att-source'}), ({'att-source'}, []))
+        self.assertEqual(R._advance(self.jobs, successor), {
+            'state': 'unavailable', 'reason': 'replacement-source-missing'})
+
     def test_slow_launcher_is_named_and_the_same_attempt_relaunches(self):
         import dispatch_lifecycle as L
         seen=[]
@@ -5181,46 +5282,44 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(sealed.read_bytes(), before_bytes)
 
 
-class RowsMemoTest(unittest.TestCase):
-    """The rows memo parses each registry generation once, answers like a fresh parse,
-    and hands out copies a caller cannot use to pollute the cached generation."""
+class RowsTest(unittest.TestCase):
+    """``_rows`` answers like a fresh parse of the lines it was given, borrows the rows the
+    shared index already parsed, and hands out copies a caller cannot use to change them."""
 
     LINES = ("t\tdone\t/r\t/w\tslug-a\tattempt_id=att-a,harness=codex",
              "malformed row",
              "t\topen\t/r\t/w\tslug-b\tattempt_id=att-b,parent_attempt_id=att-a",
              "t\tdone\t/r\t/w\tslug-c\tnote=no-attempt")
 
+    def _indexed(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs = Path(tmp.name)/'jobs.log'
+        jobs.write_text('\n'.join(self.LINES) + '\n')
+        return R.registry_rows(jobs)
+
     def test_rows_match_a_fresh_parse_and_callers_get_copies(self):
-        expected = {aid: (list(fields), dict(meta))
-                    for aid, (fields, meta) in R._parse_rows(self.LINES).items()}
+        expected = copy.deepcopy(R._parse_rows(self.LINES))
+        shared = self._indexed()
         first = R._rows(list(self.LINES))
         self.assertEqual(first, expected)
         first["att-a"][0][1] = "changed"
         first["att-a"][1]["harness"] = "changed"
         self.assertEqual(R._rows(self.LINES), expected)
-        key, cached = R._ROWS_MEMO
-        self.assertEqual(key, self.LINES)
-        self.assertEqual(cached, expected)
+        self.assertEqual(shared, expected)
 
-    def test_repeated_rows_for_one_generation_parse_once(self):
-        # One deliver pass asks for the same generation again and again (the
-        # claim disposition, its projection, each recovery state): only the
-        # first ask parses, whether the lines arrive as the same tuple object
-        # or as an equal fresh list, and a changed generation parses again.
-        real_parse = R._parse_rows
-        calls = []
-        def counting(lines, **kwargs):
-            calls.append(lines)
-            return real_parse(lines, **kwargs)
-        with mock.patch.object(R, "_parse_rows", side_effect=counting):
-            first = R._rows(self.LINES)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(R._rows(self.LINES), first)
-            self.assertEqual(R._rows(list(self.LINES)), first)
-            self.assertEqual(len(calls), 1)
-            changed = self.LINES + ("t\tdone\t/r\t/w\tslug-d\tattempt_id=att-d",)
-            self.assertIn("att-d", R._rows(changed))
-            self.assertEqual(len(calls), 2)
+    def test_a_row_the_shared_index_parsed_is_not_parsed_again(self):
+        # The lock-held readers ask from their own lines: only a row whose text the index
+        # has not parsed is parsed, and the answer is the one those lines give.
+        self._indexed()
+        changed = self.LINES + ("t\tdone\t/r\t/w\tslug-d\tattempt_id=att-d",)
+        moved = (self.LINES[0].replace("\tdone\t", "\tkilled\t"),) + self.LINES[1:]
+        for lines, parsed in ((self.LINES, 1), (changed, 2), (moved, 1)):   # 1: the row without an attempt id
+            with mock.patch.object(R.DC, "parse_registry_metadata", wraps=R.DC.parse_registry_metadata) as parse:
+                rows = R._rows(lines)
+            self.assertEqual(parse.call_count, parsed)
+            self.assertEqual(rows, R._parse_rows(lines))
+        self.assertEqual(rows["att-a"][0][1], "killed")
 
     def test_a_changed_registry_is_parsed_again_and_duplicates_stay_ambiguous(self):
         R._rows(self.LINES)
