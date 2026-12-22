@@ -4,7 +4,7 @@
 The one caller is the session-shell entry (`utilities/session-shell/entry.py`):
 every harness's window passes through its `main`, and a reopening command there
 detaches this module's `run`. The lookup of this session's still-running routes
-and the once-per-resume-generation mark live in `run`, so no hook timeout (the
+and the once-per-opening mark live in `run`, so no hook timeout (the
 SessionStart hook's 5 seconds) and no harness's first-turn start can lose the
 takeover, and two openings of the same session cannot start a route twice.
 `run` then does what a person did by hand for each such route:
@@ -37,11 +37,10 @@ except ImportError:  # a partial tree without it: no record
 HARNESSES = ("claude", "codex", "opencode")
 EVENT = "route-resume"
 START_TIMEOUT = 120
-# The detached `run` may briefly wait for the reopening's own ledger row (the
-# SessionStart hook records it; Codex's hook runs only at the first turn) and,
-# for a sidless reopening command, for the native process to prove its session
-# id. Both waits run in the detached child, never in the window's entry.
-RESUME_WAIT_S = 20.0
+# For a sidless reopening command the detached `run` waits for the native
+# process to prove its session id; that wait runs in the detached child, never
+# in the window's entry. Nothing waits for the hook's ledger row: this opening
+# is identified by the entry process itself (see `_launch_key`).
 SID_WAIT_S = 180.0
 _POLL_S = 0.25
 SPAWN_MARKER = "HEARTING_ROUTE_RESUME_SPAWNED"
@@ -272,9 +271,9 @@ def spawn_from_entry(harness, native_args, *, env=None, parent_pid=None):
         command = [sys.executable, str(Path(__file__).resolve()), "run", "--harness", harness]
         if sid:
             command += ["--sid", sid]
-        elif isinstance(parent_pid, int) and parent_pid > 1:
+        if isinstance(parent_pid, int) and parent_pid > 1:
             command += ["--parent-pid", str(parent_pid)]
-        else:
+        elif not sid:
             return False
         end_with_test(subprocess.Popen(
             command, env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -284,62 +283,45 @@ def spawn_from_entry(harness, native_args, *, env=None, parent_pid=None):
         return False
 
 
-def _wait_resume(harness, sid, timeout=None):
-    """The reopening's ledger row, once the hook records it; None after the wait.
+def _launch_key(pid):
+    """This opening's identity: the entry process's pid and birth tick.
 
-    The row is the generation identity the once-mark dedupes on. Codex records
-    it only at its first turn and a loaded hook can be cancelled before it, so
-    expiry is a result, not a failure: `run` then marks without a generation.
+    The entry already has both before anything else runs, so deduping on them
+    needs no ledger row from a later hook (which may run seconds late, at the
+    first turn, or never when cancelled): a re-exec of the same entry process
+    keeps pid and birth, so it is automatically the same opening, and every
+    other opening — even one whose hook was cancelled twice — is a new one.
     """
-    import session_resume
-    deadline = time.monotonic() + max(0.0, RESUME_WAIT_S if timeout is None else timeout)
-    while True:
-        try:
-            resume = session_resume._resume(harness, sid)
-        except Exception:
-            resume = None
-        if resume is not None or time.monotonic() >= deadline:
-            return resume
-        time.sleep(_POLL_S)
+    start = None
+    try:
+        start = (Path("/proc") / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19].decode()
+    except (OSError, ValueError, IndexError):
+        pass
+    return {"pid": pid, "start": start}
 
 
-def _claim_once(harness, sid, resume):
-    """Record this generation's takeover under the seat lock; False if already recorded."""
+def _claim_once(harness, sid, launch):
+    """Record this opening's takeover under the seat lock; False if already recorded.
+
+    Only the same opening (same entry process) is refused. Whether a later,
+    different opening may start the same route again is `start`'s own judgment
+    (a second `start` on a live owner is a no-op there), so no time window or
+    extra mark is added here to refuse it.
+    """
     try:
         import session_tidy as tidy
         import session_resume
-        generation = resume.get("session_seq") if resume else None
         seat = session_resume._seat(harness, sid)
         with tidy.session_state_lock(seat):
             _seat_key, _raw, rows = session_resume._ledger(harness, sid)
-            marks = [r for r in rows if r.get("event") == EVENT
-                     and (r.get("harness"), r.get("sid")) == (harness, sid)]
-            if generation is not None:
-                if any(r.get("session_seq") == generation for r in marks):
-                    return False
-            elif marks and not _newer_start(rows, marks[-1].get("ts")):
-                # No generation row yet (Codex before its first turn): a rapid
-                # second opening of the same session is the same takeover.
+            if any(r.get("event") == EVENT and (r.get("harness"), r.get("sid")) == (harness, sid)
+                   and r.get("launch_process") == launch for r in rows):
                 return False
             tidy._append_ledger_entry(seat, {"event": EVENT, "harness": harness, "sid": sid,
-                                             "ts": resume.get("ts") if resume else time.time(),
-                                             "session_seq": generation})
+                                             "ts": time.time(), "launch_process": launch})
         return True
     except Exception:
         return False
-
-
-def _newer_start(rows, ts):
-    """A start row for this ledger newer than `ts` (a later reopening generation)."""
-    if not isinstance(ts, (int, float)):
-        return True
-    for row in rows:
-        if row.get("event") == "start" and isinstance(row.get("ts"), (int, float)) and row["ts"] > ts:
-            return True
-        if row.get("event") == "summary" and isinstance(row.get("latest_start_at"), (int, float)) \
-                and row["latest_start_at"] > ts:
-            return True
-    return False
 
 
 def _direct_children(pid):
@@ -493,13 +475,14 @@ def _notify_blocked(harness, sid, entry):
 
 
 def run(harness, sid=None, *, parent_pid=None):
-    """Take over this session's running routes, once per reopening.
+    """Take over this session's running routes, once per opening.
 
     The lookup and the once-mark are here, in the detached child the entry
-    spawns: no running route means no mark and no start; a generation already
-    marked (a rapid second opening) starts nothing again. Each start runs
-    anchored on exactly this session, oldest first, so the newest receipt is
-    saved last.
+    spawns: no running route means no mark and no start; this same opening
+    (the entry process, re-exec included) starts nothing twice, while a later
+    different opening proceeds and leaves the repeat question to `start`
+    itself. Each start runs anchored on exactly this session, oldest first,
+    so the newest receipt is saved last.
     """
     if harness not in HARNESSES:
         return []
@@ -510,7 +493,8 @@ def run(harness, sid=None, *, parent_pid=None):
     routes = open_routes(harness, sid)
     if not routes:
         return []
-    if not _claim_once(harness, sid, _wait_resume(harness, sid)):
+    launch_pid = parent_pid if isinstance(parent_pid, int) and parent_pid > 1 else os.getpid()
+    if not _claim_once(harness, sid, _launch_key(launch_pid)):
         return []
     env = child_env(harness, sid)
     results = []

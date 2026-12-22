@@ -38,12 +38,7 @@ class _Base(unittest.TestCase):
         self.env = self.iso.patched_environ()
         self.env.__enter__()
         self.addCleanup(self.env.__exit__, None, None, None)
-        # The detached wait for the hook's ledger row is the production path's
-        # business; these tests record the row themselves (or exercise the
-        # no-row fallback), so the wait is not waited out.
-        wait = mock.patch.object(srr, "RESUME_WAIT_S", 0)
-        wait.start()
-        self.addCleanup(wait.stop)
+
         os.environ["FLEET_ROUTE_CHAIN_DIR"] = str(self.iso.root / "chain")
         os.environ["FLEET_SESSION_REGISTRY_DIR"] = str(self.iso.root / "registry")
         self.jobs = self.iso.root / "dispatch" / "jobs.log"
@@ -214,7 +209,7 @@ class SpawnFromEntryTest(_Base):
         self.assertEqual(popen.call_count, 1)
         command, kwargs = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual(command[1:], [str(Path(srr.__file__).resolve()), "run", "--harness", "claude",
-                                       "--sid", SID])
+                                       "--sid", SID, "--parent-pid", "4242"])
         self.assertTrue(kwargs["start_new_session"] and kwargs["close_fds"])
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
 
@@ -240,35 +235,70 @@ class SpawnFromEntryTest(_Base):
 
 
 class ClaimOnceTest(_Base):
-    """`run` looks up and marks once per resume generation, then starts."""
+    """`run` looks up and marks once per opening, then starts.
+
+    An opening is identified by its entry process (pid + birth), never by the
+    hook's ledger row: at entry time that row is still the previous opening's
+    (or absent), and deduping on it skipped every second reopening.
+    """
 
     def record_resume(self, seq, ts=100.0):
         seat = session_resume._seat("claude", SID)
         st._append_ledger_entry(seat, {"event": "start", "harness": "claude", "sid": SID,
                                        "source": "resume", "ts": ts, "session_seq": seq, "prompt_seq": seq})
 
+    def opening(self, harness="claude"):
+        """One entry process of a window opening: a real pid with a real birth tick."""
+        child = subprocess.Popen(["bash", "-c", f"exec -a {harness} {sys.executable} -c 'import time; time.sleep(30)'"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(child.kill)
+        return child
+
+    def prior_mark(self, harness, pid):
+        """The previous opening's takeover mark, as `run` left it in the ledger."""
+        seat = session_resume._seat(harness, SID)
+        st._append_ledger_entry(seat, {"event": srr.EVENT, "harness": harness, "sid": SID,
+                                       "ts": 1.0, "launch_process": srr._launch_key(pid)})
+
     def completed(self):
         return subprocess.CompletedProcess([], 0, stdout="", stderr="")
 
-    def test_same_generation_starts_once_and_a_later_one_again(self):
-        self.route("a", owner="running")
-        self.record_resume(3)
-        with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
-            self.assertEqual(len(srr.run("claude", SID)), 1)
-            self.assertEqual(srr.run("claude", SID), [])          # rapid second opening: nothing again
-        self.assertEqual(run.call_count, 1)
-        self.record_resume(4, ts=200.0)                            # a later reopening is a new generation
-        with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
-            self.assertEqual(len(srr.run("claude", SID)), 1)
-        self.assertEqual(run.call_count, 1)
+    def test_previous_openings_mark_does_not_skip_this_opening(self):
+        # The ledger's newest resume row at entry time is the previous
+        # opening's, and this opening's start row is not recorded yet (the
+        # hook runs seconds later, at the first turn, or never). The previous
+        # mark must not skip this takeover — for every harness.
+        for harness in srr.HARNESSES:
+            self.route(harness + "-prev", harness=harness, owner="running")
+            self.prior_mark(harness, self.opening(harness).pid)
+            current = self.opening(harness)
+            _seat_key, _raw, rows = session_resume._ledger(harness, SID)
+            self.assertFalse([r for r in rows if r.get("event") == "start"], harness)
+            with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
+                results = srr.run(harness, SID, parent_pid=current.pid)
+            self.assertEqual([r["state"] for r in results], ["started"], harness)
+            self.assertEqual(run.call_count, 1, harness)
 
-    def test_no_generation_row_yet_still_starts_once(self):
-        # Codex before its first turn (or a cancelled hook): no resume row, so
-        # `run` marks without a generation; a rapid second opening is refused.
+    def test_two_openings_without_any_start_row_both_take_over(self):
+        # The hook was cancelled twice running: no start row was ever recorded,
+        # yet two different openings each take over (a repeat `start` on the
+        # same route is `start`'s own no-op judgment, not this mark's).
         self.route("a", owner="running")
         with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
-            self.assertEqual(len(srr.run("claude", SID)), 1)
-            self.assertEqual(srr.run("claude", SID), [])
+            self.assertEqual(len(srr.run("claude", SID, parent_pid=self.opening().pid)), 1)
+            self.assertEqual(len(srr.run("claude", SID, parent_pid=self.opening().pid)), 1)
+        self.assertEqual(run.call_count, 2)
+        _seat_key, _raw, rows = session_resume._ledger("claude", SID)
+        self.assertFalse([r for r in rows if r.get("event") == "start"])
+
+    def test_same_opening_twice_starts_once(self):
+        # The same entry process again (its re-exec) is the same opening.
+        self.route("a", owner="running")
+        current = self.opening()
+        with mock.patch.object(srr.subprocess, "run", return_value=self.completed()) as run:
+            self.assertEqual(len(srr.run("claude", SID, parent_pid=current.pid)), 1)
+            self.assertEqual(srr.run("claude", SID, parent_pid=current.pid), [])
         self.assertEqual(run.call_count, 1)
 
     def test_no_running_route_marks_nothing(self):
@@ -372,15 +402,17 @@ class RunTest(_Base):
                                    reason="replacement-owner-child-unsettled"))
         with mock.patch.object(srr.subprocess, "run", return_value=blocked), \
              mock.patch("session_notice.notify") as again:
-            self.assertEqual(srr.run("claude", SID), [])   # same generation: not started again
+            self.assertEqual(srr.run("claude", SID), [])   # same opening: not started again
         again.assert_not_called()
-        seat = session_resume._seat("claude", SID)
-        st._append_ledger_entry(seat, {"event": "start", "harness": "claude", "sid": SID,
-                                       "source": "resume", "ts": time.time() + 60,
-                                       "session_seq": 9, "prompt_seq": 9})
+        # A later, different opening (a new entry process) takes over again and
+        # reuses the same notice key, so the session still hears it once.
+        child = subprocess.Popen(["bash", "-c", f"exec -a claude {sys.executable} -c 'import time; time.sleep(30)'"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(child.kill)
         with mock.patch.object(srr.subprocess, "run", return_value=blocked), \
              mock.patch("session_notice.notify") as again:
-            srr.run("claude", SID)
+            srr.run("claude", SID, parent_pid=child.pid)
         self.assertEqual(again.call_args.kwargs["key"], key)
 
     def test_timeout_and_exec_failure_are_recorded_and_the_walk_continues(self):
