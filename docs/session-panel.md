@@ -192,6 +192,7 @@ auxiliary detail, route line, worker box (`closed`, the default, `open`, or
 and the light over the rule; `border`: one arc round the frame; `scanners`: a
 wide wave round it; `off`), theme (terminal, light terminal, or monochrome),
 and shade (none, light, or medium). The panel keeps a backup when saving `session-shell.json`.
+Fleet takes its light colors from the same `light terminal` choice, the next time it opens.
 Outside the popup, dragging the side boundary resizes and saves the panel.
 
 Under **Models**, open a harness and a profile. Select the model, then its effort. You can also
