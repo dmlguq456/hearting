@@ -840,6 +840,252 @@ class BusyClaudeHookTest(IndexTestCase):
         self.assertEqual([entry["ref"] for entry in shown], [first, second])
 
 
+class SupervisorWindowBoundaryTest(IndexTestCase):
+    """A window that keeps working takes a new message at its next tool boundary (12-24).
+
+    The shape is a supervisor's: delay notices whose message has long arrived, many messages it
+    sent to other windows, and one new message for it. None of 89 messages reached that window
+    between its tools, although it ran 103 tools in 40 minutes: each boundary spent its whole
+    budget on rows with nothing left to do, and the new message is the newest of them all."""
+
+    target = {"harness": "claude", "session_id": "supervisor-window"}
+    ENDED, SENT = 30, 50
+    # What one step cost on that window's records: following another window's row to its session
+    # without a shared reading, loading this module again for a duty store, one durable row write.
+    FOLLOW_S, RELOAD_S, WRITE_S = 0.030, 0.048, 0.020
+
+    def setUp(self):
+        super().setUp()
+        import peer_obligations
+        self.duties = peer_obligations.ObligationStore()
+
+    def delay_notice(self, number, *, recipient=None):
+        original = "%032x" % (0xde1a << 32 | number)
+        return peer_message.prepare_peer_message(
+            "[notice] Your peer message ref %s is still pending delivery." % original,
+            self.sender, recipient or self.target, defer=True, receipt="sender-delay-notice",
+            refs=["delay-notice:" + original, original])[1]
+
+    def end_duty(self, ref, *, state="complete", reason="delay-original-settled"):
+        """End the message's own delivery duty without a delivery, as the runner does."""
+        row = peer_message._read_pending(ref)
+        duty = self.duties.create("message-" + ref, "message", {"server": "default"}, {
+            "ref": ref, "body_digest": row["body_sha256"], "refs": row["refs"],
+            "from": row["from"], "to": row["to"]})
+        self.duties.update_message_checkpoint(
+            duty["id"], expected_revision=duty["revision"], state=state,
+            delivery="not-required" if state == "complete" else "failed", cleanup="complete",
+            observation={"ref": ref, "reason": reason})
+        self.assertTrue(self.duties.message_delivery_terminal(row))
+
+    def sent_away(self, number):
+        """A request this window sent to another one: its receiver is read through the lineage."""
+        return peer_message.prepare_peer_message(
+            f"to another window {number}", self.target, {"harness": "claude", "session_id": f"window-{number}"},
+            defer=True, refs=["peer-request:rq-%06x:1:request" % number])[1]
+
+    def rebuild(self):
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=60)["complete"])
+
+    def supervisor_rows(self, recipient=None):
+        """The rows end after the runner's last index pass: only a boundary can find that out."""
+        ended = [self.delay_notice(number, recipient=recipient) for number in range(self.ENDED)]
+        sent = [self.sent_away(number) for number in range(self.SENT)]
+        self.rebuild()
+        for ref in ended:
+            self.end_duty(ref)
+        return ended, sent, self.pending("the new message", recipient=recipient or self.target)[1]
+
+    @contextlib.contextmanager
+    def measured_costs(self):
+        """Boundary time counted from the steps it takes, not from this machine's load."""
+        import importlib.machinery
+        import peer_request
+        spent = SimpleNamespace(seconds=0.0)
+        follow, save = peer_request.follow, peer_message._save_pending
+        load = importlib.machinery.SourceFileLoader.exec_module
+
+        def charged_follow(endpoint, *, read_context=None):
+            spent.seconds += 0 if read_context is not None else self.FOLLOW_S
+            return follow(endpoint, read_context=read_context)
+
+        def charged_save(*args, **kwargs):
+            spent.seconds += self.WRITE_S
+            return save(*args, **kwargs)
+
+        def charged_load(loader, module):
+            spent.seconds += self.RELOAD_S if loader.path.endswith("peer-message.py") else 0
+            return load(loader, module)
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: spent.seconds})
+        with mock.patch.object(peer_request, "follow", charged_follow), \
+                mock.patch.object(peer_message, "_save_pending", charged_save), \
+                mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", charged_load), \
+                mock.patch.object(peer_message, "time", clock):
+            yield spent
+
+    def boundary(self, recipient=None, *, deadline=None):
+        out = io.StringIO()
+        shown = peer_message.emit_peer_context(recipient or self.target, "PostToolUse", native_delivery=True,
+                                               stream=out, deadline=deadline)
+        return [row["ref"] for row in shown or ()], out.getvalue()
+
+    def ended_entries(self, recipient=None):
+        recipient = recipient or self.target
+        entries = json.loads(self.index_path(recipient).read_text(encoding="utf-8"))["rows"]
+        return {entry["ref"] for entry in entries if entry.get("ended")}
+
+    def test_one_tool_boundary_carries_a_new_message_past_ended_and_sent_rows(self):
+        for harness in ("claude", "opencode"):
+            with self.subTest(harness=harness):
+                recipient = {"harness": harness, "session_id": harness + "-supervisor-window"}
+                ended, _sent, new = self.supervisor_rows(recipient)
+                before = {ref: peer_message._pending_path(ref).read_bytes() for ref in ended}
+                with self.measured_costs() as spent:
+                    shown, text = self.boundary(recipient, deadline=2.5)
+                print(f"supervisor window boundary ({harness}): {spent.seconds:.3f}s of its measured steps")
+                self.assertEqual(shown, [new])
+                self.assertIn("the new message", text)
+                self.assertEqual(peer_message._read_pending(new)["receipt"], "exact-peer-ref")
+                self.assertLess(spent.seconds, 1.0)
+                # An ended row is no receipt: it is passed by, never rewritten as received.
+                self.assertEqual({ref: peer_message._pending_path(ref).read_bytes() for ref in ended}, before)
+                for ref in ended:
+                    self.duties._record_path("message-" + ref).unlink()
+                    peer_message._pending_path(ref).unlink()
+
+    def test_an_ended_row_leaves_the_candidates_once_a_boundary_has_passed_it(self):
+        cases = [("claude", [self.target]), ("opencode", [{"harness": "opencode", "session_id": "oc-window"}]),
+                 ("codex", [{"harness": "codex", "session_id": "cx-window"}])]
+        for harness, (recipient,) in cases:
+            with self.subTest(harness=harness):
+                ended = {self.delay_notice(100 + number, recipient=recipient) for number in range(4)}
+                self.rebuild()
+                self.assertEqual(self.ended_entries(recipient), set())
+                for ref in ended:
+                    self.end_duty(ref)
+                with mock.patch.object(peer_message, "deliver_pending_codex") as sent_to_codex:
+                    self.assertEqual(self.boundary(recipient), ([], ""))
+                    self.assertEqual(self.ended_entries(recipient), ended)
+                    with _PendingRowOpens() as meter:
+                        self.assertEqual(self.boundary(recipient), ([], ""))
+                self.assertEqual(meter.names, [])
+                sent_to_codex.assert_not_called()
+
+    def test_the_runners_index_pass_marks_what_was_already_over(self):
+        ended, sent = self.delay_notice(1), self.sent_away(1)
+        own = self.delay_notice(2, recipient=self.sender)  # over for its recipient, sent by the same session
+        for ref in (ended, own):
+            self.end_duty(ref)
+        live = self.pending("still wanted", recipient=self.target)[1]
+        self.rebuild()
+        self.assertEqual(self.ended_entries(), {ended})
+        payload = json.loads(self.index_path(self.sender).read_text(encoding="utf-8"))
+        self.assertEqual([entry["ref"] for entry in payload["rows"] if entry.get("ended")], [own])
+        self.assertFalse(any(entry.get("ended") for entry in payload["sent"]), "the sender's list keeps its rows")
+        with _PendingRowOpens() as meter:
+            self.assertEqual(self.boundary()[0], [live])
+        self.assertNotIn(ended + ".json", meter.names)
+        self.assertIn(sent + ".json", meter.names)
+
+    def test_a_row_written_after_its_mark_is_looked_at_again(self):
+        for number, interrupted in enumerate((False, True)):
+            with self.subTest(index_write_interrupted=interrupted):
+                ref = self.delay_notice(number)
+                self.end_duty(ref)
+                self.assertEqual(self.boundary()[0], [])
+                self.assertIn(ref, self.ended_entries())
+                self.duties._record_path("message-" + ref).unlink()  # nothing says it is over any more
+                guard = (mock.patch.object(peer_message, "_update_recipient_index") if interrupted
+                         else contextlib.nullcontext())
+                with guard, peer_message.pending_lock(ref):
+                    peer_message._save_pending(dict(peer_message._read_pending(ref), receipt="written-again"))
+                self.assertEqual(self.boundary()[0], [ref])
+
+    def test_what_it_sent_is_read_after_the_claims_in_the_time_left(self):
+        _ended, sent, new = self.supervisor_rows()
+        late = sent[0]
+        with peer_message.pending_lock(late):
+            peer_message._save_pending(dict(peer_message._read_pending(late), created=time.time() - 7200))
+        steps = []
+        read, reserve = peer_message._read_pending, peer_message.reserve_pending_herdr
+
+        def reading(ref, **kwargs):
+            steps.extend(["sent"] if ref in sent else [])
+            return read(ref, **kwargs)
+
+        def reserving(*args, **kwargs):
+            steps.append("claim")
+            return reserve(*args, **kwargs)
+
+        with mock.patch.object(peer_message, "_read_pending", reading), \
+                mock.patch.object(peer_message, "reserve_pending_herdr", reserving):
+            shown, text = self.boundary()
+        self.assertEqual(shown, [new])
+        self.assertEqual(steps[:2], ["claim", "sent"])
+        self.assertEqual(steps.count("claim"), 1)
+        self.assertIn(f"ref {late[:8]}", text)
+        self.assertIn("1시간 이상 전달 미확인", text)
+
+    def test_no_time_left_after_the_claims_keeps_the_late_notice_for_the_next_boundary(self):
+        late = self.sent_away(1)
+        with peer_message.pending_lock(late):
+            peer_message._save_pending(dict(peer_message._read_pending(late), created=time.time() - 7200))
+        new = self.pending("the new message", recipient=self.target)[1]
+        self.rebuild()
+        reserve = peer_message.reserve_pending_herdr
+        with self.measured_costs() as spent:
+            def slow_claim(*args, **kwargs):
+                claimed = reserve(*args, **kwargs)
+                spent.seconds = 2.5
+                return claimed
+
+            with mock.patch.object(peer_message, "reserve_pending_herdr", slow_claim):
+                shown, text = self.boundary(deadline=2.5)
+        self.assertEqual(shown, [new])
+        self.assertNotIn("1시간 이상 전달 미확인", text)
+        self.assertNotIn("sender_notice_at", peer_message._read_pending(late))
+        self.assertIn(f"ref {late[:8]}", self.boundary()[1])
+
+    def test_ended_rows_between_one_senders_messages_keep_their_order(self):
+        first = self.pending("first", recipient=self.target)[1]
+        for number in range(3):
+            self.end_duty(self.delay_notice(number))
+        second = self.pending("second", recipient=self.target)[1]
+        self.assertEqual(self.boundary()[0], [first, second])
+        self.assertEqual(self.boundary(), ([], ""))
+
+    def test_ended_rows_hold_none_of_a_codex_callbacks_three_places(self):
+        recipient = {"harness": "codex", "session_id": "cx-window"}
+        for number in range(3):
+            self.end_duty(self.delay_notice(number, recipient=recipient))
+        withdrawn = [self.pending(f"withdrawn {number}", recipient=recipient)[1] for number in range(3)]
+        # Its session had ended and was opened again: the queue still takes this one, as before.
+        reopened = self.pending("cancelled while the session was closed", recipient=recipient)[1]
+        self.end_duty(reopened, state="cancelled", reason="recipient-session-ended")
+        new = self.pending("the new message", recipient=recipient)[1]
+        with mock.patch.object(peer_message, "_request_withdrawn", lambda row: row["ref"] in withdrawn), \
+                mock.patch.object(peer_message, "deliver_pending_codex") as deliver:
+            peer_message.retry_pending_codex(recipient)
+        self.assertEqual({call.args[0] for call in deliver.call_args_list}, {reopened, new})
+
+    def test_a_duty_store_per_row_loads_this_module_once(self):
+        import importlib.machinery
+        import peer_obligations
+        load, loaded = importlib.machinery.SourceFileLoader.exec_module, []
+
+        def counted(loader, module):
+            loaded.append(Path(loader.path).name)
+            return load(loader, module)
+
+        with mock.patch.dict(sys.modules), \
+                mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", counted):
+            sys.modules.pop("_peer_obligations_session_notice", None)
+            roots = {peer_obligations.ObligationStore().state_root for _ in range(5)}
+        self.assertEqual(roots, {self.dispatch_root.resolve()})
+        self.assertEqual(loaded.count("peer-message.py"), 1)
+
+
 class BoundedScanTest(IndexTestCase):
     """What a hook boundary may read: rows naming its endpoints, until its deadline."""
 
