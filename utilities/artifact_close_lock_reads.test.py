@@ -10,6 +10,7 @@ and expects the answer a full rescan gives.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import fcntl
 import importlib.util
 import json
 import shutil
@@ -170,6 +171,28 @@ class CloseLockReadsTest(CloseFixture):
                 self.assertEqual(self.status_of(result["cycle_id"]), "sealed")
             return close_it
         self._measure(between)
+
+    def test_a_close_that_never_waits_finds_the_lock_held_before_those_reads(self):
+        """The background sweep closes with ``lock_timeout=0``: held, it leaves without them."""
+        result, _binding = self.ready()
+
+        def close():
+            with mock.patch.object(inline_finish, "settled_slots", wraps=inline_finish.settled_slots) as slots, \
+                    mock.patch.object(loc, "scan_before_lock", wraps=loc.scan_before_lock) as scan:
+                try:
+                    status = P.finalize(self.root, cycle_id=result["cycle_id"], state="completed",
+                                        lock_timeout=0)["status"]
+                except adm.AdmissionBusy:
+                    status = "busy"
+            return status, slots.call_count, scan.call_count
+
+        path = adm._lock_file_path(self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as held:   # another process's lock: its own open file
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(close(), ("busy", 0, 0))
+        self.assertEqual(close(), ("sealed", 1, 1))
+        self.assertFalse(adm.holds_lock(self.root))
 
 
 class WriteAfterTheReadTest(CloseFixture):
