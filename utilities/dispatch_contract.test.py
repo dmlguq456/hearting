@@ -5630,6 +5630,14 @@ def denied_chain(test, levels, *, env, hide=False, zombie=False, extra=()):
         root.stdout.close()
 
 
+def scan_only(test,own):
+ """A scan of the host's processes finds only the PIDs in ``own``: a shared host runs other tasks' denied ones."""
+ listed=Path.iterdir
+ patcher=mock.patch.object(Path,"iterdir",lambda path:(
+  entry for entry in listed(path) if str(path)!="/proc" or not entry.name.isdigit() or int(entry.name) in own))
+ patcher.start();test.addCleanup(patcher.stop)
+
+
 class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
  """A same-UID process whose environment cannot be read is outside an attempt when its nearest
  readable ancestor, reached over denied same-UID parents only, carries another attempt's tag,
@@ -5643,11 +5651,8 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
                   attempt_id=unique_attempt_id("att-younger-ancestor"),launch_lifecycle="detached")
   proc.terminate();proc.wait(timeout=5)
   self.other=unique_attempt_id("att-other-task")
-  self.own=set()     # this test's processes, all that a scan here finds: a shared host runs other tasks' denied ones
-  listed=Path.iterdir
-  patcher=mock.patch.object(Path,"iterdir",lambda path:(
-   entry for entry in listed(path) if str(path)!="/proc" or not entry.name.isdigit() or int(entry.name) in self.own))
-  patcher.start();self.addCleanup(patcher.stop)
+  self.own=set()     # this test's processes
+  scan_only(self,self.own)
   time.sleep(0.05)   # every chain below is born at a later clock tick than this attempt
 
  @contextlib.contextmanager
@@ -5940,6 +5945,8 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
   self.recorded=dict(self.plain,**D.launch_cgroup_values(self.LAUNCH,self.NS))
   self.late=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])
   self.addCleanup(self.late.wait,5);self.addCleanup(self.late.terminate)
+  self.own={self.late.pid}
+  scan_only(self,self.own)
 
  def denied(self):
   real=Path.read_bytes
@@ -6015,6 +6022,7 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
  def test_a_readable_tag_still_wins_over_a_service_cgroup(self):
   with ready_tagged_process(self,self.recorded["attempt_id"]) as tagged, \
        self.denied(),self.cgroup(self.DBUS),self.same_ns():
+   self.own.add(tagged.pid)
    verdict=D.attempt_process_quiescence(self.recorded,terminal_receipt=True)
    self.assertEqual((verdict.state,verdict.reason,verdict.pid),("live","attempt-descendant-live",tagged.pid))
 
