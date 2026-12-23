@@ -4067,16 +4067,20 @@ The receiving server delivers it as its own: its records resolve the address, se
 message, hold the one delivery duty and the exact receipt; the sender keeps a ledger row and
 no pending copy. The window shows the sender's server after its number (`— [74] @moving4`),
 and the agent's reply address carries it, so an answer returns the same way. `prompted=true`
-still means only the exact receipt; `queued` means the other server holds the message.
+still means only the exact receipt; `queued` means the other server holds the message. That
+server answers as soon as it has sealed the message and its duty, before any window is tried,
+and its runner delivers, so a slow window does not leave the sender without an answer.
 The body, the address and the sender travel as JSON on standard input, so nothing of them is on
 a command line and no path has to exist on both servers. Only ssh that is already open is
 used (`BatchMode`, strict host keys, no known-hosts write); no key or login is copied.
 Each call has a fixed limit (8 seconds to look up, 15 to send). A server that is off, closed
 to ssh, without Hearting, on a release that predates this, or without that session is named
 with its reason, the exit is non-zero, and nothing is recorded as sent. "Not sent" is said only
-when ssh itself reports that the command did not run there; a send that timed out or whose
-connection broke off is `unverified`, because it may have arrived, and the same text sent again
-can go in twice once that session has taken it. When the receiving server cannot open ssh back,
+when ssh itself reports that the command did not run there. A send with no answer at all (timed
+out, or the connection broke off before one) is `unverified`: run the same command again. The
+sender fixes each message's ref and its ledger row keeps it while unconfirmed, so for a day the
+same text to the same address is that same message: the server that holds it says what became of
+it and takes nothing in twice. When the receiving server cannot open ssh back,
 the send says so. The one-hour and ended-recipient notices go back over one such call, tried
 once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
 read, none is sent. Not covered: a request

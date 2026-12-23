@@ -5779,12 +5779,16 @@
    "ko": "run {count}건"
   },
   "notice.servers.carried": {
-   "en": "next: nothing to resend - {server} delivers ref={ref} once that session can take input",
-   "ko": "다음: 다시 보낼 것 없음 - 그 세션이 입력을 받을 수 있게 되면 {server}이(가) ref={ref}을(를) 전달합니다"
+   "en": "sent: {server} holds the message and delivers it once that session can take input. Nothing to resend (ref={ref})",
+   "ko": "보냈습니다: {server}이(가) 글을 받아 두었고, 그 세션이 입력을 받을 수 있게 되면 전달합니다. 다시 보낼 것 없음 (ref={ref})"
   },
   "notice.servers.connection_lost": {
    "en": "the connection broke off",
    "ko": "연결이 중간에 끊김"
+  },
+  "notice.servers.delivery_given_up": {
+   "en": "that session ended before it took this message, so its delivery was given up; change the text to send a new one",
+   "ko": "그 세션이 이 글을 받기 전에 끝나 전달을 그만둠. 새로 보내려면 글을 조금 바꾸세요"
   },
   "notice.servers.hearting_too_old": {
    "en": "its Hearting does not take messages from other servers yet",
@@ -5842,13 +5846,17 @@
    "en": "ssh to it is not open",
    "ko": "ssh 길이 안 열림"
   },
+  "notice.servers.taken": {
+   "en": "arrived: that session on {server} has taken ref={ref}",
+   "ko": "도착했습니다: {server}의 그 세션이 이미 받았습니다 (ref={ref})"
+  },
   "notice.servers.target_session_ended": {
    "en": "that session has ended there",
    "ko": "그 세션은 그 서버에서 끝남"
   },
   "notice.servers.unknown": {
-   "en": "not confirmed: {server} - {why}; it may or may not have arrived. Sent again, the same text can go in twice if that session has already taken it",
-   "ko": "확인 안 됨: {server} - {why}. 도착했는지 알 수 없습니다. 받는 세션이 이미 가져갔다면 같은 글을 다시 보낼 때 두 번 들어갈 수 있습니다"
+   "en": "not confirmed: {server} - {why}. Run the same command again: if the message did arrive, it does not go in twice",
+   "ko": "확인 안 됨: {server} - {why}. 같은 명령을 그대로 다시 실행하세요. 글이 이미 도착했더라도 두 번 들어가지 않습니다"
   },
   "open.ambiguous": {
    "en": "Several artifacts match; add more words to narrow it.",
