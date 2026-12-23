@@ -218,9 +218,10 @@ def _row(con, rid: str):
 def _target_problem(mem, con, rid: str, pkey: str) -> str:
     """Why ``rid`` may not be superseded/reinforced by tidy, else ''.
 
-    Same fence as ``curate-snapshot``'s allowlist: this project's active durable or
-    working records that are not pending, not flagged and not expired; profile,
-    global and other-project records never qualify.
+    Same fence as the records a tidy worker is given (``session_tidy_runner.existing_records``):
+    active durable or working records under this folder's own project name, not under its label
+    (memory-system D-96), that are not pending, not flagged and not expired; profile, global and
+    other-project records never qualify.
     """
     row = _row(con, rid) if isinstance(rid, str) and rid else None
     if row is None:

@@ -63,12 +63,12 @@ WORKER_LATEST_TYPES = ("preference",)    # a correction often held only where it
 
 
 def fence_sql(mem, con):
-    """The predicate every place shares; bind ``(project, today)``. A retired, expired, flagged, disputed,
-    conflicted or search-only record, and any record of another project, never passes."""
+    """The predicate every place shares; bind ``(mem._names_json(project), today)``. A retired, expired,
+    flagged, disputed, conflicted or search-only record, and any record of another project, never passes."""
     conflicts = ("AND id NOT IN (SELECT record_id FROM sync_conflicts WHERE resolved_by IS NULL) "
                  if mem.has_sync_conflicts(con) else "")
     return ("status='active' AND (injection_flag=0 OR injection_flag IS NULL) "
-            "AND (scope='global' OR cwd_origin=?) "
+            f"AND (scope='global' OR {mem._NAMES_SQL}) "
             f"AND {mem._unexpired_sql('')} "
             f"AND type<>'profile' AND {mem._recovery_fence_sql('')} "
             f"AND {mem.settled_preference_sql(con, 'id')} {conflicts}"
@@ -86,7 +86,7 @@ def _rows(mem, con, project, where, params=()):
     """Fenced records in stored order, without those whose ``repo:`` label names another project."""
     here = for_repository(mem, project)
     found = mem.db_iter_records(con, f"{fence_sql(mem, con)} AND ({where}) ORDER BY rowid",
-                                (project, mem.today(), *params))
+                                (mem._names_json(project), mem.today(), *params))
     return [(meta, body) for meta, body in found if here(meta.get("topics"))]
 
 
@@ -139,8 +139,9 @@ def open_work(mem, con, project):
     ago takes only a line nothing newer needs, so old promises never fill the summary of a busy project; a
     delivery nobody took for as long no longer goes first either."""
     rows = _rows(mem, con, project,
-                 "cwd_origin=? AND (tier='working' OR (scope='project' AND (delivery_state='pending' "
-                 "OR (type=? AND COALESCE(delivery_state,'')<>'consumed'))))", (project, PROMISE_TYPE))
+                 f"{mem._NAMES_SQL} AND (tier='working' OR (scope='project' AND (delivery_state='pending' "
+                 "OR (type=? AND COALESCE(delivery_state,'')<>'consumed'))))",
+                 (mem._names_json(project), PROMISE_TYPE))
     fresh = (datetime.date.fromisoformat(mem.today())
              - datetime.timedelta(days=mem.WORKING_TTL_DAYS)).isoformat()
     waiting, rest, kept = [], [], []
@@ -220,7 +221,7 @@ def prompt_overlap(mem, con, project, terms, record_ids):
     nor adopts a record.
     """
     visible = {row[0] for row in con.execute(f"SELECT id FROM records WHERE {fence_sql(mem, con)}",
-                                             (project, mem.today()))}
+                                             (mem._names_json(project), mem.today()))}
     names = dict(con.execute("SELECT rowid,id FROM records_capsule_fts"))
     seen = {rowid for rowid, record_id in names.items() if record_id in visible}
     total, carried = 0.0, dict.fromkeys(record_ids, 0.0)

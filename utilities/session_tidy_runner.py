@@ -515,6 +515,24 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
             "project_parts": structure.offered_parts(parts)}
 
 
+def _own_name(rows: list, cwd: str) -> list:
+    """The rows stored under this folder's own project name, the only ones ``mem tidy-apply`` changes.
+
+    The snapshot also lists what the folder kept under its label before it had a git address
+    (memory-system D-96). A worker that saw those would rewrite them, and its new words would be
+    refused with the target instead of being added."""
+    if not rows:
+        return []
+    mem = td.load_mem()
+    con = mem.get_con()
+    try:
+        own = {rid for (rid,) in con.execute("SELECT id FROM records WHERE scope='project' AND cwd_origin=?",
+                                             (td.project_origin(mem, cwd),))}
+    finally:
+        con.close()
+    return [row for row in rows if row["id"] in own]
+
+
 def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
     """(related active records of this project, duplicate-group signals), both read only."""
     try:
@@ -523,7 +541,9 @@ def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
         return [], []
     if snap.returncode != 0:
         return [], []
-    rows, ids = parse_snapshot(snap.stdout)
+    listed, ids = parse_snapshot(snap.stdout)
+    rows = _own_name(listed, cwd)
+    ids = set(ids) - ({row["id"] for row in listed} - {row["id"] for row in rows})
     wanted = _tokens(conversation)
     # Topic words count with the title words (D-90): a record filed under the conversation's work ranks up.
     topics = _record_topics([r["id"] for r in rows])
@@ -535,14 +555,13 @@ def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
     groups: list = []
     try:
         life = _mem_cli("lifecycle", cwd=cwd)
-        allowed = set(ids)
         for line in life.stdout.splitlines():
             if "[dup-flag]" in line:
                 try:
                     group = ast.literal_eval(line.split("[dup-flag]", 1)[1].split("  (", 1)[0].strip())
                 except (ValueError, SyntaxError):
                     continue
-                group = [g for g in group if isinstance(g, str) and g in allowed]
+                group = [g for g in group if isinstance(g, str) and g in ids]
                 if len(group) > 1:
                     groups.append(group)
     except (OSError, subprocess.SubprocessError):
