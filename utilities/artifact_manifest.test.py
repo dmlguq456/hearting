@@ -1201,6 +1201,33 @@ class TestUpdateDocument(unittest.TestCase):
         # An already-published document is read without its copies (a copy may be lost).
         self.assertTrue(m.validate_update(after, published=True).ok)
 
+    def test_only_what_a_document_newly_drops_is_looked_up(self):
+        first, second = self._pair()
+        second["artifacts"], second["artifact_revisions"] = [], []
+        third = copy.deepcopy(second)
+        third["manifest_revision_id"] = "mrev_" + "3" * 32
+        # `second` left the dropped rows to `first` and was published so: `third` keeps its events and is not
+        # asked again, whether or not `first` can still be read.
+        self.assertTrue(m.validate_update(third, preserved=[second], previous=second).ok)
+        self.assertTrue(m.validate_update(third, previous=second).ok)
+        # A new event that names something no document declares is still refused.
+        stray = copy.deepcopy(third)
+        stray["events"].append(dict(stray["events"][-1], event_id="evt_" + "4" * 32, stream_id="strm_" + "4" * 32,
+                                    target_id="art_" + "4" * 32))
+        self.assertIn("event-target-id-not-declared",
+                      _codes(m.validate_update(stray, preserved=[first, second], previous=second)))
+        # Copies are read in the order given, and no further than the one that answers.
+        read = []
+
+        def copies():
+            for name, old in (("first", first), ("older", first)):
+                read.append(name)
+                yield old
+        self.assertTrue(m.validate_update(second, preserved=copies(), previous=first).ok)
+        self.assertEqual(read, ["first"])
+        self.assertTrue(m.validate_update(second, preserved=copies(), published=True).ok)
+        self.assertEqual(read, ["first"])
+
     def test_earlier_events_and_routes_are_kept_exactly(self):
         before, after = self._pair()
         self.assertTrue(m.validate_update(after, preserved=[before], previous=before).ok)

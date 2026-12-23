@@ -428,9 +428,8 @@ def _completion(root: Path, cycle_dir: Path, document: Mapping[str, Any], route:
             state, reason = "unknown", "owner-completion-read-failed"
     if state in {"unknown", "not-applicable"}:
         try:
-            snapshots = artifact_lifecycle.read_manifest_snapshots(
+            preserved = artifact_lifecycle.earlier_documents(
                 root, str(document.get("cycle", {}).get("cycle_id")))
-            preserved = [item[1] for item in snapshots]
             result = artifact_lifecycle.evaluate_cycle_completion(
                 document, content_root=cycle_dir, route_file=route_path,
                 expected_root_id=str(document.get("artifact_root_id") or ""),

@@ -299,7 +299,7 @@ class ProjectionFixture(unittest.TestCase):
             side_effect=lambda *_a, **_kw: (object(), self.route)))
         stack.enter_context(patch_split(route_identity, "route_hash", return_value=ROUTE_HASH))
         stack.enter_context(patch_split(route_lineage, "verified_route_lineage", return_value=[self.route]))
-        stack.enter_context(mock.patch.object(artifact_lifecycle, "read_manifest_snapshots", return_value=[]))
+        stack.enter_context(mock.patch.object(artifact_lifecycle, "earlier_documents", return_value=[]))
         stack.enter_context(mock.patch.object(
             artifact_lifecycle, "evaluate_cycle_completion",
             side_effect=lambda *_a, **_kw: SimpleNamespace(
@@ -805,7 +805,7 @@ artifact_lifecycle.canonical_route_path = lambda *_a, **_kw: Path(cfg["route_pat
 artifact_lifecycle.bind_existing_runtime_route = lambda *_a, **_kw: (object(), cfg["route"])
 route_identity.route_hash = lambda *_a, **_kw: cfg["route_hash"]
 route_lineage.verified_route_lineage = lambda *_a, **_kw: [cfg["route"]]
-artifact_lifecycle.read_manifest_snapshots = lambda *_a, **_kw: []
+artifact_lifecycle.earlier_documents = lambda *_a, **_kw: []
 artifact_lifecycle.evaluate_cycle_completion = lambda *_a, **_kw: SimpleNamespace(state="complete", reasons=[])
 artifact_lifecycle._load_capability_route = lambda: SimpleNamespace(
     completion_dir=lambda *_a, **_kw: Path(cfg["marker_dir"]))

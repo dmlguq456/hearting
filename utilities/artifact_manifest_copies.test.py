@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""What a closed cycle's refresh, receipts and index rebuild read of its earlier documents (§45 D-124)."""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import gzip
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifact_manifest as M
+import artifact_manifest_copies as C
+
+spec = importlib.util.spec_from_file_location("copies_fixture", Path(__file__).with_name("artifact_producer.test.py"))
+FX = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(FX)
+P = FX.P
+L = P.artifact_lifecycle
+CYCLE = "cyc_" + "c" * 32
+
+
+def pack(path):
+    """Keep a copy the compressed way, in place of the plain file."""
+    packed = path.with_name(path.name + ".gz")
+    packed.write_bytes(gzip.compress(path.read_bytes()))
+    os.utime(packed, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+    path.unlink()
+    return packed
+
+
+class CopiesTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def copy(self, number, *, canonical=True, cycle=CYCLE):
+        document = {"manifest_revision_id": f"mrev_{number:032x}", "cycle": {"cycle_id": cycle}, "n": number}
+        path = self.folder / f"{document['manifest_revision_id']}.json"
+        path.write_bytes(M.canonical_bytes(document) if canonical else json.dumps(document, indent=2).encode())
+        os.utime(path, ns=(number, number))
+        return path, document
+
+    def numbers(self, **kwargs):
+        return [document["n"] for document in C.Copies(self.folder, CYCLE, **kwargs)]
+
+    def test_copies_come_latest_first_and_each_revision_once(self):
+        paths = [self.copy(number)[0] for number in (1, 3, 2)]
+        self.assertEqual(self.numbers(), [3, 2, 1])
+        self.assertEqual(self.numbers(by_name=True), [1, 2, 3])
+        self.assertEqual(self.numbers(without=["mrev_%032x" % 3]), [2, 1])
+        plain = paths[1].read_bytes()
+        packed = pack(paths[1])
+        self.assertEqual(self.numbers(), [3, 2, 1])
+        self.assertEqual(C.read(packed, CYCLE)[0], plain)  # the published bytes, not the stored ones
+        paths[1].write_bytes(plain)
+        self.assertEqual([C.revision_of(path) for path in C.files(self.folder)].count("mrev_%032x" % 3), 1)
+
+    def test_what_is_not_this_cycles_document_is_skipped(self):
+        path, _document = self.copy(1)
+        self.copy(2, cycle="cyc_" + "d" * 32)
+        (self.folder / "mrev_broken.json").write_text("{")
+        (self.folder / "mrev_cut.json.gz").write_bytes(gzip.compress(b"{}" * 5000)[:-20])
+        (self.folder / "mrev_noise.json.gz").write_bytes(b"not gzip")
+        (self.folder / "renamed.json").write_bytes(path.read_bytes())
+        (self.folder / "note.txt").write_text("x")
+        (self.folder / ("mrev_%032x.json" % 9)).symlink_to(path)
+        self.assertEqual(self.numbers(), [1])
+        self.assertTrue(C.Copies(self.folder, CYCLE))
+        self.assertFalse(C.Copies(self.folder, CYCLE, without=["mrev_%032x" % 1]))
+        self.assertFalse(C.Copies(self.folder / "absent", CYCLE))
+
+    def test_a_canonical_copy_is_found_without_parsing_the_others(self):
+        documents = {number: self.copy(number, canonical=number != 1)[1] for number in range(1, 6)}
+        with mock.patch.object(C, "read", side_effect=C.read) as read:
+            self.assertEqual(C.find(self.folder, CYCLE, M.manifest_digest(documents[2]))["n"], 2)
+            self.assertEqual(read.call_count, 1)
+        self.assertEqual(C.find(self.folder, CYCLE, M.manifest_digest(documents[1]))["n"], 1)  # another formatting
+        self.assertIsNone(C.find(self.folder, CYCLE, "sha256:" + "0" * 64))
+
+
+class ClosedCycleTest(FX.ProducerTestBase):
+    def setUp(self):
+        super().setUp()
+        self.activate()
+        route, route_file = self.route(slug="copies", campaign_key="copies")
+        self.begun = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct")
+        self.cycle_id, self.folder = self.begun["cycle_id"], Path(self.begun["cycle_dir"])
+        for name in ("REPORT.md", "a.md", "b.md", "c.md"):
+            self.write_output(self.begun, "plans/cycle/" + name, name.encode())
+        self.close(route, route_file)
+        P.finalize(self.root, cycle_id=self.cycle_id)
+        self.first = self.document()
+
+    def document(self):
+        return json.loads((self.folder / "manifest.json").read_text(encoding="utf-8"))
+
+    def refresh(self, name, trigger="explicit"):
+        """Delete one file and let the runtime publish the next document."""
+        (self.folder / "artifacts/plans/cycle" / name).unlink()
+        result = P.refresh_cycle(self.root, self.cycle_id, trigger=trigger)
+        self.assertEqual(result["status"], "emitted", result)
+        return self.document()
+
+    def copy_files(self):
+        return C.files(L.manifest_snapshot_dir(self.root, self.cycle_id))
+
+    def test_a_refresh_does_not_read_the_copies_older_than_the_current_document(self):
+        second = self.refresh("a.md")
+        with mock.patch.object(C, "read", side_effect=AssertionError("an older copy was read")):
+            self.refresh("b.md")
+        (self.folder / "artifacts/plans/cycle/c.md").unlink()
+        self.assertTrue(P.finalize(self.root, cycle_id=self.cycle_id)["refreshed"])
+        self.assertEqual(len(self.copy_files()), 4)
+        self.assertEqual(second["events"], self.document()["events"][:len(second["events"])])
+
+    def test_a_lost_copy_does_not_stop_the_next_refresh(self):
+        self.refresh("a.md")
+        self.refresh("b.md")
+        L.manifest_snapshot_path(self.root, self.cycle_id, self.first["manifest_revision_id"]).unlink()
+        third = self.refresh("c.md")
+        self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["manifest_digest"], M.manifest_digest(third))
+
+    def test_compressed_copies_answer_as_the_plain_ones_do(self):
+        self.refresh("a.md")
+        current = self.refresh("b.md")
+        before = P.artifact_admission.rebuild_index(self.root)
+        plain = L.read_manifest_snapshots(self.root, self.cycle_id)
+        for path in self.copy_files():
+            if C.revision_of(path) != current["manifest_revision_id"]:
+                pack(path)
+        self.assertEqual(L.read_manifest_snapshots(self.root, self.cycle_id), plain)
+        self.assertEqual(P.artifact_admission.rebuild_index(self.root), before)
+        found = L.find_manifest_snapshot(
+            self.root, self.cycle_id, manifest_revision_id=self.first["manifest_revision_id"])
+        self.assertEqual(found, self.first)
+        self.assertEqual(L.find_manifest_snapshot(
+            self.root, self.cycle_id, manifest_digest=M.manifest_digest(self.first)), self.first)
+        self.refresh("c.md")
+
+
+if __name__ == "__main__":
+    unittest.main()

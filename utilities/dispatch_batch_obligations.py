@@ -2151,7 +2151,7 @@ def _owner_settlement_dependency_paths(jobs: Path, status: str, metadata: dict):
                 paths.append(snapshots)
                 if snapshots.is_dir():
                     paths.extend(path for path in snapshots.iterdir()
-                                 if path.suffix == ".json")
+                                 if producer.artifact_manifest_copies.revision_of(path))
         resolved = _observed_dependencies(paths, precise=precise)
         observed = _SettlementPaths(resolved)
         observed.absent = resolved.absent

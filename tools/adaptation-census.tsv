@@ -187,6 +187,7 @@ utility-deferred	artifact_payload.py
 utility-deferred	artifact_lifecycle.py
 utility-deferred	artifact_locator.py
 utility-deferred	artifact_manifest.py
+utility-deferred	artifact_manifest_copies.py
 utility-deferred	artifact_meta.py
 utility-deferred	artifact_producer.py
 utility-deferred	artifact_producer_checkpoint.py

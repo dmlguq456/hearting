@@ -1459,6 +1459,19 @@ def declared_ids(document: Mapping[str, Any]) -> Dict[str, str]:
     return ids
 
 
+def _undeclared_references(document: Any) -> set:
+    """The IDs this document's events name (target, evidence) and the document itself does not declare."""
+    if not isinstance(document, dict):
+        return set()
+    named = set()
+    for row in document.get("events", []) or []:
+        if isinstance(row, dict):
+            evidence = row.get("evidence_ids")
+            named.update(value for value in (row.get("target_id"), *(evidence if isinstance(evidence, list) else ()))
+                         if isinstance(value, str))
+    return named - declared_ids(document).keys()
+
+
 def declared_routes(document: Mapping[str, Any]) -> Tuple[Tuple[str, str], ...]:
     out = []
     for row in document.get("routes", []) or []:
@@ -2069,7 +2082,7 @@ INTERIM_CYCLE_STATE = "open"
 def validate_update(
     document: Any,
     *,
-    preserved: Sequence[Mapping[str, Any]] = (),
+    preserved: Iterable[Mapping[str, Any]] = (),
     previous: Optional[Mapping[str, Any]] = None,
     published: bool = False,
     changeable_cycle_fields: Sequence[str] = (),
@@ -2089,12 +2102,19 @@ def validate_update(
     that is already out (a rebuild, a proof): a reference no preserved copy
     resolves any more is then accepted, because losing a copy must not turn a
     finished cycle into a broken one -- only publishing a new document asks for
-    every reference to resolve."""
+    every reference to resolve.  There, a reference `previous` already left to
+    copies older than itself was resolved when `previous` was published, and its
+    events are kept exactly, so it is not looked up again: `preserved` is read only
+    until the references this document newly leaves open have resolved."""
     shape = validate_shape(document)
     locators = validate_locators(document)
-    earlier: set = set()
-    for old in preserved:
-        earlier |= set(declared_ids(old).keys())
+    missing = set() if published else _undeclared_references(document)
+    earlier = missing & _undeclared_references(previous) if missing else set()
+    if not missing <= earlier:
+        for old in preserved:
+            earlier |= missing & declared_ids(old).keys()
+            if missing <= earlier:
+                break
     lineage = validate_lineage(document, resolvable_ids=earlier, first_close=False)
     events = validate_events(document)
     report = shape.merged(locators).merged(lineage).merged(events)

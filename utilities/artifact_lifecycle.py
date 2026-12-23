@@ -24,13 +24,14 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import artifact_admission
 import artifact_identity
 import artifact_index
 import artifact_locator
 import artifact_manifest
+import artifact_manifest_copies
 import route_form
 import artifact_directory_bundle
 
@@ -558,26 +559,17 @@ def preserve_manifest_snapshot(artifact_root: Path, cycle_id: str, raw: bytes) -
 def read_manifest_snapshots(artifact_root: Path, cycle_id: str) -> Tuple[Tuple[bytes, Mapping[str, Any]], ...]:
     """Every preserved document of a cycle, as `(raw bytes, parsed document)`.
 
-    An unreadable or foreign file is skipped: a snapshot is evidence that is
-    read, never one that a reader repairs."""
-    directory = manifest_snapshot_dir(artifact_root, cycle_id)
-    try:
-        names = sorted(directory.iterdir())
-    except OSError:
-        return ()
-    found = []
-    for entry in names:
-        if entry.suffix != ".json" or entry.is_symlink() or not entry.is_file():
-            continue
-        try:
-            raw = entry.read_bytes()
-            document = json.loads(raw.decode("utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        if (isinstance(document, dict) and document.get("manifest_revision_id") == entry.stem
-                and isinstance(document.get("cycle"), dict) and document["cycle"].get("cycle_id") == cycle_id):
-            found.append((raw, document))
-    return tuple(found)
+    An unreadable or foreign file is skipped.  This holds every document at once;
+    `earlier_documents` reads the same ones one at a time."""
+    read = (artifact_manifest_copies.read(path, cycle_id)
+            for path in artifact_manifest_copies.files(manifest_snapshot_dir(artifact_root, cycle_id)))
+    return tuple(found for found in read if found is not None)
+
+
+def earlier_documents(artifact_root: Path, cycle_id: str, *,
+                      without: Sequence[Any] = ()) -> artifact_manifest_copies.Copies:
+    """The cycle's preserved documents, latest first and one in memory at a time, but those of `without`."""
+    return artifact_manifest_copies.Copies(manifest_snapshot_dir(artifact_root, cycle_id), cycle_id, without=without)
 
 
 def find_manifest_snapshot(
@@ -585,14 +577,13 @@ def find_manifest_snapshot(
     manifest_digest: Optional[str] = None,
 ) -> Optional[Mapping[str, Any]]:
     """The preserved document with this revision ID or `manifest_digest`, if any."""
-    if manifest_revision_id is not None:
-        for _raw, document in read_manifest_snapshots(artifact_root, cycle_id):
-            if document.get("manifest_revision_id") == manifest_revision_id:
-                return document
-        return None
-    for _raw, document in read_manifest_snapshots(artifact_root, cycle_id):
-        if artifact_manifest.manifest_digest(document) == manifest_digest:
-            return document
+    directory = manifest_snapshot_dir(artifact_root, cycle_id)
+    if manifest_revision_id is None:
+        return artifact_manifest_copies.find(directory, cycle_id, manifest_digest)
+    for path in artifact_manifest_copies.files(directory):
+        if artifact_manifest_copies.revision_of(path) == manifest_revision_id:
+            found = artifact_manifest_copies.read(path, cycle_id)
+            return found[1] if found is not None else None
     return None
 
 
@@ -705,7 +696,7 @@ def evaluate_cycle_completion(
     publication: str = "not-offered",
     expected_root_id: Optional[str] = None,
     inline_finish_id: Optional[str] = None,
-    preserved: Optional[Sequence[Mapping[str, Any]]] = None,
+    preserved: Optional[Iterable[Mapping[str, Any]]] = None,
     payload_verified: bool = False,
     first_completion: bool = False,
 ) -> Decision:

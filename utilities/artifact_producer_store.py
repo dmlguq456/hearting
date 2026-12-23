@@ -1484,10 +1484,10 @@ def _published_cycle_state(root: Path, record: Mapping[str, Any]) -> str:
     return manifest_state
 
 
-def _earlier_documents(root: Path, cycle_id: str, document: Mapping[str, Any]) -> List[Mapping[str, Any]]:
-    """The cycle's preserved documents other than `document` itself."""
-    return [old for _raw, old in artifact_lifecycle.read_manifest_snapshots(root, cycle_id)
-            if old.get("manifest_revision_id") != document.get("manifest_revision_id")]
+def _earlier_documents(root: Path, cycle_id: str, *documents: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
+    """The cycle's preserved documents other than `documents` themselves, one in memory at a time."""
+    return artifact_lifecycle.earlier_documents(
+        root, cycle_id, without=[document.get("manifest_revision_id") for document in documents])
 
 
 # ---------------------------------------------------------------------------
