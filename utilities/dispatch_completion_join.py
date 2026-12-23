@@ -494,6 +494,18 @@ def unpersistable_recipient_kind(metadata: dict) -> str:
     return kind
 
 
+def _wake_obligation_runner(jobs: Path) -> None:
+    """Tell a resting obligation runner that a completion record is there: for a parent with no
+    carrier of its own left (OpenCode, a Claude whose hook is gone) the runner carries it."""
+    try:
+        from peer_obligations import ObligationStore
+        from shared_readiness import wake_runner
+        wake_runner(ObligationStore(jobs.resolve(strict=False).parent,
+                                    allow_state_root_creation=False).root)
+    except Exception:  # noqa: BLE001 - a wake only hastens; the runner's next pass finds the record
+        pass
+
+
 def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
                                      on_reason=None, previous_reason=None) -> Path | None:
     """SD-111 shared helper: turn a closed row's sealed delivery intent into
@@ -571,6 +583,7 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
                                             previous_reason=previous_reason)
         if path is not None:
             _ack_parent_closed(jobs, row)
+            _wake_obligation_runner(jobs)
         return path
     except (JoinContractError, pending_delivery.PendingDeliveryError, OSError, ImportError) as exc:
         sys.stderr.write(

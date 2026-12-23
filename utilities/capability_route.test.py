@@ -8452,6 +8452,44 @@ class ComposeRouteTest(TestRoute):
   self.assertEqual(deps["execute"],["plan"])
   R.verify_route(route,R.ROOT)
 
+ def test_report_scope_links_a_stage_no_recipe_orders_where_the_caller_put_it(self):
+  # A borrowed, added or unordered optional stage had no edge at all: it ran first and ended the route.
+  measure=[{"id":"measure","unit":"qa/test","after":"test"}]
+  cases=(
+   ("borrowed run",dict(graph="execute,impl-review,autopilot-lab:host-run,test,report"),
+    ["execute","impl-review","autopilot-lab-host-run","test","report"]),
+   ("borrowed stages of one kind",dict(graph="execute,autopilot-lab:smoke,autopilot-lab:host-run,test,report"),
+    ["execute","autopilot-lab-smoke","autopilot-lab-host-run","test","report"]),
+   ("the kind's own optional run",dict(capability="autopilot-lab",capability_mode="setup",graph="scaffold,smoke,host-run,run-verify"),
+    ["scaffold","smoke","host-run","run-verify"]),
+   ("added stage",dict(graph="execute,test,report",extra_stages=measure),["execute","test","plan-measure","report"]),
+  )
+  for label,arguments,chain in cases:
+   with self.subTest(label):
+    report,complete=(self.compose(execution_scope=scope,**arguments) for scope in ("report","complete"))
+    edges={node["id"]:node["depends_on"] for node in report["nodes"]}
+    self.assertEqual(edges,dict(zip(chain,[[],*([name] for name in chain[:-1])])))
+    self.assertEqual(edges,{node["id"]:node["depends_on"] for node in complete["nodes"]})
+    self.assertEqual(report["workflow_contract"]["terminal_nodes"],[chain[-1]])
+    R.verify_route(report,R.ROOT)
+
+ def test_report_scope_keeps_the_recipes_parallel_reviews_around_a_borrowed_stage(self):
+  registry=R.TOPO.load_registry()
+  base=R.TOPO.resolve_recipe(registry,"autopilot-draft","doc")
+  def edges(*graph):
+   recipe=R.compose_subgraph_recipe(registry,base,[(name,None) for name in graph],preserve_base_dependencies=True)
+   return {node["id"]:node["depends_on"] for node in recipe["standard_plus"]["nodes"]}
+  self.assertEqual(edges("draft-production","quality-review","fact-verify","finalize"),
+                   {"draft-production":[],"quality-review":["draft-production"],"fact-verify":["draft-production"],
+                    "finalize":["quality-review","fact-verify"]})
+  self.assertEqual(edges("draft-production","autopilot-research:retrieval","quality-review","fact-verify","finalize"),
+                   {"draft-production":[],"autopilot-research-retrieval":["draft-production"],
+                    "quality-review":["autopilot-research-retrieval"],"fact-verify":["autopilot-research-retrieval"],
+                    "finalize":["quality-review","fact-verify"]})
+  self.assertEqual(edges("draft-production","quality-review","fact-verify","autopilot-research:retrieval","finalize"),
+                   {"draft-production":[],"quality-review":["draft-production"],"fact-verify":["draft-production"],
+                    "autopilot-research-retrieval":["quality-review","fact-verify"],"finalize":["autopilot-research-retrieval"]})
+
  def test_auto_owner_close_notice_is_once_before_start_and_explain(self):
   import work_start
   with tempfile.TemporaryDirectory() as tmp,mock.patch.dict(os.environ,{"AGENT_HOME":str(R.ROOT),"AGENT_DISPATCH_ATTEMPT_ID":""}):
