@@ -325,8 +325,11 @@ class ShippedFilesTest(unittest.TestCase):
         link.symlink_to(packages)
         # destructive-ok: reason=leave the fixture release unprepared for the other cases; boundary=one symlink this test made
         self.addCleanup(link.unlink)
-        said = self.run_tool("node", self.release / "tools/design-mcp/server.js")
-        self.assertEqual((said.returncode, said.stderr), (0, f"[design-mcp] ready (root={self.root})\n"))
+        registered = self.root / "claude-tools"  # ~/.claude/tools is a link, and so is the file in it
+        registered.symlink_to(self.release / "tools")
+        for server in (self.release / "tools", registered):
+            said = self.run_tool("node", server / "design-mcp/server.js")
+            self.assertEqual((said.returncode, said.stderr), (0, f"[design-mcp] ready (root={self.root})\n"))
 
 
 if __name__ == "__main__":

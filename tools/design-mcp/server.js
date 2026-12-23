@@ -341,7 +341,8 @@ async function main() {
 // Allow `node server.js --selftest` without MCP (used by smoke-test).
 if (process.argv.includes("--selftest")) {
   // no-op: smoke-test.mjs imports the helpers it needs directly.
-} else if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1] || "")) {
+} else if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+  // Real path: the registered one (~/.claude/tools/...) reaches this file through links.
   main().catch((e) => {
     process.stderr.write(`[design-mcp] fatal: ${String(e?.stack || e)}\n`);
     process.exit(1);
