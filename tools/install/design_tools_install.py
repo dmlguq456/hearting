@@ -100,17 +100,25 @@ def _cause(output):
 
 def _failure(text):
     """The gap an error of the tools or of their browser stands for."""
-    for marker in ("Missing libraries:", "apt-get install", "loading shared libraries:"):
+    names = []
+    loader = re.search(r"(/.*): error while loading shared libraries: ([^:\s]+):", text)
+    if loader:  # it stops at the first one; ldd names them all
+        try:
+            listed = subprocess.run(["ldd", loader[1]], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            listed = ""
+        names = re.findall(r"(\S+) => not found", listed) or [loader[2]]
+    for marker in ("Missing libraries:", "apt-get install"):  # Playwright's own check, a list in a drawn box
         _before, found, rest = text.partition(marker)
-        # Playwright draws a box around its list; an empty box line ends it.
-        names = re.findall(r"\blib[\w.+-]*\w", re.split(r"\n\W*\n", rest)[0]) if found else []
-        if names:
-            return Gap("browser_libraries", ", ".join(dict.fromkeys(names)))
+        if found and not names:  # an empty box line ends it
+            names = re.findall(r"\blib[\w.+-]*\w", re.split(r"\n\W*\n", rest)[0])
+    if names:
+        return Gap("browser_libraries", ", ".join(dict.fromkeys(names)))
     if "Executable doesn't exist" in text:
         return Gap("browser_download")
     if "Cannot find package" in text or "Cannot find module" in text:
         return Gap("unfinished")
-    return Gap("browser_start", _cause(text))
+    return Gap("browser_start", _cause("\n".join(re.findall(r"\[err\] (.+)", text)) or text))
 
 
 def _ours(link):

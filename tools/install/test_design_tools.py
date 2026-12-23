@@ -36,7 +36,10 @@ case "$*" in
   [ "$FAKE" != browser ] || { echo "Error: getaddrinfo ENOTFOUND cdn.playwright.dev"; exit 1; } ;;
 *launchServer*)
   echo show >> "$FAKE_LOG"
-  [ "$FAKE" != libraries ] || { printf 'Error: \\n║ Missing libraries: ║\\n║     libnss3.so ║\\n║     libgbm.so.1 ║\\n╚═╝\\n'; exit 1; }
+  [ "$FAKE" != libraries ] || {
+    echo "ProtocolError: Protocol error (Browser.getVersion): session closed. Failed to launch browser."
+    echo "[pid=7][err] /b/shell: error while loading shared libraries: libnss3.so: cannot open shared object file"
+    exit 1; }
   echo shell > "$FAKE_BROWSER"; echo "$FAKE_BROWSER" ;;
 esac
 """
@@ -59,6 +62,7 @@ class PreparationTest(unittest.TestCase):
             (self.tools / name).symlink_to(shutil.which(name))
         self.write("node", FAKE_NODE)
         self.write("npm", FAKE_NPM)
+        self.write("ldd", "#!/bin/sh\necho 'libnss3.so => not found'; echo 'libgbm.so.1 => not found'; echo 'libc.so.6 => /lib/libc.so.6'\n")
         env = fixture_env.build_environment(self.root, SOURCE, base={"PATH": str(self.tools)})
         env.pop("HARNESS_NO_NODE_INSTALL")
         env.update(SHELL="/bin/bash", FLEET_NOW_LANG="ko", OPENCODE_RUNTIME_VERSION="1.19.0", FAKE="",
@@ -184,6 +188,24 @@ class PreparationTest(unittest.TestCase):
         (self.link / "theirs").mkdir(parents=True)
         self.assertEqual(self.left(), "packages")
         self.assertEqual([p.name for p in self.link.iterdir()], ["theirs"])
+
+    def test_an_error_of_the_browser_is_read_for_its_cause(self):
+        box = ("║ Host system is missing dependencies to run browsers. ║\n║     sudo apt-get install libnspr4\\   ║\n"
+               "║         libnss3    ║\n║       ║\n║ <3 Playwright Team, libother ║")
+        loader = "[err] /b/shell: error while loading shared libraries: libnss3.so: cannot open shared object file"
+        for text, reason, detail in (
+                (box, "browser_libraries", "libnspr4, libnss3"),
+                ("Host system ...\n║ Missing libraries: ║\n║     libX.so.1 ║\n╚═╝", "browser_libraries", "libX.so.1"),
+                ("Executable doesn't exist at /b/shell\n║ npx playwright install ║", "browser_download", ""),
+                ("Cannot find package 'zod' imported from /r/server.js", "unfinished", ""),
+                ("ProtocolError: Protocol error\n[pid=7][err] Failed to move to new namespace: denied\n   at x:1",
+                 "browser_start", "Failed to move to new namespace: denied")):
+            with self.subTest(reason, detail=detail):
+                found = design._failure(text)
+                self.assertEqual((found.reason, found.detail), (reason, detail))
+        # destructive-ok: reason=reproduce a host without ldd (macOS); boundary=one stand-in this test wrote under its temporary folder
+        (self.tools / "ldd").unlink()
+        self.assertEqual(design._failure(loader).detail, "libnss3.so")
 
     def test_a_checkout_and_the_opt_out_prepare_nothing(self):
         with mock.patch.dict(os.environ, HARNESS_NO_NODE_INSTALL="1"):
