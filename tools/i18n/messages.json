@@ -6838,6 +6838,10 @@
    "en": "Please choose one of the options.",
    "ko": "시안 가운데 하나를 골라 주세요."
   },
+  "show.cairn.blocked_since": {
+   "en": "a folder of it was blocked after it was placed (`blocked_folders`); what was placed is not taken back",
+   "ko": "놓은 뒤에 막을 폴더가 됨(`blocked_folders`). 놓은 것은 거둬들이지 않음"
+  },
   "show.cairn.config": {
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
@@ -6922,9 +6926,21 @@
    "en": "Cairn registration waiting{which} — {reason}. Tried again at the next `hearting show`",
    "ko": "케언 등록 대기{which} — {reason}. 다음 `hearting show` 때 다시 시도"
   },
+  "show.cairn.problem.blocked": {
+   "en": "\"blocked_folders\" must be a list of absolute paths",
+   "ko": "\"blocked_folders\"는 절대 경로의 목록이어야 함"
+  },
+  "show.cairn.problem.both": {
+   "en": "it names both a Cairn server on this host (\"cli_path\", \"server_root\") and an inbox (\"inbox_path\", \"host\", \"blocked_folders\"); keep one",
+   "ko": "이 서버의 케언(\"cli_path\", \"server_root\")과 접수함(\"inbox_path\", \"host\", \"blocked_folders\")이 함께 적혀 있음. 하나만 남겨야 함"
+  },
   "show.cairn.problem.cli-missing": {
    "en": "\"cli_path\" is not a file",
    "ko": "\"cli_path\"가 파일이 아님"
+  },
+  "show.cairn.problem.host": {
+   "en": "\"host\" must be 1 to 40 of a-z, 0-9 and \"-\"",
+   "ko": "\"host\"는 a-z, 0-9, \"-\"로 1~40자여야 함"
   },
   "show.cairn.problem.json": {
    "en": "not valid JSON",
@@ -6986,6 +7002,10 @@
    "en": " ({label})",
    "ko": "({label})"
   },
+  "show.cairn.why.blocked-folder": {
+   "en": "a file of it is under a folder this server's setting does not send from (`blocked_folders`)",
+   "ko": "이 서버의 설정이 내보내지 않는 폴더(`blocked_folders`) 아래의 파일이 들어 있음"
+  },
   "show.cairn.why.busy": {
    "en": "the Cairn server is busy",
    "ko": "케언 서버가 바쁨"
@@ -7017,6 +7037,34 @@
   "show.cairn.why.held": {
    "en": "another command is sending the same registration",
    "ko": "다른 명령이 같은 등록을 보내는 중"
+  },
+  "show.cairn.why.inbox-missing": {
+   "en": "the set folder holds no Cairn inbox now (no `inbox.json`)",
+   "ko": "설정한 폴더에 지금 케언 접수함이 없음(`inbox.json` 없음)"
+  },
+  "show.cairn.why.inbox-no-plain": {
+   "en": "the Cairn inbox does not take plain bundles",
+   "ko": "케언 접수함이 `plain` 묶음을 받지 않음"
+  },
+  "show.cairn.why.inbox-other": {
+   "en": "the `inbox.json` in the set folder is not a Cairn inbox's",
+   "ko": "설정한 폴더의 `inbox.json`이 케언 접수함의 것이 아님"
+  },
+  "show.cairn.why.inbox-paused": {
+   "en": "it is in the Cairn inbox, with no answer yet; Cairn says: {detail}",
+   "ko": "케언 접수함에 놓았고 아직 답이 없음(케언이 적은 까닭: {detail})"
+  },
+  "show.cairn.why.inbox-unreadable": {
+   "en": "the Cairn inbox could not be read",
+   "ko": "케언 접수함을 읽지 못함"
+  },
+  "show.cairn.why.inbox-waiting": {
+   "en": "it is in the Cairn inbox, with no answer yet",
+   "ko": "케언 접수함에 놓았고 아직 답이 없음"
+  },
+  "show.cairn.why.inbox-write": {
+   "en": "the Cairn inbox could not be written",
+   "ko": "케언 접수함에 쓰지 못함"
   },
   "show.cairn.why.launch": {
    "en": "the registration command could not be started",
