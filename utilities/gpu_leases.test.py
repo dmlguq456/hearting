@@ -331,11 +331,13 @@ class LeasesTest(unittest.TestCase):
         shared = G.tmux_server_name(self.state)
         real_link, real_text = os.readlink, Path.read_text
 
-        def choose(namespace, answer, uid_map):
+        def choose(namespace, answer, uid_map, shown=str(os.getpid())):
             (self.root / "answer").write_text(answer, encoding="utf-8")
             asked.unlink(missing_ok=True)
 
             def link(path, *args, **kwargs):
+                if str(path) == "/proc/self":
+                    return shown
                 if str(path) != "/proc/self/ns/user":
                     return real_link(path, *args, **kwargs)
                 if namespace is None:
@@ -358,6 +360,9 @@ class LeasesTest(unittest.TestCase):
         for namespace in (initial, None):
             self.assertEqual(choose(namespace, alive, outside), shared)
             self.assertFalse(asked.exists())
+        # The /proc of an enclosing pid namespace shows the server, but one started here would end with this one.
+        self.assertEqual(choose(own, alive, outside, shown=str(os.getpid() + 1)), shared)
+        self.assertFalse(asked.exists())
         for name, answer, uid_map in (("inside", alive, inside), ("not running", "exit 1", outside),
                                       ("not visible from here", alive, None), ("no answer", "echo", outside),
                                       ("malformed map", alive, "x\n")):

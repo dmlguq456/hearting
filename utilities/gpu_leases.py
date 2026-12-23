@@ -121,6 +121,8 @@ def _tmux_launch_server(state_file, environment):
         namespace = os.readlink("/proc/self/ns/user")
         if namespace == "user:[4026531837]":  # the kernel's initial one: nothing lives outside it
             return shared
+        if os.readlink("/proc/self") != str(os.getpid()):  # the /proc of an enclosing pid namespace:
+            return shared  # a server started in this one would end with it, and the run too
         answer = subprocess.run(["tmux", "-L", shared, "display-message", "-p", "#{pid}"],
                                 env=environment, cwd="/", stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=5)
