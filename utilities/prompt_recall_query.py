@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""What the prompt-time memory probe searches for one prompt (memory-system D-55a).
+"""What the prompt-time memory probe searches for one prompt (memory-system D-55, D-55a).
 
 ``hooks/mem-recall-inject.sh`` runs this once per eligible main prompt, before
 ``mem.py candidates``, with the prompt on standard input. It prints one of:
 
-- ``prompt``: search the prompt as it is (the earlier behavior);
-- ``skip``: search nothing (a sealed runtime notice that is not an answer, or an
-  answer to a secret question);
-- ``search`` then a newline and the text to search: the prompt answers this
-  session's own registered question, and the text is that question and the answer.
+- ``skip``: search nothing (a runtime notice that is not an answer, or an answer
+  to a secret question);
+- ``search`` then a newline and the text to search: for an answer to this session's
+  own registered question, that question and the answer; for any other prompt whose
+  wrapping says nothing about its subject, the prompt without it (``search_text``);
+- ``prompt``: search the prompt as it is (nothing to take off, or nothing else in it).
 
-The decision is ``human_wait_state.answer_recall_query``; this file only supplies
-the sealed-transfer provenance (``peer-message.prompt_origin``) and stays cheap for
-the common prompt: with no runtime trailer and no question file for the session it
+Which prompts answer a question is ``human_wait_state.answer_recall_query``; this file
+supplies the sealed-transfer provenance (``peer-message.prompt_origin``) and stays cheap
+for the common prompt: with no runtime text and no question file for the session it
 imports nothing else. It reads only; it never acknowledges, completes or writes.
 """
 from __future__ import annotations
@@ -22,12 +23,40 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NOTICE_MARK = "(runtime-from:"
+# The visible form of a sealed runtime notice (``peer-message``): one or more ``↳`` lines.
+NOTICE_LINE = re.compile(r"\A\s*(?:<pasted_content[^>]*>\s*)?↳ ")
+# Blocks a harness writes for its own background work (``session_tidy.runtime_turn_source``).
+NOTICE_BLOCK = re.compile(r"<(?:task-notification|subagent_notification|subagent|shell|system-reminder)\b")
 MAX_PROMPT_BYTES = 256 * 1024
+MAX_SEARCH_CHARS = 16000            # what ``mem.py candidates`` reads of a query
+
+# What wraps a message without saying what it is about. The words inside a paste or a peer
+# message stay; a path keeps its last name, which is the part people and records call it by.
+_WINDOW = r"\[(?:[0-9a-f]{2}|\?)(?:\s*[→·,&]\s*(?:[0-9a-f]{2}|\?))*\]"
+_NAME = r"[\w.@+~%=-]+"
+_WRAPPING = tuple((re.compile(pattern), kept) for pattern, kept in (
+    (r"</?(?:pasted_content|cross-session-message|agent-message)\b[^>\n]*>", " "),
+    (r"\A\s*\[지연 전달 [^\]\n]*\] \(ref [0-9a-f]{8}\)\n", " "),
+    (r"\((?:peer|runtime)-from:[^)\n]*\)", " "),
+    (r"HEARTING_RECEIPT_V1 \S+ [0-9a-f]+", " "),
+    (rf"(?:\n— (?:{_WINDOW}|claude|codex|opencode)(?: [^\n]*)?\s*)+\Z", " "),
+    (rf"{_WINDOW}|\[(?:요청 답|요청|알림|notice|retire)(?: [\w-]+)?\]", " "),
+    (r"(?:본문|열기): hearting run peer-steward show \S+(?: --report \d+)?", " "),
+    (r"https?://[^\s)>\]」』]+", " "),
+    (rf"(?<![\w/])(?:~|\.{{1,2}})?/(?:{_NAME}/)+({_NAME})?", r" \1 "),
+    (rf"(?<![\w/.@+~%=-])(?:{_NAME}/)+({_NAME}\.[A-Za-z][A-Za-z0-9]{{0,7}})(?![\w/])", r" \1 "),
+    (r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])", " "),
+    (r"(?<![0-9A-Za-z])(?:rt|rq|att|cyc|camp|msg|toolu|delivery)[-_][0-9A-Za-z]{6,}(?![0-9A-Za-z])", " "),
+    (r"(?<![0-9A-Za-z])(?=[0-9]*[a-f])(?=[a-f]*[0-9])[0-9a-f]{7,64}(?![0-9A-Za-z])", " "),
+    (r"(?<![\w#:.,/~-])\d+(?:[:.,/~-]\d+)*(?!\w|[:.,/~-]?\d)", " "),
+))
+_WORD = re.compile(r"[^\W\d_]")
 
 
 def questions_file(harness: str, session_id: str) -> Path:
@@ -45,9 +74,32 @@ def _peer():
     return module
 
 
+def search_text(prompt: str) -> str:
+    """``prompt`` without its wrapping, or ``prompt`` itself when nothing but wrapping is in it.
+
+    A prompt that is only a path, an address or an id is searched as it was typed: there the
+    wrapping is what the person said."""
+    text = prompt = prompt[:MAX_SEARCH_CHARS]
+    for pattern, kept in _WRAPPING:
+        text = pattern.sub(kept, text)
+    return text.strip() if _WORD.search(text) else prompt
+
+
+def _runtime_blocks_only(prompt: str) -> bool:
+    """The harness started this turn for its own background work; the person wrote nothing in it."""
+    if not NOTICE_BLOCK.search(prompt):
+        return False
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import session_tidy
+    return session_tidy.runtime_turn_source(prompt) in ("notification", "runtime")
+
+
 def decide(harness: str, session_id: str, prompt: str):
     """``(action, text)`` as ``answer_recall_query`` defines it, ``action`` ``None`` for the prompt."""
-    notice = NOTICE_MARK in prompt
+    if _runtime_blocks_only(prompt):
+        return "skip", ""
+    notice = NOTICE_MARK in prompt or bool(NOTICE_LINE.match(prompt))
     if not notice and not questions_file(harness, session_id).exists():
         return None, ""
     if str(HERE) not in sys.path:
@@ -67,6 +119,19 @@ def decide(harness: str, session_id: str, prompt: str):
     return waits.answer_recall_query(harness, session_id, prompt, origin=origin)
 
 
+def query(harness: str, session_id: str, prompt: str):
+    """What the hook is told: ``("skip", "")``, ``("search", text)`` or ``("prompt", "")``."""
+    try:
+        action, text = decide(harness, session_id, prompt)
+    except Exception:
+        # Fail open exactly as before: a sealed notice is still not searched.
+        action, text = ("skip", "") if NOTICE_MARK in prompt else (None, "")
+    if action == "skip" or (action == "search" and text.strip()):
+        return action, text
+    text = search_text(prompt)
+    return ("search", text) if text != prompt else ("prompt", "")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--harness", required=True)
@@ -76,18 +141,8 @@ def main(argv=None) -> int:
     if len(raw) > MAX_PROMPT_BYTES:
         print("prompt")
         return 0
-    prompt = raw.decode("utf-8", "replace")
-    try:
-        action, text = decide(args.harness, args.session_id, prompt)
-    except Exception:
-        # Fail open exactly as before: a sealed notice is still not searched.
-        action, text = ("skip", "") if NOTICE_MARK in prompt else (None, "")
-    if action == "search" and text.strip():
-        sys.stdout.write("search\n" + text + "\n")
-    elif action == "skip":
-        print("skip")
-    else:
-        print("prompt")
+    action, text = query(args.harness, args.session_id, raw.decode("utf-8", "replace"))
+    sys.stdout.write(action + "\n" + (text + "\n" if action == "search" else ""))
     return 0
 
 

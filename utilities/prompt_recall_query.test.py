@@ -29,6 +29,7 @@ QUESTION = ("이 검증 결과를 바탕으로 운영 Turso에서 최신 사본�
 ANSWER = "최신 운영 사본으로 격리 복원 시험 진행"
 OTHER = "운영 DB 접근은 보류하고 구현과 검증 기록만 보존"
 LESSON = "fixture-lesson: Turso 전체 내보내기 전 조직의 동기화 한도를 확인한다"
+NOTICE = "<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>"
 SYSTEM_PATH = os.environ.get("PATH", "/usr/bin:/bin")
 
 
@@ -151,8 +152,7 @@ class AnswerRecallQueryTest(unittest.TestCase):
     def test_runtime_blocks_and_long_answers(self):
         sid = "free-text"
         self.f.ask("codex", sid, text="운영 사본을 어디에 둘까요?")
-        notice = "<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>"
-        self.assertEqual(self.decide("codex", sid, notice), (None, ""))
+        self.assertEqual(self.decide("codex", sid, NOTICE), ("skip", ""))
         long = "서버의 격리 폴더에 두고 " * 20 + "Turso 전체 복제는 하지 마"
         action, text = self.decide("codex", sid, long)
         self.assertEqual(action, "search")
@@ -191,6 +191,59 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(waits.read_signals and waits.seat_open_messages("codex", sid, signal["seat_key"])[0]["id"],
                          signal["id"], "the question is still open: the decision did not answer it")
+
+
+    def test_the_visible_form_of_a_sealed_notice_is_read_as_the_old_form(self):
+        self.f.display = True
+        self.f.hold_projection_lock()
+        for harness in ("claude", "opencode"):      # Codex keeps the full text
+            with self.subTest(harness=harness):
+                sid = "visible-" + harness
+                signal, envelope = self.f.ask(harness, sid, text=QUESTION, choices=[ANSWER, OTHER])
+                self.assertEqual(self.f.submit(envelope, ANSWER, action="act-" + harness)["state"], "submitted")
+                (line,), _ref, _row = self.f.courier(signal)
+                self.assertTrue(line.startswith("↳ "), line)
+                self.assert_question_search(self.decide(harness, sid, line))
+                self.assertIsNone(self.decide(harness, sid + "-other", line)[0], "no seal for it, no question")
+        self.assertIsNone(self.decide("codex", "typed", "↳ 작업 끝: 이 줄이 왜 떠?")[0], "typed by the person")
+
+
+class SearchTextTest(unittest.TestCase):
+    """What is taken off a prompt before the search, and what the person said that never is."""
+
+    def test_the_persons_words_stay(self):
+        for said in ("작업/소통/기록 쪽에 한 칸 띄워", "S23/태블릿/아이폰 다 봐줘", "and/or 조건으로 바꿔", "3/4만 해",
+                     "[중요] 이거부터 해줘", "a < b 이고 b > c 이면?", "<div class=\"row\"> 가 왜 안 닫혀?", "1번으로 해",
+                     "#2618 병합됐어?", "v4.130.7에서 뭐가 바뀌었어?", "— claude 위주로 하자", "10초로 바꿔",
+                     "패널이 이상해\n\n— 왼쪽만", "`git diff --stat` 돌려봐", "/compact 하고 이어서"):
+            self.assertEqual(recall.search_text(said), said)
+
+    def test_a_prompt_that_is_only_a_path_address_or_id_is_searched_as_typed(self):
+        for said in ("https://example.com/a/b", "rt-ba93bade3e28bb77", "c785fd5c", "docs/plans/", "1", "21:30",
+                     "/srv/data/runs/", "NativeSheet.kt"):
+            self.assertEqual(recall.search_text(said), said)
+        self.assertEqual(recall.search_text("tools/memory/mem.py"), "mem.py")
+        self.assertEqual(recall.search_text("~/notes/roadmap.md 봐줘").split(), ["roadmap.md", "봐줘"])
+
+    def test_wrapping_goes_and_the_message_inside_stays(self):
+        for wrapped in ('\n\n<pasted_content id="5b5a">\n패널 테두리 색을 고쳤습니다\n</pasted_content id="5b5a">\n',
+                        "[74 → 5f] 패널 테두리 색을 고쳤습니다\n\n— [74] 창 이름\n\n— [74]",
+                        "[지연 전달 — 원래 보낸 시각 2026-01-02 03:04, 약 16분 지연] (ref 2494b41e)\n패널 테두리 색을 고쳤습니다",
+                        "[요청 rq-635495] 패널 테두리 색을 고쳤습니다",
+                        "패널 테두리 색을 고쳤습니다 (peer-from: claude [ab] 이름 ; ref=" + "0" * 32 + ")",
+                        "패널 테두리 색을 고쳤습니다 (rt-ba93bade3e28bb77, c785fd5c, 03:35, https://example.com/x)"):
+            words = [word for word in recall.search_text(wrapped).split() if any(c.isalnum() for c in word)]
+            self.assertEqual(words, ["패널", "테두리", "색을", "고쳤습니다"], wrapped)
+
+    def test_only_a_turn_of_runtime_blocks_is_skipped(self):
+        reminder = "<system-reminder>\nstop hook\n</system-reminder>"
+        for runtime in (NOTICE, NOTICE + "\n" + reminder, reminder):
+            self.assertEqual(recall.query("claude", "s", runtime), ("skip", ""))
+        action, text = recall.query("claude", "s", NOTICE + "\n이 알림은 왜 온 거야?")
+        self.assertNotEqual(action, "skip")
+        self.assertIn("이 알림은 왜 온 거야?", text or NOTICE + "\n이 알림은 왜 온 거야?")
+        peer = '<agent-message from="a1b2">패널 색을 봐 주세요</agent-message>'
+        self.assertEqual(recall.query("claude", "s", peer), ("search", "패널 색을 봐 주세요"))
 
 
 class PromptBridgeEndToEndTest(unittest.TestCase):
@@ -249,6 +302,22 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         out = self.hook("Turso 동기화 할당량", "bridge-plain")
         self.assertIn("Turso 동기화 할당량 사고", out)
         self.assertEqual(self.hook("unrelated words only", "bridge-plain-2"), "")
+
+    def receipt(self, sid):
+        key = hashlib.sha256(b"memory-recall-opportunity-v1\0" + sid.encode()).hexdigest()
+        path = self.f.root / "receipts" / f"{key}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_every_runtime_leaves_a_receipt_when_nothing_is_worth_showing(self):
+        for runtime in ("claude", "codex", "opencode"):
+            for name, said in (("no-match", "unrelated words only"), ("a-number", "1"), ("fillers", "그거 좀 더 해주세요"),
+                               ("only-a-path", "/srv/data/runs/")):
+                sid = f"empty-{runtime}-{name}"
+                self.assertEqual(self.hook(said, sid, runtime), "")
+                self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, sid)
+            notice = f"empty-{runtime}-notice"
+            self.assertEqual(self.hook(NOTICE.replace("completed", "Turso"), notice, runtime), "")
+            self.assertIsNone(self.receipt(notice), "a runtime notice is not searched")
 
 
 if __name__ == "__main__":

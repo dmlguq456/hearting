@@ -132,12 +132,12 @@ fi
 [ "$EVENT" = UserPromptSubmit ] || exit 0
 [ -n "$PROMPT" ] && [ -n "$CWD" ] && [ -f "$MEM_PY" ] || exit 0
 
-# What to search (memory-system D-55a, utilities/prompt_recall_query.py): a prompt
+# What to search (memory-system D-55, D-55a, utilities/prompt_recall_query.py): a prompt
 # that answers this session's own registered question searches with that question
-# and the answer, sealed by Hearting or typed by the person; a sealed runtime notice
-# that is no answer, and an answer to a secret question, search nothing; any other
-# prompt is searched as it is. The helper only reads; a failure keeps the earlier
-# behavior (a runtime notice is not searched).
+# and the answer, sealed by Hearting or typed by the person; a runtime notice that is
+# no answer, and an answer to a secret question, search nothing; any other prompt is
+# searched without its wrapping. The helper only reads; when it fails the prompt is
+# searched as it is (a notice in the full form is not searched).
 QUERY=$PROMPT
 DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
   "$AGENT_HOME/utilities/prompt_recall_query.py" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \

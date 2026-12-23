@@ -2750,7 +2750,7 @@ def _seen_sweep(now, keep=None):
 
 
 def _seen_reset(session_id):
-    """Forget what this session was shown (compact/clear). Returns files removed."""
+    """Forget what this session was shown (``/clear``). Returns files removed."""
     sid = _seen_session(session_id)
     if not sid:
         return 0
@@ -2773,7 +2773,7 @@ def _seen_reset(session_id):
 
 
 def _seen_reset_main(argv):
-    """Hidden ``_seen-reset --session-id ID``: the one reset all three harnesses call."""
+    """Hidden ``_seen-reset --session-id ID``: the reset a bridge calls on ``/clear``."""
     sid = ""
     if "--session-id" in argv:
         try:
@@ -2808,11 +2808,11 @@ def _apply_candidate_receipt_main():
 
 
 def _seen_reset_from_hook_payload(payload):
-    """SessionStart ``source`` compact/clear empties that session's history."""
+    """SessionStart ``source`` clear empties that session's history; a compaction keeps it (D-55)."""
     if not isinstance(payload, dict):
         return
     source = payload.get("source")
-    if not isinstance(source, str) or source.strip().lower() not in ("compact", "clear"):
+    if not isinstance(source, str) or source.strip().lower() != "clear":
         return
     for key in ("session_id", "sessionID", "thread_id", "threadID"):
         sid = payload.get(key)
@@ -2873,9 +2873,10 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                deadline=None, project=None):
     """Expose capsule-only lexical indexes; a session sees each record once.
 
-    The ranked top ``limit`` is chosen exactly as before; the ones this session
-    was already shown are then dropped and their places stay empty. Bodies are
-    neither read nor touched unless MEM_CANDIDATE_BODY=1.
+    Of the ranked top ``limit``, those that carry too little of the prompt
+    (``reach.PROMPT_OVERLAP``) and those this session was already shown are
+    dropped and their places stay empty. Bodies are neither read nor touched
+    unless MEM_CANDIDATE_BODY=1.
 
     ``deadline`` (``_probe_clock()`` value) bounds the git and FTS reads of a
     hook probe; past it nothing is shown and no record counts as seen.
@@ -2895,14 +2896,13 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     limit = max(1, min(int(limit), CANDIDATE_MAX_RESULTS))
     max_bytes = max(1, min(int(max_bytes), CANDIDATE_MAX_UTF8_BYTES))
     rows = []
-    scores = []
+    weak = 0
     lead_body = ""
     notes = {}
     probe_ok = True
     want_body = _candidate_body_enabled()
-    terms = _tokenize_query((query or "")[:CANDIDATE_MAX_QUERY_CHARS])[
-        :CANDIDATE_MAX_FTS_TERMS
-    ]
+    import reach
+    terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
     if deadline is not None and _probe_clock() >= deadline:
         return []
     if DB.is_file() and terms:
@@ -2927,24 +2927,19 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     "SELECT r.id,r.tier,r.type,COALESCE(r.headline,''),"
                     "bm25(records_capsule_fts) "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
-                    "WHERE records_capsule_fts MATCH ? AND r.status='active' "
-                    f"AND {settled_preference_sql(con, 'r.id')} "
-                    "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
-                    "AND (r.scope='global' OR r.cwd_origin=?) "
-                    # Retired profile records stay archived for an explicit show,
-                    # but are never offered as automatic candidates.
-                    "AND r.type<>'profile' "
-                    f"AND {_recovery_fence_sql('r')} "
-                    f"AND {_unexpired_sql('r')} "
+                    "WHERE records_capsule_fts MATCH ? "
+                    f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
                     (expression, project, today(), limit),
                 ).fetchall()
-                rows = [tuple(row[:4]) for row in found]
-                scores = [row[4] for row in found]
-                if want_body and rows:
-                    second = scores[1] if len(scores) > 1 else 0.0
-                    if scores[0] <= second - CANDIDATE_BODY_MIN_GAP:
+                share = reach.prompt_overlap(_this_module(), con, project, terms,
+                                             [row[0] for row in found]) if found else {}
+                rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]
+                weak = len(found) - len(rows)
+                if want_body and rows and rows[0][0] == found[0][0]:
+                    second = found[1][4] if len(found) > 1 else 0.0
+                    if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
                         got = con.execute(
                             "SELECT body FROM records WHERE id=?", (rows[0][0],)
                         ).fetchone()
@@ -3029,7 +3024,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         "project": project, "query_sha256": query_hash,
         "result_count": len(result_ids), "result_ids": result_ids,
         "output_utf8_bytes": len(context.encode("utf-8")),
-        "suppressed_count": suppressed, "body_count": body_count,
+        "weak_count": weak, "suppressed_count": suppressed, "body_count": body_count,
     }
     pending = {
         "seen": pending_seen,
@@ -12456,8 +12451,7 @@ def _cli_main():
     elif args.cmd == "inject":
         hook_payload = {}
         if args.hook:
-            # SessionStart hands its JSON to stdin; compact/clear mean the
-            # model's context lost what the display history says it saw.
+            # SessionStart hands its JSON to stdin; clear starts the conversation over.
             hook_payload = _hook_stdin_payload()
             _seen_reset_from_hook_payload(hook_payload)
         inject(hook=args.hook, payload=hook_payload, session_id=args.session_id)

@@ -10,8 +10,8 @@ takes, and this file is the one home of the order and of the fence every place s
   4 words that match                         -                  3 lines            -
   open work of this project                  the other lines    -                  -
 
-``mem inject`` (session start) reads it. ``mem candidates`` and ``mem bootstrap-context`` still choose
-by their own rules.
+``mem inject`` (session start) and ``mem candidates`` (a prompt) read it. ``mem bootstrap-context`` still
+chooses by its own rules.
 
 Read-only: nothing here writes, and an inferred topic never chooses a record (D-89, D-92). Functions
 take the ``mem`` module and an open connection, as ``structure`` does, and return ``(meta, body)`` rows.
@@ -20,6 +20,8 @@ take the ``mem`` module and an open connection, as ``structure`` does, and retur
 from __future__ import annotations
 
 import datetime
+import math
+import re
 
 # A record a person or a finished matter put aside: found by recall and show, never shown by itself.
 # The tag's rest says why (``reach:search-only:<reason>``).
@@ -36,6 +38,22 @@ START_LINES = 20                         # every line together
 START_WORK = 8
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")
+
+# The least share of a prompt's words, weighed by how rare each is, that a candidate carries.
+PROMPT_OVERLAP = 0.15
+# Words that hold a sentence together and name nothing. A headline is short, so there they are rare,
+# and a rare word would weigh like a subject. Listed as the tokenizer leaves them, without particles.
+_FILLERS = frozenset("""
+이 그 저 이것 그것 저것 이거 그거 저거 이건 그건 이게 그게 여기 거기 저기 이런 그런 저런 이렇게 그렇게 이번 그때 제 제가 저희
+내 내가 네 네가 우리 것 것은 것을 것이 것만 것도 것으 거 건 걸 게 수 때 때문 때는 때까지 점 등 및 중 쪽 번 번째 뒤 앞 위 아래 안
+밖 전 후 끝 더 덜 좀 잘 다 또 다시 이미 아직 지금 이제 먼저 바로 직접 모두 전부 함께 같이 그냥 아주 매우 너무 약 계속 이어서
+이어서해 따로 새 각 하나 둘 셋 한 두 세 여러 같은 같음 다른 없는 있는 하는 되는 된 될 할 해 함 하고 해서 하면 되면 했고 됐고 있어 없어
+있고 없고 있으면 없으면 있음 없음 않음 않고 않은 않는 않으면 없이 아니 아니라 대로 그대 그리고 그래서 그러면 그럼 그런데 근데 하지만 왜 뭐
+뭔가 무엇 어떻게 어디 언제 누가 정도 지 은 는 가 을 를 의 에 와 과 도 만 로 으로 에서 까지 부터 라고 라는
+a an the is are was were be been to of in on at and or for with by as it its this that not no
+""".split())
+_FINITE_VERB = re.compile(r"[가-힣](?:니다|세요|까요|어요|아요|해요|네요|지요|시오)\Z")
+_INDEX_WORD = re.compile(r"[^\W_]+")
 
 
 def fence_sql(mem, con):
@@ -142,3 +160,48 @@ def start(mem, con, project, *, lines, work, durable):
     chosen["left_out"] = {"working": work_left,
                           "durable": sum(meta["id"] not in shown for meta, _body in durables)}
     return chosen
+
+
+def prompt_terms(mem, text):
+    """The words of a prompt worth searching, as search terms, at most ``CANDIDATE_MAX_FTS_TERMS``.
+
+    Left out: fillers, finite verbs of polite speech, numbers that name nothing (one or two digits, or a
+    number inside a longer name, which is still searched whole), and a word already taken in another
+    spelling the index reads as the same."""
+    found = {}
+    for word in text.split():
+        terms = mem._tokenize_query(word)
+        for term in terms:
+            parts = tuple(_INDEX_WORD.findall(term.casefold()))
+            plain = "".join(parts)
+            if plain in _FILLERS or _FINITE_VERB.search(plain) or (
+                    plain.isdigit() and len(parts) == 1 and (len(terms) > 1 or len(plain) < 3)):
+                continue
+            found.setdefault(parts, term)
+            if len(found) == mem.CANDIDATE_MAX_FTS_TERMS:
+                return list(found.values())
+    return list(found.values())
+
+
+def prompt_overlap(mem, con, project, terms, record_ids):
+    """``{record id: share}``: how much of a prompt's weight each candidate carries.
+
+    A word weighs more the fewer of the records this project can see carry it (BM25's IDF); a word none
+    of them carries weighs nothing. The share only keeps weak lines from being shown: it neither ranks
+    nor adopts a record.
+    """
+    visible = {row[0] for row in con.execute(f"SELECT id FROM records WHERE {fence_sql(mem, con)}",
+                                             (project, mem.today()))}
+    names = dict(con.execute("SELECT rowid,id FROM records_capsule_fts"))
+    seen = {rowid for rowid, record_id in names.items() if record_id in visible}
+    total, carried = 0.0, dict.fromkeys(record_ids, 0.0)
+    for term in terms:
+        hits = seen.intersection(row[0] for row in con.execute(
+            "SELECT rowid FROM records_capsule_fts WHERE records_capsule_fts MATCH ?", (term,)))
+        if not hits:
+            continue
+        weight = math.log(1 + (len(seen) - len(hits) + 0.5) / (len(hits) + 0.5))
+        total += weight
+        for record_id in {names[rowid] for rowid in hits}.intersection(carried):
+            carried[record_id] += weight
+    return {record_id: share / total if total else 0.0 for record_id, share in carried.items()}

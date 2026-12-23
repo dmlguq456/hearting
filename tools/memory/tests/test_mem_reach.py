@@ -332,6 +332,62 @@ console.log("RESULT" + JSON.stringify([first, again, await summary()]))
         self.assertFalse(self.offered("oc-1"))                      # the lines shown after it count as shown
 
 
+class CandidateTest(ReachCase):
+    """What a prompt is offered: the same fence, and only lines that carry enough of the prompt."""
+
+    PROMPT = "gadget turbine ledger harbor lantern meadow copper violet"
+
+    def note(self, headline, **kw):
+        rid = self.put(headline, rtype=kw.pop("rtype", "lesson"), **kw)
+        self.sql("INSERT INTO records_capsule_fts(id,headline) VALUES(?,?)", (rid, headline))
+        return rid
+
+    def offered(self, prompt, session="", extra=None):
+        out = self.ok("candidates", prompt, *(("--session-id", session) if session else ()), extra=extra).stdout
+        return re.findall(r"^- \[[^\]]+\] (\S+): ", out, re.M)
+
+    def test_a_line_that_carries_little_of_the_prompt_is_dropped_and_its_place_stays_empty(self):
+        strong = self.note("gadget turbine ledger settings")
+        for n in range(6):                      # one common word of eight
+            self.note(f"harbor lantern note number {n} about something else" if n < 2 else f"copper entry {n}")
+        weak = self.note("violet curtains")
+        shown = self.offered(self.PROMPT + " " + " ".join(f"word{n}" for n in range(8)))
+        self.assertIn(strong, shown)
+        self.assertLessEqual(len(shown), 3)
+        # The same weak word is a good match for a prompt that is about it.
+        self.assertEqual(self.offered("violet curtains"), [weak])
+
+    def test_one_shared_word_of_a_long_prompt_shows_nothing(self):
+        for word in self.PROMPT.split():        # each word is carried by one record of its own
+            self.note(word + " story")
+        self.assertEqual(self.offered(self.PROMPT), [])
+        self.assertEqual(len(self.offered("turbine")), 1)
+
+    def test_fillers_and_loose_numbers_are_not_what_a_prompt_is_about(self):
+        self.note("지금 다시 같은 것 뒤 좀 더 12 1223")
+        wanted = self.note("패널 테두리 색")
+        self.assertEqual(self.offered("지금 다시 좀 더 주세요 12"), [])
+        self.assertEqual(self.offered("cairn-card-int-1223 가지를 다시 봐주세요"), [])
+        self.assertEqual(self.offered("지금 패널 테두리 좀 더 다시 봐주세요"), [wanted])
+
+    def test_the_fence_is_the_one_every_place_shares(self):
+        self.note("gadget one", tags=["reach:search-only:finished"])
+        self.note("gadget two", project=ELSEWHERE)
+        self.note("gadget three", injection_flag=1)
+        self.note("gadget four", tier="working", expires=day(1))
+        here = self.note("gadget six")
+        shared = self.note("gadget seven", scope="global")
+        self.assertEqual(sorted(self.offered("gadget")), sorted([here, shared]))
+
+    def test_an_empty_result_still_leaves_its_receipt(self):
+        receipts = self.iso.root / "receipts"
+        self.note("gadget settings")
+        extra = {"MEM_RECALL_RECEIPTS": str(receipts)}
+        self.assertEqual(self.offered("nothing of the kind", "empty-1", extra), [])
+        found = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
+        self.assertEqual([(row["source"], row["result_count"]) for row in found], [("candidate-probe", 0)])
+
+
 class ParityTest(ReachCase):
     def test_three_runtimes_show_the_same_lines(self):
         self.put("standing words", rtype="decision", topics=["audience:main"])

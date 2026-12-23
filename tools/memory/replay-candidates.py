@@ -147,14 +147,17 @@ def replay_variant(mem, key, switches, prompts, limit, run_id):
     for name in VARIANT_SWITCHES:
         os.environ.pop(name, None)
     os.environ.update(switches)
+    from prompt_recall_query import query  # the hook's own choice of what to search
     session = f"replay-{run_id}-{key}"
     total = calls_with_output = body_lines = 0
     shown = collections.Counter()
     for index, prompt in enumerate(prompts):
+        action, text = query("claude", "", prompt)
         sink = io.StringIO()
-        with contextlib.redirect_stdout(sink):
-            mem.candidates(prompt, limit=limit, runtime="replay",
-                           session_id=session, turn_id=f"turn-{index}")
+        if action != "skip":
+            with contextlib.redirect_stdout(sink):
+                mem.candidates(text or prompt, limit=limit, runtime="replay",
+                               session_id=session, turn_id=f"turn-{index}")
         context = sink.getvalue().rstrip("\n")
         size = len(context.encode("utf-8"))
         total += size
