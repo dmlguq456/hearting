@@ -18,7 +18,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 from model_config import ModelConfigError, resolve_config  # noqa: E402
-from route_authority import decide_continuation, harness_admitted, new_owner_request, retry_predecessor, route_in_force, sealed_pin_harness, selection_pin, node_pin_worker_type  # noqa: E402
+from route_authority import decide_continuation, harness_admitted, new_owner_request, retry_predecessor, route_in_force, sealed_pin_harness, selection_pin, node_pin_worker_type, move_pin_command  # noqa: E402
 from route_form import one_shot_review_node_ids  # noqa: E402
 
 
@@ -3370,7 +3370,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
         last = pin_last_reason(args.jobs, route["route_id"], node["id"], worker_pin,
                                attempts, direct_failures)
         detail = (f"the worker is pinned to {worker_pin}; {worker_pin} cannot take this step "
-                  f"now ({last}), and a pinned step is not moved to another tool")
+                  f"now ({last}), and a pinned step is not moved to another tool; the route's parent session "
+                  f"moves the pin: `{move_pin_command(route, node_pin_worker_type(node))}`")
         ledger = record_degradation(
             route_id=route.get("route_id"), route_node=node.get("id"),
             route_hash=route.get("route_hash"), dispatch_depth=node.get("dispatch_depth", 2),
