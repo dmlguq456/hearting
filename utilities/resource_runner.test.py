@@ -1060,11 +1060,19 @@ class RouteDirectComputeAdoptionTest(unittest.TestCase):
             (self.trained / "checkpoints/last.pt").write_bytes(b"new")
             os.utime(self.trained / "checkpoints/last.pt", (200, 200))
 
+        def again_through_a_linked_folder():
+            elsewhere = self.root / "disk/run-2"
+            elsewhere.mkdir(parents=True)
+            (elsewhere / "train.log").write_text("epoch 1\n")
+            os.utime(elsewhere / "train.log", (150, 150))
+            (self.trained / "logs/run-2").symlink_to(elsewhere)
+
         def again_with_no_end_recorded():
             self.receipt["ended_at"] = None
             os.utime(self.trained / "logs/train.log", (900, 900))
 
         for name, change, given in (("it logged there", again, {}), ("it saved there", replaced, {}),
+                                    ("it logged in a linked folder", again_through_a_linked_folder, {}),
                                     ("its end is not recorded", again_with_no_end_recorded, {}),
                                     ("when training ended is not known", lambda: None, {"trained_at": None})):
             with self.subTest(name):
@@ -1075,6 +1083,13 @@ class RouteDirectComputeAdoptionTest(unittest.TestCase):
                 change()
                 detail = self.refused("resource-compute-binding-conflict")
                 self.assertEqual(detail["differences"][0]["actual"], {"writes_into": ["full-run"]})
+
+    def test_links_that_loop_in_the_training_folder_do_not_stop_the_adoption(self):
+        self.train_then_evaluate("--ckpt", str(self.out / "parts/full-run/checkpoints/best.pt"),
+                                 "--out", str(self.root / "raw/cycle"))
+        (self.trained / "logs/again").symlink_to(self.trained / "logs")
+        (self.trained / "checkpoints/up").symlink_to(self.trained)
+        self.assertEqual(self.adopted_scope(), "unverified")
 
     def test_a_single_evaluation_with_its_output_outside_is_adopted(self):
         self.train_then_evaluate("--ckpt", "/raw/ckpt/best.pt", "--out", str(self.root / "raw/cycle"))

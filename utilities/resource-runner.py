@@ -1224,14 +1224,25 @@ def _write_scope_root(base, pattern):
 
 
 def _written_during(root, started, ended):
-    """Whether a file at or below `root` is dated within the run; one that cannot be read may be."""
+    """Whether a file at or below `root` is dated within the run; one that cannot be read may be.
+
+    A linked folder is looked into as well, each folder once, so links that loop end."""
+    seen = set()
+
     def unreadable(error):
         raise error
     try:
         if not root.is_dir():
             return root.exists() and started <= root.stat().st_mtime <= ended
-        return any(started <= (Path(folder) / name).stat().st_mtime <= ended
-                   for folder, _folders, names in os.walk(root, onerror=unreadable) for name in names)
+        for folder, below, names in os.walk(root, onerror=unreadable, followlinks=True):
+            info = os.stat(folder)
+            if (info.st_dev, info.st_ino) in seen:
+                below.clear()
+                continue
+            seen.add((info.st_dev, info.st_ino))
+            if any(started <= (Path(folder) / name).stat().st_mtime <= ended for name in names):
+                return True
+        return False
     except OSError:
         return True
 
