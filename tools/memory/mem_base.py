@@ -11,6 +11,7 @@ Split out of `mem.py`, which re-exports every name defined here.
 import datetime
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -204,18 +205,24 @@ def _folder_label(folder):
         return ""
 
 
+def _is_repository(folder):
+    """Whether ``folder`` is the top of a repository or worktree. An empty ``.git`` directory is not one."""
+    git = os.path.join(folder, ".git")
+    return os.path.isfile(git) or os.path.exists(os.path.join(git, "HEAD"))
+
+
 def _folder_label_above(cwd, name_new=None):
     """The label of the closest labelled folder at or above ``cwd`` outside git, or ''.
 
     A repository git gave no answer for keeps its path name instead of taking
-    an outer folder's label. An empty ``.git`` directory is not a repository.
+    an outer folder's label.
     ``name_new(folder)`` is given only by a write: with no label found it may
     create one and returns it, or '' to keep the path name. Nothing here raises.
     """
     try:
         here = Path(cwd).resolve()
         for folder in (here, *here.parents):
-            if (folder / ".git").is_file() or (folder / ".git" / "HEAD").exists():
+            if _is_repository(folder):
                 return ""
             if os.path.lexists(folder / ".claude-project-id"):
                 return _settled_label(folder) if name_new else _folder_label(folder)
@@ -230,53 +237,52 @@ def _folder_label_above(cwd, name_new=None):
 _SYSTEM_ROOTS = tuple(map(Path, (
     "/Applications", "/Library", "/System", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/nix",
     "/opt", "/private", "/proc", "/run", "/sbin", "/snap", "/sys", "/tmp", "/usr", "/var")))
-# Folders people keep many projects in, wherever they are.
-_SHELF_NAME = re.compile(
-    r"desktop|documents|downloads|(?:onedrive|dropbox)(?:\W.*)?|(?:google|my) ?drive|"
-    r"(?:내 )?문서|바탕 ?화면|다운로드|내 드라이브", re.I)
 
 
-def _is_shelf_name(name):
-    return bool(_SHELF_NAME.fullmatch(unicodedata.normalize("NFC", name)))
-
-
-def _place_holds_projects(folder, home, own_roots):
-    """Whether resolved ``folder`` is by its place not one project: a home folder, one directly in it
-    or above it, a system, temporary, hidden or mounted folder, or one of Hearting's ``own_roots``."""
+def _never_named_place(folder, home, own_roots):
+    """Whether resolved ``folder`` is no project by its place: a home folder or one directly in it, a hidden,
+    system, temporary or mounted folder, or one of Hearting's ``own_roots``."""
     home = Path(home).resolve()
-    outside = (*_SYSTEM_ROOTS, Path(tempfile.gettempdir()).resolve())
-    own = [Path(root).resolve() for root in own_roots]
-    return (len(folder.parts) <= 2 or any(part.startswith(".") for part in folder.parts)
-            or home in (folder, folder.parent) or any(folder in root.parents for root in (home, *own))
-            or any(root in (folder, *folder.parents) for root in (*outside, *own))
-            or _is_shelf_name(folder.name) or os.path.ismount(folder))
+    roots = (*_SYSTEM_ROOTS, *(Path(root).resolve() for root in (tempfile.gettempdir(), *own_roots)))
+    return (home in (folder, folder.parent) or any(part.startswith(".") for part in folder.parts)
+            or any(root in (folder, *folder.parents) for root in roots) or os.path.ismount(folder))
 
 
-def _looks_like_one_project(folder, limit=200, depth=3):
-    """Whether what ``folder`` holds is one project's: no repository or labelled folder within ``depth``
-    levels, and not only subfolders. More than ``limit`` folders to open is no answer, so False."""
-    waiting, opened = [(folder, 0)], 0
-    while waiting:
-        if opened == limit:
-            return False
-        here, level = waiting.pop(0)
-        opened += 1
-        files, folders = 0, []
-        with os.scandir(here) as entries:
-            for entry in entries:
-                if level and entry.name in (".git", ".claude-project-id"):
-                    return False
-                if entry.name.startswith(".") or entry.name.lower() in ("desktop.ini", "thumbs.db"):
-                    continue
-                if entry.is_dir():
-                    folders.append(entry)
-                else:
-                    files += 1
-        if level == 0 and folders and (not files or any(_is_shelf_name(entry.name) for entry in folders)):
-            return False
-        if level < depth:
-            waiting += [(entry.path, level + 1) for entry in folders]
-    return True
+# How many folders one look around a new folder may touch; a slow network folder takes a tenth of a second each.
+_LOOK_LIMIT = 100
+
+
+def _subfolders(folder):
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if not entry.name.startswith(".") and entry.is_dir():
+                yield Path(entry.path)
+
+
+def _is_project(folder):
+    return os.path.lexists(folder / ".claude-project-id") or _is_repository(folder)
+
+
+def _beside_a_project(folder):
+    """Whether a repository or a labelled folder is next to ``folder``: projects are kept here.
+
+    Its own name or files cannot tell a new project from a folder many things go into (``inbox``, ``archive``).
+    """
+    return any(map(_is_project, itertools.islice(_subfolders(folder.parent), _LOOK_LIMIT)))
+
+
+def _holds_a_project(folder, depth=2):
+    """Whether a repository or a labelled folder is within ``depth`` levels below ``folder``, or there are
+    too many folders to tell."""
+    waiting, seen = [(folder, 1)], 0
+    for here, level in waiting:         # grows while it is walked
+        for below in _subfolders(here):
+            seen += 1
+            if seen > _LOOK_LIMIT or _is_project(below):
+                return True
+            if level < depth:
+                waiting.append((below, level + 1))
+    return False
 
 
 def _path_names_fit(names, folder, cwd):

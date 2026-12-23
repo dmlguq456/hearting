@@ -1,4 +1,4 @@
-"""A new folder outside Git gets its label with its first memory, and only a folder that is one project (D-96)."""
+"""A new folder outside Git gets its label with its first memory, and only next to another project (D-96)."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -51,10 +51,15 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.splitlines()[-1])
 
+    def _repository(self, folder):
+        (folder / ".git").mkdir(parents=True, exist_ok=True)
+        (folder / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+
     def _work(self, folder):
-        """A folder that is plainly one project: files of its own and a subfolder."""
+        """A new folder where projects are kept: another project is next to it."""
         (folder / "figures").mkdir(parents=True)
         (folder / "script.md").write_text("draft\n")
+        self._repository(folder.parent / "other project")
         return folder
 
     def _label_of(self, folder):
@@ -81,13 +86,34 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
         here.rename(moved)
         self.assertTrue(self._sees("a", first, "orchid", cwd=moved))
 
-    def test_folders_of_one_name_get_different_labels_and_an_empty_folder_gets_one(self):
-        folders = [self.root / place / "talk" for place in ("one", "two")]
-        for folder in folders:
+    def test_a_new_folder_next_to_a_project_gets_its_own_label_whatever_it_holds(self):
+        folders = [self.root / place / "talk" for place in ("one", "two", "three")]
+        for folder in folders:                            # empty, but for the last one's only subfolder
             folder.mkdir(parents=True)
+        (folders[2] / "01_자료").mkdir()
+        (folders[2] / "demo" / ".git").mkdir(parents=True)  # empty: no repository
+        self._repository(self.root / "one" / "tool")
+        (self.root / "two" / "report").mkdir()
+        (self.root / "two" / "report" / MARK).write_text("report-1\n")
+        (self.root / "three" / "worktree").mkdir()
+        (self.root / "three" / "worktree" / ".git").write_text("gitdir: /elsewhere/.git/worktrees/x\n")
         names = self._json("print(json.dumps([write(f) for f in sys.argv[1:]]))", *folders)
         self.assertEqual(names, ["id:" + self._label_of(folder) for folder in folders])
-        self.assertEqual(len(set(names)), 2)
+        self.assertEqual(len(set(names)), 3)
+
+    def test_the_first_memory_of_a_new_store_names_the_folder_and_a_refused_store_does_not(self):
+        folder = self.folders["a"]
+        env = {**self._environment("a"), "XDG_DATA_HOME": str(self.root / "data")}
+        env.pop("MEM_STORE")
+        add = [sys.executable, "-c", PRELUDE + "sys.argv[0]='mem'\nmem.main()", str(fixtures.MEMORY_DIR), "add", "durable",
+               "decision", "orchid schedule was settled for the talk"]
+        refused = subprocess.run(add, cwd=folder, env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertFalse((folder / MARK).exists())
+        first = subprocess.run(add, cwd=folder, env={**env, "MEM_INIT": "1"}, text=True, capture_output=True, timeout=60)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with sqlite3.connect(self.root / "data" / "hearting" / "memory" / "memory.db") as con:
+            self.assertEqual(con.execute("SELECT cwd_origin FROM records").fetchall(), [("id:" + self._label_of(folder),)])
 
     def test_a_label_above_is_followed_and_an_empty_one_is_left_alone(self):
         folder = self.folders["a"]
@@ -116,7 +142,13 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
             "import tidy_apply,tidy_decisions as td\ncwd=sys.argv[1]\nos.chdir(cwd)\n"
             "assert str(td.st.state_root()).startswith(sys.argv[2]), td.st.state_root()\n"
             "name=td.project_origin(mem,cwd)\nassert td.drain_pending(mem,cwd=cwd)['written']==0\n"
-            "assert tidy_apply.apply_batch(mem,{'batch_id':'b-empty','actions':[]},{},cwd)['status']=='applied'\n"
+            "good={'kind':'add','type':'lesson','tier':'durable','body':'orchid lesson about the talk schedule'}\n"
+            "rule={**good,'type':'preference'}\n"
+            "for n,(doc,digest) in enumerate((({'actions':[]},None),({'actions':[rule,{**good,'body':'too short'}]},None),"
+            "({'actions':[good],'input_digest':'x'},'y'))):\n"
+            "    done=tidy_apply.apply_batch(mem,{'batch_id':f'b-none{n}',**doc},{},cwd,digest)\n"
+            "    assert (done['status'],done['added'])==('applied',[]), done\n"
+            "    assert len(done['rejected'])+len(done['skipped'])==len(doc['actions']), done\n"
             "refused=mem.write_preference('project','x',tags=['preference-origin:direct'],links=['evidence:t'],quiet=True)\n"
             "assert refused==(None,'quality'), refused\nprint(json.dumps(name))", folder, self.root)
         self.assertEqual(read, path_name(folder))
@@ -135,27 +167,97 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
         names = self._names()
         self.assertEqual({names[rid] for rid in written["ids"]}, {"id:" + self._label_of(folder)})
 
-    # --- a folder that may hold several projects ---------------------------
+    def test_a_tidy_batch_names_the_folder_with_its_first_record(self):
+        # Each kind of record a batch writes, as the first memory of its own new folder; all can be undone.
+        for kind in ("choice", "lesson", "rule"):
+            folder = self._work(self.root / "x" / kind)
+            done, undone = self._json(
+                "import tidy_apply\ncwd,kind=sys.argv[1:3]\nos.chdir(cwd)\n"
+                "said='always put the date in the second column'\n"
+                "actions={'choice':[],'lesson':[{'kind':'add','type':'lesson','tier':'durable',"
+                "'body':'orchid lesson about the talk schedule'}],'rule':[{'kind':'add','type':'preference','tier':'durable',"
+                "'body':'orchid tables keep the date in the second column','origin':'direct',"
+                "'evidence':{'session':'s1','quote':said}}]}[kind]\n"
+                "source={'sessions':[{'harness':'codex','sid':'s1','text':'[user] '+said+'\\n'}],'user_choices':"
+                "[{'question':'which orchid hall for the talk?','answers':['the second']}] if kind=='choice' else []}\n"
+                "done=tidy_apply.apply_batch(mem,{'batch_id':'b-'+kind,'actions':actions},source,cwd)\n"
+                "print(json.dumps([done,tidy_apply.undo_batch(mem,'b-'+kind)]))", folder, kind)
+            with self.subTest(kind):
+                name = "id:" + self._label_of(folder)
+                self.assertEqual((done["status"], done["project_key"]), ("applied", name), done)
+                (rid,) = done["added"] + done["choice_added"]
+                self.assertEqual(self._names()[rid], name)
+                self.assertEqual(undone[0], 0, undone)
 
-    def test_a_folder_that_is_not_plainly_one_project_keeps_its_path_name(self):
+    def test_a_record_of_a_gone_folder_moved_here_names_the_folder(self):
+        folder = self.folders["a"]
+        moved = self._json(
+            "write(sys.argv[1],cwd_origin='-gone-talk-folder')\ncon=mem.get_con()\n"
+            "rid=con.execute('SELECT id FROM records').fetchone()[0]\ncon.execute('DELETE FROM sync_frontier')\n"
+            "con.commit()\ncon.close()\nstart=time.monotonic()\nok=mem.reattribute(rid)\n"
+            "print(json.dumps([rid,ok,time.monotonic()-start]))", folder)
+        self.assertTrue(moved[1])
+        self.assertEqual(self._names()[moved[0]], "id:" + self._label_of(folder))
+        self.assertLess(moved[2], 4)                       # it does not wait for its own transaction
+
+    # --- a folder that is not a project of its own -------------------------
+
+    def test_a_folder_many_things_go_into_keeps_its_path_name(self):
+        top = self.root / "disk" / "me"
+        places = {name: top / "mpWAV" / name for name in ("inbox", "archive", "areas", "refs")}
+        for folder in (*places.values(), places["inbox"] / "2026-08_과제 문서", places["inbox"] / "slides 미분류",
+                       places["areas"] / "admin", places["areas"] / "templates", places["refs"] / "papers"):
+            folder.mkdir(parents=True)
+        (places["inbox"] / "일정.docx").write_text("x")
+        (places["areas"] / "README.md").write_text("what goes here\n")
+        # What a synchronizer left of a repository: an empty .git is none.
+        (places["areas"] / "seminars" / ".git").mkdir(parents=True)
+        self._repository(top / "NN_Zoo" / "tool")
+        project = self._work(top / "mpWAV" / "projects" / "2026-12_새 일")
+        (top / "notes").mkdir()
+        (top / "notes" / "todo.md").write_text("x")
+        folders = [top, top / "mpWAV", top / "NN_Zoo", top / "notes", project.parent, *places.values(),
+                   places["areas"] / "admin", places["areas"] / "templates", places["inbox"] / "slides 미분류"]
+        got = self._json("print(json.dumps([write(f) for f in sys.argv[1:]]))", *folders, project)
+        for folder, name in zip(folders, got):
+            with self.subTest(str(folder.relative_to(top))):
+                self.assertEqual(name, path_name(folder))
+                self.assertFalse((folder / MARK).exists())
+        self.assertEqual(got[-1], "id:" + self._label_of(project))
+
+    def test_a_subfolder_of_a_new_project_gets_no_label_of_its_own(self):
+        folder = self.folders["a"]
+        name = self._json("print(json.dumps(write(sys.argv[1])))", folder / "figures")
+        self.assertEqual(name, path_name(folder / "figures"))
+        self.assertEqual(list(folder.rglob(MARK)), [])
+
+    def test_a_folder_without_a_project_next_to_it_is_not_searched(self):
+        folder = self.root / "x" / "data" / "new"
+        (folder / "figures").mkdir(parents=True)
+        for number in range(120):
+            (folder.parent / f"d{number}").mkdir()
+        name, looked = self._json(
+            "looked=[]\nlook=mem_base._is_project\n"
+            "mem_base._is_project=lambda f: looked.append(str(f)) or look(f)\n"
+            "print(json.dumps([write(sys.argv[1]),looked]))", folder)
+        self.assertEqual(name, path_name(folder))
+        self.assertLessEqual(len(looked), 100)
+        self.assertEqual({os.path.dirname(path) for path in looked}, {str(folder.parent)})
+
+    def test_a_folder_that_a_label_would_mix_keeps_its_path_name(self):
         home, root = self.root / "home", self.root
         self._environment("a")
-        refused = {"home": home, "directly in home": self._work(home / "talk"), "above home": root,
+        refused = {"directly in home": self._work(home / "talk"),
                    "hidden": self._work(root / "x" / ".notes" / "talk"),
                    "temporary": self._work(root / "tmp" / "talk"),
-                   "the store": self.stores["a"], "inside Hearting": self._work(root / "agent-home" / "docs"),
-                   "a drive's own folder": self._work(root / "x" / "OneDrive - 회사"),
-                   "holds personal folders": self._work(root / "x" / "me")}
-        (root / "x" / "me" / "바탕 화면").mkdir()
+                   "the store": self.stores["a"], "inside Hearting": self._work(root / "agent-home" / "docs")}
         repos = refused["repository two levels down"] = self._work(root / "x" / "zoo")
-        (repos / "personal" / "tool" / ".git").mkdir(parents=True)
+        self._repository(repos / "personal" / "tool")
         labelled = refused["labelled folder below"] = self._work(root / "x" / "projects")
         (labelled / "one").mkdir()
         (labelled / "one" / MARK).write_text("one-1\n")
-        shelf = refused["only subfolders"] = root / "x" / "doc"
-        (shelf / "paper").mkdir(parents=True)
         big = refused["too many folders to tell"] = self._work(root / "x" / "data")
-        for number in range(200):
+        for number in range(100):
             (big / f"d{number}").mkdir()
         broken = refused["a repository git cannot answer for"] = self._work(root / "x" / "broken")
         (broken / ".git").write_text("gitdir: /gone/worktrees/x\n")
@@ -171,14 +273,14 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
         # This whole fixture is under a temporary folder, so with the real list nothing here is named.
         folder = self.folders["a"]
         checks = self._json(
-            "p=mem_base._place_holds_projects\nhere=Path(sys.argv[1])\nmem_base.os.path.ismount=lambda f: f==here\n"
+            "p=mem_base._never_named_place\nhere=Path(sys.argv[1])\nmem_base.os.path.ismount=lambda f: f==here\n"
             "mounted=p(here,mem.HOME,())\nmem_base.os.path.ismount=lambda f: False\nfree=p(here,mem.HOME,())\n"
-            "print(json.dumps([mounted,free,p(here,here/'people'/'me',())]))", folder)
-        self.assertEqual(checks, [True, False, True])        # the last one: a home folder is somewhere below
-        real = self._json("print(json.dumps([mem_base._place_holds_projects(Path(p),mem.HOME,()) for p in "
-                          "('/opt/tool/docs','/usr/share/doc/x','/tmp/a/b','/var/www/site','/data','/data/me/talk')]))",
+            "print(json.dumps([mounted,free,p(here,here,())]))", folder)
+        self.assertEqual(checks, [True, False, True])        # the last one is a home folder
+        real = self._json("print(json.dumps([mem_base._never_named_place(Path(p),mem.HOME,()) for p in "
+                          "('/opt/tool/docs','/usr/share/doc/x','/tmp/a/b','/var/www/site','/data/me/talk')]))",
                           KEEP_SYSTEM_ROOTS="1")
-        self.assertEqual(real, [True, True, True, True, True, False])
+        self.assertEqual(real, [True, True, True, True, False])
 
     # --- memories already under a path name --------------------------------
 
@@ -258,8 +360,8 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
                 "mark=Path(sys.argv[1])/'" + MARK + "'\n"
                 "def fill():\n    mark.touch()\n"
                 "    threading.Timer(0.3,lambda: mark.write_text('theirs-1\\n')).start()\n"
-                "look=mem._looks_like_one_project\ndef raced(folder):\n    found=look(folder)\n    " + start + "\n"
-                "    return found\nmem._looks_like_one_project=raced\nprint(json.dumps(write(sys.argv[1])))", folder)
+                "look=mem._holds_a_project\ndef raced(folder):\n    found=look(folder)\n    " + start + "\n"
+                "    return found\nmem._holds_a_project=raced\nprint(json.dumps(write(sys.argv[1])))", folder)
             self.assertEqual(name, "id:theirs-1")
             self.assertEqual(self._label_of(folder), "theirs-1")
         waiting = self._work(self.root / "x" / "half")

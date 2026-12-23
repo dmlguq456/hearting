@@ -83,7 +83,7 @@ from mem_base import (  # noqa: F401
     _assistant_text, _candidate_body_enabled, _candidate_body_text,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
-    _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
+    _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
     _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
     _event_cwd, _exchange_clean_reason,
@@ -91,13 +91,12 @@ from mem_base import (  # noqa: F401
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
     _extract_entities, _first_line, _folder_label, _folder_label_above, _fts_available, _git_rc,
     _git_run, _github_repository,
-    _graveyard_prepare, _has_cjk, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
-    _KO_PARTICLES, _lineage_access_times, _logical_project_namespace, _looks_like_one_project, _merge_entities,
-    _meta_to_params, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
+    _graveyard_prepare, _has_cjk, _holds_a_project, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
+    _KO_PARTICLES, _lineage_access_times, _logical_project_namespace, _merge_entities,
+    _meta_to_params, _never_named_place, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
     _migrate_v6_apply, _migrate_v8, _migrate_v9, _norm_remote, _normalize_capsule_list,
     _normalize_explicit_entity_candidate, _normalize_headline, _opencode_first_str,
     _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _path_names_fit, _pending_backfill,
-    _place_holds_projects,
     _PROBE_PROGRESS_STEPS, _recall_receipt_key, _recall_turn_digest,
     _record_state, _render_candidate_block, _render_candidate_context, _annotate_candidate_block,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
@@ -622,18 +621,19 @@ def _name_new_folder(folder, cwd):
     """Label ``folder`` as its first memory is written, or '' to keep its path name.
 
     A label holds for everything below it and hides what is stored under the
-    path name, so any doubt (an error too) leaves the folder to a person.
+    path name. So only a folder next to a project gets one, and any doubt (an
+    error too) leaves it to a person.
     """
-    if _place_holds_projects(folder, HOME, (STORE, AGENT_HOME)):
+    if _never_named_place(folder, HOME, (STORE, AGENT_HOME)) or not _beside_a_project(folder):
         return ""
-    con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    con = get_con()         # as the write itself will: a first store is made, a refused one names nothing
     try:
         names = [row[0] for row in con.execute(
             "SELECT cwd_origin FROM records WHERE scope='project' "
             "UNION SELECT project_key FROM sync_conflicts WHERE resolved_by IS NULL")]
     finally:
         con.close()
-    if _path_names_fit(names, folder, cwd) or not _looks_like_one_project(folder):
+    if _path_names_fit(names, folder, cwd) or _holds_a_project(folder):
         return ""
     return _seed_folder_label(folder)
 
