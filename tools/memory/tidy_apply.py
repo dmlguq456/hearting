@@ -135,6 +135,7 @@ SEARCH_ONLY_TAG = "reach:search-only:"
 SEARCH_ONLY_REASONS = ("done",)
 # A rule or an open promise is never put out of sight.
 SEARCH_ONLY_NEVER = ("preference", "user-correction", "unresolved-obligation")
+LESSON_TYPES = ("lesson", "교훈")
 # A list the user chose from; its answer is the ground (memory-system D-89).
 LIST_MODE = "user-list"
 LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only"},
@@ -1633,7 +1634,8 @@ class Batch:
             row = _row(con, rid)
             return ("inactive" if row[5] != "active" else "pending-protected" if row[6] == "pending" else
                     "type-protected" if row[3] in FORBIDDEN_TYPES else "conflict" if _in_v2_conflict(con, rid) else
-                    "" if structure.record_basis(con, rid) == action["basis"] else "target-changed")
+                    "target-changed" if structure.record_basis(con, rid) != action["basis"] else
+                    "not-a-lesson" if action.get("type") not in (None, row[3]) and row[3] not in LESSON_TYPES else "")
 
         def change(tags, topics, rtype):
             held = {t.casefold() for t in topics}

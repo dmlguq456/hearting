@@ -642,8 +642,8 @@ session applies one document with `mem tidy-apply <list.json>`; no other command
 rule the user once said, `origin: direct`; `approval:` for one an agent noticed, `observed`) and whose time is when it was
 first said, so later words still change it. `topics` takes labels only (`audience:`, `field:`, `unit:`, `repo:`).
 `reach` changes only where a kept record of any project reaches: the labels it gains, the tag
-`reach:search-only:<reason>`, or a lesson turned into a preference, since a lesson never reaches a worker. A list may hold
-marks alone. The whole document is checked before anything is written. An entry that no longer holds (the text is already
+`reach:search-only:<reason>`, or a lesson turned into a preference, since a lesson never reaches a worker (no other type
+changes: such an entry is skipped as `not-a-lesson`). A list may hold marks alone. The whole document is checked before anything is written. An entry that no longer holds (the text is already
 shared, the record changed since it was listed, is retired, pending, or has unsettled sync variants) is skipped with its
 reason in `result.json`. A run that stopped goes on with the same command.
 

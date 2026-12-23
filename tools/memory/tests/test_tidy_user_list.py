@@ -177,6 +177,19 @@ class OnlyTheListTest(ListCase):
         now = self.records()
         self.assertEqual([now[rid] == before[rid] for rid in (old[0], shared[0], shared[2])], [True] * 3)
 
+    def test_only_a_lesson_becomes_a_preference(self):
+        kinds = ("lesson", "교훈", "user-correction", "feedback", "decision", "preference")
+        ids = [self.seed(kind, f"종류가 저마다 다른 {n}번째 기록이다") for n, kind in enumerate(kinds)]
+        before = self.records()
+        got = self.choose("a", *(self.reach(rid, topics=["field:lab"], type="preference") for rid in ids))
+        now = self.records()
+        self.assertEqual([(entry["index"], entry["reason"]) for entry in got["skipped"]],
+                         [(n, "not-a-lesson") for n in (2, 3, 4)])
+        self.assertEqual([now[rid] for rid in ids[2:5]], [before[rid] for rid in ids[2:5]])   # not even the label
+        self.assertEqual([now[rid]["type"] for rid in (*ids[:2], ids[5])], ["preference"] * 3)
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.records(), before)
+
     def test_a_list_of_marks_alone_needs_no_rule(self):
         done = [self.seed("unresolved-obligation", "끝난 약속 하나를 적어 둔 기록", scope="project"),
                 self.seed("artifact-pointer", "없어진 자리를 가리키는 기록", scope="project")]
