@@ -213,7 +213,7 @@ const docs=JSON.parse(process.argv[2]);
 const host=(d,year=2026)=>({...d,year,items:d.items.map(i=>({mark:'',text:i.text,key:i.key,kind:i.kind,state:i.state,area:i.area,date:i.date}))});
 // (12-01, the tabs: beside the native area the BACKLOG part stands in the records tab, a section under QUESTIONS, its head at the row's start.)
 const at=(o)=>{const v=draw({tab:'records',...o,status:status(),routes:1,messages:2,mem:1});return {v,ls:lines(v),a:inside(v)};};
-const head=a=>a.find(l=>/^BACKLOG/.test(l)),rows=a=>a.filter(l=>/^  · /.test(l));
+const head=a=>a.find(l=>/^\s*BACKLOG/.test(l)),rows=a=>a.filter(l=>/^  · /.test(l));
 // every row of every picture has the panel's width (cells counted, Hangul two)
 let pictures=0;
 for(const name of Object.keys(docs))for(const width of [59,44,30])for(const height of [40,24,14]){
@@ -224,7 +224,7 @@ assert.equal(pictures,63);
 // (priority 1, 2, 3), then (12-03) the unranked ones, the dated first; state first, then the kind word, the date (`YY-MM-DD` another year, `MM-DD`
 // this year, `—` none; the column as wide as the widest date shown, so the titles stand in one column), the title
 {const {a,ls}=at({width:44,height:40,backlog:host(docs.ranked)});
- assert(/^BACKLOG \+0 +›$/.test(head(a)),ls.join('\n'));
+ assert(/^ ?BACKLOG \+0 *$/.test(head(a)),ls.join('\n'));
  const r=rows(a);assert.equal(r.length,5,a.join('\n'));
  assert(r[0].startsWith('  · Ready   TASK 25-03-04 시험용')&&r[1].startsWith('  · Discuss FIX  11-20    시험용')&&r[2].startsWith('  · —       NOTE —        시험용 참고'),r.join('\n'));
  assert(r[3].startsWith('  · —       FIX  11-20    시험용 문서')&&r[4].startsWith('  · —       TBD  —        시험용 아직'),r.join('\n'));}
@@ -246,21 +246,21 @@ assert.equal(pictures,63);
 // The entire badge fits or drops; visible preview rows never subtract from it.
 for (const width of [26,28,30,44]) {
   const {a}=at({width,height:40,backlog:host(docs.ranked)});
-  assert(/^BACKLOG \+0 +›$/.test(head(a)),head(a));
+  assert(/^ ?BACKLOG \+0 *$/.test(head(a)),head(a));
 }
 // a document nobody ranked (12-03): its jobs under the head, the dated first, then the undated in the document's order, five at most
 {const {a}=at({width:44,height:40,backlog:host(docs.legacy)});
- assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));const r=rows(a);assert.equal(r.length,5,a.join('\n'));
+ assert(/^ ?BACKLOG \+0 *$/.test(head(a)),a.join('\n'));const r=rows(a);assert.equal(r.length,5,a.join('\n'));
  assert(r[0].startsWith('  · —       TBD  11-20 시험용 문서')&&r[1].includes('시험용 목록을')&&r[4].includes('시험용 아직'),r.join('\n'));}
 for(const [name,first] of [['notes','참고 하나'],['tbd_notes','참고']]){const {a}=at({width:44,height:40,backlog:host(docs[name])});
- assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,2);assert(rows(a)[0].includes(first),a.join('\n'));}
+ assert(/^ ?BACKLOG \+0 *$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,2);assert(rows(a)[0].includes(first),a.join('\n'));}
 // an empty document and no document
-{const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^BACKLOG \+0 +›$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
-{const {a,v}=at({width:44,height:40,backlog:{word:'BACKLOG',has_doc:false,items:[],total:0}});assert(/^BACKLOG +›$/.test(head(a)),a.join('\n'));
+{const {a}=at({width:44,height:40,backlog:host(docs.empty)});assert(/^ ?BACKLOG \+0 *$/.test(head(a)),a.join('\n'));assert.equal(rows(a).length,0);}   // (no `+N`: no ` · ` before Discuss)
+{const {a,v}=at({width:44,height:40,backlog:{word:'BACKLOG',has_doc:false,items:[],total:0}});assert(/^ ?BACKLOG *$/.test(head(a)),a.join('\n'));
  // (12-01: the part is a section of the records tab: MEM's head follows it; no `SESSION` word stands anywhere)
- const at2=a.findIndex(l=>/^BACKLOG/.test(l));assert(/^MEM /.test(a[at2+1])&&!v.rows.some(r=>r.some(p=>p.text.includes('SESSION'))),a.join('\n'));}
+ const at2=a.findIndex(l=>/^\s*BACKLOG/.test(l));assert(/^MEM(?: |$)/.test(a[at2+1])&&!v.rows.some(r=>r.some(p=>p.text.includes('SESSION'))),a.join('\n'));}
 // Older readers did not supply a topic count: omit the badge instead of showing an item count.
-{const {a}=at({width:44,height:40,backlog:backlog(3,14,false)});assert(a.some(l=>/^BACKLOG +›$/.test(l)),a.join('\n'));}
+{const {a}=at({width:44,height:40,backlog:backlog(3,14,false)});assert(a.some(l=>/^ ?BACKLOG *$/.test(l)),a.join('\n'));}
 """, self.docs())
 
     def test_scene_7_an_unranked_backlog_draws_its_newest_jobs_as_ranked_ones_are_drawn(self):
@@ -286,7 +286,7 @@ const host=d=>({...d,year:2026,items:d.items.map(i=>({mark:'',text:i.text,key:i.
 const at=(o)=>inside(draw({tab:'records',...o,status:status(),routes:1,messages:2,mem:1}));
 const rows=a=>a.filter(l=>/^  · /.test(l));
 for(const width of [36,44]){
-  const a=at({width,height:40,backlog:host(docs.plain)}),r=rows(a),h=a.findIndex(l=>/^BACKLOG/.test(l));
+  const a=at({width,height:40,backlog:host(docs.plain)}),r=rows(a),h=a.findIndex(l=>/^\s*BACKLOG/.test(l));
   assert.equal(r.length,5,a.join('\n'));assert.equal(a[h+1],r[0],a.join('\n'));
   assert.deepEqual(r.map(l=>/Job \d+/.exec(l)[0]),['Job 06','Job 04','Job 08','Job 02','Job 10'],a.join('\n'));
   assert.deepEqual(r,rows(at({width,height:40,backlog:host(docs.ranked)})));}
@@ -320,15 +320,15 @@ const host=d=>({...d,items:d.items.map(i=>({mark:'',text:i.text,key:i.key,kind:i
 const at=(o)=>{const v=draw({...o,status:status(),routes:1,messages:2,mem:1});return {v,ls:lines(v),a:inside(v)};};
 // bottom layout: the first row ends in the two buttons, BACKLOG's number the FIX and TASK together
 {const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.mixed),routes:1}),a=lines(v);
- assert(/STATUS \+\d+ ›  BACKLOG \+0 ›│$/.test(a[1])||/BACKLOG \+0 ›/.test(a[1]),a[1]);assert(a.every(l=>cells(l)===120));}
-{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.legacy),routes:1}),a=lines(v);assert(/BACKLOG \+0 ›/.test(a[1]),a[1]);}
-{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.notes),routes:1}),a=lines(v);assert(/BACKLOG \+0 ›/.test(a[1]),a[1]);}
+ assert(/STATUS \+\d+ +BACKLOG \+0 +│$/.test(a[1])||/BACKLOG \+0/.test(a[1]),a[1]);assert(a.every(l=>cells(l)===120));}
+{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.legacy),routes:1}),a=lines(v);assert(/BACKLOG \+0/.test(a[1]),a[1]);}
+{const v=draw({side:false,width:120,height:14,status:status(),backlog:host(docs.notes),routes:1}),a=lines(v);assert(/BACKLOG \+0/.test(a[1]),a[1]);}
 // beside the native area (12-01, the tabs): the REPO row ends in no button at any height; the two parts stand in the records tab, their heads
 // carrying the numbers the buttons carried (11-26, fix 1 of #1863: `STATUS 5` the board's whole count, `BACKLOG +0` the topics, whatever the kinds)
 {const {a}=at({width:44,height:14,backlog:host(docs.ranked)});assert(/^ REPO /.test(a[1])&&!a[1].includes('›'),a.join('\n'));}
 for(const name of ['mixed','legacy','notes','empty']){
  const {a}=at({tab:'records',width:70,height:24,backlog:host(docs[name])});
- assert(/^ REPO /.test(a[1])&&!a[1].includes('›')&&a.some(l=>/^STATUS 5 +›$/.test(l))&&a.some(l=>/^BACKLOG \+0 +›$/.test(l)),a.join('\n'));}
+ assert(/^ REPO /.test(a[1])&&!a[1].includes('›')&&a.some(l=>/^ ?STATUS 5 *$/.test(l))&&a.some(l=>/^ ?BACKLOG \+0 *$/.test(l)),a.join('\n'));}
 """, self.docs())
 
 

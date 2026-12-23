@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,9 +101,13 @@ def deadline_not_started_result(relpath: str, profile: str) -> "SuiteResult":
 # its own copy (tools/checkout-copy.sh), so none waits here for that reason.
 # hook_perf_budget measures wall-clock hook budgets; beside a parallel batch the
 # same code measured 3.4-3.6 s on CI against 2.15 s serially.
+# inline_finish keeps several cores busy. As the heaviest suite it started beside
+# three other heavy ones on whatever shard held it: 342-565 s over 16 CI runs, and
+# past the 600 s suite limit when a neighbor was busy too. Alone it took 319 s.
 SERIAL_SUITES = frozenset({
     "tools/install/projection-completeness.test.sh",
     "utilities/hook_perf_budget.test.py",
+    "utilities/inline_finish.test.py",
 })
 
 PRUNE_DIRS = {".git", ".dispatch", "__pycache__", "node_modules",
@@ -155,6 +159,28 @@ def collect_suites(root: Path) -> list[Path]:
                 suites.append(p)
     suites.sort()
     return suites
+
+
+def suites_named_by(root: Path, patterns: list[str]) -> list[Path] | None:
+    """The suites when every --select pattern is one suite file's own path, else None.
+
+    Workers run one suite at a time, and walking the tree to find a file they
+    already named was half of that run's requests on a NAS checkout. Anything
+    the walk would judge differently (a glob, a folder, a missing or linked
+    file, a pruned folder) returns None and takes the walk.
+    """
+    suites: set[Path] = set()
+    for pattern in patterns:
+        rel = PurePosixPath(pattern)
+        if (rel.is_absolute() or rel.as_posix() != pattern or not is_suite_name(rel.name)
+                or any(char in pattern for char in "*?[")
+                or any(part == ".." or part in PRUNE_DIRS for part in rel.parts[:-1])):
+            return None
+        suite = root / rel
+        if not suite.is_file() or any((root / part).is_symlink() for part in (rel, *rel.parents[:-1])):
+            return None
+        suites.add(suite)
+    return sorted(suites) or None
 
 
 def suite_relpath(root: Path, suite: Path) -> str:
@@ -292,7 +318,14 @@ _EXPLICIT_UNSET_KEYS = (
 # the runner writes it beside a failing suite's own output. It patches
 # `subprocess` only when that module is first imported and never changes what
 # the caller receives. A process started with `python -I` or `-s`, or under
-# another HOME, skips it; nothing else depends on it.
+# another HOME, skips it.
+#
+# The same file also makes a suite's own `tempfile.TemporaryDirectory` end the
+# detached helpers that work in the folder before removing it
+# (utilities/detached_lifetime.py). A command a test ran leaves such a helper
+# behind by design, and what it wrote during the removal (peer state, or the
+# byte-code a launcher keeps under a reduced environment's state root) failed the
+# test with `Directory not empty` until the retry passed (2026-12-17..23).
 CHILD_STDERR_ENV = "HEARTING_TEST_CHILD_STDERR_DIR"
 _CHILD_STDERR_LIMIT = 256 * 1024
 _CHILD_STDERR_HOOK = """\
@@ -327,7 +360,30 @@ def _keep(proc, err):
             record[1], os.getpid(), record[0], record[2]))
 
 
-def _patch(module):
+def _end_helpers(folder):
+    global _LIFETIME
+    if isinstance(_LIFETIME, str):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_hearting_detached_lifetime", _LIFETIME)
+        _LIFETIME = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_LIFETIME)
+    _LIFETIME.end_with_folder(folder)
+
+
+def _patch_tempfile(module):
+    cleanup = module.TemporaryDirectory.cleanup
+
+    def ending_cleanup(self):
+        try:
+            _end_helpers(self.name)
+        except Exception:
+            pass
+        return cleanup(self)
+
+    module.TemporaryDirectory.cleanup = ending_cleanup
+
+
+def _patch_subprocess(module):
     communicate = module.Popen.communicate
 
     def keeping_communicate(self, *args, **kwargs):
@@ -341,11 +397,16 @@ def _patch(module):
     module.Popen.communicate = keeping_communicate
 
 
-class _OnSubprocessImport:
+_PATCHES = {"subprocess": _patch_subprocess, "tempfile": _patch_tempfile}
+
+
+class _OnImport:
     def find_spec(self, name, path=None, target=None):
-        if name != "subprocess":
+        patch = _PATCHES.pop(name, None)
+        if patch is None:
             return None
-        sys.meta_path.remove(self)
+        if not _PATCHES:
+            sys.meta_path.remove(self)
         from importlib.machinery import PathFinder
         spec = PathFinder.find_spec(name, path)
         loader = getattr(spec, "loader", None)
@@ -356,7 +417,7 @@ class _OnSubprocessImport:
         def exec_and_patch(module):
             exec_module(module)
             try:
-                _patch(module)
+                patch(module)
             except Exception:
                 pass
 
@@ -366,10 +427,10 @@ class _OnSubprocessImport:
 
 if _DIR and os.path.isdir(_DIR):
     try:
-        if "subprocess" in sys.modules:
-            _patch(sys.modules["subprocess"])
-        else:
-            sys.meta_path.insert(0, _OnSubprocessImport())
+        for _name in [name for name in _PATCHES if name in sys.modules]:
+            _PATCHES.pop(_name)(sys.modules[_name])
+        if _PATCHES:
+            sys.meta_path.insert(0, _OnImport())
     except Exception:
         pass
 """
@@ -436,18 +497,20 @@ def _install_user_yaml(private_site: Path) -> None:
         return
 
 
-def _install_child_stderr_hook(home: Path, directory: Path) -> None:
+def _install_child_stderr_hook(home: Path, directory: Path, pycache: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     site_packages = _child_user_site(home)
     site_packages.mkdir(parents=True, exist_ok=True)
     hook = site_packages / "usercustomize.py"
-    hook.write_text(_CHILD_STDERR_HOOK, encoding="utf-8")
-    # Suites run with PYTHONDONTWRITEBYTECODE, so compile once here rather
-    # than in every Python process the suite starts. The cache path is the
-    # suite's own, not this runner's PYTHONPYCACHEPREFIX.
+    lifetime = ROOT / "utilities" / "detached_lifetime.py"
+    hook.write_text(f"_LIFETIME = {str(lifetime)!r}\n{_CHILD_STDERR_HOOK}", encoding="utf-8")
+    # Compile once here: a suite that sets PYTHONDONTWRITEBYTECODE would
+    # otherwise compile it in every Python process it starts. The cache path is
+    # the suite's own prefix, not this runner's PYTHONPYCACHEPREFIX.
     py_compile.compile(
         str(hook),
-        cfile=str(site_packages / "__pycache__" / f"usercustomize.{sys.implementation.cache_tag}.pyc"),
+        cfile=str(pycache.joinpath(*site_packages.absolute().parts[1:],
+                                   f"usercustomize.{sys.implementation.cache_tag}.pyc")),
         doraise=False,
     )
 
@@ -507,7 +570,11 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     for key in _PASSTHROUGH_ENV_KEYS:
         if key in os.environ:
             env[key] = os.environ[key]
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Bytecode goes to this run's own root and is removed with it: nothing is
+    # written beside the sources, and a module is read from a checkout on a NAS
+    # once per suite instead of once per process.
+    pycache = tmpdir / "pycache"
+    env["PYTHONPYCACHEPREFIX"] = str(pycache)
     # A suite runs as `python3 <suite>`, so sys.path[0] is the suite's own
     # directory; suites that import `tools.fleet...` need the checkout root
     # (seven of them failed on import in every CI run until 2026-10-02).
@@ -556,7 +623,7 @@ def build_isolated_env(tmpdir: Path, repo_root: Path = ROOT) -> dict[str, str]:
     # next `git add` (2026-10-21, rt-0c8fb880abc841b7).
     env["GIT_OPTIONAL_LOCKS"] = "0"
     child_stderr = tmpdir / "child-stderr"
-    _install_child_stderr_hook(home, child_stderr)
+    _install_child_stderr_hook(home, child_stderr, pycache)
     # PyYAML is the sole dependency exposed from an enabled user site. The
     # parent site itself, its .pth files, and customization modules stay private.
     _install_user_yaml(_child_user_site(home))
@@ -750,6 +817,28 @@ def resolve_git_executable() -> str | None:
         if os.access(fallback, os.X_OK):
             return fallback
     return None
+
+
+def store_checkout_file_times(root: Path) -> None:
+    """Let one `git status` store the checkout's file times before the suites start.
+
+    Git trusts a file's stored time only when it is older than the index, in
+    whole seconds. A fresh checkout writes both within the same second or so,
+    and suites run with GIT_OPTIONAL_LOCKS=0, which never stores the answer:
+    each `git status` they start opened 3398 files again instead of 29
+    (0.053 s against 0.014 s, 2026-12-23). Best effort: a failure costs time only.
+    """
+    git_exe = resolve_git_executable()
+    if git_exe is None:
+        return
+    try:
+        subprocess.run(
+            [git_exe, "-C", str(root), "status", "--porcelain"],
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "1"}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def probe_git_containment(git_exe: str, candidate: Path) -> str:
@@ -1006,7 +1095,7 @@ def test_failure_kind(result: SuiteResult, test_id: str) -> str:
 
 LIVE_STATE_ROOT = Path(os.path.expanduser("~")) / ".local" / "state" / "hearting"
 _LIVE_SAMPLER_INTERVAL = 0.2
-_LIVE_SAMPLER_MAX_SAMPLES = 3000  # bounded: interval * cap is well past any --timeout in practice
+_LIVE_SAMPLER_MAX_SAMPLES = 6000  # bounded: interval * cap (1200 s) is well past any --timeout in practice
 
 # Per-suite live-state paths a sampler positively attributed to that suite's
 # own process-group lineage, keyed by suite relpath. Populated only with
@@ -2866,7 +2955,10 @@ def _run_main(argv: list[str]) -> int:
             "not a supported local pre-CI gate.",
             file=sys.stderr,
         )
-    suites = collect_suites(root)
+    # --changed pairs names against the whole corpus, so it always walks.
+    suites = suites_named_by(root, args.select) if args.changed is None else None
+    if suites is None:
+        suites = collect_suites(root)
 
     relpaths = [suite_relpath(root, s) for s in suites]
     selected = suites
@@ -2928,6 +3020,10 @@ def _run_main(argv: list[str]) -> int:
 
     today = datetime.date.today().isoformat()
 
+    # A shard starts from a fresh checkout; a hand-picked run leaves the user's index alone.
+    if args.shard:
+        store_checkout_file_times(root)
+
     before_leak = set() if args.no_leak_sweep else live_state_snapshot()
     global_fd_stop_event = threading.Event()
     global_fd_observations: dict[str, set[int]] = {}
@@ -2946,7 +3042,8 @@ def _run_main(argv: list[str]) -> int:
     # suite from an otherwise-full run does not make other baseline rows
     # stale. --select is different: it expresses "only look at this narrow
     # subset", so a baseline row outside every --select glob is simply out of
-    # scope for this invocation, not evidence of staleness.
+    # scope for this invocation, not evidence of staleness. (When --select named
+    # existing files, `suites` holds just those, and no other row is in scope.)
     full_corpus_relpaths = {suite_relpath(root, s) for s in suites}
     stale_rows: list[dict[str, str]] = []
     for (suite_path, test_id) in baseline:

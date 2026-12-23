@@ -40,8 +40,11 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from typing import Optional
+
+import process_row
 
 
 _HERE = Path(__file__).resolve().parent
@@ -83,6 +86,7 @@ class Near:
     workspace: Optional[str] = None
     same_tab: bool = False
     explicit_beside: bool = False
+    same_cell: bool = False
 
 
 @dataclass
@@ -265,6 +269,9 @@ def pane_surface(pane, *, tmux=None, herdr_session=None):
 def _proc_table():
     """``(pid, group, tty)`` of every live process this user owns, read once."""
     rows = []
+    if sys.platform == "darwin":
+        read = (process_row.row(pid) for pid in process_row.own_pids() or ())
+        return [(row["pid"], row["pgid"], row["tty"]) for row in read if row and row["state"] != "Z"]
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -292,13 +299,14 @@ def _foreground_members(group, tty, table=None):
         if pgrp != group or terminal != tty:
             continue
         try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            record = _process(pid)
-            if (not raw.endswith(b"\0") or len(raw) > 65536 or not record
+            words, record = process_row.argv(pid), _process(pid)
+            if words is None or sys.platform != "darwin" and words.pop() != b"":
+                continue  # Linux ends the last word with a NUL; without it the line was cut
+            if (not words or sum(len(word) + 1 for word in words) > 65536 or not record
                     or record[2] != group or record[3] != tty):
                 continue
-            members.append({"pid": pid, "argv": [part.decode("utf-8") for part in raw[:-1].split(b"\0")]})
-        except (OSError, UnicodeError):
+            members.append({"pid": pid, "argv": [word.decode("utf-8") for word in words]})
+        except UnicodeError:
             continue
     return members
 
@@ -553,10 +561,7 @@ def _opencode_turn(observed):
 
 
 def _cwd(pid):
-    try:
-        return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        return None
+    return process_row.cwd(pid, 2)
 
 
 def next_cell(layout):
@@ -930,10 +935,9 @@ class TmuxSurface:
             return False
         try:
             pid = int(found[0])
-            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            if int(stat[5]) != pid:
-                return False
-        except (OSError, ValueError, IndexError):
+        except ValueError:
+            return False
+        if (process_row.row(pid) or {}).get("tpgid") != pid:
             return False
         lines = [line.rstrip() for line in (self._tmux("capture-pane", "-p", "-t", self._target(pane))
                                             or "").splitlines()
@@ -1297,7 +1301,7 @@ def _tab_cell(surface, layout):
     return _empty_shell(surface, layout["panes"])
 
 
-def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside=False):
+def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside=False, same_cell=False):
     """``(action, target, direction)`` or None when the inventory cannot be trusted.
 
     Fill the reference tab, then the newest other tab of its workspace, then add a tab.
@@ -1311,6 +1315,8 @@ def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside
     is, splitting the reference pane itself rather than leak into another tab
     (12-13: a beside start landing in a fresh tab broke the same-place rule
     and cost a manual pane move).
+    ``same_cell`` (a seat handoff) always splits the reference pane, even past a
+    free cell: when that pane closes, the new one is left with exactly its cell.
     """
     if pane is None:
         panes = surface.panes(workspace)
@@ -1323,10 +1329,10 @@ def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside
     layout = surface.layout(pane)
     if layout is None:
         return None
-    found = _tab_cell(surface, layout)
+    found = None if same_cell else _tab_cell(surface, layout)
     if found:
         return found
-    if explicit_beside or (same_tab and len(layout["panes"]) < 4):
+    if same_cell or explicit_beside or (same_tab and len(layout["panes"]) < 4):
         rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == target_pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
@@ -1881,7 +1887,7 @@ def open_pane(argv=None, *, launch=None, title=None, labels=None, group="session
         return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
     with workspace_lock(surface, workspace):
         found = place(surface, near.pane, near.workspace, same_tab=near.same_tab,
-                      explicit_beside=near.explicit_beside)
+                      explicit_beside=near.explicit_beside, same_cell=near.same_cell)
         if found is None:
             return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
         action, target, direction = found

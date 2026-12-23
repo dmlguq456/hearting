@@ -1304,6 +1304,9 @@ def _dispatch_mode_axes(meta, worker_type=None, unit=None):
 
 
 def _pid_namespace_identity(pid="self"):
+    if sys.platform == "darwin":  # one process table: what dispatch records on every row there
+        from process_row import MACOS_PID_NAMESPACE
+        return MACOS_PID_NAMESPACE
     observed = _COLLECTION_INPUTS.get() if pid == "self" else None
     key = ("pid-namespace",)
     if observed is not None and key in observed:
@@ -2183,8 +2186,8 @@ def _dispatch_liveness(job, now, track=True, codex_index=None):
     proc_start_match = None
     actual_proc_start = None
     if job.pid is not None:
-        proc_path = "/proc/%s" % job.pid
-        visible = os.path.exists(proc_path)
+        visible = (procscan.pid_visible(job.pid) if sys.platform == "darwin"
+                   else os.path.exists("/proc/%s" % job.pid))
         if not visible:
             pid_alive = False
             proc_start_match = False if job.proc_start else None

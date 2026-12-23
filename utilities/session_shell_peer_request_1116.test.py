@@ -75,19 +75,19 @@ class RouteBoxRequestLines(unittest.TestCase):
         _node(self, r"""
 // 12-02 (the work tab's boxes): each zone with routes is a box of its own, its count and name on its top line (`╭─ 2 DISPATCH ── ›─╮`) where the zone
 // rules stood, and the work tab shows no request (they are the requests tab's): no zone rule and no request zone any more.
-const boxes=(v,zone='(?:DIRECT|DISPATCH)')=>lines(v).filter(s=>new RegExp('^│ ╭─ \\d+ '+zone+' ─+ ›─╮ │$').test(s)).length;
+const boxes=(v,zone='(?:DIRECT|DISPATCH)')=>lines(v).filter(s=>new RegExp('^│ ╭─ \\d+ '+zone+' ─+╮ │$').test(s)).length;
 const both=draw(),b=boxOf(both),rows=lines(both);
 // The routes carry no zone: one `2 DISPATCH` box holding both, no `direct` box, no rule row, no request row, no press that shows the requests.
 assert.equal(boxes(both),1,rows.join('\n'));assert.equal(boxes(both,'DIRECT'),0);assert.equal(rows.filter(s=>zoneRule(s)).length,0,rows.join('\n'));
-assert(/^│ ╭─ 2 DISPATCH ─+ ›─╮ │$/.test(rows[b.a])&&rows.slice(b.a,b.b).some(s=>s.includes('route 0'))&&rows.slice(b.a,b.b).some(s=>s.includes('route 1')),rows.join('\n'));
+assert(/^│ ╭─ 2 DISPATCH ─+╮ │$/.test(rows[b.a])&&rows.slice(b.a,b.b).some(s=>s.includes('route 0'))&&rows.slice(b.a,b.b).some(s=>s.includes('route 1')),rows.join('\n'));
 assert(!rows.some(s=>/\[6c\]|\[a3\]|review the popup|popup colors|MSG_KEPT|MESSAGES/.test(s)),rows.join('\n'));
-assert(!both.hits.some(h=>h.row>b.a&&h.row<=b.b&&/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)),JSON.stringify(both.hits));
+assert(!both.hits.some(h=>h.row>b.a&&h.row<=b.b&&/^(?:tab:requests$|popup:MESSAGES)/.test(h.action)),JSON.stringify(both.hits));
 // Only routes: the one `dispatch` box. Only requests: no route, so no box in the work tab; the requests tab holds them in its one box.
 const routesOnly=draw({requests:[]}),requestsOnly=draw({routes:[]}),requestsTab=draw({routes:[],tab:'requests'});
 assert.equal(boxes(routesOnly,'DISPATCH'),1);assert.equal(boxes(routesOnly,'DIRECT'),0);
 assert(!boxOf(requestsOnly),'a request alone draws no box in the work tab\n'+lines(requestsOnly).join('\n'));
 assert(boxOf(requestsTab),'a request alone draws the requests tab\'s box');
-assert(/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(lines(requestsTab)[boxOf(requestsTab).a]),lines(requestsTab).join('\n'));
+assert(/^│ ╭─ 2 REQUESTS ─+╮ │$/.test(lines(requestsTab)[boxOf(requestsTab).a]),lines(requestsTab).join('\n'));
 // A route of the `direct` zone stands first, in its own box: direct, then dispatch, the one closed before the other opens.
 const zoned=draw({routes:[{...routes[1],id:'rt-d',zone:'direct'},...routes]}),zr=lines(zoned);
 const order=[/^│ ╭─ 1 DIRECT ─/,/^│ ╭─ 2 DISPATCH ─/].map(re=>zr.findIndex(s=>re.test(s)));
@@ -111,7 +111,7 @@ assert(hued.rows[ha.b].some(p=>p.role==='zone-rule'&&p.foreground===67),JSON.str
 assert.deepEqual(hued.hits.filter(h=>h.row===ha.a).map(h=>h.action),['popup:ROUTE'],hr.join('\n'));
 // The requests tab: no routes, no zone rule, one box titled `2 REQUESTS` with both requests.
 const all=draw({tab:'requests'}),ar=lines(all),ab=boxOf(all);
-assert(ab&&/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(ar[ab.a]),ar.join('\n'));
+assert(ab&&/^│ ╭─ 2 REQUESTS ─+╮ │$/.test(ar[ab.a]),ar.join('\n'));
 assert(!ar.some(s=>zoneRule(s))&&!ar.some(s=>s.includes('route 1')),ar.join('\n'));
 assert(/\[6c\]/.test(ar[ab.a+1])&&ar.slice(ab.a,ab.b).some(s=>s.includes('[a3]')),ar.join('\n'));
 """)
@@ -246,8 +246,8 @@ for(const width of [30,34,38,40,50,60]){
  const words=top.replace(/[╭╮─│]/g,' ').trim().split(/\s+/);
  assert(!/^\d+$/.test(words.at(-1)),'a count without its name: '+top);
  assert(words.includes('DISPATCH'),top);
- assert(/^│ ╭─ 2 DISPATCH ─+ ›─╮ │$/.test(top)&&!/REQUEST/.test(top),top);
- const own=lines(draw({width,tab:'requests'}));assert(/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(own[boxOf(draw({width,tab:'requests'})).a]),own.join('\n'));
+ assert(/^│ ╭─ 2 DISPATCH ─+╮ │$/.test(top)&&!/REQUEST/.test(top),top);
+ const own=lines(draw({width,tab:'requests'}));assert(/^│ ╭─ 2 REQUESTS ─+╮ │$/.test(own[boxOf(draw({width,tab:'requests'})).a]),own.join('\n'));
 }
 // Below the native area the lower case form `route 2` stands alone too.
 const below=lines(draw({width:120,height:20,side:false}));
@@ -255,7 +255,7 @@ assert(below.some(s=>/route 2/.test(s)&&!/request/.test(s)),below.join('\n'));
 // A request alone reads `ROUTE`, never a bare count.
 // (12-02: a request alone is no route, so the work tab has no box at all; the requests tab's box reads `REQUESTS` with its count.)
 assert(!lines(draw({routes:[]})).some(s=>/^│ ╭─/.test(s)),lines(draw({routes:[]})).join('\n'));
-assert(lines(draw({routes:[],tab:'requests'})).some(s=>/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(s)),lines(draw({routes:[],tab:'requests'})).join('\n'));
+assert(lines(draw({routes:[],tab:'requests'})).some(s=>/^│ ╭─ 2 REQUESTS ─+╮ │$/.test(s)),lines(draw({routes:[],tab:'requests'})).join('\n'));
 const tight=lines(draw({width:24,height:50})).find(s=>/^│ ╭─/.test(s));
 assert(!/│ \d+ ─|│ \d+╮|│ \d+ *$/.test(tight.replace(/ │$/,'')),tight);
 """)
@@ -278,12 +278,12 @@ for(const tab of ['work','requests'])for(const width of [30,31,33,36,40,45,50,55
    if(/^│ ╭─/.test(rows[i])){assert.deepEqual(acts.map(h=>h.action),[tab==='requests'?'popup:MESSAGES':'popup:ROUTE'],label);
     assert(/ROUTE|REQUEST|DIRECT|DISPATCH|route|request/.test(rows[i]),'no row carries an empty name tag: '+label);continue;}
    if(/^│ ╰/.test(rows[i])){assert.deepEqual(acts.map(h=>h.action),[],label);continue;}
-   // Every row inside the box is the box's own, no rule among them (12-02: no zone rule any more); a press on it is the box's (a request row, the MESSAGES popup;
+   // Every row inside the box is the box's own, no rule among them (12-02: no zone rule any more); a press on it is the box's (a request row, the MESSAGES popup on that request;
    // a route's row, that route).
    assert(/^│ │ .* │ │$/.test(rows[i])&&!zoneRule(rows[i]),'a row outside the box line '+i+'\n'+label);
    assert.equal(acts.length,1,'one press per row '+i+'\n'+label);
    assert(acts[0].left>=2&&acts[0].right<=width-3,JSON.stringify(acts[0])+label);
-   if(tab==='requests')assert.equal(acts[0].action,'popup:MESSAGES','every row of the requests box is a request\'s: '+rows[i]);
+   if(tab==='requests')assert.match(acts[0].action,/^popup:MESSAGES:request:rq-/,'every row of the requests box is a request\'s: '+rows[i]);
    else assert(/^popup:ROUTE:rt-/.test(acts[0].action),'every row of a zone box is a route\'s: '+rows[i]);
   }
  }
@@ -320,10 +320,11 @@ else assert(hues.length>0&&hues.every(f=>f<8),JSON.stringify(hues));
 if(spec.no_color)assert(parts.every(p=>!p.dim&&!p.bold),JSON.stringify(parts));
 """, json.dumps(spec))
 
-    def test_the_messages_popup_head_is_the_same_drawing_and_opens_the_whole_request(self):
+    def test_the_messages_popup_has_the_request_on_two_rows_and_opens_it_whole(self):
         _node(self, r"""
-const body=view.messagesBody({model:base(),columns:60}).map(str);
-assert(body.some(s=>/^→ \[6c\] claude .*review the popup keys · partial answer +12m$/.test(s)),body.join('\n'));
+const opened=o=>view.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const body=opened({model:base(),columns:60}).map(str);
+assert(body.some(s=>/^  → \[6c\] .*review the popup keys +partial answer  12m$/.test(s)),body.join('\n'));
 assert(body.some(s=>s.includes('BODY')||s.includes('e9 → e7')),'the request is read whole in the popup\n'+body.join('\n'));
 """)
 

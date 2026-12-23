@@ -11,7 +11,7 @@ This is the portable capability contract for `session-tidy`. It defines runtime-
 | Group | `ops` |
 | Supported modes | `none` |
 | Portable meaning | Write a handoff card; tidy memory; compact the same session. |
-| Argument shape | `[정리] \| 정리만 \| 취소 \| 인계 <받을 세션>` |
+| Argument shape | `[정리] \| 정리만 \| 취소 \| 인계 [받을 세션]` |
 
 ## Invocation Semantics
 
@@ -171,6 +171,10 @@ no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
 two are not told apart, and this also covers the `/compact` step of a rest-time booking.
+While the shell's own screen holds the keys (`shell-editor-open`: settings, the Fleet explorer
+or a question), a manual booking waits inside its expiry and asks every 15 seconds; `/compact`
+goes in once the screen closes, under the same checks, and a screen that outlasts the booking
+ends it with the one result line naming that screen.
 A manual pane booking uses the same retry when the screen cannot be read
 (`screen-unknown`), rechecking the booking and screen at each attempt. When an
 exact-native seat outside the Hearting shell cannot read its screen, the result
@@ -303,8 +307,9 @@ and never rescan conversations on a rendering tick or create another store.
 
 Modes are `정리` (default: compact this session and continue), `정리만` (keep
 this window as it is), `취소` (cancel this window's booked compaction and its
-continue), and `인계 <받을 세션>` (pass the card to an
-already-running peer; only this window may compact). Use
+continue), `인계` (hand this seat to a new session and close this one), and
+`인계 <받을 세션>` (pass the card to an already-running peer; only this window
+may compact). Use
 `hearting run session_tidy tidy`; add `--no-clear` for
 `정리만`, `--no-continue` when asked to stop after tidying, and
 `--handoff <받을 세션>` for a peer handoff. Card writing, queueing and optional
@@ -319,28 +324,24 @@ automatic compaction or establish that compaction was avoided.
 A tidy started because of the 500K/700K notice is the default `정리` unless the
 person asked for `정리만`.
 
-A supervisor or user may run the same transfer for a session it names:
-`hearting run session_tidy handoff --from <세션> --kind <하네스>`.
-It names only the source session and the successor harness; the runtime starts
-the successor beside the source, delivers the current card (or, when the card is
-older or missing, the source conversation's transcript location), and records
-the same logical handover. A successor without a session ID receives the card
-through the original window's native process. Its exact session ID is bound
-when observed for that process. The successor accepts the card explicitly.
-The retire duty waits for the source to become idle and for its composer to be
-empty. If new work arrives, send and accept an updated card for the same
-successor before retiring. Report the window as closed after a confirmed normal
-exit. A start failure leaves no card generation, lineage row, pending
-message, or retry notice. Only live windows are eligible, and the supervisor
-role is not moved. Report the command's one result line.
+When the user says 「인계」 and names no running session, run one command,
+`hearting run session_tidy handoff`, with the card on stdin (`--kind <하네스>`
+only for another harness), reply with its `say=` line and end the turn. Never
+ask whether to close the old window. The runtime opens the successor in this
+window's own cell and delivers the card (or, if older or missing, the
+transcript's location). Once the successor accepts, the routes, supervisor role
+and watches are its own, and the old window closes when it is idle with an empty
+composer and no open form, leaving its cell and name to the successor. The
+successor replies with its accept command's `say=` line, which says why an old
+window is still open; it closes by itself once that clears. If work arrives
+first, run the same command again: the same successor gets the newer card, or a
+new one starts if its window was closed. A failed start or a successor closed
+first leaves this session open. `--from <세션> --kind <하네스>` does the same for
+a session a supervisor or user names.
 
 A nonce-bounded idle card request is answered with the card itself
 between the request's marker lines, with no tool call. The turn-end observer
-stores that reply and queues the tidy. For a peer successor at this seat, use
-`peer-steward.py start <name> --kind <harness>`, then the existing tidy command
-with `--no-clear --handoff <name>`. The successor retires the predecessor only
-after its ACK and the predecessor's final idle result, using the existing
-`peer-steward.py retire <predecessor>` flow.
+stores that reply and queues the tidy.
 
 Write the card yourself in the user's language from the conversation already
 held, using the Card Format below. Do not add a classification turn or ask the
@@ -354,6 +355,18 @@ sections stand unchanged, pass only the changed sections with `--edit` and
 they replace their counterparts in the previous card (untouched sections
 keep their previous bytes; with no previous card `--edit` writes as new).
 The stored card is the complete merged card either way.
+
+The memory worker of a tidy also links new and changed records to existing
+topics and related records, and classifies up to 20 unclassified records of the
+last 21 days, oldest first (memory-system D-90). Topics and candidate links the
+worker infers stay in this machine's local classification table of memory.db;
+records, exchange and delivery do not change, and `mem tidy-undo <batch>
+--classification-only` removes one batch's classification alone. Older
+unclassified records are classified only on an explicit
+`hearting run session_tidy structure` (memory-system D-91): `--dry-run` shows
+the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
+shows this project's batches with their undo commands, and a worker session is
+refused. Each batch prints one line with `mem tidy-undo <batch>`.
 
 ### Card Format
 

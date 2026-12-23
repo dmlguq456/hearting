@@ -6,7 +6,8 @@ without a word give way where any tab's middle stands larger with them, and to k
    draw and the same screen drawn again on another beat alike; the forms without tabs too;
 2. the same screen drawn again with only the beat changed asks no other tab: one draw (before: the first draw's three);
 3. a change of anything that sets the rows asks again and stands as a first draw of it: a request more, a record going from one row to two,
-   a row lower, another tab, a question coming; at sizes where the other tabs' answer flips with the change.
+   a row lower, another tab, a question coming; at sizes where the other tabs' answer flips with the change;
+4. (12-23) one draw counts the rows of each state once: it had laid every section out again at each step that asked, 5 to 14 ms a draw.
 """
 import os
 import sys
@@ -101,17 +102,31 @@ const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!
 const REQUEST_ROW=r=>/^│ │ [→←✓✕] /.test(r.map(p=>p.text).join(''));
 // (12-16: the second tab's new name, `소통` for `요청`, is an intended difference too: it is read as the old name.)
 const renamed=r=>r.map(p=>/^소통( |$)/.test(p.text)?{...p,text:p.text.replace(/^소통/,'요청')}:p);
-const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),
-  hits:v.hits.filter(h=>h.action!=='steward')})).digest('hex');
-const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v),calls:globalThis.__calls};};
+const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
+  if(String(p.text).trim()==='›'){if(String(r[i+1]?.text||'').startsWith('─')){if(out.at(-1)?.text===' ')out[out.length-1]={...out.at(-1),text:'─'};out.push({...p,text:'─'});}else if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
+const maskText=s=>{let r=s.replace(/›/g,'─');
+  const seg=r.split('│');
+  if(seg.length>2&&seg[1].trim()&&!seg[1].includes('╭')&&!r.includes('NOW')&&(seg[1].includes('hearting')||/STATUS|BACKLOG|─\s+─|…/.test(seg.slice(2).join('│')))){const mid=seg[1].split(/\s+(?:STATUS|BACKLOG)\b/)[0].replace(/…\s*$/,'').trimEnd();r='│'+mid+' │';}
+  if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
+  r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
+  return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
+// (12-22: a request row's press names its request, `popup:MESSAGES:request:<id>`, an intended difference too: it is read as the old press, its place as it is.)
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h.action?.startsWith('popup:MESSAGES:request:')?{...h,action:'popup:MESSAGES'}:h;
+const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(settings?{...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),hits:v.hits.filter(h=>h.action!=='steward')}:{rows:v.rows.map((r,i)=>i?renamed(undress(r)):unflag(r)).filter(r=>!REQUEST_ROW(r)).map(r=>maskText(r.map(p=>p.text).join(''))),
+  hits:v.hits.filter(h=>h.action!=='steward').map(normHit),routeArea:v.routeArea||null})).digest('hex');
+// (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
+const draw=a=>{globalThis.__calls=0;const v=pv.render({...a,tabGap:false});return {digest:digest(v,a.settings!==undefined),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.
 const others=a=>TABS.some(t=>t!==a.tab&&pv.render({...a,tab:t},true));const TABS=['work','requests','records'];
 const out=given.cases.map(c=>{
+  if(given.mode==='widths'){let asked=0;const cellWidth=s=>{asked++;return [...s].reduce((n,ch)=>n+(ch.codePointAt(0)>0x2e7f?2:1),0);};
+    pv.render({...args(c),cellWidth});return asked;}
   if(given.mode==='draw')return given.frames.map(frame=>draw({...args(c),frame}));
   const a=args(c),b=changed(c,c.kind);
   if(c.probe)return {flips:others(a)!==others(b)};
-  pv.render(a);const again=draw({...b,frame:13});
-  pv.render({...b,width:b.width+1});const first=draw({...b,frame:13});
+  pv.render({...a,tabGap:false});const again=draw({...b,frame:13});
+  pv.render({...b,width:b.width+1,tabGap:false});const first=draw({...b,frame:13});
   return {again,first};
 });
 process.stdout.write(JSON.stringify(out));
@@ -122,6 +137,11 @@ def run(mode, cases, renderer=RENDERER, frames=(2,)):
     """A node run over ``cases``: ``draw`` draws each case at each of ``frames`` in turn and gives each draw's digest and its render()
     calls; ``change`` draws a case, then its change (``kind``), then something else and the change again (a first draw of it)."""
     return {"renderer": str(renderer), "mode": mode, "frames": list(frames), "cases": cases}
+
+
+def widths_asked(cases):
+    """How many times the first draw of each case asks a text's width: what a draw costs, on any machine (each case a screen of its own)."""
+    return answers(run("widths", cases))[0]
 
 
 def answers(*runs):
@@ -173,8 +193,8 @@ FORMS = [{"side": False, "height": h} for h in (6, 8, 12, 20)] + [{"folded": Tru
                                                                   {"height": 30, "settings": 2}]
 # Pin the centered settings popup separately from the old in-panel editor (12-16: its new popup colors; with the colors left
 # out these screens are the ones before).
-PINNED_SETTINGS_DIGESTS = {36: "3a521d515771f4cccf6c2eafe947159f9bbb65fdebf589bcb500ff59e5e103ce",
-                           90: "9238e6594d162e432566a0f8c9163adf3f62d8ffd5a0fc8bfe8be9127117bdd7"}
+PINNED_SETTINGS_DIGESTS = {36: "29a70512a3a798b49bda9a4743a76daea6b1c824e4544c206b7c52ff2905171b",
+                           90: "b612945bd495d24f7bab14110a629cf80f44a57284a912ad681a87b9d5da5378"}
 _DRAWS = {}
 
 
@@ -238,6 +258,12 @@ class YieldMadeLight(unittest.TestCase):
             self.assertEqual(answer["again"], answer["first"], where)
         # (and there the change asked the other tabs again)
         self.assertTrue(all(answer["again"]["calls"] > 1 for answer in drawn[-len(probes):]))
+
+    def test_4_a_draw_counts_each_state_once(self):
+        cases = [{**DATA[d], "width": 36, "height": h, "tab": t} for d in ("req7Q1", "allTwoRow") for h in (24, 30, 40, 60) for t in TABS]
+        # (before: 77,000 to 225,000 a draw, short of rows or not; now 3,000 to 19,000)
+        for case, asked in zip(cases, widths_asked(cases)):
+            self.assertLess(asked, 40000, {k: case[k] for k in ("height", "tab", "msgs")})
 
 
 if __name__ == "__main__":

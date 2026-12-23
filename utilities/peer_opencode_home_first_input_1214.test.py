@@ -32,7 +32,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
 import peer_address
+import process_row
 import session_shell
+from dispatch_contract import process_namespace_identity
 from fleet import process_identity
 
 READ_IDENTITY = process_identity.process_identity  # the real reader: the fixture replaces it per test
@@ -123,7 +125,7 @@ class _Home(unittest.TestCase):
     def proof(self):
         return {"schema": "peer-first-input-process-v1", "harness": "opencode",
                 "pid": self.native["pid"], "start": self.native["start"],
-                "pid_namespace": os.readlink(f"/proc/{self.native['pid']}/ns/pid"), "pane_id": self.pane}
+                "pid_namespace": process_namespace_identity(self.native["pid"]), "pane_id": self.pane}
 
     def made(self):
         """The first input made a session: the native's selection republishes its seat."""
@@ -387,8 +389,7 @@ class ServiceReceiptTest(_Home):
         pid, chain = os.getpid(), []
         while pid > 1:
             chain.append(pid)
-            with open("/proc/%d/stat" % pid) as handle:
-                pid = int(handle.read().rsplit(") ", 1)[1].split()[1])
+            pid = (process_row.row(pid) or {}).get("parent", 0)
         self.assertNotIn(self.native["pid"], chain)
 
     def assert_unbound(self):
@@ -646,6 +647,31 @@ class UnreceivedWindowRequestTest(_Home):
                 pm.emit_peer_context({"harness": "codex", "session_id": "sender"}, stream=stream)
             self.assertNotIn(ref[:8], stream.getvalue())
         self.assertEqual(pm._read_pending(ref), original)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_submitted_first_input_whose_native_ended_tells_its_sender_once(self):
+        code, line = self.prompt("first look")
+        self.assertEqual(code, 0, line)
+        (row,) = self.rows()
+        ref = row["ref"]
+        self.assertEqual(row["state"], "queued")
+        self.assertIn("handed_over_at", row)
+        SCHEDULE(row, self.pane, pane=self.pane)
+        store = peer.peer_obligations.ObligationStore()
+        duty = store.get("message-" + ref)
+        self.children[1].stdin.close()  # the native ends before its receipt
+        self.children[1].wait(timeout=5)
+        with mock.patch.object(peer, "_schedule_message_obligation", SCHEDULE):
+            peer._resume_message_obligation(duty, store)
+        self.assertEqual(store.get(duty["id"])["observation"]["reason"], "first-input-process-dead")
+        (notice,) = self.notices()
+        self.assertEqual(notice["refs"], ["delay-notice:" + ref, ref])
+        # The runner's next pass finds the original cancelled; this notice is still owed.
+        with mock.patch.object(pm, "deliver_pending_codex", return_value=None):
+            for duty_id in ("delay-" + ref, "message-" + notice["ref"]):
+                peer._resume_message_obligation(store.get(duty_id), store)
+                self.assertNotIn(store.get(duty_id)["state"], ("complete", "cancelled"), duty_id)
+        self.assertIsNone(peer._ensure_sender_delay_notice_if_due(pm._read_pending(ref)))
         self.assertEqual(len(self.notices()), 1)
 
     def test_failed_close_notice_keeps_the_original_warning(self):

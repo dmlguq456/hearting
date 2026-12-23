@@ -2,8 +2,8 @@
 "질문만"; review RV-PR1652-A A5): the panel's status button, the waiting blink and the folded strip at 30-32 cells.
 
 1. (11-21: the REPO row has no button any more: the STATUS and BACKLOG parts stand under the REPO group, `session_shell_repo_lists_1121.test.py`.) The REPO row is the
-   group's head, its rule running to the row's end; no press on it. The bottom layout's first row ends in the two buttons `STATUS +N ›  BACKLOG +N ›` (the counts
-   give way first, then the words; `›` stays); the folded strip has none. No document: the word dim. No artifact root: no buttons.
+   group's head, its rule running to the row's end; no press on it. The bottom layout's first row ends in the two buttons `STATUS +N  BACKLOG +N` (the counts
+   give way first, then the words; then the row is cut); the folded strip has none. No document: the word dim. No artifact root: no buttons.
 2. What waits for the person's answer goes between two reds (`FACES.*.waitBlink`) on the waiting breath's
    beat: the red letters of the question answered here, the `◑` of one answered elsewhere and the guide
    line's count, `◑답 대기 N` on the strip. Only those cells move; nothing moves with `rule motion` off, mono,
@@ -73,11 +73,11 @@ assert.equal(at40('speech-separation-bench'),'│  REPO   speech-separation-benc
 
     def test_no_document_dims_the_head_and_no_root_shows_none(self):
         self.node(r"""
-// No document: the word dim (not in the title role), `›` dim, and a press on the head still opens the popup. (12-01: the head stands in the records tab, at the row's start.)
+// No document: the word dim (not in the title role), and a press on the head still opens the popup. (12-01: the head stands in the records tab, at the row's start.)
 {const v=render({width:54,height:30,tab:'records',model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:false,items:[],total:0}}});
- const at=v.rows.findIndex(r=>str(r).includes('│ STATUS'));assert(at>0,v.rows.map(str).join('\n'));
- const w=v.rows[at].find(x=>x.text==='STATUS'),a=v.rows[at].findLast(x=>x.text==='›');
- assert(w.dim===true&&a.dim===true&&w.role!=='title',JSON.stringify(v.rows[at]));
+ const at=v.rows.findIndex(r=>str(r).includes('STATUS'));assert(at>0,v.rows.map(str).join('\n'));
+ const w=v.rows[at].find(x=>x.role==='button');
+ assert(w&&w.dim===true&&w.text.includes('STATUS')&&!v.rows[at].some(x=>x.text==='›'),JSON.stringify(v.rows[at]));
  assert(v.hits.some(h=>h.row===at&&h.action==='popup:STATUS'));}
 // No artifact root (no value): nothing under the REPO row, no press, no word anywhere.
 for(const status_doc of [undefined,null,{word:'',has_doc:true}]){
@@ -92,9 +92,9 @@ for(const status_doc of [undefined,null,{word:'',has_doc:true}]){
 // Narrower than 30 cells inside (the 32-cell side panel): the first row, unlabelled; no button.
 {const v=render({width:32,model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:true},backlog_doc:{word:'BACKLOG',has_doc:true}}});
  assert.equal(str(v.rows[1]),'│  REPO   hearting  wt 12      │');assert(!v.hits.some(h=>h.row===1));}
-// The bottom layout: the right end of the first row (`repo │ model │ context`) holds two buttons; the counts go first, then the words (`›` stays), then the row is cut.
+// The bottom layout: the right end of the first row (`repo │ model │ context`) holds two buttons; the counts go first, then the words, then the row is cut.
 const two=(w,s,b)=>render({width:w,side:false,height:8,model:{repo:[p('hearting')],context:[p('ctx 46%')],status_doc:{word:'STATUS',has_doc:true,total:s},backlog_doc:{word:'BACKLOG',has_doc:true,total:b,counts:{topics:b}}}});
-for(const [w,want] of [[120,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS \+2 ›  BACKLOG \+11 › │$/],[60,/│ hearting │ Opus 5\.5 │ ctx 46% STATUS \+2 ›  BACKLOG \+11 › │$/],[56,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS ›  BACKLOG › │$/],[52,/│ hearting │ Opus 5\.5 │ ctx 46% +›  › │$/],[34,/│ hearting │ Opus 5\.5 │ ct… ›  › │$/]]){
+for(const [w,want] of [[120,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS \+2 +BACKLOG \+11 +│$/],[60,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS \+2 +BACKLOG \+11 +│$/],[56,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS +BACKLOG +│$/],[52,/│ hearting │ Opus 5\.5 │ ctx 4… +STATUS +BACKLOG +│$/],[34,/│ hearting … +STATUS +BACKLOG +│$/]]){
  const v=two(w,2,11);
  assert.match(str(v.rows[1]),want,w+' '+str(v.rows[1]));assert.equal(cells(str(v.rows[1])),w);
  // The rest of the row opens the status popup, the BACKLOG button its own.
@@ -102,7 +102,7 @@ for(const [w,want] of [[120,/│ hearting │ Opus 5\.5 │ ctx 46% +STATUS \+2 
  assert(a&&b&&a.left===2&&b.right===w-3&&a.right+1===b.left,JSON.stringify(v.hits));
  const text=str(v.rows[1]).slice(1);assert(b.left>=2);
 }
-{const v=two(120,0,0);assert.match(str(v.rows[1]),/ctx 46% +STATUS ›  BACKLOG \+0 › │$/,str(v.rows[1]));}
+{const v=two(120,0,0);assert.match(str(v.rows[1]),/ctx 46% +STATUS +BACKLOG \+0 +│$/,str(v.rows[1]));}
 // The folded strip carries no button.
 {const v=render({width:120,folded:true,height:1,model:{repo_side:[p('hearting')],status_doc:{word:'STATUS',has_doc:true},backlog_doc:{word:'BACKLOG',has_doc:true}}});
  assert(!str(v.rows[0]).includes('STATUS')&&!v.hits.some(h=>/popup:(STATUS|BACKLOG)/.test(h.action)),str(v.rows[0]));}
@@ -191,14 +191,17 @@ const bottom=v.rows.map(str).find(r=>r.includes('╰─'));assert(bottom.include
 const at=bottom.indexOf('STATUS'),left=[...bottom.slice(0,at)].reduce((n,c)=>n+cells(c),0)+v.left;
 const hit=v.hits.find(h=>h.action==='popup:STATUS');assert(hit&&hit.left===left&&hit.right===left+5,JSON.stringify([hit,left]));
 assert.deepEqual(v.hits.filter(h=>h.action.startsWith('popup:')).map(h=>h.action),['popup:STATUS','popup:QUESTIONS','popup:ROUTE','popup:MESSAGES']);
-// A request body: its lines wrap as before; its drawn table rows stand two cells in, as Fleet drew them.
+// A request body: its lines wrap as before; its drawn table rows stand as Fleet drew them.
 const model={styles,requests:[{id:'q1',way:'→',who:'[73]',title:'표 요청',body:['| 이름 | 값 |','|---|--:|','| 가 | 12 |','끝 줄'],
  body_parts:[[p('이름',{foreground:253,bold:true}),p('   '),p('값',{foreground:253,bold:true})],[p('┈┈┈┈┈┈┈┈┈',{dim:true})],[p('가'),p('     '),p('12')],'끝 줄']}]};
-const rows=pv.messagesBody({model,columns:60,cellWidth:cells}).map(str);
-assert.deepEqual(rows.slice(1),['  이름   값','  ┈┈┈┈┈┈┈┈┈','  가     12','  끝 줄'],rows.join('\n'));
+// (12-22: behind the opened request's bar)
+const opened=o=>pv.messagesEntries({...o,open:{has:()=>true}}).flatMap(e=>[...e.rows,...(e.more||[])]);   // (12-22: the popup is a list; every one is opened here, its rows read one after another)
+const tail=rows=>rows.map(str).slice(rows.map(str).lastIndexOf('    │ ')+1);
+const rows=opened({model,columns:60,cellWidth:cells});
+assert.deepEqual(tail(rows),['    │ 이름   값','    │ ┈┈┈┈┈┈┈┈┈','    │ 가     12','    │ 끝 줄'],rows.map(str).join('\n'));
 // An older backend (no `body_parts`): the lines wrap as they did.
-assert.deepEqual(pv.messagesBody({model:{styles,requests:[{...model.requests[0],body_parts:undefined}]},columns:60,cellWidth:cells}).map(str).slice(1),
- ['  | 이름 | 값 |','  |---|--:|','  | 가 | 12 |','  끝 줄']);
+assert.deepEqual(tail(opened({model:{styles,requests:[{...model.requests[0],body_parts:undefined}]},columns:60,cellWidth:cells})),
+ ['    │ | 이름 | 값 |','    │ |---|--:|','    │ | 가 | 12 |','    │ 끝 줄']);
 """)
 
     def test_a_popup_row_carries_no_c1_control_to_the_terminal(self):

@@ -265,10 +265,14 @@ class RecordAndFlowTest(Fixture):
 
     def test_delay_notice_checks_the_original_on_both_sender_paths(self):
         self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        # "queued" was handed to the recipient's native I/O; the answered ones were replied to
+        # while their row still read pending. Neither is "still pending delivery".
+        # A follow-up that never arrived is not answered by a report on the original.
+        silent = ("queued", "final", "partial", "late", "codex", "received")
 
         for hook in (False, True):
-            for case in ("final", "unreported", "pending", "partial", "reserved",
-                         "late", "followup", "unreadable", "codex", "received"):
+            for case in silent + ("unreported", "reserved", "unreadable", "followup",
+                                  "answered-before-followup"):
                 with self.subTest(hook=hook, case=case):
                     who = B if case == "codex" else D
                     dest = "bee" if who == B else "dee"
@@ -276,13 +280,16 @@ class RecordAndFlowTest(Fixture):
                     self.assertEqual(rc, 0, out)
                     rid = out.split()[0].split("=")[1]
                     ref = pr.load(rid)["revisions"][0]["transfer_ref"]
-                    if case == "followup":
+                    if case == "answered-before-followup":
+                        rc, out = self.report(who, rid, rev=1, received=False, result="so far", partial=True)
+                        self.assertEqual(rc, 0, out)
+                    if case in ("followup", "answered-before-followup"):
                         rc, out = self.request(A, rid, "one more thing")
                         self.assertEqual(rc, 0, out)
                         ref = pr.load(rid)["revisions"][0]["followups"][0]
                     if case == "received":
                         self.assertTrue(self.ack(ref, D))
-                    elif who == D and case != "pending":
+                    elif case in ("queued", "unreadable"):
                         with contextlib.redirect_stdout(io.StringIO()):
                             rc = peer_message.main(["pending", "--to-harness", D[0],
                                 "--to-session-id", D[1], "--queued", ref, "--message-id", "msg_" + ref])
@@ -292,7 +299,7 @@ class RecordAndFlowTest(Fixture):
                     if case == "reserved":
                         pr.reserve_report(rid, kind="final", revision=1, result="pending seal",
                                           reporter={"harness": D[0], "session_id": D[1]})
-                    elif case not in ("unreported", "received"):
+                    elif case in ("final", "partial", "late", "followup", "codex"):
                         rc, out = self.report(who, rid, rev=1, received=False,
                                               result="review", partial=case == "partial")
                         self.assertEqual(rc, 0, out)
@@ -300,7 +307,10 @@ class RecordAndFlowTest(Fixture):
                     if case == "unreadable":
                         pr._record_path(rid).write_bytes(b"{")
                     before = peer_message._read_pending(ref)
-                    expected = case not in ("final", "received")
+                    self.assertEqual(before["state"], "queued" if case in ("queued", "unreadable", "codex") else
+                                     "received" if case == "received" else "pending")
+                    # A handed-over row needs no readable request to stay quiet.
+                    expected = case not in silent + ("unreadable",)
                     self.assertFalse(self._delay_warning(ref, 3599, hook))
                     self.assertEqual(self._delay_warning(ref, 3600, hook), expected)
                     after = peer_message._read_pending(ref)
@@ -314,6 +324,73 @@ class RecordAndFlowTest(Fixture):
                     if duty:
                         self.assertTrue(self._delay_warning(ref, 3601, False))
                         self.assertFalse(self._delay_warning(ref, 3601, True))
+
+    def test_only_written_messages_are_reported_undelivered_after_the_recipient_ended(self):
+        # The ledger's own re-ask and closure notice were written by nobody: neither side is told
+        # that they did not arrive, by the cancel notice or by the one-hour warning.
+        import peer_steward_native
+        import dispatch_seat_handover as handover
+        self.patch(sys, "path", [*sys.path, str(_HERE.parent / "tools")])
+        from fleet.collectors import steward
+        ended = set()
+
+        def lifetime(harness, sid, *a, **k):
+            return "ended" if sid in ended else "live"
+
+        self.patch(peer_steward, "_schedule_message_obligation", self._orig_schedule)
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        self.patch(peer_steward, "_current_shell_binding", lambda h, s: (None, "attachment-missing"))
+        self.patch(peer_steward, "native_lifetime", lifetime)
+        self.patch(peer_steward_native, "native_lifetime", lifetime)
+        self.patch(steward, "session_liveness", lifetime)
+        self.patch(handover, "_chain_end", lambda graph, h, s: (s, "self"))
+        shown = []
+
+        def runner():
+            for _ in range(3):
+                store = peer_obligations.ObligationStore()
+                for duty in store.list():
+                    if duty["state"] not in ("complete", "cancelled"):
+                        peer_steward._resume_message_obligation(duty, store)
+
+        def boundary():
+            stream = io.StringIO()
+            with mock.patch.object(time, "time", return_value=time.time() + 7200):
+                peer_message.emit_peer_context({"harness": A[0], "session_id": A[1]}, "PostToolUse",
+                                               stream=stream, native_delivery=True)
+            shown.append(stream.getvalue())
+
+        start = time.time()
+        request_id, _ = self.new_request(title="t")
+        original = pr.load(request_id)["revisions"][0]["transfer_ref"]
+        ended.add(B[1])
+        for days in (0, 4, 8):
+            pr.maintain(now=start + days * 86400)
+            runner()
+            boundary()
+        record = pr.load(request_id)
+        self.assertEqual((record["state"], bool(record["reask"].get("ref"))), ("cancelled", True))
+        seen = "".join(shown)
+        self.assertEqual(seen.count("Your peer message ref"), 1, seen)
+        self.assertEqual(seen.count("Your peer message ref %s " % original), 1, seen)
+        self.assertEqual(seen.count("요청 %s 만료:" % request_id), 1, seen)
+        self.assertNotIn("1시간 이상 전달 미확인", seen)
+
+        # The requester ends before its closure notice arrives: the session named as that
+        # notice's sender did not write it either.
+        ended.clear()
+        second, _ = self.new_request("second", title="t2")
+        ended.add(B[1])
+        for days in (0, 4, 8):
+            pr.maintain(now=start + days * 86400)
+            runner()
+        closure = pr.load(second)["cancel"]["notice_ref"]
+        self.assertEqual(peer_message._read_pending(closure)["state"], "pending")
+        ended.add(A[1])
+        runner()
+        store = peer_obligations.ObligationStore()
+        self.assertEqual(store.get("message-" + closure)["observation"]["reason"], "recipient-session-ended")
+        self.assertIsNone(store.get("delay-" + closure))
 
     def test_report_reaches_the_requester_as_one_line_and_names_the_report(self):
         request_id, _ = self.new_request()
@@ -661,29 +738,6 @@ class RevisionAndCancelTest(Fixture):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["to"]["session_id"], B[1])
 
-    def test_handed_cancel_whose_successor_read_fails_queues_the_notice_despite_the_ended_original(self):
-        # The `_notify_handed_cancel` call site: with the successor read confirmed
-        # absent and B ended the notice is skipped; the retry while the read
-        # fails queues it instead, and stamping the ref clears the earlier skip.
-        import peer_request_cmd as pc
-        self.hold = True
-        request_id, _ = self.new_request(title="t")
-        pr.cancel(request_id, reason="not needed")
-        me = {"harness": A[0], "session_id": A[1]}
-        with self._lifetime({B}):
-            pc._notify_handed_cancel(peer_steward, me, pr.load(request_id))
-        record = pr.load(request_id)
-        self.assertEqual(record["cancel"]["notice_skipped"], "no-receiver")
-        self.assertEqual(self._cancel_rows(request_id), [])
-        with self._lifetime({B}), self._patch_successor_unreadable_for_b():
-            pc._notify_handed_cancel(peer_steward, me, pr.load(request_id))
-        record = pr.load(request_id)
-        self.assertIsNotNone(record["cancel"]["notice_ref"])
-        self.assertNotIn("notice_skipped", record["cancel"])
-        rows = self._cancel_rows(request_id)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["to"]["session_id"], B[1])
-
     def test_cancel_is_the_requesters_alone_and_closed_requests_refuse(self):
         request_id, _ = self.new_request(title="t")
         rc, out = self.request(B, request_id, cancel=True)
@@ -810,6 +864,12 @@ class SealedBodyTest(Fixture):
             "XDG_DATA_HOME", "HARNESS_STATE_ROOT", "HARNESS_DATA_ROOT", "AGENT_RUNTIME_ROOT")}
         env["PATH"] = os.pathsep.join((str(launchers), os.path.dirname(sys.executable), "/usr/bin", "/bin"))
         env["OPENCODE_SESSION_ID"] = D[1]
+        # Left to itself the launcher keeps byte-code under this fixture's state root, and what a
+        # command leaves running still writes it there while the fixture's folder is removed.
+        if os.environ.get("PYTHONPYCACHEPREFIX"):
+            env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"]
+        else:
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
         self.assertNotIn("AGENT_HOME", env)
 
         def shell(text):

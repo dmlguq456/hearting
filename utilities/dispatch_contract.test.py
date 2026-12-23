@@ -5643,7 +5643,11 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
                   attempt_id=unique_attempt_id("att-younger-ancestor"),launch_lifecycle="detached")
   proc.terminate();proc.wait(timeout=5)
   self.other=unique_attempt_id("att-other-task")
-  self.own=set()     # this test's processes; any other blocker belongs to another task on the host
+  self.own=set()     # this test's processes, all that a scan here finds: a shared host runs other tasks' denied ones
+  listed=Path.iterdir
+  patcher=mock.patch.object(Path,"iterdir",lambda path:(
+   entry for entry in listed(path) if str(path)!="/proc" or not entry.name.isdigit() or int(entry.name) in self.own))
+  patcher.start();self.addCleanup(patcher.stop)
   time.sleep(0.05)   # every chain below is born at a later clock tick than this attempt
 
  @contextlib.contextmanager
@@ -5694,18 +5698,10 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
    yield
 
  def probes(self,metadata,preserved=frozenset(),**kwargs):
-  """Single-shot and batch answers for the same row.
-
-  A shared host runs other tasks' short-lived denied processes; while a blocker other than
-  exactly one of this test's processes shows, both are taken again (at most five looks)."""
-  for _look in range(5):
-   single=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
-   with D.process_table_scan_scope():
-    batch=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
-   if not any(probe.blocker and ("+" in probe.blocker or int(probe.blocker.split("=")[1]) not in self.own)
-              for probe in (single,batch)):
-    break
-   time.sleep(0.2)
+  """Single-shot and batch answers for the same row."""
+  single=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
+  with D.process_table_scan_scope():
+   batch=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
   self.assertEqual((single.state,single.reason,single.blocker),(batch.state,batch.reason,batch.blocker))
   return single
 

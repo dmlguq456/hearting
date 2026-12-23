@@ -99,7 +99,7 @@ class PanelPolish1116Test(unittest.TestCase):
         out = self.node(r"""
 const v=draw({tab:'requests'}),m=section(v);
 assert(m,lines(v).join('\n'));
-assert.match(m.head,/^MESSAGES \+2 +›$/,m.head);
+assert.match(m.head,/^MESSAGES \+2 +$/,m.head);
 // Five messages (three from 11-20, the person: "MESSAGE도 최대 3개 정도로 다시 줄이고"; five since 12-02), the newest last; no harness, kind or delivery word on a row.
 // A long body breaks at a blank past the first row's first third and goes on two cells further in, `…` where it goes on; the time stays on the first row.
 assert.equal(m.rows.length,7,m.rows.join('\n'));
@@ -177,7 +177,7 @@ console.log(JSON.stringify(seen.map(s=>[s.h,s.count,s.rule?1:0])));
     def test_three_messages_and_none_hidden_read_whole(self):
         self.node(r"""
 const v=draw({messages:3,tab:'requests'}),m=section(v);
-assert.match(m.head,/^MESSAGES +›$/,m.head);
+assert.match(m.head,/^MESSAGES +$/,m.head);
 // 11-26 (panel B): one row each.
 assert.equal(m.rows.length,3,m.rows.join('\n'));
 assert(m.rows.every(x=>/^ [←→] \[/.test(x)),m.rows.join('\n'));

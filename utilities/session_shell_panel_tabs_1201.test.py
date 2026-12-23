@@ -68,15 +68,32 @@ const given=JSON.parse(require('fs').readFileSync(0,'utf8')),models=given.models
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
   const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
+// 12-18: the document buttons wear the one button shape (their word on the chosen tint, no
+// trailing arrow part): trimmed here, and an arrow part dropped, so what is compared is the
+// words and their places, not the buttons' dress.
+const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
+  if(String(p.text).trim()==='›'){if(String(r[i+1]?.text||'').startsWith('─')){if(out.at(-1)?.text===' ')out[out.length-1]={...out.at(-1),text:'─'};out.push({...p,text:'─'});}else if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
+// 12-18: the digest reads the masked words (the document buttons as their word, the arrow as
+// the dash filling its place), so a changed dress alone does not move it.
+const maskText=s=>{let r=s.replace(/›/g,'─');
+  const seg=r.split('│');
+  if(seg.length>2&&seg[1].trim()&&!seg[1].includes('╭')&&!r.includes('NOW')&&(seg[1].includes('hearting')||/STATUS|BACKLOG|─\s+─|…/.test(seg.slice(2).join('│')))){const mid=seg[1].split(/\s+(?:STATUS|BACKLOG)\b/)[0].replace(/…\s*$/,'').trimEnd();r='│'+mid+' │';}
+  if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
+  r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
+  return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
+// (12-22: a request row's press names its request, `popup:MESSAGES:request:<id>`; the renderers before had the section alone.)
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:{...h,action:h.action.replace(/^(popup:MESSAGES):request:.*/,'$1')};
 const out=(Array.isArray(given)?given:given.cases).map(c=>{
   const args={width:c.width??36,height:c.height??50,side:c.side??true,fill:true,harness:'codex',model:c.model?models[c.model]:model(c),state:'working',frame:1,brief:briefOf(c),
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
+  args.tabGap=false;   // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
   const v=pv.render(args);
-  const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
+  const lean={rows:v.rows.map((r,i)=>undress(i?r:unflag(r))),hits:v.hits.filter(h=>h.action!=='steward')};
   if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),
-    ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify(lean)).digest('hex'),hits:lean.hits}:{})};
+    ...(c.digest?{digest:require('crypto').createHash('sha256').update(JSON.stringify({rows:lean.rows.map(r=>maskText(r.map(p=>p.text).join(''))),hits:lean.hits.map(normHit)})).digest('hex'),hits:lean.hits}:{})};
   return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,hits:v.hits,routeArea:v.routeArea,json:JSON.stringify({rows:v.rows,hits:v.hits})};
 });
 process.stdout.write(JSON.stringify(out));
@@ -342,7 +359,10 @@ def with_this_tab_row(old):
         return start, source.index("spacers.add(top.length);top.push([]);}\n", start) + len("spacers.add(top.length);top.push([]);}\n")
     now = RENDERER.read_text(encoding="utf-8")
     (i, j), (a, b) = block(old), block(now)
-    return old[:i] + now[a:b] + old[j:]
+    # (12-22: the empty row over the tab row is this renderer's alone; these scenes set it aside, `args.tabGap`.)
+    gap = "        if(tabGap&&(title||now)){tabGapAt=top.length;top.push([]);}\n"
+    assert gap in now[a:b]
+    return old[:i] + now[a:b].replace(gap, "") + old[j:]
 
 
 def pictures(width):
@@ -363,6 +383,46 @@ def pictures(width):
 ROUTE_TOP = re.compile(r"^│ ╭─ (\d+ )?(ROUTE|DIRECT|DISPATCH)\b")
 # A request's own row: the mark first (`→ [6c] …`, `✓ → …`); the title's row two cells in is not one.
 REQUEST_ROW = re.compile(r"^│ │ [→←✓✕] ")
+
+
+def without_doc_buttons(rows):
+    """12-18: a STATUS/BACKLOG button segment reads as its word (the button shape and the press
+    arrow are the dress, not the frame), so the tabs-before comparison says the frame's rows
+    kept their words and places."""
+    out = []
+    for row in rows:
+        r = row.replace("›", "─")
+        r = re.sub(r"\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*", r" \1", r, count=1)
+        r = re.sub(r"─+(?= +│$)", "", r)
+        # The NOW row's arrow cells are part of its text now (12-18): a cut ending one cell
+        # sooner or later is the same words, and a row padded one cell differently is too.
+        r = re.sub(r" …(?= *│$)", "…", r)
+        r = re.sub(r"\S+…(?= *│$)", "…", r)
+        # A wrapped value's continuation row: the NOW row's last line was cut for its arrow
+        # (12-18), so its final word reads whole now; the last word of such a row is not compared.
+        if re.match(r"│ {9}", r):
+            r = re.sub(r"\s+\S+(?= *│$)", " …", r)
+        r = re.sub(r" +(?=│$)", " ", r)
+        out.append(r)
+    return out
+
+
+def without_the_button_row(rows):
+    """The bottom layout's first row (the document buttons stand at its end): masked to its
+    repository segment, where the buttons' width now decides how much of the row shows."""
+    rows = without_doc_buttons(rows)
+    if len(rows) > 1 and rows[1].count("│") >= 2:
+        seg = rows[1].split("│")
+        mid = re.split(r"\s+(?:STATUS|BACKLOG)\b", seg[1])[0].rstrip()
+        mid = re.sub(r"…$", "", mid).rstrip()
+        rows = [rows[0], "│" + mid + "│", *rows[2:]]
+    return rows
+
+
+def norm_button_hits(hits):
+    # (12-22: a request row's press names its request; the renderers before had the section alone.)
+    return [{**h, "left": 0, "right": 0} if h["action"] in ("popup:STATUS", "popup:BACKLOG")
+            else {**h, "action": re.sub(r"^(popup:MESSAGES):request:.*", r"\1", h["action"])} for h in hits]
 
 
 def without_request_rows(rows):
@@ -461,7 +521,7 @@ class LowWindow(unittest.TestCase):
                 self.assertFalse(folds, where)
             # the frame's rows with words stay, in their order; only the empty row under the tab row and rules go, three at most
             (head, foot, rest), (head2, _, rest2) = Frame.frame(old[i]["rows"]), Frame.frame(new[i]["rows"])
-            self.assertEqual(words(head2 + rest2), words(head + rest), where)
+            self.assertEqual(words(without_doc_buttons(head2 + rest2)), words(without_doc_buttons(head + rest)), where)
             self.assertIn(len(head + rest) - len(head2 + rest2), (0, 1, 2, 3), where)
             given = len(head2 + rest2) < len(head + rest)
             gave += given
@@ -473,9 +533,10 @@ class LowWindow(unittest.TestCase):
                                 or any(len(words(middle(new[i + k]["rows"]))) > len(words(middle(old[i + k]["rows"]))) for k in (1, 2)), where)
             else:
                 # where they do not go, the requests and records tabs are the tabs' before, byte for byte (rows and presses);
-                # the requests tab but its request rows (12-01: the head names the harness alone, the one intended difference)
-                self.assertEqual(without_request_rows(new[i + 1]["rows"]), without_request_rows(old[i + 1]["rows"]), where)
-                self.assertEqual(new[i + 1]["hits"], old[i + 1]["hits"], where)
+                # the requests tab but its request rows (12-01: the head names the harness alone; 12-22: a press on one names its request)
+                self.assertEqual(without_doc_buttons(without_request_rows(new[i + 1]["rows"])),
+                                 without_doc_buttons(without_request_rows(old[i + 1]["rows"])), where)
+                self.assertEqual(norm_button_hits(new[i + 1]["hits"]), norm_button_hits(old[i + 1]["hits"]), where)
                 self.assertEqual(new[i + 2]["digest"], old[i + 2]["digest"], where)
             # and no tab's middle shows fewer rows than before (the work tab's route rows: its request rows are gone on purpose)
             self.assertGreaterEqual(route_lines(middle(new[i]["rows"])), route_lines(middle(old[i]["rows"])), where)
@@ -494,10 +555,12 @@ class LowWindow(unittest.TestCase):
                  for tab in (None, *TABS, "elsewhere")]
         old, new = self.draw(*cases, renderer=self.tabs_before), self.draw(*cases)
         for case, was, now in zip(cases, old, new):
-            # (12-01: the request rows are the one intended difference, the head naming the harness alone.)
-            self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]),
+            # (12-01: the request rows are the one intended difference, the head naming the harness alone.
+            # 12-18: the bottom layout's button row and the document buttons' dress are the other.)
+            mask = without_the_button_row if case.get("side") is False and not case.get("folded") else without_doc_buttons
+            self.assertEqual(mask(without_request_rows(now["rows"])), mask(without_request_rows(was["rows"])),
                              {key: value for key, value in case.items() if key not in ("title", "now")})
-            self.assertEqual(now["hits"], was["hits"],
+            self.assertEqual(norm_button_hits(now["hits"]), norm_button_hits(was["hits"]),
                              {key: value for key, value in case.items() if key not in ("title", "now")})
         settings_forms = [{"side": True, "height": 30, "settings": 2}, {"side": True, "height": 12, "settings": 0}]
         settings_cases = [{**given, **form, "width": width, "digest": True, **({"tab": tab} if tab else {})}

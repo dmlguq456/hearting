@@ -542,7 +542,7 @@ class ListTest(StatusTest):
         self.assertEqual(lines[4:8], ["하는 중 5", "  일 하나 · #11 · 기록 1", "  일 둘 · #12 · 기록 2", "  일 셋 · 기록 1"])
         self.assertEqual(lines[8:12], ["  일 넷 · 기록 1", "  일 다섯 · 기록 1", "  all 5 ▸", "    6시간 넘게 움직임 없는 열린 일 23개는 접어 둠."])
         self.assertEqual(lines[12:], ["", "  ▸ 최근에 끝난 것 1", "    11-21 끝난 일 · #1 · 기록 6", "    앞서 끝난 기록 1,392개는 접어 둠.", "",
-                                      "  full document ›"])
+                                      "  full document"])
         self.assertFalse([line for line in lines if "!" in line.split(" ·")[0] and line.strip().startswith("!")])   # no `!` line: no question here
 
     def test_an_older_generated_page_with_the_waiting_section_is_drawn_without_it_and_the_full_document_keeps_it(self):
@@ -799,7 +799,7 @@ class ListTest(StatusTest):
         entries, _ = self.listing(doc)
         lines = shown(entries)
         for part in ("alpha 캠페인", "updated 11-15 ", "알파 작업 중.", "하는 중 1",
-                     "  무언가를 고침 · #7 · v4.1.0 · 기록 3", "  ▸ 최근에 끝난 것 1", "  full document ›"):
+                     "  무언가를 고침 · #7 · v4.1.0 · 기록 3", "  ▸ 최근에 끝난 것 1", "  full document"):
             self.assertTrue(any(line.startswith(part) or line == part for line in lines), (part, lines))
 
 

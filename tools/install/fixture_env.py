@@ -43,10 +43,11 @@ _SCRUB = {
     # dispatch-defaults and compute-hosts files (and the Claude secure-storage
     # dir) so a worker whose HOME/XDG are masked still reads them; left in a
     # fixture env they override the fixture's own XDG paths and point writes
-    # at the real user files (2026-12-17: DISPATCH_DEFAULTS_CONFIG clobbered
-    # ~/.config/hearting/dispatch-defaults.yaml). Removing each lets its
-    # reader fall back under the fixture's XDG/HOME above.
+    # at the real user files (2026-12-17: DISPATCH_DEFAULTS_CONFIG, then the
+    # name of that pin, clobbered ~/.config/hearting/dispatch-defaults.yaml).
+    # Removing each lets its reader fall back under the fixture's XDG/HOME above.
     "DISPATCH_DEFAULTS_CONFIG",
+    "HEARTING_USER_DISPATCH_DEFAULTS",
     "COMPUTE_HOSTS_CONFIG",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
     # Harness homes and OpenCode/Codex data locations the launcher or the
@@ -182,6 +183,8 @@ def build_environment(
         "CLAUDE_CODE_TMPDIR": str(temp),
         "TMUX_TMPDIR": str(temp),
         "HARNESS_BIN_DIR": str(codex_home / ".harness" / "bin"),
+        # A fixture activation never downloads Node from the network.
+        "HARNESS_NO_NODE_INSTALL": "1",
         "HARNESS_STATE_ROOT": str(state / "hearting"),
         "AGENT_DISPATCH_JOBS": str(state / "hearting" / "dispatch" / "jobs.log"),
         "AGENT_ARTIFACT_ROOT": str(root / "artifacts"),
@@ -214,7 +217,7 @@ def prepare_environment(env: Mapping[str, str]) -> None:
 
 
 def shell_exports(env: Mapping[str, str]) -> str:
-    keys = sorted(_SCRUB | _GIT_CONFIG_KEYS | {"PYTHONDONTWRITEBYTECODE"})
+    keys = sorted(_SCRUB | _GIT_CONFIG_KEYS | {"PYTHONDONTWRITEBYTECODE", "HARNESS_NO_NODE_INSTALL"})
     # A scrubbed key the fixture does not set must also leave the calling shell.
     return "\n".join(
         f"export {key}={shlex.quote(env[key])}" if key in env else f"unset {key}"

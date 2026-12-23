@@ -148,7 +148,7 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   // 12-01: the STATUS head stands in the records tab (right under QUESTIONS): press the tab's name on the tab row first.
   await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업( \d+)? │ 소통.*│ 기록/.test(l)),'the panel with its tab row');
   {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
-  let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS( \+\d+)? +›/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
+  let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS(?: \+\d+)? +/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
   await sleep(600);s=await screen();frames.panel=s;
   const repo=await at('REPO'),button=await at('STATUS'),head=await at('QUESTIONS');
   checks.button_row=head&&button&&button.y>head.y&&button.y<=head.y+6;   // (12-01: the head stands under the QUESTIONS box, in the records tab)
@@ -187,7 +187,9 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   checks.question_line=box(s).rows.map(l=>l.slice(box(s).left)).find(l=>l.includes('질문 본문'))||'';
   {const y=box(s).top+box(s).rows.findIndex(l=>l.includes('질문 본문'));checks.question_inverse=looks(y,0,cols).filter(c=>c.inverse).length;}
   await toSection('STATUS');s=await until(s=>!!box(s)&&box(s).title.includes('STATUS'),'back to the status popup');
-  s=await go('\x1b[D','MESSAGES','the MESSAGES popup by ← (round)');frames.messages=s;
+  s=await go('\x1b[D','MESSAGES','the MESSAGES popup by ← (round)');
+  // (12-22: a list; Enter opens the request chosen in place)
+  await key('\r',0);s=await until(s=>!!box(s)&&box(s).rows.some(l=>l.includes('이름')),'the request opened');frames.messages=s;
   checks.messages=box(s).rows.map(l=>l.slice(box(s).left));
   s=await go('\x1b[C','STATUS','the status popup by → (round)');
   await sleep(300);checks.reads_on_moves=reads()-r1;
@@ -354,7 +356,7 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         # The head: under the QUESTIONS box (records tab), `›` in the section heads' column, the word in the title role (as every section head's).
         self.assertTrue(checks['button_row'], panel)
         arrow, heads = checks['arrow_column']
-        self.assertEqual(arrow, heads, panel)
+        self.assertEqual(arrow, -1, panel)   # 12-18: no arrow in the heads' column any more (the button's tint is the mark)
         self.assertEqual([c[0] for c in checks['button_look']], ['S', 'T', 'A', 'T', 'U', 'S'])
         # The value was read for this session's folder and its routes; a hundred paints and two projections read nothing.
         # (The first projection may come before the routes do: the route list's change reads it again.)
@@ -380,7 +382,7 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         self.assertTrue(first and paged and back and paged[0] > first[0] and back[0] == first[0], checks['place'])
         self.assertEqual(checks['reads_on_moves'], 0, checks)
         # The MESSAGES popup: the request body's table aligned, its other lines as before.
-        messages = [line.split('│')[1] if line.startswith('│') else line for line in checks['messages']]
+        messages = [line[1:] if line.startswith('│') else line for line in checks['messages']]
         self.assertTrue(any('요청 본문 첫 줄' in line for line in messages), messages)
         self.assertTrue(any(re.search(r'이름 {2,}값', line) for line in messages), messages)
         self.assertFalse(any('|:--|' in line for line in messages), messages)

@@ -728,7 +728,9 @@ class OwnerPinChangeTest(unittest.TestCase):
         return {"HOME": str(base / "home"), "XDG_STATE_HOME": str(base / "xdg"),
                 "HARNESS_STATE_ROOT": str(base / "state"), "AGENT_PEER_LEDGER_ROOT": str(base / "peer"),
                 "AGENT_DISPATCH_JOBS": str(base / "state" / "jobs.log"), "HERDR_PANE_ID": "wB:p99",
-                "PATH": os.environ.get("PATH", "")}
+                "PATH": os.environ.get("PATH", ""),
+                # Without the runner's bytecode folder a child writes into the checkout's __pycache__.
+                "PYTHONPYCACHEPREFIX": sys.pycache_prefix or ""}
 
     def start_pin(self, values, *, caller=("codex", "codex-sid"), owner_parent="codex-sid", probed=None):
         router = _load("route_authority_capability_route", "utilities/capability-route.py")
@@ -2615,6 +2617,16 @@ class U7RuntimeEndRuleTest(unittest.TestCase):
         choice = RA.decide_continuation(action="owner", status="running", metadata=self.OWNER,
             facts={"process": SimpleNamespace(state="live", reason="pid"), "reachable": True})
         self.assertEqual((choice.allowed, choice.state, choice.next_action), (True, "running", "handback"))
+
+    def test_runtime_dead_owner_without_a_verdict_is_not_an_answer_wait(self):
+        # The runtime ended under this owner; it issued no FAIL/BLOCKED of its
+        # own, so `start` must not be told "owner-failed, a person decides".
+        # The replacement path (or its settlement wait) carries the answer.
+        choice = RA.decide_continuation(action="owner", status="done", metadata=self.OWNER, facts={})
+        self.assertEqual((choice.state, choice.reason), ("settle", "owner-settlement-pending"))
+        answered = RA.decide_continuation(action="owner", status="done", metadata=self.OWNER,
+            facts={"answered": True})
+        self.assertEqual((answered.allowed, answered.state), (True, "continue"))
 
     def test_readable_result_or_unlaunched_or_cancelled_not_resumed(self):
         for change in ({"note": "dead-worker-blocked", "failure_class": "blocked"},

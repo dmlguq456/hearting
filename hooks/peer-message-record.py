@@ -10,7 +10,9 @@ Two subcommands, dispatched by argv[1]:
                 carrier does at the same boundary. It carries no completion:
                 the asyncRewake hook sends it, and a completion the transcript
                 shows received is only settled and counted for the turn's
-                follow-through.
+                follow-through. In a registered owner it does one thing only: the
+                owner's queued corrections (`capability-route.py correct`) join
+                the tool's result.
   stop       -- Stop hook. The supplement to the rewake: records still owed
                 to this session when the turn would end (a completion the
                 transcript does not show received, the rest a prompt boundary
@@ -105,6 +107,9 @@ _ACK_END_S = 4.0
 # A script run that is still busy settling this long after spawn exits once its
 # output is flushed, so the harness (10 s) never discards what it showed.
 _EXIT_AFTER_FLUSH_S = 8.5
+# A registered owner's corrections are claimed only this soon after spawn, which leaves
+# the write and its receipt well inside the harness's 10 s.
+_OWNER_CLAIM_END_S = 6.0
 # `record` children write one ledger row each; they keep their own bound.
 _RECORD_TIMEOUT_S = 2.5
 _MODULES = {}
@@ -397,14 +402,16 @@ def handle_stop(payload, out):
     if str(_UTILITIES_DIR) not in sys.path:
         sys.path.insert(0, str(_UTILITIES_DIR))
     from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS, hold_stop_sends
+    from notice_text import text as notice_words
+    header = notice_words("notice.header.stop", _STOP_HEADER)
     # An earlier block's records are ACKed only from the native transcript.
     settle_stop_records(payload)
     text, batches = tool_boundary_records(
-        session_id, _deadline(), max_chars=CLAUDE_CONTEXT_CHARS - len(_STOP_HEADER) - 2,
+        session_id, _deadline(), max_chars=CLAUDE_CONTEXT_CHARS - len(header) - 2,
         payload=payload)
     try:
         if text:
-            out.write(json.dumps({"decision": "block", "reason": _STOP_HEADER + "\n\n" + text},
+            out.write(json.dumps({"decision": "block", "reason": header + "\n\n" + text},
                                  ensure_ascii=False) + "\n")
             out.flush()
         else:
@@ -669,9 +676,42 @@ def _is_helper_process():
             or bool(env.get("AGENT_DISPATCH_DEPTH")))
 
 
+def hand_over_owner_corrections(exit_guard=False):
+    """The one thing a worker receives here: a registered owner's queued `correct` texts, in its running turn.
+
+    Claude runs this at every tool end of the owner's process. The supervisor's input file is read first, so a
+    call with nothing queued for this session loads nothing else; `dispatch_owner_input.hand_over_in_turn`
+    decides and keeps the receipt. A subagent's call names the owner's session too, with its own `agent_id`.
+    """
+    lease = os.environ.get("AGENT_DISPATCH_SUPERVISOR_LEASE_FILE")
+    if not lease or os.environ.get("AGENT_DISPATCH_WORKER_TYPE") != "owner":
+        return
+    with contextlib.suppress(Exception):   # it stays queued for the next call or turn
+        payload = _read_stdin_json()
+        session_id = payload.get("session_id")
+        state = json.loads(Path(lease).with_suffix(".input.json").read_text(encoding="utf-8"))
+        if (str(payload.get("agent_id") or "").strip() or state.get("thread_id") != session_id
+                or not any(item.get("state") == "queued" for item in state["requests"])):
+            return
+        out = _FlushMark(sys.stdout)
+        if exit_guard:
+            _exit_after_flush(out)
+        if str(_UTILITIES_DIR) not in sys.path:
+            sys.path.insert(0, str(_UTILITIES_DIR))
+        from dispatch_owner_input import hand_over_in_turn
+
+        def write(text):
+            out.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": payload.get("hook_event_name") or "PostToolUse", "additionalContext": text}}) + "\n")
+            out.flush()
+        hand_over_in_turn(session_id, write, deadline=_STARTED + _OWNER_CLAIM_END_S)
+
+
 def main(exit_guard=False):
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if _is_helper_process():
+        if mode == "post-tool":
+            hand_over_owner_corrections(exit_guard)
         return
     payload = _read_stdin_json()
     out = _FlushMark(sys.stdout)

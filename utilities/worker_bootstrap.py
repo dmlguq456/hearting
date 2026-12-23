@@ -264,15 +264,49 @@ def unit_route_field(args) -> str | None:
             getattr(args, "owner_route_binding", None), "route_file", None)
         if not route_file or not getattr(args, "unit", None):
             return None
-        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        if not isinstance(route, dict):
-            return None
-        field = route.get("field")
-        if "field" not in route:
-            field, _source = _route_topology().route_field(route)
-        return field if isinstance(field, str) and _FIELD_LABEL_RE.match(field) else None
+        return _sealed_field(json.loads(Path(route_file).read_text(encoding="utf-8")))
     except Exception:
         return None
+
+
+def _sealed_field(route) -> str | None:
+    """A route record's field, or its recipe's default for a route sealed before fields; None when unknown."""
+    if not isinstance(route, dict):
+        return None
+    try:
+        field = route["field"] if "field" in route else _route_topology().route_field(route)[0]
+    except Exception:
+        return None
+    return field if isinstance(field, str) and _FIELD_LABEL_RE.match(field) else None
+
+
+# What a session that makes the work itself keeps of what already works; the same four lines on every such route.
+_KEEP_EXISTING = (
+    "Keep what works. Behavior, screens and output that work today stay as they are unless the task says to "
+    "change them.",
+    "Before building something new, find what already does it and extend that.",
+    "When the task needs an existing behavior or look removed or changed, name each one in your report under "
+    "`Removed or changed`; nothing disappears silently.",
+    "A choice the person has not made keeps its current value; a new option goes behind a switch, never in as "
+    "the default.",
+)
+
+
+def maker_owner_prompt(route) -> str:
+    """For an owner that makes the route's work itself (it has no unit text): keep what exists, then the
+    fundamentals of the route's field, the lines a unit gets. ``""`` for a team route's owner, whose
+    stages carry them. Text only."""
+    if not one_shot_owner(route):
+        return ""
+    lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
+             "grant no permission; the Assignment wins any conflict. A decision only a person can make goes on "
+             "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]
+    field = _sealed_field(route)
+    fundamentals = field_fundamentals(_REPO_ROOT, field)
+    if fundamentals:
+        lines += [f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):",
+                  *(f"- {line}" for line in fundamentals)]
+    return "\n".join(lines) + "\n\n"
 
 
 @functools.lru_cache(maxsize=1)
@@ -506,31 +540,34 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
-def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_root=None) -> str:
-    """`<raw_data_root>/<project>` when that folder is usable, else `runtime_dir` unchanged.
+def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
+    """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
 
     The project is the directory that holds the resolved artifact root, the
     same directory that names the runtime home, so linked names of one project
     share one folder. A missing, invisible, unwritable or overlapping location
-    falls back without a question, a gate or a notice. Never creates anything.
+    falls back without a question or a gate; the reason says which one, so the
+    launcher can show it. Reasons: `configured` (the folder is used),
+    `not-configured`, `setting-invalid`, `root-unusable`,
+    `project-folder-unusable`, `overlap`, `error`. Never creates anything.
     """
     fallback = runtime_dir or ""
     setting = raw_data_root_setting(environ)
     if not setting:
-        return fallback
+        return fallback, "not-configured"
     try:
         if not Path(setting).is_absolute():
-            return fallback
+            return fallback, "setting-invalid"
         root = Path(os.path.realpath(setting))
         if not root.is_dir() or not os.access(root, os.W_OK | os.X_OK):
-            return fallback
+            return fallback, "root-unusable"
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
-            return fallback
+            return fallback, "project-folder-unusable"
         candidate = root / project.name
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
-            return fallback
+            return fallback, "project-folder-unusable"
         values = os.environ if environ is None else environ
         homes = {Path(os.path.realpath(Path.home()))}
         if values.get("HOME"):
@@ -544,10 +581,15 @@ def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_r
         if (candidate == Path("/") or any(overlaps(candidate, home) for home in homes)
                 or overlaps(candidate, project) or overlaps(candidate, source)
                 or "releases" in candidate.parts or ".harness" in candidate.parts):
-            return fallback
-        return str(candidate)
+            return fallback, "overlap"
+        return str(candidate), "configured"
     except (OSError, RuntimeError, TypeError, ValueError):
-        return fallback
+        return fallback, "error"
+
+
+def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_root=None) -> str:
+    """The path of `raw_data_dir_resolution`: the project folder, else `runtime_dir` unchanged."""
+    return raw_data_dir_resolution(artifact_root, runtime_dir, environ, source_root=source_root)[0]
 
 
 def prepare_raw_data_dir(candidate: str, runtime_dir: str) -> str:
@@ -651,9 +693,12 @@ def artifact_context_prompt(environ) -> str:
     if not runtime:
         runtime_line = ""
     elif not raw or raw == runtime:
-        # No separate raw place: the old line, byte for byte (checkpoints do go to runtime_dir).
+        # No separate raw place: say so, with the launcher's reason when it gave one.
+        source = environ.get("AGENT_RAW_DATA_SOURCE", "")
+        why = f": {source}" if source else ""
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts, and checkpoints under runtime_dir; keep reports and provenance in artifacts.\n")
+                        "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
+                        f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n")
     else:
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         "- Put environments, caches, external checkouts under runtime_dir; "
@@ -1972,21 +2017,39 @@ def spec_transaction_command(route, route_file, node_id: str, worktree) -> str:
             + " -- <apply command>")
 
 
-def _owner_spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
+def _spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
     command = spec_transaction_command(route, route_file, node_id, worktree)
-    if route.get("capability") == "autopilot-code" and node_id == "one-shot":
+    if route.get("capability") == "autopilot-code":
         return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
                 f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
-                "that edits the affected PRD under $AGENT_SPEC_ROOT.")
+                "that edits the affected PRD under $AGENT_SPEC_ROOT; for a component's PRD, add "
+                "`--spec-root <component folder>` before the `--`.")
     return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
             "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
             "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
             "AGENT_SPEC_NEXT_VERSION for it).")
 
 
+def stage_spec_transaction_prompt(args, route) -> str:
+    """The PRD transaction of a code stage sealed to author it (a team route's `execute`), printed where that
+    stage judges spec significance. A sub-session holds no stage authority, so it is given none."""
+    from route_authority import subsession_launch
+    node = next((n for n in route.get("nodes") or [] if n.get("id") == getattr(args, "route_node", None)), None)
+    worktree = getattr(args, "worktree", None) or route.get("cwd")
+    if (getattr(args, "worker_type", None) != "stage" or route.get("capability") != "autopilot-code" or not node
+            or not {"spec", "spec/**"} & set(node.get("write_scope") or ())
+            or not route.get("artifact_root") or not worktree
+            or subsession_launch(getattr(args, "subsession_id", None), getattr(args, "stage_authority", 1))):
+        return ""
+    return ("Updating the affected PRD is this stage's own step, not its owner's; do not repeat an update an earlier "
+            "run of this stage already made. "
+            + _spec_transaction_prompt(route, args.route_file, node["id"], worktree) + "\n")
+
+
 def owner_route_steps_prompt(args, environ) -> str:
     """The sealed route's facts an owner otherwise digs out of the contracts: the exact first command,
-    each node's output location, the entry-gate state. Text only; the runtime enforces every gate."""
+    each node's output location, the entry-gate state; then what an owner that makes the work itself keeps in
+    view (``maker_owner_prompt``). Text only; the runtime enforces every gate."""
     if getattr(args, "worker_type", None) != "owner":
         return ""
     route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
@@ -1994,19 +2057,21 @@ def owner_route_steps_prompt(args, environ) -> str:
         return ""
     try:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        maker = maker_owner_prompt(route)
         import dispatch_stage_advance
+        from route_lineage import begins_own_cycle
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
         stages = [n for n in nodes if _dispatchable_stage(n)]
         worktree = getattr(args, "worktree", None) or route.get("cwd")
         transactions = {n["id"] for n in nodes if route.get("artifact_root") and worktree
                         and _owner_spec_transaction(route, n)}
         if not stages and not transactions:
-            return ""
+            return maker
         if one_shot_review_route(route):
             review = one_shot_review_prompt(route, route_file)
             if "one-shot" in transactions:
-                return _owner_spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review
-            return review
+                return _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review + maker
+            return review + maker
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return ""
@@ -2065,7 +2130,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         if step:
             lines.append(f"   {step}")
         if node["id"] in transactions:
-            lines.append("   " + _owner_spec_transaction_prompt(route, route_file, node["id"], worktree, after=bool(after)))
+            lines.append("   " + _spec_transaction_prompt(route, route_file, node["id"], worktree, after=bool(after)))
         if _dispatchable_stage(node):
             if node["id"] != first:
                 lines.append(f"   Start: `{route_start_command(route_file, node['id'])}`")
@@ -2074,7 +2139,8 @@ def owner_route_steps_prompt(args, environ) -> str:
                 lines.append(f"   If run inline: `{inline_complete_command(node['id'], evidence)}`")
             plan_input = next((name for name in node.get("inputs") or []
                                if isinstance(name, str) and Path(name).name == "plan.md"), None)
-            if node.get("subdivision") and plan_input and output_dir:
+            # A correction of closed work has its own cycle: the plan, and the slices it declared, stay in the earlier one.
+            if node.get("subdivision") and plan_input and output_dir and not begins_own_cycle(route):
                 plan_path = _resolved_paths(output_dir, [plan_input])[0]
                 command = shlex.join(["python3", entrypoint(_REPO_ROOT, "utilities/dispatch-batch.py"),
                                       "--parallel-group", node["id"], "--slices", plan_path, "--start"])
@@ -2099,7 +2165,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         elif kind == route_base.AUXILIARY_ARBITER_NODE:
             lines.append(f"{obligation} in arbiter node {arbiter}'s own completion evidence; "
                          "the owner does not run arbitrate for this group.")
-    return "\n".join(lines) + "\n\n"
+    return "\n".join(lines) + "\n\n" + maker
 
 
 def node_inputs_prompt(route, node_id, output_dir) -> str:
@@ -2372,7 +2438,9 @@ def _lineage_rows(route, jobs) -> dict[str, list[tuple[str, dict]]]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except (OSError, TypeError):
         return rows
-    for index, line in enumerate(lines):
+    from dispatch_registry_archive import moved_rows
+    moved = moved_rows(path, lines, identities)   # generations closed long ago, before every live row
+    for index, line in enumerate([*moved, *lines], -len(moved)):
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -2697,6 +2765,9 @@ def plan_leg_prompt(route, node_id=None, primary_report=None) -> str:
         lines.append("Hands over to the next leg: " + "; ".join(leg["hands_over"]))
     for row in (plan or {}).get("handed_over") or []:
         lines.append(f"Handed over by leg {row['leg']}: " + "; ".join(row["items"]))
+    if (plan or {}).get("later"):
+        lines.append("Outside this plan (left for later in the approved plan; no leg starts them; "
+                     "report each as remaining, not done): " + "; ".join(plan["later"]))
     if leg.get("parallel"):
         lines.append("Approved slices: use these when assigning workers or permitted sub-sessions; "
                      "report slices without results as unfinished: " + "; ".join(leg["parallel"]))
@@ -2898,7 +2969,8 @@ def assignment_prompt(args, task: str, environ) -> str:
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
-                f"{input_sources_prompt(route, getattr(args, 'route_node', None))}\n"
+                f"{input_sources_prompt(route, getattr(args, 'route_node', None))}"
+                f"{stage_spec_transaction_prompt(args, route)}\n"
                 f"{automatic_consumer_prompt(route, getattr(args, 'route_node', None))}"
                 f"{steps}{owner_gate_prompt(args)}{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
     outputs = []
@@ -2982,9 +3054,26 @@ def worker_ending_prompt(*, supervised_owner: bool = False) -> str:
     )
 
 
-def supervised_owner_prompt() -> str:
+def _makes_the_work_before_its_review(args) -> bool:
+    """True for the owner `one_shot_review_prompt` addresses: its only children review work it has yet to make."""
+    route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
+    if not route_file:
+        return False
+    try:
+        return one_shot_review_route(json.loads(Path(route_file).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def supervised_owner_prompt(args=None) -> str:
+    first = (
+        "make, check and commit the work yourself first, and only then start its independent review with the "
+        "command your task gives; until that start there is no child to wait for. "
+        if _makes_the_work_before_its_review(args) else
+        "launch the current batch through its checked dispatch surface. "
+    )
     return (
-        "Runtime-owned completion join: launch the current batch through its checked dispatch surface. "
+        "Runtime-owned completion join: " + first +
         "A start receipt proves launch with registered=1, started=1, child_spawned=1. "
         "Yield exactly `runtime_wait: registered-children` as your entire message — no receipt, "
         "summary, or other text before or after it. Never write a completion receipt; the runtime "

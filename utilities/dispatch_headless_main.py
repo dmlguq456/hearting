@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
+from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
 # capacity probe apply it without loading this one; re-exported for the wrappers.
@@ -167,6 +168,12 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
     # 11-20: a unit route has no intensity (one unit does one job, nothing checks it), so its worker is
     # told neither a `qa:` nor an `intensity:` value. The row and the environment keep the recorded `quick`.
     qa, intensity = ("-", "-") if getattr(args, "capability", None) == "unit" else (args.qa, args.intensity)
+    artifact_env = {
+        **os.environ,
+        "AGENT_RUNTIME_DIR": getattr(args, "runtime_dir", ""),
+        "AGENT_RAW_DATA_DIR": getattr(args, "raw_data_dir", ""),
+        "AGENT_RAW_DATA_SOURCE": getattr(args, "raw_data_source", ""),
+    }
     return (
         "Dispatch metadata:\n"
         f"- capability: {args.capability}\n"
@@ -191,7 +198,7 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
         f"- owner_harness: {args.owner_harness or '-'}\n"
         f"- worktree: {args.worktree}\n"
         f"- artifact_root: {args.artifact_root}\n"
-        f"{h.artifact_context_prompt({**os.environ, 'AGENT_RUNTIME_DIR': getattr(args, 'runtime_dir', ''), 'AGENT_RAW_DATA_DIR': getattr(args, 'raw_data_dir', '')})}"
+        f"{h.artifact_context_prompt(artifact_env)}"
     )
 
 
@@ -1027,6 +1034,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="0",
         )
     fence_failure_read_fd, fence_failure_write_fd = os.pipe()
+    if args.launch_lifecycle == h.FOREGROUND_SCOPED:
+        args.foreground_timeout = timeout_by_end(args.foreground_timeout, os.environ)
     args.watchdog_budget = h.begin_finite_watchdog(args.foreground_timeout)
     def spawn_worker(gate_fd: int) -> subprocess.Popen:
         fence_command = [

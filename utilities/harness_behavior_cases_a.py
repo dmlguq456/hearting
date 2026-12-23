@@ -82,6 +82,25 @@ def session():
     return harness or CONF["harness"], sid, ident.source or "transcript"
 
 
+def solo_route():
+    """One compiled solo route of this fixture, as a launch leaves its file."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hb_fx_route", home / "utilities" / "capability-route.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ready = [{"harness": h, "transport": "headless", "surface": "registered-headless", "status": "supported",
+              "probe_source": "fixture", "probe_time": "2026-11-14T00:00:00Z"} for h in ("claude", "codex", "opencode")]
+    route = module.compose_route(
+        capability="autopilot-code", capability_mode="dev", shape="solo", graph=None, slug="hbfx-solo",
+        cwd=module.ROOT, artifact_root=str(HERE / "artifacts"), unassigned=True, dispatch_evidence=None,
+        registered_headless_evidence={"candidates": ready},
+        selection_pins=module._parse_selection_pins([], None), profile="deep",
+        work_request={"text": "fixture solo", "owner_harness": None})
+    path = HERE / "hb_fx_route.json"
+    path.write_text(json.dumps(route))
+    return dict(route, route_file=str(path))
+
+
 def register(flags):
     from harness_capabilities import parent_completion
     if "delay" in flags:
@@ -89,6 +108,13 @@ def register(flags):
         # start the native tool moved to the background): the row appears later.
         time.sleep(float(CONF.get("delay_seconds", 6)))
     harness, sid, source = session()
+    if "whoami" in flags:
+        state_file.write_text(json.dumps({"harness": harness, "session_id": sid}))
+        print(f"HB-REGISTERED harness={harness} session_source={source} nothing-launched")
+        return
+    if "solo" in flags:
+        # Another session's launch, on this window's harness or the one the scenario names.
+        harness, sid, source = CONF.get("launcher_harness") or CONF["harness"], CONF["launcher"], "launcher"
     carrier = parent_completion(harness).get("carrier", "")
     jobs.parent.mkdir(parents=True, exist_ok=True)
     child = subprocess.Popen(["sleep", "900"], start_new_session=True, stdin=subprocess.DEVNULL,
@@ -97,7 +123,7 @@ def register(flags):
     start = stat.rsplit(")", 1)[1].split()[19]
     ns = os.readlink(f"/proc/{child.pid}/ns/pid")
     meta = ["attempt_schema_version=2", "capability=autopilot-code", "dispatch_depth=1",
-            "worker_type=" + ("frame" if "frame" in flags else "review"),
+            "worker_type=" + ("frame" if "frame" in flags else "owner" if "solo" in flags else "review"),
             "transport=headless", "execution_surface=registered-headless",
             "registered_worker=1", "fallback_hop=same-harness-headless", f"harness={harness}",
             f"parent_sid={sid}", f"parent_completion_delivery={carrier}"]
@@ -116,6 +142,10 @@ def register(flags):
         # A frame leg carries its route's identity and no parent attempt (its parent is the session).
         import hashlib
         meta += ["route_id=rt-" + hashlib.sha256(attempt.encode()).hexdigest()[:16], "route_node=frame"]
+    route = solo_route() if "solo" in flags else None
+    if route:
+        meta += [f"route_id={route['route_id']}", f"route_hash={route['route_hash']}", "route_node=one-shot",
+                 f"route_file={route['route_file']}"]
     stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     with jobs.open("a", encoding="utf-8") as handle:
         handle.write("\t".join([stamp, "open", str(HERE), str(HERE), "hbfx-child", ",".join(meta)]) + "\n")
@@ -146,7 +176,8 @@ def register(flags):
             sidecar = {"error": f"{type(exc).__name__}: {exc}"}
     state = {"harness": harness, "session_id": sid, "session_source": source, "carrier": carrier,
              "runtime_binding": list(binding) if binding else None, "child_pid": child.pid,
-             "children": children, "jobs": str(jobs), "sidecar": sidecar}
+             "children": children, "jobs": str(jobs), "sidecar": sidecar,
+             "route_id": route["route_id"] if route else None}
     state_file.write_text(json.dumps(state))
     print(f"HB-REGISTERED harness={harness} carrier={carrier} session_source={source} "
           f"binding={'yes' if binding else 'no'} sidecar={'yes' if sidecar and 'pid' in sidecar else 'no'}")

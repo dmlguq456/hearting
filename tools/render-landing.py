@@ -795,9 +795,9 @@ SHOTS = {
              "global lesson, and a correction; RESOURCES with the two hosts' CPU and memory and the busy GPU of each with the session that holds it; USAGE with Claude, Codex, and OpenCode; and on the window's last line "
              "the working folder and the hearting version."),
     "overview": (1440, 810, "Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, "
-                 "Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] runs the Test run "
-                 "for [4f] with 31 of 40 suites passing, and [9c] waits for an answer; below, the two open routes with "
-                 "their stage lines, staged 2/4 execute and staged 2/4 eval-asr."),
+                 "Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] owes [4f] the "
+                 "rest of a half-answered request, [d1] supervises [e8] right under it, and [9c] waits for an answer; "
+                 "below, the two open routes with their stage lines, staged 2/4 execute and staged 2/4 eval-asr."),
     "peers": (1440, 810, "Fleet's PEERS: one card per session, grouped by project, with each owner's route and stage "
               "marks; below, the five links with their kind and time: a reply from [e8] to [d1], a steer from [4f] to [9c], "
               "a steer from [d1] to [e8], the PEER REQUEST from [4f] to [b2], and a reply from [b2] to [4f]."),
@@ -1693,6 +1693,7 @@ SCREENS = [
      "Each project's line says where it stands, and each session shows what it is doing right now.",
      ["<b>Per project:</b> open requests, questions waiting for you, what is left to decide, and when it last changed.",
       "<b>Per session:</b> runtime, model and effort, a short title, context left, what it is doing now, and for how long.",
+      "<b>Relations:</b> a supervised session stands under its supervisor, and LINK names the most pressing open request.",
       "<b>Marks:</b> working, idle, and waiting-for-you each look different.",
       "<b>Top row:</b> each runtime's usage-window gauges, and how many sessions are working, idle, or waiting."]),
     ("peers", "PEERS", "Who works with whom.",
@@ -1724,7 +1725,7 @@ SCREENS = [
 OTHER_VIEWS = [
     ("HISTORY", "Earlier sessions of each terminal seat, so work that continued in a new session stays traceable."),
     ("MEMORY", "Per project: the newest decisions, open work by stage, and the latest records saved to shared memory."),
-    ("MODELS · SYSTEM", "Which real model each budget maps to, and the installed Hearting release."),
+    ("MODELS · SYSTEM", "On the last row of the left column, with MEMORY: which real model each budget maps to, and the installed Hearting release."),
 ]
 
 

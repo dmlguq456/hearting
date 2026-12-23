@@ -2,14 +2,14 @@
 """Closed apply for the session-tidy worker: ``mem tidy-apply`` and ``mem tidy-undo``.
 
 The tidy worker only proposes ``actions_v1.json``; this module is the one writer.
-It never deletes: the closed set is ``add`` · ``supersede`` · ``reinforce`` and
-anything else is skipped with a reason.  It calls the existing public functions of
+It never deletes: the closed set is ``add`` · ``supersede`` · ``reinforce`` · ``classify``
+and anything else is skipped with a reason.  It calls the existing public functions of
 ``mem`` (``write_record`` / ``supersede`` / ``reinforce`` / ``activate``) one after
 another under one global lock, writing each step into the batch's undo journal
 *before* it acts.
 
     mem tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]
-    mem tidy-undo  <batch-id>
+    mem tidy-undo  <batch-id> [--classification-only]
 
 ``tidy-apply`` prints one last line (summary + how to undo) and writes the machine
 result to ``<state>/session-tidy/runs/<batch>/result.json`` next to ``undo.json``.
@@ -19,9 +19,25 @@ actions_v1.json::
     {"schema_version": 1, "batch_id": "...", "input_digest": "<sha256 of input file>",
      "actions": [
        {"kind": "add", "type": "lesson", "tier": "durable", "body": "...",
-        "source_key": "...", "new_ref": "r1", "duplicate_group": "g1", "evidence": "..."},
-       {"kind": "supersede", "old_id": "<id>", "body": "..." | "new_ref": "r1"},
-       {"kind": "reinforce", "target_id": "<id>"}]}
+        "source_key": "...", "new_ref": "r1", "evidence": "...",
+        "topics": ["memory-structure"], "related": ["<id>"], "candidates": ["<id>"],
+        "artifact_refs": ["plans/x/plan.md"]},
+       {"kind": "supersede", "old_id": "<id>", "body": "..." | "new_ref": "r1", "topics": [...]},
+       {"kind": "reinforce", "target_id": "<id>"},
+       {"kind": "classify", "record_id": "<id>", "topics": ["..."], "candidates": ["<id>"]}],
+     "unclassified": [{"record_id": "<id>", "reason": "..."}],
+     "conflicts": [{"ids": ["<a>", "<b>"], "note": "..."}]}
+
+Structure (memory-system D-89/D-90): ``topics`` and ``candidates`` the worker gives are its
+inferred classification and go to the local ``structure_inferred`` table under this batch, never
+into the record row; ``related`` (records the conversation itself connects) becomes ``related:<id>``
+links.  A supersede carries the old record's authored topics (routing labels first), artifact refs
+and explicit links.  ``classify`` adds inferred rows only (a ``related`` there counts as a
+candidate).  Duplicate signals are never consolidated automatically: a ``duplicate_group`` action
+and a representative whose text equals a member's are ``duplicate-consolidation-retired``; a
+correction superseding several members through one ``new_ref`` needs members of exactly the same
+text and writes one representative per routing-label set.  The input's ``mode`` (``structure``:
+classify only, choices untouched) comes from the runner.
 
 Order of work: the user's own choices (``input.user_choices`` plus the waiting
 folder ``decisions/pending``) first, each as one ``decision`` record unless its
@@ -57,15 +73,21 @@ if str(UTILITIES) not in sys.path:
 import session_tidy as st  # noqa: E402
 import tidy_decisions as td  # noqa: E402
 
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import structure  # noqa: E402
+
 SCHEMA = 1
 ACTOR = td.DECISION_ACTOR
 MAX_NEW = 10
 MAX_GROUPS = 5
 MODEL_BODY_MAX = 1500
 SOURCE_MAX = 200
-ALLOWED_KINDS = ("add", "supersede", "reinforce")
+ALLOWED_KINDS = ("add", "supersede", "reinforce", "classify")
+MAX_CLASSIFY = 40
+CAPSULE_TOPICS_MAX = 24
 FORBIDDEN_KINDS = ("delete", "prune", "merge", "graduate", "reattribute", "restore", "activate", "force")
-FORBIDDEN_TYPES = ("profile", "handoff")
+FORBIDDEN_TYPES = ("profile", "handoff", "herdr-recovery-record")
 TYPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 ROW_RE = re.compile(r"^\[([a-z-]+)\] ", re.M)
 QUOTE_MIN, QUOTE_MAX = 4, 500
@@ -304,7 +326,8 @@ def _choice_payloads(input_doc: Optional[dict], cwd: str) -> list:
     return out
 
 
-def _validate_static(index: int, action, seen_sources: set, groups: list) -> Optional[str]:
+def _validate_static(index: int, action, seen_sources: set, groups: list,
+                     mode: str = "conversation") -> Optional[str]:
     """Reason to reject an action before touching the store, else None."""
     if not isinstance(action, dict):
         return "not-an-object"
@@ -313,6 +336,15 @@ def _validate_static(index: int, action, seen_sources: set, groups: list) -> Opt
         return f"forbidden-kind:{kind}"
     if kind not in ALLOWED_KINDS:
         return f"unknown-kind:{kind}"
+    if mode == "structure" and kind != "classify":
+        return "structure-mode-classify-only"
+    if kind == "classify":
+        if not isinstance(action.get("record_id"), str) or not action["record_id"]:
+            return "record-id-missing"
+        return None
+    if kind in ("add", "supersede") and action.get("duplicate_group") not in (None, ""):
+        # Duplicate signals are candidates, not a merge order (memory-system D-90).
+        return "duplicate-consolidation-retired"
     group = action.get("duplicate_group")
     if group not in (None, ""):
         group = str(group)[:64]
@@ -412,7 +444,142 @@ class Batch:
             "added": [], "superseded": [], "reinforced": [], "choice_added": [], "preference_updated": [],
             "skipped": [], "rejected": [], "discarded_over_budget": 0,
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
+            "classified": [], "candidate_links": 0, "unclassified": [], "conflict_suspected": [],
+            "dropped": [], "split_groups": 0,
         }
+        self.mode = "conversation"
+        self.reapply = False
+        self.old_used: set = set()
+        self.inherited: set = set()
+        self.review: dict = {}
+        self.over_cap: set = set()
+        self.classify_ok: set = set()
+        self.related_ok: set = set()
+        self.bases: dict = {}
+        self.review_targets_set: set = set()
+
+    def load_structure_input(self) -> None:
+        """Which ids this batch's input offered (classify targets; related/candidate targets) and their
+        fingerprints; the mode is the runner's (memory-system D-89)."""
+        doc = self.input_doc
+
+        def ids(key):
+            return {row.get("id") for row in doc.get(key) or [] if isinstance(row, dict)
+                    and isinstance(row.get("id"), str)}
+
+        self.mode = "structure" if doc.get("mode") == "structure" else "conversation"
+        self.classify_ok = ids("existing_records") | ids("recent_unclassified") | ids("records")
+        groups = {rid for group in doc.get("mechanical_groups") or [] if isinstance(group, dict)
+                  for rid in group.get("ids") or [] if isinstance(rid, str)}
+        self.related_ok = self.classify_ok | groups | ids("linked_context")
+        bases = doc.get("bases")
+        self.bases = {k: v for k, v in bases.items() if isinstance(k, str) and isinstance(v, str)} \
+            if isinstance(bases, dict) else {}
+
+    def review_targets(self) -> list:
+        key = "records" if self.mode == "structure" else "recent_unclassified"
+        return [row.get("id") for row in self.input_doc.get(key) or []
+                if isinstance(row, dict) and isinstance(row.get("id"), str)]
+
+    def _drop(self, index, field: str, value_kind: str, reason: str) -> None:
+        self.result["dropped"].append({"index": index, "field": field, "value_kind": value_kind, "reason": reason})
+
+    def _link_problem(self, con, target, own: set) -> str:
+        if not isinstance(target, str) or not target:
+            return "not-text"
+        if target in own:
+            return "self"
+        if target not in self.related_ok:
+            return "not-in-input"
+        if target not in self.bases:
+            return "no-basis"
+        return (_target_problem(self.mem, con, target, self.pkey)
+                or structure.exclusion_reason(self.mem, con, target, self.pkey))
+
+    def _structure_fields(self, index, action: dict, rtype: str, own=()) -> dict:
+        """The worker's structure fields after the mechanical shape and fence checks; a bad item is
+        dropped alone and noted without its value."""
+        out = {"topics": [], "related": [], "candidates": [], "artifact_refs": []}
+        own = set(own)
+        raw = action.get("topics")
+        if raw is not None and not isinstance(raw, list):
+            self._drop(index, "topics", "list", "not-a-list")
+            raw = []
+        keys = set()
+        for topic in raw or []:
+            why = structure.topic_problem(topic, rtype=rtype, project_key=self.pkey)
+            if not why and len(out["topics"]) >= structure.MAX_TOPICS_PER_ACTION:
+                why = "per-action-cap"
+            if why:
+                self._drop(index, "topics", "topic", why)
+                continue
+            clean = " ".join(topic.split())
+            if clean.casefold() not in keys:
+                keys.add(clean.casefold())
+                out["topics"].append(clean)
+        wanted = [(field, action.get(field), cap) for field, cap in
+                  (("related", structure.MAX_RELATED), ("candidates", structure.MAX_CANDIDATES))]
+        if any(value is not None for _f, value, _c in wanted):
+            con = self.mem.get_con()
+            try:
+                for field, value, cap in wanted:
+                    if value is not None and not isinstance(value, list):
+                        self._drop(index, field, "list", "not-a-list")
+                        continue
+                    for target in value or []:
+                        why = self._link_problem(con, target, own)
+                        if not why and target in out[field]:
+                            continue
+                        if not why and len(out[field]) >= cap:
+                            why = "per-action-cap"
+                        if why:
+                            self._drop(index, field, "id", why)
+                            continue
+                        out[field].append(target)
+            finally:
+                con.close()
+        refs = action.get("artifact_refs")
+        if refs is not None and not isinstance(refs, list):
+            self._drop(index, "artifact_refs", "list", "not-a-list")
+            refs = []
+        for ref in refs or []:
+            if not isinstance(ref, str) or not ref.strip() or len(ref) > 200:
+                self._drop(index, "artifact_refs", "ref", "invalid")
+            elif len(out["artifact_refs"]) >= structure.MAX_ARTIFACT_REFS:
+                self._drop(index, "artifact_refs", "ref", "per-action-cap")
+            elif ref not in out["artifact_refs"]:
+                out["artifact_refs"].append(ref)
+        return out
+
+    def _inherit(self, old_ids, routing=None):
+        """What a replacement carries from the records it replaces (memory-system D-90): routing labels
+        first (the one record's own, or the label set ``routing`` of a split group), then their authored
+        subject topics, artifact refs and explicit links.  Only records that pass the target check and
+        the current-read fence are read.  ``None`` when the routing labels alone overflow the capsule."""
+        mem = self.mem
+        labels, subjects, refs, links = list(routing or []), [], [], []
+        con = mem.get_con()
+        try:
+            for old in old_ids:
+                if _target_problem(mem, con, old, self.pkey) or structure.exclusion_reason(mem, con, old, self.pkey):
+                    continue
+                row = con.execute("SELECT topics, artifact_refs, links FROM records WHERE id=?", (old,)).fetchone()
+                if row is None:
+                    continue
+                if routing is None:
+                    labels += [x for x in structure.routing_labels(row[0]) if x not in labels]
+                subjects += [x for x in structure.subject_topics(row[0])
+                             if x.casefold() not in {s.casefold() for s in subjects}]
+                refs += [x for x in mem._normalize_capsule_list(row[1]) if x not in refs]
+                parts = structure.split_links(row[2])
+                links += [structure.RELATED + x for x in parts["related"] if structure.RELATED + x not in links]
+                links += [x for x in parts["bare"] if x not in links]
+        finally:
+            con.close()
+        if len(labels) > CAPSULE_TOPICS_MAX:
+            return None
+        topics = labels + subjects[:CAPSULE_TOPICS_MAX - len(labels)]
+        return {"topics": topics, "refs": refs, "links": links}
 
     # -- choice records --------------------------------------------------
 
@@ -560,22 +727,65 @@ class Batch:
         self.journal.done(op, written=op["planned"])
         return (rid, op, "updated" if found else "added"), ""
 
-    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str):
+    def _same_body_others(self, con, tier: str, body: str, allowed: set, labels=None) -> bool:
+        """Another active record of this project and tier holds the same text (siblings ``allowed``).
+        For one representative of a split correction (``labels`` given) only a record of the same
+        routing-label set counts: the same text in another scope is that scope's own record."""
+        words = body.split()
+        wanted = None if labels is None else {x.casefold() for x in labels}
+        for meta, held in self.mem.db_iter_records(con, "tier=? AND scope='project' AND status='active' AND cwd_origin=?",
+                                                   [tier, self.pkey]):
+            if held.split() == words and meta["id"] not in allowed:
+                if wanted is None or {x.casefold() for x in structure.routing_labels(meta.get("topics"))} == wanted:
+                    return True
+        return False
+
+    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, inherit=(),
+                    fields: Optional[dict] = None, routing=None, record_id: Optional[str] = None,
+                    siblings: Optional[set] = None, index=None, split_scope: bool = False):
         mem = self.mem
         body = action["body"]
+        fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": []}
         op = None
         reason = "quality"
+        carried = {"topics": list(routing or []), "refs": [], "links": []}
+        if inherit:
+            carried = self._inherit(inherit, routing)
+            if carried is None:
+                return None, "routing-labels-overflow"
+        elif routing and len(routing) > CAPSULE_TOPICS_MAX:
+            return None, "routing-labels-overflow"
+        links = [structure.RELATED + rid for rid in fields["related"]]
+        links += [x for x in carried["links"] if x not in links]
+        refs = list(fields["artifact_refs"]) + [x for x in carried["refs"] if x not in fields["artifact_refs"]]
+        topics = carried["topics"]
+        stale: list = []
+        inferred: dict = {}
+        sources = [old for old in inherit]
 
         def guard(con):
             nonlocal reason
+            # The records it replaces are checked again under the writer lock (D-90).
+            for old in sources:
+                if _target_problem(mem, con, old, self.pkey) or structure.exclusion_reason(mem, con, old, self.pkey):
+                    reason = "inherit-source-changed"
+                    return True
             # A competing write may already own this source or body. Decide
             # under the writer lock before an upsert or reinforcement can run.
             if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
                 reason = "source-exists"
                 return True
-            if mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
+            if self._same_body_others(con, tier, mem.sanitize(body)[0], siblings or set(),
+                                      labels=routing if siblings is not None and split_scope else None):
                 reason = "duplicate"
                 return True
+            # An explicit link whose target changed after the worker read it is dropped alone.
+            for item in list(links):
+                if item.startswith(structure.RELATED) and item not in carried["links"]:
+                    target = item[len(structure.RELATED):]
+                    if structure.record_basis(con, target) != self.bases.get(target):
+                        links.remove(item)
+                        stale.append(target)
             return False
 
         def journal_write(con, operation_id):
@@ -587,16 +797,188 @@ class Batch:
             op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
                                      id=rid, after=_digest(con, rid), write_op=operation_id,
                                      applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
+            if fields["topics"] or fields["candidates"]:
+                # The worker's inferred classification: the local table, same transaction (D-89).
+                structure.ensure_tables(con)
+                inferred.update(structure.add_inferred(
+                    con, rid, self.batch_id, project_key=self.pkey, mode=self.mode,
+                    basis=structure.record_basis(con, rid), topics=fields["topics"],
+                    candidates=fields["candidates"], target_bases=self.bases,
+                    authored=structure.subject_topics(topics)))
 
+        report: dict = {}
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
-                               dedup_body=False,
+                               dedup_body=False, topics=topics or None, links=links or None,
+                               artifact_refs=refs or None, record_id=record_id,
+                               retry_guard=not self.reapply, report=report,
                                headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
-        if not rid:
+        if report.get("status") in ("historical-retry", "stale-retry"):
+            return None, "historical-retry"
+        if not rid or op is None:
             return None, reason
         self.journal.done(op)
+        for target in stale:
+            self._drop(index, "related", "id", "stale-target")
+        for _field, why in inferred.get("dropped") or ():
+            if why != "already-present":
+                self._drop(index, _field, "id" if _field == "candidates" else "topic", why)
+        self.result["candidate_links"] += len(inferred.get("candidates") or ())
+        if sources:
+            self.inherited.update(sources)
         return (rid, op), ""
+
+    def _classify(self, index: int, action: dict) -> None:
+        """Inferred topics and candidates for one offered record: the local table only (D-89, D-91)."""
+        mem = self.mem
+        rid = action["record_id"]
+
+        def reject(reason, outcome="rejected"):
+            self.result["rejected"].append({"index": index, "kind": "classify", "reason": reason})
+            if outcome and rid in self.review_targets_set:
+                self.review.setdefault(rid, outcome)
+
+        if not self.input_doc:
+            return reject("input-missing", None)
+        if rid not in self.classify_ok:
+            return reject("not-in-input", None)
+        if rid in self.old_used or rid in self.inherited:
+            return reject("target-used-in-batch", None)
+        basis = self.bases.get(rid)
+        if not basis:
+            return reject("no-basis")
+        con = mem.get_con()
+        try:
+            problem = _target_problem(mem, con, rid, self.pkey) or structure.classify_problem(mem, con, rid, self.pkey)
+            row = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()
+        finally:
+            con.close()
+        if problem:
+            return reject(problem)
+        self.old_used.add(rid)
+        candidates = []
+        for name in ("candidates", "related"):  # classify makes no explicit link: related counts as a candidate
+            value = action.get(name)
+            if isinstance(value, list):
+                candidates += [x for x in value if x not in candidates]
+        fields = self._structure_fields(index, {"topics": action.get("topics"), "candidates": candidates},
+                                        row[0] if row else "", own={rid})
+        if not fields["topics"] and not fields["candidates"]:
+            return reject("nothing-valid")
+
+        def guard(con):
+            return _target_problem(mem, con, rid, self.pkey) or structure.classify_problem(mem, con, rid, self.pkey)
+
+        res = mem.structure_write(self.batch_id, rid, project_key=self.pkey, mode=self.mode, basis=basis,
+                                  topics=fields["topics"], candidates=fields["candidates"],
+                                  target_bases=self.bases, guard=guard)
+        if res.get("error"):
+            return reject(res["error"])
+        for field, why in res.get("dropped") or ():
+            if why != "already-present":
+                self._drop(index, field, "id" if field == "candidates" else "topic", why)
+        if rid in self.review_targets_set:
+            self.review[rid] = "classified"
+        if not res["topics"] and not res["candidates"]:
+            self.result["skipped"].append({"kind": "classify", "reason": "unchanged", "index": index})
+            return None
+        self.result["classified"].append(rid)
+        self.result["candidate_links"] += len(res["candidates"])
+        return None
+
+    def _duplicate_plans(self, actions: list) -> dict:
+        """``new_ref`` → how an ``add`` that several supersedes point at is handled (D-90): a pure
+        consolidation (text equal to a member's) or members of different text are refused; otherwise
+        the members passing the fence are split by routing-label set."""
+        mem = self.mem
+        members: dict = {}
+        for action in actions:
+            if (isinstance(action, dict) and action.get("kind") == "supersede" and isinstance(action.get("new_ref"), str)
+                    and action["new_ref"] and isinstance(action.get("old_id"), str)):
+                members.setdefault(action["new_ref"], []).append(action["old_id"])
+        plans: dict = {}
+        con = mem.get_con()
+        try:
+            for action in actions:
+                if not (isinstance(action, dict) and action.get("kind") == "add" and action.get("new_ref")
+                        and action.get("duplicate_group") in (None, "") and isinstance(action.get("body"), str)):
+                    continue
+                ref = str(action["new_ref"])
+                if ref not in members or (action.get("tier"), action.get("type")) == ("durable", "preference"):
+                    continue
+                ok, bodies, labels = [], {}, {}
+                for old in dict.fromkeys(members[ref]):
+                    if _target_problem(mem, con, old, self.pkey) or structure.exclusion_reason(mem, con, old, self.pkey):
+                        continue
+                    row = con.execute("SELECT body, topics, type FROM records WHERE id=?", (old,)).fetchone()
+                    if row is None or row[2] == "preference":
+                        continue
+                    ok.append(old)
+                    bodies[old] = mem._retry_text(row[0])
+                    labels[old] = tuple(structure.routing_labels(row[1]))
+                if not ok:
+                    continue  # no member can be replaced: the add stands alone, the supersedes are refused
+                text = mem._retry_text(mem.sanitize(action["body"])[0])
+                if any(value == text for value in bodies.values()):
+                    plans[ref] = {"refuse": "duplicate-consolidation-retired"}
+                elif len(set(bodies.values())) > 1:
+                    plans[ref] = {"refuse": "duplicate-bodies-differ"}
+                else:
+                    sets: dict = {}
+                    for old in ok:
+                        key = tuple(sorted({x.casefold(): x for x in labels[old]}.values(), key=str.casefold))
+                        sets.setdefault(key, []).append(old)
+                    plans[ref] = {"sets": sorted(sets.items(), key=lambda kv: [x.casefold() for x in kv[0]]),
+                                  "body_sha": {old: _sha(bodies[old]) for old in ok}, "members": set(ok),
+                                  "rep": {}}
+        finally:
+            con.close()
+        return plans
+
+    def _write_representatives(self, index: int, action: dict, plan: dict, tier: str, rtype: str, source: str,
+                               fields: dict, remaining: int) -> int:
+        """One representative per routing-label set of a correction (D-90); returns how many were written."""
+        mem = self.mem
+        sets = plan["sets"]
+        if remaining < len(sets):
+            self.result["discarded_over_budget"] += len(sets)
+            plan["refuse"] = "deferred-over-budget"
+            return 0
+        split = len(sets) > 1
+        written, siblings, first_id = 0, set(), None
+        body = mem.sanitize(action["body"])[0]
+        for k, (labels, olds) in enumerate(sets, start=1):
+            part_source = f"{source}:part-{k}" if split else source
+            record_id = None
+            if split:
+                con = mem.get_con()
+                try:
+                    held = con.execute("SELECT id FROM records WHERE source=? AND tier=? AND scope='project' AND type=? "
+                                       "AND cwd_origin=? ORDER BY rowid DESC LIMIT 1",
+                                       (part_source, tier, rtype, self.pkey)).fetchone()
+                finally:
+                    con.close()
+                if first_id is None:
+                    first_id = mem.default_record_id(tier, "project", rtype, body, self.pkey)
+                record_id = held[0] if held else first_id
+            made, why = self._new_record(action, tier, rtype, part_source, "add", inherit=olds, fields=fields,
+                                         routing=list(labels), record_id=record_id, siblings=siblings, index=index,
+                                         split_scope=split)
+            if made is None:
+                self.result["skipped"].append({"kind": "add", "reason": why, "index": index, "set": k})
+                for old in olds:
+                    plan["rep"][old] = (None, why)
+                continue
+            rid = made[0]
+            siblings.add(rid)
+            written += 1
+            self.result["added"].append(rid)
+            for old in olds:
+                plan["rep"][old] = (rid, "")
+        if split and written:
+            self.result["split_groups"] += 1
+        return written
 
     def apply_actions(self, actions: list, budget: int, block_reason: Optional[str]) -> None:
         mem = self.mem
@@ -604,12 +986,31 @@ class Batch:
         groups: list = []
         refs: dict = {}
         remaining = budget
-        old_used: set = set()
+        old_used = self.old_used
+        self.review_targets_set = set(self.review_targets())
+        retired = {str(a["new_ref"]) for a in actions if isinstance(a, dict) and a.get("kind") == "add"
+                   and a.get("duplicate_group") not in (None, "") and a.get("new_ref")}
+        plans = self._duplicate_plans(actions)
+        classify_seen = 0
         for index, action in enumerate(actions):
             kind = action.get("kind") if isinstance(action, dict) else None
-            reason = block_reason or _validate_static(index, action, seen_sources, groups)
+            reason = block_reason or _validate_static(index, action, seen_sources, groups, self.mode)
+            if not reason and kind == "supersede" and action.get("new_ref") in retired:
+                reason = "duplicate-consolidation-retired"
+            if not reason and kind == "classify":
+                classify_seen += 1
+                if classify_seen > MAX_CLASSIFY:
+                    reason = "classify-limit"
+                    self.over_cap.add(action["record_id"])
             if reason:
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": reason})
+                continue
+            if kind == "classify":
+                self._classify(index, action)
+                continue
+            plan = plans.get(str(action.get("new_ref"))) if action.get("new_ref") else None
+            if plan and plan.get("refuse") and kind in ("add", "supersede"):
+                self.result["rejected"].append({"index": index, "kind": kind, "reason": plan["refuse"]})
                 continue
             con = mem.get_con()
             try:
@@ -623,8 +1024,11 @@ class Batch:
                 if kind == "supersede":
                     problem = ("old-used-in-batch" if action["old_id"] in old_used and not (
                         keyed and not action.get("new_ref")) else _target_problem(mem, con, action["old_id"], self.pkey))
+                    if not problem and not keyed:
+                        # A record a replacement reads from must pass the current-read fence (D-90).
+                        problem = structure.exclusion_reason(mem, con, action["old_id"], self.pkey)
                 elif kind == "reinforce":
-                    problem = ("target-used-in-batch" if action["target_id"] in old_used
+                    problem = ("target-used-in-batch" if action["target_id"] in old_used | self.inherited
                                else _target_problem(mem, con, action["target_id"], self.pkey))
                 if problem:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": problem})
@@ -640,6 +1044,17 @@ class Batch:
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": "preference-keyed"})
                 continue
             if kind == "supersede" and action.get("new_ref"):
+                if plan:
+                    rep, why = plan["rep"].get(action["old_id"], (None, "inherit-source-excluded"))
+                    if action["old_id"] not in plan["members"]:
+                        why = "inherit-source-excluded"
+                    if not rep:
+                        self.result["rejected"].append({"index": index, "kind": kind,
+                                                        "reason": why or "new-ref-not-created"})
+                        continue
+                    self._supersede(index, action["old_id"], rep, expect_sha=plan["body_sha"].get(action["old_id"]))
+                    old_used.add(action["old_id"])
+                    continue
                 new_id = refs.get(action["new_ref"])
                 if not new_id:
                     self.result["rejected"].append({"index": index, "kind": kind,
@@ -667,14 +1082,29 @@ class Batch:
                     if why:
                         self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                         continue
+                for name in ("related", "candidates"):
+                    if action.get(name):
+                        self._drop(index, name, "list", "preference")
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
             # Old keys folded case. Reusing their prefix would still collide
             # when a lowercase variant follows an older mixed-case record.
             source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
-            made, why = (self._write_preference(action, pref, kind, target, remaining) if pref
-                         else self._new_record(action, tier, rtype, source, kind))
+            fields = None
+            if pref is None:
+                own = {action["old_id"]} if kind == "supersede" else set()
+                fields = self._structure_fields(index, action, rtype, own=own)
+            if pref is None and kind == "add" and plan:
+                written = self._write_representatives(index, action, plan, tier, rtype, source, fields, remaining)
+                remaining -= written
+                continue
+            if pref:
+                made, why = self._write_preference(action, pref, kind, target, remaining)
+            else:
+                inherit = [action["old_id"]] if kind == "supersede" else []
+                made, why = self._new_record(action, tier, rtype, source, kind, inherit=inherit, fields=fields,
+                                             index=index)
             if made is None and why == "over-budget":
                 self.result["discarded_over_budget"] += 1  # a kept rule's change needs no new record
                 continue
@@ -694,18 +1124,54 @@ class Batch:
                 self._supersede(index, action["old_id"], rid, created=True)
                 old_used.add(action["old_id"])
 
-    def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False) -> None:
+    def finish_structure(self, doc: dict) -> None:
+        """Results that change nothing (unclassified, suspected conflicts) and the local review rows (D-91)."""
+        mem = self.mem
+        if not self.input_doc:
+            return
+        targets = self.review_targets()
+        offered = set(targets)
+        for entry in doc.get("unclassified") or []:
+            rid = entry.get("record_id") if isinstance(entry, dict) else entry
+            if isinstance(rid, str) and rid in offered and rid not in self.result["unclassified"]:
+                self.result["unclassified"].append(rid)
+                self.review.setdefault(rid, "unclassified")
+        if self.mode == "structure":
+            con = mem.get_con()
+            try:
+                for entry in doc.get("conflicts") or []:
+                    ids = entry.get("ids") if isinstance(entry, dict) else None
+                    if (isinstance(ids, list) and len(ids) == 2 and all(isinstance(x, str) for x in ids)
+                            and not any(_target_problem(mem, con, x, self.pkey) for x in ids)):
+                        self.result["conflict_suspected"].append({"ids": ids})
+            finally:
+                con.close()
+        rows = []
+        for rid in targets:
+            if rid in self.over_cap or not self.bases.get(rid):
+                continue
+            rows.append((rid, self.batch_id, self.pkey, self.mode, self.bases[rid], self.review.get(rid, "skipped")))
+        mem.structure_review_write(rows)
+
+    def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False,
+                   expect_sha: Optional[str] = None) -> None:
         mem = self.mem
         chain = self.journal.doc["ops"]
         target_write = next((step for step in reversed(chain)
                              if step.get("id") == new_id and step["state"] == "done"), None)
         op = None
         changed = False
+        member_changed = False
 
         def guard(con):
             # Linking advances the target's head. Check the original write
             # before the link can obscure another writer's intervening update.
-            nonlocal changed
+            nonlocal changed, member_changed
+            if expect_sha is not None:
+                row = con.execute("SELECT body FROM records WHERE id=?", (old_id,)).fetchone()
+                if row is None or _sha(mem._retry_text(row[0])) != expect_sha:
+                    member_changed = True
+                    return True
             changed = target_write is None or not _matches_journal_write(mem, con, target_write, chain)
             return changed
 
@@ -721,6 +1187,9 @@ class Batch:
                 restored_sha=_undo_state_sha({**retired, "status": "active", "superseded_by": None, "canonical_id": old_id}))
 
         ok, text = _quiet(mem.supersede, old_id, new_id, guard=guard, before_commit=journal_write)
+        if not ok and member_changed:
+            self.result["rejected"].append({"index": index, "kind": "supersede", "reason": "duplicate-member-changed"})
+            return
         if not ok:
             self.result["skipped"].append({"kind": "supersede", "reason": "supersede-refused: " + text[:120],
                                            "index": index})
@@ -781,6 +1250,13 @@ def summary_line(result: dict) -> str:
         parts.append(t("tidy.apply.over_budget", count=result["discarded_over_budget"]))
     if result["choice_over_cap"]:
         parts.append(t("tidy.apply.choice_over_cap", limit=MAX_NEW, count=result["choice_over_cap"]))
+    for key, value in (("classified", len(result.get("classified") or ())),
+                       ("candidates", result.get("candidate_links") or 0),
+                       ("unclassified", len(result.get("unclassified") or ())),
+                       ("conflicts", len(result.get("conflict_suspected") or ())),
+                       ("dropped", len(result.get("dropped") or ()))):
+        if value:
+            parts.append(t("tidy.apply." + key, count=value))
     return _tidy_line(t, batch, " · ".join(parts) + f" — {undo}")
 
 
@@ -825,6 +1301,8 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     pkey = td.project_origin(mem, cwd)
     batch = Batch(mem, batch_id, cwd, pkey, directory)
     batch.input_doc = input_doc if isinstance(input_doc, dict) else {}
+    batch.reapply = reapply
+    batch.load_structure_input()
     batch.result["before"] = _counts(mem)
     block_reason = None
     declared = doc.get("input_digest")
@@ -840,10 +1318,13 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         # Until the first intent, the old undone journal still permits a clean retry.
         st.atomic_write_json(directory / "result.json", {**batch.result, "status": "applying"})
     try:
-        # 1. the user's own choices first: from the input, then the waiting folder.
-        pending = [(path, payload) for path, payload in td.list_pending()
-                   if td.project_origin(mem, payload.get("cwd") or cwd) == pkey]
-        queue = [(None, payload) for payload in _choice_payloads(input_doc, cwd)] + pending
+        # 1. the user's own choices first: from the input, then the waiting folder. A structure
+        # batch classifies only and leaves the waiting answers to the conversation tidy (D-91).
+        pending = [] if batch.mode == "structure" else [
+            (path, payload) for path, payload in td.list_pending()
+            if td.project_origin(mem, payload.get("cwd") or cwd) == pkey]
+        queue = ([] if batch.mode == "structure" else
+                 [(None, payload) for payload in _choice_payloads(input_doc, cwd)]) + pending
         seen = set()
         for path, payload in queue:
             if payload["source"] in seen:
@@ -856,6 +1337,9 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         batch.result["choice_over_cap"] = max(0, written - MAX_NEW)
         # 2. the model's actions, with what is left of the ten new records.
         batch.apply_actions(actions, max(0, MAX_NEW - written), block_reason)
+        # 3. what changes nothing: unclassified, suspected conflicts, and the local review rows.
+        if not block_reason:
+            batch.finish_structure(doc)
     except ApplyError:
         raise
     except BaseException as exc:  # noqa: BLE001 - stop and report a partial batch
@@ -1444,16 +1928,50 @@ def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
     return _quiet(mem.supersede, rid, marker, guard=guard, allow_origin_downgrade=True)
 
 
-def undo_batch(mem, batch_id: str) -> tuple:
+def _classification_rows(mem, batch_id: str, pkey: str) -> tuple:
+    """``(projects holding the batch's rows, modes of this project's rows)``, read only (no store: none)."""
+    if not mem.DB.exists():
+        return set(), set()
+    return mem._one_committed_state(lambda con: (structure.batch_projects(con, batch_id),
+                                                 structure.batch_modes(con, batch_id, pkey)))
+
+
+def undo_classification(mem, batch_id: str, pkey: str) -> tuple:
+    """Remove one batch's inferred classification and review rows of this project (records unchanged)."""
+    t = st._ui_translator()
+    projects, _modes = _classification_rows(mem, batch_id, pkey)
+    if pkey not in projects:
+        if projects:
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.classification_other_project"))
+        return 0, _tidy_line(t, batch_id, t("tidy.undo.classification_none"))
+    topics, candidates, reviews = mem.structure_delete_batch(batch_id, pkey)
+    return 0, _tidy_line(t, batch_id, t("tidy.undo.classification_done", topics=topics, candidates=candidates,
+                                        reviews=reviews))
+
+
+def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
     """Undo one batch under the caller's apply lock → (exit code, one line)."""
     if not BATCH_RE.match(batch_id or ""):
         raise ApplyError(f"invalid batch id: {batch_id!r}")
+    t = st._ui_translator()
+    if classification_only:
+        return undo_classification(mem, batch_id, td.project_origin(mem, os.getcwd()))
     directory = run_dir(batch_id)
     journal = Journal.load(directory)
     if journal is None:
+        # A structure batch holds classification only: its rows are the whole batch (D-91).
+        pkey = td.project_origin(mem, os.getcwd())
+        projects, modes = _classification_rows(mem, batch_id, pkey)
+        if pkey in projects and modes and modes <= {"structure"}:
+            return undo_classification(mem, batch_id, pkey)
+        if pkey in projects:
+            raise ApplyError(f"no undo record for batch {batch_id}; "
+                             + t("tidy.undo.classification_hint", batch=batch_id))
         raise ApplyError(f"no undo record for batch {batch_id}")
-    t = st._ui_translator()
     if journal.doc.get("undone"):
+        pkey = journal.doc.get("project_key") or td.project_origin(mem, os.getcwd())
+        if pkey in _classification_rows(mem, batch_id, pkey)[0]:
+            mem.structure_delete_batch(batch_id, pkey)
         return 0, _tidy_line(t, batch_id, t("tidy.undo.already"))
     cwd = journal.doc.get("cwd") or os.getcwd()
     if not Path(cwd).is_dir():
@@ -1543,7 +2061,11 @@ def undo_batch(mem, batch_id: str) -> tuple:
         journal.flush()
     journal.doc["undone"] = _now_iso()
     journal.flush()
+    # The batch's classification goes with it (the local rows; the records are already back).
+    topics, candidates, _reviews = mem.structure_delete_batch(batch_id, pkey)
     note = (" · " + t("tidy.undo.already_back", records=", ".join(dict.fromkeys(found_back)))) if found_back else ""
+    if topics or candidates:
+        note += " · " + t("tidy.apply.classified", count=topics + candidates)
     return 0, _tidy_line(t, batch_id, t("tidy.undo.done", count=restored) + note)
 
 
@@ -1553,7 +2075,8 @@ def undo_command(mem, args) -> int:
         os.environ["MEM_ACTOR"] = ACTOR
         try:
             with td.apply_lock(timeout=APPLY_LOCK_WAIT_SEC):
-                code, line = undo_batch(mem, args.batch)
+                code, line = undo_batch(mem, args.batch,
+                                        classification_only=bool(getattr(args, "classification_only", False)))
         except td.LockBusy:
             raise ApplyError("another tidy is applying; try again shortly") from None
         except st.StateError as exc:

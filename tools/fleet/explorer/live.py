@@ -1201,6 +1201,26 @@ def _doer_activity(job, tool, live, now=None):
     return out
 
 
+_NOW_ROLE = {"owner": "owner", "review": "reviewer", "frame": "frame", "support": "unit"}
+
+
+def _now_target(rid, title, job, node=None, step=None, unit_route=False):
+    """The attempt a route row names, as ``지금 보기`` opens it, or None when the row names none."""
+    from .now_view import Target
+    node = node or {}
+    attempt = _text(_get(job, "attempt_id")) or _text(node.get("attempt_id"))
+    harness = _text(_get(job, "harness")) or _text(node.get("harness"))
+    if attempt is None or harness not in ("claude", "codex", "opencode"):
+        return None
+    role = _NOW_ROLE.get(_text(_get(job, "worker_type")), "worker")
+    model = _model_pair(_get(job, "resolved_model", "model") or node.get("model"), harness)
+    elapsed = _get(job, "elapsed_min")
+    return Target(rid, attempt, "unit" if unit_route and role == "worker" else role, harness,
+                  model[0] if model else "", _effort(_get(job, "effort") or node.get("effort")) or "",
+                  _text(_get(job, "route_node")) or _text(node.get("id")) or "", step or "", title or "",
+                  _dur(elapsed if elapsed is not None else node.get("elapsed_min")) or "")
+
+
 def _route_records(snapshot, session_rows, session_index, resolver, now):
     collected = _collect_routes(snapshot)
     resources = _records(_get(snapshot, "resources", default=()))
@@ -1465,6 +1485,16 @@ def _route_records(snapshot, session_rows, session_index, resolver, now):
                 route["owner_note_target"] = target
         if worker_context_index is not None:
             route["worker_context_index"] = worker_context_index
+        # Each attempt a row of this route names, once: the running owner, the shown worker, the others.
+        place = {node.get("id"): f"{index}/{total}" for index, node in enumerate(view_nodes, 1)} if total > 1 else {}
+        shown_job = selected_worker if selected_worker is not None else (worker_node or {}).get("job")
+        shown_target = (_now_target(rid, title, shown_job, worker_node, place.get(worker_stage), short == "unit")
+                        if worker and worker[0] != "resource" else None)
+        found = [_now_target(rid, title, runner) if owner_open else None, shown_target,
+                 *(_now_target(rid, title, job, None, place.get(_text(_get(job, "route_node")))) for job in context_jobs)]
+        route["now_views"] = tuple({item.attempt: item for item in reversed(found) if item is not None}.values())[::-1]
+        if shown_target is not None:
+            route["worker_attempt"] = shown_target.attempt
         doer_job = (selected_worker if worker_context_index is not None
                     else context_jobs[0] if len(context_jobs) == 1 else None)
         doer = _route_doer(doer_job, owner, dead, now)
@@ -2326,6 +2356,7 @@ def _peer_session_views(session_rows, session_index, now, snapshot):
             other = record.get("recipient" if request.get("side") == "out" else "requester") or {}
             request["harness"] = other.get("harness") if other.get("harness") in HARNESSES else ""
             request["opened"] = when_text(_num(record.get("created")), now)
+            request["since"] = _num(record.get("updated")) or 0       # what ``age`` counts from
             request["state_text"] = request_state_text(record, now)
         if messages or requests:
             views[row["tag"]] = {"messages": messages, "requests": requests}
@@ -3335,6 +3366,60 @@ def _current_task_summary(accepted_detail, session_rows, session_index, routes):
             "todo": todo[:8], "doing": doing[:8], "done": done[:8]}
 
 
+def _sync_record(snapshot, now=None):
+    """``(system["sync"], system["sync_alert"])`` from the optional sync-status observation.
+
+    Neither exists when no sync setting is declared. A failed read keeps the last good rows
+    for the SYSTEM counts but pins only "status unread", never a calm or a fresh claim.
+    """
+    observations = _get(snapshot, "observations", default={}) or {}
+    seen = observations.get("optional:sync") if isinstance(observations, Mapping) else None
+    state = _text(_get(seen, "state"))
+    if state is None or state == "unconfigured":
+        return None, None
+    from ..collectors import sync_status
+    stamp = lambda epoch: _clock_or_date(epoch, now)  # noqa: E731
+    if state == "invalid":
+        return {"state": state}, {"kind": "config", "level": "unreadable", "reason": "config_invalid"}
+    rows = [row for row in (_get(seen, "jobs", default=()) or ()) if isinstance(row, Mapping)]
+    counts = sync_status.summarize(rows)
+    paused_at = max((_num(row.get("last_observed_at")) or 0 for row in rows if row.get("level") == "paused"),
+                    default=0) or None
+    truncated = _get(seen, "truncated")
+    sync = {"state": state, "counts": counts, "last_good": bool(_get(seen, "last_good", default=False)),
+            "paused_observed": stamp(paused_at),
+            "mismatch": sum(1 for row in rows if row.get("scheduled_mismatch")),
+            "truncated": truncated if isinstance(truncated, int) and not isinstance(truncated, bool) else 0,
+            "jobs": [{"job": _text(row.get("job")) or "?", "level": _text(row.get("level")) or "none",
+                      "last_observed": stamp(row.get("last_observed_at")),
+                      "scheduled": row.get("scheduled"),
+                      "scheduled_mismatch": bool(row.get("scheduled_mismatch"))} for row in rows]}
+    if state != "success":
+        # The read failed: say so and name the last time anything was seen; assert nothing else.
+        seen_at = _num(_get(seen, "last_good_observed_at"))
+        if seen_at is None:
+            seen_at = max((_num(row.get("last_observed_at")) or 0 for row in rows), default=0) or None
+        sync["observed"] = stamp(seen_at)
+        return sync, {"kind": "read_failed", "level": "unreadable", "reason": "read_failed",
+                      "observed": stamp(seen_at), "others": 0}
+    worst, others = sync_status.worst(rows)
+    if worst is None:
+        return sync, None
+    level = worst["level"]
+    reason = {"unobserved": "unobserved", "unreadable": "unreadable", "gap": "gap",
+              "warn": "remote_left"}.get(level)
+    if level == "unreadable" and worst.get("reason") == "time-budget":
+        reason = "time_budget"
+    if level == "alert":
+        reason = "stalled" if worst.get("stale") else "failed"
+    alert = {"kind": "job", "level": level, "reason": reason, "job": _text(worst.get("job")) or "?",
+             "others": others, "started": stamp(worst.get("started_at")),
+             "observed": stamp(worst.get("last_observed_at")),
+             "publish": {"publish-failed": "failed", "publish-pending": "pending",
+                         "clear-failed": "clear_failed"}.get(worst.get("alert"))}
+    return sync, alert
+
+
 def _system_record(snapshot, session_rows, compute, accepted_detail, usage, now=None):
     system = {}
     governor = _get(snapshot, "governor")
@@ -3386,6 +3471,11 @@ def _system_record(snapshot, session_rows, compute, accepted_detail, usage, now=
     install = _install_record(snapshot)
     if install is not None:
         system["install"] = install
+    sync, sync_alert = _sync_record(snapshot, now)
+    if sync is not None:
+        system["sync"] = sync
+    if sync_alert is not None:
+        system["sync_alert"] = sync_alert
     runtimes = _get(_get(snapshot, "hearting"), "runtimes")
     if isinstance(runtimes, (list, tuple)) and runtimes:
         system["runtimes"] = [str(name) for name in runtimes]
@@ -4383,12 +4473,19 @@ def session_route_status(snapshot, now=None, *, include_details=False, records_o
         if not pass_routes:
             pass_routes.append(_collect_routes(snapshot))
         return pass_routes[0]
+    # 12-18: every finished result the retention rule keeps -- a passed one within its hour, any
+    # other until the person closes it -- newest first; the panel shows the newest two as rows and
+    # folds the rest into one `+N` button. A result the person closed is not sent again.
+    from ..session_panel import dismissed_results, result_kept
+    closed = dismissed_results()
     for tag, info in index.items():
         selected = [r for r in routes if r.get("session_tag") == tag and r.get("current") is True]
         recent = sorted((r for r in routes if r.get("session_tag") == tag and not r.get("current")
-                         and r.get("state") == "done" and r.get("outcome") and r.get("result_at") is not None),
-                        key=lambda r: r["result_at"], reverse=True)
-        selected += recent[:2]
+                         and r.get("state") == "done" and r.get("outcome")
+                         and result_kept(r.get("state"), r.get("outcome"), r.get("result_at"), now,
+                                         str(r.get("id") or "") in closed)),
+                        key=lambda r: r["result_at"] or 0, reverse=True)
+        selected += recent
         records = []
         # Spec rule 23: every current route (the panel shows them all, scrolling in place).
         for route in selected:

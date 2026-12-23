@@ -19,13 +19,11 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import subprocess
 import tempfile
 import time
 from typing import NamedTuple, Optional
 
 from dispatch_contract_roots import dispatch_state_root
-from environment_inheritance import inherited_environment
 from context_alert import THRESHOLDS, claude_usage, codex_usage, input_tokens
 
 STORE = "unit-continue"
@@ -53,6 +51,11 @@ def entries(jobs, route_id) -> list:
     return correction_receipt(_store_path(jobs, route_id)).get("requests", [])
 
 
+def request_id_for(route_id, text) -> str:
+    """The id a text has on a route when its sender names none: sending it twice is one request."""
+    return "input-" + _digest([route_id, _digest(text)])[:32]
+
+
 def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None) -> dict:
     """Keep `text` for the route's next turn: `{"entry": …, "duplicate": bool}`.
 
@@ -64,7 +67,7 @@ def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=N
     if not isinstance(text, str) or not text.strip() or len(text.encode()) > TEXT_BYTES:
         raise ContinueError("correction-text-empty-or-oversized")
     digest = _digest(text)
-    request_id = request_id or "input-" + _digest([route_id, digest])[:32]
+    request_id = request_id or request_id_for(route_id, text)
     if not REQUEST_ID.fullmatch(request_id):
         raise ContinueError("correction-id-invalid")
     path = _store_path(jobs, route_id)
@@ -293,7 +296,8 @@ def notice_lines(jobs, meta, agent_home=None) -> tuple:
         note = ("A request kept for this unit route is waiting for its next turn; run "
                 + resume_command(Path(meta["route_file"]), jobs, agent_home=agent_home or Path(__file__).resolve().parents[1])
                 + " to start it.")
-    return head, note
+    import discussion_guest      # a temporary member of a discussion (12-22): its answer is taken into the record here
+    return head, "\n".join(filter(None, (note, discussion_guest.notice(meta))))
 
 
 def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
@@ -415,13 +419,10 @@ def session_file(meta, session_id) -> Optional[Path]:
 
 
 def opencode_session_exists(session_id) -> bool:
-    """OpenCode keeps sessions in one shared store; `session export` answers whether the id is in it."""
-    try:
-        done = subprocess.run(["opencode", "session", "export", session_id], capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=30, check=False, env=inherited_environment())
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
+    """OpenCode keeps sessions in one shared store; read it, because `session export` starts the person's
+    shared service from this environment when none is running."""
+    import opencode_runtime
+    return opencode_runtime.read_session_observation(session_id, generation="v2")["state"] == "observed"
 
 
 def ended_without_result(meta) -> bool:

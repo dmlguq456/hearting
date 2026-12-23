@@ -1507,18 +1507,16 @@ class OwnerPublishRegisteredScenario(OwnerPublishScenario):
 
     @staticmethod
     def render_opencode_guard(run) -> list[str]:
-        """Render the guard package the way release activation does (unresolved root).
-
-        A source install writes the import from the resolved checkout path, which the
-        headless probe's guard check rejects (`opencode-guard-projection-invalid`)."""
+        """Render the guard package from the root the headless probe checks a home without an activation
+        record against: the resolved checkout (`preflight.sh headless --check`)."""
         env = run.home.env
         code = ("import json,pathlib,sys; sys.path.insert(0, sys.argv[1]); import projector\n"
                 "home = pathlib.Path(sys.argv[2]); fixture = pathlib.Path(sys.argv[3]); out = []\n"
-                "for e in projector.opencode_guard_layout(home / 'hearting', home)['entries']:\n"
+                "for e in projector.opencode_guard_layout((home / 'hearting').resolve(), home)['entries']:\n"
                 "    dest = pathlib.Path(e['dest'])\n"
                 "    if e.get('guard') and e.get('action') == 'render' and fixture in dest.parents:\n"
                 "        dest.write_text(e['content']); out.append(str(dest.relative_to(fixture)))\n"
-                "layout = projector.opencode_guard_layout(home / 'hearting', home)\n"
+                "layout = projector.opencode_guard_layout((home / 'hearting').resolve(), home)\n"
                 "print(json.dumps({'rendered': out, 'issues': projector.opencode_guard_health(layout)}))")
         home = Path(env["XDG_CONFIG_HOME"]) / "opencode"
         done = subprocess.run([sys.executable, "-B", "-c", code, str(_base().SOURCE / "tools/install"),

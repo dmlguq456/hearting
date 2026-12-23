@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Bind release authority to a trusted Checks result or local validation.
 
-Read only GitHub's event file and runner context; never fetch artifacts, poll
-another workflow, or execute candidate code to decide whether it is trusted.
+Read only GitHub's event file, the runner context and the Actions API's records
+of finished runs; never download an artifact, poll another workflow, or execute
+candidate code to decide whether it is trusted.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import re
 import subprocess
 import sys
 from collections.abc import Mapping
+
+import ci_scope
 
 
 class Rejected(ValueError):
@@ -67,6 +70,19 @@ def trusted_checks(api, repository: str, repository_id: str, head: str) -> bool:
     return False
 
 
+def proven_tree(api, repository: str, event: dict, context: Mapping[str, str]) -> bool:
+    """True when the called Checks would skip its suites for this very tree.
+
+    Every job of that call makes this same ci_scope decision, but only after
+    it waited for a runner. Asking here keeps a proven tree out of that queue;
+    any doubt is ci_scope's full validation and still calls Checks.
+    """
+    prefix = f"repos/{repository}/"
+    full, _reason = ci_scope.select(
+        ci_scope.ROOT, event, context, api=lambda path: api(path.removeprefix(prefix)))
+    return not full
+
+
 def admit(event: dict, context: Mapping[str, str], *, api=None) -> dict[str, str]:
     repository = context.get("GITHUB_REPOSITORY")
     repository_id = context.get("GITHUB_REPOSITORY_ID")
@@ -95,7 +111,9 @@ def admit(event: dict, context: Mapping[str, str], *, api=None) -> dict[str, str
         # `after` may identify an annotated tag object. The runner's commit
         # SHA is the validation input; Release also checks the peeled tag.
     reuse = (kind == "workflow_dispatch" and ref == "refs/heads/main"
-             and api is not None and trusted_checks(api, repository, repository_id, head))
+             and api is not None
+             and (trusted_checks(api, repository, repository_id, head)
+                  or proven_tree(api, repository, event, context)))
     return {"head": head, "validation_required": "false" if reuse else "true"}
 
 

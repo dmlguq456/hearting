@@ -32,6 +32,7 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
+import notice_text  # noqa: E402
 from dispatch_recipient_receipt import IDENTITY_KEY  # noqa: E402
 
 SWEEP_LEASE_SECONDS = 30.0
@@ -75,6 +76,8 @@ def _append_self_instrumentation(
 
 
 DELIVER_LEASE_SECONDS = 120.0
+# The claim owner `dispatch-owner-rewake.py` puts on a completion before it sends; a reclaim clears it.
+CLAUDE_WAKE_OWNER = "claude-async-rewake:"
 # Claude cancels a prompt hook at 10 s and then nothing reaches the turn or is acked,
 # so the same records come back on every prompt. Records not reached within this
 # budget stay pending for the next prompt instead.
@@ -133,7 +136,7 @@ def is_completion_record(record: object) -> bool:
     return receipt.get("kind") not in {"supervision", "notice", "human-gate"}
 
 
-def _bounded_receipt_text(record: dict) -> str:
+def _bounded_receipt_text(record: dict, lang: str | None = None) -> str:
     """One bounded line per pending record for `additionalContext`; never the
     receipt body, transcript, or artifact contents (SD-111 receipt policy).
 
@@ -149,7 +152,8 @@ def _bounded_receipt_text(record: dict) -> str:
         from dispatch_notice_state import NoticeReadContext
         context = record.get(NOTICE_CONTEXT_KEY)
         return render_text(receipt, continued=record.get(CONTINUED_KEY),
-            notice_context=context if isinstance(context, NoticeReadContext) else None) + _timestamp_note(record)
+            notice_context=context if isinstance(context, NoticeReadContext) else None,
+            lang=lang) + _timestamp_note(record)
     if receipt.get("kind") == "human-gate":
         return (f"delivery_id={record.get('delivery_id', '-')} route_id={receipt.get('route_id', '-')} "
                 f"route_file={receipt.get('route_file', '-')} attempt_id={receipt.get('owner_attempt_id', '-')} "
@@ -214,14 +218,19 @@ class AddressedRecords(list):
     ``complete=False`` means the pass time budget ran out. Delivery keeps what
     it reached and leaves the rest pending; nothing publishes a partial scan as
     a current inbox.
+
+    ``settle_only`` are the open records of the same scopes this session does not
+    hold now: it neither takes nor sends them, but a receipt in its own native
+    record still settles one it received before its route was handed on.
     """
 
-    __slots__ = ("complete", "stale_inbox")
+    __slots__ = ("complete", "stale_inbox", "settle_only")
 
     def __init__(self, items=(), *, complete: bool = True, stale_inbox: bool = False):
         super().__init__(items)
         self.complete = complete
         self.stale_inbox = stale_inbox
+        self.settle_only = list(getattr(items, "settle_only", ()))
 
 
 def _inbox_root(root: Path) -> Path:
@@ -307,7 +316,7 @@ def _read_addressed(
     """
     from dispatch_seat_handover import record_for_session
 
-    addressed: list[dict] = []
+    addressed = AddressedRecords()
     open_entries: list[tuple[str, str, int]] = []
     seen: set[tuple[str, str]] = set()
     count = 0
@@ -337,13 +346,12 @@ def _read_addressed(
             if mtime_ns is not None:
                 open_entries.append((storage_key, delivery_id, mtime_ns))
             try:
-                if not record_for_session(record, None, session=session_id, harness=harness,
-                                          storage_key=storage_key, jobs=record_jobs(root, record),
-                                          read_context=read_context):
-                    continue
+                holds = record_for_session(record, None, session=session_id, harness=harness,
+                                           storage_key=storage_key, jobs=record_jobs(root, record),
+                                           read_context=read_context)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-                continue
-            addressed.append({**record, STORAGE_KEY: storage_key})
+                holds = False
+            (addressed if holds else addressed.settle_only).append({**record, STORAGE_KEY: storage_key})
     return addressed, open_entries, count, complete
 
 
@@ -586,6 +594,43 @@ def activate(root: Path, recipient_kind: str, session_id: str, *,
                 retain_registered_completion(jobs, attempt, session_id, recipient_kind)
             except (OSError, ValueError):
                 continue
+    if recipient_kind == "opencode-turn":
+        # An OpenCode execution has no native hook to retain its runner duty at
+        # arm time, and one launched before this retention existed has none
+        # either. Activation is the moment this session next meets the runner,
+        # so retain the duty for every still-open or closed row a predecessor
+        # scope of this session owns; the runner then makes any missing record
+        # through the shared creator and follows the confirmed successor.
+        jobs = root / "jobs.log"
+        if jobs.is_file():
+            try:
+                from dispatch_contract import parse_registry_metadata
+                from dispatch_registry_cache import registry_view
+                from dispatch_seat_handover import storage_recipients
+                parent_sids = {session_id}
+                try:
+                    for storage_key, _allowed in storage_recipients(
+                            session_id, harness="opencode", deadline_ns=deadline_ns):
+                        if isinstance(storage_key, str) and storage_key:
+                            parent_sids.add(storage_key)
+                except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                    pass
+                latest: dict[str, tuple[int, dict]] = {}
+                view = registry_view(jobs)
+                for parent_sid in parent_sids:
+                    for record in view.completion_parent_records(parent_sid):
+                        metadata = parse_registry_metadata(record.fields[5])
+                        attempt_id = metadata.get("attempt_id")
+                        if attempt_id and metadata.get("parent_completion_delivery") == recipient_kind:
+                            if attempt_id not in latest or record.order > latest[attempt_id][0]:
+                                latest[attempt_id] = (record.order, metadata)
+                for attempt_id, (_order, _metadata) in latest.items():
+                    try:
+                        retain_registered_completion(jobs, attempt_id, session_id, recipient_kind)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                pass
     if request_recovery:
         _reconcile_canonical_dispatch_state(root)
     from dispatch_notice_state import NoticeReadContext, notice_is_current
@@ -716,7 +761,8 @@ def sweep_deliver(
     root: Path, recipient_kind: str, session_id: str, *, now_ns: int | None = None,
     native_evidence: dict | None = None, receipt_observer=None,
     notice_context=None, deadline_ns: int | None = None, read_context=None,
-    select=None, defer_completions: bool = False, received_out: list | None = None,
+    select=None, defer_completions: bool = False, defer_woken: bool = False,
+    received_out: list | None = None,
 ) -> tuple[list[dict], int]:
     """Claude carrier 2 -- deliver, not merely refuse (2026-08-29 decision,
     supersedes the A-21 "surface nothing" slice for Claude).
@@ -737,7 +783,9 @@ def sweep_deliver(
     ``defer_completions`` (a Claude tool boundary): a registered completion is settled
     when the transcript already shows it received, but never claimed or carried here.
     The asyncRewake sends it; the turn's Stop and the next prompt carry what it did
-    not deliver. ``received_out`` collects the records the receipt observer showed
+    not deliver. ``defer_woken`` (a turn a Claude notification opened) keeps that rule for
+    the completions the rewake hook has claimed, sent or not; one it has not is carried here.
+    ``received_out`` collects the records the receipt observer showed
     received, so the caller can count them for the turn's follow-through (PG-44).
 
     Returns ``(claimed_records, entry_count)``; never raises.
@@ -763,6 +811,7 @@ def sweep_deliver(
     addressed, entry_count = addressed_records(
         root, recipient_kind, session_id, read_context=discovery_context,
         deadline_ns=deadline_ns)
+    settle_only = addressed.settle_only
     addressed = [{**record, NOTICE_CONTEXT_KEY: notice_context} for record in addressed]
     from dispatch_recipient_receipt import settle_native_receipt
     harness = ("claude" if recipient_kind.startswith("claude") else
@@ -843,6 +892,8 @@ def sweep_deliver(
             except (OSError, pending_delivery.PendingDeliveryError):
                 pass
 
+    for record in settle_only:
+        settle_observed(record)
     # The session's own records, then the records of a cleared predecessor at the same pane
     # that the seat handover bound to it. Those stay stored (and acked) under the registered
     # parent; only the receiving session differs.
@@ -871,7 +922,8 @@ def sweep_deliver(
             if received_out is not None:
                 received_out.append(current)
             continue
-        if defer_completions and is_completion_record(current):
+        if is_completion_record(current) and (defer_completions or defer_woken and str(
+                current.get("claim_owner") or "").startswith(CLAUDE_WAKE_OWNER)):
             continue
         if not currently_addressed(current, storage_key):
             continue
@@ -990,12 +1042,11 @@ def sweep_deliver(
                     member_id = member["delivery_id"]
                     try:
                         final = pending_delivery.read(root, storage_key, member_id)
-                        deadline = final.get("claim_deadline_ns") if final is not None else None
                         if (final is None or pending_delivery.received_ack_identity(
                                 final, storage_key, member_id) != group_identities[member_id]
                                 or final.get("state") != "claimed"
                                 or final.get("claim_owner") != claim_owner
-                                or type(deadline) is not int or deadline <= time.monotonic_ns()
+                                or not pending_delivery.claim_is_live(final)
                                 or not unsubmitted(final, storage_key)):
                             group_ok = False
                             break
@@ -1198,7 +1249,7 @@ def _replace_runtime_v1_followups(text: str, roots: list[Path], records: list[di
     """Swap each record's exact current follow-up prefix for a frozen shipped one."""
     from dispatch_completion_join import RUNTIME_V1_FOLLOWUP_PREFIXES
     for root, record in zip(roots, records):
-        follow = _followup(root, record, include_provider_failure=False)
+        follow = _followup(root, record, include_provider_failure=False, lang="en")
         for has_summary, prefix in RUNTIME_V1_FOLLOWUP_PREFIXES.items():
             if has_summary in frozen and follow.startswith(prefix):
                 text = text.replace(follow, frozen[has_summary] + follow[len(prefix):], 1)
@@ -1237,7 +1288,7 @@ def _legacy_opencode_completion_body(text: str, roots: list[Path], records: list
 
 
 def _followup(root: Path, record: dict, *, include_provider_failure: bool = True, ignore_answer: bool = False,
-              legacy_refusal_tail: bool = False) -> str:
+              legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
     """The exact next handle for one completion record (the queue carrier's text); never raises."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if receipt.get("kind") in {"supervision", "notice"} or not isinstance(receipt.get("children"), list):
@@ -1248,7 +1299,8 @@ def _followup(root: Path, record: dict, *, include_provider_failure: bool = True
         if jobs is None:
             return ""
         return completion_followup_text(receipt, jobs=str(jobs), include_provider_failure=include_provider_failure,
-                                        ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail)
+                                        ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail,
+                                        lang=lang)
     except Exception:  # noqa: BLE001 -- the bounded receipt line still reaches the parent
         return ""
 
@@ -1463,7 +1515,15 @@ ROUTINE_NAMES_SHOWN = 3
 _ATTENTION_CHECKPOINT_KEY_RE = re.compile(r"^experiment:[^:]+:attention-checkpoint:")
 
 
-def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
+def delivery_header_forms() -> tuple[str, ...]:
+    """Every language's block header and overflow pointer, for a reader of sent text."""
+    return tuple(form for key, english in (
+        ("notice.header.gate", GATE_DELIVERY_HEADER), ("notice.header.notice", NOTICE_DELIVERY_HEADER),
+        ("notice.header.completion", COMPLETION_DELIVERY_HEADER), ("notice.header.overflow", OVERFLOW_HEADER))
+        for form in notice_text.forms(key, english))
+
+
+def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = None) -> dict:
     """Where each notice goes in a delivery: `(0, …)` needs attention and is shown first,
     `(1, …)` keeps its own line, `(2, position)` is folded into the one routine line.
 
@@ -1558,28 +1618,42 @@ def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
             if name not in names:
                 names.append(name)
         checkpoints -= ended  # a run that also ended is counted once, as ended
+        lang = lang or notice_text.language()
+
+        def words(key, english, **fields):
+            return notice_text.text(key, english, lang, **fields)
+
         counts = []
         if ended:
-            counts.append(f"{len(ended)} ended normally")
+            counts.append(words("notice.routine.ended", "{count} ended normally", count=len(ended)))
         if checkpoints:
-            counts.append(f"{len(checkpoints)} still running normally")
+            counts.append(words("notice.routine.running", "{count} still running normally",
+                                count=len(checkpoints)))
         shown = ", ".join(names[:ROUTINE_NAMES_SHOWN])
         more = len(names) - ROUTINE_NAMES_SHOWN
-        line = (f"Routine, nothing to do ({len(runs)} run{'s' if len(runs) != 1 else ''}): "
-                + ", ".join(counts)
-                + (f" ({len(quiet)} short or without metrics)" if quiet else "")
-                + f" -- {shown}" + (f" and {more} more" if more > 0 else ""))
+        line = words(
+            "notice.routine.line", "Routine, nothing to do ({runs}): {counts}{quiet} -- {shown}{more}",
+            runs=(words("notice.routine.run", "{count} run", count=1) if len(runs) == 1
+                  else words("notice.routine.runs", "{count} runs", count=len(runs))),
+            counts=", ".join(counts),
+            quiet=(words("notice.routine.quiet", " ({count} short or without metrics)", count=len(quiet))
+                   if quiet else ""),
+            shown=shown,
+            more=words("notice.routine.more", " and {count} more", count=more) if more > 0 else "")
     return {"places": places, "routine": folded, "routine_line": line, "attached": attached}
 
 
 def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
-                     ignore_answer: bool = False, legacy_refusal_tail: bool = False) -> str:
+                     ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                     lang: str | None = None) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
-    answered, completions are consumed, so they get separate instructions.
+    answered, completions are consumed, so they get separate instructions. Headings are in ``lang``
+    (default: the declared language); receipt lines are the same bytes in every language.
     """
 
+    lang = lang or notice_text.language()
     gate_lines: list[tuple[str, str]] = []
     notice_records: list[tuple[Path, dict]] = []
     lines: list[tuple[str, str]] = []
@@ -1588,7 +1662,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
     from dispatch_recipient_receipt import receipt_marker
 
     def bound_text(root, record):
-        text = _bounded_receipt_text(record)
+        text = _bounded_receipt_text(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1618,15 +1692,16 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             text = bound_text(root, record)
             lines.append((str(record.get("delivery_id", "")), text))
             follow = _followup(root, record, include_provider_failure=include_provider_failure,
-                               ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail)
+                               ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail,
+                               lang=lang)
             if follow and follow not in followups:
                 followups.append(follow)
     blocks: list[str] = []
     if gate_lines:
-        blocks.append(GATE_DELIVERY_HEADER + "\n" + "\n".join(
+        blocks.append(notice_text.text("notice.header.gate", GATE_DELIVERY_HEADER, lang) + "\n" + "\n".join(
             f"- {line}" for _delivery_id, line in sorted(gate_lines)))
     if notice_records:
-        layout = _notice_layout(notice_records)
+        layout = _notice_layout(notice_records, lang)
         attention: list[tuple[tuple, str]] = []
         individual: list[tuple[tuple, str]] = []
         held = {id(record) for members in layout["attached"].values() for _root, record in members}
@@ -1642,10 +1717,11 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             (attention if place[0] == 0 else individual).append((place, text))
         notice_lines: list[str] = []
         if attention:
-            notice_lines.append(f"Needs attention ({len(attention)}), shown first:")
+            notice_lines.append(notice_text.text(
+                "notice.needs_attention", "Needs attention ({count}), shown first:", lang, count=len(attention)))
             notice_lines.extend(f"- {line}" for _key, line in sorted(attention))
             if individual or layout["routine"]:
-                notice_lines.append("Other notices:")
+                notice_lines.append(notice_text.text("notice.other", "Other notices:", lang))
         notice_lines.extend(f"- {line}" for _key, line in sorted(individual))
         if layout["routine"]:
             markers = []
@@ -1656,9 +1732,11 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             notice_lines.append("- " + layout["routine_line"]
                                 + "".join("\n" + marker for marker in markers))
         if notice_lines:
-            blocks.append(NOTICE_DELIVERY_HEADER + "\n" + "\n".join(notice_lines))
+            blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
+                          + "\n" + "\n".join(notice_lines))
     if lines:
-        blocks.append(COMPLETION_DELIVERY_HEADER + "\n" + "\n".join(
+        blocks.append(notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang)
+                      + "\n" + "\n".join(
             f"- {line}" for _delivery_id, line in sorted(lines))
                       + "".join("\n" + follow for follow in followups))
     return "\n\n".join(blocks)
@@ -1885,11 +1963,12 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
     if keep_last_lines > 0:
         markers.extend(line for line in lines[-keep_last_lines:] if line not in markers)
     tail = f"\n[... {len(text)} characters in all; full text: {path}]\n" + "\n".join(markers)
-    head_budget = max(0, max_size - measure(OVERFLOW_HEADER + "\n") - measure(tail))
+    header = notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
+    head_budget = max(0, max_size - measure(header + "\n") - measure(tail))
     head = text[:head_budget]
     while head and measure(head) > head_budget:
         head = head[:max(0, len(head) - max(1, (measure(head) - head_budget) // 3 + 1))]
-    return OVERFLOW_HEADER + "\n" + head + tail
+    return header + "\n" + head + tail
 
 
 def fit(batches, render, max_size: int, *, measure=len):
@@ -2257,7 +2336,7 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
     for root in roots:
         records, _count = addressed_records(root, recipient_kind, session_id,
                                             read_context=read_context, deadline_ns=deadline_ns)
-        for record in records:
+        for record in (*records, *records.settle_only):
             delivery_id = record.get("delivery_id")
             if delivery_id in candidate_ids:
                 by_id.setdefault(delivery_id, []).append((root, record))
@@ -2273,10 +2352,10 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
                 try:
                     record = pending_delivery.read(root, storage, delivery_id)
                     if (record is None or record.get("state") != "acked"
-                            or (record.get("recipient_kind") != recipient_kind and storage == session_id)
-                            or not record_for_session(record, allowed, session=session_id,
-                                                      harness=harness,
-                                                      storage_key=storage, jobs=record_jobs(root, record), read_context=read_context)):
+                            or (record.get("recipient_kind") != recipient_kind if storage == session_id else
+                                not record_for_session(record, allowed, session=session_id, harness=harness,
+                                                       storage_key=storage, jobs=record_jobs(root, record),
+                                                       read_context=read_context))):
                         continue
                     by_id.setdefault(delivery_id, []).append(
                         (root, {**record, STORAGE_KEY: storage}))
@@ -2335,11 +2414,13 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
             # Before failure kinds were rendered, the same immutable receipt was sent
             # with this exact body. Compare whole messages under the existing bindings.
             from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
-            prior_variants = tuple(delivery_context(batches, **options)
-                                   for options in COMPLETION_MATCH_VARIANTS[1:])
-            # prior_variants[0] is the no-provider-line legacy body the prior-delivery
-            # derivations below are built from; every variant is an exact match candidate.
-            if native_text not in prior_variants and native_text not in _opencode_prior_delivery_bodies(prior_variants[0], selected):
+            # Every variant in every language it may have been sent in is an exact match
+            # candidate. The prior-delivery derivations are built from the English
+            # no-provider-line legacy body: earlier releases sent English only.
+            exact = (delivery_context(batches, lang=language, **options)
+                     for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS)
+            if native_text not in exact and native_text not in _opencode_prior_delivery_bodies(
+                    delivery_context(batches, lang="en", **COMPLETION_MATCH_VARIANTS[1]), selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))
@@ -2373,28 +2454,40 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
                 acknowledged.append({**updated, STORAGE_KEY: storage})
         except (pending_delivery.PendingDeliveryError, KeyError, OSError):
             continue
-    # ACK locks are all released before any queue RPC. The caller's exact
-    # session_id is the thread whose prompt rendered this batch.
     if acknowledged and len(acknowledged) == len(records):
-        try:
-            import codex_queue_delivery
-            from codex_queue_dispatch import resolve_queue_socket
-            endpoint = resolve_queue_socket()
-            deadline = time.monotonic() + 1.5
-            with codex_queue_delivery.DeliverySession(
-                    endpoint, timeout=1.0, deadline=deadline) as session:
-                by_storage: dict[str, list[dict]] = {}
-                for seed in acknowledged:
-                    storage = seed.get(STORAGE_KEY) or session_id
-                    by_storage.setdefault(storage, []).append(seed)
-                for storage, seeds in by_storage.items():
+        retire_queue_copies(root, session_id, [
+            (record.get(STORAGE_KEY) or session_id, record) for record in acknowledged])
+    return acked
+
+
+def retire_queue_copies(root: Path, session_id: str, acknowledged: list[tuple[str, dict]]) -> None:
+    """Remove the Codex queue's waiting copies of records this session was just acked for.
+
+    ``acknowledged`` holds ``(storage key, acked record)``. Call it with every ACK lock
+    released: it makes queue RPCs. ``session_id`` is the exact thread that received the
+    results; other harnesses' records have no queue copy. Best effort, bounded, silent."""
+    by_storage: dict[str, list[dict]] = {}
+    for storage, record in acknowledged:
+        if record.get("recipient_kind") == "codex-native-queue":
+            by_storage.setdefault(storage, []).append(record)
+    if not by_storage:
+        return
+    try:
+        import codex_queue_delivery
+        from codex_queue_dispatch import resolve_queue_socket
+        endpoint = resolve_queue_socket()
+        deadline = time.monotonic() + 1.5
+        with codex_queue_delivery.DeliverySession(
+                endpoint, timeout=1.0, deadline=deadline) as session:
+            for storage, seeds in by_storage.items():
+                # Its unread queue copy may still be in the thread that handed the work on.
+                for thread in dict.fromkeys((session_id, storage)):
                     codex_queue_delivery.retire_acked_completion(
-                        root, endpoint, session_id, seeds, storage,
+                        root, endpoint, thread, seeds, storage,
                         timeout=1.0, deadline=deadline, session=session,
                     )
-        except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
-            pass
-    return acked
+    except Exception:  # noqa: BLE001 - queue retirement never changes ACK outcome.
+        pass
 
 
 # A plain `/clear` starts another session in the same runtime and pane. The completion record of
@@ -2534,8 +2627,7 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     if (not isinstance(record, dict) or record.get("state") not in pending_delivery.OPEN_STATES
                             or record.get("recipient_kind") != "claude-parent-runtime"):
                         continue
-                    if (record.get("state") == "claimed"
-                            and int(record.get("claim_deadline_ns") or 0) > time.monotonic_ns()):
+                    if record.get("state") == "claimed" and pending_delivery.claim_is_live(record):
                         continue  # a carrier holds it right now; its own send settles it
                     attempts = record.get("attempt_ids") or []
                     jobs = record_jobs(Path(root), record)
@@ -2931,15 +3023,12 @@ def main(argv: list[str] | None = None) -> int:
                     settled_count += int(outcome["settled"])
                 elif isinstance(requested, list):
                     fresh = pending_delivery.read(root, storage, delivery_id)
-                    claim_deadline_ns = (fresh.get("claim_deadline_ns")
-                                         if fresh is not None else None)
                     if (fresh is None
                             or pending_delivery.received_ack_identity(
                                 fresh, storage, delivery_id) != original_identity
                             or fresh.get("state") != "claimed"
                             or fresh.get("claim_owner") != original_owner
-                            or type(claim_deadline_ns) is not int
-                            or claim_deadline_ns <= time.monotonic_ns()):
+                            or not pending_delivery.claim_is_live(fresh)):
                         unknown_ids.add(delivery_id)
                         continue
                     try:

@@ -25,7 +25,7 @@ from dispatch_contract import (
     evidence_digest, evidence_change_history_path, _evidence_mtime_text, evidence_currency,
     gate_currency, original_review_self_claim, review_self_disposition_origin,
     review_self_disposition_subject, review_self_disposition_lineage, parse_registry_metadata,
-    resolve_agent_home, validate_attempt_metadata,
+    resolve_agent_home, same_registry, validate_attempt_metadata,
 )
 from codex_dispatch_terminal import REVIEW_BLOCKING_NOTE, inspect_terminal_attempt
 
@@ -38,7 +38,8 @@ from capability_route_base import (
 
 from capability_route_continuation import (
     _continuation_contract_hash, _continuation_source_jobs, _registered_marker_fence,
-    _sha256_record, _source_evidence_snapshot, verified_ancestor_plan_refresh,
+    _ancestor_refresh_boundary, _sha256_record, _source_evidence_snapshot,
+    ancestor_refresh_review_ids, verified_ancestor_plan_refresh,
 )
 
 from capability_route_dispatch import (
@@ -1155,7 +1156,7 @@ def _review_input_revision_records(route, node_id, jobs):
             record = json.loads(path.read_text(encoding="utf-8"))
             if (not isinstance(record, dict) or record.get("schema_version") != 1 or record.get("route_id") != route["route_id"]
                     or record.get("route_hash") != route["route_hash"] or record.get("node_id") != node_id
-                    or record.get("jobs") != str(Path(jobs).resolve())
+                    or not same_registry(record.get("jobs"), jobs)
                     or path.name != f"{len(records) + 1:06d}.json"
                     or record.get("previous_digest") != (_sha256_record(records[-1]) if records else None)):
                 raise ValueError("review-input-revision-history-invalid")
@@ -1325,6 +1326,14 @@ def _supersession_records(route, node_id, jobs=None):
         return []
     return [{"supersedes": [marker["attempt_id"]], "superseded_by": marker.get("superseded_by")}]
 
+def _has_refresh_boundary(route):
+    """Whether the route ends its reused prefix in a refreshable plan shape; a malformed boundary
+    is the same reuse-evidence mismatch as no boundary."""
+    try:
+        return _ancestor_refresh_boundary(route) is not None
+    except ValueError:
+        return False
+
 def _dependency_revisions(route, node, jobs=None, *, reviewed_input=None):
     """13.59.3 rule 7's closure-check eligibility set: every revision
     recorded on any node this one `depends_on`, plus the node's own marker
@@ -1336,8 +1345,10 @@ def _dependency_revisions(route, node, jobs=None, *, reviewed_input=None):
                if node.get("kind") == "review-worker"
                or node.get("completion_gate") == "code-test" else [route])
     dependencies = list(node.get("depends_on", []))
-    if (node.get("id")=="plan-check" and route.get("ancestor_plan_refresh") is not None):
-        verified_ancestor_plan_refresh(route)
+    # The boundary is only named here; the review lineage above has already proved the refresh.
+    if (node.get("unit")=="qa/plan-review" and node.get("kind")=="review-worker"
+            and route.get("ancestor_plan_refresh") is not None
+            and node.get("id") in ancestor_refresh_review_ids(route)):
         dependencies = list(node.get("source_depends_on") or [])
     return [
         revision
@@ -1400,7 +1411,7 @@ def _continuation_node_projection(parent_node, reused_nodes):
     return expected
 
 
-def review_lineage_routes(route, node_id):
+def review_lineage_routes(route, node_id, *, proved_refresh=None):
     """Exact node ancestry shared by review admission and disposition.
 
     A continuation's new route ID is not a fresh review budget. The hash-
@@ -1413,7 +1424,11 @@ def review_lineage_routes(route, node_id):
         lineage = verified_route_lineage(route, artifact_root=route.get("artifact_root"))
     except RouteLineageError as exc:
         raise ValueError(exc.code) from exc
-    refresh=verified_ancestor_plan_refresh(route)
+    # A caller that has just proved this route's refresh in the same action passes that proof on,
+    # so the owner and history checks run once for it. A proof that is not this route's own sealed
+    # refresh is not taken on trust: it is ignored and the full proof runs.
+    refresh=proved_refresh if (proved_refresh is not None
+                               and proved_refresh==route.get("ancestor_plan_refresh")) else verified_ancestor_plan_refresh(route)
     for current, parent in zip(lineage, lineage[1:]):
         if parent.get("effective_intensity") != current.get("effective_intensity"):
             raise ValueError("owner-closure-lineage-context-mismatch:effective_intensity")
@@ -1445,13 +1460,19 @@ def review_lineage_routes(route, node_id):
             # marker. Only a successor carrying a reverified official plan
             # revision may cross this one stale edge, and only after resuming
             # at the first affected review node.
+            # Only the corrected `plan` row may differ (old marker -> current marker); every
+            # other reused row, such as an uncorrected `plan-alternative`, is the same.
+            refreshed_at=reused_ids.index("plan") if "plan" in reused_ids else None
             if not (refresh is not None
                     and current["route_id"]==refresh["source_route_id"]
                     and parent["route_id"]==refresh["ancestor_route_id"]
-                    and reused_ids and reused_ids[-1]=="plan"
-                    and canonical(expected_reused[:-1])==canonical(reused[:-1])
-                    and expected_reused[-1].get("marker_digest")==refresh["current_marker_digest"]
-                    and reused[-1].get("marker_digest")==refresh["old_marker_digest"]):
+                    and refreshed_at is not None
+                    and _has_refresh_boundary(current)
+                    and len(expected_reused)==len(reused)
+                    and canonical(expected_reused[:refreshed_at]+expected_reused[refreshed_at+1:])
+                        ==canonical(reused[:refreshed_at]+reused[refreshed_at+1:])
+                    and expected_reused[refreshed_at].get("marker_digest")==refresh["current_marker_digest"]
+                    and reused[refreshed_at].get("marker_digest")==refresh["old_marker_digest"]):
                 raise ValueError("owner-closure-lineage-node-mismatch:reuse-evidence")
         if parent_node is None:
             raise ValueError("owner-closure-lineage-node-mismatch")
@@ -1482,12 +1503,13 @@ def review_lineage_routes(route, node_id):
         if (refresh is not None
                 and parent["route_id"]==refresh["source_route_id"]
                 and current.get("resume_from_node")=="plan-check"
-                and node_id=="plan-check"):
+                and node_id in (_ancestor_refresh_boundary(parent) or ((),()))[1]):
             dependencies=expected_node.get("reused_dependencies") or []
-            if (len(dependencies)!=1 or dependencies[0].get("node_id")!="plan"
-                    or dependencies[0].get("marker_digest")!=refresh["old_marker_digest"]):
+            corrected=[row for row in dependencies if row.get("node_id")=="plan"]
+            if (len(corrected)!=1
+                    or corrected[0].get("marker_digest")!=refresh["old_marker_digest"]):
                 raise ValueError("owner-closure-lineage-node-mismatch:assignment")
-            dependencies[0]["marker_digest"]=refresh["current_marker_digest"]
+            corrected[0]["marker_digest"]=refresh["current_marker_digest"]
         if expected_node != child_node:
             raise ValueError("owner-closure-lineage-node-mismatch:assignment")
     return lineage

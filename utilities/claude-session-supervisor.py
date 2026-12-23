@@ -32,7 +32,6 @@ from dispatch_completion_join import (
     current_children,
     delivery_timing_fields,
     log_delivery_refusal,
-    materialize_after_terminal_close,
     prepare_supervisor_outbox,
     partition_runtime_wait_children,
     refresh_supervisor_outbox_actions,
@@ -453,14 +452,12 @@ def emit(value: dict[str, Any]) -> None:
 
 def reconcile(args: argparse.Namespace, terminal: SupervisorTerminal) -> bool:
     try:
-        outcome = reconcile_supervisor_terminal(
+        reconcile_supervisor_terminal(
             args.jobs, args.parent_attempt_id, terminal, emit=emit
         )
-        # SD-111 P2 trigger 1: dispatch_supervisor_terminal cannot import this
-        # module (circular), so its own docstring asks the caller to close
-        # the gap when the row actually closed.
-        if outcome == "closed":
-            materialize_after_terminal_close(Path(args.jobs), args.parent_attempt_id)
+        # The completion record of a closed owner is made by the carrier that
+        # waits for it, once the owner's process is gone and the result is
+        # approved; this live supervisor is neither.
         return True
     except Exception as exc:
         reason = f"terminal-reconcile-failed-{type(exc).__name__}"
@@ -468,7 +465,7 @@ def reconcile(args: argparse.Namespace, terminal: SupervisorTerminal) -> bool:
         # caller via `return False` -- it never swallowed the exception. What
         # was missing was a durable trace: an emit()-only report is
         # stdout/stderr-only and vanishes with the process. Write the same
-        # typed refusal `materialize_after_terminal_close` writes for its own
+        # typed refusal the completion-record creator writes for its own
         # swallowed failures, before the emit.
         log_delivery_refusal(Path(args.jobs), args.parent_attempt_id, reason)
         emit({"type": "dispatch.supervisor.error", "reason": reason})
@@ -539,6 +536,16 @@ def typed_receipt(
     return receipt
 
 
+def _join_stderr_tail(stderr: Any) -> str:
+    """The join process's last stderr line, for the reparked observer_error."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    if not isinstance(stderr, str):
+        return ""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return lines[-1][:500] if lines else ""
+
+
 def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
     started_ns = time.monotonic_ns()
     emit(
@@ -570,21 +577,26 @@ def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
             env=join_env,
             text=True,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=max(args.join_timeout + 60.0, 60.0),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SupervisorError("join-process-failed") from exc
+        tail = _join_stderr_tail(getattr(exc, "stderr", ""))
+        raise SupervisorError(f"join-process-failed:{tail}" if tail else "join-process-failed") from exc
+    tail = _join_stderr_tail(result.stderr)
     if len(result.stdout.encode("utf-8", "replace")) > 65536:
-        raise SupervisorError("join-receipt-oversized")
+        detail = f"join-receipt-oversized:{tail}" if tail else "join-receipt-oversized"
+        raise SupervisorError(detail)
     try:
         value = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
-        raise SupervisorError("join-receipt-json-invalid") from exc
+        detail = f"join-receipt-json-invalid:{tail}" if tail else "join-receipt-json-invalid"
+        raise SupervisorError(detail) from exc
     if result.returncode not in {0, 3}:
         from dispatch_supervision import join_process_error
-        raise SupervisorError(join_process_error(result.returncode, value, args.parent_attempt_id))
+        detail = join_process_error(result.returncode, value, args.parent_attempt_id)
+        raise SupervisorError(f"{detail}:{tail}" if tail else detail)
     receipt = typed_receipt(value, args.parent_attempt_id, attempts)
     completed_ns = time.monotonic_ns()
     join_timing = validate_delivery_timing(receipt["delivery_timing"])
@@ -1286,8 +1298,6 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--resume-session", help=argparse.SUPPRESS)
     value.add_argument("--opencode-command")
     value.add_argument("--opencode-agent", default="build")
-    value.add_argument("--opencode-standalone", action="store_true",
-                       help="run each OpenCode V2 owner turn with its prepared private config")
     value.add_argument("--variant")
     value.add_argument("--worktree", required=True)
     from dispatch_contract import inherited_jobs_argument
@@ -1446,7 +1456,10 @@ def main(argv: list[str] | None = None) -> int:
             input_thread = read_binding(args) or "pending-native-session"
         else:
             input_thread = session_id
+        # Claude's own tool-end hook hands a correction to the running turn. OpenCode takes it with the next
+        # turn: a text its plugin adds to a tool result or one model request can be lost (core/ADAPTATION.md §7.1).
         control = OwnerInput(args.jobs, args.parent_attempt_id, input_thread,
+                             "claude-active-turn" if args.runtime_harness == "claude" else
                              args.runtime_harness + "-next-turn", emit)
         if turn_transport == "stream-json":
             stream_session = ClaudeStreamSession(args, session_id, resume=bool(saved_session))
@@ -1468,8 +1481,10 @@ def main(argv: list[str] | None = None) -> int:
                         current_children(Path(args.jobs), args.parent_attempt_id, selected), jobs=Path(args.jobs))
                     refreshed_state[:] = [state]
                     return state.outbox.receipt
+                stop = DECISIONS.quiet_stop(args, state_path, control)
                 wait_for_batch(join=refresh_pending, attempts=set(active_outbox.attempt_ids),
-                    jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit)
+                    jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit,
+                    stop_check=stop, on_observer_error=stop)
                 active_outbox = refreshed_state[0].outbox
                 next_prompt = completion_prompt(
                     active_outbox.receipt or {}, active_outbox, jobs=args.jobs
@@ -1529,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
                 turn_kwargs["owner_input"] = control
             if pending_handoff_intent is None:
                 next_prompt = control.prepare(next_prompt)
+            else:
+                control.closing_turn()
             result, process_rc = run_turn(
                 args,
                 session_id,
@@ -1900,10 +1917,12 @@ def main(argv: list[str] | None = None) -> int:
                     joined_rows = current_children(
                         Path(args.jobs), args.parent_attempt_id, new_attempts
                     )
+                stop = DECISIONS.quiet_stop(args, state_path, control)
                 receipt = wait_for_batch(
                     join=lambda selected: receipt_with_current_actions(receipt,
                         current_children(Path(args.jobs), args.parent_attempt_id, selected), jobs=Path(args.jobs)),
-                    attempts=set(new_attempts), jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit)
+                    attempts=set(new_attempts), jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id, emit=emit,
+                    stop_check=stop, on_observer_error=stop)
                 delivery_timing = validate_delivery_timing(
                     receipt["delivery_timing"]
                 )

@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 
 import dispatch_contract as DC
+import process_row
 import workflow_state as WS
 from dispatch_attempt_policy import readable_result
 from dispatch_registry_cache import registry_view
@@ -490,11 +491,25 @@ def stop_called_workers(jobs, caller_attempt_id, *, grace=0.3, kill_wait=0.5):
     nothing else. Each is closed as the same typed cancellation a stop makes, with everything
     below it. A called worker that already ended stands; nothing here waits for a stopped one.
     Returns the attempts stopped (empty when it started none, or none still runs)."""
+    return _stop_open(jobs, lambda _aid, meta: meta.get("caller_attempt_id") == caller_attempt_id, CALLER_ENDED_EVIDENCE,
+                      grace, kill_wait)
+
+
+PAST_END_EVIDENCE = {**STOP_EVIDENCE, "reconcile_reason": "run-until"}
+
+
+def stop_past_end(jobs, attempt_id, *, grace=0.3, kill_wait=0.5):
+    """The worker was opened to answer by a time that has passed (``--run-until``): the watcher stops it and what is below it, as the
+    same typed cancellation. A result already committed stands. Returns the attempts stopped."""
+    return _stop_open(jobs, lambda aid, _meta: aid == attempt_id, PAST_END_EVIDENCE, grace, kill_wait)
+
+
+def _stop_open(jobs, chosen, evidence, grace, kill_wait):
     try:
         jobs = jobs_path(jobs)
         rows = _rows(jobs)
-        called = [aid for aid, (fields, meta) in rows.items()
-                  if meta.get("caller_attempt_id") == caller_attempt_id and fields[1] in OPEN]
+        called = [aid for aid, (fields, meta) in rows.items() if chosen(aid, meta) and (
+            fields[1] in OPEN or evidence is PAST_END_EVIDENCE and _user_stopped(meta))]
         if not called:
             return []
         work, settle = [], []
@@ -502,7 +517,7 @@ def stop_called_workers(jobs, caller_attempt_id, *, grace=0.3, kill_wait=0.5):
             planned, settled, _unknown = _plan(jobs, rows, aid)
             work += [item for item in planned if item[0] not in {w[0] for w in work}]
             settle += settled
-        stopped, _pending = _execute(jobs, work, settle, grace, kill_wait, evidence=CALLER_ENDED_EVIDENCE)
+        stopped, _pending = _execute(jobs, work, settle, grace, kill_wait, evidence=evidence)
         return stopped
     except (OSError, ValueError, DC.DispatchContractError):
         return []   # a result already committed, or a registry that cannot be read, is left as it is
@@ -730,10 +745,30 @@ def _compute():
 
 
 def _namespace_authoritative(run):
-    try:
-        return run.get("pid_namespace", os.readlink("/proc/self/ns/pid")) == os.readlink("/proc/self/ns/pid")
-    except OSError:
-        return False
+    current = DC.process_namespace_identity()
+    return current is not None and run.get("pid_namespace", current) == current
+
+
+def _own_processes():
+    """``(pid, start, parent)`` of each live process; OSError or ValueError when one cannot be read."""
+    if sys.platform == "darwin":
+        listed = process_row.pids()
+        if listed is None:
+            raise OSError("process list unread")
+        for pid in listed:
+            found = process_row.row(pid)  # another user's process is never one of ours
+            if found is not None and found["state"] != "Z":
+                yield pid, found["start"], found["parent"]
+        return
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            tail = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
+            if tail[0] != "Z":
+                yield int(entry.name), tail[19], int(tail[1])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
 
 
 def _branch(run, seeds=()):
@@ -757,27 +792,20 @@ def _branch(run, seeds=()):
     if visible == "present" and actual == start and state != "Z":
         selected.add((pid, start))
     children = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            tail = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-            if tail[0] != "Z":
-                children.append((int(entry.name), tail[19], int(tail[1])))
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except (OSError, ValueError, IndexError):
-            return selected, False
-        if run.get("run_id") and run.get("_registry"):
+    try:
+        for child, start, parent in _own_processes():
+            children.append((child, start, parent))
+            if not (run.get("run_id") and run.get("_registry")):
+                continue
             try:
-                env = (entry / "environ").read_bytes().split(b"\0")
-                if (b"HEARTING_RESOURCE_RUN_ID=" + run["run_id"].encode() in env
-                        and b"HEARTING_RESOURCE_REGISTRY=" + run["_registry"].encode() in env):
-                    selected.add((int(entry.name), tail[19]))
+                env = DC.process_environ(child)
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
-            except OSError:
-                return selected, False
+            if (b"HEARTING_RESOURCE_RUN_ID=" + run["run_id"].encode() in env
+                    and b"HEARTING_RESOURCE_REGISTRY=" + run["_registry"].encode() in env):
+                selected.add((child, start))
+    except (OSError, ValueError, IndexError):
+        return selected, False
     while True:
         descendants = {(p, s) for p, s, parent in children if parent in {p for p, _ in selected}}
         if descendants <= selected:
@@ -829,32 +857,39 @@ def _workflow_processes(route, ledger, seeds=()):
               if row.get("route_id") == route["route_id"]}
     if not claims:
         return selected, True
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
+    listed = (process_row.pids() if sys.platform == "darwin" else
+              [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit()])
+    if listed is None:
+        return selected, False
+    for pid in listed:
         parent = None
         try:
-            if entry.stat().st_uid != os.getuid():
-                continue
-            tail = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-            parent = int(tail[1])
-            env = dict(item.split(b"=", 1) for item in (entry / "environ").read_bytes().split(b"\0")
-                       if b"=" in item)
+            if sys.platform == "darwin":
+                found = process_row.row(pid)
+                if found is None:
+                    continue  # another user's process, or one that ended
+                parent = found["parent"]
+            else:
+                entry = Path("/proc") / str(pid)
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                parent = int((entry / "stat").read_text().rsplit(") ", 1)[1].split()[1])
+            env = dict(item.split(b"=", 1) for item in DC.process_environ(pid) if b"=" in item)
             key = env.get(b"AGENT_WORKFLOW_CLAIM", b"").decode(errors="replace")
             claim = claims.get(key)
             if (claim and env.get(b"AGENT_WORKFLOW_ROUTE_ID") == route["route_id"].encode()
                     and env.get(b"AGENT_WORKFLOW_NODE") == str(claim["successor"]).encode()):
-                visible, birth, state = DC.process_observation(int(entry.name))
+                visible, birth, state = DC.process_observation(pid)
                 if visible == "inaccessible":
                     return selected, False
                 if visible == "present" and state != "Z":
-                    selected.add((int(entry.name), birth))
+                    selected.add((pid, birth))
         except (FileNotFoundError, ProcessLookupError):
             continue
         except (OSError, ValueError, KeyError):
             # Unrelated same-user processes need not expose their environment.
             # Unreadability inside the exact captured branch remains pending.
-            if int(entry.name) in {p for p, _ in selected} or (
+            if pid in {p for p, _ in selected} or (
                     parent in {p for p, _ in selected}):
                 return selected, False
             continue
@@ -906,7 +941,11 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
     reused = visibility == "present" and actual != identity.expected_start
     group = (DC.ProcessGroupObservation("empty") if reused else
              DC.process_group_observation(identity.pid))
-    tagged = DC.attempt_tagged_descendants(meta)
+    # macOS shows no environment of an Apple program whose parent has ended. In the worker's own group
+    # it is the worker's all the same: no process joins a group of another session, and every registered
+    # run starts in a session of its own. A member with no start is another user's and stays unread.
+    told = {(p, s) for p, s, state in group.members if s and state != "Z"} if sys.platform == "darwin" else set()
+    tagged = DC.attempt_tagged_descendants(meta, told=told)
     members = {(p, s) for p, s, state in (*group.members, *tagged.members) if state != "Z"}
     if visibility == "present" and actual == identity.expected_start and leader_state != "Z":
         members.add((identity.pid, actual))
@@ -927,12 +966,14 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
     observed = group.state != "unverifiable" and tagged.state != "unverifiable"
     for pid, start in sorted(members, reverse=True):
         try:
-            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            env = DC.process_environ(pid)
         except FileNotFoundError:
             continue
         except OSError:
-            observed = False
-            continue
+            if (pid, start) not in told:
+                observed = False
+                continue
+            env = []
         matches = sorted(rid for rid in run_ids
                          if b"HEARTING_COMPUTE_RUN_ID=" + rid.encode() in env)
         if matches:
@@ -1144,7 +1185,7 @@ def _non_resource_targets(meta, identity, candidates):
         if not start.isdigit() or int(start) < expected_start:
             continue
         try:
-            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            env = DC.process_environ(pid)
         except FileNotFoundError:
             continue
         except OSError:
@@ -1405,6 +1446,7 @@ def _stop_resources(value, resources, protected_resources, ledger):
     return pending
 
 
+@DC.process_table_scan_outside()      # a join inside an observer's pass reaches this
 def continue_close(value, *, jobs=None, grace=0.3, kill_wait=0.5, attempt_id=None):
     """Same controller for close, join and post-exit recovery; bounded per pass.
 
@@ -1949,6 +1991,16 @@ def _resources_for_close(value, jobs):
     current = linked_resources(value["route"], Path(value["route_file"]), jobs, set(value["attempts"]))
     recorded.update({(r["kind"], r["run_id"]): r for r in current})
     return list(recorded.values())
+
+
+def latest_attempt(route, *, jobs=None):
+    """The attempt whose result finishes this route: its latest one. None when it cannot be read."""
+    try:
+        return next((meta["attempt_id"] for _fields, meta in reversed(_rows(jobs_path(jobs)).values())
+                     if DC.finishes_route(meta)
+                     and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}), None)
+    except (OSError, ValueError):
+        return None
 
 
 def close(route, path, *, jobs=None, stop_resources=False, summary=None, commit=None):

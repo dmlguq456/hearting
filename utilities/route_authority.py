@@ -139,7 +139,7 @@ def lineage_unreadable_wait(meta=None, jobs=None, *, cause="", read_context=None
     if not cause and meta.get("parent_sid"):
         from dispatch_seat_handover import resolve_recipient
         cause = resolve_recipient("job-holder", metadata=meta, jobs=jobs, read_context=read_context).reason
-    cause = str(cause or "").removeprefix("handover-unreadable:") or "readable again on a second look"
+    cause = str(cause or "").removeprefix("handover-unreadable:") or "readable again now"
     record = ", ".join(part for part in (
         "attempt " + meta["attempt_id"] if meta.get("attempt_id") else "",
         "registered parent " + meta["parent_sid"] if meta.get("parent_sid") else "") if part)
@@ -879,8 +879,12 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 return ContinuationDecision(True, "retained", next_action="correct")
             if facts.get("answered"):
                 return ContinuationDecision(True, "continue", next_action="start")
-            return ContinuationDecision(False, "answer", "owner-" +
-                ("blocked" if stopped == "BLOCKED" else "failed"), "correct")
+            if stopped:
+                return ContinuationDecision(False, "answer", "owner-" +
+                    ("blocked" if stopped == "BLOCKED" else "failed"), "correct")
+            # A runtime end with no FAIL/BLOCKED verdict of its own is not a
+            # person-answer stop: fall through so the caller shows the
+            # replacement refusal's real reason (or the settlement wait).
         if action == "owner-input":
             return ContinuationDecision(False, "wait" if status in {"open", "running"} else "settle",
                 "owner-input-unsupported", "same-command" if status in {"open", "running"} else "settle",
@@ -1399,6 +1403,12 @@ def replacement_parent_matches(source, candidate, jobs, *, lineage=False) -> boo
         return False
     if candidate.get('parent_sid') == source.get('parent_sid'):
         return True
+    if source.get('dispatch_depth') == '2' and jobs and candidate.get('parent_attempt_id'):
+        # A stage's session is the one its owner registered with. That owner is proven above; after a
+        # hand-off its replacement registers the session that holds the route now.
+        from dispatch_completion_join import current_attempt_row
+        owner = current_attempt_row(Path(jobs), candidate['parent_attempt_id'])
+        return owner is not None and owner.metadata.get('parent_sid') == candidate.get('parent_sid')
     if source.get('dispatch_depth') != '1':
         return False
     if require_known(owns(source, candidate.get('parent_sid'), jobs), source, jobs):
@@ -2137,6 +2147,14 @@ def _work_options(argv, *, harness=None, ignore=()):
     return sorted(values, key=lambda value: value[0])
 
 
+def _same_sealed_value(key, history, candidate) -> bool:
+    """One identity value of two sealed inputs; a restored registry's inputs still name the source's registry."""
+    if key == "jobs" and history.get(key) != candidate.get(key) and candidate.get(key):
+        from dispatch_contract_roots import same_registry
+        return same_registry(history.get(key), candidate[key])
+    return history.get(key) == candidate.get(key)
+
+
 def require_recovery_work(candidate, history, *, route=None, worker_type=None,
                           transition=None, access=None, parent_values=None):
     """Bind the candidate to stored work and grants, while selection follows current authority.
@@ -2151,7 +2169,7 @@ def require_recovery_work(candidate, history, *, route=None, worker_type=None,
     unit = bool(route and route.get("capability") == "unit")
     keys = ("jobs", "worktree") if owner or pinned or frame_peer or unit else REPLACEMENT_FIXED_KEYS
     for key in keys:
-        if candidate.get(key) != history.get(key):
+        if not _same_sealed_value(key, history, candidate):
             raise _contract_error("replacement-input-tuple-mismatch", key)
     if pinned and candidate.get("harness") != pinned:
         raise _contract_error("pin-ignored-for-replacement", pinned)
@@ -3127,7 +3145,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
                     current, previous, route=route, access=access)
             except DispatchContractError:
                 return False
-    work = (all(previous.get(key) == current.get(key) for key in RESEAL_STABLE_KEYS
+    work = (all(_same_sealed_value(key, previous, current) for key in RESEAL_STABLE_KEYS
                 if key not in {"argv", "retry_brief"})
             and _work_options(previous.get("argv", []), harness=previous.get("harness"))
             == _work_options(current.get("argv", []), harness=current.get("harness")))
@@ -3136,7 +3154,7 @@ def same_sealed_work(previous, current, *, recovery=None) -> bool:
         return exact
     record, source, history, route = recovery
     if (source.get("worker_type") != "owner"
-            or any(previous.get(key) != current.get(key) for key in RESEAL_STABLE_KEYS
+            or any(not _same_sealed_value(key, previous, current) for key in RESEAL_STABLE_KEYS
                    if key not in {"harness", "argv", "retry_brief"})
             or current.get("task") != recovery_task(record, source, history)):
         return False

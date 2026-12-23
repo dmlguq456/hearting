@@ -8,10 +8,12 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import selectors
 import signal
 import subprocess
+import sys
 import frame_repository
 import threading
 import time
@@ -556,7 +558,14 @@ def pid_namespace_evidence(
     status_path: Path = Path("/proc/self/status"),
     init_comm_path: Path = Path("/proc/1/comm"),
 ) -> dict[str, str]:
-    """Return bounded, non-sensitive evidence used by lifecycle selection."""
+    """Return bounded, non-sensitive evidence used by lifecycle selection.
+
+    macOS has one process table and no PID namespaces, so a launcher there always
+    sees what the host sees.
+    """
+    if sys.platform == "darwin":
+        return {"lifecycle_selector_source": "host-like", "lifecycle_nspid_width": "1",
+                "lifecycle_pid1_class": "system-init"}
     width = 0
     nspid_state = "unreadable"
     try:
@@ -587,6 +596,16 @@ def pid_namespace_evidence(
         "lifecycle_nspid_width": str(width),
         "lifecycle_pid1_class": init_class,
     }
+
+
+def timeout_by_end(timeout: float, environ: Mapping[str, str]) -> float:
+    """``timeout``, cut to the time a worker was opened to answer by (``AGENT_DISPATCH_RUN_UNTIL``: a discussion's temporary member).
+    A detached worker's watcher ends it then (``dispatch-reap-watch.py --run-until``); one held in the foreground has this wait alone."""
+
+    until = environ.get("AGENT_DISPATCH_RUN_UNTIL") or ""
+    if not re.fullmatch(r"\d{1,12}", until):
+        return timeout
+    return max(1.0, min(bounded_foreground_timeout(timeout), float(until) - time.time()))
 
 
 def bounded_foreground_timeout(timeout: float) -> float:

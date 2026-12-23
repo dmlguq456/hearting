@@ -91,8 +91,11 @@ def resolve_session_claims(claims, successors=None, *, current_source=None):
     return sid, evidence
 
 
-def pane_process_claims(sessions, panes, bindings, *, complete=True):
-    """Consume the existing foreground pane observation; never issue another probe."""
+def pane_process_claims(sessions, panes, bindings, *, complete=True, unsupported=None):
+    """Consume the existing foreground pane observation; never issue another probe.
+
+    ``unsupported`` names a server version that has no observation to read. Its panes stay
+    ``unobserved``, and the claim says that no later read will tell more."""
     from .collectors import procscan
     out = {}
     for s in sessions:
@@ -105,7 +108,8 @@ def pane_process_claims(sessions, panes, bindings, *, complete=True):
                           and p.get("cwd") and s.cwd
                           and os.path.realpath(p["cwd"]) == os.path.realpath(s.cwd)]
             if not complete and (candidates or panes is None and s.herdr_attached is True):
-                out[s.pid] = {"verdict": "unobserved", "proc_start": s.proc_start}
+                out[s.pid] = {"verdict": "unobserved", "proc_start": s.proc_start,
+                              **({"unsupported": unsupported} if unsupported else {})}
             continue
         pane_id = next(iter(pane_ids))
         values = set()
@@ -243,6 +247,10 @@ def process_identity(pid, harness, *, live_codex=None, codex_observation=None):
 
 def _proc_stat(pid):
     try:
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            fields = procscan._stat_fields(pid)
+            return int(fields[1]), fields[19]
         with open(f"/proc/{int(pid)}/stat", "rb") as handle:
             raw = handle.read(8192)
         fields = raw[raw.rindex(b") ") + 2:].split()
@@ -253,8 +261,8 @@ def _proc_stat(pid):
 
 def _proc_argv(pid, *, max_bytes=32768):
     try:
-        with open(f"/proc/{int(pid)}/cmdline", "rb") as handle:
-            raw = handle.read(max_bytes + 1)
+        from .collectors import procscan
+        raw = procscan._raw_cmdline(int(pid), max_bytes + 1)
     except (OSError, ValueError):
         return None
     if not raw or len(raw) > max_bytes:
@@ -395,7 +403,11 @@ def launch_context(pid, harness, session_id):
         return None
     argv = _proc_argv(pid)
     try:
-        cwd = os.readlink(f"/proc/{pid}/cwd")
+        if sys.platform == "darwin":
+            from .collectors import procscan
+            cwd = procscan._read_cwd(pid)[0] or None
+        else:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         cwd = None
     _parent, after = _proc_stat(pid)

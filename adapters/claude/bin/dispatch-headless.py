@@ -392,7 +392,7 @@ def dispatch_prompt(
     )
     sync_wait_clause = ""
     if owner_standard_plus and supervised:
-        sync_wait_clause = supervised_owner_prompt()
+        sync_wait_clause = supervised_owner_prompt(args)
     elif owner_standard_plus:
         sync_wait_clause = (
             "Checked polling fallback (Claude session-resume bridge unavailable): poll "
@@ -891,7 +891,7 @@ def resolve_completion_delivery(args: argparse.Namespace) -> str:
 
 def initialize_supervised_owner_input(args: argparse.Namespace, jobs: Path) -> None:
     WRAPPER_COMMON.initialize_owner_input_when(
-        args, jobs, supervised=args.resolved_completion_delivery == "session-resume-supervised", input_kind="claude-next-turn")
+        args, jobs, supervised=args.resolved_completion_delivery == "session-resume-supervised", input_kind="claude-active-turn")
 
 
 def completion_lease_path(args: argparse.Namespace) -> Path:
@@ -1181,7 +1181,7 @@ def main(argv: list[str]) -> int:
         args.artifact_root = resolve_artifact_root(args.worktree)
         args.runtime_dir = WRAPPER_COMMON.prepare_runtime_root(
             args.artifact_root, repository_kind=args.repository_kind, source_root=args.worktree)
-        args.raw_data_dir = WRAPPER_COMMON.prepare_raw_data_root(
+        args.raw_data_dir, args.raw_data_source = WRAPPER_COMMON.prepare_raw_data_root_with_source(
             args.artifact_root, args.runtime_dir, source_root=args.worktree)
         args.report_bundle_root = resolve_report_bundle_root(args.route_file, args.route_node)
     except ValueError as e:

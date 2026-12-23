@@ -26,6 +26,7 @@ import artifact_index
 import artifact_lifecycle
 import artifact_locator
 import artifact_manifest
+import artifact_raw_audit
 import route_identity
 import route_lineage
 import dispatch_lock_order
@@ -82,6 +83,26 @@ def _authorize_active_cleanup(root: Path, operation: str, target: Path, cycle_id
         dispatch_terminal_commit.require_current_cleanup(operation, target=target, cycle_id=cycle_id)
     except dispatch_terminal_commit.TerminalCommitError as exc:
         raise ProducerError("cleanup-scope-violation", exc.detail) from exc
+
+
+def _raw_data_warning(facts: Iterable[Any], bundle_trees: Iterable[Any]) -> Optional[str]:
+    """One line when the sealed outputs hold raw-data candidates past the audit thresholds."""
+    files = total = largest_bytes = 0
+    largest = None
+    for rel, _digest, size in facts:
+        kind = artifact_raw_audit.classify(rel, size)
+        if artifact_raw_audit.is_candidate_kind(kind) and kind != "jsonl":
+            files += 1
+            total += size
+            if size > largest_bytes:
+                largest, largest_bytes = rel, size
+    for tree in bundle_trees:
+        body = tree.body
+        files += int(body.get("file_count", 0))
+        total += int(body.get("total_bytes", 0))
+        if largest is None:
+            largest = tree.directory
+    return artifact_raw_audit.warning_line(files, total, largest, largest_bytes)
 
 
 def _finalize(
@@ -623,6 +644,9 @@ def _finalize(
         }
         if root_report_moves:
             sealed_result["root_report_moves"] = root_report_moves
+        raw_warning = _raw_data_warning(facts, bundle_trees)
+        if raw_warning:
+            sealed_result["raw_data_warning"] = raw_warning   # advice only: the seal is never blocked
         if skipped_continuations:
             sealed_result["skipped_continuations"] = skipped_continuations
         if reservation != "absent":

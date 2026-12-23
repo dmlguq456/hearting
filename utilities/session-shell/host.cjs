@@ -72,6 +72,7 @@ const settingsPopup=require('./settings-popup.cjs');
 const statusList=require('./status-list.cjs');
 const backlogBoard=require('./backlog-board.cjs');
 const boardLine=require('./board-line.cjs');
+const composerKeys=require('./composer-keys.cjs');
 let displayConfiguration={...panelView.defaults};
 try{displayConfiguration=JSON.parse(process.env.HEARTING_SHELL_LAYOUT||'{}');}catch{}
 // Spec rule 49 (d): a window too narrow for the open panel starts with it folded.
@@ -260,6 +261,9 @@ let pick = null, pressed = null;
 // The screen revision the native had painted when its last native-bound byte arrived, and when
 // (monotonic ms) it arrived. A successor counts from its own start: it knows no earlier key's time.
 let keyRevision = -1, keyAt = performance.now();
+// The same revision for the last key that moved `typed`: a key that types nothing (an Esc pressed
+// again over a box the first one emptied) owes no paint of its own.
+let typedRevision = -1;
 // The input frontier after the last byte that may have put a character into the composer (text, a
 // paste, an Enter, a key whose meaning the native decides). Bytes after it are keys and reports that
 // cannot (QUIET_KEY): once they are quiet, an empty composer on screen needs no repaint after them.
@@ -270,6 +274,16 @@ let typed = 0;
 // it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
 // deciding whether the native owes a repaint (R2 review: one frontier served both before).
 let edited = 0;
+// What those keys may have left there that an empty-looking box does not show (`composer-keys.cjs`).
+let composer = composerKeys();
+// The native's caret, for the screen reading that proves such a box empty, and what makes it doubtful.
+// Codex and OpenCode show their caret only where the keys go (an OpenCode dialog takes it or hides
+// it); Claude parks a hidden one in its composer, focused or not.
+function composerCaret() {
+  if(harness!=='claude'&&!cursorVisible)return {};
+  const buffer=terminal.buffer.active;
+  return {caret:[buffer.cursorX,buffer.baseY+buffer.cursorY-buffer.viewportY],caretDoubt:composer.doubt()};
+}
 // True while every key since the last printable one is a delete key (Backspace,
 // Delete, Ctrl-U): the person erased the draft, so a layout read of the painted
 // screen may be believed again (designer A, 2026-12-14). A boolean over key
@@ -277,8 +291,8 @@ let edited = 0;
 let eraseStreak = false;
 // The frontier of the last mouse report the native read (a click's press or release: QUIET_KEY,
 // so `typed` does not move for it). A click can move OpenCode's focus to a dialog or its terminal
-// pane while the composer still reads empty, so its quiet settle below excludes a mouse report
-// taken after the last submitted turn; that turn's frontier passing it clears the exclusion.
+// pane while the composer still reads empty, so after one only its caret in the composer proves
+// that box empty (`composerTouched`).
 let moused = 0;
 // Why the last reading kept the window from taking a message (`status().hold`): what this host
 // knows, for the sender's record (`peer-message` pending row `held`). Empty while it takes one.
@@ -297,6 +311,8 @@ const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // native repaints its old screen before the keys' own. Only compared at a reading that comes anyway
 // (a courier pass's status, an idle transition); nothing waits for it.
 const KEY_QUIET_MS = 2000;
+// A terminal sends an Alt or cursor key's bytes together; an Esc followed later than this is one key.
+const LONE_ESC_MS = 100;
 let last = [], nativeLast = [], nativeGap = [], footer = '', footerSegments = [], footerLast = '\0', panelRows = [], panelLines = [], projectionKey = '';
 let sourceError, fleetView,blockCursor;
 const deliveries = new Map(), calls = new Map(), watchers = new Map(), displayVTs = new Set(), retireKeys = new Set();
@@ -513,7 +529,8 @@ function readAction(extra,operation='action',own=false) {
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
     // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save;
     // 12-10: and its line step, the same)
-    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='steward'||
+    // (12-22: so is the settings window's one look at the agent CLIs: each CLI's own check ends by itself, and the window never waits on it)
+    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='harness-settings'||operation==='steward'||
       operation==='board'&&(extra.step==='save'||extra.step==='line');
     const timer=writing?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
@@ -820,15 +837,18 @@ let table=null,tableAsking=false,tableAgain=false;
 // own route box laid at the popup's width (`panelView.routesBody`); a reading follows either way and replaces it.
 let routePopup=null;
 // 11-15 (design 2): the status popup first, as its button stands at the panel's head (the REPO row).
-// 11-20 (the person: "메모리 ... 메시지 처럼 팝업이 가능하게"): MEM opens a popup of the same frame and keys as MESSAGES', its rows drawn from the
-// records the panel already holds (`panelView.memoryBody`): no reading, no new kind of popup.
+// 11-20 (the person: "메모리 ... 메시지 처럼 팝업이 가능하게"): MEM opens a popup of the same frame and keys as MESSAGES'; 12-22: the same list, its
+// newest records read when it opens (`askTable`), the panel's own five standing until they come (`panelView.memoryEntries`).
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
 const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
+// 12-22: DISCUSSION, the record of the discussion with the person, is no section of the ←→ cycle, as RESULTS is none: a press on its box
+// opens it. It is read when it opens and again when the record changed (`refreshPopups`).
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory',DISCUSSION:'discussion'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
-const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD';
+// (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
+const listed=kind=>kind==='STATUS'||kind==='BACKLOG'||kind==='BOARD'||kind==='MESSAGES'||kind==='MEM';
 const headed=kind=>kind==='STATUS'||kind==='BOARD';
 // 11-18: the width kind of a table popup: the routes popup stands wider (`panelView.popupWidth`), the others as a table; the question popup is `question`.
 const tableKind=name=>name==='ROUTE'?'route':'table';
@@ -903,7 +923,7 @@ function askStatus(dirty=false,routes=statusRoutes()){
     if(changed||dirty)statusGeneration++;
     if(observeFiles([...lastWatch,...statusTargets]))queueProjection();
     panelModel={...panelModel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc()};
-    if(listed(table?.kind)&&(changed||dirty))askTable();
+    if(listed(table?.kind)&&table.kind!=='MEM'&&(changed||dirty))askTable();
     queueDisplay();
   }).finally(()=>{statusAsking=false;if(statusAgain)askStatus(statusAgainDirty);});
 }
@@ -917,11 +937,67 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions),MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list((m.requests||[]).filter(q=>q?.topic!==true))||list(m.discussions)||!!m.requests_past,MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
 function label(name,fallback){return panelModel.labels?.[name]||fallback;}
+// 12-18: the finished results the panel holds (past the counted current routes), newest first --
+// the rows the ROUTE box folds into its `+N` button and the RESULTS popup lists whole.
+function finishedResults(panel=panelModel){
+  const routes=Array.isArray(panel.routes)?panel.routes:[];
+  const counted=routes.slice(0,Math.max(0,panel.route_count??routes.length));
+  return routes.slice(counted.length)
+    .filter(r=>r&&typeof r==='object'&&r.state==='done'&&r.outcome&&typeof r.id==='string'&&r.id)
+    .sort((a,b)=>((b.result_at||0)-(a.result_at||0)));
+}
+// 12-18: close finished results by id (the panel row's ✕, a popup row's ✕, `x`/`a` there): they
+// leave the panel at once and are written to the closed-results record through the backend; the
+// next projection reads the record, and the reload after the write settles it for good.
+function resultsDismiss(ids){
+  const wanted=new Set((Array.isArray(ids)?ids:[ids]).filter(id=>typeof id==='string'&&id));
+  if(!wanted.size)return;
+  const closing=finishedResults().filter(r=>wanted.has(r.id));
+  if(!closing.length)return;
+  panelModel={...panelModel,routes:(panelModel.routes||[]).filter(r=>!(r&&wanted.has(r.id)))};
+  if(table&&table.kind==='RESULTS'){
+    const left=finishedResults().length;
+    if(Number.isInteger(table.sel))table.sel=Math.max(0,Math.min(table.sel,Math.max(0,left-1)));
+  }
+  queueDisplay();
+  source('dismiss-results',{results:closing.map(r=>({id:r.id,result_at:Number.isFinite(r.result_at)?r.result_at:null,passed:r.passed===true||r.outcome_key==='lvl_g'}))})
+    .then(()=>queueProjection());
+}
+function resultsCloseSel(t){
+  const ids=t.resultIds||finishedResults().map(r=>r.id),id=ids[Math.max(0,Math.min(t.sel||0,ids.length-1))];
+  if(id)resultsDismiss([id]);
+}
+function resultsCloseAll(t){resultsDismiss(finishedResults().map(r=>r.id));}
+function resultsMove(t,delta){
+  const ids=t.resultIds||finishedResults().map(r=>r.id);
+  if(!ids.length)return;
+  t.sel=Math.max(0,Math.min(ids.length-1,(Number.isInteger(t.sel)?t.sel:0)+delta));
+  const space=Math.max(1,t.space||8);
+  if(t.sel<t.scroll)t.scroll=t.sel;
+  else if(t.sel>=t.scroll+space)t.scroll=t.sel-space+1;
+  queueDisplay();
+}
+// The RESULTS popup's rows: `resultsBody`'s, the row stood on tinted, each row's ✕ its press.
+function resultsRows(t,inner){
+  const rows=panelView.resultsBody({model:panelModel,columns:inner,cellWidth,configuration:displayConfiguration});
+  t.resultIds=Array.isArray(rows.ids)?rows.ids:[];
+  if(!Number.isInteger(t.sel)||t.sel<0||t.sel>=t.resultIds.length)t.sel=0;
+  t.hits=[];
+  rows.forEach((row,i)=>{
+    if(i===t.sel)row.forEach(p=>{p.tint=true;});
+    let at=0;
+    for(const p of row){const w=cellWidth(String(p.text));
+      if((p.role==='button'||String(p.text).trim()==='[✕]')&&String(p.text).includes('✕')&&t.resultIds[i])
+        t.hits.push({row:i,left:at,right:at+w-1,action:['dismiss-result',t.resultIds[i]]});
+      at+=w;}
+  });
+  return rows;
+}
 // The popup's own words: its keys, for this kind (the panel fold key says which way it goes).
 function tableGuide(kind){
   const own=kind==='ROUTE'?label(table?.page?table.basis?'popup_basis':'popup_route_page':'popup_route','↑↓ route · Enter open')
@@ -930,7 +1006,10 @@ function tableGuide(kind){
     // (the document read whole has the keys every popup has: its Esc goes back to the list, and Enter does too)
     // 11-26: the backlog's board names its own keys too (`k/a/d` group, `t` state, `/` find, Home/End); 11-29 adds `o` (topic).
     :kind==='BACKLOG'&&table?.board&&table.screen!=='full'?label('popup_backlog','↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End')
-    :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open'):'';
+    :listed(kind)&&table?.listing&&table.screen!=='full'?label('popup_status','↑↓ · Enter open')
+    // (12-22: a topic with rounds has folds; a record without any keeps the keys every popup has)
+    :kind==='DISCUSSION'&&(table?.hits||[]).length?label('popup_discussion','Enter open or close every ▸'):'';
+  if(kind==='RESULTS')return [label('popup_results_keys','↑↓ move · Enter/x close · a close all')];
   if(kind==='STEWARD')return [label('popup_steward','↑↓ · Space/Enter check or press · Esc close')];
   // (12-09: on its list screen the board names ↑↓ and Enter as the status list does; a file an item links to has the keys every popup has.
   // 12-10: its line keys `a` `c` `x` with `e` and `q`, and while its input line stands that line's keys alone)
@@ -973,7 +1052,8 @@ function tableTitle(kind){
     return whole.startsWith(word)&&whole.length>word.length?[dim(word),{text:whole.slice(word.length)}]:[dim(whole)];}
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
-  if(kind==='MEM'||kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
+  if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
+  if(kind==='SHELL'||kind==='SCHEDULED'||kind==='DISCUSSION')return [dim(kind)];
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
@@ -989,8 +1069,9 @@ function staleWords(stale){
 }
 function tableRows(inner){
   const t=table;
-  if(t.kind==='MESSAGES')return [...panelView.messagesBody({model:panelModel,columns:inner,cellWidth}),...actionLines];
-  if(t.kind==='MEM')return panelView.memoryBody({model:panelModel,columns:inner,cellWidth});
+  if(t.kind==='RESULTS')return resultsRows(t,inner);
+  if(t.kind==='MESSAGES'){t.listing=messagesListing(t,inner);return [...listRows(t,t.listing,inner),...actionLines];}
+  if(t.kind==='MEM'){t.listing=memoryListing(t,inner);return listRows(t,t.listing,inner);}
   if(t.kind==='SHELL')return panelView.shellBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SCHEDULED')return panelView.scheduledBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='NOW')return nowRows(t);
@@ -1007,11 +1088,9 @@ function tableRows(inner){
     // (12-09: the memo board's list stands under its summary lines, not a line to choose; 12-10: its input line in its place while one
     // stands, `boardLined`, and what its last edit came to on the popup's top row, `popupNow`)
     const entries=t.kind==='BOARD'?[...(Array.isArray(t.head)&&t.head.length?[{rows:t.head}]:[]),...(t.line?boardLined(t,inner):t.listing)]:t.listing;
-    const view=statusList.layout(entries,t,{width:inner,measure:cellWidth});
-    if(view.fellBack&&t.sel!==view.sel){t.sel=view.sel;t.scroll=0;}
-    t.listView=view;t.hits=statusList.hits(view);
-    if(t.line)t.lineAt=view.rows.findIndex(row=>row.some(part=>part.boardLine));
-    return view.rows;
+    const shown=listRows(t,entries,inner);
+    if(t.line)t.lineAt=shown.findIndex(row=>row.some(part=>part.boardLine));
+    return shown;
   }
   // The document read whole of a page that has a list screen: its own answer (`part: 'doc'`), Fleet's lines above it.
   // (12-10: with no board, `a`'s input line under the board's rows)
@@ -1022,7 +1101,98 @@ function tableRows(inner){
   }
   return t.rows;
 }
-// The status popup is on its list screen (a generated campaign page; the document read whole is `full document ›`).
+// A list screen's rows for the popup's own state, its view and presses kept beside them.
+function listRows(t,entries,inner){
+  const view=statusList.layout(entries,t,{width:inner,measure:cellWidth});
+  if(view.fellBack&&t.sel!==view.sel){t.sel=view.sel;t.scroll=0;}
+  t.listView=view;t.hits=statusList.hits(view);
+  return view.rows;
+}
+// 12-22: the messages popup's list as the panel's values are now, the opened ones with their rows.
+function messagesListing(t,inner=Math.max(1,t.width-4)){return panelView.messagesEntries({model:panelModel,columns:inner,cellWidth,open:t.items,configuration:displayConfiguration,past:pastList(t)});}
+// 12-22: the messages popup's past ones: what closed in the last seven days and does not stand in its list above any more. Read only as the
+// person gets there, a small answer each, one at a time, by the popup's own held backend: how many there are when the popup opens (and once more
+// when the panel says that changed, `requests_past`), the lines once unfolded (`PAST_ROWS` at a time), one's content once it is opened. A
+// drawing and a projection read nothing. `t.past`: `items` as read (null before), the lines and contents by id (null: could not be read),
+// `most` lines shown, `next` the first one `+N more` brings; `unread`: the last read did not come, and the next press asks again.
+const PAST_ROWS=30;
+function pastList(t){
+  const p=t.past,of=v=>Array.isArray(v)?v:[];if(!p||!panelModel.requests_past)return null;
+  const above=new Set([...of(panelModel.requests),...of(panelModel.discussions)].flatMap(r=>r?[r.id,r.discussion]:[]));
+  const items=p.items&&p.items.filter(i=>!above.has(i.id)&&p.rows[i.id]!==null);
+  return items&&!items.length?null:{...p,items,open:t.fold.has('past')};
+}
+function askPast(t){
+  const sign=panelModel.requests_past||'',p=t.past=t.past||{items:null,rows:{},whole:{},most:PAST_ROWS,next:0,sign:'',asking:false,unread:false};
+  if(!sign||p.asking||p.unread)return;
+  const columns=Math.max(20,Math.min(200,panelView.popupWidth(cols,'table')-4)),selected=selection,list=pastList(t),shown=list?.open?(list.items||[]).slice(0,p.most):[];
+  const lines=shown.filter(i=>p.rows[i.id]===undefined).slice(0,PAST_ROWS);
+  // (a body's drawn tables are of one width: at another it is read again)
+  const opened=shown.find(i=>t.items.has('i:past:'+i.id)&&(p.whole[i.id]===undefined||p.whole[i.id]?.body_parts&&p.whole[i.id].columns!==columns));
+  const [part,asked]=p.sign!==sign?['count',[]]:lines.length?['rows',lines]:opened?['detail',[opened]]:['',[]];
+  if(!part)return;
+  p.asking=true;
+  heldRead('MESSAGES',{kind:'past',part,columns,...(asked.length?{ids:asked.map(i=>i.of||i.id)}:{})},12000).then(result=>{
+    p.asking=false;
+    if(table!==t)return;
+    // (another session, or this one selected again: what was read is not carried over)
+    if(selected!==selection){t.past=null;askPast(t);queueDisplay();return;}
+    if(part==='count'){
+      p.sign=sign;
+      if(result?.ok&&Array.isArray(result.items)){
+        const was=new Map((p.items||[]).map(i=>[i.id,i.at]));p.items=result.items;
+        for(const i of p.items)if(was.get(i.id)!==i.at){delete p.rows[i.id];delete p.whole[i.id];}
+      }else if(!p.items){p.sign='';p.unread=true;}
+    }else if(part==='rows'){
+      if(result?.ok&&Array.isArray(result.rows))for(const i of asked)p.rows[i.id]=result.rows.find(r=>r.id===i.id)||null;
+      else p.unread=true;
+    }else p.whole[opened.id]=result?.ok&&result.item?{...result.item,columns}:null;
+    pastSettle(t);askPast(t);queueDisplay();
+  });
+}
+// Where the choice stands once lines came: the first one `+N more` brought; under the head just unfolded, as many lines as the popup has room for.
+function pastSettle(t){
+  const p=t.past,next=p.next&&pastList(t)?.items?.[p.next];
+  if(next&&p.rows[next.id]&&t.sel==='a:past'){t.sel='i:past:'+next.id;p.next=0;t.reveal=true;}
+  if(t.sel==='h:past'&&t.fold.has('past')){t.listing=messagesListing(t);t.scroll=statusList.layout(t.listing,t).at;t.reveal=true;}
+}
+// After a press on one of its lines: the head unfolded or folded, `+N more`, one opened or closed.
+function pastPress(t,key){
+  const p=t.past;if(!p||!/^[hia]:past(:|$)/.test(key))return;
+  p.unread=false;
+  if(key==='a:past'&&!p.next){p.next=p.most;p.most+=PAST_ROWS;}
+  const id=key.slice(7);if(p.whole[id]===null&&!t.items.has(key))delete p.whole[id];
+  pastSettle(t);askPast(t);
+}
+// 12-22: the MEM popup's list: the records read for it, or the panel's five while there are none. (Made again only when what it is made of
+// changed, as the board's entries: a drawing does not lay ninety records out again.)
+function memoryListing(t,inner=Math.max(1,t.width-4)){
+  const key=JSON.stringify([inner,t.error===true,[...t.items],new Date().toDateString()]),made=t.memoryMade;
+  if(made&&made.model===panelModel&&made.records===t.records&&made.key===key)return made.entries;
+  const entries=panelView.memoryEntries({model:panelModel,records:t.records||null,failed:t.error===true,columns:inner,cellWidth,open:t.items});
+  t.memoryMade={model:panelModel,records:t.records,key,entries};return entries;
+}
+// Its answer: the first one brings the record it was opened on into view, a later one leaves the row being read where it stands.
+function memoryAnswer(t,result){
+  const at=()=>statusList.layout(memoryListing(t),t).at,first=!t.records,before=at();
+  t.records=Array.isArray(result.records)?result.records:[];t.listing=memoryListing(t);
+  if(first&&t.items.size)t.reveal=true;else if(t.scroll)t.scroll=Math.max(0,t.scroll+at()-before);
+}
+// Where the messages popup opens: a request pressed (`request:<id>`) stands chosen and open, a discussion (12-16, `discussion:<id>`) chosen at the
+// top; else the first request, its group's name on the first row, the discussions' long texts above it (none: the top).
+function messagesOpen(t,open){
+  t.screen='list';t.listing=messagesListing(t);
+  const has=key=>t.listing.some(e=>e.key===key),asked=open.startsWith('request:')?'i:'+open.slice(8):open?'h:'+open:'';
+  if(has(asked)){
+    t.sel=asked;
+    if(asked.startsWith('i:'))t.items.add(asked);else t.scroll=statusList.layout(t.listing,t).at;
+    return;
+  }
+  const first=t.listing.find(e=>/^i:(?!m:)/.test(e.key||''));
+  t.sel=(first||t.listing.find(e=>e.key)||{}).key||'';
+  if(first)t.scroll=Math.max(0,statusList.layout(t.listing,t).at-1);
+}
+// The status popup is on its list screen (a generated campaign page; the document read whole is `full document`).
 function statusListing(t){return !!t&&listed(t.kind)&&!!t.listing&&t.screen==='list';}
 // The backlog board's entries (`backlog-board.cjs`) at `inner` cells (the popup's inside; before the first drawing, its width's). The same board,
 // grouping, state shown, what is found and width give the entries made last (a drawing does not lay a long backlog out again).
@@ -1142,7 +1312,7 @@ function nowRows(t){
 function popupNow(){
   if(!popupShown())return null;
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
-  const names=sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
+  const names=table&&(table.kind==='RESULTS'||table.kind==='DISCUSSION')?[...sections(),table.kind]:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
@@ -1317,6 +1487,7 @@ function askTable(){
       // Basis rows are always read on demand. readAt dates the route collection behind them.
       if(reuse&&!basisAsked&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
     }
+    if(t.kind==='MEM'){memoryAnswer(t,result);queueDisplay();return;}
     if(status){
       // The first screen is `part: 'list'`: for a generated campaign page the page's list screen (what was chosen and opened is kept by
       // the lines' own ids; a line the page no longer has falls to the top) and none of its rows, the document read whole being the
@@ -1365,7 +1536,7 @@ function askTable(){
   }).finally(()=>{
     tableAsking=false;
     if(tableAgain)askTable();
-    // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document ›` is opened
+    // Fleet's lines stand above the document read whole: on a list screen neither are asked for until `full document` is opened
     // (and a page read again while that is on screen asks for its document and Fleet's lines again, as the popup always did).
     // (12-09: the memo board's summary lines stand over its list screen too)
     else if(headed(t.kind)&&loaded&&(!t.listing||t.kind==='BOARD'))askFleet();
@@ -1380,7 +1551,7 @@ function keepStatus(t,generation){
     fleetGeneration:t.fleetGeneration,fleetWidth:t.fleetWidth,width:t.width,generation};
 }
 // The document read whole of a page with a list screen: the document's own answer (`part: 'doc'`, the rows and budget it always had),
-// asked for when `full document ›` is opened and again when the page is read again while that is on screen; Fleet's lines follow it.
+// asked for when `full document` is opened and again when the page is read again while that is on screen; Fleet's lines follow it.
 // One at a time like Fleet's; an answer for another width or page, a gone popup or another session is not kept.
 let docAsking=false,docAgain=false,docWidth=0,docGeneration=0;
 function askDoc(){
@@ -1612,17 +1783,16 @@ function openPopup(name,open='',page=false){
   if(name==='ROUTE'&&!table.loaded)Object.assign(table,routeFirst(table)||{});
   if(block.focused)block.leave();
   if(name==='MESSAGES'){
-    blockAction('r');
-    // 12-16: the popup reads the discussions first; it opens on the requests after them where there are any (a request to answer is
-    // never read after their long texts), and a press on a discussion's box opens it on that discussion (`popup:MESSAGES:discussion:<id>`).
-    const at=(panelView.messagesBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||{})[open||'requests'];
-    if(Number.isInteger(at)&&at>0)table.scroll=at;
+    // (12-22: the deliveries' own records, `peer-message ref=…`, are read under the list by `r` alone: each message says its delivery already)
+    askPast(table);
+    messagesOpen(table,open);
   }
   else if(name==='SHELL'||name==='SCHEDULED'){}
   else if(name==='MEM'){
-    // The popup opens on the record pressed (`popup:MEM:<n>`): its head is the first row on screen.
-    const at=Number(open),starts=panelView.memoryBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||[];
-    if(Number.isInteger(at)&&at>0&&at<starts.length)table.scroll=starts[at];
+    // The record pressed (`popup:MEM:<n>`, the panel's nth) stands chosen and open; the head's press opens at the top.
+    const id=open?panelModel.memory_items?.[Number(open)]?.id:'';
+    table.screen='list';table.sel=id?'i:mem:'+id:'';if(id)table.items.add(table.sel);
+    table.listing=memoryListing(table);askTable();
   }
   else if(!kept)askTable();
   queueDisplay();
@@ -1667,10 +1837,12 @@ function moveRow(delta){
   // 11-21: on the status popup's list screen the keys move the chosen line (the document read whole scrolls as before).
   if(statusListing(t)){
     const to=statusList.neighbour(statusList.layout(t.listing,t),delta);
-    if(to&&to!==t.sel){t.sel=to;t.reveal=true;queueDisplay();}
-    return;
+    // (12-22: at an end of the list the key reads on over the rows past the last line to choose, as the delivery reading under the messages)
+    if(to&&to!==t.sel){t.sel=to;t.reveal=true;}else t.scroll=Math.max(0,t.scroll+delta);
+    queueDisplay();return;
   }
   if(t.kind==='NOW'&&!t.page){moveSel(delta);return;}
+  if(t.kind==='RESULTS'){resultsMove(t,delta);return;}
   if(t.kind==='ROUTE'&&!t.page&&t.routes.length){
     const at=t.routes.indexOf(t.open),next=at<0?(delta>0?0:t.routes.length-1):Math.max(0,Math.min(t.routes.length-1,at+delta));
     if(t.routes[next]!==t.open){t.open=t.routes[next];t.follow=true;askTable();}return;
@@ -1680,6 +1852,8 @@ function moveRow(delta){
 // Enter: the unfolded route's page (Fleet's route page) and back to the table.
 function enterRow(){
   const t=table;if(!t)return;
+  if(t.kind==='RESULTS'){resultsCloseSel(t);return;}
+  if(t.kind==='DISCUSSION'){if((t.hits||[]).length)discussionFold(t,t.open==='all'?'':'all');return;}
   if(t.kind==='NOW'){enterNow(t);return;}
   if(listed(t.kind)&&t.listing){if(t.screen==='full'||t.screen==='link')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
   // (A popup opened on a route's page has not followed the unfolded row yet: back at the table it does.)
@@ -1692,6 +1866,12 @@ function enterRow(){
     }
     askTable();
   }
+}
+// 12-22: what is unfolded in the discussion's popup (`1,doc`; Enter: `all`, then none), drawn by the backend with it open or shut.
+function discussionFold(t,open){t.open=open;askTable();}
+function discussionPress(t,key){
+  const shown=t.open==='all'?(t.hits||[]).map(h=>h.action[1]):String(t.open||'').split(',').filter(Boolean);
+  discussionFold(t,(shown.includes(key)?shown.filter(k=>k!==key):[...shown,key]).join(','));
 }
 // A route page's work basis (`e`, or a press on its line) and back: what each worker's kept input held, beside what memory
 // says now. Read only when opened (never kept for the next opening); the page comes back as it stood.
@@ -1707,13 +1887,13 @@ function leaveBasis(t){
   queueDisplay();askTable();
 }
 // 11-21: Enter or a press on a line of the status popup's list screen. A heading or `all N ▸` opens or closes its group, an item
-// its whole text, and `full document ›` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
+// its whole text, and `full document` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
 // goes back to the list, on the line it left.
 function statusActivate(t,key){
   const did=statusList.press(t,statusList.layout(t.listing,t),key);
   if(did==='full')statusFull(t);
   else if(did==='link')boardLink(t,key);
-  else if(did){t.reveal=true;if(did==='item')askDetail(t,key);queueDisplay();}
+  else if(did){t.reveal=true;if(did==='item')askDetail(t,key);if(t.kind==='MESSAGES')pastPress(t,key);queueDisplay();}
 }
 // 11-21: an item of the backlog whose indented lines are not in the list answer (`lazy`, the titles being all the answer carries) has them asked for
 // when it is opened (`part: 'detail'`, one small read), and kept in `t.more` for the as long as the list stands. One ask per item at a time; an answer
@@ -1734,9 +1914,13 @@ function askDetail(t,key){
   });
 }
 // PgUp/PgDn on the list screen move the chosen line a screen on (the window follows it), so the line Enter opens is the one in view.
+// (12-22: a chosen line longer than the screen, a long request opened, is read to its end first; at an end of the list the window goes on alone)
 function moveLines(t,delta){
-  const to=statusList.jump(statusList.layout(t.listing,t),delta);
-  if(to&&to!==t.sel){t.sel=to;t.reveal=true;queueDisplay();}
+  const v=t.listView,rest=v&&v.sel===t.sel&&v.span>t.space?delta>0?v.at+v.span-t.scroll-t.space:t.scroll-v.at:0;
+  const to=rest>0?'':statusList.jump(statusList.layout(t.listing,t),delta);
+  if(to&&to!==t.sel){t.sel=to;t.reveal=true;}
+  else t.scroll=Math.max(0,t.scroll+(rest>0?Math.sign(delta)*Math.min(rest,Math.abs(delta)):delta));
+  queueDisplay();
 }
 // The document read whole: its own answer, unless the one the popup has is of this page and width (asked for when the popup was here
 // before, and kept), then Fleet's lines, unless those are the page's and width's too.
@@ -2274,14 +2458,19 @@ function observeFiles(paths) {
 // route rows change, never on a timer.
 let popupKeys={};
 function refreshPopups(panel){
-  const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label])};
+  const keys={NOW:JSON.stringify(panel.now||''),ROUTE:JSON.stringify([(Array.isArray(panel.routes)?panel.routes:[]).map(r=>[r.id,r.title,r.state,r.kind,r.stage,r.outcome,r.elapsed]),panel.route_label]),
+    MEM:JSON.stringify((Array.isArray(panel.memory_items)?panel.memory_items:[]).map(m=>m&&m.id))};
+  keys.DISCUSSION=JSON.stringify((Array.isArray(panel.directions)?panel.directions:[]).filter(d=>d?.kind==='talk').map(d=>[d.path,d.stamp,d.rows]));
   const changed=name=>popupKeys[name]!==undefined&&popupKeys[name]!==keys[name];
   const route=table&&table.kind==='ROUTE'&&changed('ROUTE');
   // A standing NOW list reads again when this session's NOW changed (the read it holds is still the one shown).
   const now=table&&table.kind==='NOW'&&!table.page&&table.list&&changed('NOW');
+  // (12-22: the MEM popup's list when the panel's own newest records changed)
+  const mem=table&&table.kind==='MEM'&&changed('MEM');
+  const talk=table&&table.kind==='DISCUSSION'&&changed('DISCUSSION');
   // The key is in place before the reading it starts, so what it reads is kept under the key it stands for.
   popupKeys=keys;
-  if(route||now)askTable();
+  if(route||now||mem||talk)askTable();
 }
 async function projection() {
   if(!sid||ended||relay||succeeding)return;if(projecting){projectionPending=true;return;}
@@ -2317,6 +2506,8 @@ async function projection() {
     const key=JSON.stringify([harness==='claude'?null:[data.footer,data.segments],data.lines,data.block,data.questions,data.help,data.native_footer,data.panel,
       harness==='codex'?[displayValues.model,displayValues.effort]:null,cols,expanded,currentDelivery,heldBytes,state,shownState(),upgradeNoteNow()]);
     if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
+    // (the messages popup's past ones: asked only when what is past changed, or a line or a content of them is still to read)
+    if(table?.kind==='MESSAGES')askPast(table);
   }finally{projecting=false;if(projectionPending)queueProjection();}
 }
 // Claude's statusline row may be blanked only while this visible panel paints
@@ -2448,18 +2639,16 @@ async function refreshReadiness() {
   // seen empty that cannot have typed into it (`typed` has not moved: a lone
   // Esc, cursor keys, a click, the terminal's own replies) owe no repaint: they
   // change nothing on screen, so waiting for one waited for the next prompt
-  // (11-16, the same window after an Esc). OpenCode's typed keys still wait for the next
-  // submitted turn: its focus can leave the composer while the composer still
-  // reads empty (a dialog over the transcript, its terminal pane). Untyped keys settle there
-  // too, once quiet and the readiness reading below rechecks empty, except a mouse report taken
-  // after the last submitted turn (`moused` past `submitted`): a click can move that focus while
-  // the composer still reads empty, and a dialog's or pane's screen can read ready (see above).
+  // (11-16, the same window after an Esc). OpenCode's focus can leave the composer while the
+  // composer still reads empty (a dialog over the transcript, its terminal pane): after a typed
+  // key or a click its reading needs the caret in the composer (`composerCaret`), so its keys
+  // settle as the other harnesses' do (12-22: a window whose draft was cleared by hand could
+  // not be retired until its next turn).
   // NOTE: OpenCode peer rows no longer enter by this screen inject (`deliver_pending` leaves them to
   // the plugin path), so this settle reading is not used by the OpenCode peer path.
   const inputSettled=nativeEpoch===0||(submitted>=0&&submitted===nativeEpoch);
   const untyped=typed<=Math.max(submitted,0);
-  const mouseAfterSubmit=moused>Math.max(submitted,0);
-  const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&(harness!=='opencode'||(untyped&&!mouseAfterSubmit))&&performance.now()-keyAt>=KEY_QUIET_MS;
+  const painted=!inputSettled&&(screenRevision>typedRevision||untyped)&&performance.now()-keyAt>=KEY_QUIET_MS;
   const loneEscape=keyTail==='\x1b'&&!paste;
   // A preselect pane (no SID yet) reads its composer through this same path: the
   // reading's own refusal keeps it not empty, so a draft typed just before a
@@ -2470,23 +2659,27 @@ async function refreshReadiness() {
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
   const result=await source('readiness',{screen:screenSnapshot(),state,
     // Designer A: keys typed after the last submitted turn or the person's
-    // own Enter, not ending in a delete-only streak, mean the box may hold a
-    // draft the layout read cannot tell from empty (a draft row that mimics
-    // the closing rule). An Enter that ran a local command (`/model`) starts
-    // no turn, yet it emptied the box all the same.
-    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak,
+    // own Enter mean the box may hold a draft the layout read cannot tell from
+    // empty (a draft row that mimics the closing rule); then the caret has to
+    // prove it empty. An Enter that ran a local command (`/model`) starts
+    // no turn, yet it emptied the box all the same. OpenCode's can also have
+    // opened a dialog over it, as a click can: only a turn ends its doubt.
+    composerTouched:harness==='opencode'?Math.max(edited,moused)>Math.max(submitted,0):edited>Math.max(submitted,lastEnter,0),
+    ...composerCaret(),
     ...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
-  if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);if(loneEscape)keyTail='';}
+  if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);composer.emptied();if(loneEscape)keyTail='';}
   if(empty&&state!=='idle'){state='idle';queueDisplay();queueProjection();}
   return result.ok===true||result.reason==='screen-large'?'':'unavailable';
 }
 function observeInput(data, pickerKeys=false) {
   // All keys invalidate an in-flight observation, but only native-bound bytes
   // can leave an unsubmitted native draft. Block/Fleet keys have no such bytes.
-  epoch+=data.length;empty=false;const before=nativeEpoch;
+  epoch+=data.length;empty=false;const before=nativeEpoch,typedBefore=typed;
+  // An Esc that stood alone was its own key: what the person types later is text, not its Alt key.
+  if(keyTail==='\x1b'&&!paste&&performance.now()-keyAt>=LONE_ESC_MS)keyTail='';
   for(let offset=0;offset<data.length;offset++) {
     nativeEpoch++;
     const c=String.fromCharCode(data[offset]);
@@ -2496,8 +2689,8 @@ function observeInput(data, pickerKeys=false) {
     // Escape that starts no ST, or another control byte, ends it unfinished (as
     // typed) and is read as the key it is: a paste's start, an Enter.
     if(/^\x1b[\]P_]/.test(keyTail)){
-      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;keyTail='\x1b';}
-      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;keyTail='';}
+      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;composer.odd();keyTail='\x1b';}
+      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;composer.odd();keyTail='';}
     }
     if(keyTail){
       // An Escape after a lone Escape: that one was its own key.
@@ -2508,18 +2701,31 @@ function observeInput(data, pickerKeys=false) {
       // observation epoch above, including split reports; pasted bytes count.
       if(!paste&&(keyTail==='\x1b[I'||keyTail==='\x1b[O')){nativeEpoch-=keyTail.length;keyTail='';}
       else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=edited=nativeEpoch;eraseStreak=false;}
-      else if(keyTail==='\x1b[3~'){eraseStreak=true;keyTail='';}
+      else if(keyTail==='\x1b[3~'){eraseStreak=true;composer.escape(keyTail);keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
-      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}keyTail='';}
-      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;keyTail='';}
+      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){
+        if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;
+        else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}
+        else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}
+        else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}
+        composer.escape(keyTail,QUIET_KEY.test(keyTail));keyTail='';
+      }
+      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;composer.odd();keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else if(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')typed=nativeEpoch; // Ctrl-A/E/B/F: caret only, never a draft edit
-    else {typed=edited=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n')){lastEnter=nativeEpoch;stoppedAt=0;}}
+    else if(!paste&&(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')){typed=nativeEpoch;composer.byte(data[offset]);} // Ctrl-A/E/B/F: caret only, never a draft edit
+    else {
+      typed=edited=nativeEpoch;eraseStreak=c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17';
+      if(!paste&&(c==='\r'||c==='\n'))stoppedAt=0;
+      // An Enter took what shows (a turn, a local command, a menu's choice). On blanks alone it does
+      // nothing, and Ctrl-J starts a new line in all three: neither empties the composer.
+      if(paste||c!=='\r')composer.byte(data[offset],paste);else if(composer.enter())lastEnter=nativeEpoch;
+    }
     if(paste){typed=edited=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
   if(nativeEpoch!==before||keyTail){keyRevision=screenRevision;keyAt=performance.now();}
+  if(typed!==typedBefore)typedRevision=screenRevision;
 }
 function observeReport(data){epoch+=data.length;empty=false;}
 function openSettings(){
@@ -2534,6 +2740,8 @@ function openSettings(){
   }
   source('fleet-settings',{action:'read'}).then(result=>show('fleet',result));
   readAction({action:'read'},'model-settings',true).then(result=>show('models',result),()=>show('models',null));
+  // Install and sign-in are asked of the agent CLIs once per opening.
+  readAction({action:'read'},'harness-settings',true).then(result=>show('harnesses',result),()=>show('harnesses',null));
 }
 async function applySettings(){
   const current=settings;if(!current||current.saving)return;
@@ -2601,9 +2809,13 @@ function panelAction(action){
   if(action==='resources'&&!settings){resourcesOpen=!resourcesOpen;queueDisplay();return;}
   // 12-01: a press on a tab's name shows that tab; the box it shows starts at its top.
   if(action.startsWith('tab:')&&!settings){const next=action.slice(4);if(next!==panelTab&&panelView.tabs.includes(next)){panelTab=next;routeScroll=0;}queueDisplay();return;}
+  // 12-18: a finished result row's ✕ button closes that result (the rest of its row still opens it).
+  if(action.startsWith('dismiss-result:')&&!settings){resultsDismiss([action.slice('dismiss-result:'.length)]);return;}
   if(action.startsWith('popup:')&&!settings){
     const [,name,...rest]=action.split(':');
-    if(SECTIONS.includes(name)){openPopup(name,rest.join(':'),name==='ROUTE');return;}
+    // 12-18: RESULTS is no section of the ←→ cycle (the +N button opens it); it stands in the
+    // sections line only while its own popup stands (popupNow).
+    if(SECTIONS.includes(name)||name==='RESULTS'||name==='DISCUSSION'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
   }
   queueDisplay();
 }
@@ -2736,8 +2948,10 @@ function popupMouse(code,x,y,release){
     const [verb,second]=target.action;
     if(table.kind==='ROUTE'&&verb==='route'&&second){if(table.open===second)enterRow();else{table.open=second;table.page=false;table.follow=true;askTable();}}
     else if(verb==='basis'&&second===table.open)enterBasis(table);
+    else if(table.kind==='DISCUSSION'&&verb==='fold'&&second)discussionPress(table,second);
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
+    else if(verb==='dismiss-result'&&second)resultsDismiss([second]);
   }
   return true;
 }
@@ -2939,9 +3153,10 @@ function tableInput(data){
         // ESC then anything but `[` or `O` (an arrow or function key) is no key of the popup's, as in the
         // question popup: Alt+letter, Shift/Alt+Enter, Esc then a control byte are dropped and it stands
         // (an Enter reaching the native would submit its text, a ^C interrupt its turn). Only a second Esc
-        // closes it, and is dropped too. (A UTF-8 letter's further bytes are no key either.)
+        // closes it, and is dropped too. (A UTF-8 letter's further bytes are no key either.) (12-23: one that begins a
+        // sequence of its own is no second Esc: the sequence goes on whole, as in the question popup.)
         // (11-21: a first Esc on the status popup's document read whole is the way back to its list; the second closes.)
-        if(text[1]==='\x1b'){if(popupBack()){text=text.slice(1);continue;}closePopup();block.escaped();return Buffer.from(text.slice(2),'latin1');}
+        if(text[1]==='\x1b'){if(popupBack()){text=text.slice(1);continue;}closePopup();block.escaped();return Buffer.from(text.slice(/^\x1b\x1b(?:\[|O[\s\S])/.test(text)?1:2),'latin1');}
         text=text.slice(2);continue;
       }
       const key=csi[0].replace('\x1bO','\x1b[');text=text.slice(csi[0].length);
@@ -2974,6 +3189,9 @@ function tableInput(data){
     }
     const c=text[0];text=text.slice(1);
     if(table.kind==='STEWARD'){stewardInput(table,c);continue;}
+    // 12-18: the finished-results popup's own keys (`a` closes every result, `x` the one stood on;
+    // Enter does the same through `enterRow`, Esc leaves as everywhere).
+    if(table.kind==='RESULTS'&&(c==='a'||c==='x')){if(c==='a')resultsCloseAll(table);else resultsCloseSel(table);continue;}
     // 11-26: the backlog's board: while a title or an area is being found every key is the finder's; else `k`/`a`/`d` group, `t` the state, `/` finds.
     if(boardOn(table)&&backlogBoard.typing(table.boardState)){
       const named=c==='\t'?'tab':c==='\r'||c==='\n'?'enter':c==='\x7f'||c==='\x08'?'backspace':'';
@@ -3030,6 +3248,8 @@ async function lifecycle(req) {
       nativeSelected={model:req.native_model,...(nativeSelected.model===req.native_model?{effort:nativeSelected.effort}:{})};
     }
     displayValues={...nativeSelected};
+    // A same-session reset keeps its retained context reading; another session's was cleared above.
+    if(nativeContext?.sid===req.sid&&typeof nativeContext.percent==='number')displayValues.context_percent=nativeContext.percent;
     // Spec E9 rule 33 (c): this seat's own values (its folder, Git, the account usage)
     // stay drawn across a start, resume, /clear or switch; session values clear.
     panelModel={labels:panelModel.labels,styles:panelModel.styles,repo:panelModel.repo,git:panelModel.git,quota:panelModel.quota,usage:panelModel.usage,
@@ -3044,6 +3264,8 @@ async function lifecycle(req) {
     if(routePopup&&routePopup.sid!==req.sid)routePopup=null;
     sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;block.leave();block.update([]);
     publishNativeDisplay();queueDisplay();
+    // The screen reading that fills the context row runs now, not at the next unrelated redraw.
+    schedule();
     if(currentDelivery)releaseHeld(currentDelivery,true);
     // A start or selection follows the keys that chose it (a resume picker's Enter, /clear):
     // bytes up to that Enter were submitted, so the screen reading can settle this frontier.
@@ -3126,7 +3348,8 @@ async function request(req) {
     if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
     if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
-    await refreshReadiness();
+    // A Codex window before its first input has a composer to read too (as `status` for a courier).
+    await refreshReadiness(harness==='codex'&&firstInput());
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
     if(Number.isSafeInteger(req.deadline_ms)&&process.hrtime.bigint()/1000000n>=BigInt(req.deadline_ms))
       return refused(req,'retire-deadline');
@@ -3164,7 +3387,7 @@ async function request(req) {
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;queueDisplay();queueProjection();
+  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;composer.emptied();queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter
@@ -3453,7 +3676,7 @@ function buildSeed() {
   const limit=Math.min(8*1024*1024,Number(process.env.HEARTING_SHELL_SEED_LIMIT)||8*1024*1024);
   const captured=succession.capture(terminal,{scrollback:true});
   const seed={schema:succession.SCHEMA,harness,sid,native:{pid:native.pid,start:native.start},rootNative:{pid:rootNative.pid,start:rootNative.start},
-    sequence,selection,state,stoppedAt,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
+    sequence,selection,state,stoppedAt,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,composer:composer.seed(),cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
     ...(harness==='codex'?{codexChoiceAt,codexFooterKey,codexNoticeKey}:{}),
@@ -3573,7 +3796,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;composer=composerKeys(seed.composer??(edited>Math.max(submitted,lastEnter,0)?{}:undefined));cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;

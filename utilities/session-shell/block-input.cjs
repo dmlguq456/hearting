@@ -2,10 +2,9 @@
 // Local presentation and drafts only. The canonical questions API owns every effect.
 const {StringDecoder}=require('node:string_decoder');
 const {keyRows}=require('./panel-view.cjs');
+const {START,END,WORD_LEFT,WORD_RIGHT,WORD_DELETE,TEXT_START,TEXT_END,after,before,lineStart,lineEnd,wordLeft,wordRight,moved,rowOf,...edit}=require('./text-edit.cjs');
 const SENT_KEEP_MS=10*60*1000;
 const ANSWER_FULL=Symbol('answer full');
-// Home and End as terminals send them: `ESC [ H/F`, SS3, and the `~` forms of tmux/screen and rxvt.
-const START=['\x1b[H','\x1bOH','\x1b[1~','\x1b[7~'],END=['\x1b[F','\x1bOF','\x1b[4~','\x1b[8~'];
 // 11-26 (the person: "질문 답변에서 줄바꿈이 안되네.. 내가 자유도 높이라고 했지 않나?"): a written answer takes lines.
 // Enter alone still sends it. A line break goes in with every key the native input below takes for one in
 // this shell (the outer terminal's own bytes reach it unchanged): Ctrl+J (LF, apart from Enter's CR in the
@@ -13,10 +12,6 @@ const START=['\x1b[H','\x1bOH','\x1b[1~','\x1b[7~'],END=['\x1b[F','\x1bOF','\x1b
 // then Enter, and a modified Enter where the terminal reports one (kitty `CSI 13;<mods>u`, xterm
 // modifyOtherKeys `CSI 27;<mods>;13~`, kitty's Ctrl+J `CSI 106;5u`).
 const NEWLINE_CSI=/^\x1b\[(?:13;(?:[2-9]|1\d)u|27;(?:[2-9]|1\d);13~|106;5u)$/;
-// The word keys (Alt/Ctrl+←→, Alt+B/F, Ctrl+W, Alt+Backspace, Alt+D, Ctrl+Delete) step over one run of letters
-// and digits and what stands before it, as the native inputs do.
-const WORD_LEFT=['\x1b[1;3D','\x1b[1;5D'],WORD_RIGHT=['\x1b[1;3C','\x1b[1;5C'],WORD_DELETE=['\x1b[3;3~','\x1b[3;5~'];
-const TEXT_START=['\x1b[1;5H'],TEXT_END=['\x1b[1;5F'];
 // 11-26: a paste whose bytes stop this long has stalled (Fleet's `_PASTE_IDLE`); review 1861: it is not over then.
 const PASTE_IDLE=1000;
 // Review 1861: while a paste is open the person's key is a read holding one key with nothing after it for this long
@@ -31,7 +26,6 @@ function oneKey(data){
   let text=data.toString('utf8');if(text[0]==='\x1b')text=text.slice(1);
   const chars=[...text];return chars.length===1&&chars[0]!=='\ufffd'&&chars[0]>=' ';
 }
-const wordChar=c=>/[\p{L}\p{N}\p{M}_]/u.test(c||'');
 module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=PASTE_IDLE,keyWait=PASTE_KEY_WAIT}) {
   let focused=false,items=[],index=0,frozen,stale=false,busy=false,scroll=0,follow=true,moves=0,seat=null,answeredAt=0,escapedAt=0;
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a sent answer's line pressed on the panel opens its
@@ -87,9 +81,6 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // before it; absent = the end). One step is one character as the person sees it: a character with the
   // marks that join it (the unit Backspace removes and the arrows cross). The draft, the sent answer and
   // the questions API never see it.
-  const joins=c=>/[\p{M}\u200d\u{1f3fb}-\u{1f3ff}\u1160-\u11ff\ud7b0-\ud7ff]/u.test(c);
-  function after(chars,at){let i=at+1;while(i<chars.length&&joins(chars[i])){const zwj=chars[i]==='\u200d';i++;if(zwj&&i<chars.length)i++;}return Math.min(i,chars.length);}
-  function before(chars,at){let i=at-1;while(i>0&&(joins(chars[i])||chars[i-1]==='\u200d'))i--;return Math.max(i,0);}
   function caretAt(local,id){const n=[...(local.drafts[id]||'')].length,c=local.caret[id];return Number.isInteger(c)?Math.max(0,Math.min(n,c)):n;}
   // The characters as the answer row shows them: a line break stays one, a secret is bullets, any other
   // control character one blank cell. One shown character stands for each typed one, so places agree.
@@ -107,13 +98,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     rows.push({start,end:chars.length});
     return rows;
   }
-  // The row holding the place: the last row starting at or before it.
-  function rowOf(rows,at){let home=0;for(let i=0;i<rows.length;i++)if(rows[i].start<=at)home=i;return home;}
   const cells=list=>measure(list.join(''));
-  const lineStart=(chars,at)=>{let i=at;while(i>0&&chars[i-1]!=='\n')i--;return i;};
-  const lineEnd=(chars,at)=>{let i=at;while(i<chars.length&&chars[i]!=='\n')i++;return i;};
-  function wordLeft(chars,at){let i=at;while(i>0&&!wordChar(chars[before(chars,i)]))i=before(chars,i);while(i>0&&wordChar(chars[before(chars,i)]))i=before(chars,i);return i;}
-  function wordRight(chars,at){let i=at;while(i<chars.length&&!wordChar(chars[i]))i=after(chars,i);while(i<chars.length&&wordChar(chars[i]))i=after(chars,i);return i;}
   // Spec rule 18: the highlighted choice, moved by ↑↓ and sent by Enter as
   // Claude's own question does. It starts on the recommended choice, else the
   // first. A decision (approve/reject/defer) keeps its explicit choice: nothing
@@ -611,8 +596,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // Home/End (Ctrl+A/E) go to the ends of the line holding the place, Ctrl+Home/End to the ends of the text.
   function place(row,to){
     const local=state(row.item),id=row.question.id,chars=[...local.drafts[id]],at=caretAt(local,id);
-    local.caret[id]=to==='home'?lineStart(chars,at):to==='end'?lineEnd(chars,at):to==='start'?0:to==='finish'?chars.length:
-      to==='wordLeft'?wordLeft(chars,at):to==='wordRight'?wordRight(chars,at):to>0?after(chars,at):at>0?before(chars,at):0;
+    local.caret[id]=moved(chars,at,to);
   }
   function cut(row,from,to){
     const local=state(row.item),id=row.question.id,chars=[...local.drafts[id]];
@@ -670,14 +654,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // it stood in (held while ↑↓ repeat). False on the first or last row, where ↑↓ keep their meaning.
   function vertical(row,dir){
     const local=state(row.item),id=row.question.id,chars=shownOf(local.drafts[id]||'',row.question.secret),at=caretAt(local,id);
-    const rows=answerRows(chars,answerColumns),home=rowOf(rows,at),to=home+dir;
-    if(to<0||to>=rows.length)return false;
-    if(goal===null)goal=cells(chars.slice(rows[home].start,at));
-    const target=rows[to];let i=target.start,width=0;
-    while(i<target.end){const j=after(chars,i),w=cells(chars.slice(i,j));if(width+w>goal)break;width+=w;i=j;}
-    // A wrapped row's end is the next row's start: the place stays on this row, before its last character.
-    if(i===target.end&&i>target.start&&to+1<rows.length&&rows[to+1].start===target.end)i=before(chars,i);
-    local.caret[id]=i;return true;
+    const next=edit.vertical(chars,answerRows(chars,answerColumns),at,dir,goal,cells);
+    if(!next)return false;
+    goal=next.goal;local.caret[id]=next.at;return true;
   }
   function character(c){
     const row=current();
@@ -749,9 +728,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
           // function key) is an Alt combination. 11-26: Alt/Option+Enter (`ESC CR`, `ESC LF`) puts a line break
           // in a written answer, Alt+B/F step a word, Alt+D and Alt+Backspace delete one. Any other one (Esc
           // then a control byte too) is dropped, never the native's (an Enter there would submit its text, a ^C
-          // interrupt its turn); the popup stands. Only a second Esc closes it, and is dropped.
+          // interrupt its turn); the popup stands. Only a second Esc closes it, and is dropped. (12-23: one that begins
+          // a sequence of its own, a focus report or a paste's start, is no second Esc: the first closed the popup and
+          // the sequence goes on whole, or its `[I` would reach the native as text.)
           escape='';
-          if(byte===0x1b){leave();escapedAt=Date.now();return data.subarray(i+1);}
+          if(byte===0x1b){leave();escapedAt=Date.now();return data.subarray(/^\x1b(?:\[|O[\s\S])/.test(data.toString('latin1',i,i+3))?i:i+1);}
           if(byte===0x0d||byte===0x0a)newline(row);
           else if(c==='b'||c==='f'){if(placing(row))place(row,c==='b'?'wordLeft':'wordRight');}
           else if(c==='d'){if(placing(row))cutWord(row,1);}

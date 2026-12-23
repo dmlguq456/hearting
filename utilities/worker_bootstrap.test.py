@@ -216,9 +216,9 @@ class WorkerBootstrapTest(unittest.TestCase):
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit)})
             self.assertIn(f"- runtime_dir: {explicit}", prompt)
-            # No separate raw_data_dir: the old runtime line, letter for letter.
-            self.assertIn("- Put environments, caches, external checkouts, and checkpoints under runtime_dir; "
-                          "keep reports and provenance in artifacts.\n", prompt)
+            # No separate raw_data_dir: the runtime line says so (no reason given here).
+            self.assertIn("- Put environments, caches, external checkouts, checkpoints, raw results under "
+                          "runtime_dir (no raw_data_dir); keep reports and provenance in artifacts.\n", prompt)
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit),
                                                "AGENT_RAW_DATA_DIR": "/raw/proj"})
@@ -1927,6 +1927,17 @@ class LegPlanRoleTest(unittest.TestCase):
         no_test = self.render(code_leg_route(with_test=False), "execute")
         self.assertIn("belongs to impl-review and the owner", no_test)
         self.assertIn("handed over to the owner", no_test)
+
+    def test_results_the_plan_leaves_for_later_are_told_to_every_stage_and_never_started(self):
+        import route_plan as RP
+        later = {"leg": {}, "later": ["the provenance tally", "cleanup"]}
+        for node in ("execute", "test", None):
+            with self.subTest(node=node), mock.patch.object(RP, "leg_plan", return_value=later):
+                text = W.plan_leg_prompt(code_leg_route(), node)
+                self.assertIn("Outside this plan (left for later in the approved plan; no leg starts them; "
+                              "report each as remaining, not done): the provenance tally; cleanup", text)
+        with mock.patch.object(RP, "leg_plan", return_value={"leg": {}, "later": []}):
+            self.assertEqual(W.plan_leg_prompt(code_leg_route(), "execute"), "")           # no plan text, as before
 
     def test_only_a_qa_verification_stage_gets_the_items_sidecar(self):
         with tempfile.TemporaryDirectory() as tmp:

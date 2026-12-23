@@ -1,6 +1,7 @@
 """Bounded shell presentation of Fleet-owned facts, never input authority."""
 import functools
 import json
+import os
 import re
 from pathlib import Path
 from .config import ui_text
@@ -524,7 +525,7 @@ def _request_delivery_text(row, delivery):
     return label, label
 
 
-def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
+def request_rows(views, now, tag_of, doer_of=None, own_repo=None, past=False):
     """The panel's lines for requests this session sent (``out``) and received (``in``).
 
     ``views`` are plain dicts made by the host (a ``peer-request-v1`` record, which side this
@@ -543,7 +544,11 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
     a route's doer (:func:`doer_paint`). A session that is gone keeps its name alone. (12-01, the
     person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것
     같네..": the panel draws the harness alone of the paint, the model and effort stay in the row.)
+
+    ``past`` (12-22, the MESSAGES popup's past ones): the closed requests alone, however long ago they closed; a row's
+    ``age`` is when it closed (:func:`session_line.when_text`), and ``at`` the time itself.
     """
+    from .session_line import when_text
     from .model import DONE_AFTERGLOW_MIN
     rows = []
     for view in views or ():
@@ -558,6 +563,8 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         current = next((r for r in reversed(revisions) if r.get("state") == "current"),
                        revisions[-1] if revisions else {})
         closed = state in ("final", "rejected", "cancelled")
+        if past and not closed:
+            continue
         event_at = None
         if state == "cancelled":
             event_at = (record.get("cancel") or {}).get("at")
@@ -571,8 +578,9 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             # (Only a sent one waits for this session to see its answer; a received one's answer is this session's own.)
             unseen = (side == "out" and bool(last_ref)
                       and (deliveries.get(last_ref) or {}).get("state") != "received")
-            if now - closed_at >= DONE_AFTERGLOW_MIN * 60 and not unseen:
+            if now - closed_at >= DONE_AFTERGLOW_MIN * 60 and not unseen and not past:
                 continue
+        age = when_text(closed_at, now) if past else _request_age(now - (record.get("updated") or now))
         other = record.get("recipient" if side == "out" else "requester") or {}
         tag = tag_of(other.get("harness"), other.get("session_id"))
         who = "[" + str(tag).strip("[]") + "]" if tag else str(other.get("name") or "")
@@ -641,7 +649,7 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             work_text += " · %s %d" % (word("request_state_preparing"), len(unconfirmed))
         details.append([word("request_label_work"), work_text,
                         "lvl_r" if state in ("rejected", "cancelled") else "loc_repo"])
-        details.append([word("request_label_last"), _request_age(now - (record.get("updated") or now)), "dim"])
+        details.append([word("request_label_last"), age, "dim"])
         for report in reports[-4:]:
             kind_word = word("request_report_" + str(report.get("kind")))
             mark = "%d %s" % (report.get("n", 0), kind_word)
@@ -657,7 +665,7 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         body_lines = body.splitlines()
         rows.append({
             "id": record["id"], "way": "→" if side == "out" else "←", "glyph": glyph,
-            "who": who, "title": title, "status": status, "age": _request_age(now - (record.get("updated") or now)),
+            "who": who, "title": title, "status": status, "age": age, **({"at": closed_at} if past else {}),
             "kind": kind, "state": state, "side": side, "delivery": delivery or "",
             # 11-30: a sent request that has just brought an answer, a refusal or a withdrawal (the panel folds the long list of
             # requests and keeps the ones this session must answer, then these, on top).
@@ -813,9 +821,9 @@ def _summary_label(kind, line):
 
 
 def _summary_parts(summary):
-    """``{"result", "remaining", "evidence", "synthesis"}`` of a written summary (``peer_request.discussion_summary``'s three
-    lines, or the opener's own synthesis in any form), the one reading the box, the timeline and the popup share; a part
-    whose value is ``"-"`` says it has none.
+    """``{"result", "remaining", "evidence", "synthesis"}`` of a stored summary (an automatic one's who and which step, worded
+    here in this window's language; an older record's three lines; or the opener's own synthesis in any form), the one reading
+    the box, the timeline and the popup share; a part whose value is ``"-"`` says it has none.
 
     12-16 (the supervisor's rule, the third review of #2537): only what a synthesis begins with is read; nothing is looked
     for further down. Its beginning is its first line past blank lines, lines without a letter or a digit and a line
@@ -823,6 +831,9 @@ def _summary_parts(summary):
     a label alone with the text line under it, one list mark off, unless another label, a heading, a quote or a fence
     comes first; a dash says none and takes nothing) up to the first other line. A sentence there stands as ``synthesis``
     (`종합: …`, a leading `종합:` off); anything else (a heading, a quote, a fence, indented code) gives nothing."""
+    if isinstance(summary, dict):
+        from .explorer.output import utility
+        return utility("peer_request").discussion_summary_parts(summary, ui_text)
     _words, synthesis, _labelled, lead = _summary_words()
     lines = list(_summary_lines(summary))
     at = 0
@@ -857,13 +868,16 @@ def _summary_parts(summary):
 
 
 def _summary_automatic(summary):
-    return isinstance(summary, str) and _AUTOMATIC_SUMMARY.fullmatch(summary) is not None
+    """A summary nobody wrote: stored as who and which step, or (an older record) as `peer_request.discussion_summary`'s lines."""
+    return isinstance(summary, dict) or (isinstance(summary, str) and _AUTOMATIC_SUMMARY.fullmatch(summary) is not None)
 
 
 def _discussion_delivery(view, revision):
-    """Current delivery concerns for the opener, from this member's own request view."""
+    """``(concern, unreached)`` for the opener, from this member's own request view: the current delivery concern, and whether
+    the opener's follow-up (the message read once one is sent) has not reached that session."""
     record = view["record"]
-    row = (view.get("rows") or {}).get(revision.get("transfer_ref"))
+    followups = revision.get("followups") or ()
+    row = (view.get("rows") or {}).get(followups[-1] if followups else revision.get("transfer_ref"))
     delivery = _request_delivery(row, gone=bool(view.get("gone")))
     detail, head = _request_delivery_text(row, delivery) if delivery in ("waiting", "gone") else ("", "")
     sending = sum(isinstance(entry, dict) for entry in record.get("sending") or ())
@@ -873,7 +887,7 @@ def _discussion_delivery(view, revision):
             preparing += " %d" % sending
         detail = detail + " · " + preparing if detail else preparing
         head = head or preparing
-    return {"head": head, "text": detail} if head else None
+    return ({"head": head, "text": detail} if head else None), bool(followups) and delivery in ("waiting", "gone")
 
 
 def _discussion_answers(record):
@@ -897,7 +911,7 @@ def discussion_afterglow_expired(views, now, closed_at):
     return True
 
 
-def discussion_rows(views, now, tag_of, own=None):
+def discussion_rows(views, now, tag_of, own=None, past=False):
     """The requests tab's discussion boxes (12-16): one dict a discussion, worded from the records alone.
 
     ``views`` are :func:`request_rows`' views; a view of a discussion record may carry ``group``, the discussion's
@@ -910,7 +924,9 @@ def discussion_rows(views, now, tag_of, own=None):
     final answer; with three sessions the opener closes it with a synthesis (or a cancel, whose summary is automatic).
     ``own`` is this window's ``(harness, session_id)``: its number is drawn bold. (12-16: so is the number of a session
     this one took over, as the commands' ``current_requester``/``current_recipient`` follow it: the records this
-    session's views list are its own on their side.) Open boxes whose next turn is this window's come first."""
+    session's views list are its own on their side.) Open boxes whose next turn is this window's come first.
+    ``past`` (12-22, the MESSAGES popup's past ones): the ended ones alone, however long ago; each says when it ended (``at``)
+    and how (``ended``: a conclusion somebody gave, or the word for an end without one)."""
     from .session_line import when_text
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
     groups = {}
@@ -952,7 +968,9 @@ def discussion_rows(views, now, tag_of, own=None):
             harness = endpoint.get("harness") if endpoint.get("harness") in ("claude", "codex", "opencode") else "other"
             tag = tag_of(endpoint.get("harness"), endpoint.get("session_id"))
             name = str(tag).strip("[]") if tag else sanitize_title(str(endpoint.get("name") or ""))[:16] or "?"
-            return {"tag": name, "key": "hb_" + harness if tag else "dim", **({"me": True} if me else {})}
+            # (12-22: a temporary member, `discussion_guest`, has no number: its harness's name and 「임시」, in that harness's color)
+            guest = str(endpoint.get("session_id") or "").startswith("temporary-")
+            return {"tag": name, "key": "hb_" + harness if tag or guest else "dim", **({"me": True} if me else {})}
         opener = entry(opener_end)
         # The sessions in it, the root's first: each with its own record (a second record not opened yet has none).
         members = [(record.get("recipient") or {}, record) for record in records]
@@ -960,7 +978,7 @@ def discussion_rows(views, now, tag_of, own=None):
             members.append((pair["recipient"], None))
         three = bool(pair)
         deadline = root.get("discussion_deadline")
-        summary = pair.get("summary") if pair and isinstance(pair.get("summary"), str) else None
+        summary = pair.get("summary") if pair and isinstance(pair.get("summary"), (str, dict)) else None
 
         closed = lambda record: (record or {}).get("state") in ("final", "rejected", "cancelled")  # noqa: E731
         # 12-16: a record a new revision made an ordinary request again ended its part then (`peer_request.settle_discussion`
@@ -980,7 +998,7 @@ def discussion_rows(views, now, tag_of, own=None):
         closed_at = max(revised.get(r["id"], float(r.get("updated") or 0)) for r in records)
         if three and summary is None:
             closed_at = max(closed_at, float(deadline))
-        if done and discussion_afterglow_expired(group["views"], now, closed_at):
+        if not done if past else done and discussion_afterglow_expired(group["views"], now, closed_at):
             continue
         outgoing = {v["record"]["id"]: v for v in group["views"] if v.get("side") == "out"}
         turns, waiting_first, waiting_followup, waiting_final = [], [], [], []
@@ -998,18 +1016,23 @@ def discussion_rows(views, now, tag_of, own=None):
                 {"word": word("request_report_final"), "mark": final_mark}]})
             if closed(record):
                 continue
+            unreached = False
             if record and not done and (view := outgoing.get(record["id"])):
-                if delivery := _discussion_delivery(view, first):
+                delivery, unreached = _discussion_delivery(view, first)
+                if delivery:
                     turns[-1]["delivery"] = delivery
             if not partial and not terminal:
                 waiting_first.append(entry(endpoint))
             elif partial and not followup:
                 waiting_followup.append(entry(endpoint))
-            elif followup and not terminal:
+            # A follow-up that has not reached it is no final answer owed: its delivery line says where it stands.
+            elif followup and not terminal and not unreached:
                 waiting_final.append(entry(endpoint))
         next_turn = None
         if not done:
-            stuck = any(closed(record) and not any(r.get("kind") == "partial" for r in _discussion_answers(record))
+            # (12-22: a temporary member that could not answer is out, and the discussion goes on with who is left)
+            stuck = any(closed(record) and not (record.get("guest") and record["state"] == "rejected")
+                        and not any(r.get("kind") == "partial" for r in _discussion_answers(record))
                         for _endpoint, record in members if record)
             if three and (all(record is not None and closed(record) for _e, record in members) or stuck):
                 next_turn = ([opener], word("discussion_synthesis"))
@@ -1036,7 +1059,7 @@ def discussion_rows(views, now, tag_of, own=None):
         # A written synthesis keeps the evidence it quoted. Format references we generate from replies in the screen language.
         if summary is not None:
             parts = _summary_parts(summary)
-        elif not three and root.get("state") == "cancelled" and isinstance((root.get("cancel") or {}).get("summary"), str):
+        elif not three and root.get("state") == "cancelled" and isinstance((root.get("cancel") or {}).get("summary"), (str, dict)):
             parts = _summary_parts(root["cancel"]["summary"])
         elif done:
             results, remaining, evidence = [], [], []
@@ -1087,6 +1110,10 @@ def discussion_rows(views, now, tag_of, own=None):
                     said.append(word("discussion_remaining") + " " + tagged(report["remaining"]))
                 steps.append((float(report.get("at") or 0), {"who": entry(endpoint), "text": " · ".join(said),
                                                              "key": "lvl_r" if kind == "reject" else "loc_repo"}))
+            # 12-22: the person's words the opener put into it (`peer_request_cmd.say`), between the turns.
+            for item in record.get("said") or ():
+                steps.append((float(item.get("at") or 0), {"who": opener, "text": "%s 「%s」" % (word("discussion_said"), item.get("text") or ""),
+                                                           "key": "loc_repo", "to": [entry(endpoint)]}))
             # (A cancel after a new revision cancelled that ordinary request, not the discussion.)
             cancel = record.get("cancel") if isinstance(record.get("cancel"), dict) and record["id"] not in revised else None
             if cancel:
@@ -1116,11 +1143,22 @@ def discussion_rows(views, now, tag_of, own=None):
                 synthesis.append(line)
         while synthesis and not synthesis[-1]:
             synthesis.pop()
+        ended = {}
+        if past:
+            # A conclusion is the synthesis somebody wrote (three sessions) or the final answer (two): the one a stored automatic summary
+            # takes from an answer that was only partial is nobody's, so such an end is said by its word alone.
+            concluded = (isinstance(summary, str) if three else root.get("state") == "final") and any(parts.get(k) and parts[k] != "-" for k in ("synthesis", "result"))
+            cancel = next((r["cancel"] for r in records if isinstance(r.get("cancel"), dict) and r["id"] not in revised), None)
+            ended = {"at": closed_at, "concluded": concluded, "ended": word(
+                "request_row_concluded" if concluded else "discussion_deadline" if cancel and cancel.get("deadline")
+                else "request_state_cancelled" if cancel
+                else "request_state_rejected" if any(r.get("state") == "rejected" for r in records) else "discussion_done")}
         mine_next = bool(next_turn) and any(e.get("me") for e in next_turn[0])
         rows.append((done, not mine_next, opened, {
-            "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note,
+            "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note, **ended,
             "opener": opener, "members": turns,
-            "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1]} if next_turn else None),
+            "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1], **(
+                {"key": "synthesis"} if next_turn[1] == word("discussion_synthesis") else {})} if next_turn else None),
             "lines": lines,
             "popup": {"head": head + ("" if done else " · " + note), "timeline": timeline, "body": body_lines[:_REQUEST_BODY_LINES],
                       "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening"),
@@ -1128,6 +1166,25 @@ def discussion_rows(views, now, tag_of, own=None):
     # Open ones first, this window's turn first among them (a low window keeps it when the others fold), then the ended ones;
     # each by when it opened.
     return [row for *_key, row in sorted(rows, key=lambda item: item[:3])]
+
+
+def past_rows(views, now, tag_of, own=None, doer_of=None, own_repo=None):
+    """What the MESSAGES popup lists as past (12-22), newest first: ``[(line, whole)]``, a discussion once and the requests
+    that are none. ``whole`` is what the panel's own list opens (:func:`discussion_rows`, :func:`request_rows`); ``line`` is
+    the little of it a row needs: a request's head, or a discussion's title, its other sessions, how and when it ended and,
+    where somebody gave one, its conclusion."""
+    from .session_line import when_text
+    out = []
+    for talk in discussion_rows(views, now, tag_of, own=own, past=True):
+        others = [{key: end[key] for key in ("tag", "key")} for end in [talk["opener"], *talk["members"]] if not end.get("me")]
+        said = next((line for line in talk["lines"] if not line.get("evidence")), None) if talk["concluded"] else None
+        out.append(({"id": talk["id"], "talk": True, "at": talk["at"], "title": talk["title"], "who": others, "state": talk["ended"],
+                     "when": when_text(talk["at"], now), "said": ("%s %s" % (said["label"], said["text"]))[:200] if said else ""}, talk))
+    for row in request_rows(views, now, tag_of, doer_of, own_repo=own_repo, past=True):
+        if not row.get("discussion"):
+            out.append(({key: row[key] for key in ("id", "at", "way", "glyph", "who", "harness", "repo", "title", "status", "age", "kind",
+                                                   "state", "side") if key in row}, row))
+    return sorted(out, key=lambda item: -item[0]["at"])
 
 
 def _git_part(part):
@@ -1204,23 +1261,15 @@ def _memory_values(row, now=None):
     try:
         saved = datetime.datetime.fromisoformat(str(row.get("ts") or ""))
         clock = now or (datetime.datetime.now(saved.tzinfo) if saved.tzinfo else datetime.datetime.now())
-        age = elapsed_text(max(0.0, (clock - saved).total_seconds() / 60))
-        at = saved.timestamp()
+        if len(str(row["ts"])) == 10:   # the day alone (the store's): no hour is made up, and it lights no "new" dot
+            days = max(0, (clock.date() - saved.date()).days)
+            age = f"{days}d" if days else "<1d"
+        else:
+            age = elapsed_text(max(0.0, (clock - saved).total_seconds() / 60))
+            at = saved.timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
         age = ""
     return text, age, sanitize_title(str(row.get("type") or "")).strip()[:32], at
-
-
-MEMORY_BODY = 600      # characters of a record's snippet the MEM popup shows under its headline
-
-
-def _memory_body(row, text):
-    """The record's own snippet (what the journal keeps of its body, never anything else) for the MEM popup, ``MEMORY_BODY`` characters at
-    most; empty where it is the headline itself, a ``superseded_by=`` pointer or nothing."""
-    snippet = " ".join(str(row.get("snippet") or "").split())
-    if not snippet or snippet.startswith("superseded_by=") or snippet == text:
-        return ""
-    return "".join(ch for ch in snippet if ch.isprintable())[:MEMORY_BODY]
 
 
 def session_memory(values, now=None):
@@ -1312,13 +1361,48 @@ MEMORY_SCOPES = ("project", "global")
 # 11-16 (panel polish 1116): the MEM section's records (the panel's `MEM_MAX`); 11-18 (the person: "MEM는 최대 최근 3개만 띄워도 되겠다"): the newest three.
 # 12-02 (the records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도"): five.
 MEMORY_ITEMS = 5
+MEMORY_LIST = 90        # the MEM popup's list (12-22), read when it opens
+# The words a kept decision is written with (``utilities/tidy_decisions.py`` ``decision_body``), whatever the screen's language.
+DECISION_MARK, ANSWER_MARK = "[결정]", "고른 답:"
+
+
+def _memory_marks(row, kind, topics):
+    """What a record is, as both the panel's row and the popup's say it."""
+    return {"kind": memory_kind(sanitize_title(str(kind or "")).strip()[:32]),
+            "tier": row.get("tier") if row.get("tier") in MEMORY_TIERS else "",
+            "scope": row.get("scope") if row.get("scope") in MEMORY_SCOPES else "",
+            "group": memory_group(kind, topics), "day": str(row.get("ts") or "")[:10]}
+
+
+def memory_list(rows):
+    """The MEM popup's records (12-22), from ``memory.newest_records(…, whole=True)``: each with its ``lines``, the title first, then its
+    body in its own line breaks. A decision that names what was chosen has its question as the title and the choice as ``answer``
+    (``answer_at``: the line that says it). Another record's title is its stored headline; one that only repeats the body's start is
+    not said twice, the body's own first line being the title then."""
+    out = []
+    for row in rows:
+        lines = ["".join(ch for ch in line.expandtabs(4) if ch.isprintable()).rstrip() for line in str(row.get("body") or "").splitlines()]
+        while lines and not lines[0]:
+            lines.pop(0)
+        while lines and not lines[-1]:
+            lines.pop()
+        headline = sanitize_title(str(row.get("headline") or "")).strip()
+        at = next((n for n, line in enumerate(lines) if n and line.startswith(ANSWER_MARK)), None)
+        if at is not None:
+            lines[0] = lines[0].removeprefix(DECISION_MARK).strip()
+        elif headline and not " ".join(" ".join(lines).split()).startswith(" ".join(headline.rstrip("…").split())):
+            lines.insert(0, headline)
+        if lines:
+            out.append({"id": str(row.get("id") or ""), **_memory_marks(row, row.get("type"), row.get("topics")), "lines": lines,
+                        **({"answer": lines[at][len(ANSWER_MARK):].strip(), "answer_at": at} if at is not None else {})})
+    return out
 
 
 def session_memory_items(values, now=None):
     """Spec E9 rule 46: the MEM section's records, ``MEMORY_ITEMS`` at most, newest first: each its short type
     word, its age and its headline (else the start of its snippet), and (11-15) its tier and scope
-    as the record carries them (none where it carries neither name) and (11-20, the MEM popup) its body: the
-    snippet the journal keeps, ``MEMORY_BODY`` characters at most. Nothing without a record or a text."""
+    as the record carries them (none where it carries neither name), its id and its day (12-22: the MEM popup
+    opens on it). Nothing without a record or a text."""
     items = []
     for row in values.get("memory_recent") or ():
         if not isinstance(row, dict):
@@ -1328,10 +1412,8 @@ def session_memory_items(values, now=None):
             # 11-27: the shown record's stored type (whole) and topics where the read has them, else the journal row's type.
             record = row.get("record") if isinstance(row.get("record"), dict) else {}
             kind = record["type"] if isinstance(record.get("type"), str) and record["type"] else row.get("type")
-            items.append({"kind": memory_kind(sanitize_title(str(kind or "")).strip()[:32]), "age": age, "text": text,
-                          "tier": row.get("tier") if row.get("tier") in MEMORY_TIERS else "",
-                          "scope": row.get("scope") if row.get("scope") in MEMORY_SCOPES else "",
-                          "body": _memory_body(row, text), "group": memory_group(kind, record.get("topics")),
+            items.append({"id": str(row.get("headline_id") or row.get("id") or ""), "age": age, "text": text,
+                          **_memory_marks(row, kind, record.get("topics")),
                           # 12-14: when the record was saved (epoch), for the records tab's
                           # new-memory dot; the displayed age above stays as it was.
                           "at": at})
@@ -1551,11 +1633,93 @@ def resource_gpu_brief(gpu):
     return out
 
 
-# A finished route's result row (the producer keeps the two most recent after the current
-# routes) is news: it stays until the person's next input, ten minutes at most (the bound the
-# notice line's news used), and a result that did not pass takes Fleet's failure mark.
-RESULT_SECONDS = 600
+# 12-18 (the person: "2개 이상이면 +N 식으로 띄우고, 최대 1시간으로 하고, 세션에 입력에 무관하게
+# 두는게 어때? 그 대신 사용자가 직접 체크를 눌러서 닫을 수 있게"; then "체크가 아니라 x 표시를
+# 하는게 맞을듯"): a finished route's result row stays until the person closes it with the row's
+# ✕ button -- a passed result for at most RESULT_SECONDS (one hour), a result that did not pass
+# until it is closed -- and the session's own human input never clears it. A result that did not
+# pass takes Fleet's failure mark. The producer sends every finished route this rule keeps (the
+# panel shows the newest two as rows and folds the rest into one `+N` button).
+RESULT_SECONDS = 3600
 PASSED = re.compile(r"(?i)pass(ed)?|success(ful)?|succeeded|ok|done|complete(d)?")
+# The closed-results record's bound: entries past their result's hour go first, then the oldest
+# beyond this many stay gone by the cap alone (the record never grows without bound).
+RESULT_DISMISSED_MAX = 1000
+
+
+def _passed(outcome):
+    return PASSED.fullmatch((outcome or "").strip()) is not None
+
+
+def result_kept(state, outcome, result_at, now, dismissed=False):
+    """Whether a finished route's result row stands at ``now``: not dismissed, and -- for a result
+    that passed -- ended within ``RESULT_SECONDS``; any other result stands until dismissed. The
+    person's input in the session plays no part. With no clock (``now`` is None) a result stands,
+    as it did before the rule had a clock to read."""
+    if dismissed or state != "done" or not outcome:
+        return False
+    if _passed(outcome):
+        return now is None or (type(result_at) in (int, float) and 0 <= now - result_at <= RESULT_SECONDS)
+    return True
+
+
+def _dismissed_path(environ=None):
+    """The panel's closed-results record: the hearting state folder (not a config file), so a
+    result closed in the panel stays closed when the panel reopens or the machine restarts."""
+    env = os.environ if environ is None else environ
+    xdg = env.get("XDG_STATE_HOME") or str(Path(env.get("HOME") or Path.home()) / ".local" / "state")
+    return Path(xdg) / "hearting" / "panel-results-dismissed.json"
+
+
+def _dismissed_shape(value):
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for rid, entry in value.items():
+        if not isinstance(rid, str) or not rid or len(rid) > 128 or not isinstance(entry, dict):
+            continue
+        out[rid] = {"at": entry.get("at") if type(entry.get("at")) in (int, float) else 0,
+                    "result_at": entry.get("result_at") if type(entry.get("result_at")) in (int, float) else None,
+                    "passed": entry.get("passed") is True}
+    return out
+
+
+def dismissed_results(environ=None):
+    """The closed-results record as ``{route id: {at, result_at, passed}}``; {} when there is none
+    or it cannot be read (a result then stands by the retention rule alone)."""
+    try:
+        return _dismissed_shape(json.loads(_dismissed_path(environ).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return {}
+
+
+def dismiss_results(rows, now=None, environ=None):
+    """Record the results the person closed (each ``{id, result_at, passed}``) and prune the
+    record: a passed entry whose hour has passed goes (its result has left by the rule anyway),
+    then the oldest entries beyond ``RESULT_DISMISSED_MAX``. Returns the record as written."""
+    import time
+    now = time.time() if now is None else now
+    stored = dismissed_results(environ)
+    for row in rows if isinstance(rows, (list, tuple)) else ():
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("id")
+        if not isinstance(rid, str) or not rid or len(rid) > 128:
+            continue
+        stored[rid] = {"at": now,
+                       "result_at": row.get("result_at") if type(row.get("result_at")) in (int, float) else None,
+                       "passed": row.get("passed") is True}
+    stored = {rid: entry for rid, entry in stored.items()
+              if not (entry["passed"] and entry["result_at"] is not None and now - entry["result_at"] > RESULT_SECONDS)}
+    if len(stored) > RESULT_DISMISSED_MAX:
+        keep = sorted(stored, key=lambda rid: stored[rid]["at"], reverse=True)[:RESULT_DISMISSED_MAX]
+        stored = {rid: stored[rid] for rid in keep}
+    path = _dismissed_path(environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(stored, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+    return stored
 
 
 def route_bands(items):
@@ -1676,16 +1840,21 @@ def _direction_entries(raw, routes, since, now):
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
     clean = lambda value: sanitize_title(str(value or ""))[:320]
     shown = {route["id"]: route for route in routes if route.get("id")}
+    closed = dismissed_results() if now is not None else {}
     found = []
     for row in raw if isinstance(raw, list) else ():
         facts = row.get("direction") if isinstance(row, dict) else None
         if not isinstance(facts, dict) or facts.get("state") not in ("open", "done"):
             continue
         rid, route = clean(row.get("id")), shown.get(clean(row.get("id")))
+        if rid in closed:
+            continue                    # the person closed this route's result (12-18): its box goes with it
         done = facts["state"] == "done"
         at = row.get("result_at") if type(row.get("result_at")) in (int, float) else None
         if row.get("direction_only") is True:
-            if not done or (now is not None and (at is None or not at > since or not 0 <= now - at <= RESULT_SECONDS)):
+            # 12-18: an ended direction check whose route is gone follows the results' rule (one
+            # hour from when the check ended), whatever the person's input since.
+            if not done or (now is not None and (at is None or not 0 <= now - at <= RESULT_SECONDS)):
                 continue
         elif route is None or route.get("kind") == "dead" or (not done and route.get("state") == "done"):
             continue
@@ -1733,14 +1902,16 @@ def direction_rows(raw, routes, since, now):
     three, and ``directions_open`` counts every open one (the tab row's `⇄N`, whatever the boxes shown).
 
     While the check is open its route row must still stand (the box takes that row's place). Once it ended the box
-    follows the route results' rule (``RESULT_SECONDS`` after the route closed, or until the person's next input);
-    a route still settling keeps it, a stopped one keeps its own route line. ``routes`` are the rows already shown."""
+    follows the route results' rule (a passed result's ``RESULT_SECONDS``, any other until the person closes it,
+    the session's input never clearing it; 12-18); a route still settling keeps it, a stopped one keeps its own
+    route line. ``routes`` are the rows already shown."""
     return _direction_entries(raw, routes, since, now)[:_DIRECTION_BOXES]
 
 
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
-    """``display`` and ``now`` (the session's prompt display and the clock) let a finished
-    route's result leave the ROUTE box after the person's next input or ten minutes."""
+    """``now`` (the clock) lets a passed finished route's result leave the ROUTE box after its
+    hour; a result that did not pass stands until the person closes it, and the session's human
+    input (``display``) never clears one (12-18)."""
     key = harness + "\0" + sid
     raw = (view.get("route_panels") or {}).get(key)
     routes = []
@@ -1788,17 +1959,25 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                         # A resume-later route's wake time rides the ROUTE row (12-14); a
                         # record that carries none leaves the row unchanged.
                         "retry_at": _retry_label(row.get("retry_at"), now)})
-    since = 0
+    # 12-18: a finished result stands by ``result_kept`` alone -- a passed one for an hour, any
+    # other until the person closes it -- and never for the session's human input; a result the
+    # person closed (``dismissed_results``) never stands again.
+    finished = [route for route in routes if route["state"] == "done" and route["outcome"]]
     if now is not None:
-        human = (display or {}).get("human") or {}
-        since = human.get("at") if type(human.get("at")) in (int, float) else 0
-        routes = [route for route in routes if not (route["state"] == "done" and route["outcome"])
-                  or route["result_at"] is not None and route["result_at"] > since
-                  and 0 <= now - route["result_at"] <= RESULT_SECONDS]
-    directions = _direction_entries(raw, routes, since, now)
+        closed = dismissed_results()
+        kept = {id(route) for route in finished}
+        routes = [route for route in routes if id(route) not in kept
+                  or result_kept(route["state"], route["outcome"], route["result_at"], now,
+                                 route["id"] in closed)]
+        finished = [route for route in routes if route["state"] == "done" and route["outcome"]]
+    # The current routes first, the finished results after them (the panel counts the current
+    # ones by that prefix: `route_count` below), whatever order the producer sent.
+    routes.sort(key=lambda route: route["state"] == "done" and bool(route["outcome"]))
+    directions = _direction_entries(raw, routes, 0, now)
     for route in routes:
         if route["state"] == "done" and route["outcome"]:
-            passed = PASSED.fullmatch(route["outcome"].strip()) is not None
+            passed = _passed(route["outcome"])
+            route["passed"] = passed
             route["outcome_key"] = "lvl_g" if passed else "g_dead"
             if not passed and route.get("kind") == "done":
                 from .session_line import route_glyph
@@ -1813,12 +1992,15 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "allocation_pref_weight allocation_share_claude allocation_share_codex allocation_share_opencode "
             "allocation_strategy allocation_window allocation_worker_pref appearance attempts "
             "back choose cols context_window effort empty find follow hours interval_hint keys loading "
-            "minutes model models none panel people pick_hint placement "
+            "minutes model none panel people pick_hint placement "
             "policy_absent policy_count policy_edit policy_hint policy_keys policy_result policy_summary "
             "policy_title policy_translating preview preview_all preview_hide scenes_keys "
             "profiles restore rows save save_failed "
             "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
             "window_group "
+            # 12-22: the settings window's harness connections (the words the command has too follow below).
+            "connect_adjust connect_login_first connection files_in_place harness_off in_terminal usage "
+            "why_absent why_files why_login why_unknown "
         ).split()),
         "settings", "settings_title", "checking", "work", "no_work", "routes",
         "results", "details", "back", "apply", "cancel", "defaults", "layout", "width",
@@ -1831,11 +2013,18 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # A route's work basis, opened from its page.
         "popup_basis", "popup_basis_open",
         # 11-17: the NOW popup's keys.
-        "popup_now", "popup_now_page",
+        "popup_now", "popup_now_page", "popup_discussion",
         # 11-21: the status popup's keys on its list screen (the document read whole has the keys every popup has).
         "popup_status",
         # 11-26: the BACKLOG board's keys (scheme A: k/a/d group, t state, / find, Home/End); 11-29 adds o (topic).
         "popup_backlog",
+        # 12-22: the MESSAGES popup's list: its groups, a request's state as this session reads it, whose the latest answer is, and the
+        # labels its `details` rows carry (the popup tells the rows apart by them).
+        *("requests_" + name for name in ("answer", "wait", "done", "messages", "past", "past_days", "past_talks")),
+        *("request_row_" + name for name in ("open", "partial", "answered", "replied", "mine", "theirs")),
+        *("request_label_" + name for name in ("revision", "delivery", "work", "last", "reports")),
+        # 12-22: the MEM popup's list: its days, whose a global record is, what a decision chose.
+        *("mem_" + name for name in ("today", "yesterday", "global", "answer")),
         # 11-15 (panel polish 1): the action under a question to answer here.
         "answer_action",
         # 11-17 (route row 5): a frame route whose two legs are done waits for the person's direction.
@@ -1862,7 +2051,15 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     # 12-10 (the memo board's line keys, part 3): the keys while its input line stands (`Enter 넣기 · Esc 그만 · … · 60칸까지`).
     from .session_board import LINE_CELLS
     labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
+    # 12-22: the settings window's harness rows say what `hearting connect` says, in its own lines.
+    labels.update({"connect_" + key.rpartition(".")[2]: ui_text("connect." + key) for key in (
+        "on", "off", "absent", "files", "head.harness", "head.installed", "head.signed_in", "head.connected")})
     # Fixed words are English in every language (spec rule 3).
+    # 12-18: the folded finished-results button's words (templates: the panel owns the counts).
+    labels["results_more"] = ui_text("fleet.session_panel.results_more")
+    labels["results_failed"] = ui_text("fleet.session_panel.results_failed")
+    labels["popup_results"] = ui_text("fleet.session_panel.popup_results")
+    labels["popup_results_keys"] = ui_text("fleet.session_panel.popup_results_keys")
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
                   rule_motion="rule motion",
                   # The panel ⚙ allocation strategy values, short enough for its narrow rows.
@@ -1875,12 +2072,11 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     count = values.get("answer_wait")
     # The producer's count is the session's whole current-route count; the kept
     # current rows (the recent finished ones follow them) are counted apart from it.
-    current, total = len(routes), None
+    current, total = len(routes) - len(finished), None
     from .session_line import ROUTE_LABEL
     match = ROUTE_LABEL.match(values.get("route_label") or "")
     if match:
         total = int(match.group(1))
-        current = min(len(routes), total)
     mcp = values.get("mcp")
     # OpenCode's hidden native sidebar listed these servers; keep the count.
     mcp_parts = ([("MCP ", "dim"), (f"{mcp.get('connected', 0)}/{mcp['total']}",

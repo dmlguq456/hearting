@@ -1,0 +1,1298 @@
+"""Memory structure: topics, history, links and the local inferred classification.
+
+memory-system D-89 to D-93.  Authored structure (topics, explicit links, supersede
+history) lives in the record row and travels with sync and dump as before.  The
+classification the tidy worker infers (topics and candidate links) lives only in
+two local tables of the same ``memory.db``:
+
+* ``structure_inferred`` — one row per (record, kind, value, batch), bound to the
+  record's content fingerprint (``basis``) and project; a row whose record no longer
+  has that fingerprint is not shown.
+* ``structure_review`` — one row per (record, batch): what the batch decided.
+
+Neither table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
+``PRAGMA user_version`` is not raised, so an older release opening the same store
+ignores them.  Every function takes ``mem`` (the loaded ``mem`` module) and an open
+connection; nothing here imports ``mem``.
+
+memory-system D-94 adds reading notes: lines the automatic outputs already chose get their
+inferred topics and confirmed replacement count, and a text ``recall`` gets a separate related
+section.  Nothing here selects, ranks, adds or removes a record of those outputs.  D-95 adds
+``graph``: an anonymous relation file for a viewing app (file-local numbers and fixed words only).
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import datetime
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+
+import duplicate_candidates
+
+ROUTING_KINDS = ("field", "unit", "repo", "audience")
+INFERRED_TABLE = "structure_inferred"
+REVIEW_TABLE = "structure_review"
+KIND_TOPIC = "topic"
+KIND_CANDIDATE = "candidate"
+RELATED = "related:"
+MAX_TOPICS_PER_ACTION = 3
+MAX_INFERRED_TOPICS = 12
+MAX_RELATED = 5
+MAX_CANDIDATES = 5
+MAX_ARTIFACT_REFS = 4
+MAX_LINK_CARDS = 5
+MAX_LINKED_CONTEXT = 20
+MAX_SKIPS = 2
+SHARED_MIN, SHARED_MAX = 2, 8
+VOCABULARY_BYTES = 12 * 1024
+REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed")
+SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
+NOT_CLASSIFIED_TYPES = ("preference", "profile", "tidy-undo", "handoff", "herdr-recovery-record")
+TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
+              "preference", "profile", "handoff", "tidy-undo", "working", "durable", "project", "global")
+RESERVED_PREFIXES = ("field:", "unit:", "repo:", "audience:", "preference-", "structure-", "tidy-")
+DATE_RES = tuple(re.compile(p) for p in (
+    r"^\d{4}([-./]\d{1,2}){0,2}$", r"^\d{1,2}[-./]\d{1,2}$", r"^\d{4}년", r"^\d{1,2}월(\s?\d{1,2}일)?$",
+    r"^(19|20)\d{6}$"))
+TYPE_ORDER = ("decision", "user-correction", "preference", "unresolved-obligation", "artifact-pointer")
+# Reading notes and related records (D-94).
+NOTE_TOPICS = 2
+RELATED_LIMIT = 3
+RELATED_TOPICS = 3
+RELATED_SCAN = 64
+TOPIC_DISPLAY_MAX = 60
+HISTORY_TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
+                      "feedback", "convention", "thread", "handoff")
+_HANDLE_RE = re.compile(r"_([0-9a-f]{6})$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ID_CHUNK = 500
+# Relation file for a viewing app (D-95).
+GRAPH_VERSION = 1
+GRAPH_STATES = ("active", "superseded")
+GRAPH_KINDS = ("replaced_by", "related", "topic")
+GRAPH_BASES = ("confirmed", "inferred")
+_GRAPH_RECORD_RE = re.compile(r"^R[1-9][0-9]*$")
+_GRAPH_TOPIC_RE = re.compile(r"^T[1-9][0-9]*$")
+_NO_HARD_LINK = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK, errno.ENOSYS}
+
+_SCHEMA = (
+    f"""CREATE TABLE IF NOT EXISTS {INFERRED_TABLE} (
+        record_id TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, value_key TEXT NOT NULL,
+        batch TEXT NOT NULL, project_key TEXT NOT NULL, mode TEXT NOT NULL, basis TEXT NOT NULL,
+        target_basis TEXT, created TEXT NOT NULL,
+        PRIMARY KEY (record_id, kind, value_key, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {INFERRED_TABLE}_value ON {INFERRED_TABLE}(kind, value_key)",
+    f"CREATE INDEX IF NOT EXISTS {INFERRED_TABLE}_batch ON {INFERRED_TABLE}(project_key, batch)",
+    f"""CREATE TABLE IF NOT EXISTS {REVIEW_TABLE} (
+        record_id TEXT NOT NULL, batch TEXT NOT NULL, project_key TEXT NOT NULL, mode TEXT NOT NULL,
+        basis TEXT NOT NULL, outcome TEXT NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (record_id, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {REVIEW_TABLE}_batch ON {REVIEW_TABLE}(project_key, batch)",
+)
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _list(value) -> list:
+    if isinstance(value, list):
+        return value
+    try:
+        loaded = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return loaded if isinstance(loaded, list) else []
+
+
+# ---------------------------------------------------------------------------
+# Topics
+# ---------------------------------------------------------------------------
+
+def _kind(topic) -> str:
+    text = str(topic).strip().casefold()
+    head, sep, _rest = text.partition(":")
+    return head if sep else ""
+
+
+def subject_topics(topics) -> list:
+    """Topics that name a work or subject (routing labels ``field:``/``unit:``/``repo:``/``audience:`` removed)."""
+    return [t for t in _list(topics) if isinstance(t, str) and _kind(t) not in ROUTING_KINDS]
+
+
+def routing_labels(topics) -> list:
+    return [t for t in _list(topics) if isinstance(t, str) and _kind(t) in ROUTING_KINDS]
+
+
+def topic_problem(topic, *, rtype: str = "", project_key: str = "") -> str:
+    """Why ``topic`` is not a usable subject topic (a mechanical shape check, not a judgment), else ''."""
+    if not isinstance(topic, str):
+        return "not-text"
+    text = topic.strip()
+    if not 2 <= len(text) <= 60:
+        return "length"
+    if "|" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return "character"
+    folded = text.casefold()
+    if folded.startswith(RESERVED_PREFIXES):
+        return "reserved-prefix"
+    if any(rx.match(text) for rx in DATE_RES):
+        return "date"
+    if re.fullmatch(r"[\d\s.,:/-]+", text):
+        return "number"
+    if folded in TYPE_WORDS or (rtype and folded == str(rtype).casefold()):
+        return "type-word"
+    if project_key:
+        key = project_key.rstrip("/").casefold()
+        names = {key, re.split(r"[/:]", key)[-1]}
+        if key.startswith("-"):  # an encoded folder path: its last folder name
+            names.add(key.rsplit("-", 1)[-1])
+        if folded in names:
+            return "project-name"
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Local classification tables
+# ---------------------------------------------------------------------------
+
+BASIS_COLUMNS = "cwd_origin, scope, type, headline, body, artifact_refs"
+
+
+def basis_of_values(cwd_origin, scope, rtype, headline, body, artifact_refs) -> str:
+    """The content fingerprint a classification is bound to (artifact refs as a sorted set: an
+    exchange may reorder a list)."""
+    refs = sorted({str(x) for x in _list(artifact_refs) if isinstance(x, str)})
+    raw = json.dumps([cwd_origin or "", scope or "", rtype or "", headline or "", body or "", refs],
+                     ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def record_basis(con, rid):
+    row = con.execute(f"SELECT {BASIS_COLUMNS} FROM records WHERE id=?", (rid,)).fetchone()
+    return basis_of_values(*row) if row else None
+
+
+def bases_of(con, ids) -> dict:
+    out = {}
+    for rid in dict.fromkeys(ids):
+        value = record_basis(con, rid)
+        if value:
+            out[rid] = value
+    return out
+
+
+def tables_exist(con) -> bool:
+    try:
+        return con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)",
+                           (INFERRED_TABLE, REVIEW_TABLE)).fetchone()[0] == 2
+    except sqlite3.Error:
+        return False
+
+
+def ensure_tables(con) -> None:
+    """Create the two local tables when missing; ``user_version`` is left as it is."""
+    for statement in _SCHEMA:
+        con.execute(statement)
+
+
+def _value_key(kind: str, value: str) -> str:
+    return " ".join(value.split()).casefold() if kind == KIND_TOPIC else value
+
+
+def _valid_rows(con, rid, kind=None, project=None):
+    """Rows of ``rid`` bound to its current fingerprint (candidate rows also to the target's);
+    ``project`` keeps only the rows written for that project."""
+    if not tables_exist(con):
+        return []
+    current = record_basis(con, rid)
+    if current is None:
+        return []
+    sql = f"SELECT kind, value, value_key, batch, target_basis FROM {INFERRED_TABLE} WHERE record_id=? AND basis=?"
+    params = [rid, current]
+    if kind:
+        sql += " AND kind=?"
+        params.append(kind)
+    if project is not None:
+        sql += " AND project_key=?"
+        params.append(project)
+    out = []
+    for row_kind, value, key, batch, target_basis in con.execute(sql + " ORDER BY created, batch", params):
+        if row_kind == KIND_CANDIDATE and record_basis(con, value) != target_basis:
+            continue
+        out.append((row_kind, value, key, batch))
+    return out
+
+
+def add_inferred(con, rid, batch, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
+                 authored=()) -> dict:
+    """Add inferred topic/candidate rows for one record inside the caller's transaction.
+
+    ``basis`` is the fingerprint the worker saw; a different current one refuses the whole
+    record (``stale-input``).  A candidate whose current fingerprint differs from
+    ``target_bases[id]`` is dropped alone (``stale-target``).  Rows that already exist as valid
+    rows (any batch), topics equal to an authored topic, and topics beyond the per-record cap are
+    skipped with a reason.  Returns ``{"error", "topics", "candidates", "dropped"}``.
+    """
+    result = {"error": "", "topics": [], "candidates": [], "dropped": []}
+    current = record_basis(con, rid)
+    if current is None:
+        result["error"] = "nonexistent"
+        return result
+    if basis != current:
+        result["error"] = "stale-input"
+        return result
+    ensure_tables(con)
+    valid = _valid_rows(con, rid)
+    have = {(kind, key) for kind, _value, key, _batch in valid}
+    topic_count = len({key for kind, _v, key, _b in valid if kind == KIND_TOPIC})
+    authored_keys = {_value_key(KIND_TOPIC, t) for t in authored if isinstance(t, str)}
+    now = _now()
+    for topic in topics:
+        key = _value_key(KIND_TOPIC, topic)
+        if key in authored_keys or (KIND_TOPIC, key) in have:
+            result["dropped"].append(("topics", "already-present"))
+            continue
+        if topic_count >= MAX_INFERRED_TOPICS:
+            result["dropped"].append(("topics", "record-topic-cap"))
+            continue
+        con.execute(f"INSERT OR IGNORE INTO {INFERRED_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (rid, KIND_TOPIC, " ".join(topic.split()), key, batch, project_key, mode, basis, None, now))
+        have.add((KIND_TOPIC, key))
+        topic_count += 1
+        result["topics"].append(topic)
+    for target in candidates:
+        if (KIND_CANDIDATE, target) in have:
+            result["dropped"].append(("candidates", "already-present"))
+            continue
+        expected = (target_bases or {}).get(target)
+        now_basis = record_basis(con, target)
+        if not expected or now_basis != expected:
+            result["dropped"].append(("candidates", "stale-target"))
+            continue
+        con.execute(f"INSERT OR IGNORE INTO {INFERRED_TABLE} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (rid, KIND_CANDIDATE, target, target, batch, project_key, mode, basis, now_basis, now))
+        have.add((KIND_CANDIDATE, target))
+        result["candidates"].append(target)
+    return result
+
+
+def inferred_of(con, rid) -> dict:
+    """``{"topics": [(topic, batch)], "candidates": [(id, batch)]}`` of the valid rows of ``rid``."""
+    out = {"topics": [], "candidates": []}
+    seen = set()
+    for kind, value, key, batch in _valid_rows(con, rid):
+        if (kind, key) in seen:
+            continue
+        seen.add((kind, key))
+        out["topics" if kind == KIND_TOPIC else "candidates"].append((value, batch))
+    return out
+
+
+def inferred_members(mem, con, project, topic=None, *, visible=None) -> dict:
+    """``{topic: [ids]}`` of valid inferred topic rows whose records pass the structure fence."""
+    if not tables_exist(con):
+        return {}
+    visible = fence_ids(mem, con, project) if visible is None else visible
+    sql = f"SELECT record_id, value, value_key, basis FROM {INFERRED_TABLE} WHERE kind=? AND project_key=?"
+    params = [KIND_TOPIC, project]
+    if topic is not None:
+        sql += " AND value_key=?"
+        params.append(_value_key(KIND_TOPIC, topic))
+    names, members, basis_cache = {}, defaultdict(list), {}
+    for rid, value, key, basis in con.execute(sql + " ORDER BY created", params):
+        if rid not in visible:
+            continue
+        if rid not in basis_cache:
+            basis_cache[rid] = record_basis(con, rid)
+        if basis_cache[rid] != basis or rid in members[key]:
+            continue
+        names.setdefault(key, value)
+        members[key].append(rid)
+    return {names[key]: ids for key, ids in members.items() if ids}
+
+
+def review_state(con, rid) -> tuple:
+    """``(latest outcome, skipped count)`` of the living review rows bound to the current fingerprint."""
+    if not tables_exist(con):
+        return "", 0
+    current = record_basis(con, rid)
+    rows = con.execute(f"SELECT outcome FROM {REVIEW_TABLE} WHERE record_id=? AND basis=? ORDER BY at, rowid",
+                       (rid, current)).fetchall()
+    if not rows:
+        return "", 0
+    return rows[-1][0], sum(1 for (outcome,) in rows if outcome == "skipped")
+
+
+def review_write(con, rows) -> int:
+    """Insert ``(record_id, batch, project_key, mode, basis, outcome)`` rows; an existing (record,
+    batch) row keeps its first outcome."""
+    ensure_tables(con)
+    now = _now()
+    count = 0
+    for rid, batch, project_key, mode, basis, outcome in rows:
+        if outcome not in REVIEW_OUTCOMES or not basis:
+            continue
+        cur = con.execute(f"INSERT OR IGNORE INTO {REVIEW_TABLE} VALUES (?,?,?,?,?,?,?)",
+                          (rid, batch, project_key, mode, basis, outcome, now))
+        count += cur.rowcount or 0
+    return count
+
+
+def batch_projects(con, batch) -> set:
+    if not tables_exist(con):
+        return set()
+    return {row[0] for table in (INFERRED_TABLE, REVIEW_TABLE)
+            for row in con.execute(f"SELECT DISTINCT project_key FROM {table} WHERE batch=?", (batch,))}
+
+
+def batch_modes(con, batch, project_key) -> set:
+    if not tables_exist(con):
+        return set()
+    return {row[0] for table in (INFERRED_TABLE, REVIEW_TABLE)
+            for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key=?",
+                                   (batch, project_key))}
+
+
+def delete_batch(con, batch, project_key) -> tuple:
+    """Delete one batch's rows of one project → (topics, candidates, review rows) removed."""
+    if not tables_exist(con):
+        return 0, 0, 0
+    topics = con.execute(f"DELETE FROM {INFERRED_TABLE} WHERE batch=? AND project_key=? AND kind=?",
+                         (batch, project_key, KIND_TOPIC)).rowcount
+    candidates = con.execute(f"DELETE FROM {INFERRED_TABLE} WHERE batch=? AND project_key=? AND kind=?",
+                             (batch, project_key, KIND_CANDIDATE)).rowcount
+    reviews = con.execute(f"DELETE FROM {REVIEW_TABLE} WHERE batch=? AND project_key=?",
+                          (batch, project_key)).rowcount
+    return topics, candidates, reviews
+
+
+def batches(con, project_key) -> list:
+    """``[(batch, mode, topics, candidates, reviews, first_created)]`` of one project, oldest first."""
+    if not tables_exist(con):
+        return []
+    info = {}
+    for batch, mode, kind, n, first in con.execute(
+            f"SELECT batch, mode, kind, COUNT(*), MIN(created) FROM {INFERRED_TABLE} WHERE project_key=? "
+            "GROUP BY batch, mode, kind", (project_key,)):
+        entry = info.setdefault(batch, {"modes": set(), KIND_TOPIC: 0, KIND_CANDIDATE: 0, "review": 0, "first": first})
+        entry["modes"].add(mode)
+        entry[kind] += n
+        entry["first"] = min(entry["first"], first)
+    for batch, mode, n, first in con.execute(
+            f"SELECT batch, mode, COUNT(*), MIN(at) FROM {REVIEW_TABLE} WHERE project_key=? GROUP BY batch, mode",
+            (project_key,)):
+        entry = info.setdefault(batch, {"modes": set(), KIND_TOPIC: 0, KIND_CANDIDATE: 0, "review": 0, "first": first})
+        entry["modes"].add(mode)
+        entry["review"] += n
+        entry["first"] = min(entry["first"], first)
+    out = []
+    for batch, entry in info.items():
+        mode = "conversation" if "conversation" in entry["modes"] else "structure"
+        out.append((batch, mode, entry[KIND_TOPIC], entry[KIND_CANDIDATE], entry["review"], entry["first"]))
+    return sorted(out, key=lambda row: (row[5], row[0]))
+
+
+# ---------------------------------------------------------------------------
+# Links
+# ---------------------------------------------------------------------------
+
+def split_links(links) -> dict:
+    out = {"related": [], "bare": [], "evidence": [], "batch": [], "route": [], "other": []}
+    for item in _list(links):
+        if not isinstance(item, str) or not item:
+            continue
+        if item.startswith(RELATED):
+            out["related"].append(item[len(RELATED):])
+        elif item.startswith(("evidence:", "approval:")):
+            out["evidence"].append(item)
+        elif item.startswith("tidy-batch:"):
+            out["batch"].append(item)
+        elif item.startswith(("route:", "rt-")):
+            out["route"].append(item)
+        elif ":" not in item and "/" not in item and " " not in item:
+            out["bare"].append(item)
+        else:
+            out["other"].append(item)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fence (#2517's current-read fence, shared)
+# ---------------------------------------------------------------------------
+
+def _fence_rows(mem, con, project, *, allow_superseded=False) -> dict:
+    case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=allow_superseded)
+    rows = {}
+    for rid, tier, rtype, status, created, topics in con.execute(
+            f"SELECT r.id, r.tier, r.type, r.status, r.created, r.topics FROM records r "
+            f"WHERE r.scope='project' AND r.cwd_origin=? AND ({case})=''", (project, mem.today())):
+        rows[rid] = {"tier": tier, "type": rtype, "status": status, "created": created, "topics": topics}
+    return rows
+
+
+def fence_ids(mem, con, project) -> set:
+    """This project's records a current read may serve (active, working/durable, not pending,
+    flagged, expired, disputed or in an unresolved sync conflict)."""
+    return set(_fence_rows(mem, con, project))
+
+
+def history_visible_ids(mem, con, project) -> set:
+    """The same fence with a superseded row admitted (history lines)."""
+    return set(_fence_rows(mem, con, project, allow_superseded=True))
+
+
+def exclusion_reason(mem, con, rid, project) -> str:
+    row = con.execute("SELECT scope, cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return "nonexistent"
+    if row[0] == "global":
+        return "global-protected"
+    if row[1] != project:
+        return "other-project"
+    case = duplicate_candidates.exclusion_case(mem, con)
+    found = con.execute(f"SELECT ({case}) FROM records r WHERE r.id=?", (mem.today(), rid)).fetchone()
+    return (found[0] or "") if found else "nonexistent"
+
+
+def classify_problem(mem, con, rid, project) -> str:
+    """Why ``rid`` may not be classified, else ''."""
+    reason = exclusion_reason(mem, con, rid, project)
+    if reason:
+        return {"superseded": "inactive", "pending": "pending-protected"}.get(reason, reason)
+    rtype = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()[0]
+    if rtype in NOT_CLASSIFIED_TYPES:
+        return f"{rtype}-excluded"
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Reads
+# ---------------------------------------------------------------------------
+
+def shared_items(mem, con, project, visible) -> dict:
+    """``{item: [ids]}`` of every entity/artifact ref the visible records of ``project`` hold (one pass)."""
+    holders: dict = defaultdict(list)
+    for rid, entities, refs in con.execute("SELECT id, entities, artifact_refs FROM records WHERE scope='project' "
+                                           "AND cwd_origin=? ORDER BY id", (project,)):
+        if rid not in visible:
+            continue
+        for item in dict.fromkeys([*mem._normalize_capsule_list(entities), *mem._normalize_capsule_list(refs)]):
+            if not item.startswith("apid:") and _kind(item) not in ROUTING_KINDS:
+                holders[item].append(rid)
+    return holders
+
+
+def mechanical_candidates(mem, con, rid, project, *, visible=None, index=None) -> list:
+    """``[(item, [ids])]``: entities/artifact refs of ``rid`` shared by 2..8 visible active records."""
+    visible = fence_ids(mem, con, project) if visible is None else visible
+    if index is not None:
+        row = con.execute("SELECT entities, artifact_refs FROM records WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            return []
+        items = []
+        for item in dict.fromkeys([*mem._normalize_capsule_list(row[0]), *mem._normalize_capsule_list(row[1])]):
+            holders = index.get(item) or []
+            if SHARED_MIN <= len(holders) <= SHARED_MAX and rid in holders:
+                items.append((item, [h for h in holders if h != rid][:5]))
+        items.sort(key=lambda pair: (len(pair[1]), pair[0]))
+        return items[:5]
+    row = con.execute("SELECT entities, artifact_refs FROM records WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return []
+    items = []
+    for column, raw in (("entities", row[0]), ("artifact_refs", row[1])):
+        for item in mem._normalize_capsule_list(raw):
+            if item.startswith("apid:") or _kind(item) in ROUTING_KINDS:
+                continue
+            holders = [other for (other,) in con.execute(
+                f"SELECT r.id FROM records r, json_each(r.{column}) j WHERE j.value=? AND r.scope='project' "
+                "AND r.cwd_origin=? ORDER BY r.id", (item, project)) if other in visible]
+            holders = list(dict.fromkeys(holders))
+            if SHARED_MIN <= len(holders) <= SHARED_MAX and rid in holders:
+                items.append((item, [h for h in holders if h != rid][:5]))
+    items.sort(key=lambda pair: (len(pair[1]), pair[0]))
+    return items[:5]
+
+
+def history(mem, con, rid, *, light=False) -> dict:
+    """Replacement history of ``rid``; ``light`` skips the source-history files and the merge trail
+    (worker cards need only what replaces what)."""
+    row = con.execute("SELECT superseded_by FROM records WHERE id=?", (rid,)).fetchone()
+    replaced_by = row[0] if row and row[0] and row[0] != rid else None
+    replaces, frontier = [], [rid]
+    for _depth in range(3):
+        nxt = []
+        for current in frontier:
+            for (older,) in con.execute("SELECT id FROM records WHERE superseded_by=? AND id!=? ORDER BY updated",
+                                        (current, current)):
+                if older not in replaces:
+                    replaces.append(older)
+                    nxt.append(older)
+        frontier = nxt
+    sources, trail = 0, False
+    if not light:
+        try:
+            sources = len(mem._source_history_entries(rid))
+        except Exception:  # noqa: BLE001 - history files are a nicety here
+            sources = 0
+        try:
+            trail = bool(mem.merge_trail(con, rid, project="", all_projects=True))
+        except Exception:  # noqa: BLE001
+            trail = False
+    return {"replaces": replaces, "replaced_by": replaced_by, "source_history": sources, "merge_trail": trail}
+
+
+def _type_rank(rtype) -> tuple:
+    return (TYPE_ORDER.index(rtype), "") if rtype in TYPE_ORDER else (len(TYPE_ORDER), str(rtype))
+
+
+def topic_group(mem, con, rows, project, *, inferred_ids=(), superseded_ids=()) -> dict:
+    """Group the rows ``mem topics <t>`` already selected: current by type, past, other.
+
+    ``rows``: ``(id, tier, scope, type, headline, status)`` in the order selected.  Active rows outside
+    the current-read fence go to ``other``.  ``inferred_ids`` (fenced already) join their type group;
+    ``superseded_ids`` are the superseded records holding the topic (counted as past).
+    """
+    visible = fence_ids(mem, con, project)
+    current, other, past_rows = defaultdict(list), [], []
+    chosen = set()
+    for row in rows:
+        rid, status = row[0], row[5]
+        chosen.add(rid)
+        if status != "active":
+            past_rows.append(row)
+        elif rid in visible:
+            current[row[3]].append((tuple(row), False))
+        else:
+            other.append(tuple(row))
+    for rid in inferred_ids:
+        if rid in chosen:
+            continue
+        found = con.execute("SELECT id, tier, scope, type, headline, status FROM records WHERE id=?", (rid,)).fetchone()
+        if found:
+            current[found[3]].append((tuple(found), True))
+    past = set(superseded_ids) | {row[0] for row in past_rows}
+    for rid in [r[0] for group in current.values() for r, _ in group]:
+        frontier = [rid]
+        for _depth in range(3):
+            older = [o for node in frontier for (o,) in con.execute(
+                "SELECT id FROM records WHERE superseded_by=? AND id!=?", (node, node))]
+            if not older:
+                break
+            past.update(older)
+            frontier = older
+    order = sorted(current, key=lambda t: (_type_rank(t)[0], -len(current[t]), str(t)))
+    return {"current": [(t, current[t]) for t in order], "past_rows": past_rows, "past": len(past),
+            "other": other, "multiple_active": {t: len(current[t]) for t in order if len(current[t]) > 1}}
+
+
+def select_unclassified(mem, con, project, *, limit, order="oldest", created_since=None,
+                        include_reviewed=False, exclude=()) -> list:
+    """Ids of this project's visible active records with no subject topic and no valid inferred topic,
+    not yet settled by review (``skipped`` fewer than ``MAX_SKIPS`` times), oldest first by default."""
+    rows = _fence_rows(mem, con, project)
+    out = []
+    keyed = sorted(rows.items(), key=lambda kv: (kv[1]["created"] or "", kv[0]), reverse=(order == "newest"))
+    for rid, row in keyed:
+        if len(out) >= limit:
+            break
+        if rid in exclude or row["type"] in NOT_CLASSIFIED_TYPES:
+            continue
+        if created_since and (row["created"] or "") < created_since:
+            continue
+        if subject_topics(row["topics"]):
+            continue
+        if inferred_of(con, rid)["topics"]:
+            continue
+        if not include_reviewed:
+            outcome, skipped = review_state(con, rid)
+            if outcome in SETTLED_OUTCOMES or skipped >= MAX_SKIPS:
+                continue
+        if classify_problem(mem, con, rid, project):
+            continue
+        out.append(rid)
+    return out
+
+
+def _link_summary(mem, con, rid, visible, hist_visible) -> list:
+    row = con.execute("SELECT links FROM records WHERE id=?", (rid,)).fetchone()
+    parts = split_links(row[0] if row else "[]")
+    out = []
+    for target in dict.fromkeys(parts["related"] + parts["bare"]):
+        if target == rid or (target not in visible and target not in hist_visible):
+            continue
+        found = con.execute("SELECT status, topics FROM records WHERE id=?", (target,)).fetchone()
+        if not found:
+            continue
+        out.append({"id": target, "status": "current" if found[0] == "active" else "superseded",
+                    "topics": subject_topics(found[1]),
+                    "inferred": [t for t, _b in inferred_of(con, target)["topics"]]})
+        if len(out) >= MAX_LINK_CARDS:
+            break
+    return out
+
+
+def record_card(mem, con, rid, *, visible, hist_visible) -> dict:
+    row = con.execute("SELECT id, tier, type, created, headline, body, tags, entities, artifact_refs, source, "
+                      "topics, links FROM records WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return {}
+    (_id, tier, rtype, created, headline, body, tags, entities, refs, source, topics, links) = row
+    hist = history(mem, con, rid, light=True)
+    inferred = inferred_of(con, rid)
+    card = {"id": rid, "tier": tier, "type": rtype, "created": created, "headline": headline or "",
+            "excerpt": " ".join(str(body or "").split())[:400],
+            "tags": mem._normalize_capsule_list(tags)[:8], "entities": mem._normalize_capsule_list(entities)[:8],
+            "artifact_refs": mem._normalize_capsule_list(refs)[:MAX_ARTIFACT_REFS],
+            "source": str(source or "")[:120], "topics": subject_topics(topics),
+            "basis": record_basis(con, rid),
+            "history": {"replaces": [r for r in hist["replaces"] if r in hist_visible][:3],
+                        "replaced_by": hist["replaced_by"] if hist["replaced_by"] in hist_visible else None},
+            "links": _link_summary(mem, con, rid, visible, hist_visible),
+            "evidence": len(split_links(links)["evidence"])}
+    if inferred["topics"] or inferred["candidates"]:
+        card["inferred"] = {"topics": [t for t, _b in inferred["topics"]],
+                            "candidates": [c for c, _b in inferred["candidates"] if c in visible]}
+    return card
+
+
+def topic_vocabulary(mem, con, project, limit=80, *, visible=None) -> list:
+    visible = fence_ids(mem, con, project) if visible is None else visible
+    by_topic = defaultdict(list)
+    for rid, rtype, updated, headline, topics in con.execute(
+            "SELECT id, type, updated, headline, topics FROM records WHERE scope='project' AND cwd_origin=? "
+            "ORDER BY updated DESC, id", (project,)):
+        if rid not in visible:
+            continue
+        for topic in subject_topics(topics):
+            by_topic[_value_key(KIND_TOPIC, topic)].append((topic, rtype, headline))
+    ranked = sorted(by_topic.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:limit]
+    out, size = [], 2
+    for _key, members in ranked:
+        entry = {"topic": members[0][0], "count": len(members),
+                 "types": dict(Counter(m[1] for m in members)),
+                 "samples": [str(m[2] or "")[:120] for m in members[:2]]}
+        size += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 1
+        if size > VOCABULARY_BYTES:
+            break
+        out.append(entry)
+    return out
+
+
+def mechanical_groups(mem, con, ids, project, *, visible=None) -> list:
+    visible = fence_ids(mem, con, project) if visible is None else visible
+    index = shared_items(mem, con, project, visible)
+    groups = {}
+    for rid in ids:
+        for item, others in mechanical_candidates(mem, con, rid, project, visible=visible, index=index):
+            entry = groups.setdefault(item, set())
+            entry.add(rid)
+            entry.update(others)
+    out = [{"item_kind": "path" if "/" in item else "identifier", "ids": sorted(members)}
+           for item, members in sorted(groups.items(), key=lambda kv: (len(kv[1]), kv[0]))]
+    return out[:20]
+
+
+def linked_context(mem, con, ids, project, limit=MAX_LINKED_CONTEXT, *, visible=None, hist_visible=None) -> list:
+    """Short cards of records outside ``ids`` that ``ids`` link to (bare id, ``related:``) or that
+    replace/are replaced by them; targets for ``related``/``candidates`` only."""
+    visible = fence_ids(mem, con, project) if visible is None else visible
+    hist_visible = history_visible_ids(mem, con, project) if hist_visible is None else hist_visible
+    inside = set(ids)
+    wanted = []
+    for rid in ids:
+        row = con.execute("SELECT links, superseded_by FROM records WHERE id=?", (rid,)).fetchone()
+        if not row:
+            continue
+        parts = split_links(row[0])
+        hist = history(mem, con, rid, light=True)
+        for target in [*parts["related"], *parts["bare"], hist["replaced_by"], *hist["replaces"]]:
+            if target and target not in inside and target not in wanted and (target in visible or target in hist_visible):
+                wanted.append(target)
+    out = []
+    for target in wanted[:limit]:
+        found = con.execute("SELECT id, status, type, headline, topics FROM records WHERE id=?", (target,)).fetchone()
+        if found:
+            out.append({"id": found[0], "status": "current" if found[1] == "active" else "superseded",
+                        "type": found[2], "headline": found[3] or "", "topics": subject_topics(found[4]),
+                        "inferred": [t for t, _b in inferred_of(con, target)["topics"]]})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Report (integers only)
+# ---------------------------------------------------------------------------
+
+def _legacy(mem, con, project, split, recent):
+    """``research/2026-12-17_memory-structure/inputs/measure-project.py`` for one project, unchanged."""
+    cols = 'id,tier,type,created,updated,links,status,canonical_id,superseded_by,entities,tags,capsule_version,artifact_refs'
+    conflict = (" and not exists (select 1 from sync_conflicts c where c.record_id=r.id and c.resolved_by is null)"
+                if mem.has_sync_conflicts(con) else "")
+    condition = (f"r.scope='project' and r.cwd_origin=? and r.tier in ('working','durable') and "
+                 f"coalesce(r.injection_flag,0)=0 and coalesce(r.delivery_state,'ordinary') IN ('ordinary','consumed') "
+                 f"and {mem._unexpired_sql('r')} and {mem.settled_preference_sql(con, 'r.id')}{conflict}")
+    rows = {r[0]: dict(zip(cols.split(','), r)) for r in con.execute(
+        'select ' + cols + ' from records r where ' + condition, (project, mem.today()))}
+    topics = defaultdict(set)
+    for rid, t in con.execute("select t.record_id,t.topic from record_topics t join records r on r.id=t.record_id "
+                              "where r.scope='project' and r.cwd_origin=?", (project,)):
+        if rid in rows:
+            topics[rid].add(t)
+    for k, r in rows.items():
+        r['links'] = json.loads(r['links'] or '[]')
+        r['entity'] = bool(mem._normalize_capsule_list(r['entities']))
+        r['artifact'] = bool(mem._normalize_capsule_list(r['artifact_refs']))
+        r['classes'] = {t for t in topics[k] if not t.startswith(('unit:', 'field:', 'repo:'))}
+    active = {k for k, r in rows.items() if r['status'] == 'active'}
+    old = {k for k in active if rows[k]['created'] < split}
+    hist = {k for k, r in rows.items() if r['status'] == 'superseded'}
+    links, related, canon = set(), set(), set()
+    edges = mem._browse_graph(list(rows.values()))['edges']
+    for edge in edges:
+        a, b = edge['a'], edge['b']
+        if {a, b} <= active:
+            links.update([a, b])
+        if edge['t'] == 'canon':
+            canon.update([a, b])
+        related.update([a, b])
+    all_topics = Counter(t for k in active for t in rows[k]['classes'])
+
+    def pack(group):
+        no_topic = {k for k in group if not topics[k]}
+        no_class = {k for k in group if not rows[k]['classes']}
+        not_shared = {k for k in group if not any(all_topics[t] > 1 for t in rows[k]['classes'])}
+        return dict(
+            count=len(group), durable=sum(rows[k]['tier'] == 'durable' for k in group),
+            withTopics=len(group - no_topic), onlyRouting=len(no_class - no_topic),
+            withOtherTopics=len(group - no_class), atLeastOneSharedOther=len(group - not_shared),
+            withEntity=sum(rows[k]['entity'] for k in group), withArtifact=sum(rows[k]['artifact'] for k in group),
+            withLinks=len(group & links), withHistoryOrLinks=len(group & related), withCanon=len(group & canon),
+            noTopicOrActiveLink=len(no_topic - links), noNonRoutingTopicOrActiveLink=len(no_class - links),
+            noNonRoutingTopicAndNoRelation=len(no_class - related),
+            noSharedSubjectOrRelation=len(not_shared - related),
+            hasTags=sum(bool(mem._normalize_capsule_list(rows[k]['tags'])) for k in group),
+            hasTagsButNoTopic=sum(bool(mem._normalize_capsule_list(rows[k]['tags'])) for k in no_topic),
+            noTopicAndNoRelation=len(no_topic - related),
+            noTopicAndNoRelationWithMetadata=sum(bool(mem._normalize_capsule_list(rows[k]['tags'])) or rows[k]['entity']
+                                                 or rows[k]['artifact'] for k in no_topic - related),
+            numTypes=len(set(rows[k]['type'] for k in group)),
+            version=dict(Counter(rows[k]['capsule_version'] for k in group)))
+
+    return rows, active, old, edges, dict(
+        asof=mem.today(), projectActive=pack(active), preDec10Active=pack(old),
+        preDec10DurableActive=pack({k for k in old if rows[k]['tier'] == 'durable'}),
+        sinceDec10Active=pack(active - old),
+        sinceDec15Active=pack({k for k in active if rows[k]["created"] >= recent}),
+        historyCount=len(hist), historicalCreatedPre=sum(rows[k]['created'] < split for k in hist),
+        historicalUpdatedSince=sum(rows[k]['created'] < split and rows[k]['updated'] >= split for k in hist),
+        activeEdges=dict(Counter(e['t'] for e in edges if {e['a'], e['b']} <= active)),
+        distinctNonRoutingTopics=len(all_topics), sharedNonRoutingTopics=sum(n > 1 for n in all_topics.values()))
+
+
+def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dict:
+    """``{"legacy": …, "structure": …}`` — counts and key names only (no ids, titles, bodies or topic names)."""
+    rows, active, old, edges, legacy = _legacy(mem, con, project, split, recent)
+    visible = fence_ids(mem, con, project)
+    authored = {}
+    for rid, topics in con.execute("SELECT id, topics FROM records WHERE scope='project' AND cwd_origin=?", (project,)):
+        authored[rid] = [_value_key(KIND_TOPIC, t) for t in subject_topics(topics)]
+    inferred_topics = {}
+    for name, ids in inferred_members(mem, con, project, visible=visible).items():
+        for rid in ids:
+            inferred_topics.setdefault(rid, set()).add(_value_key(KIND_TOPIC, name))
+    inferred_candidates = set()
+    if tables_exist(con):
+        for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {INFERRED_TABLE} WHERE kind=? AND project_key=?",
+                                  (KIND_CANDIDATE, project)):
+            if rid in visible and inferred_of(con, rid)["candidates"]:
+                inferred_candidates.add(rid)
+    canon, explicit = set(), set()
+    for edge in edges:
+        if edge['t'] == 'canon':
+            canon.update([edge['a'], edge['b']])
+        else:
+            explicit.update([edge['a'], edge['b']])
+    for rid in active:
+        parts = split_links(rows[rid]['links'])
+        if any(t in rows for t in parts['related'] + parts['bare']):
+            explicit.add(rid)
+    index = shared_items(mem, con, project, visible)
+    mechanical = {rid for rid in active if mechanical_candidates(mem, con, rid, project, visible=visible, index=index)}
+    preferences = sum(1 for rid in active if rows[rid]['type'] == 'preference')
+    review = {}
+    for rid in active:
+        review[rid] = review_state(con, rid)
+
+    def cohort(group):
+        group = set(group)
+        with_authored = {k for k in group if authored.get(k)}
+        with_inferred = {k for k in group if inferred_topics.get(k)}
+        subject = with_authored | with_inferred
+        # Unclassified = what the structure command would offer: no subject topic, authored or inferred
+        # (history, links and candidates do not classify a record).
+        unclassified = {k for k in group if k not in subject and rows[k]['type'] not in NOT_CLASSIFIED_TYPES}
+        reviewed = {k for k in unclassified if review[k][0] in ("unclassified", "rejected", "classified")}
+        failed = {k for k in unclassified if review[k][0] == "failed"}
+        skipped = {k for k in unclassified - reviewed - failed if review[k][1]}
+        return dict(
+            count=len(group), withSubjectTopic=len(subject), withAuthoredSubjectTopic=len(with_authored),
+            withInferredTopicOnly=len(with_inferred - with_authored),
+            withVerifiedHistory=len(group & canon), withExplicitLink=len(group & explicit),
+            withCandidateOnly=len({k for k in group & (mechanical | inferred_candidates)
+                                   if k not in subject and k not in canon and k not in explicit}),
+            unclassifiedReviewed=len(reviewed), unclassifiedFailed=len(failed), unclassifiedSkipped=len(skipped),
+            unclassifiedUnreviewed=len(unclassified - reviewed - failed - skipped),
+            preferencesExcluded=sum(1 for k in group if rows[k]['type'] == 'preference'))
+
+    groups = defaultdict(set)
+    for rid in active:
+        for key in set(authored.get(rid, ())) | inferred_topics.get(rid, set()):
+            groups[key].add(rid)
+    with_past = 0
+    for key, members in groups.items():
+        if any(con.execute("SELECT 1 FROM records WHERE superseded_by=? LIMIT 1", (m,)).fetchone() for m in members):
+            with_past += 1
+    structure = dict(
+        projectActive=cohort(active), preDec10Active=cohort(old), sinceDec10Active=cohort(active - old),
+        sinceDecRecentActive=cohort({k for k in active if rows[k]['created'] >= recent}),
+        inferredBatches=len(batches(con, project)), preferencesExcluded=preferences,
+        subjectTopicGroups=len(groups), groupsWithTwoPlus=sum(len(m) > 1 for m in groups.values()),
+        groupsMultiType=sum(len({rows[k]['type'] for k in m}) > 1 for m in groups.values()),
+        groupsWithPast=with_past)
+    return {"legacy": legacy, "structure": structure}
+
+
+# ---------------------------------------------------------------------------
+# Reading notes and related records (D-94)
+# ---------------------------------------------------------------------------
+
+def _chunks(ids):
+    ids = list(ids)
+    for start in range(0, len(ids), _ID_CHUNK):
+        yield ids[start:start + _ID_CHUNK]
+
+
+def fenced(mem, con, project, ids, *, allow_superseded=False) -> set:
+    """The ``ids`` that pass this project's structure fence, read by id (never a project scan).
+
+    ``allow_superseded`` admits a superseded row (history lines), as in ``history_visible_ids``."""
+    ids = [rid for rid in dict.fromkeys(ids) if isinstance(rid, str) and rid]
+    if not ids or not project:
+        return set()
+    case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=allow_superseded)
+    out = set()
+    for chunk in _chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        out.update(rid for (rid,) in con.execute(
+            f"SELECT r.id FROM records r WHERE r.id IN ({marks}) AND r.scope='project' AND r.cwd_origin=? "
+            f"AND ({case})=''", (*chunk, project, mem.today())))
+    return out
+
+
+def topic_key(name) -> str:
+    """The one key topics are compared by (authored, inferred and the relation file): whitespace
+    folded and casefolded, as the inferred table stores ``value_key``."""
+    return _value_key(KIND_TOPIC, name) if isinstance(name, str) else ""
+
+
+def display_topic(name) -> str:
+    """A topic name as a note shows it: control characters blanked, whitespace folded, never cut.
+    A name longer than ``TOPIC_DISPLAY_MAX`` is not shown at all (``""``)."""
+    if not isinstance(name, str):
+        return ""
+    text = " ".join(_CONTROL_RE.sub(" ", name).split())
+    return text if 0 < len(text) <= TOPIC_DISPLAY_MAX else ""
+
+
+def _note_topics(con, rid, project) -> list:
+    """``[(key, display)]`` of the valid inferred topics of ``rid`` written for ``project``, first
+    recorded first, omitting authored topics and names that cannot be shown."""
+    rows = _valid_rows(con, rid, KIND_TOPIC, project=project)
+    if not rows:
+        return []
+    # Adding an authored topic later leaves the classification fingerprint intact.
+    record = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
+    if record is None:
+        return []
+    seen = {topic_key(name) for name in subject_topics(record[0])}
+    out = []
+    for _kind, value, _key, _batch in rows:
+        key, shown = topic_key(value), display_topic(value)
+        if not key or not shown or key in seen:
+            continue
+        seen.add(key)
+        out.append((key, shown))
+    return out
+
+
+def notes(mem, con, project, ids, *, history=True) -> dict:
+    """``{id: {"topics": [(key, display)], "replaces": (n, word)}}`` for the ``ids`` inside this
+    project's structure fence (an id outside gets no entry).
+
+    ``replaces`` counts the superseded records that name the id as their direct successor, when
+    both ends pass the fence (the earlier one as history); ``word`` is their shared type when it is
+    one of ``HISTORY_TYPE_WORDS``, else ``record``."""
+    ids = [rid for rid in dict.fromkeys(ids) if isinstance(rid, str) and rid]
+    passed = fenced(mem, con, project, ids)
+    inside = [rid for rid in ids if rid in passed]
+    out = {rid: {"topics": _note_topics(con, rid, project), "replaces": (0, "")} for rid in inside}
+    if history and inside:
+        case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=True)
+        marks = ",".join("?" * len(inside))
+        earlier = defaultdict(list)
+        for newer, rtype in con.execute(
+                f"SELECT r.superseded_by, r.type FROM records r WHERE r.superseded_by IN ({marks}) "
+                f"AND r.id NOT IN ({marks}) AND r.status='superseded' AND r.scope='project' AND r.cwd_origin=? "
+                f"AND ({case})=''", (*inside, *inside, project, mem.today())):
+            earlier[newer].append(rtype)
+        for rid, types in earlier.items():
+            word = types[0] if len(set(types)) == 1 and types[0] in HISTORY_TYPE_WORDS else "record"
+            out[rid]["replaces"] = (len(types), word)
+    return out
+
+
+def shared_topics(notes_by_id, ids, limit=NOTE_TOPICS) -> list:
+    """``[(display, count)]``: topics two or more of ``ids`` share, most shared first, then the
+    first line that holds one, then the key; at most ``limit``."""
+    counts, first, shown = Counter(), {}, {}
+    for position, rid in enumerate(dict.fromkeys(ids)):
+        for key, display in (notes_by_id.get(rid) or {}).get("topics", ()):
+            counts[key] += 1
+            if key not in first:
+                first[key], shown[key] = position, display
+    keys = sorted((k for k, n in counts.items() if n >= 2), key=lambda k: (-counts[k], first[k], k))
+    return [(shown[k], counts[k]) for k in keys[:max(0, limit)]]
+
+
+def short_handle(rid) -> str:
+    """``…_<six hex>`` from the end of an id (a hash, never body words), else ``""``."""
+    found = _HANDLE_RE.search(rid) if isinstance(rid, str) else None
+    return "…_" + found.group(1) if found else ""
+
+
+def _plain(value) -> str:
+    text = " ".join(_CONTROL_RE.sub(" ", str(value or "")).split())
+    return text[:-1].rstrip() if text.endswith("…") else text
+
+
+def authored_title(mem, headline, body) -> str:
+    """The headline when someone wrote it, else ``""``.
+
+    A headline that is empty, equal to the one a write derives from the body, or a piece of the
+    body (a cut first line, a restored older headline) counts as taken from the body and is not
+    shown."""
+    head = _plain(headline)
+    if not head:
+        return ""
+    if head == _plain(mem._default_headline(body or "")) or head in _plain(body):
+        return ""
+    return _CONTROL_RE.sub(" ", str(headline)).strip()[:80]
+
+
+def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LIMIT) -> dict:
+    """Active current-project records sharing an inferred topic with the fenced ``seeds``.
+
+    Returns ``{"rows": [{"tier", "scope", "type", "handle", "topic", "title"}], "more": n,
+    "saturated": bool}``.  Topics: the seeds' valid inferred topics, seed order, at most
+    ``RELATED_TOPICS``.  Members: per topic the newest ``RELATED_SCAN`` active rows of this project
+    holding it as an inferred topic (valid fingerprint) or an authored one; a full window sets
+    ``saturated``.  ``exclude`` and the seeds are left out, the rest must pass the fence (and
+    ``tier``).  The first ``limit`` members with a short handle become rows; the others count in
+    ``more``."""
+    empty = {"rows": [], "more": 0, "saturated": False}
+    seeds = [rid for rid in dict.fromkeys(seeds) if isinstance(rid, str) and rid]
+    if not project or not seeds or not tables_exist(con):
+        return empty
+    passed = fenced(mem, con, project, seeds)
+    keys, shown = [], {}
+    for rid in seeds:
+        if rid not in passed:
+            continue
+        for key, display in _note_topics(con, rid, project):
+            if key not in shown and len(keys) < RELATED_TOPICS:
+                keys.append(key)
+                shown[key] = display
+    if not keys:
+        return empty
+    originals = defaultdict(set)
+    for chunk in _chunks([rid for rid in seeds if rid in passed]):
+        marks = ",".join("?" * len(chunk))
+        for (topics,) in con.execute(f"SELECT topics FROM records WHERE id IN ({marks})", chunk):
+            for raw in subject_topics(topics):
+                if topic_key(raw) in shown:
+                    originals[topic_key(raw)].add(raw.casefold())
+            for item in mem._normalize_capsule_list(topics):
+                if topic_key(item) in shown:
+                    originals[topic_key(item)].add(item.casefold())
+    found = defaultdict(list)   # id -> [(topic index, how, row basis)]
+    saturated = False
+    for index, key in enumerate(keys):
+        inferred_rows = con.execute(
+            f"SELECT si.record_id, si.basis FROM {INFERRED_TABLE} si JOIN records r ON r.id=si.record_id "
+            "WHERE si.kind=? AND si.value_key=? AND si.project_key=? AND r.status='active' AND r.scope='project' "
+            "AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
+            (KIND_TOPIC, key, project, project, RELATED_SCAN)).fetchall()
+        names = sorted({key, *originals.get(key, ())})
+        marks = ",".join("?" * len(names))
+        authored_rows = con.execute(
+            f"SELECT DISTINCT rt.record_id, r.updated FROM record_topics rt JOIN records r ON r.id=rt.record_id "
+            f"WHERE rt.topic IN ({marks}) AND r.status='active' AND r.scope='project' AND r.cwd_origin=? "
+            "ORDER BY r.updated DESC, rt.record_id LIMIT ?", (*names, project, RELATED_SCAN)).fetchall()
+        if len(inferred_rows) >= RELATED_SCAN or len(authored_rows) >= RELATED_SCAN:
+            saturated = True
+        for rid, basis in inferred_rows:
+            found[rid].append((index, "inferred", basis))
+        for rid, _updated in authored_rows:
+            found[rid].append((index, "authored", None))
+    left_out = set(exclude) | set(seeds)
+    wanted = [rid for rid in found if rid not in left_out]
+    passed_members = fenced(mem, con, project, wanted)
+    members = []
+    for chunk in _chunks([rid for rid in wanted if rid in passed_members]):
+        marks = ",".join("?" * len(chunk))
+        for (rid, rtier, rscope, rtype, headline, body, updated, topics, cwd_origin, refs) in con.execute(
+                "SELECT id, tier, scope, type, headline, body, updated, topics, cwd_origin, artifact_refs "
+                f"FROM records WHERE id IN ({marks})", chunk):
+            if tier and rtier != tier:
+                continue
+            basis = basis_of_values(cwd_origin, rscope, rtype, headline, body, refs)
+            authored_keys = {topic_key(t) for t in subject_topics(topics)}
+            places = [index for index, how, row_basis in found[rid]
+                      if (how == "inferred" and row_basis == basis) or (how == "authored" and keys[index] in authored_keys)]
+            if not places:
+                continue
+            index = min(places)
+            members.append({"id": rid, "index": index, "updated": updated or "", "tier": rtier, "scope": rscope,
+                            "type": rtype, "handle": short_handle(rid), "topic": shown[keys[index]],
+                            "title": authored_title(mem, headline, body)})
+    members.sort(key=lambda m: m["id"])
+    members.sort(key=lambda m: m["updated"], reverse=True)
+    members.sort(key=lambda m: m["index"])
+    rows, more = [], 0
+    for member in members:
+        if member["handle"] and len(rows) < limit:
+            rows.append({k: member[k] for k in ("tier", "scope", "type", "handle", "topic", "title")})
+        else:
+            more += 1
+    return {"rows": rows, "more": more, "saturated": saturated}
+
+
+# ---------------------------------------------------------------------------
+# Relation file for a viewing app (D-95)
+# ---------------------------------------------------------------------------
+
+def graph(mem, con, project, *, rng=None) -> tuple:
+    """``(doc, private)``: this project's relations with file-local numbers only.
+
+    Records: the current ones (structure fence) and the past ones their replacement chains reach
+    (history fence at both ends).  Edges: confirmed replacement (older → newer), explicit links
+    (``related:``/bare id, both ends included, confirmed), inferred candidates (valid rows, both ends
+    current, left out when an explicit link joins the pair), topic membership of current records
+    (authored confirmed, inferred inferred; one topic per key).  Numbers are a fresh random
+    permutation (``secrets.SystemRandom`` unless ``rng`` is given); lists follow the numbers.
+    ``private`` maps the real ids and topic keys to their numbers and never leaves the process."""
+    rng = rng or secrets.SystemRandom()
+    active = fence_ids(mem, con, project)
+    hist = history_visible_ids(mem, con, project)
+    older_of = defaultdict(list)
+    for rid, newer in con.execute("SELECT id, superseded_by FROM records WHERE status='superseded' "
+                                  "AND scope='project' AND cwd_origin=?", (project,)):
+        if rid in hist and newer and newer != rid:
+            older_of[newer].append(rid)
+    included, frontier = set(active), list(active)
+    replaced = set()
+    while frontier:
+        nxt = []
+        for newer in frontier:
+            for older in older_of.get(newer, ()):
+                replaced.add((older, newer))
+                if older not in included:
+                    included.add(older)
+                    nxt.append(older)
+        frontier = nxt
+    edges = {(old, new, "replaced_by", "confirmed") for old, new in replaced}
+    explicit = set()
+    authored = defaultdict(set)
+    for chunk in _chunks(sorted(included)):
+        marks = ",".join("?" * len(chunk))
+        for rid, links, topics in con.execute(f"SELECT id, links, topics FROM records WHERE id IN ({marks})", chunk):
+            parts = split_links(links)
+            for target in dict.fromkeys(parts["related"] + parts["bare"]):
+                if target != rid and target in included:
+                    edges.add((rid, target, "related", "confirmed"))
+                    explicit.add(frozenset((rid, target)))
+            if rid in active:
+                for name in subject_topics(topics):
+                    key = topic_key(name)
+                    if key:
+                        authored[rid].add(key)
+    members = defaultdict(set)
+    for rid, keys in authored.items():
+        for key in keys:
+            members[key].add((rid, "confirmed"))
+    if tables_exist(con):
+        for name, ids in inferred_members(mem, con, project, visible=active).items():
+            key = topic_key(name)
+            for rid in ids:
+                if key and key not in authored.get(rid, ()):
+                    members[key].add((rid, "inferred"))
+        basis_cache = {}
+
+        def basis(rid):
+            if rid not in basis_cache:
+                basis_cache[rid] = record_basis(con, rid)
+            return basis_cache[rid]
+
+        seen_pairs = set()
+        for rid, target, row_basis, target_basis in con.execute(
+                f"SELECT record_id, value, basis, target_basis FROM {INFERRED_TABLE} WHERE kind=? AND project_key=? "
+                "ORDER BY created, batch, record_id, value", (KIND_CANDIDATE, project)):
+            pair = frozenset((rid, target))
+            if (rid == target or rid not in active or target not in active or pair in explicit
+                    or pair in seen_pairs or basis(rid) != row_basis or basis(target) != target_basis):
+                continue
+            seen_pairs.add(pair)
+            edges.add((rid, target, "related", "inferred"))
+    order = sorted(included)
+    rng.shuffle(order)
+    rnum = {rid: f"R{index}" for index, rid in enumerate(order, 1)}
+    keys = sorted(members)
+    rng.shuffle(keys)
+    tnum = {key: f"T{index}" for index, key in enumerate(keys, 1)}
+    for key, held in members.items():
+        for rid, basis_word in held:
+            edges.add((rid, key, "topic", basis_word))
+    out_edges = []
+    for source, target, kind, basis_word in edges:
+        out_edges.append({"source": rnum[source], "target": tnum[target] if kind == "topic" else rnum[target],
+                          "kind": kind, "basis": basis_word})
+    out_edges.sort(key=lambda e: (GRAPH_KINDS.index(e["kind"]), int(e["source"][1:]), e["target"][0],
+                                  int(e["target"][1:]), e["basis"]))
+    doc = {"version": GRAPH_VERSION,
+           "topics": [{"id": f"T{index}"} for index in range(1, len(keys) + 1)],
+           "records": [{"id": f"R{index}", "state": "active" if rid in active else "superseded"}
+                       for index, rid in enumerate(order, 1)],
+           "edges": out_edges}
+    return doc, {"records": rnum, "topics": tnum}
+
+
+def graph_problems(doc) -> list:
+    """What makes ``doc`` other than the version-1 relation file (empty when it is one)."""
+    if not isinstance(doc, dict) or set(doc) != {"version", "topics", "records", "edges"}:
+        return ["top-level keys"]
+    problems = []
+    if type(doc["version"]) is not int or doc["version"] != GRAPH_VERSION:
+        problems.append("version")
+    known = {}
+    states = {}
+    for name, pattern, fields in (("topics", _GRAPH_TOPIC_RE, {"id"}), ("records", _GRAPH_RECORD_RE, {"id", "state"})):
+        items = doc[name]
+        if not isinstance(items, list):
+            problems.append(f"{name} not a list")
+            known[name] = set()
+            continue
+        numbers = []
+        for item in items:
+            if (not isinstance(item, dict) or set(item) != fields or not isinstance(item.get("id"), str)
+                    or not pattern.match(item["id"])):
+                problems.append(f"{name} item")
+                continue
+            if name == "records":
+                if item["state"] not in GRAPH_STATES:
+                    problems.append("record state")
+                states[item["id"]] = item["state"]
+            numbers.append(int(item["id"][1:]))
+        if numbers != list(range(1, len(numbers) + 1)):
+            problems.append(f"{name} numbering")
+        known[name] = {item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    edges = doc["edges"]
+    if not isinstance(edges, list):
+        return problems + ["edges not a list"]
+    seen = set()
+    for edge in edges:
+        if (not isinstance(edge, dict) or set(edge) != {"source", "target", "kind", "basis"}
+                or not all(isinstance(value, str) for value in edge.values())):
+            problems.append("edge item")
+            continue
+        if edge["kind"] not in GRAPH_KINDS or edge["basis"] not in GRAPH_BASES:
+            problems.append("edge vocabulary")
+            continue
+        if edge["source"] not in known.get("records", ()):
+            problems.append("edge source")
+        targets = known.get("topics", ()) if edge["kind"] == "topic" else known.get("records", ())
+        if edge["target"] not in targets:
+            problems.append("edge target")
+        if edge["kind"] != "topic" and edge["source"] == edge["target"]:
+            problems.append("edge loop")
+        if edge["kind"] == "replaced_by" and (edge["basis"] != "confirmed" or states.get(edge["source"]) != "superseded"):
+            problems.append("replacement edge")
+        if edge["kind"] == "topic" and states.get(edge["source"]) != "active":
+            problems.append("topic edge on a past record")
+        key = (edge["source"], edge["target"], edge["kind"], edge["basis"])
+        if key in seen:
+            problems.append("edge duplicate")
+        seen.add(key)
+    return problems
+
+
+def _write_new(path, data, flags):
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
+def write_new_private(path, data: bytes) -> Path:
+    """Write ``data`` to a new 0600 file at ``path``; an existing path (file, link or folder) is never
+    replaced and a failed write leaves no partial file.  Written to a private temp file first and
+    linked into place; where the file system has no hard links, ``path`` is created exclusively and
+    removed again when its write fails."""
+    path = Path(path).expanduser()
+    if os.path.lexists(path):
+        raise FileExistsError(errno.EEXIST, "already exists", str(path))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except FileExistsError:  # a file stands where the folder should be: not "the target exists"
+        raise NotADirectoryError(errno.ENOTDIR, "the parent is not a folder", str(path.parent)) from None
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        _write_new(tmp, data, flags)
+        try:
+            os.link(tmp, path, follow_symlinks=False)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINK:
+                raise
+            try:
+                _write_new(path, data, flags)
+            except FileExistsError:
+                raise
+            except BaseException:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                raise
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    return path

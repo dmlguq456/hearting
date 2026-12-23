@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import gc
 from pathlib import Path
 import sys
 import time
@@ -13,6 +14,7 @@ from dispatch_contract import (
     ATTEMPT_DESCENDANT_PROOF,
     ATTEMPT_DESCENDANT_RESIDUE_PROOF,
     GROUP_REAP_PROOF,
+    orphan_unobservable,
     DispatchContractError,
     annotate_attempt_row,
     launched_attempt_identity,
@@ -44,7 +46,7 @@ from dispatch_completion_join import (
     materialize_after_terminal_close,
 )
 from dispatch_degradation import record_degradation
-from dispatch_registry_cache import registry_view
+from dispatch_registry_cache import clear_cache, registry_view
 from dispatch_supervisor_terminal import missing_result_terminal
 from dispatch_contract import launched_attempt_identity
 
@@ -194,7 +196,7 @@ def watch(args: argparse.Namespace) -> int:
     selected_log_file = metadata.get("log_file", "")
 
     from route_parent_close import (
-        CLOSE_INTENT_BACKSTOP_SECONDS, RegistryObservation, recover_attempt, stop_called_workers,
+        CLOSE_INTENT_BACKSTOP_SECONDS, RegistryObservation, recover_attempt, stop_called_workers, stop_past_end,
     )
 
     def read_attempt(jobs, attempt_id):
@@ -213,6 +215,13 @@ def watch(args: argparse.Namespace) -> int:
         journal = (WorkflowLedger(metadata["route_id"], metadata.get("route_hash", ""), jobs=args.jobs).journal_path
                    if metadata.get("route_id") else None)
         observer = RegistryObservation(args.jobs, args.attempt_id, read_attempt, watched=journal)
+    else:
+        # This wait looks only at the process, so the registry view the first read built
+        # goes back to the system; the reads after the worker ends build a current one.
+        from peer_obligations import release_freed_memory
+        clear_cache()
+        gc.collect()
+        release_freed_memory(min_interval=0.0)
     closing = False
     recheck = args.parent_recheck_interval
     while True:
@@ -231,6 +240,12 @@ def watch(args: argparse.Namespace) -> int:
                 continue
         if ended:
             break
+        if 0 < getattr(args, "run_until", 0) <= time.time():
+            # Opened to answer by a time: past it the worker is stopped as a cancel stops it, and looked at again until it is gone.
+            stop_past_end(args.jobs, args.attempt_id)
+            time.sleep(recheck)
+            recheck = min(recheck * 2, max(args.parent_recheck_interval, CLOSE_INTENT_BACKSTOP_SECONDS))
+            continue
         time.sleep(args.interval)
 
     # The worker has ended: a unit worker it started that still runs would report to no one.
@@ -261,6 +276,17 @@ def watch(args: argparse.Namespace) -> int:
             # A process exiting mid-scan, or an unrelated one this user cannot
             # read that outlives the grace, reads as unverifiable. Keep looking,
             # at most once per close-intent backstop, so the receipt still follows.
+            basis = residue_terminal_basis(fields, metadata)
+            if (basis and group.state == "empty" and orphan_unobservable(descendants)
+                    and time.monotonic() - drain_started >= args.residue_grace):
+                # Every process that can be told from another is gone and the worker declared
+                # itself finished. What is left may be anybody's: it is named, never signalled.
+                descendant_proof.update({
+                    "attempt_descendant_residue": "unattributed:"
+                    + descendants.blocker.removeprefix("blocker_pid="),
+                    "attempt_descendant_residue_basis": basis,
+                })
+                break
             time.sleep(drain_interval)
             drain_interval = min(drain_interval * 2, max(args.drain_interval_max, CLOSE_INTENT_BACKSTOP_SECONDS))
             continue
@@ -402,18 +428,11 @@ def watch(args: argparse.Namespace) -> int:
     if record is None:
         return 0
     if record[0][1] not in {"open", "running"}:
-        # The row was closed while the governed process was still alive --
-        # a depth-1 owner's supervisor closes its own row (`completed-
-        # supervisor`) and calls the runtime settlement from inside that
-        # live process, so `attempt_process_quiescence` answers `live`, the
-        # settlement defers as `child-not-quiescent`, and no pending-delivery
-        # record exists. Nothing else retried it: an idle depth-0 session
-        # never woke for a finished owner (2026-09-17, att-08c8cb74 /
-        # att-31dd6f00, route and cycle left open overnight). The drain above
-        # is the first moment the process is provably gone, so retry the
-        # idempotent, never-raising settlement exactly here.
-        if record[0][1] == "done":
-            materialize_after_terminal_close(args.jobs, args.attempt_id)
+        # The row was closed while the governed process was still alive (a depth-1
+        # owner's supervisor closes its own row). The completion record of such a
+        # result is made by the carrier that waits for that execution once the
+        # process is gone and the result is approved (`ensure_completion_record`),
+        # not by this watcher.
         return 0
     if terminal_envelope_observed(record[1].get("log_file")):
         # Detached registered workers cannot write their own marker after
@@ -504,6 +523,7 @@ def main(argv=None) -> int:
     parser.add_argument("--pid-start", required=True)
     parser.add_argument("--pgid", type=int, required=True)
     parser.add_argument("--interval", type=float, default=0.2)
+    parser.add_argument("--run-until", type=float, default=0, help="the time (epoch seconds) this worker is stopped at; 0: none")
     parser.add_argument("--parent-recheck-interval", type=float, default=1.0)
     parser.add_argument(
         "--drain-interval-max",

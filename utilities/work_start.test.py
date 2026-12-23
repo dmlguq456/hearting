@@ -398,7 +398,7 @@ class WorkStartTest(unittest.TestCase):
             return command[command.index(flag) + 1] if flag in command else fallback
         aid = value("--attempt-id")
         node = value("--route-node", "owner")
-        meta = {"attempt_id": aid, "parent_sid": "parent", "launch_started": "1",
+        meta = {"attempt_id": aid, "parent_sid": W.default_parent_session_id(), "launch_started": "1",
             "worker_type": "owner" if node == "owner" else "frame", "route_node": node,
             "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
             "owner_route_hash": self.route["route_hash"] if node == "owner" else "",
@@ -463,6 +463,29 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual(result["result"]["recovery_command"], "")
         self.assertEqual(result["result"]["marker"]["artifact"], "/exact/report.md")
         self.start(); self.assertEqual(len(self.calls), 3)
+
+    def test_a_handed_frame_pair_is_gone_on_with_by_its_receiver_alone(self):
+        """`request --route` moved the finished pair: the sender's start launches no owner, the receiver's does."""
+        import dispatch_seat_handover as handover
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(self.tmp.name) / "state")}):
+            self.start()
+            self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t").replace(
+                ",worker_type=frame", ",dispatch_depth=1,worker_type=frame"))
+            handover._append_transition_row(handover._assignment_seat("codex", "receiver"), {
+                "ts": 1.0, "harness": "codex", "sid": "receiver", "event": "handover", "source": "assign",
+                "from": {"harness": "codex", "sid": "parent"},
+                "bindings": [handover.binding_of(self.jobs, meta) for _status, meta in W._rows(self.jobs).values()]})
+            self.ready = self.released = True
+            refused = self.start()
+            self.assertEqual((refused["state"], refused["reason"]),
+                             ("needs-attention", "work-parent-recovery-required"), refused)
+            self.assertEqual(len(self.calls), 2)
+            # The legs of this fixture name no route file, so the replacement check of a finished leg is left out.
+            with mock.patch.object(W, "default_parent_session_id", return_value="receiver"), \
+                    mock.patch("dispatch_replacement.advance_batch", side_effect=lambda jobs, legs, **_: (legs, [], [])):
+                result = self.start()
+            self.assertEqual(result["state"], "completed", result)
+            self.assertEqual(len(self.calls), 3)
 
     def test_a_gate_released_without_intent_is_finished_by_the_plain_start_before_the_owner(self):
         self.start(); self.ready = self.released = True
@@ -1153,25 +1176,27 @@ class WorkStartTest(unittest.TestCase):
                 'retry_when': 'The seat lineage can be read again.',
                 'detail': detail}
 
-    def test_owner_handover_readable_again_on_second_look_with_owner_started_is_running(self):
-        # The first lineage read failed, the wait's own second read confirms the handover
-        # ("readable again on a second look"), and this same owner already started (live row):
-        # the final start receipt is running, not a handover-unreadable alarm.
+    def test_owner_start_reads_past_one_failed_lineage_read(self):
+        # A live, started owner and one seat-lineage read that fails: the second read judges,
+        # so the receipt is the running one and no handover wait is shown.
+        import dispatch_seat_handover as handover
         self.start(); self.ready = self.released = True; created = self.start()
-        owner = created['owner_attempt_id']
         self.assertTrue(created['owner_started'], created)
-        detail = f'attempt {owner}, registered parent parent: readable again on a second look'
-        with mock.patch('dispatch_replacement.advance',
-                        return_value=self._handover_wait(owner, detail)):
-            result = self.start()
-        self.assertEqual(result['state'], 'running', result)
-        self.assertTrue(result['owner_started'], result)
-        self.assertNotEqual(result.get('reason'), 'handover-unreadable', result)
-        self.assertNotIn('replacement_attention', result)
-        self.assertIn('parent_next', result)
+        self.ready = False   # the owner is still working at this start
+        read, failures = handover._readable_lineage_signature, [OSError('lineage-directory-changed')]
 
-    def test_owner_handover_still_unreadable_on_second_look_stays_needs_attention(self):
-        # Contrast: the second look still cannot read the lineage, so the wait stands.
+        def observe(directory):
+            if failures:
+                raise failures.pop()
+            return read(directory)
+
+        with mock.patch.object(handover, '_readable_lineage_signature', side_effect=observe):
+            result = self.start()
+        self.assertFalse(failures, 'the start did not read the lineage')
+        self.assertEqual(result['state'], 'running', result)
+        self.assertNotIn('replacement_attention', result)
+
+    def test_owner_handover_still_unreadable_stays_needs_attention(self):
         self.start(); self.ready = self.released = True; created = self.start()
         owner = created['owner_attempt_id']
         detail = f'attempt {owner}, registered parent parent: lineage-directory-changed'
@@ -1180,23 +1205,6 @@ class WorkStartTest(unittest.TestCase):
             result = self.start()
         self.assertEqual((result['state'], result['reason']), ('needs-attention', 'handover-unreadable'), result)
         self.assertEqual(result['replacement_attention'][0]['detail'], detail)
-
-    def test_owner_handover_readable_again_without_owner_started_stays_needs_attention(self):
-        # Contrast: no evidence this same owner started (launch_started unset on its live row),
-        # so a readable second look alone does not turn the receipt into running.
-        self.start(); self.ready = self.released = True; created = self.start()
-        owner = created['owner_attempt_id']
-        row = next(line for line in self.jobs.read_text().splitlines()
-                   if 'attempt_id=' + owner + ',' in line)
-        self.assertIn('launch_started=1', row)
-        self.jobs.write_text(self.jobs.read_text().replace(
-            row, row.replace('launch_started=1', 'launch_started=0')))
-        detail = f'attempt {owner}, registered parent parent: readable again on a second look'
-        with mock.patch('dispatch_replacement.advance',
-                        return_value=self._handover_wait(owner, detail)):
-            result = self.start()
-        self.assertFalse(result['owner_started'], result)
-        self.assertEqual((result['state'], result['reason']), ('needs-attention', 'handover-unreadable'), result)
 
     def test_owner_replacement_refused_admission_busy_is_started_again_by_the_runtime(self):
         import capacity_auto_resume as CAP
@@ -1223,9 +1231,34 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual((result['state'],result['reason'],result['required_action'],result['parent_next']),
                          ('waiting-capacity','owner-launch-not-started','wait-for-auto-resume','end-turn'),result)
         self.assertEqual((result['launch_reason'],result['retry_at']),('admission-busy','2026-10-07T12:01:00Z'))
-        self.assertIn('did not start and nothing ran',result['next_step'])
+        self.assertIn('did not start (admission-busy) and nothing ran',result['next_step'])
         self.assertNotIn('retry_when',result)
         self.assertEqual(len(self.calls),launches)
+
+    def test_a_refused_owner_replacement_says_why_instead_of_retry_later(self):
+        self.start();self.ready=self.released=True;self.start()
+        owner=W.attempt_id(self.route,'owner')
+        row=next(line for line in self.jobs.read_text().splitlines() if 'attempt_id='+owner+',' in line)
+        self.jobs.write_text(self.jobs.read_text().replace(row,row.replace('\topen\t','\tdone\t')+',note=dead-exact-pid'))
+        pending={'state':'needs-attention','reason':'replacement-launch-pending','attempt_id':'att-owner-replacement',
+                 'source_attempt_id':owner,'node':'__owner__','launcher_exit':73,
+                 'launcher_diagnostic':'check=failed\nreason=replacement-input-tuple-mismatch\n'
+                     'detail=axis=adapter-permission field=opencode_permission.rules predecessor=[' + 'x'*8000 + ']'}
+        with mock.patch('dispatch_replacement.advance',return_value=pending):
+            result=self.start()
+        self.assertEqual((result['reason'],result['launch_reason']),
+                         ('replacement-launch-pending','replacement-input-tuple-mismatch'),result)
+        for text in ('replacement-input-tuple-mismatch','axis=adapter-permission field=opencode_permission.rules',
+                     'refused again'):
+            self.assertIn(text,result['next_step'])
+        self.assertNotIn('Retry resume_command after the exact launch settles',result['next_step'])
+        self.assertLess(len(result['next_step']),600)
+        self.assertNotIn('retry_when',result)
+        self.assertNotIn('next_action',result)
+        # A launcher that named no refusal is still waiting to settle.
+        with mock.patch('dispatch_replacement.advance',return_value={**pending,'launcher_diagnostic':''}):
+            result=self.start()
+        self.assertEqual(result['next_step'],'Retry resume_command after the exact launch settles.')
 
     def test_replacement_wait_line_says_the_reason_and_counts_uncommitted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1303,7 +1336,7 @@ class WorkStartTest(unittest.TestCase):
         self.assertIn("capability-route.py", result["recovery_command"])
         self.assertIn("start", result["recovery_command"])
         self.assertNotIn("harvest", result["recovery_command"])
-        self.assertIn("did not start and nothing ran", result["next_step"])
+        self.assertIn("did not start (admission-busy) and nothing ran", result["next_step"])
         self.assertEqual(len(self.calls), 1)   # one launch per start, however it ended
 
     def test_owner_preparation_busy_with_no_row_is_started_again_by_the_runtime(self):
@@ -1339,6 +1372,84 @@ class WorkStartTest(unittest.TestCase):
                               subprocess.CompletedProcess(command, 65, "check=failed\nreason=x\n", ""))
         self.assertEqual((result["state"], result["reason"]), ("needs-attention", "owner-launch-not-admitted"))
         self.assertNotEqual(result.get("required_action"), "resume-later")
+
+    def _refused(self, *fields, exit_code=65):
+        self.route["nodes"] = []
+        output = "\n".join(("check=failed", *fields, "child_spawned=0")) + "\n"
+        return W.start_work(self.route, self.path, self.jobs, run=lambda command, **kwargs:
+                            subprocess.CompletedProcess(command, exit_code, output, ""))
+
+    def test_owner_launch_refused_for_an_off_tier_names_the_harness_and_tier(self):
+        import start_receipt
+        result = self._refused("reason=profile-not-set:opencode profile 'deep' has no model set "
+                               "(that tier is off in its models.conf)")
+        self.assertEqual((result["state"], result["reason"]), ("needs-attention", "owner-launch-not-admitted"))
+        self.assertTrue(result["launch_reason"].startswith("profile-not-set:"), result)
+        line = start_receipt.next_line(result)
+        for text in ("opencode profile 'deep'", "off in its models.conf", "expected to be refused again"):
+            self.assertIn(text, result["next_step"])
+            self.assertIn(text, line)
+        self.assertNotIn("temporary", line)
+        self.assertNotEqual(result.get("required_action"), "resume-later")
+
+    def test_owner_launch_refusal_carries_the_launcher_detail_and_hint(self):
+        result = self._refused("reason=opencode-model-unavailable",
+                               "detail=provider=opencode-go reason=credential-expired", exit_code=64)
+        self.assertEqual(result["launch_reason"], "opencode-model-unavailable")
+        self.assertIn("opencode-model-unavailable (provider=opencode-go reason=credential-expired)",
+                      result["next_step"])
+        result = self._refused("reason=explicit-adapter-outside-route-evidence", "hint=drop --adapter")
+        self.assertIn("explicit-adapter-outside-route-evidence; drop --adapter", result["next_step"])
+
+    def test_a_temporary_owner_refusal_reads_differently_from_a_permanent_one(self):
+        temporary = self._refused("reason=opencode-runtime-version-unavailable", exit_code=69)["next_step"]
+        permanent = self._refused("reason=opencode-model-unavailable", exit_code=64)["next_step"]
+        self.assertIn("opencode-runtime-version-unavailable", temporary)
+        self.assertIn("temporary", temporary)
+        self.assertNotIn("refused again", temporary)
+        self.assertIn("refused again", permanent)
+        self.assertNotIn("temporary", permanent)
+        self.assertNotIn("in about a minute", permanent)
+
+    def _start_never_started(self, reason):
+        import capacity_auto_resume as CAP
+        self.route["nodes"] = []
+        def arm(result, route_file, jobs, **kwargs):   # the real wake condition, without a detached process
+            pause = CAP._pause(result, lambda: 0.0)
+            return pause and {"record": "/x.json", "resume_at": "2026-10-07T12:01:00Z", "state": "armed",
+                              "cause": pause[1]}
+        with mock.patch("capacity_auto_resume.arm", side_effect=arm):
+            return W.start_work(self.route, self.path, self.jobs, run=self._unstarted_run(reason))
+
+    def _assert_restarted_by_the_runtime(self, reason):
+        result = self._start_never_started(reason)
+        self.assertEqual((result["state"], result["reason"], result["required_action"], result["launch_reason"]),
+                         ("waiting-capacity", "owner-launch-not-started", "wait-for-auto-resume", reason), result)
+        self.assertEqual(result["auto_resume"]["state"], "armed")
+        self.assertIn(f"did not start ({reason})", result["next_step"])
+        self.assertNotIn("refused again", result["next_step"])
+
+    def test_an_owner_whose_opencode_inspection_got_no_answer_is_restarted_by_the_runtime(self):
+        self._assert_restarted_by_the_runtime("opencode-runtime-inspection-failed")
+
+    def test_an_owner_whose_process_could_not_be_spawned_is_restarted_by_the_runtime(self):
+        self._assert_restarted_by_the_runtime("child-launch-failed")
+
+    def test_an_owner_whose_registration_lost_a_race_is_restarted_by_the_runtime(self):
+        self._assert_restarted_by_the_runtime("attempt-registration-dependency-changed")
+
+    def test_a_registration_that_lost_a_race_says_the_same_start_can_pass(self):
+        step = self._refused("reason=attempt-registration-dependency-changed:att-x")["next_step"]
+        self.assertIn("temporary", step)
+        self.assertNotIn("refused again", step)
+
+    def test_a_never_started_owner_with_a_permanent_cause_is_not_restarted_by_the_runtime(self):
+        result = self._start_never_started("worker-route-binding-invalid")
+        self.assertEqual((result["state"], result["reason"], result["required_action"]),
+                         ("needs-attention", "owner-launch-not-started", "inspect-preparation"), result)
+        self.assertNotIn("auto_resume", result)
+        self.assertIn("worker-route-binding-invalid (admission lock busy)", result["next_step"])
+        self.assertIn("refused again", result["next_step"])
 
     def test_outcome_of_a_never_started_owner_points_at_start(self):
         aid = W.attempt_id(self.route, "owner")

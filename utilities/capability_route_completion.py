@@ -63,6 +63,35 @@ from capability_route_close import (
 )
 
 
+_UNREAD_REVIEW_VERDICT = (
+    "no verdict of this round could be read from this review's report. Give the report one heading line "
+    "`## Verdict: PASS` or `## Verdict: FAIL` (under this round's own `## Round N` heading when the report "
+    "keeps earlier rounds), or end with the final handoff: a PASS handoff completes the review.")
+
+
+def _registered_reviewer(node, metadata):
+    """Whether a registered review worker's own attempt completes this review node.
+
+    A review an owner (registered or not) or a native reviewer completes keeps its own rules.
+    """
+    return (node.get("kind") == "review-worker" and (metadata or {}).get("worker_type") == "review"
+            and str(metadata.get("registered_worker")).lower() in {"1", "true"})
+
+
+def _review_verdict_unread(route, metadata):
+    """Whether a registered review publishes a PASS that nothing it wrote says yet.
+
+    Asked only when its report declares no readable verdict. The attempt's own PASS, already
+    committed on its row or in its final handoff, stands in for the heading.
+    """
+    if verdict_pass(metadata) or success_note(metadata):
+        return False
+    handoff = inspect_terminal_attempt(
+        metadata.get("log_file"), worktree=route.get("cwd"), artifact_root_metadata=metadata.get("artifact_root"),
+        worker_type="review", artifact_binding=metadata)
+    return not (handoff.get("state") == "valid" and handoff.get("verdict") == "PASS")
+
+
 def _publish_completion_locked(
     route,
     node,
@@ -82,8 +111,12 @@ def _publish_completion_locked(
     """Publish marker history, exact-attempt link, and canonical marker under one node lock."""
 
     from codex_dispatch_terminal import artifact_declared_verdict
-    if not owner_override and artifact_declared_verdict(Path(evidence)) in {"FAIL", "BLOCKED"}:
+    reviewer = _registered_reviewer(node, attempt_metadata)
+    declared = artifact_declared_verdict(Path(evidence), str(attempt_id or "") if reviewer else "")
+    if not owner_override and declared in {"FAIL", "BLOCKED"}:
         raise ValueError("completion-evidence-verdict-not-pass")
+    if not owner_override and reviewer and declared != "PASS" and _review_verdict_unread(route, attempt_metadata):
+        raise ValueError("completion-evidence-verdict-not-pass: " + _UNREAD_REVIEW_VERDICT)
 
     # The same producer binding owns write admission and completion evidence.
     # An open neighbouring cycle cannot certify this route's completed work.
@@ -1814,6 +1847,18 @@ def complete_subsession_stage(route, node, node_id, evidence, manifest_path, job
     # first-parent descendant of the baseline commit was rewound or diverged and
     # is refused outright, and a lineage-clean descent is a slice commit only
     # when it actually carries a slice's `fixed_files`.
+    def _refuse_commit(baseline_head, detail):
+        # A commit made before the gate cannot be told from a slice's own, so the text says
+        # how to get back to the order core/OPERATIONS.md fixes: gate first, commit after.
+        try:
+            _refuse("subdivision-commit-attempted", detail)
+        except ValueError as refused:
+            raise ValueError(
+                f"{refused}: with this branch checked out run `git reset --soft {baseline_head}` "
+                "(the edits stay), take back any file generated after the slices stopped, "
+                "then record this completion first and commit after"
+            ) from None
+
     committed = set()
     unversioned = route.get("source_commit") == "unversioned"
     if baseline is not None and not unversioned:
@@ -1821,15 +1866,15 @@ def complete_subsession_stage(route, node, node_id, evidence, manifest_path, job
         baseline_head = baseline.get("head_commit")
         if head != baseline_head:
             if not _first_parent_descends_from(worktree, baseline_head, head):
-                _refuse(
-                    "subdivision-commit-attempted",
+                _refuse_commit(
+                    baseline_head,
                     f"head {baseline_head} -> {head} is not a first-parent descendant",
                 )
             committed = _git_committed_files(worktree, baseline_head, head)
             slice_commits = sorted(committed & declared_union)
             if slice_commits:
-                _refuse(
-                    "subdivision-commit-attempted",
+                _refuse_commit(
+                    baseline_head,
                     f"head {baseline_head} -> {head} carries "
                     + ";".join(str(path) for path in slice_commits),
                 )

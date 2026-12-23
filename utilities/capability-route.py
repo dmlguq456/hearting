@@ -161,7 +161,8 @@ from capability_route_continuation import (  # noqa: F401
     _registered_marker_fence, _scope_touches_spec, _sha256_record, _single_owner_nodes,
     _source_evidence_prefix, _source_evidence_snapshot, _source_lineage_unverifiable,
     _terminal_owner_for_revised_ancestor, _validate_tracking_evidence,
-    _validate_tuple_parent_identity, _verified_ancestor_plan_refresh,
+    _ancestor_refresh_boundary, _reused_pass_superseded, _validate_tuple_parent_identity,
+    _verified_ancestor_plan_refresh, ancestor_refresh_review_ids,
     _verify_continuation_gate_release_proofs, _verify_continuation_route,
     bind_continuation_cycle, partial_group_continuation, publish_continuation_route,
     source_evidence_digest, SOURCE_LINEAGE_GIT_TIMEOUT, source_lineage_verdict, SourceLineage,
@@ -189,7 +190,7 @@ from capability_route_compose import (  # noqa: F401
     _compose_default_children, _compose_default_jobs, _compose_default_owners,
     _compose_graph_order_violation, _compose_inputs, _compose_preparation_key,
     _compose_readiness, _compose_shared_spec_prds, _compose_spec_read_notice,
-    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins,
+    _compose_unarbitrated_groups, _dispatch_evidence_matches_cwd, _filter_top_pins, _off_tier_pin_warnings,
     _frame_brief_finder, _frame_pin_rows, _inherited_selection_pins, _inherits_frame_worktree,
     _kept_dependencies, _leg_compose_kwargs, _leg_evidence, _main_session_only_models,
     _parse_selection_pins, _pin_change_probe, _record_access_change,
@@ -589,9 +590,13 @@ def build_continuation_route(
     source_route,*,resume_from_node,requested_boundary,reason,
     artifact_root,lineage_operation="resume",thread_id=None,new_thread_id=None,
     forked_from_id=None,last_turn_id=None,ephemeral=False,
-    partial_group=None,dispatch_evidence=None,
+    partial_group=None,dispatch_evidence=None,correction=None,
 ):
-    """Generate one official route suffix without invoking the generic compiler."""
+    """Generate one official route suffix without invoking the generic compiler.
+
+    `correction` ({"work_request", "parent_cycle_id"}) makes it a later request on work that closed PASS, not
+    the rest of unfinished work: the suffix carries that request and works in a cycle of its own, a child of
+    the closed one, so the earlier report and reviews stay as they were written."""
     source_nodes=source_route.get("nodes") or []
     node_ids=[str(node.get("id")) for node in source_nodes]
     requested_blocker=(
@@ -664,7 +669,7 @@ def build_continuation_route(
             "to_continuation_id":continuation_id,
             "reason":reason,
         }),
-        "operation":"continuation",
+        "operation":"continuation" if correction is None else ROUTE_LINEAGE.CORRECTION,
         "from_route_id":source_route.get("route_id"),
         "from_route_hash":source_route.get("route_hash"),
         "to_continuation_id":continuation_id,
@@ -701,6 +706,10 @@ def build_continuation_route(
         return result
     route_nodes=[]
     descriptors=[]
+    refresh_review_ids=()
+    if (inherited_refresh is not None
+            and source_route["route_id"]==inherited_refresh["source_route_id"]):
+        refresh_review_ids=(_ancestor_refresh_boundary(source_route) or ((),()))[1]
     for offset,source_node in enumerate(source_nodes[resume_index:]):
         source_contract_hash=_continuation_contract_hash(source_node)
         node=_continuation_node_projection(source_node,reused)
@@ -710,12 +719,15 @@ def build_continuation_route(
                 expected_worktree=source_route.get("cwd"),require_scope=True)
         if (inherited_refresh is not None
                 and source_route["route_id"]==inherited_refresh["source_route_id"]
-                and node["id"]=="plan-check"):
+                and node["id"] in refresh_review_ids):
+            # Only the corrected `plan` row moves to its new marker; an uncorrected
+            # `plan-alternative` row stays exactly as the review already read it.
             dependencies=node.get("reused_dependencies") or []
-            if (len(dependencies)!=1 or dependencies[0].get("node_id")!="plan"
-                    or dependencies[0].get("marker_digest")!=inherited_refresh["old_marker_digest"]):
+            corrected=[row for row in dependencies if row.get("node_id")=="plan"]
+            if (len(corrected)!=1
+                    or corrected[0].get("marker_digest")!=inherited_refresh["old_marker_digest"]):
                 raise ValueError("ancestor-revision-review-dependency-invalid")
-            dependencies[0]["marker_digest"]=inherited_refresh["current_marker_digest"]
+            corrected[0]["marker_digest"]=inherited_refresh["current_marker_digest"]
         route_nodes.append(node)
         descriptors.append({
             "node_id":str(source_node["id"]),
@@ -765,6 +777,8 @@ def build_continuation_route(
     pins=ROUTE_AUTHORITY.selection_pin_rows(source_route)
     if pins:
         route["selection_pins"]={"contract_version":SELECTION_PIN_CONTRACT_VERSION,**pins}
+    if correction is not None:
+        route.update({key:json.loads(json.dumps(value)) for key,value in correction.items() if value})
     route.update(result)
     if route.get("profile_selection_contract_version") in (1, *PROFILE.SHARED_ONE_SHOT_CONTRACTS):
         retained = {node["id"] for node in route_nodes} | {"__owner__"}
@@ -1965,6 +1979,17 @@ def _route_autoclose(artifact_root, trigger, route=None):
         print(f"route_autoclose error={type(exc).__name__}",file=sys.stderr)
 
 
+def _held_elsewhere(route_id, jobs):
+    """Whether another session holds this handed-on route; the caller's answer is then printed."""
+    from work_start import handed_route_refusal
+    refusal=handed_route_refusal(route_id,jobs)
+    if refusal:
+        print(json.dumps(refusal))
+        from start_receipt import print_next_line
+        print_next_line(refusal)
+    return bool(refusal)
+
+
 @compose_command_snapshot
 def main():
     from dispatch_parent_completion import default_parent_harness
@@ -2391,7 +2416,7 @@ def main():
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
-        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings):
+        for line in (*DISPATCH_DEFAULTS_WARNINGS,*pin_warnings,*_off_tier_pin_warnings(route)):
             print(line,file=sys.stderr)
         _plan_for_card, _plan_source_for_card = a._route_chain_plan
         # Starting this route may create its campaign. Keep this invocation's
@@ -2491,6 +2516,8 @@ def main():
             given=found
         frame_path = resolve_route_argument(given, jobs)
         frame_raw = json.loads(frame_path.read_text()) if Path(frame_path).is_file() else None
+        if a.message_file and isinstance(frame_raw,dict) and _held_elsewhere(frame_raw.get("route_id"),jobs):
+            return 69
         if isinstance(frame_raw,dict) and frame_raw.get("capability")=="unit":
             # A unit route has no owner to answer: the text is the route's next turn (work_start.correct_unit_route).
             from work_start import correct_unit_route
@@ -2501,11 +2528,20 @@ def main():
             print_next_line(result)
             return code
         if isinstance(frame_raw,dict) and a.message_file and not ROUTE_PLAN.is_framed_route(frame_raw):
-            # A closed one-shot route its owner finished PASS takes the text as its next owner turn
-            # (work_start.correct_owner_route); any other state keeps the owner input path below.
-            from work_start import correct_owner_route
+            # A closed route its owner finished PASS takes the text as its next owner turn, or a team route as
+            # a new route from its making stage (work_start.correct_owner_route); any other state keeps the
+            # owner input path below.
+            from work_start import correct_owner_route, corrected_as
             try:
                 verified=verify_route(frame_raw)
+                newest=corrected_as(verified,message,a.request_id)
+                if newest["route_id"]!=verified["route_id"]:
+                    # An earlier correction already continued this route: the text belongs to that newer route.
+                    print(f"route_followed={newest['route_id']} from={verified['route_id']}",file=sys.stderr)
+                    given=newest["route_id"]
+                    frame_path=canonical_route_path(newest["artifact_root"],given)
+                    frame_raw=newest
+                    verified=verify_route(newest)
             except (ValueError, KeyError, TypeError, OSError):
                 verified=None   # an unverifiable record keeps the owner input path, which reports it
             taken=(correct_owner_route(verified,frame_path,jobs,message,a.request_id)
@@ -2516,7 +2552,11 @@ def main():
                 from start_receipt import print_next_line
                 print_next_line(result)
                 return code
-        if ROUTE_PLAN.is_framed_route(frame_raw):
+        from work_start import ARCHIVE_UNREAD, _restore_archived_route
+        _framed = ROUTE_PLAN.is_framed_route(frame_raw)
+        # An attempt id whose archived row cannot be read names no route file: the id itself is looked up then.
+        _owner_route = frame_raw.get("route_id") if isinstance(frame_raw,dict) else str(given)
+        if _framed:
             from work_start import _framed_cycle
             _first = {}
             try:
@@ -2525,8 +2565,16 @@ def main():
                 _first = (ROUTE_PLAN.read_record(_decision_path).get("first_leg") or {}) if _decision_path.exists() else {}
             except ValueError:
                 pass   # conditions can precede the frame's first start/cycle
-            _leg_id = (_first.get("route") or {}).get("route_id")
-            _leg_owner = route_owner_attempt(_leg_id, jobs) if _leg_id else None
+            _owner_route = (_first.get("route") or {}).get("route_id")
+        # An archived owner is an owner, not "none": its rows come back before it is looked up.
+        if _owner_route and not _restore_archived_route(jobs, _owner_route):
+            refusal = {"state": "not-admitted", **ARCHIVE_UNREAD}
+            print(json.dumps(refusal, ensure_ascii=False))
+            from start_receipt import print_next_line
+            print_next_line(refusal)
+            return 69
+        if _framed:
+            _leg_owner = route_owner_attempt(_owner_route, jobs) if _owner_route else None
             if _leg_owner:
                 given = _leg_owner
             else:
@@ -2620,8 +2668,10 @@ def main():
         result={**result, **compose_observations(route)}
         from start_receipt import stdout_result
         print(json.dumps(stdout_result(result),ensure_ascii=False))
-        from start_receipt import print_next_line
+        from start_receipt import acknowledge_read, print_next_line
         print_next_line(result, jobs=jobs)
+        sys.stdout.flush()
+        acknowledge_read(result, jobs)
         return 0
     if a.command=="compile":
         spec_read=(compose_spec_read(a.cwd,a.artifact_root,None) if a.spec_read is None else
@@ -2846,10 +2896,13 @@ def main():
     else:
         if a.command=="close":
             a.route=_close_route_argument(a)
+            import route_parent_close
+            # Before anything of it is stopped or written.
+            if _held_elsewhere(json.loads(Path(a.route).read_text()).get("route_id"),route_parent_close.jobs_path()):
+                return 69
             if getattr(a,"named_attempt",None):
                 # An attempt that is not its route's owner (a stage worker, one frame leg) is
                 # stopped alone; its route, owner and every other attempt keep running.
-                import route_parent_close
                 stopped=route_parent_close.stop_attempt(a.named_attempt)
                 if stopped is not None:
                     print(json.dumps(route_parent_close.explain_stop(stopped,UI_TEXT.translator()),sort_keys=True))
@@ -2938,12 +2991,14 @@ def main():
                 return
             if legs:
                 print("stopped_attempts="+",".join(legs["stopped_attempts"]),file=sys.stderr)
+            from dispatch_completion_join import acknowledge_parent_read, parent_reader_session
             outcome=route_parent_close.close(route, a.route, stop_resources=a.stop_resources,
                                             summary=a.summary, commit=a.commit)
             if outcome is None:
                 outcome,created=close_route(route,a.route,a.commit,a.summary,allow_unproven=True,
                                             registry_current=route["_registry_current"],
-                                            record_parent_acceptance=True)
+                                            record_parent_acceptance=True,
+                                            closed_by_session=parent_reader_session())
                 if outcome.get("terminal_gate_proven") is not True:
                     # No running owner to stop: the owner had ended without a PASS. The unproven closure
                     # ends the ledger and the cycle as stopping a running owner does; the same close run
@@ -2962,7 +3017,9 @@ def main():
                     outcome=route_parent_close.explain_pending(outcome,UI_TEXT.translator())
                 print(json.dumps(outcome,sort_keys=True))
                 return
-            print(json.dumps(outcome,sort_keys=True))
+            print(json.dumps(outcome,sort_keys=True),flush=True)
+            # Closed: the parent went on from this ended attempt, so no carrier brings it later.
+            acknowledge_parent_read(route_parent_close.jobs_path(),{route_parent_close.latest_attempt(route)})
             if not created: print("capability-route: route already closed",file=sys.stderr)
             if outcome.get("review_independence_degraded"):
                 print(

@@ -547,6 +547,35 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         self.assertEqual(retained.read_bytes(), history)
         self.assertFalse(outcome.exists())
 
+    def archived(self):
+        """The route closed long ago: its settled row is in the registry archive only."""
+        import dispatch_registry_archive as ARCHIVE
+        source = self.interrupted(blocked=True)
+        R.close_route(self.route, self.path, jobs=self.jobs)
+        ARCHIVE._archive(self.jobs.parent, self.jobs, self.jobs.read_text().splitlines(), 1)
+        self.jobs.write_text("")
+        segment, = (self.jobs.parent / "archive").glob("registry-*/rows.jsonl")
+        return source, segment
+
+    def test_a_correction_of_an_archived_unit_route_starts_its_next_turn(self):
+        source, _segment = self.archived()
+        self.assert_continued(source)
+
+    def test_a_correction_never_says_not_started_while_the_archive_cannot_be_read(self):
+        source, segment = self.archived()
+        rows = segment.read_bytes()
+        segment.unlink()
+        segment.mkdir()                                  # reading it is an OSError
+        for text in (self.correction, None):
+            with self.subTest(text=text):
+                code, result = W.correct_unit_route(self.route, self.path, self.jobs, text, run=self.launch)
+                self.assertEqual((code, result["state"], result["reason"]),
+                                 (69, "not-admitted", "registry-archive-unreadable"))
+        self.assertEqual((self.commands, UC.entries(self.jobs, self.route["route_id"])), ([], []))
+        segment.rmdir()
+        segment.write_bytes(rows)
+        self.assert_continued(source)                    # the same command, once it reads again
+
     def test_restart_reuses_the_claim_after_interruption_before_registration(self):
         self.interrupted(blocked=True)
         R.close_route(self.route, self.path, jobs=self.jobs)
@@ -1079,11 +1108,14 @@ class UnitFinishTest(UnitLegBase):
         summary = ("[Completion summary] unit · route " + route["route_id"] + "\nVerdict: issues\n"
                    "Unverified / remaining: one blocking finding\nArtifact: /r/units/unit/report.md")
         (slot / work_intent.SUMMARY_NAME).write_text(summary + "\n")
-        text = JOIN.completion_followup_text(receipt, jobs=str(jobs))
         self.assertNotIn("Verdict: issues", before)
-        self.assertIn("\n" + summary, text)
-        self.assertIn("no harvest", text)
-        self.assertNotIn("start --route", text)     # a finished leg asks for no restart
+        # The first line follows the declared language; the sealed summary is carried as written.
+        for language, directive in (("en", "no harvest"), ("ko", "harvest는 하지 않습니다")):
+            with self.subTest(language=language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                text = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+                self.assertIn("\n" + summary, text)
+                self.assertIn(directive, text)
+                self.assertNotIn("start --route", text)     # a finished leg asks for no restart
 
     def test_a_failed_leg_offers_the_route_start_not_a_summary(self):
         route, path = self.unit_route()

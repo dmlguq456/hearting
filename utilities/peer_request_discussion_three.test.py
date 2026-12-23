@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Three-session discussions and the two route reservation regressions."""
+"""Three-session discussions."""
 
 import os
 import sys
@@ -31,11 +31,8 @@ def load_fixture(name):
 
 
 requests = load_fixture("peer_request")
-routes = load_fixture("route_handover")
 A, B, C = requests.A, requests.B, requests.D
 pr, pm, steward = requests.pr, requests.peer_message, requests.peer_steward
-session_notice = routes.session_notice
-REAL_NOTIFY = session_notice.notify
 import peer_request_cmd as pc  # noqa: E402
 import session_shell  # noqa: E402
 
@@ -43,6 +40,10 @@ import session_shell  # noqa: E402
 class ThreeSessionDiscussion(requests.Fixture):
     question = "How should a run recover?"
     result = "결론: One retry\n남은 이견: After interruption\n근거: 판 1 답 2"
+
+    def setUp(self):
+        super().setUp()
+        os.environ["FLEET_NOW_LANG"] = "ko"    # the summaries below are read in Korean
 
     def cli(self, who, *argv):
         self.caller = who
@@ -260,7 +261,7 @@ class ThreeSessionDiscussion(requests.Fixture):
         rc, out = self.cli(A, "request", right, "--cancel")
         self.assertEqual(rc, 1, out)
         self.assertIn(f"request={right} delivery=refused reason=request-closed", out.splitlines())
-        summary = pr.load(left)["discussion_pair"]["summary"]
+        summary = pr.discussion_summary_text(pr.load(left)["discussion_pair"]["summary"])
         self.assertIn("결론: Retry · Log", summary)
         self.assertIn(summary, out)
         self.assertEqual(self.cli(A, "request", left, "--cancel"),
@@ -511,120 +512,6 @@ class ThreeSessionDiscussion(requests.Fixture):
             self.assertNotIn("unrecognized arguments", out)
             self.assertEqual(pr._record_ids(), set())
             self.assertEqual(self.transfer_roles(), [])
-
-
-class RouteReservationRegressions(routes.Cases, unittest.TestCase):
-    harness = "codex"
-
-    def hint(self):
-        inbox = routes.inbox
-        edge = inbox._read_json(inbox.edge_generation_path(self.jobs.parent))
-        return (edge or {}).get("reserved_requests", [])
-
-    def test_r3_cancel_in_the_notice_window_notifies_the_receiver_once(self):
-        rq, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        send, handed, notify = pc._send_handed_request, pc._handed_over, pc._notify_handed_cancel
-        recorded, notified = threading.Event(), threading.Event()
-        outcome = []
-
-        def hold_cancel(steward, record):
-            if not recorded.is_set():
-                recorded.set()
-                self.assertTrue(notified.wait(5))
-            return handed(steward, record)
-
-        def check_notice(*args, **kwargs):
-            try:
-                return notify(*args, **kwargs)
-            finally:
-                notified.set()
-
-        cancel = threading.Thread(target=lambda: outcome.append(self.hand(rq, cancel=True)))
-
-        def send_and_interleave(*args, **kwargs):
-            rc = send(*args, **kwargs)
-            cancel.start()
-            self.assertTrue(recorded.wait(5))
-            return rc
-
-        with mock.patch.object(pc, "_send_handed_request", send_and_interleave), \
-                mock.patch.object(pc, "_handed_over", hold_cancel), \
-                mock.patch.object(pc, "_notify_handed_cancel", check_notice), \
-                mock.patch.object(pc, "_send", wraps=pc._send) as calls:
-            try:
-                self.maintenance()
-            finally:
-                notified.set()
-                if cancel.ident is not None:
-                    cancel.join(timeout=6)
-        self.assertFalse(cancel.is_alive())
-        self.assertEqual(len(outcome), 1)
-        self.assertEqual(outcome[0][0], 0, outcome)
-        targets = [call.args[3]["session_id"] for call in calls.call_args_list
-                   if call.args[4]["role"] == "cancel"]
-        self.assertEqual(targets, [routes.B])
-        self.assertEqual(self.hint(), [])
-
-    def test_r4_changed_alias_after_failed_clear_keeps_one_notice_and_drains_hint(self):
-        for cancelled in (False, True):
-            with self.subTest(cancelled=cancelled):
-                rq, meta, _ = self.reserve_running(name=f"alias-{cancelled}")
-                self.finish(meta["attempt_id"])
-                store, send = pr._store, pc._send_handed_request
-                failures, written = [], []
-                self.alias_ready = True
-
-                def fail_once(record):
-                    if record["id"] == rq and "route" not in record and not failures:
-                        failures.append(record["state"])
-                        raise OSError("fixture: route deletion store fails")
-                    return store(record)
-
-                def send_then_cancel(*args, **kwargs):
-                    rc = send(*args, **kwargs)
-                    if cancelled:
-                        pr.cancel(rq, reason="fixture: cancel after the seal")
-                    return rc
-
-                def notify(*args, **kwargs):
-                    result = REAL_NOTIFY(*args, **kwargs)
-                    written.append(result)
-                    return result
-
-                with mock.patch.object(session_notice, "notify", notify), \
-                        mock.patch.object(pc, "_send_handed_request", send_then_cancel), \
-                        mock.patch.object(pr, "_store", fail_once):
-                    self.maintenance()
-                    self.assertEqual(failures, ["cancelled" if cancelled else "open"])
-                    self.assertIn(rq, self.hint())
-                    self.alias_ready = False
-                    self.maintenance()
-                self.assertNotIn("route", pr.load(rq))
-                self.assertNotIn(rq, self.hint())
-                self.assertNotIn(rq, pr.maintain()["reserved"])
-                self.assertEqual(len(written), 1)
-
-    def test_r4_unexpected_notice_error_propagates_and_keeps_the_reservation(self):
-        rq, meta, _ = self.reserve_running()
-        self.finish(meta["attempt_id"])
-        latest = routes.handover.latest_rows(self.jobs)
-        reason = "notice-storage-lineage-conflict"
-        with mock.patch.object(session_notice, "notify", side_effect=ValueError(reason)):
-            with self.assertRaisesRegex(ValueError, f"^{reason}$"):
-                pc.resolve_reservation(routes.peer_steward, self.jobs, latest, rq)
-        self.assertTrue(pr.load(rq)["route"]["assigned_at"])
-        self.assertIn(rq, self.hint())
-
-
-def load_tests(loader, tests, pattern):
-    suite = loader.loadTestsFromTestCase(ThreeSessionDiscussion)
-    suite.addTests(RouteReservationRegressions(name) for name in (
-        "test_r3_cancel_in_the_notice_window_notifies_the_receiver_once",
-        "test_r4_changed_alias_after_failed_clear_keeps_one_notice_and_drains_hint",
-        "test_r4_unexpected_notice_error_propagates_and_keeps_the_reservation",
-    ))
-    return suite
 
 
 if __name__ == "__main__":

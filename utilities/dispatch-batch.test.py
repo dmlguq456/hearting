@@ -2389,6 +2389,70 @@ class DispatchBatchTest(unittest.TestCase):
                 self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
         create.assert_not_called()
 
+    def test_a_peer_pass_a_revision_superseded_is_not_a_partial_source(self):
+        # The peer's PASS covered the input before a revision: it is finished, not a peer to reuse,
+        # so the group is no partial-continuation source and the ordinary round path opens it.
+        claude, codex, partial = self._launched_gap_fixture()
+        reused = patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",
+                             return_value=(partial["realized_peer_set"][0], None))
+        with process_state("quiescent"), reused as evidence:
+            found = BATCH.discover_unstarted_partial_group(
+                self.jobs, self.route, self.route["nodes"], "plan")
+            self.assertEqual(found[1]["failed_source_attempt_id"], codex["attempt_id"])
+            evidence.reset_mock()
+            with patch_split(BATCH.ROUTE_MODULE, "_reused_pass_superseded", return_value=True):
+                self.assertEqual(BATCH.discover_unstarted_partial_group(
+                    self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
+            evidence.assert_not_called()  # the superseded PASS is never read as peer evidence
+
+    def test_a_peer_whose_reviewed_input_changed_is_not_a_same_command_wait(self):
+        # Waiting cannot settle a PASS that is already over: the same command would return the same
+        # answer forever. A changed input no revision recorded ends in the existing integrity refusal
+        # with its `revise` guidance (the ordinary round path when that guidance cannot be built); a
+        # superseded PASS takes the ordinary round path; only a peer still running or unproven waits.
+        import dispatch_contract_gates
+        _claude, _codex, _partial = self._launched_gap_fixture()
+        changed = "continuation-source-node-unverified:plan-replica:review-input-content-changed"
+        marker_dir = self.base / "completion"
+        marker_dir.mkdir()
+        (marker_dir / "plan-replica.json").write_text("{}", encoding="utf-8")
+        revise = "capability-route.py revise --route r.json --node plan --evidence p.md"
+        for detail, guidance, expected in (
+            (changed, revise, ("completion-marker-integrity-broken", revise)),
+            (changed, None, None),
+            ("partial-continuation-peer-superseded:plan-replica", revise, None),
+            ("continuation-source-node-unverified:plan-replica:attempt-link", revise,
+             ("partial-continuation-peer-unsettled", "same-command")),
+            ("continuation-source-verdict-not-pass:plan-replica:FAIL", revise,
+             ("partial-continuation-peer-unsettled", "same-command")),
+        ):
+            with self.subTest(detail=detail, guidance=guidance), process_state("quiescent"), \
+                    mock.patch.object(BATCH.ROUTE_MODULE, "partial_group_continuation",
+                                      side_effect=ValueError(detail)), \
+                    mock.patch.object(BATCH.ROUTE_MODULE, "completion_dir", return_value=marker_dir), \
+                    mock.patch.object(dispatch_contract_gates, "_review_input_revision_action",
+                                      return_value=guidance):
+                if expected:
+                    with self.assertRaises(BATCH.BatchError) as refused:
+                        BATCH.discover_unstarted_partial_group(
+                            self.jobs, self.route, self.route["nodes"], "plan", route_file=Path("r.json"))
+                    self.assertEqual((refused.exception.reason, refused.exception.next_action), expected)
+                else:
+                    self.assertEqual(BATCH.discover_unstarted_partial_group(
+                        self.jobs, self.route, self.route["nodes"], "plan"), (None, None))
+
+    def test_a_sealed_peer_that_a_revision_then_superseded_reads_as_proof_drift(self):
+        _claude, _codex, partial = self._launched_gap_fixture()
+        reused = patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",
+                             return_value=(partial["realized_peer_set"][0], None))
+        with reused:
+            self.assertEqual(BATCH.revalidate_partial_peers(self.route, self.route["nodes"], partial),
+                             partial["realized_peer_set"])
+            with patch_split(BATCH.ROUTE_MODULE, "_reused_pass_superseded", return_value=True):
+                with self.assertRaises(BATCH.BatchError) as drift:
+                    BATCH.revalidate_partial_peers(self.route, self.route["nodes"], partial)
+        self.assertEqual(drift.exception.reason, "partial-continuation-peer-proof-drift")
+
     def test_another_open_attempt_of_the_gap_node_leaves_the_old_group_alone(self):
         claude, codex, partial = self._launched_gap_fixture()
         evidence = patch_split(BATCH.ROUTE_MODULE, "_continuation_reused_evidence",

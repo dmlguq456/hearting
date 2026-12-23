@@ -14,7 +14,7 @@ import shutil
 import stat
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_identity
@@ -27,7 +27,7 @@ import artifact_campaign
 from artifact_producer_store import (
     _campaign_path, _campaigns_by_key, _closed_record, _cycle_rel, _disposition_value,
     _earlier_documents, _folder_cycle_id, _fsync_dir, _json_bytes, _LayoutScan, _read_json,
-    _rfc3339, _write_atomic, _write_campaign, _write_campaign_runtime_record,
+    _read_many, _rfc3339, _write_atomic, _write_campaign, _write_campaign_runtime_record,
     _write_cycle_record, campaign_dir, campaign_runtime_record, CONTRACT, cycle_dir,
     cycle_disposition, is_active, list_cycle_records, producer_dir, ProducerError, read_campaign,
     read_campaign_tombstone, read_cycle_record, RELATED_KINDS,
@@ -1133,10 +1133,9 @@ def _records_naming(root: Path, names: Any, skip: Any) -> Dict[str, List[Dict[st
     whose ID is in `skip` (its folder was found, so it is not one whose folder lost its identity) is not read."""
     found: Dict[str, List[Dict[str, Any]]] = {}
     directory = producer_dir(root) / "cycles"
-    for entry in sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else []:
-        if entry.suffix != ".json" or entry.name.startswith(".") or entry.stem in skip:
-            continue
-        record = _read_json(entry)
+    entries = [entry for entry in (sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else [])
+               if entry.suffix == ".json" and not entry.name.startswith(".") and entry.stem not in skip]
+    for record in _read_many(_read_json, entries):
         if record is not None and isinstance(record.get("locator"), str) and record["locator"] in names:
             found.setdefault(record["locator"], []).append(record)
     return found
@@ -1184,14 +1183,45 @@ def _holds_no_file(folder: Path, *, limit: int = 1000) -> bool:
     return True
 
 
+def _look_at_folder(path: Path) -> Tuple[Optional[str], Optional[str], bool]:
+    """One folder of a campaign, from a `lstat` or two and its own small files: what keeps it from being read as a
+    cycle ("" for nothing, None when it is no folder), its cycle ID, and whether `members` has to judge it.
+
+    Most cycles hold no execution: their marker and record are not opened again to learn that. A damaged marker
+    still goes to `members`, whose refusal ends the scan before a hand-made change is recorded that the
+    campaign's index, which refuses that marker too, could not follow."""
+    import artifact_request
+    try:
+        mode = os.lstat(str(path)).st_mode
+    except OSError:
+        return "unreadable", None, False
+    if stat.S_ISLNK(mode):
+        return "symbolic-link", None, False
+    if not stat.S_ISDIR(mode):
+        return None, None, False
+    if path.name == "cycles":
+        return "old-cycles-layout", None, False  # moves are not judged from it
+    damaged: Set[Path] = set()
+    cycle_id = _folder_cycle_id(path, damaged=damaged)
+    if cycle_id is None:
+        return "not-a-cycle", None, False
+    return "", cycle_id, bool(damaged) or artifact_request.has_execution_folder(path)
+
+
 def _scan_layout(root: Path) -> _LayoutScan:
     """Where every campaign and cycle ID sits, read from the folders alone (a `lstat` and a few small files each).
 
     A symbolic link, an unreadable folder, a folder that carries no ID or an ID seen twice makes the
     answer `complete=False`: such a scan can say where something moved to, never that something is gone.
-    `scan.blockers` names each entry that did so, with its path from the root and the reason."""
+    `scan.blockers` names each entry that did so, with its path from the root and the reason.
+
+    The campaigns are listed one after another, then every folder listed is looked at, several at a time
+    (`_read_many`), and judged in the order listed. A folder carried away before it is looked at is `unreadable`,
+    and so is a request's folder carried away before `members` has read its executions."""
     scan = _LayoutScan({}, {}, {}, set(), True)
     unknown: List[Tuple[int, str, str, Path]] = []  # the folders with no ID, settled once the folders are all read
+    # Each campaign folder in order: what is in its way ("" for nothing), its ID and the folders listed in it.
+    listed: List[Tuple[Path, str, str, List[Path]]] = []
     base = Path(root) / "campaigns"
     try:
         names = sorted(os.listdir(str(base)))
@@ -1207,10 +1237,10 @@ def _scan_layout(root: Path) -> _LayoutScan:
         try:
             mode = os.lstat(str(entry)).st_mode
         except OSError:
-            scan.block(root, entry, "unreadable")
+            listed.append((entry, "unreadable", "", []))
             continue
         if stat.S_ISLNK(mode):
-            scan.block(root, entry, "symbolic-link")
+            listed.append((entry, "symbolic-link", "", []))
             continue
         if not stat.S_ISDIR(mode):
             continue
@@ -1219,39 +1249,33 @@ def _scan_layout(root: Path) -> _LayoutScan:
         if not artifact_identity.is_well_formed(campaign_id, "campaign"):
             # A folder whose campaign.json cannot be opened (the folder or the file refuses this user) is one
             # that cannot be read, not one that names no campaign: the answer to it is another.
-            scan.block(root, entry, "unreadable" if _cannot_open(entry / "campaign.json") else "no-campaign-id")
+            listed.append((entry, "unreadable" if _cannot_open(entry / "campaign.json") else "no-campaign-id", "", []))
             continue
         if campaign_id in scan.campaigns:
             scan.duplicates.add(campaign_id)
-            scan.block(root, entry, f"id-seen-twice {campaign_id} (also {_rel_or_abs(root, scan.campaigns[campaign_id])})")
+            listed.append((entry, f"id-seen-twice {campaign_id} "
+                                  f"(also {_rel_or_abs(root, scan.campaigns[campaign_id])})", "", []))
             continue
         scan.campaigns[campaign_id] = entry
         try:
             children = sorted(os.listdir(str(entry)))
         except OSError:
-            scan.block(root, entry, "unreadable")
+            listed.append((entry, "unreadable", "", []))
             continue
-        for child in children:
-            path = entry / child
-            if child.startswith(".") or child in {"journals", artifact_locator.CAMPAIGN_EVENTS_DIR, artifact_locator.CAMPAIGN_RECORDS_DIR}:
+        listed.append((entry, "", campaign_id, [entry / child for child in children if not (child.startswith(".") or child in {
+            "journals", artifact_locator.CAMPAIGN_EVENTS_DIR, artifact_locator.CAMPAIGN_RECORDS_DIR})]))
+    looks = iter(_read_many(_look_at_folder, [path for *_campaign, paths in listed for path in paths]))
+    for entry, in_the_way, campaign_id, paths in listed:
+        if in_the_way:
+            scan.block(root, entry, in_the_way)
+        for path in paths:
+            reason, cycle_id, for_members = next(looks)
+            if reason is None:
                 continue
-            try:
-                mode = os.lstat(str(path)).st_mode
-            except OSError:
-                scan.block(root, path, "unreadable")
-                continue
-            if stat.S_ISLNK(mode):
-                scan.block(root, path, "symbolic-link")
-                continue
-            if not stat.S_ISDIR(mode):
-                continue
-            if child == "cycles":
-                scan.block(root, path, "old-cycles-layout")  # moves are not judged from it
-                continue
-            cycle_id = _folder_cycle_id(path)
-            if cycle_id is None:
-                unknown.append((len(scan.blockers), campaign_id, child, path))
-                scan.block(root, path, "not-a-cycle")
+            if reason:
+                if reason == "not-a-cycle":
+                    unknown.append((len(scan.blockers), campaign_id, path.name, path))
+                scan.block(root, path, reason)
                 continue
             if cycle_id in scan.cycles or cycle_id in scan.duplicates:
                 scan.duplicates.add(cycle_id)
@@ -1261,6 +1285,8 @@ def _scan_layout(root: Path) -> _LayoutScan:
                 continue
             scan.cycles[cycle_id] = path
             scan.folder_campaign[cycle_id] = campaign_id
+            if not for_members:
+                continue
             import artifact_request
             for member in artifact_request.members(root, path):
                 member_id = member.name
@@ -1272,6 +1298,10 @@ def _scan_layout(root: Path) -> _LayoutScan:
                     continue
                 scan.cycles[member_id] = member
                 scan.folder_campaign[member_id] = campaign_id
+            try:
+                os.lstat(str(path))
+            except OSError:  # carried away since it was looked at: `members` finds nothing there and does not say so
+                scan.block(root, path, "unreadable")
     if unknown:
         _settle_unknown_folders(root, scan, unknown)
     return scan

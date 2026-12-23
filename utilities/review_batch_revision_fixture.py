@@ -74,7 +74,10 @@ class RevisionBatchFixture(unittest.TestCase):
             # Normal title work must use the fixture provider too, rather than
             # probing/calling host runtimes before reaching the fake Claude.
             "FLEET_TITLE_PROVIDER": "claude",
-            "PYTHONDONTWRITEBYTECODE": "1",
+            # The suite's own bytecode folder, removed with it: without it every
+            # process of the route compiled each module it imports again.
+            **({"PYTHONPYCACHEPREFIX": os.environ["PYTHONPYCACHEPREFIX"]}
+               if os.environ.get("PYTHONPYCACHEPREFIX") else {"PYTHONDONTWRITEBYTECODE": "1"}),
         }
         for command in (["init", "-q"], ["config", "user.email", "fixture@example.com"],
                         ["config", "user.name", "Fixture"]):
@@ -175,7 +178,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                 seed(dependency)
             if node_id in seeded:
                 return
-            evidence = self.output / ("fixture-" + node_id + ".md")
+            evidence = self.output / self.predecessor_evidence_name(node_id)
             evidence.write_text("fixture predecessor\n")
             with mock.patch.dict(os.environ, self.env, clear=True):
                 ROUTE._publish_completion_locked(self.route, node, node_id, evidence,
@@ -185,12 +188,19 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                         "execution_surface": "inline", "registered_worker": False, "fallback_hop": "inline"})
             seeded.add(node_id)
         seeded = set()
-        for dependency in next(n for n in self.route["nodes"] if n["id"] == "execute")["depends_on"]:
-            seed(dependency)
-        self.inline_execute("att-inline-execute-1")
+        self.seed_predecessors(seed)
         self.prompt = self.base / "prompt.md"
         self.prompt.write_text("Review original implementation.")
         self.owner_slug = "owner"
+
+    def predecessor_evidence_name(self, node_id):
+        return "fixture-" + node_id + ".md"
+
+    def seed_predecessors(self, seed):
+        """Publish what the implementation review sits behind: every predecessor, then the work."""
+        for dependency in next(n for n in self.route["nodes"] if n["id"] == "execute")["depends_on"]:
+            seed(dependency)
+        self.inline_execute("att-inline-execute-1")
 
     def tearDown(self):
         outcome = getattr(self, "_outcome", None)
@@ -853,6 +863,51 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         for path, data in original.items():
             self.assertEqual(path.read_bytes(), data, str(path))
 
+    def _gap_waiting_fixture(self):
+        """A group whose one leg died while its sibling finished: the gap waits for a start."""
+        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(self.base / "death-once"))
+        first = self.launch()
+        gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
+        sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
+        self.settle({"legs": [sibling]})
+        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
+            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
+            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
+        return first, gap, sibling
+
+    def _partial_seals(self):
+        directory = self.jobs.parent / "recovery" / "partial-group"
+        return sorted(directory.glob("*")) if directory.is_dir() else []
+
+    def _case_test_revision_while_a_gap_waits_opens_both_legs_on_the_new_input(self):
+        # A correction of the reviewed work lands while one leg waits for its replacement. The
+        # sibling's PASS covered the old input, so it is not a peer to reuse: the first group start
+        # after the correction opens both legs on the current input, in one review round.
+        first, gap, sibling = self._gap_waiting_fixture()
+        self.assertEqual(self._partial_seals(), [])
+        self.evidence.write_text("owner correction while the gap waits\n")
+        self.route_cmd("revise", "--node", "execute", "--evidence", str(self.evidence),
+            "--basis", "owner-correction", "--reason", "correct the work while a review leg is lost",
+            "--author-attempt-id", self.owner)
+        self.assertEqual(self.marker("execute")["sequence"], 2)
+        self.assertEqual(self.marker(sibling["node"])["state"], "superseded-by-upstream-revision")
+        self.inline_execute("att-inline-execute-3")
+        before_rows = self.jobs.read_text().splitlines()
+        receipt = self.launch()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertEqual({leg["node"] for leg in receipt["legs"]}, {gap["node"], sibling["node"]})
+        old = {gap["attempt_id"], sibling["attempt_id"]}
+        self.assertTrue(old.isdisjoint({leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+        self.assertEqual(self._partial_seals(), [], "the superseded PASS must not seal a partial continuation")
+        for line in before_rows:
+            self.assertIn(line, self.jobs.read_text().splitlines())
+        self.settle(receipt)
+        replay = self.launch(slug="changed-label")
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
+                         [leg["attempt_id"] for leg in receipt["legs"]])
+
     def _case_test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
         # A round-capped review group counts its launched original as a verdict-less round, so
         # it continues at most once: a successor that also ends without a result binds the node.
@@ -1192,6 +1247,127 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                     stdout=result.stdout, stderr='fixture summary settlement: ' + diagnostic))
                 self.fail('fixture summary unknown/unsettled at deadline: ' + diagnostic)
             time.sleep(min(0.1, remaining))
+
+
+class DocumentReviewBatchFixture(RevisionBatchFixture):
+    """The same group-start path for the plan review (`plan-check` + `plan-check-alternative`).
+
+    Only the setup differs: the predecessors stop at the two plans, whose evidence is `plan.md` and
+    `plan.alternative.md`, so a plan correction is a real input change of the review."""
+
+    def predecessor_evidence_name(self, node_id):
+        return {"plan": "plan.md", "plan-alternative": "plan.alternative.md"}.get(
+            node_id, super().predecessor_evidence_name(node_id))
+
+    def seed_predecessors(self, seed):
+        for dependency in ("plan", "plan-alternative"):
+            seed(dependency)
+
+    def doc_start(self, expected=0):
+        result = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+            "--route", str(self.path), "--node", "plan-check", "--slug", "fixture-plan-review",
+            "--parent", self.owner_slug, "--jobs", str(self.jobs), "--prompt-file", str(self.prompt),
+            "--start"], expected)
+        receipts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        return result, (receipts[-1] if receipts else None)
+
+    def doc_gap_waiting(self):
+        """One plan-review leg died without a result while its sibling passed on the current plan."""
+        self.env.update(FIXTURE_DEAD_NODE="plan-check", FIXTURE_DEATH_ONCE=str(self.base / "death-once"))
+        _result, first = self.doc_start()
+        self.assertEqual(first["newly_started"], 2, first)
+        gap = next(leg for leg in first["legs"] if leg["node"] == "plan-check")
+        sibling = next(leg for leg in first["legs"] if leg["node"] != "plan-check")
+        self.settle({"legs": [sibling]})
+        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch-registry.py"),
+            "reconcile", "--jobs", str(self.jobs), "--attempt", gap["attempt_id"],
+            "--only-exact-dead", "--apply", "--agent-home", str(ROOT)])
+        self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")
+        return gap, sibling
+
+    def revise_plan(self, reason):
+        plan = self.output / "plan.md"
+        self.route_cmd("revise", "--node", "plan", "--evidence", str(plan),
+            "--basis", "owner-correction", "--reason", reason, "--author-attempt-id", self.owner)
+        self.inline("plan", plan, "att-inline-plan-3")
+
+    def assert_both_legs_open_on_the_new_plan(self, gap, sibling, before_rows):
+        _result, receipt = self.doc_start()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertEqual({leg["node"] for leg in receipt["legs"]}, {gap["node"], sibling["node"]})
+        self.assertTrue({gap["attempt_id"], sibling["attempt_id"]}.isdisjoint(
+            {leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+        self.assertEqual(self._partial_seals(), [], "the superseded PASS must not seal a partial continuation")
+        for line in before_rows:
+            self.assertIn(line, self.jobs.read_text().splitlines())
+        return receipt
+
+    def _case_test_a_plan_review_gap_with_nothing_changed_resumes_only_the_gap(self):
+        gap, sibling = self.doc_gap_waiting()
+        _result, receipt = self.doc_start()
+        self.assertEqual((receipt["admitted"], receipt["newly_started"]), (1, 1), receipt)
+        reused = next(leg for leg in receipt["legs"] if leg["node"] == sibling["node"])
+        self.assertEqual(reused["attempt_id"], sibling["attempt_id"], receipt)
+        self.assertEqual(len(self._partial_seals()), 1)
+
+    def _case_test_a_plan_changed_without_a_revision_ends_in_the_integrity_refusal_then_revise_opens_both(self):
+        gap, sibling = self.doc_gap_waiting()
+        (self.output / "plan.md").write_text("plan edited after the sibling PASS, no revise\n")
+        before_rows = self.jobs.read_text().splitlines()
+        before_trace = self.trace.read_text().splitlines()
+        for _again in range(2):  # the same command answers the same, and starts nothing
+            result, receipt = self.doc_start(expected=65)
+            text = result.stdout + result.stderr
+            self.assertIn("completion-marker-integrity-broken", text)
+            self.assertIn("review-input-content-changed", text)
+            self.assertIn("revise", text)
+            self.assertIn("--node plan ", text)
+            self.assertNotIn("same-command", text)
+            self.assertEqual(receipt.get("state"), "blocked", receipt)
+            self.assertEqual(self.jobs.read_text().splitlines(), before_rows)
+            self.assertEqual(self.trace.read_text().splitlines(), before_trace)
+            self.assertEqual(self._partial_seals(), [])
+        self.revise_plan("correct the plan after a review leg was lost")
+        self.assert_both_legs_open_on_the_new_plan(gap, sibling, before_rows)
+
+    def _case_test_both_plan_reviews_passed_then_unrevised_plan_change_names_revise(self):
+        _result, first = self.doc_start()
+        self.assertEqual(first["newly_started"], 2, first)
+        self.settle(first)
+        _result, replay = self.doc_start()
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        (self.output / "plan.md").write_text("plan edited after both PASS, no revise\n")
+        before_rows = self.jobs.read_text().splitlines()
+        before_trace = self.trace.read_text().splitlines()
+        for _again in range(2):
+            result, receipt = self.doc_start(expected=65)
+            text = result.stdout + result.stderr
+            self.assertIn("completion-marker-integrity-broken", text)
+            self.assertIn("review-input-content-changed", text)
+            self.assertIn("--node plan ", text)
+            self.assertNotIn("partial-failure", text)
+            self.assertEqual(receipt.get("state"), "blocked", receipt)
+            self.assertEqual(self.jobs.read_text().splitlines(), before_rows)
+            self.assertEqual(self.trace.read_text().splitlines(), before_trace)
+            self.assertEqual(self._partial_seals(), [])
+        self.revise_plan("correct the plan after both reviews passed")
+        _result, receipt = self.doc_start()
+        self.assertEqual(receipt["newly_started"], 2, receipt)
+        self.assertTrue({leg["attempt_id"] for leg in first["legs"]}.isdisjoint(
+            {leg["attempt_id"] for leg in receipt["legs"]}), receipt)
+
+    def _case_test_a_plan_revision_while_a_gap_waits_opens_both_legs_on_the_new_plan(self):
+        gap, sibling = self.doc_gap_waiting()
+        (self.output / "plan.md").write_text("owner correction of the plan while a review leg is lost\n")
+        self.revise_plan("correct the plan while a review leg is lost")
+        self.assertEqual(self.marker(sibling["node"])["state"], "superseded-by-upstream-revision")
+        before_rows = self.jobs.read_text().splitlines()
+        receipt = self.assert_both_legs_open_on_the_new_plan(gap, sibling, before_rows)
+        self.settle(receipt)
+        _result, replay = self.doc_start()
+        self.assertEqual((replay["admitted"], replay["newly_started"]), (0, 0), replay)
+        self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
+                         [leg["attempt_id"] for leg in receipt["legs"]])
 
 
 class CurrentDesignPeerSelectionTest(unittest.TestCase):

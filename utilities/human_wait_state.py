@@ -1126,8 +1126,37 @@ def close_message(harness, session_id, seat_key, item_id):
         raise ValueError("question-storage-unreadable")
     if item_id not in rows:
         raise ValueError("question-not-in-this-session")
-    with tidy.seat_lock(rows[item_id]["seat_key"]):
-        signal = _read(_signal_path(rows[item_id]))
+    return _withdraw_message(item_id, rows[item_id], {"actor": "asker"})
+
+
+def close_ownerless_message(item_id, closed_by):
+    """Another session, or a person at a shell, withdraws a question nobody can take an answer
+    for: ``{id, state}``, or ``None`` when it is not such a question.
+
+    Ownerless as the board reads it (the asking session is proved ended, ``_session_liveness_probe``)
+    and no live successor: a confirmed handover moves the answer to another session, which must have
+    ended too. An unread lineage or an unobserved session is not ownerless. ``closed_by`` is kept on
+    the question's record."""
+    row = _find_message(item_id) if isinstance(item_id, str) else None
+    if not row or row.get("mode") != "message":
+        return None
+    from dispatch_seat_handover import resolve_recipient
+    from human_gate_observation import _session_liveness_probe
+    asker = (row.get("harness"), row.get("session_id"))
+    resolved = resolve_recipient("provenance", session=asker[1], harness=asker[0])
+    if resolved.state == "unreadable":
+        return None
+    liveness = _session_liveness_probe()
+    if any(liveness(*owner) != "ended" for owner in {asker, (resolved.harness, resolved.session_id)}):
+        return None
+    return _withdraw_message(item_id, row, closed_by)
+
+
+def _withdraw_message(item_id, row, closed_by):
+    """Cancel one open question under its seat lock, unless its answer is already on the way."""
+    import session_tidy as tidy
+    with tidy.seat_lock(row["seat_key"]):
+        signal = _read(_signal_path(row))
         if not signal:
             raise ValueError("question-storage-unreadable")
         if signal.get("lifecycle") != "open":
@@ -1136,7 +1165,7 @@ def close_message(harness, session_id, seat_key, item_id):
         entry, known = _selected_lookup(envelope)
         if not known or (entry or {}).get("action_id"):
             return {"id": item_id, "state": "submitted"}
-        signal.update(lifecycle="cancelled", closed={"actor": "asker", "at": time.time()})
+        signal.update(lifecycle="cancelled", closed=dict(closed_by, at=time.time()))
         _write_message(signal)
         _settle_published_wait(item_id)
         if entry:
@@ -1823,6 +1852,162 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
                                                                sequence=sequence)
     except (OSError, ValueError, TypeError):
         return False
+
+
+# memory-system D-55a (12-16): a prompt that answers this session's own registered question is
+# searched with that question. The answer alone ("1", "최신 운영 사본으로 격리 복원 시험 진행") lacks
+# the service and the operation the question named, so the lesson about them never came up.
+RECALL_DIRECT_SECONDS = 120.0
+_RECALL_QUESTION_CHARS = 1200
+_RECALL_ANSWER_CHARS = 4000
+_RECALL_SHORT_ANSWER = 200
+
+
+def _recall_text(question, answer):
+    """The search text: the question, then the chosen answer, each on one bounded line.
+
+    A long free answer is new words of its own: it goes first, so the probe's bounded term list
+    keeps them, and the question follows."""
+    asked = " ".join(str(question or "").split())[:_RECALL_QUESTION_CHARS]
+    chosen = " ".join(str(answer or "").split())[:_RECALL_ANSWER_CHARS]
+    if len(chosen) > _RECALL_SHORT_ANSWER:
+        return (chosen + "\n" + asked).strip()
+    return (asked + "\n" + chosen).strip()
+
+
+def _first_question(signal):
+    detail = signal.get("detail") if isinstance(signal, dict) else None
+    questions = detail.get("questions") if isinstance(detail, dict) else None
+    first = questions[0] if isinstance(questions, list) and questions else None
+    return first if isinstance(first, dict) else None
+
+
+def _verified_answer_recall(harness, session_id, binding):
+    """``"secret"``, the search text, or None for one sealed answer binding of a verified notice.
+
+    The binding must name this recipient and the exact question record (id, owner, sequence),
+    and its answer must still be the question's answer: the selected claim of an open question,
+    or the completion with the same action of an answered one. Anything else is None."""
+    if (not message_binding_valid(binding)
+            or (binding["harness"], binding["session_id"]) != (harness, session_id)):
+        return None
+    signal = _read(_signal_path(binding))
+    question = _first_question(signal)
+    if (not question or signal.get("mode") != "message" or signal.get("id") != binding["request_id"]
+            or signal.get("harness") != harness or signal.get("session_id") != session_id
+            or signal.get("sequence") != binding["sequence"]):
+        return None
+    if question.get("is_secret"):
+        return "secret"
+    lifecycle = signal.get("lifecycle")
+    completion = signal.get("completion") if isinstance(signal.get("completion"), dict) else {}
+    if lifecycle == "answered":
+        if completion.get("action_id") != binding["action_id"] or not isinstance(completion.get("answer"), str):
+            return None
+        answer = completion["answer"]
+    elif lifecycle == "open":
+        if not message_answer_submission_current(binding):
+            return None
+        try:
+            answer = message_answer_body(binding)
+        except (OSError, ValueError):
+            return None
+    else:
+        return None
+    return _recall_text(question.get("question") or signal.get("question"), answer)
+
+
+def _joined_answer(answer):
+    return " · ".join(answer) if isinstance(answer, list) else answer
+
+
+def _direct_answer_recall(harness, session_id, prompt, now):
+    """The question this physical prompt answers, under ``close_signal``'s own rule, whether the
+    prompt hook already closed it or not (Claude runs the two hooks side by side).
+
+    Open: the one unanswered question at its seat takes this prompt (``message_prompt_answer``).
+    Closed: answered ``direct`` within ``RECALL_DIRECT_SECONDS`` with this prompt's answer
+    (``answer_sha256``). Exactly one such question, or none; ``"secret"`` when any question that
+    takes it is secret or the session's question file is there but cannot be read."""
+    rows, state = message_questions(harness, session_id)
+    if state != "ok":
+        return "secret"         # it may hold a secret question this prompt answers
+    if not rows:
+        return None
+    found, seats = [], {}
+    for row in rows.values():
+        if (not isinstance(row, dict) or row.get("harness") != harness
+                or row.get("session_id") != session_id or not _first_question(row)):
+            continue
+        if row.get("lifecycle") == "open":
+            seats.setdefault(row.get("seat_key"), []).append(row)
+            continue
+        completion = row.get("completion") if isinstance(row.get("completion"), dict) else {}
+        at = completion.get("at")
+        if (row.get("lifecycle") != "answered" or completion.get("actor") != "direct"
+                or not isinstance(at, (int, float)) or isinstance(at, bool)
+                or not 0 <= now - at <= RECALL_DIRECT_SECONDS):
+            continue
+        answer = message_prompt_answer(row, prompt)
+        if (answer is not None and completion.get("answer_sha256")
+                == hashlib.sha256(_joined_answer(answer).encode("utf-8")).hexdigest()):
+            found.append((row, answer))
+    for opened in seats.values():
+        unanswered = [row for row in opened if not message_answer_pending(row)]
+        if len(unanswered) == 1:
+            answer = message_prompt_answer(unanswered[0], prompt)
+            if answer is not None:
+                found.append((unanswered[0], answer))
+    if any(_first_question(row).get("is_secret") for row, _answer in found):
+        return "secret"
+    return found[0] if len(found) == 1 else None
+
+
+def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
+    """What the prompt-time memory probe searches for ``prompt`` (memory-system D-55a).
+
+    ``("search", text)``: the prompt answers this session's own registered question, and the
+    text is that question and the chosen answer. ``("skip", "")``: a sealed runtime notice
+    that is not an answer, or an answer to a secret question (nothing is searched, so no
+    query digest is kept either). ``(None, "")``: search the prompt as before. ``origin`` is
+    ``peer-message.prompt_origin`` of the prompt when it carried a sealed transfer, else None.
+
+    Read-only: no lock is taken and nothing is written, so delivery, ACK, question completion
+    and permission stay with their own paths; any read failure is ``(None, "")``."""
+    if (harness not in {"claude", "codex", "opencode"} or not isinstance(prompt, str)
+            or not prompt.strip() or not isinstance(session_id, str)
+            or _safe_native_ref(session_id) != session_id):
+        return None, ""
+    try:
+        if isinstance(origin, dict):
+            kind = origin.get("kind")
+            if kind == "runtime-completion":
+                return "skip", ""
+            if kind != "human-answer":
+                return None, ""
+            texts = []
+            for binding in origin.get("question_answers") or ():
+                found = _verified_answer_recall(harness, session_id, binding)
+                if found == "secret":
+                    return "skip", ""
+                if found:
+                    texts.append(found)
+            # A sealed notice is never the person's own words: with no current answer it is
+            # skipped as every runtime notice was.
+            return ("search", "\n".join(texts)) if texts else ("skip", "")
+        found = _direct_answer_recall(harness, session_id, prompt, time.time() if now is None else now)
+        if found is None:
+            return None, ""
+        import session_tidy     # only here: most prompts answer no question
+        if session_tidy.runtime_turn_source(prompt):
+            return None, ""     # runtime blocks alone are no answer from the person (as close_signal reads it)
+        if found == "secret":
+            return "skip", ""
+        row, answer = found
+        question = _first_question(row)
+        return "search", _recall_text(question.get("question") or row.get("question"), _joined_answer(answer))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None, ""
 
 
 def _read(path: Path, *, display_reads=None):
@@ -2912,7 +3097,16 @@ def _release_proved_changed_claim(envelope):
         {"status": "window-changed", "reason": "answer-window-changed"})
 
 
+def _macos_process(pid):
+    """One process of this user on macOS (`process_row.row`), or None; Linux reads /proc below."""
+    import process_row
+    return process_row.row(pid)
+
+
 def _proc_start_ticks(pid):
+    if sys.platform == "darwin":
+        process = _macos_process(pid)
+        return None if process is None or process["state"] == "Z" else process["start"]
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
         fields = raw[raw.rindex(") ") + 2:].split()
@@ -2922,6 +3116,9 @@ def _proc_start_ticks(pid):
 
 
 def _proc_uid(pid):
+    if sys.platform == "darwin":
+        process = _macos_process(pid)
+        return None if process is None else process["uid"]
     try:
         for line in (Path("/proc") / str(pid) / "status").read_text().splitlines():
             if line.startswith("Uid:"):
@@ -2933,7 +3130,11 @@ def _proc_uid(pid):
 
 def _proc_argv(pid):
     try:
-        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+        if sys.platform == "darwin":
+            import process_row
+            raw = b"\0".join(process_row.argv(pid) or ())
+        else:
+            raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
         if len(raw) > 32768:
             return []
         return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
@@ -3883,12 +4084,16 @@ def _codex_control_request(path, payload):
 
 def _codex_control(session_id):
     """Discover the one same-user managed gateway bound to this exact thread."""
-    if not sys.platform.startswith("linux") or not _safe_native_ref(session_id):
+    if not sys.platform.startswith(("linux", "darwin")) or not _safe_native_ref(session_id):
         return None
     matches = []
     try:
-        pids = sorted(int(path.name) for path in Path("/proc").iterdir()
-                      if path.name.isdigit())
+        if sys.platform == "darwin":
+            import process_row
+            pids = sorted(process_row.own_pids() or ())
+        else:
+            pids = sorted(int(path.name) for path in Path("/proc").iterdir()
+                          if path.name.isdigit())
     except (OSError, ValueError):
         return None
     for pid in pids:

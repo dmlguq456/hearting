@@ -274,11 +274,11 @@ if [ "$#" -gt 0 ]; then
     esac
   done
   if [ -n "$FILE" ]; then
-    SSN_MODE=cli SSN_FILE="$FILE" SSN_OLD="$OLD" SSN_NEW="$NEW" SSN_CWD="$CWD" SSN_FORMAT="$FORMAT" SSN_HOOK_DIR="$HOOK_DIR" python3 -c "$NUDGE_PY" 2>/dev/null || true
+    SSN_MODE=cli SSN_FILE="$FILE" SSN_OLD="$OLD" SSN_NEW="$NEW" SSN_CWD="$CWD" SSN_FORMAT="$FORMAT" SSN_HOOK_DIR="$HOOK_DIR" "${HEARTING_PYTHON:-python3}" -c "$NUDGE_PY" 2>/dev/null || true
   else
-    SSN_MODE=stdin SSN_FORMAT="$FORMAT" SSN_HOOK_DIR="$HOOK_DIR" python3 -c "$NUDGE_PY" 2>/dev/null || true
+    SSN_MODE=stdin SSN_FORMAT="$FORMAT" SSN_HOOK_DIR="$HOOK_DIR" "${HEARTING_PYTHON:-python3}" -c "$NUDGE_PY" 2>/dev/null || true
   fi
   exit 0
 fi
-SSN_MODE=stdin SSN_FORMAT=claude-json SSN_HOOK_DIR="$HOOK_DIR" python3 -c "$NUDGE_PY" 2>/dev/null || true
+SSN_MODE=stdin SSN_FORMAT=claude-json SSN_HOOK_DIR="$HOOK_DIR" "${HEARTING_PYTHON:-python3}" -c "$NUDGE_PY" 2>/dev/null || true
 exit 0

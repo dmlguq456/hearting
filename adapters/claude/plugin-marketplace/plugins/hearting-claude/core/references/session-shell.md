@@ -57,8 +57,9 @@ answer. A window started on v4.18.5–v4.18.8 runs a host whose `focused` stays
 false with the Fleet explorer open, so there a tidy or continue key can go in
 while the explorer is open; restarting the window brings a host that refuses
 it. A host without the `screen` answer gets no typed key, the same skip, card
-kept, as before. A refused tidy is not retried by a new wait: a manual one
-ends `skipped` with its card kept; an automatic one is judged again only while
+kept, as before. A manual tidy's `/compact` waits for an open shell screen to
+close inside its booking's expiry; its other refusals are not retried by a new
+wait and end `skipped` with its card kept. An automatic one is judged again only while
 its card request is still pending, and a refusal after the card was accepted
 ends `unverified`/`compact-pending` for that work span (the next idle is
 `not-rearmed`, the card stays). Keyboard bytes remain ordered behind the admitted paste and its
@@ -104,9 +105,24 @@ they change nothing on screen, so after their two quiet seconds the reading alon
 them (11-16: a window kept messages for hours after an Esc). Keys that may have typed, or
 brought a past prompt or a suggestion back (Up, Down, Right, End), and the native has not
 painted after (an unechoed CSI u key) wait for its next paint or
-submitted turn; a focus report is no key and restarts no quiet time. OpenCode's keys always
-wait for the next submitted turn: its focus can leave the composer while the composer still
-reads empty (a dialog such as `/models` over the transcript, its terminal pane). For
+submitted turn; a focus report is no key and restarts no quiet time.
+
+What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`
+and Esc, or a draft and Ctrl-C, left an empty box "maybe a draft" until the window's next prompt,
+and a retire and four messages waited for it). The box is found first, from its first row to its
+closing rule, footer or border, in all three harnesses alike. Anything that shows in it besides the
+native's own placeholder is a draft, whatever the caret and the keys say; a box with an end missing
+is not read. Only a box where nothing shows is then told from a draft of blanks: by the native's own
+faint placeholder, which only an empty box has, or by the caret on the first cell of a one-row box,
+since it stands after everything typed. So the clearing key need not be known. A caret that was
+moved back (Left, Home, Up, a click) may stand before blanks; the host keeps only that from the keys
+(`composer-keys.cjs`), and such a box, or one after a key of unknown effect, stays unproven. An Enter
+on blanks alone and Ctrl-J submit nothing in any of the three, so neither ends that doubt. A draft
+Claude's Ctrl-S put away holds the window as long as Claude says so over the box: only the person's
+own Enter gives it back, not a background task's turn. (OpenCode keeps its stashed prompts in a file
+that outlives the window.) OpenCode's focus can leave the composer while the composer still reads
+empty (a dialog such as `/models` over the transcript, its terminal pane): there every key and click
+since the last submitted turn needs the caret in the composer. For
 delivery a Claude session record that says `shell` (the turn ended while a background shell
 it started still runs) is at rest as `idle` is; tidy and Fleet read that record as before.
 A start or selection (a resume picker's Enter, `/clear`,
@@ -114,7 +130,7 @@ OpenCode's plugin reload), or OpenCode's return to its home route (`/new`: its d
 counts the bytes up to the last Enter as submitted, as delivery readiness does; keys after
 that Enter are settled as above. A window with no selected session (OpenCode on its home
 route) reads its own composer only to take its first input (the host asks nothing else about
-input there), so a click or keys after that Enter keep it waiting for the next submitted turn;
+input there), by the same caret after a click or keys;
 OpenCode's plugin reload (deselect, then select of the
 same session, no keys between) keeps an open popup. The owner starts the successor from the same installed path. The old host stops
 reading, withdraws its binding and writes a private seed: the native screen
@@ -147,20 +163,33 @@ rather than a signal from the installer, so no install path has to find live
 windows; where the link's directory cannot be watched, only the idle check
 remains.
 A session reopened under the same native session ID (Claude `--resume`, Codex
-`resume`, OpenCode `-s`) takes back the routes it left running. The reopening itself
-(the SessionStart hook with source `resume`, or OpenCode's selected-TUI resume report;
-never the steward's periodic resume pass) starts, once per resume, a detached
-`utilities/session_route_resume.py` that runs `capability-route.py start --route`
-for every route this session's route-chain ledger names whose file exists, has no
-outcome, and has work this session launched still open in the dispatch registry:
-the latest owner attempt is `open`/`running` (a route without an owner: any of its
-attempts). Oldest first, this is the start a person used to run by hand, so a live
-owner is reused, a dead one is replaced, and the existing gates still refuse. A
-route that was only composed, or whose owner ended (`done`, `killed`, `cancelled`),
-waits for a person's own `start`. Each result is kept under the
+`resume`, OpenCode `-s`; a sidless `--continue`/`--last` resolves its ID from the
+native process the entry launched) takes back the routes it left running. The
+one caller is this shell's entry (`utilities/session-shell/entry.py`): every
+harness's window passes through it when the window opens, and a reopening
+command there detaches `utilities/session_route_resume.py run` without waiting
+for it — never the SessionStart hook's tail (its 5-second limit cancelled the
+takeover whenever many windows reopened together, and Codex's hook runs only at
+the first turn), the steward's periodic resume pass, or a harness-specific
+resume report. The detached `run` does the lookup and the once-per-resume mark
+itself, then runs `capability-route.py start --route` for every route this
+session's route-chain ledger names whose file exists, has no outcome, and has
+work this session launched still open in the dispatch registry: the latest
+owner attempt is `open`/`running` (a route without an owner: any of its
+attempts). Oldest first, this is the start a person used to run by hand, so a
+live owner is reused, a dead one is replaced, and the existing gates still
+refuse. A route that was only composed, or whose owner ended (`done`, `killed`,
+`cancelled`), waits for a person's own `start`. Each result is kept under the
 session state's `route-resume/`. Only the last started route's receipt reaches
 the next prompt; the others show in the panel and Fleet. Resume aliases are a
-display join and are not read. An automatic display switch keeps the native
+display join and are not read. The same detached `run` has Herdr told which
+conversation a reopened Codex window shows, once, because its hook runs only at
+the first turn: the command's ID is reported when Codex itself confirms that the
+window shows it, and the hook's later report wins. A window that moved on before
+its first turn, and one whose command names no ID, stays unknown. After a
+`/fork` before the first turn no hook report follows, so Herdr keeps showing the
+original ID even once the fork has had a turn; the handoff, the retire and the
+recovery save read such a window as unknown. An automatic display switch keeps the native
 process and needs none of this.
 During an admitted paste, its delayed Enter and held human bytes belong to the
 retained PTY owner. The display publishes a held count only after those bytes
@@ -180,7 +209,7 @@ the worker's environment, and the person's window keeps them. The same rule
 (`utilities/environment_inheritance.py`) holds for the model an attempt's
 summary owner runs, for the Claude capacity probe, and for the models of the
 work-start prior-art scan and the sealed-cycle review and campaign title. It also
-holds for the two OpenCode lookups (`auth list` and `session export`).
+holds for the OpenCode 1 login lookup (`auth list`).
 For a shared Codex daemon callback, reuse the native MCP origin's live TUI
 PID/thread proof and its current unique selection. Read the attachment only
 from that TUI's own initial environment; never inherit the daemon's first
@@ -333,8 +362,12 @@ included (a rejected one resumes nothing); a turn stopped by the person (Esc) is
 idle, a failed one keeps its wait. An Enter alone never claims a turn. Before any reading or event after
 start, resume, `/clear` or a session switch the state is left blank. The whole
 outer frame takes the state's color in the same paint: running and waiting
-Fleet's session keys, idle and an unknown state the neutral frame gray (the
-terminal's dim on an unknown face), no hue in `mono`; it stands still that way
+Fleet's session keys, idle its harness's running color one step back (12-21, the person: "완전한 회색이아니라 원래
+컬러를 어둡게"; of three drawn steps, the second: `FACES.*.rest` and `restRGB`, on a dark or unknown face
+#9e543b, #646491, #566a7e for Claude, Codex, OpenCode, in 256 colors 130, 61, 24; on a light face, where a
+darker line would read stronger than a running one, the paler #c3806a, #7591c9, #6897ae, 137, 104, 67), an
+unknown state or harness the neutral frame gray (the
+terminal's dim on an unknown face), no hue in `mono` (idle is the neutral line there, under `NO_COLOR` and in eight colors); it stands still that way
 with `rule motion` off, in `mono`, under `NO_COLOR`, in eight colors and on the
 settings screen. Otherwise this session's own state (not a route's) moves the open panel, beside the
 native area and under it alike (the folded strip has no frame: only its state glyph turns, and its wait blinks), as the
@@ -539,7 +572,9 @@ shape at the panel's bottom (they read under SESSION; they belong to neither gro
 the repository and the session together (and the two buttons), then GIT, PEERS, then the title and NOW row and the route box.
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
-native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
+native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in, one empty row over it, 12-22, the
+person: "NOW와 작업|소통|기록 쪽에 한칸 간격 두고": the panel is the one a row lower with that row added, alike in every tab, and where the tab
+row would lose its rule for it, or a low window has no row for it, or no title and no NOW stand over it, it does not stand; the row under the tab row then parts it from
 QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 소통 N ⇄N• │ 기록` (the screen language's names; English
 `Work N │ Talk N ⇄N• │ Records`; 12-16, the person: "요청 탭의 이름도 고치는게 좋겠어", then 「탭 이름 「소통」 (권장)」: `요청`/`Requests`
 before), the shown tab bright and bold, the others in the same
@@ -585,6 +620,31 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
   작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip keep the route
   lines.
+  **Discussion with the person** (12-22, the person: "실질적으로 사용자과 토론을 하는 라우팅도 그닥 없는듯", then direction 가 of the pictures,
+  「대화가 곧 토의」): this session's discussion record (`hearting run discuss`, `core/WORKFLOW.md` §0.2.1) stands in the same box among the
+  direction checks, after the ones still open: `⇄ <title>`, then `정해진 것 N: <the newest>`, `이견 N · …` (yellow) and `열린 것 N: a · b`,
+  each only where the record has one. `⇄N` counts it while it is open. Once ended: `✓ <title>`, `끝`, the same lines and `로드맵: …`, for an
+  hour. The box takes no answer; a press opens the record in a popup (`DISCUSSION`, no section of the ←→ cycle; read when it opens and again
+  when the record changes). Every word is the record's own (`fleet.discussion_record`, read only): the session finds its record by a pointer
+  in the state folder (`hearting/discussions/`), and a record that is missing, broken, not a file or another session's draws no box. Short of
+  rows `열린 것` goes first, then `이견`, then the boxes from the last.
+  **A topic with rounds** (12-22, the person: "토론을 계속 하나로 이어가는 기능을 만들자", then 「대화창에서만」 on the pictures): the same box
+  says where the newest discussion between sessions of that topic stands. While it runs: `2차 · 도는 중` on the top line, `[83] ─ [c2]`, the
+  round before it (`1차 결론 …`), the person's last words (`내 말씀 「…」`) with where they are (`→ 2차에 넣음 · 둘 다 받음 ✓`, only by the
+  exact receipt; before it the delivery's own word, `전달됨`), a session its opening has not reached, and `다음 [c2] 답할 차례`. Between
+  rounds: `2차 결론`, the last three rounds' conclusions, `이견 N · …`, and `말씀하시면 3차로 이어집니다` or the words that wait (`→ 3차를 열
+  때 함께 전함`). A round that ended without a conclusion says so and why (`결론 없이 끝남 · 마감이 지남`). Short of rows the earlier
+  conclusions and `말씀하시면 …` go first, then where the words are, then the numbers and `이견`, then `다음`; the title, the person's words and
+  the last conclusion stay with the box. The topic's discussions stand nowhere else in this window's tabs (`topic` on their request rows; the
+  bottom layout keeps the row, which opens the topic); the other session's window draws its box in `소통` as below. A press opens the rounds,
+  the newest first: the words and what was said by time while one runs, then each one's conclusion and dissent with `▸ 오간 말 N` folded (a
+  press on it, or Enter for all), `지금까지` (what is decided, disputed and open) and the record as written. It takes no words. Rows come from
+  the record and, for this session's own rounds, their request records (`utilities/discussion_rounds.py`); where those are not there
+  (another server) the record alone tells the ended ones, and no receipt is claimed. A record without rounds is drawn as above.
+  Between three (12-22, picture 3): `[83] ─ [c2] [e5]  새로 들어옴`, the last words only in the first round of one no earlier round had. A
+  temporary member has no number: `[codex 임시]`, in its harness's color. `다음` names everybody who is to answer, and `[83] 종합할 차례` once
+  all have. The words read `모두 받음 ✓` only when everybody has them; else a row under them says who has not (`[c2] 아직 [codex 임시] 다음
+  차례`). A member that could not answer reads `[codex 임시] 답하지 못함 · 사용량이 막힘`. The opened record has the three voices by time.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
   독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
   in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):
@@ -739,7 +799,7 @@ pair, a loop, the owner's raw strip, stages past the sixteen the panel holds, mo
 the top edge). A route the panel holds no leg band for (an older backend's record, more than six legs, a projection that had to shed these values to
 keep every session's route details) is drawn as before 11-27: its stage boxes for a staged route, else its panel box (as is a first screen that cannot be
 drawn); the
-box's top line the routes popup, the table; a request row the MESSAGES popup).
+box's top line the routes popup, the table; a request row the MESSAGES popup, on that request, open: 12-22).
 
 - QUESTIONS (11-16, the person: "질문은 이전처럼 그냥 붉은색 블록으로 감싸는게 모양은 제일 나아" / "붉은 바운더리
   말이야"): one thin rounded box like the route box's (v4.33.1's question box, restored: no ground is painted), its
@@ -902,8 +962,7 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   number, harness, title, ` · ` status, the age at the right edge. Short of
   cells the age goes first, then the title is cut with `…`
   (past that the harness goes, then the title); the other session and the status stay. Under
-  the native area and in the MESSAGES popup's head a request takes that one-row form (one
-  drawing, `requestForms`). MESSAGES lists all requests delivered to the panel. The `request` zone shows three at most (beside the
+  the native area a request takes that one-row form (`requestForms`). The MESSAGES popup lists all requests delivered to the panel. The `request` zone shows three at most (beside the
   native area the work tab has none and the requests tab shows them all: Tabs, above), in the
   same order when scrolled. Received open or partial requests come first, then sent requests answered, refused or withdrawn in
   the last 15 minutes, then the rest in the backend's order. The rest count as `+N` on the zone rule or the ROUTE lower border
@@ -946,12 +1005,15 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   eight places, so a run of completion notices never pushes it out.
 - MEM: the newest saved memory records of this repository and the global ones
   together (11-15), newest first, five at most (`MEM_MAX`; three from 11-18, the person: "MEM는 최대 최근 3개만 띄워도 되겠다", to 12-02), from the journal Fleet
-  reads (the newest `add`/`supersede` rows of its project, and the global ones of the same read). 11-20 (the person: "메모리 내용은 한줄로 바꾸고 (지금은 두줄이네)
+  reads (the newest `add`/`supersede` rows of its project, and the global ones of the same read); 12-22: from the memory store itself (`collectors/memory.newest_records`),
+  for the journal keeps its last lines only and one long expiry pushed every save out of it, and a tidy's or a decision's save was never counted. A record's age is the
+  journal's time while it still has the save, else the day the store knows (`<1d`, `2d`: no hour made up, no new-memory dot); a machine's own `herdr-recovery-record` is
+  left out; a store that cannot be read leaves the journal's rows as before. 11-20 (the person: "메모리 내용은 한줄로 바꾸고 (지금은 두줄이네)
   메시지 처럼 팝업이 가능하게"): one row a record (12-02: up to two, Tabs), as a message's one-row form (spec rule 46 (b) drew two rows from 11-16): its mark (`◆` durable,
   `◇` working, `·` for a record naming no tier), its age and its kind dim, then the stored headline (else the start of its snippet) in the body
   color, `…` where it goes on (`◆ 10m decision headline`; short of cells the kind goes first, from every shown row together where any shown row's headline would be left under 14 cells (12-01: rows with and without the color cue do not mix; 12-02: a second row counted where the first keeps four); the
   mark and the age stay). 11-27 (the person: "그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"; of the design's two, "세 무리"): the kind word
-  alone takes the color of what that kind of record can be for a worker, here and in the MEM popup's head: the request zone's teal
+  alone takes the color of what that kind of record can be for a worker, here and in the MEM popup: the request zone's teal
   (`zone_request`) for a preference carrying a `unit:` or `field:` label in its capsule topics (the labels a worker's prompt is given records
   by), the dispatch zone's violet (`zone_dispatch`) for every other type the worker bootstrap's own type fence takes
   (`mem_base.BOOTSTRAP_TYPE_FENCE`, read from that file and evaluated as it is, never copied; an unlabelled preference is this), and dim as
@@ -966,12 +1028,18 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   draws the same cells as before.
   The head is `MEM                ›` (no rule since 11-22): a press on it, or on a record (`popup:MEM:<n>`), opens the MEM popup. Short of rows MEM shows two
   records, then one, after the messages took the one-row form; no section without a journal row.
-  The MEM popup is the MESSAGES popup's frame, keys and press rules (the table popup: `←→` section, PgUp/PgDn, Esc), its rows drawn from the records the
-  panel already holds (`memory_items`, `panelView.memoryBody`; no reading, no new kind of popup): each record its dim head (`◆ project · decision · 10m`:
-  mark, scope, kind, age; the kind word in its group's color, as on the row), its headline whole in the body color, and its body under it, dim: the snippet the journal keeps (`session_panel.MEMORY_BODY` =
-  600 characters, one line of printable text; nothing where it is the headline itself or a `superseded_by=` pointer; a body that goes on from the headline
-  is read once, whole). The record pressed is the first on screen where the popup is longer than its rows. Nothing else is drawn: no session record, no
-  other project's text. The popup's name stands on the bottom line after MESSAGES.
+  The MEM popup (12-22, the person: "팝업 보드쪽 가독성을 높이는 작업은 계속 필요하겠어", then the picked sketch) is the list screen of STATUS, BACKLOG and
+  MESSAGES (`status-list.cjs`, `panelView.memoryEntries`): the newest 90 records (`session_panel.MEMORY_LIST`; the same query as the panel's five,
+  `newest_records(…, whole=True)`, so no `herdr-recovery-record`) by day, `Today 54 ───`, `Yesterday 3`, then the date (the store keeps no time of
+  day). A record is two rows: its mark, its kind in its group's color (one width for all), its title in bold and, for a global one, `all projects`
+  at the right end; then what a decision chose (`Chosen: …`, green: its body's `고른 답:` line, the word `tidy_decisions.py` writes in every
+  language), else how the title goes on, else the body's start. The title is a decision's question without its `[결정]`, else the stored
+  headline; a headline that only repeats the body's start is not said twice. Enter or a press opens one in place, behind a bar: the body whole in its
+  own line breaks, going on from what the head row says (a title it cut stands whole). Short of cells `all projects` goes, then the kind, and the
+  opened rows say them. A record pressed on the panel (`popup:MEM:<n>`) stands chosen and open; the head's press opens at the top. The records and
+  their bodies are read when the popup opens (`askTable`, the backend's `memory` popup), and again only when the panel's own newest five changed; the
+  panel's redraw reads five and no body. Until they come the five stand with `loading` under them, or `could not read`. An answer past 200 KiB cuts
+  its longest bodies, each ending in `…`.
 
 - USAGE (spec rule 59, 11-16, the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을
   USAGE로 해서 넣자"): the section at the panel's bottom, its name row `USAGE` (as MESSAGES' and MEM's, no rule since 11-22, no `›`: it
@@ -1190,14 +1258,15 @@ table and route page (owner, evidence summary, paths) for them.
 The MESSAGES section shows the latest peer messages (`←` received
 from the exact session's retained received inputs, `→` sent from this session's
 own ledger shard and its 200-character summary), one row each beside the native area (11-26, panel B: the arrow, the number, the text's first
-line and the time at the right end), two under it (the head and the text's first line, below); the MESSAGES popup reads each with its head (the
+line and the time at the right end), two under it (the head and the text's first line, below; in the MESSAGES popup a message is one row and
+reads whole opened, 12-22). The head is the
 arrow in its direction's color, the other session's number, then dim harness,
 `HH:MM` today or `MM-DD`, the record's kind and a sent one's delivery state:
 `delivered`/`sent` dim, `not delivered` when delivery is unknown (no age) in the caution color,
 `failed` red. An outgoing message still pending or held in the Codex queue reads `awaiting delivery` and why,
-whole in the popup, on a row of its own where the head's row is too short) and, two cells in, the text in the body color from its first
+whole in the popup where the message is opened) and the text stands in the body color from its first
 meaningful words (leading bracket frames and heading marks left out, nothing
-else changed), the newest first; the panel draws the same head and that text's first line. Five
+else changed), the newest first. Five
 show in the panel at most, however many rows are left (`MESSAGES +2` counts the rest); short of
 rows they take the one-row form, then fewer show from the
 oldest. Two limits differ: the source keeps a received input's first 384
@@ -1622,8 +1691,34 @@ QUESTIONS (the question editor),
 ROUTE (Fleet's own table: the backend's `popup` reading draws
 Fleet's `draw_routes` with one route unfolded and Fleet's route page into a grid of
 the popup's width and sends the painted cells, Fleet's row tints left out; narrow,
-Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (the requests and messages whole, then
-the peer delivery reading `r`) and MEM (11-20: the records whole, drawn from the panel's own values as MESSAGES' are, no reading). The bottom line lists the sections with
+Fleet's columns leave as Fleet leaves them), NOW (11-17, below), MESSAGES (12-22, the person: "하팅 패널을 열어서 요청 히스토리가 잘
+구분이 안되네", then the picked sketch "목록으로": a list, the STATUS and BACKLOG list screen itself (`status-list.cjs`) over the values the panel
+already holds (`messagesEntries`; only what is past is read for it, below). The discussions stand first, whole, as they were. Then the groups that have
+something, each under its name and count: `To answer` (received, open or partly answered), `Waiting` (sent, not finished), `Done` (answered,
+rejected, cancelled), `Messages` (newest first). A request is two rows: the way it went, the other session's number in its harness's color (a
+repository other than this window's after it), the title in bold (`…` where it goes on), its state and its age at the right end; then its
+latest answer (`My answer: …`, `Answer: …`), else the first point of its body, else its first line. The state is this session's side of it: `to
+answer` and `partly answered` in the caution color, the only states so colored; `answered` (this session did) and `replied` (the other did)
+behind a `✓`; a sent one still open keeps the backend's word (`sent`, `awaiting delivery`, `partial answer`), a rejected or cancelled one its
+word in the failure color, its arrow after the `✕`. A message is one row: the arrow, the number, its first meaningful words, a sent one's
+delivery state and the time. ↑↓ move, Enter or a press opens and closes one in place, several at once. Opened, behind a bar: the whole title
+where the head row cut it; the parties, the number with `REV`, the delivery and its reason in one line (the harness's name too where no hue is
+shown: mono, eight colors, `NO_COLOR`); `WORK` and `LAST` where they say more than the head row; every answer; the body whole, its tables
+drawn, an empty row where it has one. Nothing the popup showed before is left out, and only what is open is laid out. It opens on the
+first request, its group's name on the first row (with no request at the top); a request row pressed on the panel (`popup:MESSAGES:request:<id>`)
+opens it on that request, chosen and open; a discussion's box on that discussion. Short of cells the repository goes, then the age (read
+opened), then the title. Under the messages, folded, what closed in the last seven days and is not in the list above any more (12-22, the
+person: "토론이 패널에서 닫혀있으면 내가 볼길이 없는데", then the picked sketch): `▸ Past 6 · last 7 days · discussions 2 ───`, no line where there
+is none. Unfolded, one row each, newest first, sent and received alike: `⇄` a discussion, else the request's own mark; the number, the title,
+how it ended (`concluded`, `replied`, `answered`, `rejected`, `cancelled`; a discussion that ended with no conclusion says so by its word,
+`deadline`, `cancelled`, `done`) and when (the time today, else the day); a discussion's conclusion on a second row. Opened, each reads as it
+did above, a discussion as a running one's box does; nothing is answered or changed there. The panel's own 15 minutes stay as they are; once
+the requests tab has no other row that opens the popup, `MESSAGES` stands there alone with `Past` after it, and a press opens it. It is
+the popup's one reading (`popup`, `kind: past`), made only as the person gets there: how many when the popup opens (again when the panel's
+`requests_past` mark says that changed), the rows once unfolded, thirty at a time (`+N more ▸`), one's deliveries and body once it is opened;
+`⠏` while it reads, `could not read` where that failed (the next press asks again). A drawing and a projection read none of it. `r` there reads the
+deliveries' own records under the list (12-22: only then, as every message says its delivery in a word). On every list screen PgDn reads a chosen line longer than the
+screen to its end before it goes on, and at either end of the list ↑↓ and PgUp/PgDn read on over the rows that cannot be chosen) and MEM (12-22: the same list over the saved records, MEM above). The bottom line lists the sections with
 something in them in the panel's order, `STATUS · BOARD · BACKLOG · NOW · QUESTIONS · ROUTE · MESSAGES · MEM` (STATUS, BOARD and BACKLOG in English like the rest,
 there while the parts stand; NOW while the panel holds a NOW; `Ctrl+]` still opens what it opened before, never NOW), the current one bright; in every popup but the question popup ←→ (or a press on a name) moves to
 the next or previous one (QUESTIONS among them, when it is listed). In the question popup ←→ only move the place in the typed text: while a
@@ -1728,7 +1823,7 @@ reads the mouse included; whatever follows an Esc, in the same read or within it
 25 ms, other than `[` or `O` (an arrow or function key) is the popup's, neither closing
 it nor reaching the native: Alt/Option+Enter puts a line break in a written answer and
 Alt+B/F/D/Backspace are its word keys (11-26); any other Alt+letter and Esc then a control
-byte are dropped, and a second Esc closes it and is dropped; a paste enters a free-text answer row, its end mark `ESC[201~` read whole wherever it is split, and a paste that stalls (a second with no byte) goes on: its rest is its text, and a press then is no press (the panel's reader keeps reading the paste); only a key pressed then (a read holding one key, nothing after it for 0.15 s: Enter, Esc) ends it and is that key, and a `Ctrl+]` so pressed (one inside the pasted bytes is left out with them) closes the popup even mid paste; after such a key only the paste's bulk is dropped (up to its end mark, at a new paste, or a second after the last read dropped), never the native's, while a read holding one key (a press too) goes its way; the popup's input state, a paste under way, a key's front and the Esc waited on, ends with the popup, closed or opened again); a lone Escape,
+byte are dropped, and a second Esc closes it and is dropped (12-23: an Esc that begins a sequence of its own, a focus report or a paste's start, is no second Esc: the first one closes the popup and the sequence reaches the native whole); a paste enters a free-text answer row, its end mark `ESC[201~` read whole wherever it is split, and a paste that stalls (a second with no byte) goes on: its rest is its text, and a press then is no press (the panel's reader keeps reading the paste); only a key pressed then (a read holding one key, nothing after it for 0.15 s: Enter, Esc) ends it and is that key, and a `Ctrl+]` so pressed (one inside the pasted bytes is left out with them) closes the popup even mid paste; after such a key only the paste's bulk is dropped (up to its end mark, at a new paste, or a second after the last read dropped), never the native's, while a read holding one key (a press too) goes its way; the popup's input state, a paste under way, a key's front and the Esc waited on, ends with the popup, closed or opened again); a lone Escape,
 `Ctrl+]`, its `✕` or a press outside it closes it
 and returns to the native input and cursor (the drag and release that follow that
 press are the popup's too; one lone Esc within a second of the Esc that closed it is

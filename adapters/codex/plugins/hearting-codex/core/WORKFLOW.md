@@ -378,6 +378,29 @@ Examples of the same boundary:
 - **Full frame:** shared contracts, external API/schema changes, migrations,
   security or data risk, even when the edit is short.
 
+**Discussing a direction with the person** (12-22). The talk stays in the window, and
+`hearting run discuss` keeps its one record, `<artifact root>/research/<date>_<title>/DISCUSSION.md`:
+what is decided, disputed and still open, what changed and why, the grounds, and at the end
+the roadmap, with the person's words as said and the agent's proposals marked apart. It starts
+when the person asks for it, or says yes to one line offered once when their words set a
+direction rather than a task; with no answer, or when they simply go on talking, the offer is
+not made again and nothing starts. Every call prints the next step, so there is no procedure
+to remember. It is no route and adds no gate, approval or question: looking something up on
+the way is an ordinary unit, and work that follows from it opens as any other work does. The
+panel's work tab shows the record's counts, and a press opens it (`core/references/session-shell.md`).
+
+One topic goes on through several discussions with another session, each a **round** of the
+record: `hearting run discuss round <session> "<what to ask>"` opens the next one with the
+earlier conclusions, what is disputed and open and the person's words along by itself, and its
+end is written into the record by itself. What the person says about the topic in the window
+goes in as said, with `hearting run discuss say "<their words>"`: into the round that runs,
+else into the next. No round opens by itself, and the person has nothing to press or type in
+the panel (`core/OPERATIONS.md §5.14`). A third voice joins as a
+round opens, with `--with <session>`; one that runs stays as it is. Either place may be
+`temporary`: a read-only member started in the background for that round alone, on a model
+nobody else in it runs, for when no such session is open (`temporary:<harness>` when the
+person named one). Widening a round is the person's to ask for.
+
 `solo` means one registered owner that makes the work itself; from `standard` the runtime
 adds the kind's declared verification nodes to the same route. `team` (recorded as `staged`,
 which `--shape` still accepts) means an owner and separate stages. Shape omission starts a
@@ -548,7 +571,7 @@ earlier version drew), which starts at `standard`.
 The selected option's frame mark identifies that brief throughout start and replay.
 Graph compatibility alone does not establish identity: automatic agreement and
 single-option presentation also require the same completion, verification,
-handover, parallel, extra-stage, execution-scope and preparation boundaries.
+handover, parallel, extra-stage, left-for-later, execution-scope and preparation boundaries.
 An unmarked legacy choice with ambiguous different boundaries is not verified.
 After the answers, the same `start` records the decision, compiles and starts the first leg only
 (`--route-plan <record>#0`, `--parent-cycle <frame cycle>`), and closes the frame
@@ -596,7 +619,9 @@ The owner may use `parallel` to assign workers or permitted sub-sessions; these
 notes are owner guidance, not route nodes or parallel groups, and a slice without
 a result is unfinished. A `qa/*` stage records
 each item beside its artifact as `<artifact>.items.json` (`leg_items_v1`, read by
-`route_plan.read_leg_items`). A leg may name its existing worktree with optional
+`route_plan.read_leg_items`). A proposal's optional `later` names requested results its
+legs leave out: the route question and every leg's plan show them, no leg starts them,
+and every leg's summary names them as remaining. A leg may name its existing worktree with optional
 `cwd`; validation, first launch, later legs and the printed compose command use
 that folder and check dispatch there. Relative paths are based on the frame's
 original cwd. Omission keeps the existing worktree preparation and inheritance;
@@ -1257,18 +1282,21 @@ A continuation or recovery notice resumes that same original task; its receipt
 adds context but does not replace, narrow, or discharge the user's requested
 content, evidence, or output format.
 Writing a report file does not by itself complete the user-facing report.
+Compare the request's Done with the evidence: a result without it — a plan's `later` item, an unmet or unconfirmed `done_when` item, a leg or PR that delivered part of it — is remaining, not the whole request done. A printed plan (`--explain`), a composed route or a registered request is not a start.
 
 **Runtime completion summary.** When the runtime seals a registered owner's
 completion it also writes `completion-summary.md`, once, beside the owner
-envelope: the intent (§0.4) with any task-bound quotation, the result (one leg of a
-plan says a later leg remains), one cost line (time from the route's first
+envelope: the intent (§0.4) with any task-bound quotation and, when there is room, the requested
+done line right under it, the result (one leg of a plan says a later leg remains; an unmet item
+reads as failed or unfinished, an unconfirmed one as some done-when items unconfirmed; the last leg
+names how many requested results the plan left outside it), one cost line (time from the route's first
 registered attempt to the seal, and the session tokens its owner, workers and
 retries wrote into their own attempt logs, summed; a session that wrote none is
 counted as `unknown`, and one whose started turn or step left no count makes
 the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
-unverified or remains, nodes closed without an independent review, and the
+unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay
@@ -1727,7 +1755,10 @@ non-terminal stage with no registered continuation. Before the turn ends,
 either the continuation is registered (supervisor armed, next stage dispatched,
 human gate recorded, or monitor armed) or the same turn states plainly that
 automatic follow-up is impossible and names the checked fallback the user can
-run. A promise to act "when it finishes" is not a continuation. Status claims
+run. A promise to act "when it finishes" is not a continuation, and a promise
+not to repeat a mistake is not a fix: a correction that outlives the turn goes
+into one backlog job with its `verify:` line and linked work, where the next
+session can look at the result (`ARTIFACT_META.md` `backlog.md`). Status claims
 cross-check PID identity, sentinel/exit evidence, log modification time, and
 declared artifacts; a registry status word alone is not state. Reaching a
 terminal condition never widens authority: stop only for a human gate or a

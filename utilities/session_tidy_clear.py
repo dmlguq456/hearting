@@ -79,7 +79,8 @@ SCREEN_DOUBT_LOOKS = 12
 CONTINUE_INPUT_WAIT = frozenset({"draft", "draft-unknown", "form-open", "screen-unknown",
                                  "shell-editor-open", "shell-no-answer", "shell-screen-large", "pane-in-mode",
                                  "pane-synchronized", "pane-input-off", "pane-state-unknown"})
-# Seconds between asks while the composer or pane holds the continue (each ask starts a steward).
+# Seconds between asks while the composer or pane holds the continue, or the shell's own screen
+# holds a manual /compact (each ask starts a steward).
 CONTINUE_INPUT_RETRY_SEC = 15.0
 IDLE_CARD_WINDOW_SEC = 300.0
 
@@ -417,11 +418,8 @@ def _cancel_locked(req: dict, harness: str, sid: str, user_seq: int) -> str:
 
 
 def _proc_start(pid: int) -> str:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        return raw[raw.rfind(")") + 2:].split()[19]
-    except (OSError, IndexError):
-        return ""
+    import process_row
+    return (process_row.row(pid) or {}).get("start", "")
 
 
 def _helper_is_live(helper) -> bool:
@@ -2874,9 +2872,13 @@ def run_helper(seat_key: str, nonce: str, *, wait: Optional[Callable[[str, int],
     if req is None:
         return result
     screen_wait = {"shell-no-answer"}
-    if req.get("origin") != "idle" and (req.get("seat") or {}).get("kind") == "pane":
-        # An unreadable pane look returns before acquiring the compact claim.
-        screen_wait.add("screen-unknown")
+    if req.get("origin") != "idle":
+        # The shell's own screen passes when the person closes it. Only a tidy somebody asked
+        # for waits it out; a rest-time booking keeps its one look here.
+        screen_wait.add("shell-editor-open")
+        if (req.get("seat") or {}).get("kind") == "pane":
+            # An unreadable pane look returns before acquiring the compact claim.
+            screen_wait.add("screen-unknown")
     screen_doubt, doubt_looks = "", 0   # keep the last screen doubt for the notice
     while True:
         verdict = steward(path, nonce, pane)
@@ -2887,11 +2889,15 @@ def run_helper(seat_key: str, nonce: str, *, wait: Optional[Callable[[str, int],
             screen_doubt, doubt_looks = "", 0
         if reason in screen_wait and outcome in {"queued", "skipped"}:
             # Revalidate the booking and let the steward check the screen again within the bound.
-            screen_doubt, doubt_looks = reason, doubt_looks + 1
+            # An open shell screen is waited for until the booking's deadline, at the continue's
+            # pace; an unreadable or silent one only for SCREEN_DOUBT_LOOKS looks.
+            editor = reason == "shell-editor-open"
+            screen_doubt, doubt_looks = reason, 0 if editor else doubt_looks + 1
             checked, why = (reobserve_request(path, nonce, sleep=sleep) if doubt_looks < SCREEN_DOUBT_LOOKS
                             else (None, "expired"))
             if checked is not None:
-                sleep(min(SCREEN_RETRY_SEC, max(0.0, float(checked.get("deadline", 0)) - st.now_epoch())))
+                sleep(min(CONTINUE_INPUT_RETRY_SEC if editor else SCREEN_RETRY_SEC,
+                          max(0.0, float(checked.get("deadline", 0)) - st.now_epoch())))
                 continue
             if why == "superseded":
                 return "superseded"

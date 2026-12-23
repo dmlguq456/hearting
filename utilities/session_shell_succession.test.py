@@ -57,7 +57,7 @@ def composer():
     if codex_model:
         row=os.get_terminal_size(0).lines-3
         return f'\x1b[{row};1H› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  {sid} · Context 19% used · {codex_model}\r\n  ? for shortcuts'
-    if harness=='codex':return '\x1b[2m›\x1b[0m \r\n\r\n'
+    if harness=='codex':return '› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n'
     if harness=='opencode':return '┃\r\n┃  \r\n┃\r\n'
     return '❯ \r\n'+'─'*18+'\r\n'
 def fill():
@@ -839,8 +839,14 @@ class SessionShellSuccessionTest(unittest.TestCase):
             window.pump(.05)
         self.assertEqual(reason, 'composer-unconfirmed')
         self.assertEqual(window.binding()['host_pid'], first['host_pid'])
-        window.until('input?')
-        self.assertTrue(any('New release waiting: input?' in line for line in window.screen()['lines']))
+        # On a busy machine the line says `busy` between two looks at the input box: the screen is read till it says this.
+        end = time.monotonic() + 20
+        while True:
+            lines = window.screen()['lines']
+            if any('New release waiting: input?' in line for line in lines) or time.monotonic() >= end:
+                break
+            window.pump(.1)
+        self.assertTrue(any('New release waiting: input?' in line for line in lines), lines)
 
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws

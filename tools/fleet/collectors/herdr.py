@@ -71,7 +71,8 @@ def _session_claims(sessions, panes, bindings, *, complete):
     """
     from ..process_identity import pane_process_claims
     from . import procscan
-    claims = pane_process_claims(sessions, panes, bindings, complete=complete)
+    claims = pane_process_claims(sessions, panes, bindings, complete=complete,
+                                 unsupported=None if complete else observation_unsupported())
     with _OBSERVATION_LOCK:
         listed = {s.pid for s in sessions}
         for pid, (start, _kept) in list(_PANE_CLAIM_MEMORY.items()):
@@ -262,6 +263,24 @@ def _observation_error(session=None):
     except Exception:
         return None
     return None
+
+
+def observation_unsupported(session=None):
+    """The server's version when it has no observation this collector can read, else None.
+
+    Only a finished read that the server itself refused under another protocol says so. A read
+    that failed or has not finished leaves the server unknown, which is not this."""
+    try:
+        observation = _observation_module()
+        socket_path = observation.socket_path_for_endpoint(session)
+        if not socket_path:
+            return None
+        key = (observation.endpoint_name(session), os.path.realpath(socket_path))
+        with _OBSERVATION_LOCK:
+            version = getattr(_OBSERVATION_TRANSPORTS.get(key), "unsupported", None)
+        return version if isinstance(version, str) and version else None
+    except Exception:
+        return None
 
 
 def _observation_cause(session=None):
@@ -709,12 +728,8 @@ def codex_pane_sessions(sessions, panes=None, runner=subprocess.run, *, force_cu
 
 
 def _ppid_of(pid):
-    try:
-        with open("/proc/%d/stat" % int(pid)) as f:
-            data = f.read()
-        return int(data[data.rindex(")") + 1:].split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
+    from . import procscan
+    return procscan._ppid_of(pid)
 
 
 def pid_in_panes(pid, shells, fg, max_depth=6, ppid_of=None):

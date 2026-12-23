@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from artifact_producer import ProducerError, prepare_review_output_binding
+import dispatch_contract
 from dispatch_contract import (
     REPLICA_RESERVATION_ROW_KEYS, STANDARD_PLUS_INTENSITIES, SUPERVISOR_LEASE_KIND,
     DispatchContractError, diff_attribution_lines,
@@ -316,14 +317,25 @@ def worker_temp_environment(path: str) -> dict[str, str]:
     return {key: path for key in WORKER_TEMP_ENV_KEYS} if path else {}
 
 
-def prepare_raw_data_root(artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> str:
-    """The launch's raw_data_dir: this project's folder below the user's raw
-    data root, else exactly ``runtime_dir`` (never a gate or a question)."""
+def prepare_raw_data_root_with_source(
+        artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> tuple[str, str]:
+    """`(raw_data_dir, reason)`: the project folder below the user's raw data
+    root, else exactly ``runtime_dir`` (never a gate or a question). The
+    reason is `configured` or why the launch fell back to ``runtime_dir``."""
     import worker_bootstrap
     values = os.environ if environ is None else environ
-    candidate = worker_bootstrap.raw_data_dir_candidate(
+    candidate, reason = worker_bootstrap.raw_data_dir_resolution(
         artifact_root, runtime_dir, values, source_root=source_root)
-    return worker_bootstrap.prepare_raw_data_dir(candidate, runtime_dir)
+    prepared = worker_bootstrap.prepare_raw_data_dir(candidate, runtime_dir)
+    if reason == "configured" and prepared != candidate:
+        reason = "prepare-failed"
+    return prepared, reason
+
+
+def prepare_raw_data_root(artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> str:
+    """The launch's raw_data_dir (see ``prepare_raw_data_root_with_source``)."""
+    return prepare_raw_data_root_with_source(
+        artifact_root, runtime_dir, environ, source_root=source_root)[0]
 
 
 def raw_data_grant(args) -> str:
@@ -479,10 +491,7 @@ def prepare_review_output_request(args) -> None:
 
 
 def process_start_ticks(pid: int) -> str:
-    try:
-        return (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8").split()[21]
-    except (OSError, IndexError):
-        return ""
+    return dispatch_contract.process_start_ticks(pid) or ""
 
 
 def seed_launch_heartbeat(args: argparse.Namespace, jobs: Path, pid: int, start: str) -> str:
@@ -1618,6 +1627,21 @@ def bind_parent_completion_delivery(args: argparse.Namespace, *, probe) -> None:
 
 
 def launch_parent_completion_sidecar(args: argparse.Namespace, jobs: Path, *, launch, annotate) -> None:
+    if getattr(args, "parent_completion_delivery", None) == "opencode-turn":
+        # The delivery kind is the parent's, not this wrapper's worker harness:
+        # an OpenCode parent's execution may be launched through any wrapper.
+        # No native hook arms for such an execution, so leave the runner duty
+        # that makes a missing completion record here, before the spawn. The
+        # resident runner follows the confirmed successor, so the duty stays
+        # valid across a seat handover. Best-effort, like the sidecar launch
+        # it stands beside: a failure leaves the plugin carrier delivering
+        # records the close itself made.
+        try:
+            from peer_obligations import retain_registered_completion
+            retain_registered_completion(
+                jobs, args.attempt_id, args.parent_session_id or "", "opencode-turn")
+        except (OSError, ValueError, RuntimeError):
+            pass
     parent_completion.launch_parent_completion_sidecar(args, jobs, launch=launch, annotate=annotate)
 
 

@@ -495,6 +495,8 @@ def demand_value(*keys: str) -> dict:
 # ---------------------------------------------------------------------------
 
 HERMETIC_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ")
+# The home, state and temp roots a child starts with; each is a folder of the lab.
+CHILD_ROOT_KEYS = ("HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR")
 
 
 def _expand(value, work: str):
@@ -947,6 +949,13 @@ def observe_producer() -> dict:
 
 
 def main_child(argv) -> int:
+    # A child does not re-enter the runner's isolation, so what it inherited must be the lab's
+    # own: it starts in the lab folder (``Lab.fresh``/``Lab.resume``).
+    lab = Path.cwd().resolve()
+    outside = {key: os.environ.get(key) for key in CHILD_ROOT_KEYS
+               if not Path(os.environ.get(key) or "/").resolve().is_relative_to(lab)}
+    if outside:
+        raise SystemExit("child roots outside the lab %s: %s" % (lab, outside))
     fixture_root, scratch, now, demand = argv[0], argv[1], float(argv[2]), json.loads(argv[3])
     mode = argv[4] if len(argv) > 4 else "fresh"
     cache_home = argv[5] if len(argv) > 5 else None
@@ -1028,6 +1037,16 @@ class Lab:
     def child_env(self) -> dict:
         env = {key: os.environ[key] for key in HERMETIC_ENV_KEYS if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # Without the marker every child re-enters tools/run-tests.py --direct-run and compiles
+        # everything again. The roots that re-entry gave it are handed on with the marker, and
+        # the runner's bytecode cache (filled by this process's own imports) is read, not written.
+        env["HEARTING_TEST_ISOLATED"] = "1"
+        if "PYTHONPYCACHEPREFIX" in os.environ:
+            env["PYTHONPYCACHEPREFIX"] = os.environ["PYTHONPYCACHEPREFIX"]
+        for key in CHILD_ROOT_KEYS:
+            root = self.base / "child-roots" / key.lower()
+            root.mkdir(parents=True, exist_ok=True)
+            env[key] = str(root)
         return env
 
     def fresh(self, fixture_root, now: float, demand: dict) -> dict:
@@ -1437,6 +1456,22 @@ def e29(run):  # the claude transcript's agent type changes, size and mtime_ns r
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     after = path.stat()
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
+def e45a(run):  # the first agent is answered and another one starts, past what was read
+    path = run.fx.claude_stream()
+    rows = run.fx.claude_rows(extra=1)[-1:]
+    rows.append({"type": "user", "sessionId": CLAUDE_SID, "timestamp": iso(CLOCK_BASE - 600),
+                 "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": "toolu_a", "content": "ok"}]}})
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(run.fx.jsonl(rows))
+    touch(path, run.clock.now - 1)
+
+
+def e45b(run):  # truncated in place and written longer: the first agent runs again, two others with it
+    run.fx.write_stream(run.fx.claude_stream(), run.fx.claude_rows(extra=4)[:2]
+                        + run.fx.claude_rows(extra=4)[-3:], run.clock.now - 1)
 
 
 def _append_batches(run, names=("batch-a", "batch-b", "batch-c")) -> None:
@@ -1852,6 +1887,9 @@ EVENTS = [
       Step("same size and mtime, other content", e28b, expect={**REG_STILL, **CODEX_STILL})]),
     ("E29", "a claude transcript rewritten with the same size and mtime",
      [Step("same stat", e29, expect={**REG_STILL, **CODEX_STILL})]),
+    ("E45", "a claude transcript read on from where it stopped, then truncated and written longer",
+     [Step("append", e45a, expect={**REG_STILL, **CODEX_STILL}),
+      Step("truncate and rewrite", e45b, expect={**REG_STILL, **CODEX_STILL})]),
     # E34: the answer-wait candidates are built per registry segment and merged in file order.
     ("E34a", "an attempt row of route 0 appended",
      [Step("append", e34a, expect={**REG_APPEND, "generation_segment_builds": "+",

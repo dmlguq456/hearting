@@ -4633,6 +4633,55 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         peer.emit_peer_context(sender, "UserPromptSubmit", stream=stream, native_delivery=True)
         self.assertEqual(stream.getvalue(), "")
 
+    def test_a_queued_message_whose_recipient_ended_still_tells_the_sender_once(self):
+        # Handed to native I/O is not received: the one-hour warning stays quiet for such a row,
+        # the notice that its delivery was cancelled does not.
+        import peer_steward_native
+        import dispatch_seat_handover
+        from fleet.collectors import steward
+        pm = peer_steward.peer_message
+        for harness, receipt in (("claude", "claude-pty-prompt-submitted"),
+                                 ("codex", "native-queue-accepted")):
+            with self.subTest(harness=harness):
+                sender = {"harness": "claude", "session_id": "sender-" + harness, "name": "sender"}
+                recipient = {"harness": harness, "session_id": "ended-" + harness, "name": "worker"}
+                _text, ref = pm.prepare_peer_message("please do X", sender, recipient, defer=True)
+                with pm.pending_lock(ref):
+                    pm._save_pending(dict(pm._read_pending(ref), state="queued", receipt=receipt,
+                                          created=time.time() - 7200))
+                row = pm._read_pending(ref)
+                self.assertIn("handed_over_at", row)
+                store = peer_steward.peer_obligations.ObligationStore()
+                duty = peer_steward._schedule_message_obligation(row, recipient["session_id"])
+
+                def boundary():
+                    out = io.StringIO()
+                    pm.emit_peer_context(sender, "PostToolUse", stream=out, native_delivery=True)
+                    return out.getvalue()
+
+                self.assertIsNone(peer_steward._ensure_sender_delay_notice_if_due(row))
+                self.assertEqual(boundary(), "")
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward, "native_lifetime", return_value="ended"), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"), \
+                     mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                     mock.patch.object(dispatch_seat_handover, "lineage_graph", return_value={}), \
+                     mock.patch.object(dispatch_seat_handover, "_chain_end",
+                                       return_value=(recipient["session_id"], "self")):
+                    peer_steward._resume_message_obligation(duty, store)
+                self.assertEqual(store.get(duty["id"])["observation"]["reason"], "recipient-session-ended")
+                # The runner's next pass finds the original cancelled; this notice is still owed.
+                with mock.patch.object(peer_steward, "_current_shell_binding",
+                                       return_value=(None, "attachment-missing")), \
+                     mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"):
+                    peer_steward._reconcile_obligations(store, store.list(), retry_state={})
+                notice = "Your peer message ref %s is still pending delivery" % ref
+                self.assertEqual(boundary().count(notice), 1)
+                self.assertEqual(boundary(), "")
+                self.assertIsNotNone(store.get("delay-" + ref))
+                self.assertEqual(pm._read_pending(ref)["state"], "queued")
+
     def test_unknown_native_recipient_lifetime_keeps_pending_message(self):
         store,duty,row,_recipient=self._ordinary_message_duty("unknown-recipient")
         with mock.patch.object(peer_steward,"_current_shell_binding",return_value=(None,"attachment-missing")), \
@@ -5865,6 +5914,79 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(world.typed(), [])
                 self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
 
+    def shell_screen(self, held):
+        """A shell seat's pane whose own screen holds the keys while ``held["open"]``."""
+        real = peer_steward._read_screen_reason
+
+        def read(target, **kwargs):
+            return (None, "shell-editor-open") if held["open"] else real(target, **kwargs)
+        return mock.patch.object(peer_steward, "_read_screen_reason", side_effect=read)
+
+    def test_manual_compact_waits_for_the_shells_own_screen_to_close_then_types_once(self):
+        # 0: the screen is closed from the start; 20: far past the unreadable-screen looks.
+        for looks_open in (0, 2, self.clear.SCREEN_DOUBT_LOOKS + 8):
+            with self.subTest(looks_open=looks_open):
+                seat = self.book(no_continue=True)
+                world = self.compacts(_ClearWorld(screens=[CLAUDE_EMPTY], new_sid=None))
+                held = {"open": looks_open > 0}
+                sleeps = []
+
+                def sleep(seconds):
+                    self.assertEqual(world.typed(), [])
+                    sleeps.append(seconds)
+                    held["open"] = len(sleeps) < looks_open
+
+                with self.shell_screen(held):
+                    outcome, verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "cleared", verdicts)
+                self.assertEqual([verdict.get("reason") for verdict in verdicts],
+                                 ["shell-editor-open"] * looks_open + [None])
+                self.assertEqual(sleeps, [self.clear.CONTINUE_INPUT_RETRY_SEC] * looks_open)
+                self.assertEqual(world.typed(), [["herdr", "agent", "prompt", world.pane, "/compact"]])
+
+    def test_manual_compact_ends_with_one_notice_when_the_shells_screen_outlasts_the_booking(self):
+        seat = self.book()
+        world = _ClearWorld()
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                with self.st.seat_lock(seat.key):
+                    held = self.clear.read_reservation(seat.key)
+                    self.clear._write_reservation({**held, "deadline": time.time() - 1})
+
+        with self.shell_screen({"open": True}):
+            outcome, _verdicts = self.run_booked_clear(seat, world, sleep)
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual(sleeps, [self.clear.CONTINUE_INPUT_RETRY_SEC] * 3)
+        self.assertEqual(world.typed(), [])
+        held = self.clear.read_reservation(seat.key)
+        self.assertEqual((held["status"], held["reason"]), ("skipped", "shell-editor-open"))
+        caller = self.st.session_seat(seat, "claude", "sid-A")
+        notices = self.st.read_json(self.st._notices_path(caller))
+        self.assertEqual([item["text"] for item in notices["items"]],
+                         [self.clear._notice_text("skipped", "shell-editor-open", "claude")])
+
+    def test_the_wait_for_the_shells_screen_never_types_over_the_person(self):
+        for reason, screen in (("draft", CLAUDE_DRAFT), ("form-open", CLAUDE_FORM), ("new-input", CLAUDE_EMPTY)):
+            with self.subTest(reason=reason):
+                seat = self.book()
+                world = _ClearWorld(screens=[screen])
+                held = {"open": True}
+
+                def sleep(_seconds):
+                    held["open"] = False
+                    if reason == "new-input":
+                        with self.st.seat_lock(seat.key):
+                            self.st.bump_prompt_seq(seat, "claude", "sid-A", time.time())
+
+                with self.shell_screen(held):
+                    outcome, _verdicts = self.run_booked_clear(seat, world, sleep)
+                self.assertEqual(outcome, "skipped")
+                self.assertEqual(world.typed(), [])
+                self.assertEqual(self.clear.read_reservation(seat.key)["reason"], reason)
+
     def test_working_blocked_unreadable_and_form_screens_get_no_input(self):
         cases = (({"status": "working"}, "not-idle-working"), ({"status": "blocked"}, "form-open"),
                  ({"status": "unknown"}, "not-idle-unknown"), ({"screens": [None]}, "screen-unknown"),
@@ -6075,7 +6197,7 @@ class ClearTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(draft("claude", lines(CLAUDE_EMPTY)), "empty")
         self.assertEqual(draft("claude", lines(RULE + "\n❯ typed\n")), "nonempty")   # no closing rule: still a draft
         self.assertEqual(draft("claude", lines(RULE + "\n❯\n")), "unknown")           # box never closes: unknown
-        self.assertEqual(draft("codex", lines("›\n")), "empty")
+        self.assertEqual(draft("codex", lines("›\n")), "unknown")                     # no placeholder: not all of an empty box
         self.assertEqual(draft("opencode", lines("  ┃  just text\n")), "unknown")      # a single bar line is no box
         self.assertEqual(draft("unheard-of", lines(CLAUDE_EMPTY)), "unknown")
         # A named session carries its name in the box's upper border (an invented name); only the

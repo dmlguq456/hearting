@@ -4,8 +4,8 @@
 A record is one row, as a message's one-row form: its mark (`◆` durable, `◇` working, `·` naming no tier), its age and its kind dim, then its
 headline in the body color (`…` where it goes on; the kind goes first where the headline would be left under 14 cells). This repository's and the
 global records together, newest first, `MEM_MAX` (3) at most; the head `MEM ──── ›`. A press on the head or a record opens the MEM popup (the
-record pressed on top), which reads each record whole (`memoryBody`). Short of rows MEM shows two records, then one, after the messages took the
-one-row form; they are the first sections to go down. The backend sends three (it sent two, then five) and, since 11-20, each record's body.
+record pressed open), a list (`session_shell_memory_list_1222.test.py`). Short of rows MEM shows two records, then one, after the messages took the
+one-row form; they are the first sections to go down. The backend sends three (it sent two, then five) and, since 12-22, each record's id.
 12-02 (the records tab; the person: "기록에 MEM, Backlog 같은거는 좀 5줄 정도" / "메모리는 하나의 기억마다 두줄씩은 쓸 수 있게 해주고"): five at most again,
 each on up to two rows (the second two cells further in, pressing it opens the same record); the backend sends five
 (`session_shell_records_room_1202.test.py` has the rest).
@@ -71,7 +71,7 @@ class MemRowsTest(unittest.TestCase):
 // 12-01: MEM is the records tab's section (MESSAGES the requests tab's).
 const v=draw({tab:'records'}),m=mem(v);
 assert(m,lines(v).join('\n'));
-assert.match(m.head,/^│ MEM +› │$/,'the head ends in `›` now: a press opens the popup (11-22: no rule, one cell in for its records)');
+assert.match(m.head,/^│ MEM +│$/,'the head carries no arrow (12-18): a press opens the popup (11-22: no rule, one cell in for its records)');
 // A record on up to two rows, the newest first, the mark, the age and the kind, then the headline; its second row goes on with it (`…` where
 // it still goes on); a headline that fits takes one row.
 assert.equal(m.firsts.length,5,m.rows.join('\n'));

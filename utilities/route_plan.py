@@ -484,7 +484,7 @@ def _plan_fields(raw, index, notes):
         else:
             bad("extra_stages")
     return fields
-_DOCUMENT_FIELDS = frozenset({"summary", "legs", "entry_approvals", "execution_scope"})
+_DOCUMENT_FIELDS = frozenset({"summary", "legs", "entry_approvals", "execution_scope", "later"})
 
 
 def _normal_leg(raw, index, notes=None):
@@ -653,9 +653,27 @@ def parse_proposal_with_notes(text: str) -> tuple:
     if not isinstance(approvals, list) or len(approvals) > MAX_APPROVALS:
         raise ProposalError("schema-invalid:entry_approvals")
     rows = _approval_rows(approvals, len(legs))[0]
-    return ({"summary": _text(body.get("summary"), name="summary", required=True),
-             "legs": [_normal_leg(raw, index, notes) for index, raw in enumerate(legs)],
-             "entry_approvals": rows, "execution_scope": scope}, source, notes)
+    proposal = {"summary": _text(body.get("summary"), name="summary", required=True),
+                "legs": [_normal_leg(raw, index, notes) for index, raw in enumerate(legs)],
+                "entry_approvals": rows, "execution_scope": scope}
+    later = _later_results(body, notes)
+    if later:
+        proposal["later"] = later
+    return proposal, source, notes
+
+
+def _later_results(body, notes) -> list:
+    """The proposal's optional `later`: requested results no leg delivers, 1-8 lines of up to 200
+    characters. A malformed one is left out and named in `notes`; none of it is ever started."""
+    if "later" not in body:
+        return []
+    values = body["later"] if isinstance(body["later"], list) else [body["later"]]
+    kept = [value.strip() if isinstance(value, str) and value.strip() and len(value) <= 200 else None
+            for value in values]
+    if values and len(values) <= MAX_PLAN_NOTES and all(kept):
+        return kept
+    notes.append("ignored:later")
+    return []
 
 
 def leg_arguments(leg) -> dict:
@@ -837,7 +855,8 @@ def same_start_meaning(rows) -> bool:
         proposal = row["proposal"]
         return (proposal.get("execution_scope", "complete"),
                 [{key: leg.get(key) for key in ("field", "done_when", "verify", "hands_over", "parallel", "extra_stages")}
-                 for leg in proposal["legs"]], row.get("repository_preparation") or [])
+                 for leg in proposal["legs"]], row.get("repository_preparation") or [],
+                proposal.get("later") or [])
     return meaning(rows[0]) == meaning(rows[1])
 
 
@@ -1150,6 +1169,7 @@ def leg_plan(route):
     adopted = (marked or rows or [{}])[0].get("brief_path")
     legs, index = binding["legs"], binding["index"]
     return {"index": index, "leg": binding["leg"], "legs": legs, "adopted_brief": adopted,
+            "later": list(decision["proposal"].get("later") or []),
             "handed_over": [{"leg": at, "items": legs[at]["hands_over"]} for at in range(index)
                             if isinstance(legs[at], dict) and legs[at].get("hands_over")]}
 
@@ -1164,26 +1184,112 @@ def read_leg_items(route, artifact):
     or None when it cannot be judged (no `done_when`, no file, another route, a malformed file, or an
     id the plan did not seal). `ids` follow the sealed `done_when` order; `unmet` is every id whose
     state is not `met`, an id the file leaves out included."""
+    kind, reading = _items_file(route, artifact)
+    return reading if kind == "read" else None
+
+
+def _items_file(route, artifact):
+    """`(kind, reading)` for the sidecar beside `artifact`: `read` with the `read_leg_items` reading;
+    `unreadable` when the file is there for this route (or names no route) but malformed, with every
+    id `unknown`; `none` when there is nothing to judge (no `done_when`, no file, another route's file)."""
     plan = leg_plan(route)
     ids = [item["id"] for item in ((plan or {}).get("leg") or {}).get("done_when") or []]
     if not ids:
-        return None
+        return "none", None
     try:
         value = json.loads(leg_items_path(artifact).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "none", None
     except (OSError, ValueError):
-        return None
+        return "unreadable", _unreadable_reading(ids, None)
+    if isinstance(value, dict) and value.get("route_id") not in (None, route.get("route_id")):
+        return "none", None                       # an older route's file: not this route's reading
     items = value.get("items") if isinstance(value, dict) else None
     if (value.get("schema") != LEG_ITEMS_SCHEMA if isinstance(value, dict) else True) \
             or value.get("route_id") != route.get("route_id") or not isinstance(items, list):
-        return None
+        return "unreadable", _unreadable_reading(ids, value)
     states = {}
     for item in items:
         if (not isinstance(item, dict) or item.get("id") not in ids or item["id"] in states
                 or item.get("state") not in LEG_ITEM_STATES):
-            return None
+            return "unreadable", _unreadable_reading(ids, value)
         states[item["id"]] = item["state"]
-    return {"ids": ids, "unmet": [i for i in ids if states.get(i) != "met"],
-            "node": value.get("node"), "attempt_id": value.get("attempt_id")}
+    return "read", {"ids": ids, "unmet": [i for i in ids if states.get(i) != "met"],
+                    "states": {i: states.get(i, "unknown") for i in ids},
+                    "node": value.get("node"), "attempt_id": value.get("attempt_id")}
+
+
+def _unreadable_reading(ids, value):
+    """A file that is there but cannot be read says nothing is confirmed: every id `unknown`."""
+    value = value if isinstance(value, dict) else {}
+    return {"ids": ids, "unmet": list(ids), "states": {i: "unknown" for i in ids},
+            "node": value.get("node"), "attempt_id": value.get("attempt_id"), "unreadable": True}
+
+
+def leg_item_states(route, readings):
+    """`{ids, unmet, unconfirmed, texts}` from the `states` of `read_leg_items` readings, or None when
+    there is none. An id some reading marks `unmet` is unmet; else one some reading marks `met` is
+    met; else (the file says `unknown`, or no file lists it) it is unconfirmed. Differs from
+    `read_leg_items["unmet"]`, which counts an id the file leaves out as unmet: a completion summary
+    names it unconfirmed, and neither reads as done."""
+    readings = [row for row in readings or [] if isinstance(row, dict) and isinstance(row.get("states"), dict)]
+    if not readings:
+        return None
+    ids = readings[0]["ids"]
+    seen = [row["states"] for row in readings]
+    unmet = [i for i in ids if any(states.get(i) == "unmet" for states in seen)]
+    confirmed = [i for i in ids if i not in unmet and any(states.get(i) == "met" for states in seen)]
+    texts = {item["id"]: item["text"] for item in ((leg_plan(route) or {}).get("leg") or {}).get("done_when") or []}
+    return {"ids": ids, "unmet": unmet, "unconfirmed": [i for i in ids if i not in unmet and i not in confirmed],
+            "texts": texts}
+
+
+def route_leg_items(route, primary, *, jobs=None):
+    """What the items files say about this route's `done_when`, for a completion summary: the file beside
+    the owner's `primary` report plus the one beside the current verification stage's marker evidence
+    (`worker_bootstrap.VERIFICATION_UNIT`; the same route, node and attempt only; a superseded marker is
+    skipped). A review stage's file (`qa/plan-review`, `qa/code-review`) is written for its own consumers
+    and is not read here: a plan review judged before the work existed must not outvote the test that
+    ran on it. Parallel verification stages at one place agree only when none says unmet. Reads only;
+    None when no reading can be judged. A marker that cannot be read leaves that reading out; a file
+    that is there but malformed reads as every id unknown, never as no file."""
+    readings = []
+    try:
+        reading = _items_file(route, primary)[1] if primary else None
+    except (OSError, ValueError, TypeError):
+        reading = None
+    if reading:
+        readings.append(reading)
+    try:
+        import capability_route_base as base
+        from worker_bootstrap import VERIFICATION_UNIT
+        directory = base.completion_dir(route["route_id"], jobs=jobs)
+    except Exception:  # noqa: BLE001 -- no marker directory only means no stage reading
+        directory = None
+    for node in (route.get("nodes") or []) if directory is not None else ():
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if not node_id or node.get("unit") != VERIFICATION_UNIT:
+            continue
+        try:
+            marker = json.loads((directory / f"{node_id}.json").read_text(encoding="utf-8"))
+            if marker.get("state") == "superseded-by-upstream-revision":
+                continue
+            _kind, reading = _items_file(route, marker["evidence"]["path"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if not reading:
+            continue
+        attempt = marker.get("attempt_id")
+        bound = (reading.get("node"), reading.get("attempt_id")) == (node_id, attempt)
+        # A malformed file names no node or attempt to compare; one that does must still match.
+        loose = reading.get("unreadable") and reading.get("node") in (None, node_id) \
+            and reading.get("attempt_id") in (None, attempt)
+        if bound or loose:
+            readings.append(reading)
+    try:
+        return leg_item_states(route, readings)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 # --- The plan cursor -------------------------------------------------------------------

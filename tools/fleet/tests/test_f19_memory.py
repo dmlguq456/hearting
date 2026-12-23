@@ -485,7 +485,9 @@ class ProjectMemoryReadTest(_TmpStoreCase):
     def test_latest_saved_memory_reads_the_journal_once_and_rides_the_open_work_query(self):
         # Spec E9 rule 37 (b): the panel's MEM row is this repo's newest add/supersede journal
         # row; its stored headline comes from the open-work query the panel already runs (one
-        # connection, as before), and an unchanged journal is not read again.
+        # connection, as before), and an unchanged journal is not read again. (12-22: where the
+        # store cannot give its newest records, `journal_only`.)
+        self.journal_only()
         self._make_db([{"id": "rec-new", "cwd_origin": "git:github.com/team/repo", "type": "decision",
                         "headline": "the newest decision", "updated": "2026-11-12"},
                        {"id": "rec-next", "cwd_origin": "git:github.com/team/repo", "type": "decision",
@@ -526,11 +528,65 @@ class ProjectMemoryReadTest(_TmpStoreCase):
         self.journal.unlink()
         self.assertIsNone(session_work.latest_memory("/home/demo/repo")[0])
 
+    def journal_only(self):
+        patch = mock.patch.object(memcol, "newest_records", return_value=(None, []))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_newest_records_come_from_the_store_however_long_an_expiry_was(self):
+        # 12-22: a journal keeps its last lines only. An expiry of 513 records pushed every save out
+        # of it, and a record saved by a tidy or a decision was never counted, so MEM stood near empty.
+        repo, other = "git:github.com/team/repo", "git:github.com/team/other"
+        self._make_db([
+            {"id": "old", "cwd_origin": repo, "type": "lesson", "headline": "h-old", "updated": "2026-12-20", "created": "2026-12-20"},
+            {"id": "tidied", "cwd_origin": repo, "type": "fact", "headline": "h-tidied", "updated": "2026-12-22"},
+            {"id": "chosen", "cwd_origin": repo, "type": "decision", "headline": "h-chosen", "updated": "2026-12-22", "body": "long " * 100},
+            {"id": "shared", "cwd_origin": other, "scope": "global", "type": "preference", "headline": "h-shared", "updated": "2026-12-22"},
+            {"id": "theirs", "cwd_origin": other, "type": "fact", "headline": "h-theirs", "updated": "2026-12-22"},
+            {"id": "gone", "cwd_origin": repo, "type": "fact", "headline": "h-gone", "updated": "2026-12-22", "status": "superseded"},
+            {"id": "flagged", "cwd_origin": repo, "type": "fact", "headline": "h-flagged", "updated": "2026-12-22", "injection_flag": 1},
+            {"id": "machine", "cwd_origin": other, "scope": "global", "type": "herdr-recovery-record", "headline": "h-machine", "updated": "2026-12-22"}])
+        _write_lines(self.journal, [_event("2026-12-22T17:49:35", "decision-record", cwd="/home/demo/repo", id="chosen")] + [
+            _event("2026-12-22T17:50:00", "lifecycle-expire", cwd="/store", id="x%d" % i) for i in range(513)])
+        from fleet import session_panel, session_work
+        memcol._latest_cache.clear(); memcol._newest_cache.clear()
+        rows, paths = session_work.recent_memory("/home/demo/repo", 5)
+        self.assertEqual([(row["id"], row["ts"]) for row in rows],
+                         [("shared", "2026-12-22"), ("chosen", "2026-12-22T17:49:35"), ("tidied", "2026-12-22"), ("old", "2026-12-20")])
+        self.assertEqual(paths, [str(self.journal), str(self.store / "memory.db"), str(self.store / "memory.db-wal")])
+        self.assertLessEqual(max(len(row["snippet"]) for row in rows), memcol.SNIPPET)
+        self.assertEqual([row["id"] for row in session_work.recent_memory("/home/demo/repo", 2)[0]], ["shared", "chosen"])
+        # The day alone makes up no hour, and lights no "new" dot.
+        work, _paths = session_work.observe("/home/demo/repo", tuple(row["headline_id"] for row in rows))
+        items = session_panel.session_memory_items({"memory_recent": session_work.shown_records(rows, work)},
+                                                   datetime.datetime(2026, 12, 22, 17, 59, 35))
+        self.assertEqual([(item["text"], item["age"], item["at"] is None) for item in items],
+                         [("h-shared", "<1d", True), ("h-chosen", "10m", False), ("h-tidied", "<1d", True), ("h-old", "2d", True)])
+        # An unchanged store is not read again; a changed one is.
+        connects = mock.Mock(wraps=memcol.sqlite3.connect)
+        with mock.patch.object(memcol.sqlite3, "connect", connects):
+            self.assertEqual(session_work.recent_memory("/home/demo/repo", 2)[0][0]["id"], "shared")
+            self.assertEqual(session_work.recent_memory("/home/demo/repo", 2)[0][0]["id"], "shared")
+            self.assertLessEqual(connects.call_count, 1)
+            con = sqlite3.connect(str(self.store / "memory.db"))
+            con.execute("DELETE FROM records WHERE id='shared'"); con.commit(); con.close()
+            self.assertEqual(session_work.recent_memory("/home/demo/repo", 2)[0][0]["id"], "chosen")
+        # A record whose text is not UTF-8 costs only its own letters.
+        con = sqlite3.connect(str(self.store / "memory.db"))
+        con.execute("UPDATE records SET body=CAST(x'6162ff6364' AS TEXT) WHERE id='tidied'"); con.commit(); con.close()
+        memcol._newest_cache.clear()
+        self.assertEqual([(row["id"], row["snippet"]) for row in session_work.recent_memory("/home/demo/repo", 5)[0]][1], ("tidied", "ab\ufffdcd"))
+        # A store that cannot be read leaves the journal's rows.
+        (self.store / "memory.db").write_bytes(b"not a database")
+        memcol._newest_cache.clear()
+        self.assertIsNone(memcol.newest_records("repo", 5)[0])
+
     def test_recent_saved_memory_gives_two_records_from_the_same_one_read(self):
         # Spec E9 rule 46 (c): the MEM section's two newest records come from the journal read
         # the MEM row already made (one read for any number of panels and calls, nothing else
         # opened), newest first; a supersede and its replacement's own add name one record, so
-        # it is shown once and the next record takes the second place.
+        # it is shown once and the next record takes the second place. (12-22: `journal_only`.)
+        self.journal_only()
         self._make_db([{"id": rid, "cwd_origin": "git:github.com/team/repo", "type": "decision",
                         "headline": "headline " + rid, "updated": "2026-11-13"} for rid in ("rec-a", "rec-b", "rec-c")])
         _write_lines(self.journal, [

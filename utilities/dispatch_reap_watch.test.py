@@ -107,6 +107,9 @@ def unreadable_late_process(test):
     test.skipTest("this host reads a non-dumpable same-UID environment (root or CAP_SYS_PTRACE)")
 
 
+import dispatch_completion_join as JOIN_FOR_WATCH  # noqa: E402
+
+
 class DispatchReapWatchTest(unittest.TestCase):
     def setUp(self):
         self.fixture = tempfile.TemporaryDirectory(prefix="dispatch-reap-watch-")
@@ -983,10 +986,11 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertIn("failure_class=capacity", row)
             self.assertIn(f"capacity_log={server_log}", row)
 
-    def test_an_already_closed_owner_is_settled_after_the_group_drains(self):
+    def test_an_already_closed_owner_is_left_to_its_waiting_carrier_after_the_group_drains(self):
         # 2026-09-17: the supervisor closed its owner row (completed-supervisor)
         # while alive, so the in-process settlement deferred and no delivery
-        # record existed. After the drain this watcher must retry it.
+        # record existed. This watcher no longer retries it: the carrier that
+        # waits for that execution makes the record (`ensure_completion_record`).
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             jobs = base / "jobs.log"
@@ -1033,9 +1037,11 @@ class DispatchReapWatchTest(unittest.TestCase):
             )
             worker.wait(timeout=5)
             self.assertEqual(watcher.wait(timeout=10), 0)
-            made = list(records.rglob("*.json"))
-            self.assertEqual(len(made), 1)
-            record = json.loads(made[0].read_text(encoding="utf-8"))
+            self.assertFalse(any(records.rglob("*.json")) if records.exists() else False)
+            # The carrier's own call, once the process is gone, makes the one record.
+            made = JOIN_FOR_WATCH.ensure_completion_record(jobs, attempt, {}, now=0.0)
+            self.assertIsNotNone(made.path, made)
+            record = json.loads(made.path.read_text(encoding="utf-8"))
             self.assertEqual(record["route_id"], "rt-closed-owner")
             self.assertEqual(record["state"], "pending")
 
@@ -1692,6 +1698,81 @@ class AttemptRecordIndexTest(unittest.TestCase):
         raw = (self._line("open", "att-a", "one") + "\r\n" + self._line("done", "att-a", "two")
                + "\n").encode()
         self._check(raw, "att-a", "two")
+
+
+class IdleRegistryReleaseTest(unittest.TestCase):
+    """A watcher that waits only on its worker's process holds no registry view meanwhile, and
+    judges the ended worker on the registry as it is then. One that also watches for a parent
+    close (a depth-1 frame or unit leg) keeps its view."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dispatch_reap_watch_idle", WATCH)
+        self.watcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.watcher)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.jobs = Path(self.tmp.name) / "jobs.log"
+
+    def watch(self, *, meta=CURRENT, while_waiting=lambda attempt: None):
+        """Watch one real worker; `while_waiting` runs at the first look, before the worker ends.
+
+        Returns (exit code, views held at that look, releases made, the attempt's last row)."""
+        from types import SimpleNamespace
+        import dispatch_registry_cache
+        import peer_obligations
+        attempt = unique_attempt_id("att-idle-release")
+        worker = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                                  env={**os.environ, D.ATTEMPT_DESCENDANT_ENV: attempt})
+        self.addCleanup(lambda: worker.poll() is None and (worker.kill(), worker.wait(5)))
+        identity = D.process_launch_identity(worker.pid)
+        row = {**identity, "attempt_id": attempt, "launch_lifecycle": "detached",
+               "log_file": str(self.jobs.with_name("missing.jsonl"))}
+        self.jobs.write_text(_row("open", "/repo", "/wt", "leg", meta + "," + ",".join(
+            f"{key}={value}" for key, value in row.items())) + "\n", encoding="utf-8")
+        dispatch_registry_cache.clear_cache()
+        held, releases, ticks = [], [], self.watcher.process_start_ticks
+
+        def look(pid):
+            if not held:
+                held.append(dispatch_registry_cache.metrics_snapshot()["cache_entries"])
+                while_waiting(attempt)
+                worker.terminate()
+                worker.wait(timeout=5)
+            return ticks(pid)
+        args = SimpleNamespace(jobs=self.jobs, attempt_id=attempt, pid=worker.pid, pid_start=identity["pid_start"],
+                               pgid=int(identity["pgid"]), interval=0.01, drain_interval_max=0.02,
+                               residue_grace=30.0, parent_recheck_interval=0.01)
+        with mock.patch.object(self.watcher, "process_start_ticks", look), \
+                mock.patch.object(peer_obligations, "release_freed_memory", lambda **kw: releases.append(kw)):
+            code = self.watcher.watch(args)
+        rows = [line.split("\t") for line in self.jobs.read_text(encoding="utf-8").splitlines()]
+        last = [fields for fields in rows if D.parse_registry_metadata(fields[5]).get("attempt_id") == attempt][-1]
+        return code, held[0], len(releases), (last[1], D.parse_registry_metadata(last[5]))
+
+    def test_the_wait_holds_no_view_and_an_unanswered_worker_still_closes(self):
+        code, held, releases, (status, metadata) = self.watch()
+        self.assertEqual((code, held, releases), (0, 0, 1))
+        self.assertNotIn(status, {"open", "running"})
+        self.assertEqual(metadata["note"], "dead-missing-result")
+        self.assertEqual(metadata["group_reap_proof"], D.GROUP_REAP_PROOF)
+
+    def test_a_row_changed_during_the_wait_is_judged_as_it_is_now(self):
+        def closed_elsewhere(attempt):
+            with self.jobs.open("a", encoding="utf-8") as handle:
+                handle.write(_row("open", "/repo", "/wt", "other", CURRENT + ",attempt_id=att-other") + "\n")
+            self.assertTrue(D.close_attempt_row(self.jobs, attempt, "completed-marker"))
+        code, held, _releases, (status, metadata) = self.watch(while_waiting=closed_elsewhere)
+        self.assertEqual((code, held), (0, 0))
+        self.assertEqual((status, metadata["note"]), ("done", "completed-marker"))   # not closed again as missing
+        self.assertEqual(metadata["launch_outcome"], "governed-process-group-drained")
+
+    def test_a_leg_that_watches_for_a_parent_close_keeps_its_view(self):
+        leg = OWNER.replace("worker_type=owner", "worker_type=frame")
+        code, held, releases, (status, metadata) = self.watch(meta=leg)
+        self.assertEqual((code, held, releases), (0, 1, 0))
+        self.assertNotIn(status, {"open", "running"})
+        self.assertEqual(metadata["note"], "dead-missing-result")
 
 
 class LegCloseObservationCostTest(unittest.TestCase):

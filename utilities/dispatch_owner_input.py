@@ -225,17 +225,18 @@ def _answers_blocked_owner(row, live, jobs=None):
     return choice.allowed and choice.state == "retained"
 
 
-def _owner_phase(attempt):
-    """Read only the exact validated supervisor phase when its path is supplied."""
-    raw = os.environ.get("AGENT_DISPATCH_COMPLETION_STATE_FILE")
-    if not raw:
-        return "unknown"
-    try:
-        from dispatch_completion_join import read_supervisor_phase_state
-        state = read_supervisor_phase_state(Path(raw), attempt)
-        return state.phase if state is not None else "unknown"
-    except (OSError, ValueError, TypeError):
-        return "unknown"
+def _owner_phase(attempt, jobs=None):
+    """The exact validated phase the attempt's supervisor recorded beside its lease (or at the supplied path)."""
+    from dispatch_completion_join import read_supervisor_phase_state
+    recorded = supervisor_lease_path(jobs, attempt).with_suffix(".json") if jobs is not None else None
+    for path in (recorded, os.environ.get("AGENT_DISPATCH_COMPLETION_STATE_FILE")):
+        try:
+            state = read_supervisor_phase_state(Path(path), attempt) if path else None
+        except (OSError, ValueError, TypeError):
+            continue
+        if state is not None:
+            return state.phase
+    return "unknown"
 
 
 def bound_input_thread(jobs, attempt):
@@ -263,25 +264,26 @@ def _owner_waits_on_review(metadata):
         return False
 
 
-def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=None):
+def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=None, jobs=None):
     reachable = live if reachable is None else reachable
-    phase = owner_phase or _owner_phase(value["attempt_id"])
-    timing = ("active-turn" if value["transport"] == "codex-active-turn" and phase == "running-turn"
-              else "phase-unavailable" if value["transport"] == "codex-active-turn" and phase == "unknown"
-              else "next-owner-turn")
-    lead = {"active-turn": ("A queued correction goes into the owner's running turn; if that turn "
-                            "refuses it, it waits for the next owner turn."),
-            "phase-unavailable": "Queued corrections may wait for the next owner turn."}.get(
-                timing, "Queued corrections are delayed until the next owner turn.")
-    notice = (lead + " An owner parked on its children gets that turn at its next wait checkpoint, "
-              "within about 30 seconds, and the children keep running; an owner waiting only on "
-              "resources gets it within seconds. A serial sub-session chain starts no further "
-              "sub-session while a correction waits, so there it waits for the running sub-session. "
-              "A bound correction is never replayed after a sending or "
+    phase = owner_phase or _owner_phase(value["attempt_id"], jobs)
+    # A `-next-turn` transport hands nothing to a running turn: OpenCode, an owner started by an earlier
+    # release, and a turn that only closes the work.
+    in_turn = value["transport"].endswith("-active-turn")
+    timing = ({"running-turn": "active-turn", "unknown": "phase-unavailable"}.get(phase, "next-owner-turn")
+              if in_turn and live else "next-owner-turn")
+    lead = {"active-turn": ("A queued correction goes into the owner's running turn when its current tool call "
+                            "ends; with no call left, it waits for the next owner turn."),
+            "phase-unavailable": ("Delivery timing is unknown because the exact owner phase is unavailable. "
+                                  "Queued corrections may wait for the next owner turn.")}.get(timing, (
+                "Queued corrections are delayed until the next owner turn. "
+                "An owner parked on its children gets that turn at its next wait checkpoint, "
+                "within about 30 seconds, and the children keep running; an owner waiting only on "
+                "resources gets it within seconds. A serial sub-session chain starts no further "
+                "sub-session while a correction waits, so there it waits for the running sub-session."))
+    notice = (lead + " A bound correction is never replayed after a sending or "
               "delivery-unknown receipt; consumer recovery requires the effective parent and "
               "positive quiescence evidence.")
-    if timing == "phase-unavailable":
-        notice = ("Delivery timing is unknown because the exact owner phase is unavailable. " + notice)
     metadata = metadata or {}
     one_shot = (metadata.get("intensity") == "quick" or metadata.get("route_node") == "one-shot"
                 ) and not _owner_waits_on_review(metadata)
@@ -309,7 +311,7 @@ def inspect(jobs, attempt):
             raise InputError("owner-input-target-changed")
         live = supervisor_lease_is_held(jobs, row.metadata)
         reachable = _reachable(row, value, live)
-        result = _public(value, live=live, reachable=reachable, metadata=row.metadata)
+        result = _public(value, live=live, reachable=reachable, metadata=row.metadata, jobs=jobs)
         for item in result["requests"]:
             item["delivery_observation"] = (
                 "delivery-unknown" if not reachable and item["state"] == "sending" else
@@ -363,7 +365,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
         if expected_live_target is not None and not live:
             raise InputError("owner-input-owner-not-live")
         if duplicate_item is not None:
-            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
+            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata,
+                                jobs=jobs),
                       "request_id": request_id, "duplicate": True,
                       **_retained_fields(duplicate_item)}
             queued = duplicate_item.get("state") == "queued"
@@ -396,7 +399,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             _transition(item, "retained" if retain else "queued")
             value["requests"].append(item)
             _write(path, value)
-            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata),
+            result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata,
+                                jobs=jobs),
                       "request_id": request_id, "duplicate": False, **_retained_fields(item)}
             queued = not retain
 
@@ -824,6 +828,48 @@ def initialize_owner_input(jobs, attempt, transport):
                       "transport": transport, "accepting": True})
 
 
+def _claim(path, value, mode, thread_id):
+    """Take every queued correction for one send; the state names it `sending` before anything goes out."""
+    items = [item for item in value["requests"] if item["state"] == "queued"]
+    for item in items:
+        _transition(item, "sending", mode=mode, thread_id=thread_id)
+    if items:
+        _write(path, value)
+    return items
+
+
+def hand_over_in_turn(session_id, write, *, deadline):
+    """The queued corrections of the Claude owner whose tool call just ended, given to that running turn once.
+
+    Called inside the owner's own process tree by its ``PostToolUse`` hook. Only the native session its
+    supervisor bound takes them: a stage worker or a helper is another session, and the hook drops a
+    subagent's call. ``write(text)`` prints the hook context, which Claude keeps beside the tool result and in
+    the session's history, and returns once it is flushed. Claim, write and receipt share the input lock, so a
+    hook stopped in between leaves ``sending``, which the supervisor closes as ``delivery-unknown`` and nothing
+    sends again. Past ``deadline`` (``time.monotonic()``) nothing is claimed: it waits for the next call or turn.
+    """
+    jobs, attempt = os.environ["AGENT_DISPATCH_JOBS"], os.environ["AGENT_DISPATCH_ATTEMPT_ID"]
+    row, target = _target(jobs, attempt)
+    if not supervisor_lease_is_held(jobs, row.metadata):
+        return False
+    with _locked(jobs, attempt) as (path, value):
+        if (not _bound(value, target) or value["thread_id"] != session_id or not value["accepting"]
+                or not value["transport"].endswith("-active-turn")):
+            return False
+        text = OwnerInput.text([item for item in value["requests"] if item["state"] == "queued"])
+        from dispatch_session_sweep import CLAUDE_CONTEXT_CHARS, overflow_pointer
+        if len(text) > CLAUDE_CONTEXT_CHARS:   # Claude cuts a longer hook context itself
+            text = overflow_pointer(text, path.parent.parent, CLAUDE_CONTEXT_CHARS)
+        if not text or time.monotonic() >= deadline:
+            return False
+        items = _claim(path, value, "active-turn", session_id)
+        write(text)
+        for item in items:
+            _transition(item, "accepted", thread_id=session_id)
+        _write(path, value)
+    return True
+
+
 class OwnerInput:
     def __init__(self, jobs, attempt, thread_id, transport, emit):
         self.jobs, self.attempt, self.emit = Path(jobs), attempt, emit
@@ -864,6 +910,13 @@ class OwnerInput:
             value["accepting"] = True
             _write(path, value)
 
+    def closing_turn(self):
+        """The turn that starts now only closes the work and can act on no correction: none is handed to it,
+        and what arrives stays queued until ``close`` tells the sender it was not delivered."""
+        with self.state() as (path, value):
+            value["transport"] = value["transport"].replace("-active-turn", "-next-turn")
+            _write(path, value)
+
     def bind_initial_thread(self, thread):
         if not thread or thread == self.thread_id:
             return
@@ -880,12 +933,7 @@ class OwnerInput:
 
     def take(self, mode):
         with self.state() as (path, value):
-            items = [item for item in value["requests"] if item["state"] == "queued"]
-            for item in items:
-                _transition(item, "sending", mode=mode, thread_id=self.thread_id)
-            if items:
-                _write(path, value)
-            return items
+            return _claim(path, value, mode, self.thread_id)
 
     @staticmethod
     def text(items):
@@ -926,8 +974,9 @@ class OwnerInput:
 
     def completed(self, turn):
         with self.state() as (_, value):
+            # One a tool-end hook handed over carries no turn id: this is the turn that got it.
             ids = [i["id"] for i in value["requests"]
-                   if i["state"] == "accepted" and i.get("turn_id") == turn]
+                   if i["state"] == "accepted" and i.get("turn_id", turn) == turn]
         self.record(ids, "turn-completed", turn_id=turn)
         self.active_turn = ""
 

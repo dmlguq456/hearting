@@ -880,7 +880,6 @@ def initialize_supervised_owner_input(args: argparse.Namespace, jobs: Path) -> N
 def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -> str:
     prompt_path, log_path = Path(frame_repository.native_path(prompt_path)), Path(frame_repository.native_path(log_path))
     settings = args.resolved_model_settings
-    standalone = settings.get("context_window_execution_mode") == "standalone"
     if _supervised_owner(args):
         lease = (supervisor_lease_path(args.jobs_path, args.attempt_id) if args.attempt_id
                  else dispatch_state_root(args.jobs_path) / "supervisor-state" / "preview-only.lease")
@@ -895,8 +894,6 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         if route:
             cmd += ["--route-file", route[0], "--route-id", route[1], "--route-hash", route[2]]
         cmd += ["--opencode-agent", args.agent]
-        if standalone:
-            cmd.append("--opencode-standalone")
         if args.resolved_model_settings["source"] != "inherit":
             cmd += ["--model", args.resolved_model_settings["model"],
                     "--variant", args.resolved_model_settings["variant"]]
@@ -909,7 +906,6 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
         model=(settings["model"] if settings["source"] != "inherit" else None),
         variant=(settings["variant"] if settings["source"] != "inherit" else None),
         title=title,
-        standalone=standalone,
         session=(getattr(args, "session_plan", None).session_id
                  if getattr(args, "session_plan", None) is not None
                  and args.session_plan.kind == "resumed" else None),
@@ -1112,7 +1108,7 @@ def main(argv: list[str]) -> int:
         args.artifact_root = resolve_artifact_root(args.worktree)
         args.runtime_dir = WRAPPER_COMMON.prepare_runtime_root(
             args.artifact_root, repository_kind=args.repository_kind, source_root=args.worktree)
-        args.raw_data_dir = WRAPPER_COMMON.prepare_raw_data_root(
+        args.raw_data_dir, args.raw_data_source = WRAPPER_COMMON.prepare_raw_data_root_with_source(
             args.artifact_root, args.runtime_dir, source_root=args.worktree)
         args.report_bundle_root = resolve_report_bundle_root(args.route_file, args.route_node)
         args.opencode_config_content = scoped_external_directory_config(

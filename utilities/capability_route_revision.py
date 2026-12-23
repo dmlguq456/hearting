@@ -37,6 +37,13 @@ from capability_route_markers import (
 def _revision_target(route, node_id, basis):
     node = next((n for n in route.get("nodes", []) if n.get("id") == node_id), None)
     if node is None:
+        reused = next((row for row in route.get("reused_nodes") or []
+                       if isinstance(row, dict) and row.get("node_id") == node_id), None)
+        if reused is not None:
+            # The prefix a continuation reuses belongs to its source route: name that route.
+            raise ValueError(
+                f"unknown route node: {node_id} (reused from route {route.get('source_route_id')}; "
+                "revise it on that route — a continuation of this route then reuses the revised node)")
         raise ValueError(f"unknown route node: {node_id}")
     if basis not in ("review-findings", "user-direction", "owner-correction"):
         raise ValueError(f"revision-basis-invalid:{basis}")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 from collections.abc import Mapping
@@ -523,18 +524,36 @@ def _common_git_dir(worktree: Path) -> str | None:
     return common if not result.returncode and os.path.isabs(common) else None
 
 
-def _primary_worktree(worktree: Path) -> Path | None:
-    """The repository's main worktree, asked of `git worktree list` once per repository.
+def _plain_checkout(common: str) -> Path | None:
+    """The main worktree a plain `<checkout>/.git` common directory names, else None."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "terminal_install_paths", ROOT / "tools" / "install" / "paths.py")
+        paths = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(paths)
+        primary = paths._checkout_of_common_dir(common)
+        return primary.resolve(strict=True) if primary is not None else None
+    except (ImportError, OSError, RuntimeError):
+        return None
 
-    That listing visits every linked worktree (0.6 s on a NAS repository with
-    many of them) and one status pass inspects several attempts of the same
-    repository; the common git directory names the repository cheaply. The
-    main worktree of a common directory does not move while it stays there.
-    Only an answer is kept: a failure is asked again next time.
+
+def _primary_worktree(worktree: Path) -> Path | None:
+    """The repository's main worktree, found once per repository.
+
+    A plain `<checkout>/.git` layout names it by itself. Only another layout asks
+    `git worktree list`, which visits every linked worktree (0.6 s on a NAS
+    repository with many of them); one status pass inspects several attempts of
+    the same repository, and the common git directory names that repository
+    cheaply. The main worktree of a common directory does not move while it
+    stays there. Only an answer is kept: a failure is asked again next time.
     """
     common = _common_git_dir(worktree)
     if common is not None and common in _PRIMARY_WORKTREES:
         return _PRIMARY_WORKTREES[common]
+    primary = _plain_checkout(common) if common is not None else None
+    if primary is not None:
+        _PRIMARY_WORKTREES[common] = primary
+        return primary
     try:
         result = subprocess.run(
             ["git", "-C", str(worktree), "worktree", "list", "--porcelain"],
@@ -1084,7 +1103,8 @@ def inspect_terminal_value(parsed, *, worktree, artifact_root_metadata,
         and parsed.get("artifact_shape") == "file"
         and "assessment_verdict" not in parsed   # a finished review's negative judgment is no PASS envelope
     ):
-        declared = artifact_declared_verdict(artifact_path)
+        declared = artifact_declared_verdict(
+            artifact_path, str((artifact_binding or {}).get("attempt_id") or ""))
         parsed["review_artifact_verdict"] = declared
         conflict = review_artifact_conflict(str(parsed.get("verdict")), declared)
         if conflict:
@@ -1319,9 +1339,10 @@ def _completed_negative_audit_report(path):
 # so this reads ONE defined field and only ever *names* the contradiction.
 # Deliberately narrow:
 #   * review workers only, and only an artifact that is a single file;
-#   * only the opening heading, inside the first 4KB, matched by an anchored
-#     pattern -- this is a declared field, not a scan of review prose
-#     (prose scanning is how the Bash-text hook kept losing);
+#   * only a heading, matched by an anchored pattern -- this is a declared
+#     field, not a scan of review prose (prose scanning is how the Bash-text
+#     hook kept losing); where a report keeps several rounds, the heading of
+#     the round this attempt wrote;
 #   * an artifact that declares nothing reports `unstated` and changes
 #     nothing, so reviews that never adopted the heading are unaffected;
 #   * only the harmful direction is a conflict (a PASS envelope over a
@@ -1333,11 +1354,114 @@ _ARTIFACT_VERDICT_RE = re.compile(
 _ARTIFACT_VERDICT_HEAD_BYTES = 4096
 
 
-def artifact_declared_verdict(path: Path) -> str:
+# One report often keeps every round of a review: a round that failed, then the round that checked the
+# correction, below it or above it. The verdict read is this attempt's where the report tells which it is.
+_REPORT_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^`\n]*\n.*?(?:^[ \t]{0,3}\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
+_REPORT_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})([^\n]*)", re.MULTILINE)
+_ROUND_LABEL_RE = re.compile(
+    r"\bround[ _-]*(\d{1,3})|라운드[ ]*(\d{1,3})|(?<!\d)(\d{1,3})[ ]*(?:회차|라운드|차(?![가-힣]))", re.IGNORECASE)
+_REVIEW_TITLE_RE = re.compile(r"review|검토|리뷰|\U0001F4CB", re.IGNORECASE)
+_ATTEMPT_LINE_RE = re.compile(r"^[ \t*_>-]*(?:attempt|시도)\b[^\n]*", re.IGNORECASE | re.MULTILINE)
+
+
+def _closed_names(*kinds):
+    return "|".join(_audit_form_pattern(label.split(":", 1)[-1].strip())
+                    for kind, label in _AUDIT_VERDICT_FORMS if kind in kinds)
+
+
+# Every way a report states its verdict: the heading, the unit's token line, a closed review verdict. Only
+# `_ARTIFACT_VERDICT_RE` is read as a verdict; the others can only tell that a heading is not the last word.
+# A list item, a table cell or a quote speaks of one item, not of the report.
+_VERDICT_STATEMENT_RE = re.compile(
+    r"^[ \t]{0,3}(?:#{1,6})?[*_` \t]*(?:\d+[.)][ \t]*)?(?:(?:final|review|최종|검토)[ \t]*)?"
+    r"(?:verdict|평결|판정)(?:[ \t]*\([^)\n]*\))?[\s*_`:\uff1a(\u2014\u2013-]*"
+    r"(?:(?P<fail>🔴(?![\s*]*0)|❌|FAIL|BLOCKED|불합격|" + _closed_names("fix", "hold") + r")"
+    r"|(?P<ok>✅|🟢|🟡|🔴|PASS|통과|no issues|" + _closed_names("merge") + r"))",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _round_label(heading: str) -> int:
+    """The highest round a heading names (`Round 2`, `2회차`, `R9` in a review's title), or 0."""
+    found = [int(number) for match in _ROUND_LABEL_RE.findall(heading) for number in match if number]
+    if _REVIEW_TITLE_RE.search(heading):
+        found += [int(number) for number in re.findall(r"\bR(\d{1,3})\b", heading)]
+    return max(found, default=0)
+
+
+def _names_attempt(text: str, attempt_id: str) -> bool:
+    return attempt_id in text or any(attempt_id.startswith(short) for short in re.findall(r"att-[0-9a-f]{8,}", text))
+
+
+def _agreed_verdict(statements) -> str:
+    """The heading's verdict when these statements all say the same thing, else ""."""
+    declared = [verdict for _at, verdict, _ok in statements if verdict]
+    return declared[-1] if declared and len({ok for _at, _verdict, ok in statements}) == 1 else ""
+
+
+def _current_round_verdict(text: str, attempt_id: str = "", *, failed: bool = False) -> str:
+    """The verdict heading of this attempt's section, else of the latest numbered round, where the report
+    tells which that is; "" when it does not. `failed`: the report opens on a FAIL or BLOCKED heading."""
+    text = _REPORT_FENCE_RE.sub("\n", text)
+    headings = [(match.start(), len(match.group(1)), match.group(2), _round_label(match.group(2)))
+                for match in _REPORT_HEADING_RE.finditer(text)]
+    statements, rounds, seen = [], [], 0   # rounds: (position, verdict, number) of each verdict heading
+    for match in _VERDICT_STATEMENT_RE.finditer(text):
+        at = match.start()
+        end = text.find("\n", at)
+        line = text[at:end if end >= 0 else len(text)][:256]
+        declared = _ARTIFACT_VERDICT_RE.match(line)
+        verdict = declared.group(1).upper() if declared else ""
+        statements.append((at, verdict, bool(match["ok"])))
+        if verdict:
+            first = seen
+            while seen < len(headings) and headings[seen][0] <= at:
+                seen += 1
+            depth = next((level for start, level, _title, _number in headings[first:seen] if start == at), 6)
+            named = [(level, number) for start, level, _title, number in headings[first:seen]
+                     if start < at and number and level <= depth]   # a deeper note names no section of this heading
+            if named or not rounds or rounds[-1][1] != verdict:   # else the same round says it again
+                rounds.append((at, verdict, max([_round_label(line), *(n for level, n in named if level == min(named)[0])])))
+    if not rounds or failed and rounds[0][1] == "PASS":   # an opening FAIL inside a code block still stands
+        return ""
+    last, _verdict, latest = rounds[-1]
+    later = any(start > last and level <= depth and number > max(latest, 1) for start, level, _title, number in headings)
+    agreed = _agreed_verdict(statements)
+    if agreed:   # a FAIL is not carried into a later round that says no verdict of its own
+        return "" if later and agreed != "PASS" else agreed
+
+    for index, (start, level, title, _number) in enumerate(headings if attempt_id else ()):
+        body = text[start:headings[index + 1][0] if index + 1 < len(headings) else len(text)]
+        if _names_attempt(title, attempt_id) or any(
+                _names_attempt(line, attempt_id) for line in _ATTEMPT_LINE_RE.findall(body)):
+            stop = next((other for other, below, name, number in headings[index + 1:] if below <= level and (
+                number or "att-" in name or "\U0001F4CB" in name)), len(text))
+            section = [entry for entry in statements if start <= entry[0] < stop]
+            if section:
+                return _agreed_verdict(section)
+
+    numbers = [number for _at, _verdict, number in rounds]
+    known = [number for number in numbers if number]
+    if numbers[-1] > 1 and known == sorted(set(known)) and numbers[-len(known):] == known:
+        verdict, newer = rounds[-1][1], [entry for entry in statements if entry[0] > last]   # written below the others
+    elif len(known) > 1 and known == sorted(set(known), reverse=True) and numbers[:len(known)] == known:
+        verdict, newer = rounds[0][1], [entry for entry in statements if entry[0] < rounds[0][0]]   # written on top
+        later = False
+    else:
+        return ""
+    return "" if later or any(ok != (verdict == "PASS") for _at, _verdict, ok in newer) else verdict
+
+
+def artifact_declared_verdict(path: Path, attempt_id: str = "") -> str:
     """The verdict declared by structured evidence or a report opening heading.
 
     Returns `PASS`/`FAIL`/`BLOCKED`, `unstated` when the artifact declares no
     such heading, or `unreadable` when the head cannot be read.
+
+    A report that keeps several rounds is read further. An opening FAIL or BLOCKED
+    becomes a PASS only where a later round, or this attempt's own section, clearly
+    has a PASS heading; otherwise it stands. With `attempt_id` the file is that
+    review attempt's own report: a heading past the opening is read too, and an
+    opening PASS that the report contradicts is `unstated`, so the handoff decides.
     """
 
     try:
@@ -1345,7 +1469,8 @@ def artifact_declared_verdict(path: Path) -> str:
             head = handle.read(_ARTIFACT_VERDICT_HEAD_BYTES)
     except OSError:
         return "unreadable"
-    if path.suffix.lower() == ".json":
+    structured = path.suffix.lower() == ".json"
+    if structured:
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
@@ -1359,7 +1484,21 @@ def artifact_declared_verdict(path: Path) -> str:
                 if verdict in verdicts:
                     return verdict
     match = _ARTIFACT_VERDICT_RE.search(head)
-    return match.group(1).upper() if match else "unstated"
+    opening = match.group(1).upper() if match else "unstated"
+    failed = opening in {"FAIL", "BLOCKED"}
+    if structured or not (attempt_id or failed):
+        return opening
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return opening
+    current = _current_round_verdict(text, attempt_id, failed=failed)
+    if failed and attempt_id and current == "PASS":
+        # The gates read the same report without the attempt. A PASS they would not read is not one.
+        current = _current_round_verdict(text, failed=True)
+    if failed:
+        return current or opening
+    return current or "unstated"
 
 
 def review_artifact_conflict(envelope_verdict: str, declared: str) -> str:

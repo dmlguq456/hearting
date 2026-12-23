@@ -842,7 +842,7 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
                     self.assertFalse(case.package.exists())
                     self.assertFalse(case.js.exists())
 
-    def test_handover_rejects_modified_or_foreign_identity_and_keeps_unknown_receipt(self):
+    def test_handover_rejects_modified_or_foreign_identity_and_accepts_an_exact_unknown_receipt(self):
         import runtime_activation
         for kind in ("modified", "foreign", "unknown"):
             with self.subTest(kind=kind), self.receipt_scenario("unchanged") as case:
@@ -865,10 +865,10 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
                 else:
                     result = runtime_activation.activate("opencode", "packaged", str(case.source))
                     self.assertEqual(result["freshness"], "fresh", result)
-                    self.assertEqual((case.package.read_bytes(), manifest_path.read_bytes()), before)
+                    self.assertIn(case.guard_module(result), case.package.read_text())
+                    self.assertNotIn("plugins/hearting-guards/index.ts", case.manifest()["files"])
                     os.environ["OPENCODE_RUNTIME_VERSION"] = "2.0.32"
                     self.assertEqual(runtime_activation.refresh("opencode")["freshness"], "fresh")
-                    self.assertNotIn("plugins/hearting-guards/index.ts", case.manifest()["files"])
                     continue
                 self.assertEqual((case.package.read_bytes(), manifest_path.read_bytes()), before)
 
@@ -920,7 +920,7 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
             self.assertEqual((os.readlink(disabled), disabled.lstat().st_mtime_ns), before)
         self.assertTrue(self.package.is_file())
 
-    def test_unknown_restores_single_legacy_receipt_without_inventing_a_binding(self):
+    def test_unknown_restores_the_single_legacy_carrier_from_the_current_source(self):
         self.assertFalse(self.driver.install()["blocked"])
         # destructive-ok: reason=exercise missing legacy package recovery; boundary=exact package in this test's private runtime home
         self.package.unlink()
@@ -929,14 +929,159 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
         self.assertFalse(report["blocked"], report)
         self.assertTrue(self.package.is_file())
         self.assertFalse(self.js.exists())
-        # A changed template cannot prove the binding of a missing prior file.
-        # destructive-ok: reason=exercise unresolved legacy receipt; boundary=exact package in this test's private runtime home
+        # The receipt names the carrier only; a newer template is simply the current render.
+        # destructive-ok: reason=exercise missing legacy package recovery after an update; boundary=exact package in this test's private runtime home
         self.package.unlink()
         template = self.source / "adapters/opencode/plugins/hearting-guards/index.ts"
         template.write_text(template.read_text() + "// different template\n")
-        self.assertTrue(self.driver.install()["blocked"])
-        self.assertFalse(self.package.exists())
+        self.assertFalse(self.driver.install()["blocked"])
+        self.assertIn("// different template", self.package.read_text())
         self.assertFalse(self.js.exists())
+        self.assertTrue(self.driver._guard_check("global")["ok"])
+
+    def release(self, name):
+        """A release source of its own; the guard module and template differ per release."""
+        root = self.root / name
+        shutil.copytree(self.source, root)
+        # A real manifest, with the sources it names, makes this a recognized Hearting tree.
+        for path in (SOURCE_ROOT / "harness-manifest.json", *(SOURCE_ROOT / "capabilities").glob("*.md"),
+                     *(SOURCE_ROOT / "roles/units").glob("*/*.md"),
+                     *(SOURCE_ROOT / "adapters/opencode/agents").glob("*/*.md")):
+            copy = root / path.relative_to(SOURCE_ROOT)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, copy)
+        for leaf in ("hearting-guards.js", "hearting-guards/index.ts"):
+            path = root / "adapters/opencode/plugins" / leaf
+            path.write_text(path.read_text() + f"// {name}\n")
+        return root
+
+    def without_opencode(self):
+        """No installed OpenCode: the real resolver finds no binary to ask."""
+        import opencode_runtime
+        os.environ.pop("OPENCODE_RUNTIME_VERSION", None)
+        opencode_runtime.runtime_version.cache_clear()
+        self.assertEqual(self.driver.projector.opencode_generation(), "unknown")
+
+    @staticmethod
+    def guard_module(report):
+        return str(Path(report["active_root"]) / "adapters/opencode/plugins/hearting-guards.js")
+
+    @staticmethod
+    def retire(release, report):
+        """What release pruning leaves behind: neither the release nor its bundle."""
+        # destructive-ok: reason=retire a superseded release and its bundle; boundary=both trees live inside this test's TemporaryDirectory
+        shutil.rmtree(release)
+        # destructive-ok: reason=retire a superseded release and its bundle; boundary=both trees live inside this test's TemporaryDirectory
+        shutil.rmtree(Path(report["active_root"]).parent)
+
+    def assert_guard_check_passes(self):
+        import runtime_activation
+        status = runtime_activation.status("opencode")
+        self.assertEqual((status["freshness"], status["duplicate_sources"]), ("fresh", []), status)
+        self.assertTrue(self.driver._guard_check("global")["ok"], self.driver._guard_check("global"))
+
+    def test_update_without_opencode_moves_the_guard_link_to_the_new_release(self):
+        import runtime_activation
+        self.without_opencode()
+        old, new = self.release("release-a"), self.release("release-b")
+        first = runtime_activation.activate("opencode", "packaged", str(old))
+        self.assertEqual(os.readlink(self.js), self.guard_module(first))
+        second = runtime_activation.activate("opencode", "packaged", str(new))
+        self.assertEqual(os.readlink(self.js), self.guard_module(second))
+        self.assertFalse(self.package.exists())
+        self.retire(old, first)
+        self.assert_guard_check_passes()
+
+    def test_update_while_opencode_does_not_answer_moves_the_guard_package(self):
+        import runtime_activation
+        old, new = self.release("release-a"), self.release("release-b")
+        first = runtime_activation.activate("opencode", "packaged", str(old))  # V2 answers here
+        self.assertIn(self.guard_module(first), self.package.read_text())
+        self.without_opencode()
+        second = runtime_activation.activate("opencode", "packaged", str(new))
+        self.assertIn(self.guard_module(second), self.package.read_text())
+        self.assertIn("// release-b", self.package.read_text())
+        self.assertFalse(self.js.exists() or self.js.is_symlink())
+        self.retire(old, first)
+        self.assert_guard_check_passes()
+
+    def test_guard_left_on_a_retired_release_heals_in_one_activation(self):
+        import runtime_activation
+        for state, action in ((state, action) for state in ("dangling", "removed")
+                              for action in ("activate", "refresh", "install", "update")):
+            with self.subTest(state=state, action=action), self.receipt_scenario("first") as case:
+                case.without_opencode()
+                old, new = case.release("release-a"), case.release("release-b")
+                first = runtime_activation.activate("opencode", "packaged", str(old))
+                runtime_activation.activate("opencode", "packaged", str(new))
+                # The state earlier versions left: link and receipt agree on the retired bundle.
+                # destructive-ok: reason=rebuild the stale carrier; boundary=exact guard leaf in this test's private runtime home
+                case.js.unlink()
+                if state == "dangling":
+                    case.js.symlink_to(case.guard_module(first))
+                state_path = runtime_activation._state_path("opencode")
+                record = json.loads(state_path.read_text())
+                receipt = next(item for item in record["owned_paths"] if item["dest"] == str(case.js))
+                receipt["source"] = case.guard_module(first)
+                runtime_activation._atomic_json(state_path, record)
+                case.retire(old, first)
+                self.assertNotEqual(runtime_activation.status("opencode")["freshness"], "fresh")
+                if action == "activate":  # the command `runtime status` prints for this device
+                    runtime_activation.activate("opencode", "packaged", str(new))
+                elif action == "refresh":
+                    runtime_activation.refresh("opencode")
+                elif action == "install":
+                    self.assertFalse(case.driver.install()["blocked"])
+                else:
+                    runtime_activation.activate("opencode", "packaged", str(case.release("release-c")))
+                self.assertEqual(os.readlink(case.js),
+                                 case.guard_module(runtime_activation.status("opencode")))
+                case.assert_guard_check_passes()
+
+    def test_update_without_opencode_leaves_user_guards_and_disabled_copies_alone(self):
+        import runtime_activation
+        for kind in ("foreign-link", "other-release-link", "dangling-link", "own-file",
+                     "edited-package", "disabled"):
+            with self.subTest(kind=kind), self.receipt_scenario("first") as case:
+                old, new = case.release("release-a"), case.release("release-b")
+                leaf = case.js
+                if kind == "edited-package":
+                    leaf = case.package
+                    runtime_activation.activate("opencode", "packaged", str(old))
+                    leaf.write_text(leaf.read_text() + "// user edit\n")
+                    case.without_opencode()
+                else:
+                    case.without_opencode()
+                    runtime_activation.activate("opencode", "packaged", str(old))
+                    if kind == "disabled":
+                        leaf = case.js.with_name("hearting-guards.js.disabled-mine")
+                        case.js.rename(leaf)
+                    else:
+                        # destructive-ok: reason=stand in for a user's own guard; boundary=exact guard leaf in this test's private runtime home
+                        leaf.unlink()
+                        if kind == "own-file":
+                            leaf.write_bytes(b"// my plugin\n")
+                        else:
+                            own = case.root / "mine.js"
+                            own.write_bytes(b"// my plugin\n")
+                            leaf.symlink_to({
+                                "foreign-link": own, "dangling-link": case.root / "gone.js",
+                                "other-release-link": old / "adapters/opencode/plugins/hearting-guards.js",
+                            }[kind])
+
+                def observe():
+                    stat = leaf.lstat()
+                    return (stat.st_ino, stat.st_mtime_ns,
+                            os.readlink(leaf) if leaf.is_symlink() else leaf.read_bytes())
+
+                before = observe()
+                runtime_activation.activate("opencode", "packaged", str(new))
+                runtime_activation.refresh("opencode")
+                case.driver.install()
+                self.assertEqual(observe(), before)
+                if kind == "disabled":
+                    self.assertFalse(case.js.exists() or case.js.is_symlink())
+                    case.assert_guard_check_passes()
 
     def test_public_install_v2_and_manifest_based_uninstall(self):
         env = dict(os.environ, AGENT_HOME=str(SOURCE_ROOT))

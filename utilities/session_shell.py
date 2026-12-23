@@ -375,6 +375,41 @@ def fleet_settings_apply(updates, environ=None, *, committed=None):
     return fleet_settings_values(environ)
 
 
+def panel_harness_settings(updates=None):
+    """The settings window's connections, through `hearting connect`'s own functions: a read asks the CLIs
+    once, a save connects or disconnects by name. What may be connected, and the words for what may not,
+    are theirs."""
+    _fleet_settings_module()      # puts tools/install on the path
+    import harness_connect
+    import installer
+    if updates is None:
+        found = harness_connect.readings(installer.installed_runtimes("global"))
+        return {"ok": bool(found), "harnesses": found}
+    if (not isinstance(updates, dict) or not updates or set(updates) - set(harness_connect.RUNTIMES)
+            or any(type(on) is not bool for on in updates.values())):
+        raise ValueError("invalid harness settings")
+    saved, said = [], {}
+    # Connections first: the last one connected may go once another is in.
+    for name in sorted(updates, key=lambda name: not updates[name]):
+        try:
+            result = installer.connect_harness(name) if updates[name] else harness_connect.disconnect(name)
+        except Exception as exc:  # noqa: BLE001 -- one harness that failed never hides what the others came to
+            result = {"exit": 1, "lines": [name, harness_connect.translator()("connect.failed", reason=str(exc))]}
+        if result["exit"]:
+            line = " ".join(" ".join(result["lines"]).split())
+            # The command sets the name in a column of its own; the window reads as one sentence.
+            said[name] = (harness_connect.translator()("fleet.session_panel.gear_connect_refused", name=name, line=line[len(name) + 1:])
+                          if line.startswith(name + " ") else line)
+        else:
+            saved.append(name)
+    answer = {"ok": not said, "saved": saved, "said": said}
+    try:      # the list as it is now, and the places a connection brought
+        answer.update(fleet=fleet_settings_values(), policy=allocation_panel_data())
+    except Exception:  # noqa: BLE001 -- what was saved stands without them
+        pass
+    return answer
+
+
 def _model_controls(data):
     """Only Fleet's selectable model values cross the shell backend pipe."""
     from fleet.explorer import follow, models
@@ -1301,6 +1336,19 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
     return waiting or result
 
 
+def _codex_native_frame(binding):
+    """One well-formed reading of the native footer rows of this window, else None."""
+    first = control(binding, "native-selection")
+    frame = first.get("native_frame") if first.get("ok") else None
+    if (not isinstance(frame, dict) or type(frame.get("revision")) is not int
+            or frame["revision"] < 0 or type(frame.get("epoch")) is not int or frame["epoch"] < 0
+            or not isinstance(frame.get("lines"), list)
+            or len(frame["lines"]) > 8 or any(not isinstance(s, str) for s in frame["lines"])
+            or sum(len(s) for s in frame["lines"]) > 16384):
+        return None
+    return frame
+
+
 def _codex_selected_root(binding):
     """Join stable raw native footer selection to this TUI's fresh root ownership."""
     from pane_ownership import _codex_current_footer, _process, _registered_worker, _runtime
@@ -1315,13 +1363,8 @@ def _codex_selected_root(binding):
     if (binding.get("harness") != "codex" or not valid_binding(binding)
             or read_binding(binding_path("codex", binding["host_pid"])) != binding):
         return {"selected_sid": None}
-    first = control(binding, "native-selection")
-    frame = first.get("native_frame") if first.get("ok") else None
-    if (not isinstance(frame, dict) or type(frame.get("revision")) is not int
-            or frame["revision"] < 0 or type(frame.get("epoch")) is not int or frame["epoch"] < 0
-            or not isinstance(frame.get("lines"), list)
-            or len(frame["lines"]) > 8 or any(not isinstance(s, str) for s in frame["lines"])
-            or sum(len(s) for s in frame["lines"]) > 16384):
+    frame = _codex_native_frame(binding)
+    if frame is None:
         return None
     if not same_owner():
         return {"selected_sid": None}
@@ -1397,6 +1440,84 @@ def _codex_current_root(pid, birth, sid):
     if current == sid:
         return True
     return False if proved or current is not None else None
+
+
+def codex_launch_thread(binding) -> str:
+    """The thread this Codex window's command reopened (`codex resume <id>`), else ""."""
+    if not valid_binding(binding, harness="codex"):
+        return ""
+    from pane_ownership import _THREAD_ID_RE
+    from session_route_resume import resume_command
+    words = [os.fsdecode(part) for part in process_row.argv(binding["native_pid"]) or () if part]
+    reopening, sid = resume_command("codex", words[1:])
+    return sid if reopening and _THREAD_ID_RE.fullmatch(sid or "") else ""
+
+
+def codex_reopened_thread(binding) -> str:
+    """The thread an unspoken Codex window was reopened with, else "".
+
+    Codex runs its start hook at the first turn, so until then the seat stays '-'. The
+    command is only the number to ask about: `codex_reopened_shown` has Codex confirm it."""
+    return codex_launch_thread(binding) if (binding or {}).get("sid") == "-" else ""
+
+
+def codex_reopened_shown(binding, sid) -> bool:
+    """Whether that window still shows ``sid``, by Codex's own answer; every doubt is False.
+
+    A window that moved on before its first turn (/new, /fork, /resume) keeps its command
+    line. Its app-server then names the other thread beside or instead of ``sid``, and the
+    footer, when it can be read, must name ``sid`` too. A TUI without that app-server keeps
+    the old conversation file open after /new, so there only the footer can confirm it."""
+    from fleet.collectors import codex, procscan
+    if not sid or codex_reopened_thread(binding) != sid:
+        return False
+    pid, birth = binding["native_pid"], binding["native_start"]
+    env = procscan.read_environ(pid)
+    home = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".codex")
+    if not codex.rollout_exists_for_session_id(sid, homes=[home]):
+        return False
+    if codex.session_id_of_process(pid, fresh=True) != sid:
+        return False
+    selected = _codex_selected_root(binding)
+    if (selected.get("selected_sid") != sid if selected is not None
+            else codex.process_for_thread(sid, environ=env, fresh=True) != (pid, birth)):
+        return False
+    return read_binding(binding_path("codex", binding["host_pid"])) == binding
+
+
+def codex_reopened_moved(binding, sid, origins) -> bool:
+    """Whether Codex itself names another thread for the window reopened with ``sid``.
+
+    ``origins`` is one reading of its app-server, None when that did not answer. Only evidence of a move counts: the app-server or the footer naming another thread, alone or
+    beside ``sid``. An app-server that does not answer, and a footer hidden by a draft or a menu,
+    say nothing, so a number once confirmed is not lost while the server is busy."""
+    from fleet.collectors import codex
+    from pane_ownership import _codex_current_footer
+    if codex.threads_of_process(binding["native_pid"], origins) - {sid}:
+        return True
+    state, named = _codex_current_footer((_codex_native_frame(binding) or {}).get("lines"))
+    return state == "current" and named != sid
+
+
+def codex_windows_left() -> list[dict]:
+    """The unspoken windows that moved on from the thread they were reopened with, by pane.
+
+    The windows of one app-server share one reading of it, so a save does not wait for a
+    server that does not answer once per window."""
+    from fleet.collectors import codex, procscan
+    left, answers = [], {}
+    for row in bindings(harness="codex", sid="-"):
+        sid = codex_reopened_thread(row)
+        if not sid:
+            continue
+        env = procscan.read_environ(row["native_pid"])
+        home = env.get("CODEX_HOME") or env.get("HOME")
+        if home not in answers:
+            answers[home] = codex._daemon_thread_origins(env, fresh=True)
+        if codex_reopened_moved(row, sid, answers[home]):
+            left.append({"sid": sid, "pane": env.get("HERDR_PANE_ID") or "",
+                         "socket_path": env.get("HERDR_SOCKET_PATH") or ""})
+    return left
 
 
 def answer_attachment_shape(value):
@@ -1746,6 +1867,30 @@ _SENT_CACHE: dict = {}
 _REQUEST_BODIES: dict = {}  # a sealed body never changes, so its text is kept by transfer ref
 _REQUEST_BODY_BYTES = 16 * 1024
 _REQUEST_VIEWS = 24
+PAST_SECONDS = 7 * 86400      # how long a closed request stays one this window can read again
+
+
+def _request_deliveries(peer, record, watched, *more):
+    """The pending rows of a request's own messages (its revisions, its answers, the cancel notice and ``more`` refs), by ref."""
+    refs = [revision["transfer_ref"] for revision in record["revisions"]]
+    refs += [r.get("transfer_ref") for r in [*record["reports"], *(record.get("said") or ())]]
+    refs.append((record.get("cancel") or {}).get("notice_ref"))
+    refs += [ref for ref in more if ref not in refs]
+    rows = {}
+    for ref in refs:
+        if not isinstance(ref, str) or not ref:
+            continue
+        try:
+            rows[ref] = peer._read_pending(ref)
+            watched[str(peer._pending_path(ref))] = None
+        except Exception:
+            rows[ref] = None
+    return rows
+
+
+def _current_revision(record):
+    return next((r for r in reversed(record["revisions"]) if r.get("state") == "current"),
+                record["revisions"][-1] if record["revisions"] else {})
 
 
 def _request_body(peer, ref):
@@ -1791,7 +1936,7 @@ def _add_discussion_groups(peer_request, views, watched, now):
 
         try:
             closed_at = max(float(r.get("updated") or 0) for r in known.values())
-            if not isinstance(pair.get("summary"), str):
+            if not isinstance(pair.get("summary"), (str, dict)):
                 # Without the synthesis the pair can still be active until the deadline.
                 closed_at = max(closed_at, record["discussion_deadline"])
             expired = (all(r["state"] in peer_request._CLOSED_STATES for r in known.values())
@@ -1818,6 +1963,14 @@ def _add_discussion_groups(peer_request, views, watched, now):
                 view["group"] = records
             for item in records:
                 watched[str(peer_request._record_path(item["id"]))] = None
+
+
+def _topic_rounds(views, discussions):
+    """What this session's request records tell of a topic's rounds (``discussion_rounds.live``), None where it has none (12-22)."""
+    if not any(view.get("side") == "out" and view["record"].get("topic") for view in views or ()):
+        return None
+    import discussion_rounds
+    return discussion_rounds.live(views, discussions)
 
 
 def _request_views(harness, sid, now, errors=None, *, read_context=None):
@@ -1847,37 +2000,27 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
         closed_views = 0
         for index, record in enumerate(listing[side]):
             closed = record["state"] in peer_request._CLOSED_STATES
-            if closed and now - float(record.get("updated") or 0) > 7 * 86400:
+            if closed and now - float(record.get("updated") or 0) > PAST_SECONDS:
                 continue
             if closed:
                 closed_views += 1
                 if closed_views > _REQUEST_VIEWS:
                     continue
-            refs = []
-            for revision in record["revisions"]:
-                refs.append(revision["transfer_ref"])
-            refs += [r.get("transfer_ref") for r in record["reports"]]
-            refs.append((record.get("cancel") or {}).get("notice_ref"))
-            rows = {}
-            for ref in refs:
-                if not isinstance(ref, str) or not ref:
-                    continue
-                try:
-                    rows[ref] = peer._read_pending(ref)
-                    watched[str(peer._pending_path(ref))] = None
-                except Exception:
-                    rows[ref] = None
+            current = _current_revision(record)
+            # A discussion's box reads its follow-up once one is sent: that message's delivery, and whether its session ended.
+            sent = current.get("transfer_ref")
+            if not closed and peer_request.discussion_revision(record, current.get("n")) and current.get("followups"):
+                sent = current["followups"][-1]
+            rows = _request_deliveries(peer, record, watched, sent)
             with contextlib.suppress(Exception):
                 watched[str(peer_request._record_path(record["id"]))] = None
-            current = next((r for r in reversed(record["revisions"]) if r.get("state") == "current"),
-                           record["revisions"][-1] if record["revisions"] else {})
             gone = False
-            if side == "out" and not closed and current.get("transfer_ref"):
+            if side == "out" and not closed and sent:
                 try:
                     if obligations is None:
                         from peer_obligations import ObligationStore
                         obligations = ObligationStore(peer.peer_state_root())
-                    duty = obligations.get("message-" + current["transfer_ref"]) or {}
+                    duty = obligations.get("message-" + sent) or {}
                     gone = (duty.get("state") == "cancelled"
                             and (duty.get("observation") or {}).get("reason") == "recipient-session-ended")
                 except Exception:
@@ -1888,6 +2031,19 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
             views.append({"record": record, "side": side, "rows": rows, "gone": gone, "body": body})
     _add_discussion_groups(peer_request, views, watched, now)
     return views, list(watched)
+
+
+def _past_sign(views, requests, discussions):
+    """Whether something this session closed in the last seven days is not on the panel any more, as a short mark that changes when
+    that does ("" for none): from the views the panel read for itself (12-22). What there is is read when the MESSAGES popup opens."""
+    import peer_request
+    shown = {row["id"] for row in [*requests, *discussions]}
+    closed = [view["record"] for view in views if view["record"]["state"] in peer_request._CLOSED_STATES]
+    gone = [record for record in closed if not shown & {record["id"], record.get("discussion_parent")}]
+    # (past the most the panel reads of them there may be more, whatever it still shows)
+    if not gone and len(closed) < _REQUEST_VIEWS:
+        return ""
+    return "%d:%s" % (len(gone), max(record.get("updated") or 0 for record in closed))
 
 
 _SEALED_TRANSFERS: dict = {}
@@ -2347,6 +2503,19 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["requests"] = request_rows(request_views, time.time(), assigned_tag, doer_of, own_repo=own_known.get("repo")) if request_views else []
     # 12-16: the discussions between sessions, one box each at the top of the requests tab (their request rows name the box).
     panel["discussions"] = discussion_rows(request_views, time.time(), assigned_tag, own=(harness, read_sid)) if request_views else []
+    if past := _past_sign(request_views, panel["requests"], panel["discussions"]):
+        panel["requests_past"] = past
+    # 12-22: this session's discussion with the person, a box among the work tab's direction checks, and the record its press opens.
+    # (a discussion that is a round of it stands in that box alone: `topic` on its request row, and no box of its own in the requests tab)
+    from fleet.discussion_record import box as talk_box, with_talk
+    talk, talk_paths = talk_box(harness, read_sid, time.time(), _topic_rounds(request_views, panel["discussions"]))
+    watched[:0] = talk_paths        # (first: the host watches the first 64)
+    if talk and talk.get("rounds"):
+        panel["discussions"] = [row for row in panel["discussions"] if row["id"] not in talk["rounds"]]
+        panel["requests"] = [{**row, "topic": True} if row.get("discussion") in talk["rounds"] else row for row in panel["requests"]]
+    if talk:
+        panel["directions"] = with_talk(panel["directions"], talk)
+        panel["directions_open"] += not talk["done"]
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
@@ -2367,15 +2536,10 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     for request in panel["requests"]:
         # Painted as a route's doer is: the same harness, model and effort keys.
         request["paint"] = route_paint(request)
-    # 11-15: a request body's markdown tables read aligned in the MESSAGES popup (its rows two cells in,
-    # at the popup's width); its other lines stay the strings the popup wraps as before.
-    from fleet.explorer.transcript import table_parts
+    # 11-15: a request body's markdown tables read aligned in the MESSAGES popup (12-22: its rows six cells in, behind the
+    # opened request's bar, at the popup's width); its other lines stay the strings the popup wraps as before.
     for request in panel["requests"]:
-        parts = table_parts(request.get("body") or (), max(8, (table_columns or popup_columns or columns) - 2))
-        if any(isinstance(item, list) for item in parts):
-            # One item a row: a line the popup wraps (``str``), or a drawn table row (painted parts).
-            request["body_parts"] = [row for item in parts for row in
-                                     ([item] if isinstance(item, str) else [_runs(row, colors, no_color) for row in item])]
+        _request_tables(request, table_columns or popup_columns or columns, colors, no_color)
     if request_errors:
         panel["request_error"] = request_errors[0]
     if harness == "claude":
@@ -2386,7 +2550,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                        for key in PANEL_STYLE_KEYS}
     # A popup that could not be read says so in Fleet's own word (`fleet.output.unreadable`).
     panel.setdefault("labels", {})["popup_unread"] = ui_text("fleet.output.unreadable")
+    panel["labels"]["popup_loading"] = ui_text("fleet.loading")   # (12-22: the MEM popup's, until its list comes)
     # The route popup's first screen (read before this one, a reading under way): its as-of words.
+    panel["labels"]["requests_past_more"] = ui_text("fleet.board.more")
     panel["labels"]["popup_shown_at"] = ui_text("fleet.session_panel.popup_shown_at")
     panel["labels"]["popup_shown_failed"] = ui_text("fleet.session_panel.popup_shown_failed")
     panel.update(colors=colors, no_color=no_color)  # The panel's theme and shade map these.
@@ -2447,6 +2613,16 @@ def peer_groups(entry, own, harness):
     if entry.get("targets"):
         groups.append({"steward": {**me, "me": True}, "members": [end(pair) for pair in entry["targets"]]})
     return {"me": me["tag"], "groups": groups} if groups else None
+
+
+def _request_tables(request, columns, colors, no_color):
+    """A request's body with its markdown tables drawn for the MESSAGES popup's inside (``body_parts``, only where it has one)."""
+    from fleet.explorer.transcript import table_parts
+    parts = table_parts(request.get("body") or (), max(8, columns - 6))
+    if any(isinstance(item, list) for item in parts):
+        # One item a row: a line the popup wraps (``str``), or a drawn table row (painted parts).
+        request["body_parts"] = [row for item in parts for row in
+                                 ([item] if isinstance(item, str) else [_runs(row, colors, no_color) for row in item])]
 
 
 def _runs(row, colors, no_color):
@@ -2919,7 +3095,8 @@ def _block_answer(binding, request):
 # 11-15 (popup design B): the routes popup is Fleet's own table, drawn by Fleet's own functions into a
 # grid of the popup's width; nothing here draws a table of its own. (The LAB and sessions popups went
 # with their panel sections, 11-15.)
-POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board"})
+POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory", "past", "discussion"})
+PAST_ROWS = 30       # rows of the MESSAGES popup's past ones read at a time
 POPUP_ROWS = 160     # rows a table popup carries at most (the popup pages them with PgUp/PgDn)
 
 
@@ -3063,6 +3240,43 @@ def _panel_status(binding, request):
     return {"ok": True, "status": value, "lists": lists}
 
 
+def _memory_popup(request):
+    """The MEM popup's list (12-22): the newest ``MEMORY_LIST`` records with their bodies, laid out by the host. Read when the popup opens,
+    never at a redraw. Where they pass what the host reads of an answer, the longest bodies are cut, each ending in ``…``."""
+    named = _status_request(request)
+    if named is None:
+        return {"ok": False, "reason": "invalid-status"}
+    from fleet import session_panel, session_work
+    from fleet.collectors import memory
+    rows, _paths = memory.newest_records(session_work.project_of(named[0]), session_panel.MEMORY_LIST, whole=True)
+    if rows is None:
+        return {"ok": False, "reason": "memory-unreadable"}
+    records = session_panel.memory_list(rows)
+
+    def cut(lines, most):
+        kept = []
+        for line in lines:
+            if len(line) > most:
+                return [*kept, line[:most] + "…"]
+            kept.append(line)
+            most -= len(line)
+        return kept
+
+    def answer(most=None):
+        return {"ok": True, "kind": "memory", "part": "list",
+                "records": records if most is None else [{**record, "lines": cut(record["lines"], most)} for record in records]}
+
+    def fits(value):
+        return len(json.dumps({"id": 0, **value}, ensure_ascii=False).encode()) <= BACKLOG_ANSWER_BYTES
+    if fits(answer()):
+        return answer()
+    low, high = 0, max(sum(map(len, record["lines"])) for record in records)      # the most characters of one record that fit
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if fits(answer(middle)) else (low, middle)
+    return answer(low)
+
+
 def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     """The status popup, in the parts the host asks for (``part``); as ``kind="backlog"`` the backlog popup (the same answer from
     ``<artifact root>/backlog.md``, with no Fleet part). ``doc`` is the whole document at the popup's width, with
@@ -3072,7 +3286,7 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
     draws its own dim word and keeps nothing, so the next opening reads it again) and Fleet's part is not asked. Without
     ``part``: both, as one answer. ``list`` (11-21) is the popup's first screen: for the campaign page Hearting generates it
     answers ``list``, the list screen as entries the host lays out by its own state (``session_status.listing_entries``),
-    and no rows (the document read whole is asked for with ``doc`` when ``full document ›`` is opened, and is the
+    and no rows (the document read whole is asked for with ``doc`` when ``full document`` is opened, and is the
     answer it always was, rows and budget, whatever the list weighs); a list that alone passes the answer's size, and any
     other document (a hand-written page, none, a cut one), answers as ``doc`` does, with no ``list``. 12-09: the memo board's ``list``
     is its list screen (``session_board.board_entries``) and ``link`` the file one of its items links to (``open``: the item's key),
@@ -3356,6 +3570,72 @@ def _now_popup(binding, request, columns, colors, no_color):
     return newest(starts[high])
 
 
+def _past_popup(binding, request, columns, colors, no_color):
+    """The MESSAGES popup's past ones (12-22): the requests and discussions this session sent or received that closed in the last
+    seven days, in three small reads, each made when the person gets there (never at a projection). ``count``, at the popup's
+    opening: their ids and when each closed, newest first, from the records alone. ``rows``, once unfolded: the lines of the
+    ``ids`` asked, ``PAST_ROWS`` at most, from their records alone. ``detail``, once one is opened: all the panel's own list
+    would open of it, its deliveries and its sealed body read for it alone. Nothing is written and nothing is watched. ``of`` is
+    this session's own record of a discussion that has another's id (the second one of three sessions)."""
+    import time
+    import peer_request
+    from fleet.session_panel import past_rows
+    from fleet.session_tags import assigned_tags
+    from peer_read_context import PeerReadContext
+    part, ids = request.get("part"), request.get("ids")
+    if part not in ("count", "rows", "detail") or part != "count" and not (
+            isinstance(ids, list) and 0 < len(ids) <= (PAST_ROWS if part == "rows" else 1) and all(isinstance(i, str) for i in ids)):
+        return {"ok": False, "reason": "invalid-past"}
+    harness, now = binding["harness"], time.time()
+    # (the session this panel reads, as its projection does)
+    sid = _panel_read_target(harness, binding["sid"], binding.get("native_pid"), binding.get("native_start"))[0]
+    context = PeerReadContext()
+    with context.pinned_lineage():
+        listing = peer_request.session_requests(harness, sid, read_context=context, only=None if part == "count" else set(ids))
+    peer, views = _peer_message(), []
+    for side in ("in", "out"):
+        for record in listing[side]:
+            if record["state"] not in peer_request._CLOSED_STATES or now - float(record.get("updated") or 0) > PAST_SECONDS:
+                continue
+            view = {"record": record, "side": side, "rows": {}, "body": ""}
+            if part == "detail":
+                view["rows"] = _request_deliveries(peer, record, {})
+                ref = _current_revision(record).get("transfer_ref")
+                view["body"] = _request_body(peer, ref) if ref else ""
+            views.append(view)
+    known = {view["record"]["id"]: view["record"] for view in views}
+    for view in views:
+        if peer_request.discussion_parent(view["record"]):
+            with contextlib.suppress(Exception):
+                view["group"] = peer_request.discussion_records(view["record"], known=known)
+    doers = {}
+    if part != "count":
+        with contextlib.suppress(Exception):
+            import human_wait_state
+            doers = (human_wait_state.cached_view(request=False) or {}).get("session_doers") or {}
+
+    def doer_of(other_harness, other_sid):
+        return doers.get(str(other_harness) + "\0" + str(other_sid))
+    rows = past_rows(views, now, assigned_tags() if part != "count" else lambda *_session: "", own=(harness, sid), doer_of=doer_of,
+                     own_repo=(doer_of(harness, sid) or {}).get("repo"))
+    result = {"ok": True, "kind": "past", "part": part}
+    if part == "count":
+        of = {anchor: record["id"] for record in known.values() if (anchor := peer_request.discussion_parent(record)) and anchor not in known}
+        return {**result, "items": [{"id": line["id"], "at": line["at"], **({"talk": True} if line.get("talk") else {}),
+                                     **({"of": of[line["id"]]} if line["id"] in of else {})} for line, _whole in rows]}
+    if part == "rows":
+        return {**result, "rows": [line for line, _whole in rows]}
+    if not rows:
+        return {"ok": False, "reason": "no-request"}
+    line, whole = rows[0]
+    whole = {**whole, **line}
+    if not line.get("talk"):
+        _request_tables(whole, columns, colors, no_color)
+        if len(json.dumps(whole, ensure_ascii=False).encode()) > POPUP_ANSWER_BYTES:
+            whole.pop("body_parts", None)      # (its tables as they were written, rather than no body)
+    return {**result, "item": whole}
+
+
 def _panel_popup(binding, request):
     """One popup's content, read when the person opens it and again at the watch events it names."""
     registry_root()
@@ -3376,6 +3656,26 @@ def _panel_popup(binding, request):
         return answer
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
+    if kind == "memory":
+        return _memory_popup(request)
+    if kind == "past":
+        return _past_popup(binding, request, columns, colors, no_color)
+    if kind == "discussion":
+        # 12-22: the record of this session's discussion with the person, read whole when its box is pressed.
+        from fleet import discussion_record
+        read_sid = _panel_read_target(harness, sid, binding["native_pid"], binding["native_start"])[0]
+        # (12-22: with rounds, what the request records of this session tell of them now; `open` names what is unfolded)
+        opened, live = request.get("open"), None
+        if discussion_record.pointed(harness, read_sid):
+            import time
+            from fleet.session_panel import discussion_rows
+            from fleet.session_tags import assigned_tag
+            views = _request_views(harness, read_sid, time.time())[0]
+            live = _topic_rounds(views, discussion_rows(views, time.time(), assigned_tag, own=(harness, read_sid)))
+        drawn = discussion_record.popup_rows(harness, read_sid, columns, live, opened if isinstance(opened, str) and len(opened) <= 64 else "")
+        if drawn is None:
+            return {"ok": False, "reason": "no-discussion"}
+        return _drawn_answer(drawn[0], colors, no_color, kind=kind, page=False, hits=drawn[1])
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
     held = _HELD_VIEW.get((harness, sid)) if request.get("reuse") is True else None
     if held is None:
@@ -3443,11 +3743,19 @@ def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_c
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or len(cwd) > 4096 or "\0" in cwd:
         return {"ok": False, "reason": "invalid-popup"}
     from fleet import work_basis
-    from fleet.explorer.grid import cell_width
     # The popup's inside can be narrower than the 20 columns a popup is asked for: the rows fit the inside.
     inside = request.get("basis_columns")
     width = min(columns, max(16, inside)) if type(inside) is int else columns
     drawn = work_basis.page(str(route.get("id") or ""), cwd=cwd, width=width, title=str(route.get("title") or ""))
+    return _drawn_answer(drawn, colors, no_color, POPUP_ROWS, kind=kind, routes=ids[:64], page=True, basis=True,
+                         read_at=int(read_at))
+
+
+def _drawn_answer(drawn, colors, no_color, most=None, **extra):
+    """``(text, key)`` rows as the host reads a popup's answer; the rows past what it carries (``most`` rows,
+    ``POPUP_ANSWER_BYTES``) end in one dim ``…``."""
+    from fleet.explorer.grid import cell_width
+    most = len(drawn) if most is None else most
     styles, index = [], {}
 
     def style(key):
@@ -3457,15 +3765,14 @@ def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_c
             styles[-1].pop("text", None)
         return index[key]
     runs = [[[text, style(key), cell_width(text)] for text, key in row if text] for row in drawn]
-    result = {"ok": True, "kind": kind, "rows": runs, "styles": styles, "hits": [], "routes": ids[:64], "page": True,
-              "basis": True, "read_at": int(read_at)}
+    result = {"ok": True, "rows": runs, "styles": styles, "hits": [], **extra}
 
     def weight(value):
         return len(json.dumps({"id": 0, **value}, ensure_ascii=False).encode())
-    if len(runs) <= POPUP_ROWS and weight(result) <= POPUP_ANSWER_BYTES:
+    if len(runs) <= most and weight(result) <= POPUP_ANSWER_BYTES:
         return result
     tail = [[["…", style("dim"), 1]]]
-    low, high = 0, min(len(runs), POPUP_ROWS)      # the most rows that fit with the `…` under them
+    low, high = 0, min(len(runs), most)      # the most rows that fit with the `…` under them
     while high - low > 1:
         middle = (low + high) // 2
         low, high = (middle, high) if weight({**result, "rows": runs[:middle] + tail}) <= POPUP_ANSWER_BYTES else (low, middle)
@@ -3479,8 +3786,11 @@ def _input_readiness(binding, request):
     if lines is None:
         return {"ok": False, "reason": why}
     codex_startup = (binding["harness"], binding["sid"]) == ("codex", "-")
-    reason = _screen_ready(binding["harness"], lines, first_input=codex_startup,
-                           touched=request.get("composerTouched") is True)
+    caret, doubt = request.get("caret"), request.get("caretDoubt")
+    if not (isinstance(caret, list) and len(caret) == 2 and all(type(n) is int for n in caret)):
+        caret = None
+    reason = _screen_ready(binding["harness"], lines, touched=request.get("composerTouched") is True, caret=caret,
+                           doubt=doubt if isinstance(doubt, str) else "")
     idle = request.get("state") == "idle" or codex_startup and request.get("state") == "unknown"
     if binding["harness"] == "claude":
         from fleet import session_registry
@@ -3516,7 +3826,7 @@ def _backend_operation(request: dict) -> dict:
     op = request.get("op")
     binding = request.get("binding") or {}
     if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings",
-              "allocation-policy", "model-settings"}:
+              "harness-settings", "allocation-policy", "model-settings"}:
         # Local display preferences need no SID, but still only our live parent.
         host = process(binding.get("host_pid"))
         if not host or host["pid"] != os.getppid() or host["start"] != binding.get("host_start"):
@@ -3559,6 +3869,8 @@ def _backend_operation(request: dict) -> dict:
             return {"ok": True, "panel": panel}
         if op == "model-settings":
             return panel_model_settings(request["settings"] if request.get("action") == "write" else None)
+        if op == "harness-settings":
+            return panel_harness_settings(request["settings"] if request.get("action") == "write" else None)
         if op == "fleet-settings":
             committed = {}
             try:
@@ -3649,6 +3961,18 @@ def _backend_operation(request: dict) -> dict:
         return _panel_steward(binding, request)
     if op == "board":
         return _panel_board(binding, request)
+    if op == "dismiss-results":
+        # 12-18: the panel's ✕ on a finished result (or `a` for all of them): the closed
+        # results' record in the hearting state folder, which the projection then honours.
+        rows = request.get("results")
+        if not isinstance(rows, list) or len(rows) > 256:
+            return {"ok": False, "reason": "invalid-results"}
+        try:
+            from fleet.session_panel import dismiss_results
+            dismiss_results(rows)
+        except (OSError, ValueError, TypeError):
+            return {"ok": False, "reason": "results-unavailable"}
+        return {"ok": True}
     if op == "readiness":
         return _input_readiness(binding, request)
     if op == "courier-wake":

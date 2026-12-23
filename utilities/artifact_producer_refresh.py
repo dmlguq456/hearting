@@ -9,7 +9,7 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fcntl
 import json
 import os
@@ -83,6 +83,75 @@ def _manifest_bundle_directories(document: Mapping[str, Any]) -> Set[str]:
     return directories
 
 
+@dataclass(frozen=True)
+class _RetiredTree:
+    """A tree deleted in place after approval that the manifest does not say yet (§47 D-137).
+
+    `places` are the folders left of it, `None` while files it calls deleted are still there;
+    `facts` are the marker's and its file list's own `(path, digest, size)` with their fingerprints."""
+    retired: artifact_directory_bundle.Retired
+    places: Optional[Mapping[str, Any]]
+    facts: Tuple[Tuple[str, str, int, Tuple[int, ...]], ...]
+
+    @property
+    def over(self) -> bool:
+        return self.places is not None
+
+    def own(self, rel: str) -> bool:
+        return rel in (self.retired.locator, self.retired.file_list)
+
+    def deleted_row(self, rel: str, row: Mapping[str, Any]) -> bool:
+        """Whether this is the declared file the marker calls deleted: the same path with the same bytes."""
+        return self.retired.deleted(rel) == (row.get("content_digest"), row.get("byte_size"))
+
+    def summary(self) -> Dict[str, Any]:
+        body, kept = self.retired.body, self.retired.kept
+        return {"path": self.retired.directory, "marker": self.retired.locator,
+                "file_list": self.retired.file_list, "tree_digest": body["tree_digest"],
+                "bytes": body["total_bytes"], "files": body["file_count"] - len(kept), "kept": len(kept)}
+
+
+def _file_fact(directory: Path, rel: str) -> Tuple[str, str, int, Tuple[int, ...]]:
+    """`(path, digest, size, fingerprint)`, the fingerprint as it was before the bytes were read."""
+    before = tuple(_fingerprint(os.lstat(str(directory / rel))))
+    return (rel, *_stream_file_facts(directory / rel), before)
+
+
+def _observe_retired(directory: Path, document: Mapping[str, Any]) -> List[_RetiredTree]:
+    """The retirement markers of a cycle whose word its manifest does not carry yet: they or their file
+    list are new to it, or files they call deleted still have rows.
+
+    Found by name and not through the walk, so a refresh that runs out of its budget before it reaches
+    the marker does not take the deleted files for files that vanished.  A marker that is wrong about
+    itself or about the sealed bundle, or names a folder nothing was sealed in, is an ordinary file, and
+    its tree is read as before."""
+    found: List[_RetiredTree] = []
+    declared = {row.get("locator", {}).get("path"): row
+                for row in document.get("artifact_revisions", []) or [] if isinstance(row, dict)}
+    for locator in artifact_directory_bundle.retired_markers(directory):
+        try:
+            marker = _file_fact(directory, locator)
+            retired = artifact_directory_bundle.read_retired(directory, locator)
+            tree = _RetiredTree(retired, None, (marker, _file_fact(directory, retired.file_list)))
+            sealed = any(tree.deleted_row(rel, row) for rel, row in declared.items())
+            if not sealed and all((declared.get(rel) or {}).get("content_digest") == digest
+                                  for rel, digest, _size, _fp in tree.facts):
+                continue                # said already
+            for rel, row in declared.items():
+                if row.get("media_type") != artifact_directory_bundle.MEDIA_TYPE:
+                    continue
+                body = artifact_directory_bundle.parse_descriptor((directory / rel).read_bytes())
+                if body["directory"]["path"] == retired.directory:
+                    if artifact_directory_bundle.disagreement(retired, body):
+                        raise ProducerError("retired-marker-mismatch", locator)
+                    sealed = True
+            if sealed:
+                found.append(replace(tree, places=artifact_directory_bundle.retired_places(directory, retired)))
+        except (artifact_directory_bundle.DirectoryBundleError, ProducerError, OSError):
+            continue
+    return sorted(found, key=lambda tree: (-len(tree.retired.directory), tree.retired.locator))
+
+
 def _scan_cycle_facts(directory: Path, *, excluded: List[str],
                       excluded_symlinks: List[str],
                       known: Optional[Mapping[str, Sequence[Any]]] = None,
@@ -140,7 +209,8 @@ def _refreshed_document(root: Path, record: Mapping[str, Any], document: Mapping
                         now: Optional[float],
                         removable: Optional[Iterable[str]] = None,
                         excluded_roots: Sequence[str] = (),
-                        ) -> Tuple[Optional[Dict[str, Any]], Dict[str, List[str]]]:
+                        retired: Sequence[_RetiredTree] = (),
+                        ) -> Tuple[Optional[Dict[str, Any]], Dict[str, List[Any]]]:
     """The cycle's next document, or `None` when no file differs from `document`.
 
     Unchanged rows are carried over untouched; a changed file keeps its
@@ -149,23 +219,38 @@ def _refreshed_document(root: Path, record: Mapping[str, Any], document: Mapping
     would not list today is neither changed nor removed.  `cycle`, `routes[]` and
     the terminal fields are never touched.  `removable`, when given, names the only
     declared paths a missing fact may remove: a scan that stopped early has not seen
-    the rest of the tree, so a file it did not visit is never read as deleted."""
+    the rest of the tree, so a file it did not visit is never read as deleted.
+
+    A tree of `retired` whose deletion is over leaves as one change, `changes["retired"]`, with its
+    marker and file list among the added files; while it is not over, its files and its marker
+    say nothing yet."""
     declared = {row.get("locator", {}).get("path"): row
                 for row in document.get("artifact_revisions", []) or [] if isinstance(row, dict)}
     present = {rel: (digest, size) for rel, digest, size in facts}
-    changes: Dict[str, List[str]] = {"added": [], "modified": [], "removed": [], "reclassified": []}
+    changes: Dict[str, List[Any]] = {"added": [], "modified": [], "removed": [], "reclassified": []}
+    over = [tree for tree in retired if tree.over]
+    for tree in over:
+        present.update({rel: (digest, size) for rel, digest, size, _fp in tree.facts})
+    unsettled = [tree for tree in retired if not tree.over]
+    deleted = {rel for rel, row in declared.items() if any(tree.deleted_row(rel, row) for tree in retired)}
+    leaving = {rel for rel in deleted if any(tree.deleted_row(rel, declared[rel]) for tree in over)}
+    if over:
+        changes["retired"] = [tree.summary() for tree in over]
     for rel in sorted(declared):
         if _excluded_by_roots(rel, excluded_roots):
             changes["reclassified"].append(rel)
     for rel, (digest, size) in sorted(present.items()):
         row = declared.get(rel)
+        if rel in deleted or any(tree.own(rel) for tree in unsettled):
+            continue
         if row is None:
             changes["added"].append(rel)
         elif row.get("content_digest") != digest or row.get("byte_size") != size:
             changes["modified"].append(rel)
     removable_set = None if removable is None else set(removable)
     for rel in sorted(declared):
-        if (rel not in present and not _outside_inclusion_rule(rel)
+        if (rel not in present and rel not in deleted and not _outside_inclusion_rule(rel)
+                and not any(tree.own(rel) for tree in unsettled)
                 and not _excluded_by_roots(rel, excluded_roots)
                 and (removable_set is None or rel in removable_set)):
             changes["removed"].append(rel)
@@ -181,7 +266,7 @@ def _refreshed_document(root: Path, record: Mapping[str, Any], document: Mapping
                 "producer_route_id": route_id, "algorithm_version": ALGORITHM_VERSION,
                 "schema_version": 1, "source_digest": digest}
 
-    removed = set(changes["removed"])
+    removed = set(changes["removed"]) | leaving
     reclassified = set(changes["reclassified"])
     gone_artifacts = {row["artifact_id"] for rel, row in declared.items() if rel in removed}
     retired_artifacts = {row["artifact_id"] for rel, row in declared.items() if rel in reclassified}
@@ -888,6 +973,7 @@ class _Prescan:
     root: Optional[Path] = None
     cycle_id: Optional[str] = None
     leave_outside: bool = False
+    retired: List[_RetiredTree] = field(default_factory=list)
 
 
 def _prescan_cycle(root: Path, cycle_id: str, *,
@@ -931,6 +1017,9 @@ def _prescan_cycle(root: Path, cycle_id: str, *,
             manifest_path.parent, excluded=scan.excluded, excluded_symlinks=scan.excluded_symlinks,
             known=_read_refresh_state(root, cycle_id).get("files", {}), fingerprints=scan.fingerprints,
             marker_observations=scan.marker_observations, excluded_roots=scan.excluded_roots)
+        scan.retired = _observe_retired(manifest_path.parent, document)
+        for tree in scan.retired:
+            scan.fingerprints.update({rel: list(fp) for rel, _digest, _size, fp in tree.facts})
         return scan
     except Exception:  # noqa: BLE001 -- only an optimisation
         return None
@@ -1065,8 +1154,9 @@ def _prescan_misses(directory: Path, prescan: _Prescan, rels: Sequence[str], *,
 
 def _prescan_holds(directory: Path, prescan: _Prescan, changes: Mapping[str, Sequence[str]]) -> bool:
     """Under the lock, with `lstat` only: is what the scan saw of the changed files still true?"""
-    return not _prescan_misses(directory, prescan, list(changes.get("added", [])) + list(changes.get("modified", [])),
-                               absent=changes.get("removed", []))
+    return (all(artifact_directory_bundle.places_hold(directory, tree.places) for tree in prescan.retired if tree.over)
+            and not _prescan_misses(directory, prescan, list(changes.get("added", [])) + list(changes.get("modified", [])),
+                                    absent=changes.get("removed", [])))
 
 
 def _reread_misses(prescan: _Prescan, misses: Sequence[str]) -> None:
@@ -1201,7 +1291,7 @@ def _refresh_cycle_locked(root: Path, record: Mapping[str, Any], *, now: Optiona
         facts = prescan.facts
         refreshed, changes = _refreshed_document(
             root, record, document, facts, allocator=alloc, now=now,
-            excluded_roots=prescan.excluded_roots)
+            excluded_roots=prescan.excluded_roots, retired=prescan.retired)
         deferred = refreshed is not None and not _prescan_holds(directory, prescan, changes)
     else:
         deferred = True
@@ -1238,6 +1328,8 @@ def _refresh_cycle_locked(root: Path, record: Mapping[str, Any], *, now: Optiona
               "manifest_digest": digest}
     if deferred:
         result["deferred"] = "files-changed-during-read"
+    if prescan is not None and any(not tree.over for tree in prescan.retired):
+        result["retiring"] = [tree.retired.directory for tree in prescan.retired if not tree.over]
     if additions is not None:
         result["terminal_added"] = additions["row"]["route_id"]
     if refreshed is None:
@@ -1445,6 +1537,7 @@ class _RefreshScan:
     cursor: Optional[str] = None
     from_top: bool = True
     kept_roots: List[str] = field(default_factory=list)  # a frame's execution folders, never looked into
+    retired: List[_RetiredTree] = field(default_factory=list)
 
 
 def _pruned_directory(parts: Sequence[str]) -> bool:
@@ -1632,6 +1725,7 @@ def _confirmed_absent(directory: Path, document: Mapping[str, Any], scan: _Refre
     for row in document.get("artifact_revisions", []) or []:
         rel = row.get("locator", {}).get("path") if isinstance(row, dict) else None
         if (not isinstance(rel, str) or rel in scan.visited or _outside_inclusion_rule(rel)
+                or any(tree.deleted_row(rel, row) for tree in scan.retired)
                 or any(rel.startswith(path + "/") for path in bundle_directories)
                 or _excluded_by_roots(rel, scan.kept_roots)):
             continue
@@ -1679,6 +1773,8 @@ def _recheck_candidate(directory: Path, manifest_path: Path, raw: bytes, scan: _
         for rel, observation in scan.marker_observations.items():
             if not artifact_payload.snapshot_matches(directory / rel, observation[1]):
                 return False
+        if not all(artifact_directory_bundle.places_hold(directory, tree.places) for tree in scan.retired if tree.over):
+            return False
         for rel in list(changes.get("added", [])) + list(changes.get("modified", [])):
             if _fingerprint(os.lstat(str(directory / rel))) != scan.facts[rel][2]:
                 return False
@@ -1787,12 +1883,16 @@ def _refresh_cycle_observed(root: Path, cycle_id: str, *, trigger: str, clock: f
     scan = _bounded_scan(directory, cursor=None if trigger == "explicit" else state.get("cursor"),
                          known=state.get("files", {}), budget=budget,
                          kept_roots=_request_member_dirs(directory))
+    scan.retired = _observe_retired(directory, document)
+    for tree in scan.retired:
+        if tree.over:
+            scan.facts.update({rel: (digest_, size, list(fp)) for rel, digest_, size, fp in tree.facts})
     gone = _confirmed_absent(directory, document, scan, budget)
     alloc = allocator or artifact_identity.IdAllocator()
     facts = [(rel, digest_, size) for rel, (digest_, size, _fp) in sorted(scan.facts.items())]
     refreshed, changes = _refreshed_document(
         root, record, document, facts, allocator=alloc, now=clock,
-        removable=gone, excluded_roots=scan.excluded_roots)
+        removable=gone, excluded_roots=scan.excluded_roots, retired=scan.retired)
     if scan.complete:
         revision_id = refreshed["manifest_revision_id"] if refreshed is not None else alloc.allocate("manifest_revision")
         provisional = _provisional_completion_projection(root, record, refreshed or document, facts,
@@ -1804,6 +1904,8 @@ def _refresh_cycle_observed(root: Path, cycle_id: str, *, trigger: str, clock: f
               "cursor": scan.cursor, "walked": budget.walked, "hashed_bytes": budget.hashed_bytes,
               "excluded_hidden": scan.excluded, "excluded_symlinks": scan.excluded_symlinks,
               "manifest_digest": digest}
+    if any(not tree.over for tree in scan.retired):
+        result["retiring"] = [tree.retired.directory for tree in scan.retired if not tree.over]
     if refreshed is None:
         if record.get("history_pending"):
             result["history"] = _deliver_pending(root, cycle_id, timeout=REFRESH_ADMISSION_WAIT_SECONDS)

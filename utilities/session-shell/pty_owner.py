@@ -140,7 +140,8 @@ def run(harness,original,wrapped,node,host_path,environment,directory):
             except OSError:pass
             if mode==b'S':
                 env.update(HEARTING_SHELL_SOCKET=environment['HEARTING_SHELL_SOCKET'],
-                           HEARTING_SHELL_TOKEN=environment['HEARTING_SHELL_TOKEN'])
+                           HEARTING_SHELL_TOKEN=environment['HEARTING_SHELL_TOKEN'],
+                           HEARTING_SHELL_PROCESS_ROW=os.path.join(os.path.dirname(host_path),'process-row.cjs'))
                 # Only the started shell's native child gets the panel-side
                 # native settings; a fallback start keeps the user's own.
                 if 'OPENCODE_CLI_CONFIG_CONTENT' in environment:

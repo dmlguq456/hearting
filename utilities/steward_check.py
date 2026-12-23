@@ -72,6 +72,8 @@ _MAX_HEADLINE = 70
 # Headline or tag words that mark an open record as the user's decision, not a worker's.
 _USER_DECISION_WORDS = ("사용자 결정", "user decision")
 _USER_DECISION_TAGS = frozenset({"user-decision", "needs-user", "awaiting-user"})
+# Record types that are one session's promise.
+_OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
 # The sender delay notice's body (peer-steward ``_ensure_sender_delay_notice``):
 # "[notice] Your peer message ref <ref> is still pending delivery; it was sent at …".
 _SENDER_DELAY_NOTICE_RE = re.compile(r"\[notice\] Your peer message ref \S+ is still pending delivery")
@@ -492,7 +494,7 @@ def _seat_cleared(harness: str, session_id: str, observation=None) -> bool:
         successors = {tidy.tidy_lineage_edge(row)[2] for _key, row in edges}
         for key in keys:
             origin = (handover.read_snapshot(key) or {}).get("from") or {}
-            if ((origin.get("harness"), origin.get("sid")) == vertex
+            if ((key in graph.unread_seats or (origin.get("harness"), origin.get("sid")) == vertex)
                     and not any(active_after((harness, successor), {"prompt", "real-prompt"})
                                 for successor in successors)):
                 return False
@@ -706,56 +708,70 @@ def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_g
     return False
 
 
-def _obligation_maker(row: dict):
-    """``(harness, session_id, cwd)`` the obligation record names in its entities, or None.
-
-    A session writing an obligation record puts its own id among the record's
-    entities (the 12-08 records name e.g. `e675a253`). An entity matching no
-    known session, or several, names nobody reliably."""
+def _known_sessions() -> set:
+    """``{(harness, session_id)}`` a record's entity can name: the registry rows and the parties
+    of the peer requests (an ended session leaves the registry but stays in its requests)."""
     collector = _collector()
     rows_of = getattr(collector, "_registry_sessions", None)
     keys_of = getattr(collector, "_session_keys", None)
     if rows_of is None or keys_of is None:
-        return None
+        return set()
+    known = set()
+    with contextlib.suppress(Exception):
+        for session_row in rows_of() or ():
+            for key in keys_of(session_row) or ():
+                if isinstance(key, (tuple, list)) and len(key) > 1:
+                    known.add((str(key[0] or ""), str(key[1] or "")))
+    with contextlib.suppress(Exception):
+        import peer_request
+        for parties in peer_request._index_load().values():
+            for key in parties:
+                harness, _, sid = key.partition(":")
+                known.add((harness, sid))
+    return known
+
+
+def _obligation_maker(row: dict):
+    """``(harness, session_id)`` the obligation record names in its entities, or None.
+
+    A session writing an obligation record puts its own id among the record's
+    entities (the 12-08 records name e.g. `e675a253`). An entity matching no
+    known session, or several, names nobody reliably."""
     entities = [text.strip() for text in row.get("entities") or ()
                 if isinstance(text, str) and len(text.strip()) >= 6]
     if not entities:
         return None
-    try:
-        sessions = rows_of() or ()
-    except Exception:  # noqa: BLE001
-        return None
-    makers = set()
-    for session_row in sessions:
-        try:
-            keys = keys_of(session_row) or ()
-        except Exception:  # noqa: BLE001
-            continue
-        for key in keys:
-            if isinstance(key, (tuple, list)) and len(key) > 1:
-                sid = str(key[1] or "")
-                if sid and any(sid == entity or sid.startswith(entity) for entity in entities):
-                    makers.add((str(key[0] or ""), sid, getattr(session_row, "cwd", None)))
+    makers = {(harness, sid) for harness, sid in _known_sessions()
+              if sid and any(sid == entity or sid.startswith(entity) for entity in entities)}
     return makers.pop() if len(makers) == 1 else None
 
 
-def _other_stewards_obligation(row: dict, harness: str, session_id: str, observation=None,
-                               holder_key=None, holder_label=None, memory=None, holder_git=None) -> bool:
-    """Whether this obligation is a living other steward's, so this check leaves it alone.
+def _others_obligation(row: dict, harness: str, session_id: str) -> bool:
+    """Whether this obligation record names another session as its maker.
 
-    Shown only when the maker is this session itself, or the maker's end is proven
-    by the existing liveness judgment; a maker still live, or whose end is merely
-    unknown, keeps the record theirs. A record naming no maker, or a maker not
-    positively of this repository, is never filtered here."""
+    Another session's promise is not this steward's remaining work, whether that
+    session still runs or has ended. The maker is followed to its confirmed
+    successor, so a promise made before this session's own /clear or handover
+    stays its own. A record naming no maker is never filtered here."""
     maker = _obligation_maker(row)
-    if maker is None:
+    if maker is None or maker[1] == session_id:
         return False
-    maker_harness, maker_sid, maker_cwd = maker
-    if maker_sid == session_id:
+    import peer_request
+    current = peer_request.follow({"harness": maker[0], "session_id": maker[1]})
+    return (current["harness"], current["session_id"]) != (harness, session_id)
+
+
+def _requests_answered(row: dict) -> bool:
+    """Whether the obligation record's work is over: it names peer requests, every one has its
+    final answer, and it names no route (whose result may still be unreceived)."""
+    try:
+        import peer_request
+        from fleet.session_work import request_ids, route_ids
+        named = request_ids(row)
+        return bool(named) and not route_ids(row) and all(
+            (peer_request.load(request_id) or {}).get("state") == "final" for request_id in named)
+    except Exception:  # noqa: BLE001 - an unread request keeps the record open
         return False
-    if _same_repository(maker_cwd, holder_key, holder_label, memory, holder_git) is not True:
-        return False
-    return _session_liveness(maker_harness, maker_sid, observation=observation) != "ended"
 
 
 def _open_work(harness: str, session_id: str, observation=None,
@@ -799,19 +815,18 @@ def _open_work(harness: str, session_id: str, observation=None,
             continue
         if _foreign_named_session(row, holder_key, holder_label, memory, holder_git):
             continue
-        # Another living steward's own obligation is theirs to assign, not this
-        # check's: offering it here lets two stewards take the same promise.
-        if str(row.get("type") or "").casefold() in ("unresolved-obligation", "obligation") \
-                and _other_stewards_obligation(row, harness, session_id, observation,
-                                               holder_key, holder_label, memory, holder_git):
+        # Another session's promise is not this check's to assign.
+        if str(row.get("type") or "").casefold() in _OBLIGATION_TYPES \
+                and _others_obligation(row, harness, session_id):
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
     # it comes back as the route's own completion. A finished route's unreceived result and
     # a record with no running route, or one that also names a finished route or a route
-    # neither this session nor one of its targets launched, stay open work. Work named by a
+    # neither this session nor one of its targets holds, stay open work. Work named by a
     # peer request this session sent and still open is the recipient's until its final
-    # report, unless that recipient has ended.
+    # report, unless that recipient has ended. An obligation record whose named requests all
+    # have their final answer is finished.
     parents = {session_id, *launchers} - {None, ""}
     try:
         from fleet.session_work import delegated
@@ -824,7 +839,8 @@ def _open_work(harness: str, session_id: str, observation=None,
     for row, headline in open_rows:
         if _is_user_decision(row, headline):
             decisions.append(headline)
-        elif id(row) not in handed:
+        elif id(row) not in handed and not (
+                str(row.get("type") or "").casefold() in _OBLIGATION_TYPES and _requests_answered(row)):
             work.append(headline)
     return work, decisions
 
@@ -848,7 +864,7 @@ def _sent_open_requests(request_ids, harness, session_id, observation=None) -> s
 
 
 def _running_routes(route_ids, session_ids) -> set:
-    """Which of these route ids one of ``session_ids`` launched and still have a live worker,
+    """Which of these route ids one of ``session_ids`` holds now and still have a live worker,
     from the existing dispatch observer."""
     import dispatch_supervision
     import session_notice
@@ -1006,8 +1022,7 @@ def _lab_summary(observation: dict, notified) -> tuple[str, str, dict]:
 def _preboot_unfinished(session_id):
     """``(interrupted, unknown)`` among this session's own open attempts.
 
-    Only attempts parented by this session count (the same parent rule
-    `open_route_count` uses): another steward's interrupted work is not offered
+    Only attempts registered under this session count: another steward's interrupted work is not offered
     here, and its mere presence must not keep every check awake. Interrupted
     means the retained governor identity proves a previous kernel boot
     (`previous_boot_evidence`, the same proof quiescence settles on). An open
@@ -1046,8 +1061,36 @@ def _preboot_unfinished(session_id):
     return interrupted, unknown
 
 
+def _mark_route_waits(view, targets: list) -> None:
+    """Set ``route_running`` on a waiting target whose own launched route has a live worker:
+    it waits on that route and is not free to take work. An unreadable observer marks nothing."""
+    if view is None:
+        return
+    try:
+        launched = {}
+        for target in targets:
+            sid = target.get("session_id")
+            if not sid or not _waiting(target):
+                continue
+            routes = set()
+            for record in view.completion_parent_records(sid):
+                if record.status in {"open", "running"}:
+                    meta = record.completion_metadata()
+                    routes.add(meta.get("owner_route_id") or meta.get("route_id") or "")
+            if routes - {""}:
+                launched[sid] = routes - {""}
+        if not launched:
+            return
+        running = _running_routes(set().union(*launched.values()), set(launched))
+    except Exception:  # noqa: BLE001 - optional evidence, as for handed-off work
+        return
+    for target in targets:
+        if launched.get(target.get("session_id"), set()) & running:
+            target["route_running"] = True
+
+
 def _observe_role(harness: str, session_id: str) -> dict:
-    """``{"targets": [{name, harness, session_id, state, liveness, owed}],
+    """``{"targets": [{name, harness, session_id, state, liveness, owed, route_running}],
     "pending_messages": n, "open_work": [headline, ...], "user_decisions": [headline, ...],
     "lab": {root: counts_and_group_names}}``
     for this holder's own winner targets only; ``owed`` and ``pending_messages`` count peer
@@ -1109,12 +1152,14 @@ def _observe_role(harness: str, session_id: str) -> dict:
         except Exception:  # noqa: BLE001 - an unknown flag adds nothing
             flagged = False
     _lengthen_shared_prefixes(targets)
+    view = _registry_view()
+    _mark_route_waits(view, targets)
     # Route counts are for a flagged steward only, all from one registry generation.
-    view = _registry_view() if flagged else None
+    counted = view if flagged else None
     from dispatch_supervision import open_route_count as count
     for target in targets:  # a waiting target may be waiting on routes it launched itself
-        if view is not None and _waiting(target) and target.get("session_id"):
-            target["open_routes"] = count(view, target["session_id"])
+        if counted is not None and _waiting(target) and target.get("session_id"):
+            target["open_routes"] = count(counted, target["session_id"])
     pending = _pending_count(module, harness, session_id)
     work, decisions = _open_work(harness, session_id, observation, [
         t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
@@ -1123,7 +1168,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
     bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
-            "flagged": flagged, "parented_routes": count(view, session_id),
+            "flagged": flagged, "parented_routes": count(counted, session_id),
             "preboot_unfinished": bundle}
 
 
@@ -1272,14 +1317,16 @@ def _streams_tails(seen: dict, waiting_since, now) -> list[str]:
 
 
 def next_actions(observation: dict, waiting_since=None, now: float | None = None) -> list[str]:
-    """Concrete next steps: queued peer requests, waiting targets paired with open work,
-    unassigned open work, then decisions awaiting the user. Empty when nothing remains."""
+    """Concrete next steps: queued peer requests, waiting targets (not those waiting on their
+    own running route) paired with open work, unassigned open work, then decisions awaiting the
+    user. Empty when nothing remains."""
     now = _now() if now is None else now
     waiting_since = waiting_since or {}
     targets = observation["targets"]
     work = [h if len(h) <= _MAX_HEADLINE else h[:_MAX_HEADLINE - 1] + "…"
             for h in observation.get("open_work") or ()]
-    waiting = sorted((t for t in targets if _waiting(t) and not _queued_for(t)),
+    waiting = sorted((t for t in targets
+                      if _waiting(t) and not _queued_for(t) and not t.get("route_running")),
                      key=lambda t: waiting_since.get(str(t.get("session_id")), now))
     actions = []
     for target in waiting:

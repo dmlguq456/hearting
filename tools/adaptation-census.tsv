@@ -39,12 +39,16 @@ shared-utility-deferred	compute-hosts
 shared-utility-deferred	context_alert.py
 shared-utility-deferred	context_repeat.py
 shared-utility-deferred	conversation_reader.py
+shared-utility-deferred	discuss.py
+shared-utility-deferred	discussion_guest.py
+shared-utility-deferred	discussion_rounds.py
 shared-utility-deferred	dispatch-readiness.py
 shared-utility-deferred	dispatch_attempt_policy.py
 shared-utility-deferred	dispatch_capacity_evidence.py
 shared-utility-deferred	dispatch_delivery_batch_fixture.py
 shared-utility-deferred	dispatch_notice_receipt.py
 shared-utility-deferred	dispatch_notice_state.py
+shared-utility-deferred	notice_text.py
 shared-utility-deferred	dispatch_owner_input.py
 shared-utility-deferred	dispatch_parent_completion.py
 shared-utility-deferred	dispatch_receipt_identity.py
@@ -68,6 +72,7 @@ shared-utility-deferred	harness_behavior_cases_context_rearm.py
 shared-utility-deferred	harness_behavior_cases_codex_hooks.py
 shared-utility-deferred	harness_behavior_cases_d.py
 shared-utility-deferred	harness_behavior_cases_design_mcp.py
+shared-utility-deferred	harness_behavior_cases_discussion_guest.py
 shared-utility-deferred	harness_behavior_cases_e.py
 shared-utility-deferred	harness_behavior_cases_followthrough.py
 shared-utility-deferred	harness_behavior_cases_idle_wake.py
@@ -117,6 +122,7 @@ shared-utility-deferred	gpu_execution_sandbox.py
 shared-utility-deferred	prd_readability.py
 shared-utility-deferred	prior-art.py
 shared-utility-deferred	process_row.py
+shared-utility-deferred	prompt_recall_query.py
 shared-utility-deferred	questions.py
 shared-utility-deferred	recovery_evidence.py
 shared-utility-deferred	recovery_history.py
@@ -155,6 +161,7 @@ shared-utility-deferred	unit_continue.py
 shared-utility-deferred	review_dialogue.py
 shared-utility-deferred	frame_critique.py
 shared-utility-deferred	unit_ephemeral.py
+shared-utility-deferred	select-python.sh
 shared-utility-deferred	start_receipt.py
 shared-utility-deferred	recipient_lifetime.py
 shared-utility-deferred	verification_runtime.py
@@ -192,6 +199,7 @@ utility-deferred	artifact_producer_routes.py
 utility-deferred	artifact_producer_shared.py
 utility-deferred	artifact_producer_spec.py
 utility-deferred	artifact_producer_store.py
+utility-deferred	artifact_raw_audit.py
 utility-deferred	artifact_reader.py
 utility-deferred	artifact_reader.test.py
 utility-deferred	artifact_request.py
@@ -328,14 +336,17 @@ utility-deferred	extract_web_figures.py
 utility-deferred	fleet_cutover_gate.py
 utility-deferred	foreground_terminal.py
 utility-deferred	frame_interview.py
+utility-deferred	framed_start_fixture.py
 utility-deferred	harness-capacity.py
 utility-deferred	harness_capabilities.py
 utility-deferred	harness_capabilities.test.py
 utility-deferred	harness_state_roots.py
 utility-deferred	human_gate_receipt.py
 utility-deferred	inline_finish.py
+utility-deferred	inline_finish_fixture.py
 utility-deferred	launch-fence.py
 utility-deferred	launch_receipt.py
+utility-deferred	memory_structure.py
 utility-deferred	model-config.sh
 utility-deferred	model-worker-governor.py
 utility-deferred	model_config.py

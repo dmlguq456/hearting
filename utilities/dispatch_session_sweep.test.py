@@ -721,7 +721,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                  mock.patch("dispatch_notice_state.resolve_delivery_batch", side_effect=batch_for), \
                  mock.patch("dispatch_notice_state.keep_claim", return_value=True), \
                  mock.patch("dispatch_supervision.continue_for_parent", return_value=None), \
-                 mock.patch.object(SWEEP, "addressed_records", return_value=([addressed], 24)), \
+                 mock.patch.object(SWEEP, "addressed_records", return_value=(SWEEP.AddressedRecords([addressed]), 24)), \
                  mock.patch.object(SWEEP, "_append_self_instrumentation"), \
                  mock.patch.object(SWEEP, "time", SimpleNamespace(
                      monotonic_ns=lambda: next(clock, clock_values[-1]))):
@@ -1276,6 +1276,23 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         )
         self.assertEqual(len(late), 1)
         self.assertEqual(late[0]["attempts"], 2)
+
+    def test_deliver_takes_over_a_claim_made_before_a_reboot_at_once(self):
+        # A carrier claims 30 s at 80 h of uptime and the host reboots. The next boot
+        # reads that deadline as 80 h away; the first sweep must not wait for it.
+        for kind, session in (("claude-parent-runtime", "sess-claude"), ("opencode-turn", "sess-opencode")):
+            for state in ("claimed", "sent-ambiguous"):
+                delivery_id = "delivery-" + ("a" if state == "claimed" else "b") * 32
+                with self.subTest(kind=kind, state=state):
+                    self._seed(session, recipient_kind=kind, delivery_id=delivery_id)
+                    with mock.patch.object(PD.time, "monotonic_ns",
+                                           return_value=time.monotonic_ns() + 80 * 3600 * 10**9):
+                        PD.claim(self.root, session, delivery_id, claim_owner="rewake:1", lease_seconds=30)
+                    if state == "sent-ambiguous":
+                        PD.mark_sent_ambiguous(self.root, session, delivery_id, claim_owner="rewake:1")
+                    delivered, _ = SWEEP.sweep_deliver(self.root, kind, session)
+                    self.assertEqual([row["delivery_id"] for row in delivered], [delivery_id])
+                    self.assertEqual(SWEEP.ack_delivered(self.root, session, delivered, acked_by="fixture"), 1)
 
     def test_deliver_ignores_foreign_session_and_foreign_recipient_kind(self):
         self._seed()
@@ -3608,14 +3625,19 @@ try {
     }
     assert.ok(prompts.length, JSON.stringify(logs));
   }
-  // Give any wrongly armed session a further tick to show itself.
-  await new Promise((resolve) => setTimeout(resolve, 6500));
+  // Give any wrongly armed session a further tick (0.5 s here) and 1.5 s more to show itself,
+  // counted from the look itself. A look that must not begin leaves nothing to wait for: 6.5 s.
+  const noLook = SCENARIO === "unavailable" || SCENARIO === "foreign-pid";
+  const looked = () => logs.some((r) => r?.extra?.stage === "roots");
+  for (let i = 0; i < 300 && !noLook && !looked(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!noLook) assert.ok(looked(), "the setup pass never looked: " + JSON.stringify(logs));
+  await new Promise((resolve) => setTimeout(resolve, noLook ? 6500 : 2000));
   const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
   console.log(JSON.stringify({ prompts, armed }));
 } finally { await cleanup(); }
 '''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario)) \
             .replace("FLAKY_REF", json.dumps(peer_rows.get(self.SID, "")))
-        js = self.admitted_plugin_script(js, selection=False)
+        js = self.admitted_plugin_script(js, selection=False, quick_look=True)
         run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
                              env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
@@ -3683,7 +3705,7 @@ try {
 
     def test_opencode_batch_hold_ready_and_already_received_prompt_counts(self):
         held_ids = self.seed_cycle_batch(materialize_second=False, member_count=24)
-        held = self.run_plugin(self.IDLE_THEN_WAIT)
+        held = self.run_plugin(self.IDLE_THEN_WAIT, quick_look=True)
         self.assertEqual(held["prompts"], [])
         self.assertTrue(all(PD.read(self.root, self.SID, did)["state"] == "pending"
                             for did in held_ids[:1]))
@@ -3715,7 +3737,7 @@ try {
         native_body = SWEEP.delivery_context([(self.root, [
             {**record, SWEEP.STORAGE_KEY: self.SID} for record in received_records])])
         already_received = self.run_plugin(
-            self.IDLE_THEN_WAIT,
+            self.IDLE_THEN_WAIT, quick_look=True,
             native_messages=[{"info": {"sessionID": self.SID, "role": "user"},
                               "parts": [{"type": "text", "text": native_body}]}])
         self.assertEqual(already_received["prompts"], [])
@@ -3779,7 +3801,15 @@ try {
             native_node.symlink_to(shutil.which("node"))
         return str(native_node)
 
-    def admitted_plugin_script(self, script, *, selection=True):
+    # The carrier looks at a resting session every 5 s, and these drivers wait for that look.
+    # In their own process it comes every 0.5 s; what one look does and may take is unchanged.
+    QUICK_LOOK = r'''
+const nativeInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => nativeInterval(fn, ms === 5000 ? 500 : ms, ...args);
+globalThis.quickLook = true;
+'''
+
+    def admitted_plugin_script(self, script, *, selection=True, quick_look=False):
         # A private Node process with a synthetic process-bound TUI selection
         # and native SDK responses. The production plugin/root reader is exact.
         prelude = r'''
@@ -3798,11 +3828,12 @@ if (WRITE_SELECTION) carrierFs.writeFileSync(`${selection}/${process.pid}-${ownS
     response: {ok: true, status: 200}}),
   status: async () => ({data: {}, response: {ok: true, status: 200}}),
 '''
-        return prelude + script.replace("const session = {", "const session = {" + api, 1)
+        return (prelude + (self.QUICK_LOOK if quick_look else "")
+                + script.replace("const session = {", "const session = {" + api, 1))
 
     def run_plugin(self, body, *, prompt_async="accept", restored_selector=False,
                    extra_env=None, native_messages=None, claim_change=False, claim_expire=False,
-                   claim_receipt=False, late_native_text=None):
+                   claim_receipt=False, late_native_text=None, quick_look=False):
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         if restored_selector:
             fixture = self.root.parent / "restored-plugin/adapters/opencode/plugins/hearting-guards.js"
@@ -3894,7 +3925,8 @@ console.log(JSON.stringify({prompts, logs}));
                 "p.received_ack_identity(after,sid,did)==identity")
         if extra_env:
             env.update(extra_env)
-        run = subprocess.run([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(js)],
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e",
+                              self.admitted_plugin_script(js, quick_look=quick_look)],
                              env=env, cwd=str(self.root),
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -3905,7 +3937,10 @@ const out = {env: {}};
 await hooks["shell.env"]({sessionID: "ses-oc-parent"}, out);
 globalThis.carrierEnv = out.env.AGENT_PARENT_COMPLETION_CARRIER;
 await hooks.event({event: {type: "session.idle", properties: {sessionID: "ses-oc-parent"}}});
-for (let i = 0; i < 200; i++) {
+// With a quick look: the idle event's pass and a timer's pass both ended without a prompt.
+const twoPassesEnded = () => globalThis.quickLook && logs.filter(row => row.service === "hearting-completion-carrier"
+  && row.extra?.stage === "skip" && row.extra?.reason !== "delivery-in-flight").length >= 2;
+for (let i = 0; i < 200 && !twoPassesEnded(); i++) {
   await new Promise(r => setTimeout(r, 50));
   if (prompts.length || logs.some(row => row.service === "hearting-completion-carrier"
       && row.extra?.stage === "settle" && row.extra?.reason === "native-receipt-before-send")) break;
@@ -4034,7 +4069,7 @@ console.log(JSON.stringify({prompts, logs}));
         self.assertIn("\n" + marker, carrier_body)
         messages = [{"info": {"sessionID": self.SID, "role": "user"},
                      "parts": [{"type": "text", "text": carrier_body}]}]
-        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=messages)
+        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=messages, quick_look=True)
         self.assertEqual(result["prompts"], [])
         self.assertEqual(self.state(), "acked")
         self.assertEqual(PD.read(self.root, self.SID, did)["attempts"], 1)
@@ -4648,7 +4683,7 @@ console.log(JSON.stringify({prompts, logs}));
         native = [{"info": {"sessionID": self.SID, "role": "user"},
                    "parts": [{"type": "text", "text": prior_body}]}]
 
-        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=native)
+        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=native, quick_look=True)
 
         self.assertEqual(result["prompts"], [])
         self.assertEqual(PD.read(self.root, self.SID, first_id)["state"], "acked")
@@ -4741,6 +4776,7 @@ console.log(JSON.stringify({prompts, logs}));
                     record.pop("claim_deadline_ns", None)
                 else:
                     record["claim_deadline_ns"] = deadline
+                record["claimed_at_ns"] = now_ns - 2  # on the clock `settle_at` reads
                 path.write_text(json.dumps(record), encoding="utf-8")
                 result = self.settle_at(handed, now_ns)
                 if valid:
@@ -5002,14 +5038,19 @@ const session = {messages: async () => ({data: nativeMessages}), promptAsync: as
 const hooks = await AgentHarnessGuards({client: {app: {log: async (entry) => {logs.push(entry.body)}}, session}, directory: process.cwd()});
 await hooks["shell.env"]({sessionID: "ses-oc-parent"}, {env: {}});
 await hooks.event({event: {type: "session.idle", properties: {sessionID: "ses-oc-parent"}}});
-await new Promise(r => setTimeout(r, WAIT));
+const rootsKnown = () => logs.some(row => row.extra?.stage === "roots" && row.extra?.reason === "resolved");
+if (WARM) {
+  for (let i = 0; i < 300 && !rootsKnown(); i++) await new Promise(r => setTimeout(r, 50));
+  await new Promise(r => setTimeout(r, 1000));
+}
 console.log("ready");
 for (let i = 0; i < 200 && !prompts.length; i++) await new Promise(r => setTimeout(r, 100));
 await new Promise(r => setTimeout(r, 1000));
 hooks.dispose();
 console.log(JSON.stringify({prompts, logs}));
-'''.replace("WAIT", "5500" if cached_roots else "0")
-                node = subprocess.Popen([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(script)],
+'''.replace("WARM", json.dumps(cached_roots))
+                node = subprocess.Popen([self.native_node(), "--input-type=module", "-e",
+                                         self.admitted_plugin_script(script, quick_look=True)],
                                         env=env, cwd=self.root, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
                 try:
@@ -5059,7 +5100,8 @@ console.log(JSON.stringify({prompts}));
 process.exit(0);
 '''
         self.env()
-        node = subprocess.Popen([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(js)],
+        node = subprocess.Popen([self.native_node(), "--input-type=module", "-e",
+                                 self.admitted_plugin_script(js, quick_look=True)],
                                 env=self.env(), cwd=str(self.root),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -6284,6 +6326,148 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
                              for line in context.splitlines()), 1)
         self.assertEqual(PD.read(self.root, "sess-A", gate["delivery_id"])["state"], "pending")
         self.assertEqual(self._state(record), ("expired", "recipient-session-replaced"))
+
+
+class OpenCodeRunnerDutyRecordTest(unittest.TestCase):
+    """The resident runner's retained duty makes the record an OpenCode close missed.
+
+    The plugin tick only delivers records that already exist, in the shape an
+    older plugin process already sends (`recipients`, empty stdin); the duty
+    retained for the execution is what runs the shared creator.
+    """
+
+    SID = "ses-opencode-runner-duty"
+    SUCCESSOR = "ses-opencode-successor"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.attempt = "att-opencode-runner-duty"
+        self.jobs.write_text(
+            "t\topen\t/repo\t/wt\tchild\t"
+            "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
+            "execution_surface=registered-headless,registered_worker=1,"
+            "fallback_hop=same-harness-headless,worker_type=stage,unit=qa/test,"
+            "launch_claimed=1,launch_outcome=never-launched,"
+            "parent_completion_delivery=opencode-turn,"
+            f"attempt_id={self.attempt},parent_sid={self.SID},harness=opencode\n")
+        import dispatch_registry_cache
+        dispatch_registry_cache.clear_cache()
+        self.addCleanup(dispatch_registry_cache.clear_cache)
+
+    def _close(self):
+        import dispatch_contract
+        self.assertTrue(dispatch_contract.close_attempt_row(self.jobs, self.attempt, "dead-exact-pid"))
+        import dispatch_registry_cache
+        dispatch_registry_cache.clear_cache()
+
+    def _recipients(self, session=None):
+        # The old plugin's call shape: no create field, stdin closed empty.
+        output = io.StringIO()
+        with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                mock.patch.object(sys, "stdin", io.StringIO("")), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(SWEEP.main(["recipients", "--recipient-kind", "opencode-turn",
+                                         "--session", session or self.SID]), 0)
+        return json.loads(output.getvalue())
+
+    def _records(self):
+        return list((self.root / "pending-delivery").glob("*/*.json"))
+
+    def _store(self):
+        return peer_obligations.ObligationStore(self.root)
+
+    def _duty(self):
+        for duty in self._store().list():
+            if (duty.get("intent") or {}).get("kind") == "registered-batch" \
+                    and (duty.get("intent") or {}).get("identity", {}).get("attempt_id") == self.attempt:
+                return duty
+        return None
+
+    def _resume(self, **patches):
+        peer_steward = sys.modules.get("peer_steward") or _load(
+            "peer_steward", HERE / "peer-steward.py")
+        peer_steward._RETAINED_RECORD_MEMO.clear()
+        duty = self._duty()
+        self.assertIsNotNone(duty)
+        with mock.patch("peer_address.presence", return_value="unknown"), patches.get("extra", contextlib.nullcontext()):
+            peer_steward._resume_registered_obligation(duty, self._store())
+
+    def test_the_old_plugin_tick_makes_no_record_and_reads_no_registry(self):
+        import dispatch_registry_cache
+        views = mock.patch.object(dispatch_registry_cache, "registry_view",
+                                  wraps=dispatch_registry_cache.registry_view)
+        with views as counted:
+            first = self._recipients()
+            steady = counted.call_count
+            again = self._recipients()
+        self.assertEqual(first["delivery_ids"], [])
+        self.assertEqual(again["delivery_ids"], [])
+        self.assertNotIn("creating", again)
+        self.assertEqual(self._records(), [])
+        # Nothing owed: the steady tick builds no registry view (the full read
+        # a creation scan needs), exactly as before the creation ask existed.
+        self.assertEqual(counted.call_count, steady)
+
+    def test_activation_retains_the_duty_for_a_running_execution(self):
+        self.assertIsNone(self._duty())
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self.assertIsNotNone(self._duty())
+
+    def test_the_runner_duty_makes_an_approved_record_once_and_the_tick_delivers_it(self):
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self._close()
+        self._resume()
+        self.assertEqual(len(self._records()), 1)
+        record = json.loads(self._records()[0].read_text(encoding="utf-8"))
+        # A second runner pass makes no second record.
+        self._resume()
+        self.assertEqual(len(self._records()), 1)
+        # The old-shape tick names the made record; the pending store's claim
+        # takes it exactly once (a second claim is refused while leased).
+        self.assertEqual(self._recipients()["delivery_ids"], [record["delivery_id"]])
+        claimed = PD.claim(self.root, self.SID, record["delivery_id"],
+                           claim_owner="sweep-carrier", lease_seconds=30, jobs=self.jobs)
+        self.assertEqual(claimed["delivery_id"], record["delivery_id"])
+        with self.assertRaises(PD.PendingDeliveryError):
+            PD.claim(self.root, self.SID, record["delivery_id"],
+                     claim_owner="second-carrier", lease_seconds=30, jobs=self.jobs)
+
+    def test_an_unapproved_result_makes_no_record_until_it_is_admitted(self):
+        import dispatch_completion_join as join
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self._close()
+        with mock.patch.object(join, "owner_delivery_admission", return_value="pending"):
+            self._resume()
+        self.assertEqual(self._records(), [])
+        self._resume()
+        self.assertEqual(len(self._records()), 1)
+
+    def test_a_successor_only_session_receives_the_record_made_for_its_predecessor(self):
+        # The duty was retained at launch, addressed to the original session.
+        # The original is then gone (no tick ever runs for it); only the
+        # successor's runner pass and tick remain.
+        import dispatch_seat_handover as handover
+        SWEEP.activate(self.root, "opencode-turn", self.SID, request_recovery=False)
+        self._close()
+        with mock.patch.object(handover, "_effective", return_value=(self.SUCCESSOR, "opencode")):
+            self._resume()
+        self.assertEqual(len(self._records()), 1)
+        record = json.loads(self._records()[0].read_text(encoding="utf-8"))
+        bound = frozenset({self.attempt})
+        with mock.patch.object(handover, "storage_recipients",
+                               return_value=[(self.SUCCESSOR, None), (self.SID, bound)]):
+            self.assertEqual(self._recipients(self.SUCCESSOR)["delivery_ids"],
+                             [record["delivery_id"]])
+        # Stored under the original session, claimed once from there.
+        claimed = PD.claim(self.root, self.SID, record["delivery_id"],
+                           claim_owner="successor-carrier", lease_seconds=30, jobs=self.jobs)
+        self.assertEqual(claimed["delivery_id"], record["delivery_id"])
+        with self.assertRaises(PD.PendingDeliveryError):
+            PD.claim(self.root, self.SID, record["delivery_id"],
+                     claim_owner="second-carrier", lease_seconds=30, jobs=self.jobs)
 
 
 if __name__ == "__main__":

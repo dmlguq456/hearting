@@ -435,6 +435,39 @@ class SubdivisionContractTest(unittest.TestCase):
                     (CR.completion_dir(route["route_id"]) / "execute.json").is_file()
                 )
 
+    def test_commit_refusal_names_a_next_step_that_clears_it(self):
+        # An owner who committed the slices' work before recording completion must be
+        # able to follow the refusal text as printed and finish the gate.
+        import re
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            worktree, route, node, manifest_path = self._fixture(td)
+            git = ["git", "-C", str(worktree)]
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+            manifest = SSC.load_manifest(manifest_path, route=route, node=node)
+            jobs_path = Path(td) / "jobs.log"
+            self._write_jobs(jobs_path, route, manifest)
+            evidence = Path(td) / "evidence.md"
+            evidence.write_text("execute done\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs_path)}):
+                self._admit(route, node, manifest)
+                for session in manifest["sessions"]:
+                    Path(session["fixed_files"][0]).write_text("slice edit\n", encoding="utf-8")
+                subprocess.run([*git, "add", "-A"], check=True)
+                subprocess.run([*git, "commit", "-q", "-m", "slice commit"], check=True)
+                with patch_split(CR, "record_degradation"):
+                    with self.assertRaisesRegex(ValueError, "^subdivision-commit-attempted: ") as refused:
+                        CR.complete_subsession_stage(route, node, "execute", evidence, manifest_path, jobs_path)
+                message = str(refused.exception)
+                self.assertNotIn("\n", message)
+                self.assertRegex(message, "record this completion first and commit after")
+                command = re.search(r"`git (reset --soft [0-9a-f]{40})`", message)
+                self.assertIsNotNone(command, message)
+                subprocess.run([*git, *command.group(1).split()], check=True)
+                _marker, status = CR.complete_subsession_stage(
+                    route, node, "execute", evidence, manifest_path, jobs_path)
+                self.assertEqual(status["status"], "stage-gate-aggregated")
+
     def test_b2_owner_post_quiescence_commit_is_not_a_slice_commit(self):
         # B2: judging "a slice committed" from "HEAD moved at all" refused the
         # OWNER's own commit. SD-103 has the owner commit once after quiescence

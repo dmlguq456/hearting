@@ -317,7 +317,7 @@ class QuickSupervisedCommand(unittest.TestCase):
     def test_registration_opens_input_only_for_a_supervised_delivery(self):
         with unittest.mock.patch("dispatch_owner_input.initialize_owner_input") as init:
             WH.initialize_supervised_owner_input(self.args(), Path("/tmp/jobs.log"))
-            init.assert_called_once_with(Path("/tmp/jobs.log"), "att-quick", "claude-next-turn")
+            init.assert_called_once_with(Path("/tmp/jobs.log"), "att-quick", "claude-active-turn")
         for delivery in ("one-shot", "poll-fallback"):
             with unittest.mock.patch("dispatch_owner_input.initialize_owner_input") as init:
                 WH.initialize_supervised_owner_input(self.args(resolved_completion_delivery=delivery), Path("/tmp/jobs.log"))

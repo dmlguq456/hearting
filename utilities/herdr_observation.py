@@ -22,8 +22,14 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
+import process_row
+from process_row import process_namespace_identity
+
 
 HERDR_API_PROTOCOL = 22
+# Herdr 0.7.0. An older server cannot name a pane's foreground processes, so no
+# conversation id can be proven to belong to one of its panes.
+PANE_PROCESS_PROTOCOL = 14
 _API_LINE_LIMIT = 16 * 1024 * 1024
 _SNAPSHOT_OVERLAP_ATTEMPTS = 2
 _EVENT_DRAIN_FRAME_LIMIT = 256
@@ -108,6 +114,12 @@ def pane_census(*, session: str | None = None,
         payload = json.loads(proc.stdout or "")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return None
+    panes = _pane_rows(payload)
+    return None if panes is None else PaneCensus(server, panes, time.monotonic())
+
+
+def _pane_rows(payload) -> tuple[dict, ...] | None:
+    """The panes of one whole, well-shaped ``pane.list`` answer, else None."""
     result = payload.get("result") if isinstance(payload, dict) else None
     rows = result.get("panes") if isinstance(result, dict) else None
     if not isinstance(rows, list):
@@ -120,7 +132,7 @@ def pane_census(*, session: str | None = None,
             return None
         seen.add(pane_id)
         panes.append(dict(row))
-    return PaneCensus(server, tuple(panes), time.monotonic())
+    return tuple(panes)
 
 
 def confirms_absence(census: PaneCensus | None, pane_id: str,
@@ -317,6 +329,44 @@ def _request_once(socket_path: str, method: str, params: dict, *, timeout: float
         client.close()
 
 
+@dataclass(frozen=True)
+class ServerVersion:
+    version: str
+    protocol: int
+
+    def __str__(self) -> str:
+        return f"Herdr {self.version} (API protocol {self.protocol})"
+
+
+def server_version(socket_path: str, *, timeout: float = 0.35,
+                   connector=None) -> ServerVersion | None:
+    """The version this socket's own server gives in its ``ping`` answer, else None.
+
+    Every protocol answers ``ping``, so it tells a server whose version has no
+    observation read here from one that could not be read now."""
+    try:
+        response = _request_once(socket_path, "ping", {}, timeout=timeout, connector=connector)
+    except (OSError, ValueError, TimeoutError, ConnectionError):
+        return None
+    result = response.get("result")
+    if not isinstance(result, dict) or result.get("type") != "pong":
+        return None
+    version, protocol = result.get("version"), result.get("protocol")
+    if not isinstance(version, str) or not version.strip() or type(protocol) is not int:
+        return None
+    return ServerVersion(version.strip()[:40], protocol)
+
+
+def server_panes(socket_path: str, *, timeout: float = 0.35,
+                 connector=None) -> tuple[dict, ...] | None:
+    """Every pane of exactly this socket's server, under any protocol; None when unread."""
+    try:
+        return _pane_rows(_request_once(socket_path, "pane.list", {}, timeout=timeout,
+                                        connector=connector))
+    except (OSError, ValueError, TimeoutError, ConnectionError):
+        return None
+
+
 class ObservationTransport:
     """One endpoint-local subscribe-before-snapshot connection.
 
@@ -341,6 +391,10 @@ class ObservationTransport:
         # Why the latest ``observe`` returned None; the collector records it so
         # a failed round names its cause (None after a complete view).
         self.last_failure: str | None = None
+        # The server's version when the last failed round found that it speaks another
+        # protocol; None while the version is the one read here or is unknown.
+        self.unsupported: str | None = None
+        self._refused = False   # the server answered this round, but not as this protocol does
         self._lock = threading.RLock()
 
     def _failed(self, why, exc=None):
@@ -388,6 +442,7 @@ class ObservationTransport:
             self._socket = client
             return True
         except (OSError, ValueError, TimeoutError, ConnectionError) as exc:
+            self._refused = isinstance(exc, ValueError)
             self._failed("subscribe", exc)
             client.close()
             self._buffer.clear()
@@ -400,9 +455,11 @@ class ObservationTransport:
             response = _request_once(self.socket_path, "session.snapshot", {},
                                      timeout=self.timeout, connector=self._connector)
         except (OSError, ValueError, TimeoutError, ConnectionError) as exc:
+            self._refused = isinstance(exc, ValueError)
             self._failed("snapshot", exc)
             return None
         if "error" in response:
+            self._refused = True
             self._failed("snapshot refused")
             return None
         result = response.get("result")
@@ -412,6 +469,7 @@ class ObservationTransport:
                 or snapshot.get("protocol") != HERDR_API_PROTOCOL
                 or not isinstance(snapshot.get("panes"), list)
                 or not isinstance(snapshot.get("agents"), list)):
+            self._refused = True
             self._failed("snapshot malformed")
             return None
         agents = tuple(dict(agent) for agent in snapshot["agents"]
@@ -526,18 +584,30 @@ class ObservationTransport:
     def _synchronize(self):
         # One initial attempt plus one recovery attempt. A broken endpoint never
         # traps Fleet's basic process/resource scan in reconnect backoff.
+        unsupported = None
         for _attempt in range(2):
             self._close_socket()
             self._state.reconnect()
-            if not self._subscribe():
-                continue
-            if self._consistent_snapshot():
-                return True
-            else:
+            self._refused = False
+            if self._subscribe():
+                if self._consistent_snapshot():
+                    self.unsupported = None
+                    return True
                 self._close_socket()
+            unsupported = self._other_protocol() if self._refused else None
+            if unsupported:
+                self._failed("not observable: " + unsupported)
+                break
+        self.unsupported = unsupported
         self._close_socket()
         self._state.reconnect()
         return False
+
+    def _other_protocol(self) -> str | None:
+        """The server's version when its refusal comes from speaking another protocol."""
+        server = server_version(self.socket_path, timeout=self.timeout,
+                                connector=self._connector)
+        return str(server) if server and server.protocol != HERDR_API_PROTOCOL else None
 
     def observe(self) -> ObservationView | None:
         with self._lock:
@@ -622,20 +692,15 @@ class ObservationTransport:
 
 
 def _native_status_path(endpoint: str, pane_id: str, harness: str, session_id: str) -> Path:
-    from dispatch_contract import stable_state_root
+    # OpenCode waits for each record: the light module, not all of `dispatch_contract`.
+    from dispatch_contract_roots import stable_state_root
     key = "\0".join((endpoint_name(endpoint), pane_id, harness, session_id)).encode()
     return stable_state_root(os.environ) / "herdr-observation" / "native-turn" / (sha256(key).hexdigest() + ".json")
 
 
 def _process_start_ticks(pid: int) -> str | None:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        fields = stat[stat.rindex(")") + 1:].split()
-        if fields[0] in {"Z", "X"} or not fields[19].isdigit():
-            return None
-        return fields[19]
-    except (OSError, ValueError, IndexError):
-        return None
+    row = process_row.row(pid)
+    return None if row is None or row["state"] in {"Z", "X"} or not row["start"].isdigit() else row["start"]
 
 
 def record_native_status(payload: dict, *, now: float | None = None) -> bool:
@@ -656,11 +721,8 @@ def record_native_status(payload: dict, *, now: float | None = None) -> bool:
             or status not in {"idle", "working", "blocked", "unknown"}
             or _process_start_ticks(pid) != pid_start):
         return False
-    try:
-        namespace = os.readlink(f"/proc/{pid}/ns/pid")
-        if namespace != os.readlink("/proc/self/ns/pid"):
-            return False
-    except OSError:
+    namespace = process_namespace_identity(pid)
+    if not namespace or namespace != process_namespace_identity():
         return False
     observed_at = payload.get("observed_at", time.time() if now is None else now)
     if type(observed_at) not in (float, int) or not (0 < observed_at < float("inf")):
@@ -698,12 +760,7 @@ def record_native_status(payload: dict, *, now: float | None = None) -> bool:
 
 
 def _process_parent(pid: int) -> int | None:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        fields = stat[stat.rindex(")") + 1:].split()
-        return int(fields[1])
-    except (OSError, ValueError, IndexError):
-        return None
+    return (process_row.row(pid) or {}).get("parent")
 
 
 def _is_descendant(pid: int, ancestor: int, *, depth: int = 6) -> bool:
@@ -747,15 +804,14 @@ def read_native_status(endpoint: str, pane: str, harness: str, session_id: str,
                 or current - row["observed_at"] < 0
                 or (max_age is not None and current - row["observed_at"] > max_age)
                 or _process_start_ticks(pid) != pid_start
-                or row.get("pid_namespace") != os.readlink(f"/proc/{pid}/ns/pid")
-                or row.get("pid_namespace") != os.readlink("/proc/self/ns/pid")):
+                or not process_namespace_identity(pid) == row.get("pid_namespace") == process_namespace_identity()):
             return None
         writer, writer_start = row.get("pid"), row.get("pid_start")
         if writer == pid and writer_start == pid_start:
             return row
         if (type(writer) is int and writer > 1 and isinstance(writer_start, str)
                 and _process_start_ticks(writer) == writer_start
-                and os.readlink(f"/proc/{writer}/ns/pid") == row["pid_namespace"]
+                and process_namespace_identity(writer) == row["pid_namespace"]
                 and _is_descendant(writer, pid)):
             return row
         return None

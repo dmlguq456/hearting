@@ -220,7 +220,8 @@ hearting run capability-route compose --start --shape solo --capability autopilo
   보인다. 안의 `direct`(내가 직접)·`dispatch`(내가 띄운 일)·`request`
   (주고받은 요청) 구역과, 예약 작업 줄(`◷` 예정, `✓` 실행됨, `✕` 실패)이
   여기 있다. 소통 탭에는 세션 간 토론 상자와 주고받은 요청·메시지가
-  보인다. 기록 탭은 저장된 기억과 백로그를 보여 주며, 새 기억이
+  보인다. 끝나고 사라진 토론과 요청은 MESSAGES 팝업(`r`) 맨 아래 「지난 것」에서
+  7일 동안 다시 읽는다. 기록 탭은 저장된 기억과 백로그를 보여 주며, 새 기억이
   저장되면 점이 붙는다.
 - **RESOURCES**: 호스트별 CPU·GPU 사용량과 메모리, 어느 세션이 GPU를 잡고
   있는지(`[12]` 같은 번호). 처음엔 접혀 있고, `RESOURCES`를 누르면 펼친다.
@@ -245,7 +246,9 @@ Fleet의 할당 방식 등을 여기서 바꾼다: `↑↓` 이동, `Tab` 그룹
 `fleet`을 열면 첫 화면이 OVERVIEW다. 맨 위 줄에는 호스트 이름, 상태별
 집계(`⠏` 일하는 중, `●` 쉬는 중, `◑` 답 대기), 하팅 판 번호와 시각이
 보이고, 그 아래 런타임별 사용량 요약이 붙는다(`u`를 누르면 더 보인다).
-왼쪽에는 화면 목록(VIEWS)과 프로젝트별 세션 나무가 있다.
+왼쪽에는 화면 목록(VIEWS: OVERVIEW · PEERS · ROUTES · QUESTIONS · HISTORY)과
+프로젝트별 세션 나무가 있다. RESOURCES는 왼쪽 아래 상자를 눌러 열고,
+MODELS · MEMORY · SYSTEM은 맨 아랫줄에 있다. `Tab`은 모든 화면을 차례로 돈다.
 
 가운데 OVERVIEW 행은 한 세션씩 이렇게 읽는다:
 
@@ -258,6 +261,11 @@ Fleet의 할당 방식 등을 여기서 바꾼다: `↑↓` 이동, `Tab` 그룹
 기호·번호·감독 표시·런타임·모델·노력·문맥 게이지와 %·제목·나이 순이다.
 프로젝트 구분 줄(`┈ 이름/ ┈`) 뒤에는 그 묶음의 열린 요청과 답 대기 건수가
 붙는다. 행을 펼치면 마지막으로 입력한 말과 받은 메시지가 보인다.
+
+감독받는 세션은 감독 바로 아래에 `└`로 들여 쓴다. 넓은 창에서는 나이 앞에
+`LINK` 칸이 있어 열린 관계 중 가장 급한 하나를 적는다: `→ [b2] 요청 15m`은 [b2]의
+답을 15분째 기다린다는 뜻이고, `←`는 내가 답할 요청, `⚑`는 감독하는 세션이다.
+여럿이면 `+N`을 붙인다. 창이 좁으면 LINK부터 빠진다.
 
 행 끝에 붙는 표시 두 가지가 있다. `옛판`은 아직 옛 판의 셸로 떠 있는
 창이고, `번호`는 화면에 보이는 번호가 실제와 어긋난 자리다. 화면 위쪽
@@ -453,6 +461,33 @@ hearting run peer-steward retire <이름|창>
 - **`verify` 종료 코드**: `0` 전부 통과 · `1` 실행 실패 · `2` 검사 실패 ·
   `3` 차단됨(실행 중인 런타임이나, 덮으면 안 되는 실제 파일이 있음) ·
   `4` 어긋남 감지 · `64` 사용법 오류(`docs/INSTALL_LAYOUT.md`).
+- **서버를 재부팅하면 누가 `herdr`를 칠 때까지 모든 작업이 멈춤**:
+  `hearting session autostart enable`을 한 번 실행한다. 다음 부팅부터 systemd
+  사용자 서비스 하나(`~/.config/systemd/user/hearting-herdr.service`)가
+  `herdr server`를 켜고, Herdr가 저장해 둔 창과 대화를 다시 열면 돌던 작업이
+  이어진다. 아무도 보지 않을 때도 사용량이 들기 때문에 기본은 꺼짐이다. 지금
+  떠 있는 Herdr는 켤 때도 끌 때도 건드리지 않는다. `status`로 보고 `disable`로
+  되돌린다. 로그인 전에 켜지려면 `loginctl enable-linger`가 필요하며, 빠져
+  있으면 명령이 알려 준다. 어느 창에서 켜도 같은 파일이 된다. `PATH`에는
+  하팅과 Herdr가 설치된 곳과 시스템 기본값만 적고, 나머지는 창마다 셸 설정
+  (`.zshrc` 등)이 더한다. Herdr의 설치 위치가 바뀌면 `enable`을 다시 실행한다.
+  macOS나 컨테이너처럼 systemd 사용자 관리자가 없는 곳에서는 까닭만 한 줄로
+  말하고 아무것도 하지 않는다.
+- **서버가 멈춰서 Herdr 작업 공간을 다른 호스트에서 되살리고 싶음**:
+  `hearting session recovery list`로 동기화된 복구 기록을 보고,
+  `hearting session recovery restore --record <출처> --into <새 짧은 경로>`를
+  먼저 점검(기본은 드라이런)한 뒤 `--apply`로 새 격리 루트를 만든다. 레이아웃과
+  세션 ID 매핑은 기록만으로 복원되고, 대화 원본은 제한된 백업 경로에서만
+  온다. `list`와 `restore --record`는 먼저 `mem sync`로 원격의 최근 상태를
+  가져오고(`--no-fetch`로 끔), 실패하면 로컬 저장소를 쓴다고 표시한다.
+  평소에는 systemd 사용자 타이머(60초)로
+  `hearting session recovery snapshot --publish-record --cadence`를 돌려 둔다.
+  레이아웃·세션 ID 기록은 바뀐 때만 쓰고(변화 없음 → 쓰기 없음, 연속 변경은
+  기본 30초로 묶음), 대화 원본 전체 세대는 별도 주기(기본 30분)다. 출력은
+  `saved_age`(기록)·`transcript_saved_age`(대화)·`remote`(원격 확인 나이,
+  모르면 `remote-confirmation-unsupported`)를 따로 보여 주며 원격 지연 한도는
+  약속하지 않는다. 절차·되돌리기·한계는
+  `core/references/herdr-host-recovery.md`가 정본이다.
 - **체크섬이 맞지 않음**: 내려받기 중 손상이다. 설치를 다시 시도한다.
   검증은 전송 손상을 잡고, 진위는 GitHub Release와 HTTPS가 앵커다.
 

@@ -25,6 +25,8 @@ class NavState:
     owner_note: object = field(default=None, repr=False)
     owner_receipts: tuple = field(default=(), repr=False)
     owner_note_restore_target: object = field(default=None, repr=False, compare=False)
+    now_view: object = field(default=None, repr=False)
+    row_action: tuple = ()                # the unfolded row's action ↑↓ chose; empty is its first
 
     def fold_map(self):
         return dict(self.folds)
@@ -44,13 +46,18 @@ class NavState:
         values.pop("owner_note", None)
         values.pop("owner_receipts", None)
         values.pop("owner_note_restore_target", None)
+        values.pop("now_view", None)
+        values.pop("row_action", None)
         for key in ("folds", "scroll", "drag"):
             values[key] = tuple(tuple(item) for item in values.get(key, ()))
         values["parents"] = tuple(values.get("parents", ()))
         return cls(**values)
 
 
-VIEWS = ("OVERVIEW", "PEERS", "ROUTES", "QUESTIONS", "HISTORY", "COMPUTE", "MEMORY", "MODELS", "SYSTEM")
+MENU_VIEWS = ("OVERVIEW", "PEERS", "ROUTES", "QUESTIONS", "HISTORY")     # the VIEWS list: what the fleet is made of
+UTILITY_VIEWS = ("MODELS", "MEMORY", "SYSTEM")                           # the one row at the foot of the left column
+# The Tab order, as the left column reads from top to bottom (COMPUTE is its RESOURCES box).
+VIEWS = MENU_VIEWS + ("COMPUTE",) + UTILITY_VIEWS
 
 
 _MODEL_FIND_FOLDS = ("ui:mfind", "ui:mfocus", "ui:mcursor")
@@ -1139,10 +1146,22 @@ def reduce(state, event, frame=None):
     if (after.scope, after.view) != (before.scope, before.view):
         # A generation pick belongs to the page it was made on.
         folds = {key: value for key, value in folds.items() if not key.startswith("ui:gen:")}
+    if (after.scope, after.view, after.folds) != (before.scope, before.view, before.folds):
+        after = replace(after, row_action=())
     # The open OVERVIEW session is a view-local fold; it is not cleared by moving away.
     after = replace(after, opened=str(folds.get("sopen:OVERVIEW") or ""),
                     folds=tuple(sorted(folds.items())))
     return after, effects
+
+
+def row_actions(frame):
+    """The actions of the unfolded row as drawn (``owner-note.open``, ``now-view.open``), in reading order."""
+    return sorted((hit for hit in getattr(frame, "hits", ())
+                   if hit.action[:1] in (("owner-note.open",), ("now-view.open",))), key=lambda hit: (hit.y, hit.x0))
+
+
+def row_action_key(action):
+    return (action[0], action[1].attempt)
 
 
 def _reduce(state, event, frame=None):
@@ -1154,6 +1173,9 @@ def _reduce(state, event, frame=None):
     if state.owner_note is not None:
         from .owner_note import edit
         return edit(state, key) if kind == "key" else (state, ())
+    if state.now_view is not None:
+        from .now_view import edit
+        return edit(state, event, frame)
     if kind in ("click", "action"):
         action = tuple(event.get("action", ()))
         if not action:
@@ -1163,6 +1185,9 @@ def _reduce(state, event, frame=None):
             if isinstance(action[1], Target):
                 return replace(state, owner_note=Draft(action[1]), drag=()), ()
             return state, ()
+        if action[0] == "now-view.open" and len(action) == 2:
+            from .now_view import NowView
+            return replace(state, now_view=NowView(action[1]), drag=()), ()
         if action[0] in ("view", "tab") and len(action) > 1:
             view = str(action[1])
             folds = state.folds
@@ -1689,6 +1714,13 @@ def _reduce(state, event, frame=None):
             current = min(maximum, current + max(1, page))
         offsets["pane"] = current
         return replace(state, scroll=tuple(sorted(offsets.items()))), ()
+    actions = row_actions(frame) if state.view == "ROUTES" and state.scope == "-" else []
+    chosen = next((index for index, hit in enumerate(actions)
+                   if row_action_key(hit.action) == state.row_action), 0)
+    if key in ("up", "down") and 0 <= chosen + (1 if key == "down" else -1) < len(actions):
+        # An unfolded row with more than one action: ↑↓ choose among them before they leave the row.
+        hit = actions[chosen + (1 if key == "down" else -1)]
+        return replace(state, row_action=row_action_key(hit.action)), ()
     if key in ("up", "down"):
         order = tuple(str(item) for item in event.get("order", ()))
         if not order:
@@ -1720,9 +1752,8 @@ def _reduce(state, event, frame=None):
     if key in ("/", "F"):
         return state, (("command", "filter" if key == "/" else "feed"),)
     if key in ("enter", "\n"):
-        note = next((hit for hit in getattr(frame, "hits", ()) if hit.action[:1] == ("owner-note.open",)), None)
-        if note is not None:
-            return reduce(state, {"type": "click", "action": note.action}, frame)
+        if actions:
+            return reduce(state, {"type": "click", "action": actions[chosen].action}, frame)
         hit = event.get("hit")
         action = hit.action if hasattr(hit, "action") else hit
         if state.scope == "-" and not action:

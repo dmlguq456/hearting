@@ -92,6 +92,25 @@ remote holds only immutable operation objects under `protocol/v2/ops/`, never
 executable content, so the exchange repository is a data channel and never an
 instruction source.
 
+A newly joined device may still lack settings of your own, and Hearting does
+not know which those are. Name a command of yours that does in
+`${XDG_CONFIG_HOME:-$HOME/.config}/hearting/personal-setup.json`:
+
+```json
+{"command": ["python3", "~/my-check.py"]}
+```
+
+`harness memory join` runs it once at its end and shows what it found;
+`harness verify` shows the same later. The command runs without a shell, from
+your home directory, for at most 30 seconds. It prints one finding a line —
+`differs <path>`, `missing <what> <name>`, or `optional <what> <name>`; any
+other line is shown as it is — and exits 1 when something differs or is
+missing, else 0. Keep secret values out of both the command and what it
+prints. Hearting only shows the answer: it changes no setting, and the result
+and exit code of the join and of `verify` stay the same whatever the check
+does. On a device where no check is named, the join says so in one line and
+`verify` says nothing.
+
 ## User model configuration
 
 Every adapter ships its release default at
@@ -335,7 +354,8 @@ Remote hosts and detached runs still require inventory configuration.
 
 Every user-owned configuration file the harness reads is registered in
 `tools/install/user_config.py`: the compute-host inventory, the dispatch
-routing policy, the report bundle root, the memory exchange policy, and each
+routing policy, the report bundle root, the memory exchange policy, your own
+check of a new device, and each
 runtime's `agent-config/models.conf`, plus Fleet title preferences. `harness install` prints this registry
 at the end of a run, `harness verify` checks the surfaces that can be invalid,
 and `harness config status [--verbose] [--json]` repeats the same view on
@@ -384,6 +404,8 @@ Change this single value to `ko`/`Korean` or `en`/`English` to set the language
 of both the title and NOW (`FLEET_NOW_LANG` still wins). Korean/Japanese/Chinese titles use at
 most 20 characters, English titles at most 40 characters and 3–6 words.
 Absent or invalid preferences use `auto`; `harness config status` reports the file.
+`hearting disconnect herdr` adds `"herdr": "disconnected"` to it, so a later install or
+update does not put the previous-conversation key back; `hearting connect herdr` removes it.
 The same selection also chooses the language of screen text kept in the shared
 catalog `tools/i18n/messages.json` (English unless Korean is declared); no
 separate language setting exists.
@@ -506,10 +528,13 @@ harness install opencode
 The existing bounded version resolver distinguishes V1, V2, and unknown.
 V2 does not project a flat guard JS link into discovery. Each update renders
 the package import against the selected active root; verification checks both
-the regular entry and the imported module. Unknown preserves a valid existing
-carrier and binding, or restores a single prior carrier receipt; only a fresh
-unknown installation uses the legacy JS compatibility fallback. Ambiguous
-existing layouts remain intact and are diagnosed through normal verification.
+the regular entry and the imported module. Unknown, which includes a device
+without OpenCode, keeps the carrier already in use: one that matches its receipt
+exactly, or is missing while a single receipt remains, is bound to the active
+root at every update like any other. A carrier without a matching receipt is left
+as it is. Only a fresh unknown installation uses the legacy JS compatibility
+fallback. Ambiguous existing layouts remain intact and are diagnosed through
+normal verification.
 Explicit `.disabled`, `.disabled-*`, `.v1-disabled-*`, and `.dup-disabled-*`
 siblings prevent recreation of their absent active leaf and remain untouched,
 including dangling links. A disabled JS sibling does not disable a V2 package.

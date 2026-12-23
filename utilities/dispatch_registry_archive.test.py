@@ -51,7 +51,7 @@ class Fixture(unittest.TestCase):
         self.delivery_owed = {"att-e1"}
         for route in ("rt-00000000000000a1", "rt-00000000000000b2", "rt-00000000000000d4",
                       "rt-00000000000000e5", "rt-00000000000000f6", "rt-00000000000000a7"):
-            markers = self.root / "completion" / route   # the routes' work ran and left its markers
+            markers = self.root / "completion" / route
             markers.mkdir(parents=True)
             (markers / "execute.marker.json").write_text("{}")
         closure = mock.patch.object(A, "_route_closure", side_effect=self._closure)
@@ -173,15 +173,57 @@ class SelectionAndLosslessTest(Fixture):
         self.assertEqual(A.sweep(self.jobs, now_ns=NOW + DAY, force=True)["removed"], 0)
         self.assertEqual(A.sweep(self.jobs, now_ns=NOW + 10 * DAY, force=True)["removed"], 1)
 
-    def test_a_started_route_without_completion_markers_stays(self):
+    def test_a_started_route_without_completion_markers_moves_and_still_reads_as_started(self):
+        from artifact_producer_routes import _unexecuted_continuation
         self.closed_days["rt-00000000000000a8"] = 20
         started = row("att-s1", route="rt-00000000000000a8", launch_started="1")
-        self.write([started, row("att-k1", days_ago=0, status="open", route="rt-00000000000000k9")])
-        self.assertEqual(A.sweep(self.jobs, now_ns=NOW, force=True)["removed"], 0)
-        markers = self.root / "completion" / "rt-00000000000000a8"
-        markers.mkdir(parents=True)
-        (markers / "execute.att-s1.json").write_text("{}")
-        self.assertEqual(A.sweep(self.jobs, now_ns=NOW, force=True)["removed"], 1)
+        keep = row("att-k1", days_ago=0, status="open", route="rt-00000000000000k9")
+        self.write([started, keep])
+
+        def never_ran(route_id):
+            return _unexecuted_continuation(self.root.parent, {
+                "route_id": route_id, "route_hash": "h-" + route_id,
+                "launch_compatibility_tuple": {"jobs_path": {"path": str(self.jobs)}}})
+        self.assertFalse(never_ran("rt-00000000000000a8"))
+        self.assertEqual(A.sweep(self.jobs, now_ns=NOW, force=True)["removed"], 1)   # no marker needed
+        self.assertEqual((self.live(), self.archived()), ([keep], [started]))
+        self.assertFalse(never_ran("rt-00000000000000a8"))
+        self.assertTrue(never_ran("rt-00000000000000a9"))        # no row anywhere: it never started
+
+    def test_an_archive_that_cannot_be_read_is_named_and_restore_never_answers_zero(self):
+        import work_start as W
+        moved = row("att-a1")
+        self.write([moved, row("att-k1", days_ago=0, status="open", route="rt-00000000000000k9")])
+        self.assertTrue(W._restore_archived_route(self.jobs, "rt-00000000000000a1"))   # nothing archived yet
+        A.sweep(self.jobs, now_ns=NOW, force=True)
+        segment, = (self.root / "archive").glob(A.SEGMENT_PREFIX + "*")
+        rows = segment / "rows.jsonl"
+        saved = rows.read_bytes()
+        rows.unlink()
+        rows.mkdir()                                                # reading it is an OSError
+        unreadable = []
+        self.assertEqual(A.archived_rows(self.jobs, "att-a1", unreadable=unreadable), [])
+        self.assertEqual(unreadable, [segment])
+        with self.assertRaisesRegex(OSError, "registry-archive-unreadable"):
+            A.restore(self.jobs, "att-a1")
+        self.assertFalse(W._restore_archived_route(self.jobs, "rt-00000000000000a1"))
+        rows.rmdir()
+        rows.write_bytes(saved)
+        self.assertTrue(W._restore_archived_route(self.jobs, "rt-00000000000000a1"))
+        self.assertIn(moved, self.live())
+
+    def test_moved_rows_are_the_history_of_routes_no_live_line_names(self):
+        first, later = row("att-a1", days_ago=40), row("att-a2", days_ago=30)
+        marked = first + ",parent_completion_harvested=1"
+        keep = row("att-c1", days_ago=0, status="open", route="rt-00000000000000c3")
+        A._archive(self.root, self.jobs, [later, first], NOW)
+        A._archive(self.root, self.jobs, [marked], NOW)           # restored, marked and moved again
+        routes = {"rt-00000000000000a1", "rt-00000000000000c3", None}
+        self.assertEqual(A.moved_rows(self.jobs, [keep], routes), [marked, later])   # once each, in time order
+        with mock.patch.object(A, "archived_rows") as read:
+            self.assertEqual(A.moved_rows(self.jobs, [later, keep], routes), [])     # a live line names each route
+            self.assertEqual(A.moved_rows(self.jobs, [keep], [None]), [])
+        read.assert_not_called()
 
     def test_a_day_old_claim_temp_is_removed_and_nothing_else(self):
         self.write(list(self.registry().values()))
@@ -425,13 +467,16 @@ class ReaderCompatibilityTest(Fixture):
                     fallback_hop="same-harness-headless")
         keep = row("att-c1", days_ago=0, status="open", route="rt-00000000000000c3")
         self.write([moved, keep])
-        self.assertEqual(A.sweep(self.jobs, now_ns=NOW, force=True)["removed"], 1)
         spec = importlib.util.spec_from_file_location("capability_route_archive", HERE / "capability-route.py")
         route = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(route)
+        listed = route.route_attempts("rt-00000000000000a1", self.jobs)
+        self.assertEqual([(item["attempt_id"], item["status"]) for item in listed], [("att-a1", "done")])
+        self.assertEqual(A.sweep(self.jobs, now_ns=NOW, force=True)["removed"], 1)
         with patch_split(route, "_route_chain_module", return_value=None):
             self.assertEqual(route.resolve_route_argument("rt-00000000000000a1", self.jobs), route_file)
             self.assertEqual(route.attempt_route_file("att-a1", self.jobs), route_file)
+        self.assertEqual(route.route_attempts("rt-00000000000000a1", self.jobs), listed)   # `status` still lists it
         local = self.root.parent / "local-jobs.log"
         local.write_text(moved + "\n")
         self.assertEqual(D.reconcile_local_registry(self.jobs, local), (0, 0))

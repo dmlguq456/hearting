@@ -95,6 +95,7 @@ def _delivery_heads() -> tuple[str, ...]:
     import dispatch_session_sweep as sweep
     import dispatch_supervision
     import human_gate_receipt
+    import notice_text
     headers = (sweep.GATE_DELIVERY_HEADER, sweep.NOTICE_DELIVERY_HEADER,
                sweep.COMPLETION_DELIVERY_HEADER, sweep._PREVIOUS_GATE_DELIVERY_HEADER,
                sweep._SHIPPED_V440_GATE_DELIVERY_HEADER,
@@ -102,7 +103,9 @@ def _delivery_heads() -> tuple[str, ...]:
                sweep._SHIPPED_COMPLETION_DELIVERY_HEADER, sweep._SHIPPED_NOTICE_DELIVERY_HEADER,
                sweep._LEGACY_COMPLETION_DELIVERY_HEADER, sweep.OVERFLOW_HEADER,
                "AGENT_HARNESS_COMPLETION_V1", human_gate_receipt.NATIVE_HEAD)
-    return tuple(header + "\n" for header in headers) + (dispatch_supervision.NEEDS_ATTENTION_HEAD,)
+    headers += sweep.delivery_header_forms()
+    return tuple(header + "\n" for header in headers) + notice_text.forms(
+        "notice.header.supervision_attention", dispatch_supervision.NEEDS_ATTENTION_HEAD)
 
 
 def _bound_record(delivery_id: str, digest: str, storage_recipient: str, roots) -> dict | None:
@@ -180,6 +183,13 @@ def bound_delivery_ids(text: str, storage_recipient: str, roots) -> list[str]:
     return ids if len(records) == 1 and above == _sent_notice_text(records[0]) else []
 
 
+def delivered_in(texts, record: dict, storage_recipient: str) -> list[tuple[str, str]]:
+    """This record's binding when one of ``texts`` is a Hearting delivery that carries its exact marker line."""
+    marker, heads = receipt_marker(record, storage_recipient), _delivery_heads()
+    return MARKER_LINE_RE.findall(marker) if any(
+        text.startswith(heads) and marker in text.split("\n") for text in texts) else []
+
+
 def without_answer_text(text: str, records) -> str:
     """``text`` less the answer each answer notice among ``records`` carries, as its delivery shows it.
 
@@ -250,6 +260,24 @@ def _stop_feedback_bindings(text: str) -> list[tuple[str, str]]:
     return [(match.group(1), match.group(2)) for match in MARKER_RE.finditer(_stop_feedback_head(text))]
 
 
+def _claude_turn_running(events: list, session_id: str) -> bool:
+    """Whether the main conversation's last message is a tool call or its result.
+
+    A turn that ended, was cut (Esc) or failed on an API error ends on text instead.
+    """
+    for event in reversed(events):
+        if (not isinstance(event, dict) or event.get("type") not in {"user", "assistant"}
+                or event.get("isSidechain") is True
+                or event.get("sessionId", event.get("session_id")) != session_id):
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        return isinstance(content, list) and any(
+            isinstance(item, dict) and item.get("type") in {"tool_use", "tool_result"}
+            for item in content)
+    return False
+
+
 def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | None:
     """Accept only this session's native user feedback transcript events.
 
@@ -296,7 +324,8 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
             continue
         if text:
             texts.append(text)
-    return _evidence("claude", session_id, "claude-transcript", texts)
+    return {**_evidence("claude", session_id, "claude-transcript", texts),
+            "turn_running": _claude_turn_running(events, session_id)}
 
 
 def claude_prompt_bindings(prompt: Any) -> list[tuple[str, str]]:
@@ -533,7 +562,8 @@ def legacy_claude_receipt_bindings(root: str | Path, recipient_kind: str,
                 continue
             try:
                 from dispatch_session_sweep import _bounded_receipt_text
-                rendered = {_bounded_receipt_text(record)}
+                import notice_text
+                rendered = {_bounded_receipt_text(record, lang) for lang in notice_text.LANGUAGES}
                 if receipt.get("kind") == "supervision":
                     from dispatch_supervision import CONTINUED_KEY, continue_for_parent
                     try:
@@ -542,7 +572,8 @@ def legacy_claude_receipt_bindings(root: str | Path, recipient_kind: str,
                     except (OSError, RuntimeError, TypeError, ValueError):
                         continued = None
                     if continued:
-                        rendered.add(_bounded_receipt_text({**record, CONTINUED_KEY: continued}))
+                        rendered.update(_bounded_receipt_text({**record, CONTINUED_KEY: continued}, lang)
+                                        for lang in notice_text.LANGUAGES)
                 if any(value and value in text for value in rendered):
                     matches.append((storage, record))
             except (KeyError, TypeError, ValueError, RuntimeError):
@@ -572,10 +603,9 @@ def claimed_send_current(root, storage, record, claim_owner, harness, session, *
         delivery_id = record["delivery_id"]
         identity = record.get(IDENTITY_KEY) or pending.received_ack_identity(record, storage, delivery_id)
         fresh = pending.read(Path(root), storage, delivery_id)
-        deadline = fresh.get("claim_deadline_ns") if fresh else None
         if (fresh is None or pending.received_ack_identity(fresh, storage, delivery_id) != identity
                 or fresh.get("state") not in claim_states or fresh.get("claim_owner") != claim_owner
-                or type(deadline) is not int or deadline <= time.monotonic_ns()):
+                or not pending.claim_is_live(fresh)):
             return False
         if jobs is None:
             from dispatch_session_sweep import record_jobs

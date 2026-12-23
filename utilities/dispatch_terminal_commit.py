@@ -552,6 +552,16 @@ def _seal_owner_envelope(*, request: TerminalCommitRequest, route: Mapping[str, 
     return text
 
 
+def _leg_items(request, route, primary):
+    """What the items files beside the report and the current qa-stage evidence say about the leg's
+    `done_when` (route_plan.route_leg_items), or None; a read that fails only leaves it out."""
+    try:
+        import route_plan
+        return route_plan.route_leg_items(route, primary, jobs=request.jobs)
+    except Exception:  # noqa: BLE001 -- an unreadable items file leaves the summary as it was
+        return None
+
+
 def _seal_completion_summary(request, route, primary, slot, *, publication=None) -> None:
     """Write-once runtime close text beside the envelope (WORKFLOW §0.5); never fails the commit."""
     try:
@@ -598,7 +608,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
                                                   assessment=assessment, publication=publication, owner=owner,
                                                   tier_notes=_tier_notes(request, route),
-                                                  same_model=_same_model_reviews(request, route))
+                                                  same_model=_same_model_reviews(request, route),
+                                                  leg_items=_leg_items(request, route, primary))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was
@@ -2562,7 +2573,7 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                 raise ValueError("terminal-checkpoint-invalid")
             facts["checkpoint"] = state.get("state")
             if facts["checkpoint"] == "claimed":
-                from capability_route_close import _outcome_replay_matches
+                from capability_route_close import _outcome_replay_matches, closes_same_results
                 from dispatch_notice_state import closed_outcome
                 route = json.loads(request.route_file.read_text())
                 outcome = closed_outcome(request.route_file, route)
@@ -2585,7 +2596,9 @@ def _owner_completion_state_scoped(jobs, status, metadata, *, selected_registry_
                     facts["claimed_close_conflict"] = not _outcome_replay_matches(
                         outcome, **identity, terminal_commit_id=commit,
                         terminal_marker_digest=marker, producer_binding_digest=binding,
-                        allow_partial_history=True)
+                        allow_partial_history=True) and not closes_same_results(
+                            outcome, _route_module().terminal_gate_observation(
+                                route, jobs=request.jobs, exact_terminal=True), marker)
             elif facts["checkpoint"] == "route-closed":
                 # A deterministic finalize refusal whose recorded lineage
                 # evidence still holds is a proven-permanent block: the same

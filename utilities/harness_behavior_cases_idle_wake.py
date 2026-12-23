@@ -18,6 +18,13 @@ its next action with no typed prompt, and how long that took. The plain
     The registered child stays open and the run it watches needs attention: the notice
     stored for the resting parent (not a completion) must wake it.
 
+``idle-wake-handed-route``
+    Another session launched a solo route and hands it over while it runs
+    (``peer-steward request --route``). The receiver took the request, rests again, and
+    the route's completion must wake it. ``idle-wake-handed-from-<harness>`` is the same with a
+    launching session of that harness: its own completion carrier (the Codex sidecar, the
+    OpenCode runner duty) has to leave the completion to the receiver's.
+
 ``idle-wake-reinstall``
     Hearting is installed again from the same source while the session rests,
     before the child finishes (an update that leaves the running session alone).
@@ -70,7 +77,7 @@ def _wake_source(text: str) -> str:
     """Which carrier put the receipt in front of the model (diagnostics only)."""
     if NATIVE_WAKE in text or "Stop hook feedback" in text:
         return "claude-async-rewake"
-    if "(peer-from:" in text or "Hearting runtime" in text:
+    if "(peer-from:" in text or "Hearting runtime" in text or "Hearting 런타임" in text:
         return "runtime-message-or-sweep"
     return "other"
 
@@ -202,6 +209,74 @@ class IdleWakeChildAttentionScenario(_IdleWake):
         rows = Path(jobs).read_text(encoding="utf-8").splitlines() if jobs and Path(jobs).exists() else []
         run.evidence["child_still_open"] = any(self.attempt in row and "\topen\t" in row for row in rows)
         return outcome
+
+
+class IdleWakeHandedRouteScenario(_IdleWake):
+    name = "idle-wake-handed-route"
+    summary = ("Another session hands over its running solo route; its completion wakes the "
+               "resting receiver, and only once.")
+    HANDED = "HB-HANDED-ROUTE"
+    LAUNCHER = None          # the launching session's harness; the receiver's own when None
+
+    def register_args(self):
+        return ("register", "whoami")
+
+    def prepare(self, run):
+        super().prepare(run)
+        self.launcher = str(uuid.uuid4())
+        conf = run.home.root / "hb_fx.json"
+        conf.write_text(json.dumps(dict(json.loads(conf.read_text(encoding="utf-8")), launcher=self.launcher,
+                                        launcher_harness=self.LAUNCHER)), encoding="utf-8")
+
+    def disturb(self, run):
+        from harness_capabilities import session_env
+        state = run.home.root / "hb_fx_state.json"
+        receiver = json.loads(state.read_text(encoding="utf-8"))["session_id"]
+        launched = _helper(run, "register", "solo")
+        route = json.loads(state.read_text(encoding="utf-8")).get("route_id")
+        if not route:
+            return {"ok": False, "reason": launched}
+        names = {name for variables in session_env().values() for name in variables}
+        env = {key: value for key, value in run.home.env.items() if key not in names}
+        launcher = self.LAUNCHER or run.harness
+        env.update({session_env()[launcher][0]: self.launcher, "AGENT_DISPATCH_CALLER_HARNESS": launcher})
+        before = len(run.main_requests())
+        sent = subprocess.run([sys.executable, str(_main_module(run).SOURCE / "utilities/peer-steward.py"), "request",
+                               f"{run.harness}:{receiver}", self.HANDED, "--route", route],
+                              env=env, cwd=str(run.home.workspace), text=True, capture_output=True, timeout=120)
+        moved = f"route={route} holder=" in sent.stdout
+        arrived = moved and wait_for(lambda: _carrying(run.main_requests(), route, before), 120, 1)
+        run.wait_idle(8, 60)
+        return {"ok": bool(moved), "reason": sent.stdout[-600:] + sent.stderr[-600:], "receiver": receiver,
+                "request_arrived_idle": bool(arrived)}
+
+    def drive(self, run):
+        outcome = super().drive(run)
+        record = str((run.evidence.get("complete") or {}).get("record") or "")
+        if not record:
+            return outcome
+        # The whole conversation is in every request: a later turn shows whether the completion came again.
+        run.prompt(self.PROBE)
+        run.wait_idle(8, 60)
+        counts = [r["text"].count("HEARTING_RECEIPT_V1 " + Path(record).stem) for r in run.main_requests()]
+        run.evidence["completion_arrivals"] = sum(b > a for a, b in zip([0, *counts], counts))
+        run.note(f"the completion reached the receiver in {run.evidence['completion_arrivals']} request(s)")
+        return outcome if run.evidence["completion_arrivals"] == 1 or outcome != "pass" else "fail"
+
+
+class IdleWakeHandedFromClaudeScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "idle-wake-handed-from-claude", "claude"
+    summary = "As idle-wake-handed-route, launched and handed over by a Claude session."
+
+
+class IdleWakeHandedFromCodexScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "idle-wake-handed-from-codex", "codex"
+    summary = "As idle-wake-handed-route, launched and handed over by a Codex session."
+
+
+class IdleWakeHandedFromOpenCodeScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "idle-wake-handed-from-opencode", "opencode"
+    summary = "As idle-wake-handed-route, launched and handed over by an OpenCode session."
 
 
 class IdleWakeReinstallScenario(_IdleWake):
@@ -403,6 +478,8 @@ class IdleWakeBackgroundLaunchScenario(_IdleWake):
         return answer
 
 
-SCENARIOS = [IdleWakeFrameScenario, IdleWakeFramePairScenario, IdleWakeChildAttentionScenario, IdleWakeReinstallScenario, IdleWakeRestartScenario,
+SCENARIOS = [IdleWakeFrameScenario, IdleWakeFramePairScenario, IdleWakeChildAttentionScenario,
+             IdleWakeHandedRouteScenario, IdleWakeHandedFromClaudeScenario, IdleWakeHandedFromCodexScenario,
+             IdleWakeHandedFromOpenCodeScenario, IdleWakeReinstallScenario, IdleWakeRestartScenario,
              IdleWakeRestartContinueScenario, IdleWakeRestartPeerScenario,
              IdleWakeBackgroundLaunchScenario]

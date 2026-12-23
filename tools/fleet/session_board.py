@@ -284,14 +284,12 @@ def board_entries(parts, width, line=None):
             out.append(status._entry([status._cut_row([(part["name"], "sect"), (" %d" % len(items), "dim")], width - 2)], key="h:" + gid))
         for index, item in enumerate(items):
             later = index >= PART_ITEMS
-            lead, room = [status._SLOT, ("· ", "dim")], width - (2 if item["link"] else 0)
+            lead, room = [status._SLOT, ("· ", "dim")], width
             if line is not None:
                 room = min(room, cells(status._SLOT[0]) + 2 + line)
             whole = lead + [(item["text"], "soft")]
             row = status._cut_row(whole, room)
             cut = cells("".join(text for text, _key in row)) < cells("".join(text for text, _key in whole))
-            if item["link"]:
-                row = row + [(" " * (room - cells("".join(text for text, _key in row))), None), (" ›", "dim")]
             more = None if item["link"] else _detail_rows(item["more"], width)
             entry = status._entry([row], key=item["key"], group=gid if later else None, when="open" if later else None,
                                   text=item["text"] if cut and not item["link"] else None, more=more, link=bool(item["link"]))

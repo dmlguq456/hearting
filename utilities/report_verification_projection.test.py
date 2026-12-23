@@ -487,7 +487,7 @@ class ProjectionBehaviorTests(ProjectionFixture):
                                          "route_hash": ROUTE_HASH,
                                          "utilities": str(Path(__file__).resolve().parent)}))
         (base / "sitecustomize.py").write_text(SUBPROCESS_FIXTURE_ADAPTER, encoding="utf-8")
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+        env = dict(os.environ,
                    PROJECTION_FIXTURE_CONFIG=str(config_path),
                    PYTHONPATH=str(base) + os.pathsep + os.environ.get("PYTHONPATH", ""))
         before = tree_snapshot(base)

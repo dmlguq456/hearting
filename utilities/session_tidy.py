@@ -59,6 +59,7 @@ supervisor's pane id gets no card, ledger line or notice.
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import contextvars
 import copy
@@ -1052,23 +1053,85 @@ def _handover_origin(row) -> Optional[tuple[str, str]]:
     return harness, origin
 
 
+# What JSON leaves unread when a record stops inside an escape, a number or a bare word.
+_CUT_TOKEN = re.compile(r"\s*|u[0-9a-fA-F]{0,4}|-|\.|[eE][+-]?|t(ru?)?|f(a(ls?)?)?|n(ul?)?"
+                        r"|Na?|-?I(n(f(i(n(it?)?)?)?)?)?")
+
+
+def _cut_off_record(piece: bytes) -> bool:
+    """Whether these bytes are the beginning of one JSON object and stop before it closes."""
+    try:
+        # A record can stop inside a character; bad bytes before the end are damage.
+        text = codecs.getincrementaldecoder("utf-8")().decode(piece)
+        if text.startswith("{"):
+            json.loads(text)
+    except json.JSONDecodeError as exc:
+        return (exc.msg.startswith("Unterminated string")
+                or _CUT_TOKEN.fullmatch(text, exc.pos) is not None)
+    except ValueError:
+        pass
+    return False
+
+
+def _joined_record(piece: bytes) -> Optional[dict]:
+    """The whole record an older writer put on the same line behind a cut-off one."""
+    start = piece.find(b'{"', 1)
+    while start > 0:
+        with contextlib.suppress(ValueError):
+            value = json.loads(piece[start:].decode("utf-8"))
+            # A cut-off record can also end on one of its own nested objects.
+            if {"ts", "harness", "sid"} <= value.keys() and _cut_off_record(piece[:start]):
+                return value
+        start = piece.find(b'{"', start + 1)
+    return None
+
+
+def _damaged_line_values(line: bytes) -> Iterator[tuple[object, bool]]:
+    """What one line that is not a JSON value still holds, as ``_ledger_values`` yields it."""
+    torn = b"\0" in line
+    for piece in line.split(b"\0"):
+        if not piece.strip():
+            continue
+        text = piece.decode("utf-8", "replace")
+        try:
+            value = json.loads(text)
+        except ValueError:
+            value = _joined_record(piece)
+            if value is not None:
+                yield value, True
+            elif not torn and not _cut_off_record(piece):
+                yield None, False
+            continue
+        if isinstance(value, dict) or not torn:
+            yield value, text.encode("utf-8") == piece
+
+
+def _ledger_values(raw: Optional[bytes]) -> Iterator[tuple[object, bool]]:
+    """Every ``(JSON value, sound)`` of a ledger's lines; damage yields ``(None, False)``.
+
+    A write the machine stopped in leaves zero bytes where its data never reached the disk, or a
+    record cut off part-way, and an older writer put the next record on that same line. Only that
+    fragment is lost: it yields nothing, and the whole records around it are read. No writer
+    produces a zero byte (JSON escapes it), so one always marks such a write.
+    """
+    for line in (raw or b"").split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except ValueError:
+            yield from _damaged_line_values(line)
+        else:
+            yield value, True
+
+
 def _parse_ledger_lines(raw: Optional[bytes], *, strict: bool = False) -> list[dict]:
     """Preserve observation health while parsing one ledger incarnation."""
     entries = _LedgerLines()
     entries.usable = raw is not None
-    if raw is not None:
-        try:
-            raw.decode("utf-8")
-        except UnicodeDecodeError:
+    for item, sound in _ledger_values(raw):
+        if not sound:
             entries.usable = False
-    for line in (raw or b"").decode("utf-8", "replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            entries.usable = False
-            continue
         if not isinstance(item, dict):
             entries.usable = False
             continue
@@ -1196,13 +1259,8 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
         ensure_dir(path.parent)
         _reject_symlink(path)
         if transition:
-            raw = read_bytes(path) or b""
             found = False
-            for line in raw.decode("utf-8", "replace").splitlines():
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
+            for row, _sound in _ledger_values(read_bytes(path)):
                 if (isinstance(row, dict)
                         and row.get("event") == entry.get("event")
                         and row.get("snapshot_id") == entry.get("snapshot_id")
@@ -1215,9 +1273,12 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
                     break
             if found:
                 continue
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, encoded)
+            # A write that stopped part-way left no newline; this record starts its own line.
+            size = os.fstat(fd).st_size
+            joined = size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+            os.write(fd, b"\n" + encoded if joined else encoded)
         finally:
             os.close(fd)
     _invalidate_ledger_read(seat)
@@ -1354,7 +1415,10 @@ def _record_tidy_clear_succession_locked(seat: Seat, harness: str, sid: str, now
         if graph is not None:
             _end, state = handover._chain_end(graph, harness, old)
             target, target_state = handover._chain_end(graph, harness, sid)
-            if state != "self" or target_state == "unresolved" or target == old:
+            # An unreadable handover file leaves ``old`` unresolved only for want of the record made here.
+            unrecorded = (harness, old) in graph.unread and not any(
+                edge[:2] == (harness, old) for edge in graph.edges)
+            if not (state == "self" or unrecorded) or target_state == "unresolved" or target == old:
                 return False
         if any(row.get("event") == "succession" and row.get("harness") == harness
                and row.get("sid") == sid and row.get("from") == old
@@ -2515,13 +2579,8 @@ def prepare_native_session_state(seat: Seat) -> bool:
         # Import only this author's old session rows; the physical ledger remains
         # intact and continues to serve pane-bound readers.
         source_ledger = state_root() / "sessions" / f"{source_key}.jsonl"
-        raw_ledger = read_bytes(source_ledger) or b""
         rows = []
-        for line in raw_ledger.decode("utf-8", "replace").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
+        for row, _sound in _ledger_values(read_bytes(source_ledger)):
             if not isinstance(row, dict):
                 continue
             exact = (row.get("harness"), row.get("sid")) == (harness, sid)
@@ -3977,12 +4036,6 @@ def run_hook(*args, **kwargs) -> str:
     try:
         result = _run_hook(*args, _closed=closed, **kwargs)
         if len(args) >= 3 and args[1] == "start" and kwargs.get("source") == "resume":
-            # Only the reopening itself takes over this session's running routes
-            # (before the notice filter, once per resume generation); the steward's
-            # periodic `register` pass does not.
-            with contextlib.suppress(Exception):
-                import session_route_resume
-                session_route_resume.reopened(args[0], args[2], env=kwargs.get("env"))
             with contextlib.suppress(Exception):
                 import session_resume
                 session_resume.register(args[0], args[2], source="resume", env=kwargs.get("env"))
@@ -4865,6 +4918,26 @@ def accept_reply_card(harness: str, sid: str, cwd: str, reply: str, *,
     return "reply-card=accepted " + line
 
 
+def _handoff_own_seat(args) -> int:
+    """``인계`` with no receiver: card, a successor in this window's own cell, and this window's
+    close once that successor accepts. A failed start leaves this session as it was."""
+    if args.text is None and not args.file and not sys.stdin.isatty():
+        args.text = sys.stdin.read()
+    caller, cwd = _hand_caller(args)
+    if args.file or sanitize_body(args.text or ""):
+        caller, line, cwd = _write_caller_card(args)
+        print(line)
+    if caller is None:
+        print("prompted=false reason=no-seat")
+        return 1
+    import session_tidy_runner as runner
+    line, code = runner.own_seat_handoff(caller, kind=args.kind, name=args.name)
+    if code == 0:
+        print(_enqueue_caller(caller, cwd, no_clear=True, no_continue=True)[0])
+    print(line)
+    return code
+
+
 def cmd_handoff(args) -> int:
     if is_worker():
         print("prompted=false reason=worker")
@@ -4886,10 +4959,10 @@ def cmd_handoff(args) -> int:
             source, kind=args.kind, target=args.target, name=args.name)
         print(line)
         return code
-    if args.kind is not None:
-        raise StateError("handoff-kind-requires-source")
     if args.target is None:
-        raise StateError("handoff-target-required")
+        return _handoff_own_seat(args)
+    if args.kind is not None:
+        raise StateError("handoff-kind-with-target")
     caller = resolve_caller(args.harness, args.session_id, args.cwd or os.getcwd())
     if caller is None:
         print("prompted=false reason=no-seat")
@@ -4995,6 +5068,15 @@ def _queue_counts(seat: Seat) -> dict:
     return counts
 
 
+def cmd_structure(args) -> int:
+    """``structure``: an explicit, foreground classification of older records (memory-system D-91)."""
+    import memory_structure
+    harness = args.harness or session_from_env(None)[0] or "claude"
+    return memory_structure.run(args.cwd or os.getcwd(), harness, batch_size=args.batch_size,
+                                batches=args.batches, dry_run=args.dry_run,
+                                include_reviewed=args.include_reviewed, list_only=args.list)
+
+
 def cmd_status(args) -> int:
     harness, sid = session_from_env(None)
     seat = resolve_seat(harness, args.cwd or os.getcwd(), sid=sid)
@@ -5094,22 +5176,35 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("--session-id")
     cancel.add_argument("--cwd")
     cancel.set_defaults(func=cmd_cancel)
-    handoff = sub.add_parser("handoff", help="deliver this seat's card to a peer session")
+    handoff = sub.add_parser("handoff", help="hand this seat to a new session in its own cell and close "
+                                             "this one after it accepts; with a target, deliver the card there")
     handoff.add_argument("target", nargs="?")
     handoff.add_argument("transfer_ref", nargs="?")
     handoff.add_argument("--from", dest="source", metavar="SESSION",
                          help="observed live session to transfer from (supervisor form)")
     handoff.add_argument("--kind", choices=HARNESSES,
-                         help="start a successor of this harness beside --from")
-    handoff.add_argument("--name", help="successor name for --kind (default <kind>-<sid8>)")
+                         help="harness of the new session (default: this session's own; needed with --from)")
+    handoff.add_argument("--name", help="name of the new session (default: the closed window's)")
     handoff.add_argument("--harness", choices=HARNESSES)
     handoff.add_argument("--session-id")
     handoff.add_argument("--cwd")
+    handoff.add_argument("--file")
+    handoff.add_argument("--text")
+    handoff.add_argument("--edit", action="store_true", help="as tidy --edit (card on stdin, --file or --text)")
     handoff.set_defaults(func=cmd_handoff)
     status = sub.add_parser("status", help="show state location and what is waiting")
     status.add_argument("--json", action="store_true")
     status.add_argument("--cwd")
     status.set_defaults(func=cmd_status)
+    structure = sub.add_parser("structure", help="classify older unclassified memory records (memory-system D-91)")
+    structure.add_argument("--cwd")
+    structure.add_argument("--harness", choices=HARNESSES)
+    structure.add_argument("--batch-size", type=int, default=40)
+    structure.add_argument("--batches", type=int, default=1)
+    structure.add_argument("--dry-run", action="store_true")
+    structure.add_argument("--include-reviewed", action="store_true")
+    structure.add_argument("--list", action="store_true")
+    structure.set_defaults(func=cmd_structure)
     return parser
 
 

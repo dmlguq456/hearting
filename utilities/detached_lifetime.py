@@ -25,6 +25,9 @@ exception, or SIGKILL), the reaper then kills each recorded child that is still 
 process, together with its descendants, and removes the record. A helper started by a
 recorded helper is recorded under the same test, even after its own parent is gone.
 
+A test that removes its fixture folder before it ends calls :func:`end_with_folder` first;
+under tools/run-tests.py every ``tempfile.TemporaryDirectory`` of a suite does.
+
 The record is a directory private to the user and to this boot: ``/run/user/<uid>/
 hearting-detached-lifetime/<boot id>`` (under ``/tmp/hearting-detached-lifetime-<uid>``
 without a runtime directory).
@@ -431,6 +434,53 @@ def _spawn(argv: list[str], lock: int) -> None:
     try:
         os.waitpid(pid, 0)
     except ChildProcessError:
+        pass
+
+
+# --- a test's folder ----------------------------------------------------------------------
+
+def _names_folder(pid: int, folders: tuple[str, ...]) -> bool:
+    """Whether a process was started to work in one of ``folders`` (arguments, cwd, environment)."""
+    def inside(value: str) -> bool:
+        return any(value == folder or value.startswith(folder + os.sep) for folder in folders)
+
+    if any(inside(arg.split("=", 1)[-1]) for arg in _argv(pid)):
+        return True
+    try:
+        if inside(os.readlink(f"/proc/{pid}/cwd")):
+            return True
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            entries = fh.read().split(b"\0")
+    except OSError:
+        return False
+    # PATH names where programs are read from, not where this one works.
+    return any(inside(os.fsdecode(entry.partition(b"=")[2]))
+               for entry in entries if not entry.startswith(b"PATH="))
+
+
+def end_with_folder(folder) -> None:
+    """End this test's detached helpers that work in ``folder``, which is about to be removed.
+
+    A helper outlives the command a test ran, so it can still be writing (state, or the
+    byte-code a launcher keeps under the state root) while the test removes the fixture
+    folder that holds both; the removal then fails with ``Directory not empty``. Only the
+    test process itself ends helpers here, and only those :func:`bind` recorded under it.
+    Never raises.
+    """
+    try:
+        record = _record_dir(create=False)
+        anchor = test_anchor() if record is not None else None
+        if anchor is None or anchor[0] != os.getpid():
+            return
+        path = os.path.abspath(os.fspath(folder))
+        folders = tuple({path, os.path.realpath(path)})
+        children = [child for child in _records(record).get(anchor, [])
+                    if _live(child) and _names_folder(child[0], folders)]
+        ended = _kill_tree(children) if children else []
+        deadline = time.monotonic() + _SETTLE_S
+        while time.monotonic() < deadline and any(_live(identity) for identity in ended):
+            time.sleep(0.005)
+    except Exception:  # noqa: BLE001 -- the removal itself reports what is left
         pass
 
 

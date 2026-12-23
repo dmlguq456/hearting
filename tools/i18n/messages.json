@@ -422,6 +422,10 @@
    "en": "close: {command}",
    "ko": "닫기: {command}"
   },
+  "backlog.notice.linked": {
+   "en": "backlog: \"{title}\" — linked to {ref} · ",
+   "ko": "backlog: \"{title}\" — {ref} 맡은 작업으로 이어 둠 · "
+  },
   "backlog.notice.named": {
    "en": "backlog: \"{title}\" — last memo mentions {ref} · ",
    "ko": "backlog: \"{title}\" — 마지막 메모가 {ref} 적음 · "
@@ -626,9 +630,21 @@
    "en": "Intent: {intent}{original}",
    "ko": "의도: {intent}{original}"
   },
+  "completion.intent_done": {
+   "en": "Requested done: {done}",
+   "ko": "요청한 완료 기준: {done}"
+  },
   "completion.intent_original": {
    "en": " (original \"{original}\")",
    "ko": " (원문 \"{original}\")"
+  },
+  "completion.item_unconfirmed": {
+   "en": "{id} not confirmed: {text}",
+   "ko": "{id} 확인 안 됨: {text}"
+  },
+  "completion.item_unmet": {
+   "en": "{id} not met: {text}",
+   "ko": "{id} 미충족: {text}"
   },
   "completion.no_artifact": {
    "en": "Artifact: none",
@@ -641,6 +657,10 @@
   "completion.no_remaining": {
    "en": "Unverified or remaining work could not be extracted reliably; see the report",
    "ko": "미검증·남은 일을 확실히 추출하지 못함 · 보고서 확인"
+  },
+  "completion.outside_plan_item": {
+   "en": "outside the plan: {item}",
+   "ko": "계획 밖: {item}"
   },
   "completion.owner_changed": {
    "en": "Owner: {actual} — differs from the request ({requested})",
@@ -685,6 +705,14 @@
   "completion.result_leg": {
    "en": "This leg ({index}/{legs}) is done — a later leg remains",
    "ko": "이 leg({index}/{legs}) 완료 — 다음 leg가 남음"
+  },
+  "completion.result_outside_plan": {
+   "en": "Every planned leg is done — {count} requested result(s) were left outside the plan (below)",
+   "ko": "계획한 leg 완료 — 계획 밖에 남긴 결과 {count}건(아래)"
+  },
+  "completion.result_unconfirmed": {
+   "en": "Finished — some done-when items are not confirmed (below)",
+   "ko": "끝남 — 확인 안 된 완료 조건 있음(아래)"
   },
   "completion.result_with_remaining": {
    "en": "Finished with failures or unfinished work (below)",
@@ -789,6 +817,170 @@
   "compute.unknown": {
    "en": "unknown",
    "ko": "모름"
+  },
+  "connect.absent": {
+   "en": "not found",
+   "ko": "없음"
+  },
+  "connect.already": {
+   "en": "is already connected.",
+   "ko": "이미 연결돼 있습니다."
+  },
+  "connect.blocked.files": {
+   "en": "was not connected: Hearting could not put its files in place for it. Its own message:",
+   "ko": "연결하지 않았습니다. 하팅 쪽 파일을 놓지 못했습니다. 그때 나온 글:"
+  },
+  "connect.blocked.install": {
+   "en": "command not found. Install it and sign in ({login}), then run: hearting connect {name}",
+   "ko": "명령이 없습니다. 설치하고 로그인한({login}) 뒤 hearting connect {name}"
+  },
+  "connect.done": {
+   "en": "It is a candidate from the next assignment on. Running work and open conversations are unchanged.",
+   "ko": "다음 배정부터 후보가 됩니다. 도는 작업과 대화 세션은 그대로입니다."
+  },
+  "connect.failed": {
+   "en": "the setting was not saved: {reason}",
+   "ko": "설정을 저장하지 못했습니다: {reason}"
+  },
+  "connect.files": {
+   "en": "Hearting files",
+   "ko": "하팅 쪽 파일"
+  },
+  "connect.first.change": {
+   "en": "See or change this: hearting connect",
+   "ko": "보기 · 바꾸기: hearting connect"
+  },
+  "connect.first.confirmed": {
+   "en": "Connected what is installed and signed in: {names}",
+   "ko": "설치와 로그인이 확인된 것을 연결했습니다: {names}"
+  },
+  "connect.first.unconfirmed": {
+   "en": "No sign-in was confirmed, so these are connected for now and get work once signed in: {names}",
+   "ko": "로그인이 확인된 것이 없어 우선 모두 연결해 두었습니다. 로그인하면 일을 맡습니다: {names}"
+  },
+  "connect.head.autostart": {
+   "en": "autostart",
+   "ko": "자동 시작"
+  },
+  "connect.head.connected": {
+   "en": "connected to Hearting",
+   "ko": "하팅에 연결"
+  },
+  "connect.head.harness": {
+   "en": "harness",
+   "ko": "하네스"
+  },
+  "connect.head.installed": {
+   "en": "installed",
+   "ko": "설치"
+  },
+  "connect.head.signed_in": {
+   "en": "signed in",
+   "ko": "로그인"
+  },
+  "connect.head.windows": {
+   "en": "windows",
+   "ko": "창 관리"
+  },
+  "connect.herdr.absent": {
+   "en": "Core work runs without herdr. After the computer restarts, Hearting brings the windows back only with herdr.",
+   "ko": "herdr 없이도 핵심 작업은 됩니다. 컴퓨터를 다시 켰을 때 하팅이 창을 되살려 주는 것은 herdr를 쓸 때뿐입니다."
+  },
+  "connect.herdr.blocked": {
+   "en": "command not found. Install it, then run: hearting connect herdr",
+   "ko": "명령이 없습니다. 설치한 뒤 hearting connect herdr"
+  },
+  "connect.herdr.boot_failed": {
+   "en": "Autostart was not set: {reason}",
+   "ko": "자동 시작을 걸지 못했습니다: {reason}"
+  },
+  "connect.herdr.boot_off": {
+   "en": "herdr does not start by itself at boot: hearting connect herdr",
+   "ko": "herdr는 부팅 때 저절로 뜨지 않습니다: hearting connect herdr"
+  },
+  "connect.herdr.boot_taken": {
+   "en": "Autostart was not set: this file is not Hearting's, so it was left as it is: {path}",
+   "ko": "자동 시작을 걸지 못했습니다. 하팅이 만든 파일이 아니어서 그대로 두었습니다: {path}"
+  },
+  "connect.herdr.done": {
+   "en": "The next time the computer starts, Herdr starts by itself and brings the windows and conversations back.",
+   "ko": "다음에 컴퓨터가 켜지면 Herdr가 저절로 떠서 창과 대화를 되살립니다."
+  },
+  "connect.herdr.install": {
+   "en": "Install: {command}",
+   "ko": "설치: {command}"
+  },
+  "connect.herdr.key": {
+   "en": "previous-conversation key",
+   "ko": "이전 대화 키"
+  },
+  "connect.herdr.key_failed": {
+   "en": "The previous-conversation key was not set ({reason}). Look at Herdr's settings: {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다({reason}). Herdr 설정을 확인해 주세요: {path}"
+  },
+  "connect.herdr.key_launcher": {
+   "en": "The previous-conversation key was not set: the hearting command it runs is missing or not Hearting's: {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다. 키가 부를 hearting 명령이 없거나 하팅의 것이 아닙니다: {path}"
+  },
+  "connect.herdr.key_taken": {
+   "en": "The previous-conversation key was not set: prefix+shift+h already does something else in {path}",
+   "ko": "이전 대화 키를 걸지 못했습니다. prefix+shift+h가 이미 다른 데 쓰입니다: {path}"
+  },
+  "connect.herdr.linger": {
+   "en": "Until your first login it waits; to remove that wait: loginctl enable-linger",
+   "ko": "다만 첫 로그인까지는 기다립니다. 기다리지 않게 하려면: loginctl enable-linger"
+  },
+  "connect.herdr.no_boot": {
+   "en": "Autostart cannot be set on this computer yet (no systemd user manager). After it starts, run herdr once and the windows come back.",
+   "ko": "이 컴퓨터에서는 자동 시작을 아직 걸 수 없습니다(systemd 사용자 관리자 없음). 컴퓨터를 켠 뒤 herdr를 한 번 실행하면 창이 되살아납니다."
+  },
+  "connect.herdr.now": {
+   "en": "Open windows stay as they are. Previous conversations: prefix+shift+h",
+   "ko": "지금 떠 있는 창은 그대로입니다. 이전 대화 열기: prefix+shift+h"
+  },
+  "connect.herdr.then": {
+   "en": "Then: hearting connect herdr",
+   "ko": "그다음: hearting connect herdr"
+  },
+  "connect.hint.absent": {
+   "en": "{name} is connected, but its command was not found, so it gets no work. Install it, or: hearting disconnect {name}",
+   "ko": "{name}는 연결돼 있지만 명령이 없어 일을 맡지 못합니다. 설치하거나 hearting disconnect {name}"
+  },
+  "connect.hint.files": {
+   "en": "{name} is connected, but Hearting's files are not in place for it: hearting connect {name}",
+   "ko": "{name}는 연결돼 있지만 하팅 쪽 파일이 없습니다: hearting connect {name}"
+  },
+  "connect.hint.login": {
+   "en": "{name} needs a sign-in: {login}, then hearting connect {name}",
+   "ko": "{name}는 로그인이 필요합니다: {login} 뒤 hearting connect {name}"
+  },
+  "connect.hint.login_connected": {
+   "en": "{name} is connected, but not signed in, so it gets no work: {login}",
+   "ko": "{name}는 연결돼 있지만 로그인이 없어 일을 맡지 못합니다: {login}"
+  },
+  "connect.hint.ready": {
+   "en": "{name} can be connected: hearting connect {name}",
+   "ko": "{name}는 연결할 수 있습니다: hearting connect {name}"
+  },
+  "connect.hint.unknown": {
+   "en": "{name} did not answer the sign-in check; look again: hearting connect",
+   "ko": "{name}의 로그인은 확인하지 못했습니다. 다시 보기: hearting connect"
+  },
+  "connect.off": {
+   "en": "disconnected",
+   "ko": "끊김"
+  },
+  "connect.on": {
+   "en": "connected",
+   "ko": "연결됨"
+  },
+  "connect.seated": {
+   "en": "It had no place in the tiers, so it got the usual one (change it: panel ⚙ → Allocation → Tier candidates).",
+   "ko": "등급별 후보에 자리가 없어 기본 자리를 넣었습니다(바꾸기: 패널 ⚙ → 배분 → 등급별 후보)."
+  },
+  "connect.unreadable": {
+   "en": "The dispatch settings could not be read: {reason}",
+   "ko": "배분 설정을 읽지 못했습니다: {reason}"
   },
   "conversation.cannot_read": {
    "en": "cannot be read",
@@ -1225,6 +1417,470 @@
   "direction.notice_single": {
    "en": "[Direction notice] The review left nothing to ask, so work started without asking{option}. If anything needs fixing, let me know in your next message.",
    "ko": "[방향 통지] 검토가 물을 것을 남기지 않아 묻지 않고 시작했습니다{option}. 고칠 점이 있으면 다음 말로 알려 주세요."
+  },
+  "disconnect.already": {
+   "en": "is not connected.",
+   "ko": "연결돼 있지 않습니다."
+  },
+  "disconnect.done": {
+   "en": "disconnected. Work it already took runs to its end. To connect it again: hearting connect {name}",
+   "ko": "끊김. 이미 받아들인 작업은 끝까지 갑니다. 다시 잇기: hearting connect {name}"
+  },
+  "disconnect.herdr.boot_left": {
+   "en": "Autostart was not taken back: {reason}",
+   "ko": "자동 시작을 거두지 못했습니다: {reason}"
+  },
+  "disconnect.herdr.done": {
+   "en": "disconnected. {took} To connect it again: hearting connect herdr",
+   "ko": "끊김. {took} 다시 잇기: hearting connect herdr"
+  },
+  "disconnect.herdr.file_stays": {
+   "en": "Herdr runs from that autostart now, so its file stays, switched off. To remove the file too, after the next boot: hearting disconnect herdr",
+   "ko": "지금 Herdr가 그 자동 시작으로 떠 있어, 꺼 둔 서비스 파일은 다음 부팅까지 남습니다. 파일까지 지우려면 부팅 뒤 한 번 더: hearting disconnect herdr"
+  },
+  "disconnect.herdr.kept": {
+   "en": "Herdr and its open windows stay as they are.",
+   "ko": "Herdr와 떠 있는 창은 그대로입니다."
+  },
+  "disconnect.herdr.key_left": {
+   "en": "The previous-conversation key was not taken back ({reason}). Look at Herdr's settings: {path}",
+   "ko": "이전 대화 키를 거두지 못했습니다({reason}). Herdr 설정을 확인해 주세요: {path}"
+  },
+  "disconnect.herdr.took_autostart": {
+   "en": "Autostart was taken back.",
+   "ko": "자동 시작을 거뒀습니다."
+  },
+  "disconnect.herdr.took_both": {
+   "en": "Autostart and the previous-conversation key were taken back.",
+   "ko": "자동 시작과 이전 대화 키를 거뒀습니다."
+  },
+  "disconnect.herdr.took_key": {
+   "en": "The previous-conversation key was taken back.",
+   "ko": "이전 대화 키를 거뒀습니다."
+  },
+  "disconnect.last": {
+   "en": "is the last one connected and stays. Connect another first: hearting connect",
+   "ko": "마지막으로 남은 연결이라 끊을 수 없습니다. 먼저 다른 하네스를 이어 주세요: hearting connect"
+  },
+  "discuss.added": {
+   "en": "written under {part}",
+   "ko": "{part}에 적었습니다"
+  },
+  "discuss.already": {
+   "en": "a discussion is open here already: {title} ({path})",
+   "ko": "이 세션에 열린 논의가 이미 있습니다: {title} ({path})"
+  },
+  "discuss.backlog_note": {
+   "en": "discussion record {path} · {roadmap}",
+   "ko": "토의 기록 {path} · {roadmap}"
+  },
+  "discuss.count.decided": {
+   "en": "decided {n}",
+   "ko": "정해진 것 {n}"
+  },
+  "discuss.count.dissent": {
+   "en": "disputed {n}",
+   "ko": "이견 {n}"
+  },
+  "discuss.count.open": {
+   "en": "open {n}",
+   "ko": "열린 것 {n}"
+  },
+  "discuss.ended": {
+   "en": "discussion ended",
+   "ko": "논의를 끝냈습니다"
+  },
+  "discuss.file": {
+   "en": "record: {path}",
+   "ko": "기록: {path}"
+  },
+  "discuss.full": {
+   "en": "the record is full, so nothing was written: {path}",
+   "ko": "기록이 가득 차서 아무것도 적지 않았습니다: {path}"
+  },
+  "discuss.guest": {
+   "en": "{harness} temporary",
+   "ko": "{harness} 임시"
+  },
+  "discuss.guest.again": {
+   "en": "The opener's follow-up is below. Answer once more, and for the last time in this discussion, again beginning with the three lines `conclusion: …`, `dissent: …`, `basis: …`.",
+   "ko": "아래는 여는 쪽의 추가 확인입니다. 이 토론의 마지막 답으로 한 번 더 답하세요. 이번에도 `결론: …`, `남은 이견: …`, `근거: …` 세 줄로 시작합니다."
+  },
+  "discuss.guest.brief": {
+   "en": "Answer as a temporary member of a discussion: {title}\n\nYou were opened for this discussion alone and are gone after it. The session that opened it asks below; give your own judgment, and where you disagree say so with its ground. Do not agree to be agreeable.\n- Read only: change no file, send nothing to another session, open no other worker.\n- Begin your answer with these three lines, each whole on its one line: `conclusion: …`, `dissent: …` (`-` for none), `basis: …`. What needs more words goes under them.\n- This is your first answer. The opener then sends what the others said, and you answer once more.\n\n--- the opening ---",
+   "ko": "토론의 임시 상대로 답합니다: {title}\n\n당신은 이 토론만을 위해 열렸고, 토론이 끝나면 사라집니다. 아래는 토론을 연 세션이 묻는 글입니다. 당신 자신의 판단을 답하고, 다르게 보는 것은 근거와 함께 분명히 말하세요. 맞춰 주려고 동의하지 않습니다.\n- 읽기만 합니다. 파일을 고치지 않고, 다른 세션에 글을 보내지 않고, 다른 작업자를 열지 않습니다.\n- 답은 이 세 줄로 시작하고, 각각 한 줄에 다 적습니다: `결론: …`, `남은 이견: …`(없으면 `-`), `근거: …`. 더 할 말은 그 아래에 적습니다.\n- 이것은 첫 답입니다. 여는 쪽이 다른 상대의 말을 보내면 한 번 더 답합니다.\n\n--- 여는 글 ---"
+  },
+  "discuss.guest.lost": {
+   "en": "[{name}] could not take the follow-up ({why}); the discussion goes on without it",
+   "ko": "[{name}]에 추가 확인을 전하지 못했습니다 ({why}). 남은 상대와 이어 갑니다"
+  },
+  "discuss.guest.next_turn": {
+   "en": "{name} next turn",
+   "ko": "{name} 다음 차례"
+  },
+  "discuss.guest.notice": {
+   "en": "This leg is a temporary member of discussion {request}; its answer is in that discussion already. Read it with `hearting run peer-steward show {request}` and do what its last lines say.",
+   "ko": "이 유닛은 토론 {request}의 임시 상대이고, 그 답은 이미 토론에 들어가 있습니다. `hearting run peer-steward show {request}`로 읽고 그 끝에 적힌 대로 이어 가세요."
+  },
+  "discuss.guest.notice_early": {
+   "en": "This leg is a temporary member of the discussion this session just opened. `hearting run discuss` shows its answer and what is next.",
+   "ko": "이 유닛은 이 세션이 방금 연 토론의 임시 상대입니다. `hearting run discuss`를 실행하면 그 답과 다음 할 일이 나옵니다."
+  },
+  "discuss.guest.out.failed": {
+   "en": "it ended without an answer",
+   "ko": "답 없이 끝남"
+  },
+  "discuss.guest.out.limit": {
+   "en": "usage limit",
+   "ko": "사용량이 막힘"
+  },
+  "discuss.guest.out.start": {
+   "en": "it could not be asked again ({why})",
+   "ko": "다시 묻지 못함 ({why})"
+  },
+  "discuss.guest.refused": {
+   "en": "no temporary member was opened, so the round was not either: {why}",
+   "ko": "임시 상대를 열 수 없어 회차를 열지 않았습니다: {why}"
+  },
+  "discuss.guest.silent": {
+   "en": "could not answer",
+   "ko": "답하지 못함"
+  },
+  "discuss.guest.why.limit": {
+   "en": "{harness}: usage limit",
+   "ko": "{harness}: 사용량이 막힘"
+  },
+  "discuss.guest.why.off": {
+   "en": "{harness}: not in use here",
+   "ko": "{harness}: 여기서 쓰지 않음"
+  },
+  "discuss.guest.why.same": {
+   "en": "{harness}: the same model as [{name}]",
+   "ko": "{harness}: [{name}]와 같은 모델"
+  },
+  "discuss.guest.why.start": {
+   "en": "{harness}: it did not start ({why})",
+   "ko": "{harness}: 시작하지 못함 ({why})"
+  },
+  "discuss.guest.why.unknown": {
+   "en": "{harness}: which model [{name}] runs could not be read",
+   "ko": "{harness}: [{name}]의 모델을 읽지 못함"
+  },
+  "discuss.guest.why.unusable": {
+   "en": "{harness}: no model it can use",
+   "ko": "{harness}: 쓸 수 있는 모델이 없음"
+  },
+  "discuss.many": {
+   "en": "more than one line starts with \"{line}\"; nothing was written:",
+   "ko": "「{line}」로 시작하는 줄이 여럿이라 아무것도 적지 않았습니다:"
+  },
+  "discuss.next.close": {
+   "en": "next: go on with the talk. When nothing is left, read the decisions back and, once the person agrees: hearting run discuss end --roadmap \"<one line>\"",
+   "ko": "다음: 대화를 이어 가세요. 더 나눌 것이 없으면 정해진 것을 읽어 드리고, 맞다고 하시면: hearting run discuss end --roadmap \"<할 일 한 줄>\""
+  },
+  "discuss.next.concluded": {
+   "en": "next: tell the person what round {n} came to. When they say more: hearting run discuss say \"<their words as said>\" · what they decide: hearting run discuss add decided \"<one line>\" --said \"<their words as said>\"",
+   "ko": "다음: {n}차에서 나온 것을 사용자에게 알려 드리세요. 이어서 말씀하시면: hearting run discuss say \"<말씀 그대로>\" · 사용자가 정하신 것은: hearting run discuss add decided \"<한 줄>\" --said \"<말씀 그대로>\""
+  },
+  "discuss.next.cross": {
+   "en": "next: everybody's first answer of round {n} is in. Tell each what the others said, once: {commands}",
+   "ko": "다음: {n}차의 첫 답이 모두 왔습니다. 서로의 말을 한 번씩 전하고 다시 물으세요: {commands}"
+  },
+  "discuss.next.ended": {
+   "en": "next: give the person the record's path; the first roadmap line starts as any other work does. To go on discussing: hearting run discuss start --file \"{path}\"",
+   "ko": "다음: 기록의 자리를 사용자에게 알려 드리세요. 로드맵의 첫 일은 여느 작업처럼 엽니다. 논의를 이어 가려면: hearting run discuss start --file \"{path}\""
+  },
+  "discuss.next.ended_later": {
+   "en": "next: give the person the record's path. What starts now starts as any other work does; what is left for later goes on the backlog as one job: {command} (to go on discussing: hearting run discuss start --file \"{path}\")",
+   "ko": "다음: 기록의 자리를 사용자에게 알려 드리세요. 지금 시작하는 일은 여느 작업처럼 열고, 미루는 일은 백로그에 이 한 줄로 이으세요: {command} (논의를 이어 가려면: hearting run discuss start --file \"{path}\")"
+  },
+  "discuss.next.exact": {
+   "en": "next: run it again with that line's whole words in --replaces (hearting run discuss prints the record)",
+   "ko": "다음: --replaces에 그 줄의 말을 그대로 다 적어 다시 하세요 (기록 보기: hearting run discuss)"
+  },
+  "discuss.next.first": {
+   "en": "next: go on with the talk, and write a line each time something is settled or left: hearting run discuss add decided|dissent|open|changed|basis \"<one line>\" --said \"<the person's words as said>\"",
+   "ko": "다음: 대화를 이어 가며, 정해지거나 남은 것이 나올 때마다 한 줄씩 적으세요: hearting run discuss add decided|dissent|open|changed|basis \"<한 줄>\" --said \"<사용자 말씀 그대로>\""
+  },
+  "discuss.next.full": {
+   "en": "next: end this record (hearting run discuss end) and go on in a new one with what is left: hearting run discuss start \"<title>\"",
+   "ko": "다음: 이 기록을 끝내고(hearting run discuss end) 남은 것으로 새로 여세요: hearting run discuss start \"<제목>\""
+  },
+  "discuss.next.once_more": {
+   "en": "next: the first answer of round {n} is in. Say what you think of it and ask once more: {commands}",
+   "ko": "다음: {n}차의 첫 답이 왔습니다. 그 답에 대한 생각을 전하고 한 번 더 물으세요: {commands}"
+  },
+  "discuss.next.refused": {
+   "en": "next: put right what the line above names and run it again; a round is a discussion this session opens with one other or two (hearting run discuss round <session> \"<what to ask>\")",
+   "ko": "다음: 위 줄에 적힌 까닭을 바로잡고 다시 하세요. 한 회차는 이 세션이 다른 상대 하나나 둘과 여는 토론입니다 (hearting run discuss round <세션> \"<물을 것>\")"
+  },
+  "discuss.next.round": {
+   "en": "next: when these words call for more discussion: hearting run discuss round {session} \"<what to ask>\" (round {n}: the earlier conclusions and the person's words go along by themselves)",
+   "ko": "다음: 이 말씀으로 더 토론할 것이 있으면: hearting run discuss round {session} \"<물을 것>\" ({n}차: 앞 결론과 말씀은 저절로 함께 갑니다)"
+  },
+  "discuss.next.running": {
+   "en": "next: when the other session answers, read round {n} with hearting run peer-steward show {request} and go on as it prints. When the person says something meanwhile: hearting run discuss say \"<their words as said>\"",
+   "ko": "다음: 상대의 답이 오면 {n}차를 hearting run peer-steward show {request} 로 읽고 거기 적힌 대로 이어 가세요. 그 사이 사용자가 말씀하시면: hearting run discuss say \"<말씀 그대로>\""
+  },
+  "discuss.next.settle": {
+   "en": "next: go on with the talk and add what is new. Once \"{line}\" is settled: hearting run discuss add decided \"<one line>\" --said \"<the person's words>\" --replaces \"{line}\" (when the person closes the talk: hearting run discuss end)",
+   "ko": "다음: 대화를 이어 가며 새로 나온 것은 add로 적으세요. 「{line}」, 이것이 풀리면: hearting run discuss add decided \"<한 줄>\" --said \"<사용자 말씀>\" --replaces \"{line}\" (논의를 마치자고 하시면: hearting run discuss end)"
+  },
+  "discuss.next.start": {
+   "en": "next: only when the person wants it: hearting run discuss start \"<title>\" --said \"<the words that opened it>\" (to go on with a record: start --file \"<record>\")",
+   "ko": "다음: 사용자가 원하실 때만: hearting run discuss start \"<제목>\" --said \"<논의를 연 말씀>\" (있던 기록을 이어 가려면: start --file \"<기록>\")"
+  },
+  "discuss.next.synthesis": {
+   "en": "next: everybody's last answer of round {n} is in. Write what it came to, and it becomes the round's conclusion: {command}",
+   "ko": "다음: {n}차의 마지막 답이 모두 왔습니다. 종합을 적으면 그것이 이 회차의 결론이 됩니다: {command}"
+  },
+  "discuss.next.unnamed": {
+   "en": "next: if this discussion is a round of \"{title}\": hearting run discuss round {request}",
+   "ko": "다음: 이 토론이 「{title}」의 한 회차라면: hearting run discuss round {request}"
+  },
+  "discuss.next.unread": {
+   "en": "next: put back the record's first lines (---, discussion:, session:, ---), or open a new one: hearting run discuss start \"<title>\"",
+   "ko": "다음: 기록의 맨 앞 줄들(---, discussion:, session:, ---)을 되돌리거나 새로 여세요: hearting run discuss start \"<제목>\""
+  },
+  "discuss.next.unsaid": {
+   "en": "next: this decision has none of the person's words. If they said it: hearting run discuss add decided \"{line}\" --said \"<their words as said>\" --replaces \"{line}\"; if it is your own proposal, put it to them first",
+   "ko": "다음: 이 결정에는 사용자의 말씀이 없습니다. 말씀하신 것이면: hearting run discuss add decided \"{line}\" --said \"<말씀 그대로>\" --replaces \"{line}\" · 에이전트의 제안이면 먼저 여쭈세요"
+  },
+  "discuss.no_match": {
+   "en": "no line starts with \"{line}\"; nothing was written",
+   "ko": "「{line}」로 시작하는 줄이 없어 아무것도 적지 않았습니다"
+  },
+  "discuss.no_session": {
+   "en": "discuss: this runs inside a conversation (no session was found here)",
+   "ko": "discuss: 대화 중인 세션 안에서 쓰는 명령입니다 (여기서는 세션을 찾지 못했습니다)"
+  },
+  "discuss.none": {
+   "en": "no discussion is open in this session",
+   "ko": "이 세션에 열린 논의가 없습니다"
+  },
+  "discuss.note": {
+   "en": "Words in double quotes are the person's own, as said; what follows \"Proposed:\" is the agent's.",
+   "ko": "큰따옴표 안은 사용자의 말씀 그대로이고, 「제안:」 뒤는 에이전트가 낸 것입니다."
+  },
+  "discuss.opening.again": {
+   "en": "Let us look at this again with what stands below.",
+   "ko": "앞에서 나온 것과 아래 말씀을 놓고 다시 봅시다."
+  },
+  "discuss.opening.head": {
+   "en": "--- what this topic holds so far (taken from its record) ---",
+   "ko": "--- 이 주제에서 지금까지 나온 것 (토의 기록에서 옮김) ---"
+  },
+  "discuss.opening.record": {
+   "en": "record: {path}",
+   "ko": "기록: {path}"
+  },
+  "discuss.opening.said": {
+   "en": "The person's words ({time}):",
+   "ko": "사용자 말씀 ({time}):"
+  },
+  "discuss.opening.said_first": {
+   "en": "The person's words that opened the topic:",
+   "ko": "이 주제를 연 사용자 말씀:"
+  },
+  "discuss.opening.take_up": {
+   "en": "The person's words above are as said; take them up in your answer.",
+   "ko": "위 사용자 말씀은 원문 그대로입니다. 답에서 이 말씀을 다뤄 주세요."
+  },
+  "discuss.opening.topic": {
+   "en": "topic: {title} (this is round {n})",
+   "ko": "주제: {title} (이번이 {n}차)"
+  },
+  "discuss.other": {
+   "en": "an open record of this project: {path}",
+   "ko": "이 프로젝트의 열린 기록: {path}"
+  },
+  "discuss.over": {
+   "en": "this discussion has ended: {title}",
+   "ko": "이 논의는 끝났습니다: {title}"
+  },
+  "discuss.part.basis": {
+   "en": "Grounds",
+   "ko": "근거"
+  },
+  "discuss.part.changed": {
+   "en": "What changed",
+   "ko": "바뀐 것"
+  },
+  "discuss.part.decided": {
+   "en": "Decided",
+   "ko": "정해진 것"
+  },
+  "discuss.part.dissent": {
+   "en": "Disputed",
+   "ko": "이견"
+  },
+  "discuss.part.open": {
+   "en": "Still open",
+   "ko": "열린 것"
+  },
+  "discuss.part.roadmap": {
+   "en": "Roadmap",
+   "ko": "로드맵"
+  },
+  "discuss.proposed": {
+   "en": "Proposed: {text}",
+   "ko": "제안: {text}"
+  },
+  "discuss.replaced": {
+   "en": "in place of \"{line}\"",
+   "ko": "「{line}」 대신"
+  },
+  "discuss.resumed": {
+   "en": "the discussion goes on here",
+   "ko": "논의를 이 세션에서 이어 갑니다"
+  },
+  "discuss.round": {
+   "en": "round {n}",
+   "ko": "{n}차"
+  },
+  "discuss.round.basis": {
+   "en": "grounds",
+   "ko": "근거"
+  },
+  "discuss.round.dissent": {
+   "en": "disputed",
+   "ko": "이견"
+  },
+  "discuss.round.end.cancelled": {
+   "en": "cancelled",
+   "ko": "취소됨"
+  },
+  "discuss.round.end.deadline": {
+   "en": "deadline passed",
+   "ko": "마감이 지남"
+  },
+  "discuss.round.end.none": {
+   "en": "the synthesis draws none",
+   "ko": "종합이 결론을 내지 않음"
+  },
+  "discuss.round.end.out": {
+   "en": "the temporary member could not answer",
+   "ko": "임시 상대가 답하지 못함"
+  },
+  "discuss.round.end.rejected": {
+   "en": "declined",
+   "ko": "거절"
+  },
+  "discuss.round.end.revised": {
+   "en": "became another request",
+   "ko": "다른 요청으로 바뀜"
+  },
+  "discuss.round.end.unwritten": {
+   "en": "no synthesis by the deadline",
+   "ko": "마감까지 종합이 없음"
+  },
+  "discuss.round.excerpt": {
+   "en": "what the others said, and what to ask",
+   "ko": "다른 상대의 말과 물을 것"
+  },
+  "discuss.round.nothing": {
+   "en": "none",
+   "ko": "없음"
+  },
+  "discuss.round.result": {
+   "en": "conclusion",
+   "ko": "결론"
+  },
+  "discuss.round.said": {
+   "en": "the person's words",
+   "ko": "사용자 말씀"
+  },
+  "discuss.round.session": {
+   "en": "session",
+   "ko": "세션"
+  },
+  "discuss.round.steps": {
+   "en": "what was said",
+   "ko": "오간 말"
+  },
+  "discuss.round.unsettled": {
+   "en": "ended without a conclusion",
+   "ko": "결론 없이 끝남"
+  },
+  "discuss.round.until": {
+   "en": "until {time}",
+   "ko": "마감 {time}"
+  },
+  "discuss.round.waiting": {
+   "en": "not opened yet",
+   "ko": "아직 열지 않음"
+  },
+  "discuss.round.when": {
+   "en": "when",
+   "ko": "때"
+  },
+  "discuss.round.who": {
+   "en": "between",
+   "ko": "참여"
+  },
+  "discuss.round_carried": {
+   "en": "carried along by itself: rounds before {rounds} · disputed {dissent} · open {open} · the person's words {said}",
+   "ko": "저절로 함께 보낸 것: 앞 회차 {rounds} · 이견 {dissent} · 열린 것 {open} · 사용자 말씀 {said}"
+  },
+  "discuss.round_empty": {
+   "en": "the record holds nothing to send yet; say what to ask",
+   "ko": "기록에 함께 보낼 것이 아직 없습니다. 물을 것을 적어 주세요"
+  },
+  "discuss.round_joined": {
+   "en": "{request} is round {n} of this topic",
+   "ko": "{request}를 이 주제의 {n}차로 이었습니다"
+  },
+  "discuss.round_later": {
+   "en": "nobody joins a round that runs; name them when round {n} opens",
+   "ko": "도는 회차에는 상대를 더하지 않습니다. {n}차를 열 때 함께 부르세요"
+  },
+  "discuss.round_not": {
+   "en": "{request} cannot be a round of this topic ({why})",
+   "ko": "{request}는 이 주제의 회차로 이을 수 없습니다 ({why})"
+  },
+  "discuss.round_opened": {
+   "en": "round {n} opened: {request}",
+   "ko": "{n}차를 열었습니다: {request}"
+  },
+  "discuss.round_running": {
+   "en": "round {n} is still on: {request}",
+   "ko": "{n}차가 아직 돌고 있습니다: {request}"
+  },
+  "discuss.said_not_yet": {
+   "en": "{name} not yet",
+   "ko": "{name} 아직"
+  },
+  "discuss.said_nothing": {
+   "en": "no words were given; nothing was written",
+   "ko": "말씀이 비어 있어 아무것도 적지 않았습니다"
+  },
+  "discuss.said_round": {
+   "en": "the words went into round {n} · {state}",
+   "ko": "말씀을 {n}차에 넣었습니다 · {state}"
+  },
+  "discuss.said_unsent": {
+   "en": "the words could not be sent to the other session ({why})",
+   "ko": "상대에게 말씀을 보내지 못했습니다 ({why})"
+  },
+  "discuss.said_waiting": {
+   "en": "the words are kept as said; round {n} carries them when it opens",
+   "ko": "말씀을 그대로 적었습니다. {n}차를 열 때 함께 전합니다"
+  },
+  "discuss.started": {
+   "en": "discussion record opened",
+   "ko": "논의 기록을 열었습니다"
+  },
+  "discuss.unread": {
+   "en": "the record cannot be read ({why}): {path}",
+   "ko": "기록을 읽지 못했습니다 ({why}): {path}"
+  },
+  "discuss.unwritten": {
+   "en": "the record could not be written now; the next command or the end of the round writes it: {path}",
+   "ko": "기록 파일에는 지금 쓰지 못했습니다. 다음 명령이나 회차의 끝에서 다시 씁니다: {path}"
+  },
+  "discuss.worker": {
+   "en": "discuss: a worker has no person to discuss with; put it in the report instead",
+   "ko": "discuss: 작업자는 사용자와 논의를 열지 않습니다. 보고에 적으세요"
   },
   "entrance.all_campaigns": {
    "en": "All campaigns",
@@ -2290,6 +2946,130 @@
    "en": "applies to all three harnesses · change it with Apply",
    "ko": "세 하네스 공통 · 설정은 Apply로 변경"
   },
+  "fleet.now_view.action": {
+   "en": "Watch",
+   "ko": "지금 보기"
+  },
+  "fleet.now_view.changed": {
+   "en": "run replaced",
+   "ko": "실행 바뀜"
+  },
+  "fleet.now_view.cut": {
+   "en": "… (+{count} characters: open the record with attempt-view)",
+   "ko": "… (+{count}자: attempt-view로 기록 열기)"
+  },
+  "fleet.now_view.earlier": {
+   "en": "earlier steps · ↑",
+   "ko": "앞 걸음 더 · ↑"
+  },
+  "fleet.now_view.ended": {
+   "en": "ended",
+   "ko": "끝남"
+  },
+  "fleet.now_view.following": {
+   "en": "following",
+   "ko": "따라가는 중"
+  },
+  "fleet.now_view.key_all": {
+   "en": "f all",
+   "ko": "f 전체"
+  },
+  "fleet.now_view.key_close": {
+   "en": "⏎ fold",
+   "ko": "⏎ 접기"
+  },
+  "fleet.now_view.key_end": {
+   "en": "End newest",
+   "ko": "End 맨 아래"
+  },
+  "fleet.now_view.key_head": {
+   "en": "f less",
+   "ko": "f 앞부분"
+  },
+  "fleet.now_view.key_leave": {
+   "en": "Esc close",
+   "ko": "Esc 닫기"
+  },
+  "fleet.now_view.key_open": {
+   "en": "⏎ open",
+   "ko": "⏎ 펼치기"
+  },
+  "fleet.now_view.key_rows": {
+   "en": "↑↓ rows",
+   "ko": "↑↓ 줄"
+  },
+  "fleet.now_view.lines": {
+   "en": "{count} lines",
+   "ko": "{count}줄"
+  },
+  "fleet.now_view.none": {
+   "en": "No record",
+   "ko": "기록 없음"
+  },
+  "fleet.now_view.none_ended": {
+   "en": "this run left nothing to read",
+   "ko": "이 실행은 읽을 기록을 남기지 않았습니다"
+  },
+  "fleet.now_view.none_yet": {
+   "en": "this run has left nothing to read yet",
+   "ko": "이 실행은 아직 읽을 기록을 남기지 않았습니다"
+  },
+  "fleet.now_view.now": {
+   "en": "now",
+   "ko": "지금"
+  },
+  "fleet.now_view.omitted": {
+   "en": "… (+{count} lines · f all)",
+   "ko": "… (+{count}줄 생략 · f 전체)"
+  },
+  "fleet.now_view.paused": {
+   "en": "paused · End to follow",
+   "ko": "멈춤 · End로 따라가기"
+  },
+  "fleet.now_view.read_only": {
+   "en": "read only",
+   "ko": "읽기만"
+  },
+  "fleet.now_view.review": {
+   "en": "The reviewer's words and report open when it ends",
+   "ko": "검토자의 말과 보고는 끝난 뒤에 열립니다"
+  },
+  "fleet.now_view.role_frame": {
+   "en": "frame",
+   "ko": "frame"
+  },
+  "fleet.now_view.role_owner": {
+   "en": "owner",
+   "ko": "owner"
+  },
+  "fleet.now_view.role_reviewer": {
+   "en": "reviewer",
+   "ko": "reviewer"
+  },
+  "fleet.now_view.role_unit": {
+   "en": "unit",
+   "ko": "unit"
+  },
+  "fleet.now_view.role_worker": {
+   "en": "worker",
+   "ko": "worker"
+  },
+  "fleet.now_view.said": {
+   "en": "Said",
+   "ko": "말"
+  },
+  "fleet.now_view.task": {
+   "en": "Task",
+   "ko": "과제"
+  },
+  "fleet.now_view.unreadable": {
+   "en": "The record could not be read",
+   "ko": "기록을 읽지 못했습니다"
+  },
+  "fleet.now_view.waiting": {
+   "en": "waiting",
+   "ko": "기다리는 중"
+  },
   "fleet.output.cleaned": {
    "en": "source cleaned up",
    "ko": "원천 정리됨"
@@ -2325,6 +3105,26 @@
   "fleet.output.unreadable_because": {
    "en": "could not read · {reason}",
    "ko": "읽지 못함 · {reason}"
+  },
+  "fleet.overview.link_discussion": {
+   "en": "discuss",
+   "ko": "토론"
+  },
+  "fleet.overview.link_open": {
+   "en": "request",
+   "ko": "요청"
+  },
+  "fleet.overview.link_partial": {
+   "en": "partial",
+   "ko": "일부 답"
+  },
+  "fleet.overview.link_steward": {
+   "en": "steward",
+   "ko": "감독"
+  },
+  "fleet.overview.link_watched": {
+   "en": "watched",
+   "ko": "감독"
   },
   "fleet.overview.number_chip": {
    "en": "mismatch {count}",
@@ -2962,6 +3762,10 @@
    "en": "conclusion:",
    "ko": "결론:"
   },
+  "fleet.session_panel.discussion_said": {
+   "en": "the person's words",
+   "ko": "사용자 말씀"
+  },
   "fleet.session_panel.discussion_synthesis": {
    "en": "synthesis",
    "ko": "종합"
@@ -3106,6 +3910,22 @@
    "en": " cols",
    "ko": "열"
   },
+  "fleet.session_panel.gear_connect_adjust": {
+   "en": "←→ connects or disconnects. Only connected harnesses get work.",
+   "ko": "←→로 잇고 끊습니다. 연결한 하네스만 배정 후보가 됩니다."
+  },
+  "fleet.session_panel.gear_connect_login_first": {
+   "en": "←→ connects it once its sign-in is confirmed. Only connected harnesses get work.",
+   "ko": "로그인이 확인되면 ←→로 연결합니다. 연결한 하네스만 배정 후보가 됩니다."
+  },
+  "fleet.session_panel.gear_connect_refused": {
+   "en": "{name} {line}",
+   "ko": "{name}는 {line}"
+  },
+  "fleet.session_panel.gear_connection": {
+   "en": "Connection",
+   "ko": "연결"
+  },
   "fleet.session_panel.gear_context_window": {
    "en": "Context window",
    "ko": "문맥 길이"
@@ -3118,6 +3938,10 @@
    "en": "No matches",
    "ko": "일치하는 항목 없음"
   },
+  "fleet.session_panel.gear_files_in_place": {
+   "en": "in place",
+   "ko": "설치됨"
+  },
   "fleet.session_panel.gear_find": {
    "en": "Find",
    "ko": "찾기"
@@ -3126,9 +3950,17 @@
    "en": "Automatic updates · follow",
    "ko": "자동 갱신 · follow"
   },
+  "fleet.session_panel.gear_harness_off": {
+   "en": "{name} · disconnected — it gets no work. Open it to connect.",
+   "ko": "{name} · 끊김 — 배정 후보가 아닙니다. 열어서 연결합니다."
+  },
   "fleet.session_panel.gear_hours": {
    "en": "h",
    "ko": "시간"
+  },
+  "fleet.session_panel.gear_in_terminal": {
+   "en": "run {login}",
+   "ko": "터미널에서 {login}"
   },
   "fleet.session_panel.gear_interval_hint": {
    "en": "10 min steps · 10 min–24 h",
@@ -3148,10 +3980,6 @@
   },
   "fleet.session_panel.gear_model": {
    "en": "Model",
-   "ko": "모델"
-  },
-  "fleet.session_panel.gear_models": {
-   "en": "Models",
    "ko": "모델"
   },
   "fleet.session_panel.gear_none": {
@@ -3310,6 +4138,26 @@
    "en": "unsaved",
    "ko": "미저장"
   },
+  "fleet.session_panel.gear_usage": {
+   "en": "Usage",
+   "ko": "사용량"
+  },
+  "fleet.session_panel.gear_why_absent": {
+   "en": "install needed",
+   "ko": "설치 필요"
+  },
+  "fleet.session_panel.gear_why_files": {
+   "en": "no Hearting files",
+   "ko": "하팅 쪽 파일 없음"
+  },
+  "fleet.session_panel.gear_why_login": {
+   "en": "sign-in needed",
+   "ko": "로그인 필요"
+  },
+  "fleet.session_panel.gear_why_unknown": {
+   "en": "sign-in not confirmed",
+   "ko": "로그인 확인 못 함"
+  },
   "fleet.session_panel.gear_window_group": {
    "en": "Context",
    "ko": "문맥 길이"
@@ -3321,6 +4169,22 @@
   "fleet.session_panel.layout": {
    "en": "Layout",
    "ko": "배치"
+  },
+  "fleet.session_panel.mem_answer": {
+   "en": "Chosen",
+   "ko": "고른 답"
+  },
+  "fleet.session_panel.mem_global": {
+   "en": "all projects",
+   "ko": "모든 프로젝트"
+  },
+  "fleet.session_panel.mem_today": {
+   "en": "Today",
+   "ko": "오늘"
+  },
+  "fleet.session_panel.mem_yesterday": {
+   "en": "Yesterday",
+   "ko": "어제"
   },
   "fleet.session_panel.message_delivered": {
    "en": "delivered",
@@ -3510,6 +4374,10 @@
    "en": "Enter put in · Esc stop · ←→ between letters · up to {cells} cells",
    "ko": "Enter 넣기 · Esc 그만 · ←→ 글자 사이 · {cells}칸까지"
   },
+  "fleet.session_panel.popup_discussion": {
+   "en": "Enter open or close every ▸",
+   "ko": "Enter ▸ 모두 펼치기 · 접기"
+  },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
    "ko": "p 패널 접기"
@@ -3525,6 +4393,14 @@
   "fleet.session_panel.popup_now_page": {
    "en": "Enter back to the list",
    "ko": "Enter 목록으로 돌아가기"
+  },
+  "fleet.session_panel.popup_results": {
+   "en": "Finished results",
+   "ko": "끝난 결과"
+  },
+  "fleet.session_panel.popup_results_keys": {
+   "en": "↑↓ move · Enter/x close · a close all",
+   "ko": "↑↓ 이동 · Enter/x 닫기 · a 모두 닫기"
   },
   "fleet.session_panel.popup_route": {
    "en": "↑↓ route · Enter its page",
@@ -3630,6 +4506,34 @@
    "en": "rejected",
    "ko": "거절"
   },
+  "fleet.session_panel.request_row_answered": {
+   "en": "answered",
+   "ko": "답함"
+  },
+  "fleet.session_panel.request_row_concluded": {
+   "en": "concluded",
+   "ko": "결론 남"
+  },
+  "fleet.session_panel.request_row_mine": {
+   "en": "My answer",
+   "ko": "내 답"
+  },
+  "fleet.session_panel.request_row_open": {
+   "en": "to answer",
+   "ko": "답할 것"
+  },
+  "fleet.session_panel.request_row_partial": {
+   "en": "partly answered",
+   "ko": "일부 답함"
+  },
+  "fleet.session_panel.request_row_replied": {
+   "en": "replied",
+   "ko": "답 옴"
+  },
+  "fleet.session_panel.request_row_theirs": {
+   "en": "Answer",
+   "ko": "답"
+  },
   "fleet.session_panel.request_state_cancelled": {
    "en": "cancelled",
    "ko": "취소됨"
@@ -3662,6 +4566,34 @@
    "en": "answer {state}",
    "ko": "답 {state}"
   },
+  "fleet.session_panel.requests_answer": {
+   "en": "To answer",
+   "ko": "답할 것"
+  },
+  "fleet.session_panel.requests_done": {
+   "en": "Done",
+   "ko": "끝난 것"
+  },
+  "fleet.session_panel.requests_messages": {
+   "en": "Messages",
+   "ko": "메시지"
+  },
+  "fleet.session_panel.requests_past": {
+   "en": "Past",
+   "ko": "지난 것"
+  },
+  "fleet.session_panel.requests_past_days": {
+   "en": "last 7 days",
+   "ko": "최근 7일"
+  },
+  "fleet.session_panel.requests_past_talks": {
+   "en": "discussions {n}",
+   "ko": "토론 {n}"
+  },
+  "fleet.session_panel.requests_wait": {
+   "en": "Waiting",
+   "ko": "기다리는 것"
+  },
   "fleet.session_panel.resources_in_use": {
    "en": "in use",
    "ko": "쓰는 중"
@@ -3681,6 +4613,14 @@
   "fleet.session_panel.results": {
    "en": "Results & connected work",
    "ko": "결과 · 연결된 일"
+  },
+  "fleet.session_panel.results_failed": {
+   "en": " · {n} failed",
+   "ko": " · 실패 {n}"
+  },
+  "fleet.session_panel.results_more": {
+   "en": "+{n} finished",
+   "ko": "+{n} 끝난 작업"
   },
   "fleet.session_panel.review_none": {
    "en": "Review ?",
@@ -4046,6 +4986,106 @@
    "en": "Work",
    "ko": "작업"
   },
+  "fleet.session_panel.talk_all": {
+   "en": "all have it ✓",
+   "ko": "모두 받음 ✓"
+  },
+  "fleet.session_panel.talk_both": {
+   "en": "both have it ✓",
+   "ko": "둘 다 받음 ✓"
+  },
+  "fleet.session_panel.talk_decided": {
+   "en": "decided {n}:",
+   "ko": "정해진 것 {n}:"
+  },
+  "fleet.session_panel.talk_dissent": {
+   "en": "disputed {n}",
+   "ko": "이견 {n}"
+  },
+  "fleet.session_panel.talk_go_on": {
+   "en": "say more and round {n} follows",
+   "ko": "말씀하시면 {n}차로 이어집니다"
+  },
+  "fleet.session_panel.talk_joined": {
+   "en": "newly in",
+   "ko": "새로 들어옴"
+  },
+  "fleet.session_panel.talk_next": {
+   "en": "next",
+   "ko": "다음"
+  },
+  "fleet.session_panel.talk_on": {
+   "en": "running",
+   "ko": "도는 중"
+  },
+  "fleet.session_panel.talk_open": {
+   "en": "open {n}:",
+   "ko": "열린 것 {n}:"
+  },
+  "fleet.session_panel.talk_put": {
+   "en": "→ put into round {n}",
+   "ko": "→ {n}차에 넣음"
+  },
+  "fleet.session_panel.talk_quote": {
+   "en": "“{text}”",
+   "ko": "「{text}」"
+  },
+  "fleet.session_panel.talk_result": {
+   "en": "round {n} conclusion",
+   "ko": "{n}차 결론"
+  },
+  "fleet.session_panel.talk_roadmap": {
+   "en": "roadmap:",
+   "ko": "로드맵:"
+  },
+  "fleet.session_panel.talk_round": {
+   "en": "round {n}",
+   "ko": "{n}차"
+  },
+  "fleet.session_panel.talk_running": {
+   "en": "round {n} · running",
+   "ko": "{n}차 · 도는 중"
+  },
+  "fleet.session_panel.talk_said": {
+   "en": "my words",
+   "ko": "내 말씀"
+  },
+  "fleet.session_panel.talk_since": {
+   "en": "since {time}",
+   "ko": "{time}에 시작"
+  },
+  "fleet.session_panel.talk_so_far": {
+   "en": "so far",
+   "ko": "지금까지"
+  },
+  "fleet.session_panel.talk_synthesis": {
+   "en": "to write the synthesis",
+   "ko": "종합할 차례"
+  },
+  "fleet.session_panel.talk_turn": {
+   "en": "to answer",
+   "ko": "답할 차례"
+  },
+  "fleet.session_panel.talk_unsettled": {
+   "en": "round {n}, no conclusion",
+   "ko": "{n}차 결론 없음"
+  },
+  "fleet.session_panel.talk_untitled": {
+   "en": "discussion",
+   "ko": "논의"
+  },
+  "fleet.session_panel.talk_unwritten": {
+   "en": "its conclusion is not written yet",
+   "ko": "결론이 아직 적히지 않음"
+  },
+  "fleet.session_panel.talk_waits": {
+   "en": "→ goes along when round {n} opens",
+   "ko": "→ {n}차를 열 때 함께 전함"
+  },
+  "fleet.session_panel.talk_whole": {
+   "en": "the whole record as written",
+   "ko": "기록 글 전체"
+  },
   "fleet.session_panel.test_none": {
    "en": "Tests ?",
    "ko": "시험 ?"
@@ -4153,6 +5193,102 @@
   "fleet.status.popup.updated_unknown": {
    "en": "updated: could not read the time",
    "ko": "갱신: 시각을 읽지 못함"
+  },
+  "fleet.sync.config_invalid": {
+   "en": "⚠ sync status setting is invalid",
+   "ko": "⚠ 동기화 상태 설정이 올바르지 않습니다"
+  },
+  "fleet.sync.count_mismatch": {
+   "en": "set to unscheduled but running {count}",
+   "ko": "예약 해제로 설정됐으나 실행 중 {count}"
+  },
+  "fleet.sync.count_ok": {
+   "en": "ok {count}",
+   "ko": "정상 {count}"
+  },
+  "fleet.sync.count_paused": {
+   "en": "paused {count}",
+   "ko": "중지 {count}"
+  },
+  "fleet.sync.count_read_failed": {
+   "en": "status unread",
+   "ko": "상태 읽기 실패"
+  },
+  "fleet.sync.count_running": {
+   "en": "running {count}",
+   "ko": "실행 중 {count}"
+  },
+  "fleet.sync.count_truncated": {
+   "en": "{count} jobs not shown",
+   "ko": "작업 {count}개 생략"
+  },
+  "fleet.sync.count_unobserved": {
+   "en": "unobserved {count}",
+   "ko": "미관측 {count}"
+  },
+  "fleet.sync.count_warn": {
+   "en": "warning {count}",
+   "ko": "경고 {count}"
+  },
+  "fleet.sync.job_failed": {
+   "en": "sync {job} failed",
+   "ko": "동기화 {job} 실패"
+  },
+  "fleet.sync.job_gap": {
+   "en": "sync {job} overdue",
+   "ko": "동기화 {job} 예정 시각 지남"
+  },
+  "fleet.sync.job_remote_left": {
+   "en": "sync {job} remote alert file left",
+   "ko": "동기화 {job} 원격 경고 파일이 남음"
+  },
+  "fleet.sync.job_stalled": {
+   "en": "sync {job} stalled",
+   "ko": "동기화 {job} 정체"
+  },
+  "fleet.sync.job_time_budget": {
+   "en": "sync {job} status not read in time",
+   "ko": "동기화 {job} 상태를 제때 읽지 못함"
+  },
+  "fleet.sync.job_unobserved": {
+   "en": "sync {job} unobserved",
+   "ko": "동기화 {job} 미관측"
+  },
+  "fleet.sync.job_unreadable": {
+   "en": "sync {job} status file unreadable",
+   "ko": "동기화 {job} 상태 파일 읽기 실패"
+  },
+  "fleet.sync.label": {
+   "en": "sync",
+   "ko": "동기화"
+  },
+  "fleet.sync.never_observed": {
+   "en": "never observed",
+   "ko": "마지막 관측 없음"
+  },
+  "fleet.sync.observed": {
+   "en": "last seen {when}",
+   "ko": "마지막 관측 {when}"
+  },
+  "fleet.sync.publish_clear_failed": {
+   "en": "alert clear failed",
+   "ko": "경고 해제 실패"
+  },
+  "fleet.sync.publish_failed": {
+   "en": "alert publish failed",
+   "ko": "경고 게시 실패"
+  },
+  "fleet.sync.publish_pending": {
+   "en": "alert publish pending",
+   "ko": "경고 게시 대기"
+  },
+  "fleet.sync.read_failed": {
+   "en": "⚠ sync status read failed · {seen}",
+   "ko": "⚠ 동기화 상태 읽기 실패 · {seen}"
+  },
+  "fleet.sync.started": {
+   "en": "started {when}",
+   "ko": "시작 {when}"
   },
   "fleet.work_basis.changed": {
    "en": "changes",
@@ -4366,6 +5502,10 @@
    "en": "…(truncated)",
    "ko": "…(잘림)"
   },
+  "frame.route_later": {
+   "en": "Left outside this route: {items}. No leg starts them; they are reported as remaining.",
+   "ko": "이 경로 밖에 남기는 결과: {items}. 어느 leg도 시작하지 않고 끝난 뒤 남은 일로 보고합니다."
+  },
   "frame.route_scope_complete": {
    "en": "Runs all {legs} legs through to the end, without asking again in between.",
    "ko": "leg {legs}개를 끝까지 이어서 진행합니다. 중간에 다시 묻지 않습니다."
@@ -4374,17 +5514,61 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
-  "handover.cancelled-after": {
-   "en": "[Handover] Cancellation arrived after the handover (request {request}). Route {route} is with {holder}.",
-   "ko": "[인계] 넘긴 뒤에 취소가 도착했습니다(요청 {request}). route {route}는 {holder} 창에 있습니다."
+  "handoff.say.closed": {
+   "en": "This session took over the seat and the old window is closed.",
+   "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
   },
-  "handover.fire": {
-   "en": "[Handover] Route {route} was handed over to {holder} (request {request}). This window will no longer receive its completions or next turns. {reason}",
-   "ko": "[인계] route {route}가 {holder} 창으로 넘어갔습니다(요청 {request}). 이 창은 이 route의 완료·다음 차례를 더 받지 않습니다. {reason}"
+  "handoff.say.closing": {
+   "en": "This session took over the seat. The old window closes by itself.",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 곧 저절로 닫힙니다."
   },
-  "handover.refused.harness-mismatch": {
-   "en": "hand it to a session of the same harness",
-   "ko": "같은 하네스의 세션에 넘기세요"
+  "handoff.say.kept": {
+   "en": "This session took over the seat. The old window stays open because it could not be confirmed ({reason}).",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 확인하지 못해 열어 둡니다({reason})."
+  },
+  "handoff.say.needs_input": {
+   "en": "A new session is open in this seat. Type anything into its window and it takes the card; this window then closes by itself.",
+   "ko": "이 자리에 새 세션을 열었습니다. 새 창에 한마디 입력하시면 카드를 이어받고, 이 창은 저절로 닫힙니다."
+  },
+  "handoff.say.not_sent": {
+   "en": "The card did not reach the new session, so this window stays open ({reason}).",
+   "ko": "새 세션에 카드를 넘기지 못했습니다. 이 창은 닫히지 않습니다({reason})."
+  },
+  "handoff.say.not_started": {
+   "en": "No new session could be opened, so nothing was handed over and this window stays ({reason}).",
+   "ko": "새 세션을 열지 못해 인계하지 않았습니다. 이 창은 그대로입니다({reason})."
+  },
+  "handoff.say.sent": {
+   "en": "A new session takes this seat. Once it confirms the card, this window closes by itself after its turn ends.",
+   "ko": "새 세션이 이 자리를 이어받습니다. 카드를 받았다고 확인하면 이 창은 하던 차례를 마친 뒤 저절로 닫힙니다."
+  },
+  "handoff.say.stale": {
+   "en": "This session took over the seat, but the old window got new input after its card. It stays open until it is handed over once more.",
+   "ko": "이 자리를 이어받았지만, 카드를 보낸 뒤 앞 창에 새 입력이 있었습니다. 앞 창에서 한 번 더 인계하면 닫힙니다."
+  },
+  "handoff.say.waiting": {
+   "en": "This session took over the seat. The old window is still open because {why}; it closes by itself once that clears.",
+   "ko": "이 자리를 이어받았습니다. 앞 창은 아직 열려 있습니다: {why}. 그것이 풀리면 저절로 닫힙니다."
+  },
+  "handoff.why.draft": {
+   "en": "its input box holds unsent text",
+   "ko": "입력창에 쓰던 글이 있습니다"
+  },
+  "handoff.why.form": {
+   "en": "a question or dialog is open in it",
+   "ko": "열린 질문이나 확인 창이 있습니다"
+  },
+  "handoff.why.other": {
+   "en": "its state is not confirmed ({reason})",
+   "ko": "상태를 아직 확인하지 못했습니다({reason})"
+  },
+  "handoff.why.turn": {
+   "en": "it is still in a turn",
+   "ko": "앞 세션이 아직 일하는 중입니다"
+  },
+  "handoff.why.work": {
+   "en": "work it assigned has not settled",
+   "ko": "맡긴 일이 아직 정리되지 않았습니다"
   },
   "handover.refused.receiver-not-live": {
    "en": "hand it to a session that is running now",
@@ -4394,37 +5578,185 @@
    "en": "this route cannot take a later request; start new work from the receiver",
    "ko": "이 route는 다음 요청을 이어 받을 수 없습니다. 받는 세션이 새로 띄우세요"
   },
-  "handover.refused.route-finishing": {
-   "en": "its result is still being settled or delivered; hand it over once it has arrived",
-   "ko": "결과가 아직 정산·배달 중입니다. 받은 뒤 다시 넘기세요"
-  },
-  "handover.refused.route-held-before": {
-   "en": "a session that held this route before cannot take it again",
-   "ko": "전에 이 route를 쥔 세션에는 다시 넘길 수 없습니다"
-  },
-  "handover.refused.route-multistep": {
-   "en": "only a one-step route moves; leave it here or let the receiver start new work",
-   "ko": "한 단계짜리 route만 넘어갑니다. 여기 두거나 받는 세션이 새로 띄우세요"
-  },
   "handover.refused.route-not-held": {
    "en": "only the session that holds the route now can hand it over",
    "ko": "지금 그 route를 쥔 세션만 넘길 수 있습니다"
   },
-  "handover.refused.route-running": {
-   "en": "hand it over after this round ends and you have read its result",
-   "ko": "이 차례가 끝나 결과를 읽은 뒤 다시 넘기세요"
-  },
-  "handover.reserved": {
-   "en": "Route {route} is waiting to move to {holder} after this window receives and acknowledges the result. To cancel: request {request} --cancel",
-   "ko": "route {route}는 이 창이 결과를 확인할 때까지 기다렸다가 {holder} 창으로 넘어갑니다. 취소: request {request} --cancel"
-  },
-  "handover.reserved-refused": {
-   "en": "[Handover] Could not hand over route {route} (request {request} closed): {reason}",
-   "ko": "[인계] 못 넘김: route {route} — {reason} (요청 {request}을 닫았습니다.)"
-  },
   "install.entrance": {
    "en": "Results land in each project's `.agent_reports/`; open its `README.md` or run `hearting reports`.",
    "ko": "결과는 각 프로젝트의 `.agent_reports/`에 쌓입니다. 그 안의 `README.md`를 열거나 `hearting reports`를 실행하세요."
+  },
+  "notice.followup.finished": {
+   "en": "Owner finished; no harvest. Close per §0.5.",
+   "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
+  },
+  "notice.followup.finished_summary": {
+   "en": "Owner finished; no harvest. Close per §0.5; the summary below is agent context: do not reproduce it for the person.",
+   "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요. 아래 요약은 에이전트용 맥락이니 사람에게 그대로 옮기지 마세요."
+  },
+  "notice.gate_wake": {
+   "en": "Hearting human gate awaiting your decision (SD-123/129). Runtime gate receipt {receipt} The owner is waiting on `workflow-supervisor.py await-release` or has paused at the gate; either way it is answered, not harvested, and a release continues the work. Read the artifact named below (an interview file or frame summary) and show the [방향 확인] card in your reply. The gate's questions are already on the Hearting question board (the panel, Fleet and `hearting run questions`), where the person answers them; do not ask them again through another tool. An answer the person gives in conversation is recorded with `workflow-supervisor.py release --route <route file> --gate <name> --decision proceed|revise|stop [--answers <answers.json>]`. A release re-arms this hook for the owner's completion. Do not start or re-arm Background Bash, Monitor, liveness, or dispatch-wait, and do not emit a periodic progress recap. ",
+   "ko": "Hearting 사람 확인 대기: 결정이 필요합니다(SD-123/129). 런타임 게이트 영수증 {receipt} owner는 `workflow-supervisor.py await-release`에서 기다리거나 게이트에서 멈춰 있습니다. 어느 쪽이든 harvest하지 않고 답을 주면 되며, release가 작업을 잇습니다. 아래에 지목된 산출물(인터뷰 파일 또는 frame 요약)을 읽고 답변에 [방향 확인] 카드를 보여 주세요. 게이트의 질문은 이미 Hearting 질문 게시판(패널, Fleet, `hearting run questions`)에 있고 사람이 거기서 답합니다. 다른 도구로 다시 묻지 마세요. 사람이 대화에서 준 답은 `workflow-supervisor.py release --route <route file> --gate <name> --decision proceed|revise|stop [--answers <answers.json>]`로 기록합니다. release하면 owner 완료를 기다리는 이 hook이 다시 걸립니다. Background Bash, Monitor, liveness, dispatch-wait를 시작하거나 다시 걸지 말고, 주기적인 진행 요약도 내지 마세요. "
+  },
+  "notice.header.completion": {
+   "en": "Hearting runtime delivery. Act on each required_action; keep failures, unfinished work and questions; no polling.",
+   "ko": "Hearting 런타임 전달. 각 required_action대로 처리하세요. 실패, 못 끝낸 일, 질문은 남겨 두고 폴링하지 마세요."
+  },
+  "notice.header.gate": {
+   "en": "Hearting human gate awaiting your decision (SD-123/129). Read the named artifact (an interview file or a frame summary) and show the [방향 확인] card in your reply. The gate's questions are already on the Hearting question board (the panel, Fleet and `hearting run questions`), where the person answers them; do not ask them again through another tool. The answer releases the gate; the owner is waiting on `await-release` or has paused at the gate, and the release continues the work either way. An answer the person gives in conversation is recorded with `workflow-supervisor.py release --route <route file> --gate <name> --decision proceed|revise|stop [--answers <file from frame_interview.py answers-template>]`. Do not start a separate harness-scheduled re-invocation, Monitor, dispatch-wait, or a polling loop.",
+   "ko": "Hearting 사람 확인 대기: 결정이 필요합니다(SD-123/129). 지목된 산출물(인터뷰 파일 또는 frame 요약)을 읽고 답변에 [방향 확인] 카드를 보여 주세요. 게이트의 질문은 이미 Hearting 질문 게시판(패널, Fleet, `hearting run questions`)에 있고 사람이 거기서 답합니다. 다른 도구로 다시 묻지 마세요. 답이 게이트를 풉니다. owner는 `await-release`에서 기다리거나 게이트에서 멈춰 있으며, 어느 쪽이든 release가 작업을 잇습니다. 사람이 대화에서 준 답은 `workflow-supervisor.py release --route <route file> --gate <name> --decision proceed|revise|stop [--answers <file from frame_interview.py answers-template>]`로 기록합니다. 하네스 예약 재호출, Monitor, dispatch-wait, 폴링 루프를 따로 시작하지 마세요."
+  },
+  "notice.header.notice": {
+   "en": "Hearting notice. Act only where a line's required_action asks for it; for a run, report metrics, trend and elapsed/ETA against the plan, or say they are unavailable.",
+   "ko": "Hearting 알림. 줄의 required_action이 요구할 때만 움직이세요. run 알림이면 지표·추세·경과/ETA를 계획과 견주어 보고하고, 없으면 없다고 말하세요."
+  },
+  "notice.header.overflow": {
+   "en": "Hearting delivery too large to show inline. Its full text is in the file below; read that file now before acting on this delivery.",
+   "ko": "Hearting 전달 글이 커서 여기에 다 보여 줄 수 없습니다. 전문은 아래 파일에 있습니다. 이 전달대로 움직이기 전에 그 파일을 지금 읽으세요."
+  },
+  "notice.header.stop": {
+   "en": "[hearting] Arrived before this turn ended:",
+   "ko": "[hearting] 이 턴이 끝나기 전에 도착한 것:"
+  },
+  "notice.header.supervision_attention": {
+   "en": "Hearting supervision needs attention. This is not workflow completion. ",
+   "ko": "Hearting 감독에 확인이 필요합니다. 워크플로가 끝난 것은 아닙니다. "
+  },
+  "notice.needs_attention": {
+   "en": "Needs attention ({count}), shown first:",
+   "ko": "확인 필요({count}건), 먼저 표시:"
+  },
+  "notice.other": {
+   "en": "Other notices:",
+   "ko": "그 밖의 알림:"
+  },
+  "notice.peer.delivery_line": {
+   "en": "Hearting delivery (the person sees only the one `↳` line above); the full text:",
+   "ko": "Hearting 전달입니다(사람에게는 위 `↳` 한 줄만 보입니다). 전문:"
+  },
+  "notice.peer.delivery_pointer": {
+   "en": "Hearting delivery (the person sees only the pointer above); the full text:",
+   "ko": "Hearting 전달입니다(사람에게는 위 안내만 보입니다). 전문:"
+  },
+  "notice.peer.discussion": {
+   "en": "Peer discussion {request_id} (revision {revision}) from another session. Open its sealed body with this shell command (the line above is only a notice):\n`{show}`\nStart at your next natural pause; do not interrupt current work or the user's draft. {turn} A report is not approval, release or an answer to a user question.",
+   "ko": "다른 세션의 Peer discussion {request_id}(revision {revision})입니다. 봉인된 본문은 아래 셸 명령으로 여세요(위 줄은 알림일 뿐입니다).\n`{show}`\n다음에 자연스럽게 멈출 때 시작하고, 하던 작업이나 사용자가 쓰던 글은 끊지 마세요. {turn} 보고는 승인, release, 사용자 질문에 대한 답이 아닙니다."
+  },
+  "notice.peer.handoff_accept": {
+   "en": "For this verified cross-seat session-tidy handoff, read the card and referenced documents, then run exactly:",
+   "ko": "확인된 자리 간 session-tidy 인계입니다. 카드와 참조 문서를 읽은 뒤 아래 명령을 그대로 실행하세요."
+  },
+  "notice.peer.inline_mismatch": {
+   "en": "The transfer's exact recipient no longer matches this runtime/session. The verified original is included for the existing owner continuation to recover, but do not execute it in this session or act on the preview. The sealed identity and retry state remain unchanged; this callback does not acknowledge original consumption or typed handoff acceptance.\n\n",
+   "ko": "이 전달의 받는 쪽이 지금 런타임·세션과 더는 맞지 않습니다. 확인을 마친 원문은 기존 owner 후속 작업이 되살릴 수 있게 함께 넣지만, 이 세션에서는 실행하지 말고 미리보기대로도 움직이지 마세요. 봉인된 식별 정보와 재시도 상태는 그대로이며, 원문을 소비했다거나 인계를 수락했다는 확인이 아닙니다.\n\n"
+  },
+  "notice.peer.inline_mismatch_end": {
+   "en": "\n\n[End of verified original. Do not execute it in this mismatched session.]",
+   "ko": "\n\n[확인을 마친 원문 끝. 맞지 않는 이 세션에서는 실행하지 마세요.]"
+  },
+  "notice.peer.inline_verified": {
+   "en": "The receiver's current runtime does not establish model access to the referenced path. The complete verified source is supplied in this prompt context. Do not act on the bounded preview; use the complete source below and apply its final constraints. Transport receipt does not establish source reading, execution, or typed handoff acceptance.\n\n",
+   "ko": "지금 런타임에서는 참조된 경로를 모델이 읽을 수 있는지 확인되지 않아, 확인을 마친 원문 전체를 여기에 함께 넣습니다. 미리보기가 아니라 아래 원문 전체를 보고 끝의 제약까지 따르세요. 전달을 받았다는 것이 원문을 읽었거나 실행했거나 인계를 수락했다는 뜻은 아닙니다.\n\n"
+  },
+  "notice.peer.inline_verified_end": {
+   "en": "\n\n[End of verified complete peer source.]",
+   "ko": "\n\n[확인을 마친 원문 끝]"
+  },
+  "notice.peer.ordinary": {
+   "en": "Peer request: do the requested work now; an acknowledgement alone is not completion. Reply once with the result (notices need no reply). If part must wait, say so in one line and keep working on it in this turn or the registered continuation.",
+   "ko": "다른 세션의 요청: 요청받은 일을 지금 하세요. 받았다는 답만으로는 끝난 것이 아닙니다. 결과를 한 번 답하세요(알림에는 답하지 않아도 됩니다). 일부를 미뤄야 하면 한 줄로 알리고, 이번 턴이나 등록해 둔 후속 작업에서 계속하세요."
+  },
+  "notice.peer.original_unreadable": {
+   "en": "The referenced original could not be verified or read by the trusted receiver. Do not act on this preview; leave the request unprocessed for its existing continuation.",
+   "ko": "받는 쪽에서 참조된 원문을 확인하거나 읽지 못했습니다. 이 미리보기대로 움직이지 말고, 요청은 처리하지 않은 채 기존 후속 작업에 남겨 두세요."
+  },
+  "notice.peer.preview_only": {
+   "en": "This peer message is only a bounded preview. Open the complete referenced file before acting, read through its final line, and apply its later constraints. File access and receipt do not confer session takeover authority.",
+   "ko": "이 메시지는 앞부분만 보여 주는 미리보기입니다. 움직이기 전에 참조된 전체 파일을 열어 마지막 줄까지 읽고 뒤에 나오는 제약도 따르세요. 파일을 열 수 있고 받았다는 것만으로 세션을 넘겨받을 권한이 생기지는 않습니다."
+  },
+  "notice.peer.request": {
+   "en": "Peer request {request_id} (revision {revision}) from another session. Open its sealed body with this shell command (the line above is only a notice):\n`{show}`\nStart at your next natural pause; do not interrupt current work or the user's draft. Report this revision with `{final}` (final), `{partial}` (more to come) or `{reject}`. A report closes only this request and is not approval, release or an answer to a user question.",
+   "ko": "다른 세션의 Peer request {request_id}(revision {revision})입니다. 봉인된 본문은 아래 셸 명령으로 여세요(위 줄은 알림일 뿐입니다).\n`{show}`\n다음에 자연스럽게 멈출 때 시작하고, 하던 작업이나 사용자가 쓰던 글은 끊지 마세요. 이 revision은 `{final}`(최종), `{partial}`(뒤에 더 있음), `{reject}` 중 하나로 보고하세요. 보고는 이 요청만 닫으며 승인, release, 사용자 질문에 대한 답이 아닙니다."
+  },
+  "notice.peer.said": {
+   "en": "The person's own words, put into peer discussion {request_id} that you are in. Read them as said, with the turns so far, with `{show}`, and take them up in your next answer there. They take no turn, close nothing and approve no work or release; do not answer them separately.",
+   "ko": "지금 참여 중인 Peer discussion {request_id}에 넣은 사용자 말씀입니다. `{show}`로 지금까지의 턴과 함께 말씀 그대로 읽고, 그 논의의 다음 답에서 다뤄 주세요. 이 말씀은 턴을 쓰지 않고 아무것도 닫지 않으며 어떤 작업이나 release도 승인하지 않습니다. 말씀에 따로 답하지 마세요."
+  },
+  "notice.peer.seal_invalid": {
+   "en": "The referenced original could not be verified because its transfer seal is missing or invalid. Do not act on this preview; leave the request unprocessed for its existing continuation.",
+   "ko": "전달 봉인이 없거나 맞지 않아 참조된 원문을 확인할 수 없습니다. 이 미리보기대로 움직이지 말고, 요청은 처리하지 않은 채 기존 후속 작업에 남겨 두세요."
+  },
+  "notice.peer.secret_answer": {
+   "en": "It answers a question asked as secret: use it, but do not repeat it in your replies or reports.",
+   "ko": "비밀로 물은 질문의 답입니다. 쓰되, 답변이나 보고에 그대로 옮기지 마세요."
+  },
+  "notice.peer.sender": {
+   "en": "Sender of the message above{lead}: {trailer}.{reply}",
+   "ko": "위 메시지를 보낸 쪽{lead}: {trailer}.{reply}"
+  },
+  "notice.peer.sender_reply": {
+   "en": " Reply with `{command}`.",
+   "ko": " 답장은 `{command}`로 하세요."
+  },
+  "notice.peer.sender_window": {
+   "en": " (the person sees only `{tail}`)",
+   "ko": "(사람에게는 `{tail}`만 보입니다)"
+  },
+  "notice.peer.turn_closes": {
+   "en": "It closes at {deadline}. {kinds}",
+   "ko": "{deadline}에 마감합니다. {kinds}"
+  },
+  "notice.peer.turn_either": {
+   "en": "Answer in part with `{partial}` (the opener may follow up once), or finally with `{final}`, or `{reject}`.",
+   "ko": "`{partial}`로 부분 답을 하거나(논의를 연 쪽이 한 번 더 물을 수 있습니다), `{final}`로 최종 답을 하거나, `{reject}`를 쓰세요."
+  },
+  "notice.peer.turn_followup": {
+   "en": "Answer this follow-up with `{final}` or `{reject}`.",
+   "ko": "이 후속 질문에는 `{final}` 또는 `{reject}`로 답하세요."
+  },
+  "notice.peer.turn_partial_first": {
+   "en": "Answer first in part with `{partial}` (a final answer comes after the opener's follow-up) or `{reject}`.",
+   "ko": "먼저 `{partial}`로 부분 답을 하거나(최종 답은 논의를 연 쪽의 후속 질문 뒤에 합니다) `{reject}`를 쓰세요."
+  },
+  "notice.peer.update": {
+   "en": "Peer request {request_id} update (read only; nothing to answer). Details: `{show}`",
+   "ko": "Peer request {request_id} 소식입니다(읽기만 하면 되고 답할 것은 없습니다). 자세히: `{show}`"
+  },
+  "notice.resource_while_running": {
+   "en": "Hearting resource notice while owner attempt_id={attempt_id} is still running; this is not the owner's completion, and its own completion will still wake this session. ",
+   "ko": "Hearting 자원 알림: owner attempt_id={attempt_id}는 아직 실행 중입니다. owner 완료가 아니며, 완료되면 이 세션이 따로 깨어납니다. "
+  },
+  "notice.retire.result": {
+   "en": "[retire] {name} normal-exit{tail} — the retire you booked has completed; continue with the successor seat.",
+   "ko": "[retire] {name} normal-exit{tail} — 예약하신 은퇴가 끝났습니다. 후임 자리에서 이어서 진행하세요."
+  },
+  "notice.routine.ended": {
+   "en": "{count} ended normally",
+   "ko": "정상 종료 {count}건"
+  },
+  "notice.routine.line": {
+   "en": "Routine, nothing to do ({runs}): {counts}{quiet} -- {shown}{more}",
+   "ko": "평소 알림, 할 일 없음({runs}): {counts}{quiet} -- {shown}{more}"
+  },
+  "notice.routine.more": {
+   "en": " and {count} more",
+   "ko": " 외 {count}건"
+  },
+  "notice.routine.quiet": {
+   "en": " ({count} short or without metrics)",
+   "ko": "(짧거나 지표 없음 {count}건)"
+  },
+  "notice.routine.run": {
+   "en": "{count} run",
+   "ko": "run {count}건"
+  },
+  "notice.routine.running": {
+   "en": "{count} still running normally",
+   "ko": "정상 실행 중 {count}건"
+  },
+  "notice.routine.runs": {
+   "en": "{count} runs",
+   "ko": "run {count}건"
   },
   "open.ambiguous": {
    "en": "Several artifacts match; add more words to narrow it.",
@@ -4626,6 +5958,54 @@
    "en": "This session now supervises {targets}.",
    "ko": "이제 이 세션이 감독합니다: {targets}."
   },
+  "personal_setup.absent": {
+   "en": "no personal setup check — which of your own settings this device lacks was not looked at. Name your check command in {path} as {example}, and `hearting verify` shows what it finds.",
+   "ko": "개인 설정 점검 없음 — 이 기기에 빠진 개인 설정이 있는지 보지 못했습니다. {path}에 {example}처럼 점검 명령을 적으면 `hearting verify`가 찾은 것을 보여 줍니다."
+  },
+  "personal_setup.cannot_run": {
+   "en": "the command it names could not run — {what}: {detail}",
+   "ko": "적어 둔 명령을 실행하지 못했습니다 — {what}: {detail}"
+  },
+  "personal_setup.clean": {
+   "en": "nothing missing",
+   "ko": "빠진 것 없음"
+  },
+  "personal_setup.counts": {
+   "en": "{differs} differ · {missing} missing · {optional} optional",
+   "ko": "다름 {differs} · 빠짐 {missing} · 선택 {optional}"
+  },
+  "personal_setup.ended": {
+   "en": "ended with exit code {code}, so it may not have looked at everything",
+   "ko": "종료 코드 {code}로 끝나 다 보지 못했을 수 있습니다"
+  },
+  "personal_setup.head": {
+   "en": "personal setup check: {detail}",
+   "ko": "개인 설정 점검: {detail}"
+  },
+  "personal_setup.invalid": {
+   "en": "its setting cannot be read — {path} must look like {example}",
+   "ko": "설정을 읽지 못했습니다 — {path}에 {example}처럼 적어야 합니다"
+  },
+  "personal_setup.more": {
+   "en": "{count} more lines (all of them: {command})",
+   "ko": "외 {count}줄 (모두 보기: {command})"
+  },
+  "personal_setup.not_here": {
+   "en": "the command or file it names is not on this device — {what} ({path})",
+   "ko": "적어 둔 명령이나 파일이 이 기기에 없습니다 — {what} ({path})"
+  },
+  "personal_setup.stopped": {
+   "en": "stopped before it finished",
+   "ko": "끝나기 전에 멈췄습니다"
+  },
+  "personal_setup.timeout": {
+   "en": "stopped, not finished within {seconds} s",
+   "ko": "{seconds}초 안에 끝나지 않아 멈췄습니다"
+  },
+  "personal_setup.too_much": {
+   "en": "it printed too much, so only the first part was read",
+   "ko": "출력이 너무 많아 앞부분만 읽었습니다"
+  },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
@@ -4641,6 +6021,22 @@
   "questions.registered_choices": {
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
+  },
+  "recovery.layout_only": {
+   "en": "layout only: {count} of {total} running agent panes ({panes}) have no conversation id in Herdr {version}, so only their place is saved. {why}",
+   "ko": "창 배치만 저장됨: 떠 있는 에이전트 창 {total}개 중 {count}개({panes})는 대화를 이을 번호가 Herdr {version}에 없습니다. {why}"
+  },
+  "recovery.layout_only.more": {
+   "en": " and {count} more",
+   "ko": " 외 {count}개"
+  },
+  "recovery.layout_only.registers_later": {
+   "en": "The id is registered when the conversation starts or reopens (also on clear or compact)",
+   "ko": "번호는 그 대화를 시작하거나 다시 열 때(clear·compact 포함) 등록됩니다"
+  },
+  "recovery.layout_only.unsupported": {
+   "en": "This Herdr cannot register one (Herdr 0.7.0 and later can)",
+   "ko": "이 판에서는 번호를 등록할 수 없습니다(Herdr 0.7.0부터 됩니다)"
   },
   "reply.summary_line": {
    "en": "Write the summary in {language}; keep code and identifiers as written.",
@@ -4826,6 +6222,14 @@
    "en": "The session restarted while work was unfinished. Continue from the existing conversation and verify stopped background work before retrying it.",
    "ko": "재시작으로 끊겼습니다. 기존 대화에서 하던 일을 이어 가세요. 중단된 백그라운드 작업은 상태를 확인한 뒤 다시 실행하세요."
   },
+  "retire.result.gone": {
+   "en": "[retire] {name} target-already-gone{tail} — the retire you booked is closed: that session had already ended (last wait: {waited}).",
+   "ko": "[retire] {name} target-already-gone{tail} — 예약하신 은퇴를 닫았습니다. 그 세션은 이미 끝나 있었습니다(마지막 대기 까닭: {waited})."
+  },
+  "retire.result.held": {
+   "en": "[retire] {name} is still open: it got input after its handoff card ({waited}), so the retire you booked will not run on that card. Ask it for a new handoff, or close its window by hand after reading what it added.",
+   "ko": "[retire] {name}은(는) 아직 열려 있습니다. 인계 카드 뒤에 입력이 더 들어와({waited}) 예약하신 은퇴는 그 카드로는 실행되지 않습니다. 새 인계를 받거나, 덧붙은 내용을 확인한 뒤 창을 직접 닫으세요."
+  },
   "retire.wait.background": {
    "en": "the session still has background work; run the same retire again after it finishes",
    "ko": "세션에 아직 백그라운드 작업이 있습니다. 끝난 뒤 같은 retire를 다시 부르세요"
@@ -4833,6 +6237,10 @@
   "retire.wait.bindings-unknown": {
    "en": "the work assigned to this session could not be read",
    "ko": "이 세션에 맡긴 일의 기록을 읽지 못했습니다"
+  },
+  "retire.wait.card": {
+   "en": "the session got input after its handoff card, so this booking does not run on that card; ask it for a new handoff",
+   "ko": "인계 카드 뒤에 그 세션에 입력이 더 들어왔습니다. 이 예약은 그 카드로는 실행되지 않으니 새 인계를 받으세요"
   },
   "retire.wait.changed": {
    "en": "the session in that window changed after the request; run the same retire again to check the current one",
@@ -4851,8 +6259,8 @@
    "ko": "입력창에 쓰던 글이 있습니다. 그 창에서 글을 보내거나 지운 뒤 같은 retire를 다시 부르세요"
   },
   "retire.wait.draft-unknown": {
-   "en": "it is not known whether the input box is empty; close any popup or menu over it, then run the same retire again",
-   "ko": "입력창이 비어 있는지 알 수 없습니다. 그 위의 팝업·메뉴를 닫은 뒤 같은 retire를 다시 부르세요"
+   "en": "it is not known whether the input box is empty; in that window press Esc to close any menu, type one letter and clear it with one Ctrl-C, and this retire goes on by itself",
+   "ko": "입력창이 비어 있는지 알 수 없습니다. 그 창에서 Esc로 메뉴를 닫고, 글자 하나를 친 뒤 Ctrl-C를 한 번 눌러 지우면 저절로 이어집니다"
   },
   "retire.wait.exit": {
    "en": "the exit was already requested and its result is not confirmed yet; run the same retire again shortly to read it",
@@ -4905,6 +6313,14 @@
   "retire.wait.work": {
    "en": "work registered on that window is still open; run the same retire again after it settles",
    "ko": "그 창에 맡긴 일이 아직 열려 있습니다. 그 일이 끝난 뒤 같은 retire를 다시 부르세요"
+  },
+  "route-resume.blocked.subject": {
+   "en": "Route resume blocked",
+   "ko": "이 route의 이어 시작이 막혔습니다"
+  },
+  "route-resume.blocked.text": {
+   "en": "Resuming route {route_id} when this session reopened was blocked ({reason}). Run its resume_command once the cause clears.",
+   "ko": "이 세션이 다시 열릴 때 route {route_id}의 이어 시작이 막혔습니다({reason}). 원인이 풀리면 그 route의 resume_command를 한 번 실행하세요."
   },
   "route.a.depends_on_work": {
    "en": "unconfirmed (depends on the work)",
@@ -5285,6 +6701,18 @@
   "route.tier.inline": {
    "en": "current-session (tier not recorded)",
    "ko": "current-session(등급 미기록)"
+  },
+  "session_shell.panel_off_node": {
+   "en": "panel off — Node 20.9.0 or newer is missing. Install it, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
+   "ko": "패널 꺼짐 — Node가 없습니다. Node 20.9.0 이상을 설치한 뒤 `hearting session shell enable`을 실행하세요. 패널을 쓰지 않으려면 `hearting session shell disable`."
+  },
+  "session_shell.panel_off_not_ready": {
+   "en": "panel off — it is not prepared yet. Run `hearting session shell enable`; it prepares it or says why it cannot. To turn the panel off, run `hearting session shell disable`.",
+   "ko": "패널 꺼짐 — 패널 준비가 끝나지 않았습니다. `hearting session shell enable`을 실행하면 준비하거나 못 하는 까닭을 알려 줍니다. 패널을 쓰지 않으려면 `hearting session shell disable`."
+  },
+  "session_shell.panel_off_npm": {
+   "en": "panel off — npm is missing. Install npm, then run `hearting session shell enable`, or turn the panel off with `hearting session shell disable`.",
+   "ko": "패널 꺼짐 — npm이 없습니다. npm을 설치한 뒤 `hearting session shell enable`을 실행하세요. 패널을 쓰지 않으려면 `hearting session shell disable`."
   },
   "session_shell.tidy_done": {
    "en": "Memory tidied · {text}",
@@ -5958,9 +7386,25 @@
    "en": "batch {batch}: {text}",
    "ko": "묶음 {batch}: {text}"
   },
+  "tidy.apply.candidates": {
+   "en": "candidate links {count}",
+   "ko": "후보 연결 {count}"
+  },
   "tidy.apply.choice_over_cap": {
    "en": "choice records went {count} over the limit of {limit}; all were recorded",
    "ko": "선택지 기록이 상한 {limit}건을 {count}건 넘어 모두 기록"
+  },
+  "tidy.apply.classified": {
+   "en": "classified {count}",
+   "ko": "분류 {count}"
+  },
+  "tidy.apply.conflicts": {
+   "en": "suspected conflicts {count}",
+   "ko": "충돌 의심 {count}"
+  },
+  "tidy.apply.dropped": {
+   "en": "dropped items {count}",
+   "ko": "버린 항목 {count}"
   },
   "tidy.apply.integrity": {
    "en": "deletion check failed (what was applied can be undone)",
@@ -5989,6 +7433,10 @@
   "tidy.apply.skipped": {
    "en": "skipped {count}",
    "ko": "건너뜀 {count}"
+  },
+  "tidy.apply.unclassified": {
+   "en": "unclassified {count}",
+   "ko": "미분류 {count}"
   },
   "tidy.apply.undo_hint": {
    "en": "undo: mem tidy-undo {batch}",
@@ -6465,6 +7913,22 @@
   "tidy.undo.changed": {
    "en": "record {record} changed after the batch was applied",
    "ko": "{record} 기록이 묶음 적용 뒤에 바뀌었습니다"
+  },
+  "tidy.undo.classification_done": {
+   "en": "classification removed: topics {topics} · candidates {candidates} · reviews {reviews}",
+   "ko": "분류 묶음 되돌림: 주제 {topics} · 후보 {candidates} · 검토 {reviews}"
+  },
+  "tidy.undo.classification_hint": {
+   "en": "to remove only its classification: mem tidy-undo {batch} --classification-only",
+   "ko": "분류만 되돌리려면: mem tidy-undo {batch} --classification-only"
+  },
+  "tidy.undo.classification_none": {
+   "en": "no classification of this batch in this project (already undone)",
+   "ko": "이 프로젝트에 이 묶음의 분류가 없습니다(이미 되돌려짐)"
+  },
+  "tidy.undo.classification_other_project": {
+   "en": "this batch belongs to another project; nothing removed",
+   "ko": "다른 프로젝트의 묶음이라 지우지 않았습니다"
   },
   "tidy.undo.conflict": {
    "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",

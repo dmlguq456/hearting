@@ -1,17 +1,20 @@
 """Logical shared-spec files over full-tree and direct-reference revisions.
 
-No writes, reference-chain traversal, persistent cache or producer imports.
-One read snapshots metadata and verifies the bytes it returns. A file lookup
-verifies that file; read_revision verifies the entire logical inventory.
+No reference-chain traversal, persistent cache or producer imports. Reads never
+write; the only writes here are the permission changes that seal a committed
+revision. One read snapshots metadata and verifies the bytes it returns. A file
+lookup verifies that file; read_revision verifies the entire logical inventory.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 
 import artifact_identity
@@ -19,6 +22,7 @@ from artifact_nofollow import open_relative, open_root
 
 META_LIMIT = 32 * 1024 * 1024
 _SHA = re.compile(r'^sha256:[0-9a-f]{64}$')
+_WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 
 
 class StorageError(ValueError):
@@ -49,6 +53,53 @@ def _revision_id(value):
     if not artifact_identity.is_well_formed(value, 'shared_reference_revision'):
         raise StorageError('invalid storage revision')
     return value
+
+
+def seal_revision(directory):
+    """Take the write bits off a committed revision, so an edit fails where it is made.
+
+    Read-only files alone do not stop editors that write a temporary file and
+    rename it over the target; the directories have to be read-only too.
+    Children go first and the revision directory last, so a read-only revision
+    directory means a sealed tree and is not walked again. Best effort: a
+    permission that cannot be changed never fails the publication.
+    """
+    def fail(error):
+        raise error
+
+    try:
+        mode = os.lstat(directory).st_mode
+        if not stat.S_ISDIR(mode) or not mode & _WRITE_BITS:
+            return
+        for current, _, names in os.walk(directory, topdown=False, onerror=fail):
+            for path in [*(os.path.join(current, name) for name in names), current]:
+                mode = os.lstat(path).st_mode
+                if not stat.S_ISLNK(mode) and mode & _WRITE_BITS:
+                    os.chmod(path, stat.S_IMODE(mode) & ~_WRITE_BITS)
+    except OSError:
+        pass
+
+
+def unseal_directories(directory):
+    """Give the owner write back on every directory, before moving or removing entries."""
+    for current, _, _ in os.walk(directory):
+        mode = stat.S_IMODE(os.lstat(current).st_mode)
+        if not mode & stat.S_IWUSR:
+            os.chmod(current, mode | stat.S_IWUSR)
+
+
+@contextlib.contextmanager
+def owner_writable(directory):
+    """Owner write on one directory for the length of one checked replacement."""
+    mode = stat.S_IMODE(os.lstat(directory).st_mode)
+    if mode & stat.S_IWUSR:
+        yield
+        return
+    os.chmod(directory, mode | stat.S_IWUSR)
+    try:
+        yield
+    finally:
+        os.chmod(directory, mode)
 
 
 @dataclass(frozen=True)
@@ -181,8 +232,11 @@ class _Snapshot:
             walk(fd)
         finally:
             os.close(fd)
-        if found != set(entries) - set(sources):
-            raise StorageError('physical and logical storage declarations disagree')
+        declared = set(entries) - set(sources)
+        if found != declared:
+            directory = self.root / 'shared/spec' / self.reference_id / 'revisions' / self.revision_id
+            raise StorageError(f'physical and logical storage declarations disagree in {directory}: '
+                f'missing {sorted(declared - found)[:5]}, undeclared {sorted(found - declared)[:5]}')
 
     def _earlier(self, provider):
         if provider == self.revision_id:
@@ -205,6 +259,49 @@ class _Snapshot:
             if type(sequence) is not int or sequence != len(revisions) + 1:
                 raise StorageError('uncommitted storage revision has no next sequence')
 
+    def _copy_of(self, expected, provider, source_path, logical):
+        """A file of this reference that still holds the recorded bytes, or None."""
+        try:
+            fd = open_relative(self.fd, ['revisions'])
+            try:
+                revisions = sorted(name for name in os.listdir(fd) if not name.startswith('.'))
+            finally:
+                os.close(fd)
+        except OSError:
+            revisions = []
+        for holder in [['current'], *(['revisions', name] for name in revisions)]:
+            for name in dict.fromkeys((logical, source_path)):
+                parts = [*holder, *name.split('/')]
+                if parts == ['revisions', provider, *source_path.split('/')]:
+                    continue
+                try:
+                    fd = open_relative(self.fd, parts)
+                    with os.fdopen(fd, 'rb') as handle:
+                        info = os.fstat(handle.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_size != expected['byte_size']:
+                            continue
+                        if _digest(handle.read(expected['byte_size'] + 1)) != expected['sha256']:
+                            continue
+                except OSError:
+                    continue
+                return (self.root / 'shared/spec' / self.reference_id).joinpath(*parts)
+        return None
+
+    def _mismatch(self, reason, expected, provider, source_path, logical, found):
+        """Which file is off, by how much, and where the recorded bytes still are."""
+        base = self.root / 'shared/spec' / self.reference_id
+        path = base / 'revisions' / provider / source_path
+        detail = (f'{reason}: {path} {found}, recorded {expected["byte_size"]} B {expected["sha256"]}')
+        copy = self._copy_of(expected, provider, source_path, logical)
+        if copy is None:
+            return StorageError(f'{detail}; no copy with the recorded bytes under {base}')
+        if path.is_symlink() or not path.is_file():
+            # `cp` onto a link would write through it; name the copy and stop there.
+            return StorageError(f'{detail}; the recorded bytes are in {copy}')
+        target, source = shlex.quote(str(path)), shlex.quote(str(copy))
+        return StorageError(f'{detail}; the recorded bytes are in {copy} -- keep any edit elsewhere, '
+            f'then: chmod u+w {target} && cp {source} {target}')
+
     def file(self, logical):
         _parts(logical)
         _, entries, sources = self.header(self.revision_id)
@@ -221,18 +318,26 @@ class _Snapshot:
                 raise StorageError('storage source is not the matching physical file')
         key = provider, source_path
         if key not in self.data:
-            fd = open_relative(self.fd, ['revisions', provider, *_parts(source_path)])
+            where = expected, provider, source_path, logical
+            try:
+                fd = open_relative(self.fd, ['revisions', provider, *_parts(source_path)])
+            except OSError as error:
+                raise self._mismatch('physical source size/type mismatch', *where,
+                    f'cannot be opened ({error.strerror or "not a regular file"})') from error
             with os.fdopen(fd, 'rb') as handle:
                 before = os.fstat(handle.fileno())
-                if not stat.S_ISREG(before.st_mode) or before.st_size != expected['byte_size']:
-                    raise StorageError('physical source size/type mismatch')
+                if not stat.S_ISREG(before.st_mode):
+                    raise self._mismatch('physical source size/type mismatch', *where, 'is not a regular file')
+                if before.st_size != expected['byte_size']:
+                    raise self._mismatch('physical source size/type mismatch', *where, f'is {before.st_size} B')
                 raw = handle.read(expected['byte_size'] + 1)
                 after = os.fstat(handle.fileno())
             digest = _digest(raw)
-            if ((before.st_mtime_ns, before.st_ctime_ns, before.st_size) !=
-                    (after.st_mtime_ns, after.st_ctime_ns, after.st_size)
+            # ctime is not compared: sealing changes it while the bytes, checked
+            # below against the recorded digest, stay the same.
+            if ((before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size)
                     or len(raw) != expected['byte_size'] or digest != expected['sha256']):
-                raise StorageError('physical source bytes mismatch')
+                raise self._mismatch('physical source bytes mismatch', *where, f'is {len(raw)} B {digest}')
             self.data[key] = raw, digest
         raw, digest = self.data[key]
         if len(raw) != expected['byte_size'] or digest != expected['sha256']:

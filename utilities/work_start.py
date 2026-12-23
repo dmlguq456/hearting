@@ -697,19 +697,31 @@ def _rows(jobs):
     return rows
 
 
+# A start or correction whose route has no live row while its archived rows cannot be read: a text stays with the caller.
+ARCHIVE_UNREAD = {"reason": "registry-archive-unreadable", "next_action": "same-command",
+                  "retry_when": "The dispatch registry and its archive can be read.",
+                  "next_step": "Run the same command again, with the same correction if there is one; whether this "
+                               "route has a registered worker is unknown, so nothing was kept or started."}
+
+
 def _restore_archived_route(jobs, route_id):
     """Put a closed route's archived rows back before its replay reads the registry.
 
     Settled rows of routes closed long ago move to the dispatch archive; every check of a
     replay (the owner row, its completion proof, a framed decision's legs) reads the live
-    registry, so they come back first. A route any live row still names was never moved."""
+    registry, so they come back first. A route any live row still names was never moved.
+
+    False when the registry or its archive could not be read, or the lock stayed busy: a missing
+    row then does not mean the route has no worker, and the caller answers `ARCHIVE_UNREAD`."""
     try:
-        if f"={route_id}".encode() in Path(jobs).read_bytes():
-            return
-        from dispatch_registry_archive import restore
-        restore(jobs, route_id)
+        if f"={route_id}".encode() not in Path(jobs).read_bytes():
+            from dispatch_registry_archive import restore
+            restore(jobs, route_id)
+        return True
+    except FileNotFoundError:
+        return True   # no registry: nothing was ever registered
     except OSError:
-        pass   # an unreadable registry or a busy lock: the replay reports what it finds
+        return False
 
 
 def _current_parent_session_id():
@@ -732,6 +744,33 @@ def require_route_parent(meta, jobs, aid):
     parent = _current_parent_session_id()
     if not route_authority.require_known(_owns(meta, parent, jobs), meta, jobs):
         raise DispatchContractError("work-parent-recovery-required", aid)
+
+
+def handed_route_refusal(route_id, jobs):
+    """The one judgment of who moves a route `request --route` handed on: the session that holds it now.
+
+    None, or the answer `start`, `correct` and `close` give anyone else. A route nobody handed on is
+    judged by each command as before. A worker of the route itself is no session and is not asked."""
+    from dispatch_seat_handover import _effective, route_assigned, route_job, route_identity
+    from peer_read_context import PeerReadContext
+    rows = _rows(Path(jobs))
+    meta = route_job(rows, route_id)
+    if meta is None or not route_assigned(meta, jobs, read_context=PeerReadContext(compact_lineage=True)):
+        return None
+    worker = rows.get(os.environ.get("AGENT_DISPATCH_ATTEMPT_ID"))
+    if worker and route_identity(worker[1])[0] == route_id:
+        return None
+    try:
+        require_route_parent(meta, jobs, meta["attempt_id"])
+    except DispatchContractError as exc:
+        answer = {"state": "not-admitted", "reason": exc.reason, "retry_when": getattr(exc, "retry_when", None) or ""}
+        if exc.reason == "handover-unreadable":
+            return {**answer, "detail": str(exc), "next_step": "Who holds this route now cannot be read; `detail` "
+                    "names the record and the cause. Nothing was changed."}
+        return {**answer, "holder": ":".join(reversed(_effective(meta, jobs))),
+                "next_step": "This route was handed to the session in `holder` (`request --route`); only that session "
+                             "starts, corrects or closes it. Send it what you have with `peer-steward request <holder>`."}
+    return None
 
 
 def _slot(route, node, rows, jobs=None, path=None):
@@ -983,15 +1022,79 @@ def _never_started(status, meta):
     return never_started(status, meta)
 
 
-def _launch_failure_reason(launch):
-    """The `reason=` of the launcher receipt's last `check=failed` block, or `-`."""
-    lines = (launch.get("receipt") or "").splitlines()
+def _failed_check(text):
+    """The first value of each field in the launcher output's last `check=failed` block."""
+    lines = (text or "").splitlines()
     starts = [index for index, line in enumerate(lines) if line == "check=failed"]
+    fields = {}
     for line in lines[starts[-1] + 1:] if starts else []:
         key, sep, value = line.partition("=")
-        if sep and key == "reason":
-            return value
-    return "-"
+        if sep and key in {"reason", "detail", "hint", "retryable"}:
+            fields.setdefault(key, value)
+    return fields
+
+
+def _launch_failure_reason(launch):
+    """The `reason=` of the launcher receipt's last `check=failed` block, or `-`."""
+    return _failed_check(launch.get("receipt")).get("reason", "-")
+
+
+# Refusals the same start can get past by itself. Every other named cause has to be cleared first.
+_TEMPORARY_REFUSALS = frozenset({
+    "admission-busy", "handover-unreadable", "model-worker-governor-denied",
+    "opencode-runtime-version-unavailable",   # the version probe also times out on a loaded machine
+    "opencode-runtime-inspection-failed",     # a busy or broken runtime gave no answer to read
+    "child-launch-failed",                    # an OSError around the spawn: mostly host state, not the inputs
+    "attempt-registration-dependency-changed",   # another writer changed a related row while this start prepared
+})
+_CAUSE_LIMIT = 240   # a permission comparison runs to thousands of characters; its head names the field
+
+
+def _launch_refusal(text, exit_code=None):
+    """What the launcher said when it refused, as `{reason, cause, temporary}`; None when it named nothing."""
+    fields = _failed_check(text)
+    reason = fields.get("reason")
+    if not reason or reason == "-":
+        return None
+
+    def clipped(value):
+        value = " ".join(value.split())
+        return value if len(value) <= _CAUSE_LIMIT else value[:_CAUSE_LIMIT] + "…"
+
+    cause = clipped(reason)
+    detail, hint = fields.get("detail"), fields.get("hint")
+    if detail and detail not in reason:
+        cause += f" ({clipped(detail)})"
+    if hint and hint != detail:
+        cause += f"; {clipped(hint)}"
+    return {"reason": reason, "cause": cause,
+            "temporary": (reason.partition(":")[0] in _TEMPORARY_REFUSALS or fields.get("retryable") == "1"
+                          or exit_code == 75)}
+
+
+def _refusal_step(refusal, what="The owner"):
+    """The one line a refused start leaves: the cause, and whether running it again can help."""
+    opening = f"{what} did not start: {refusal['cause']}. Nothing ran. "
+    if refusal["temporary"]:
+        return opening + ("This refusal is temporary: run resume_command again in about a minute; "
+                          "if the same reason comes back, inspect it.")
+    return opening + ("The same start with the same inputs is expected to be refused again: "
+                      "clear what the reason names, then run resume_command.")
+
+
+def _with_replacement_refusal(attention, replacement):
+    """A replacement left pending by a refusing launcher says why instead of "retry later"."""
+    if replacement.get("reason") != "replacement-launch-pending":
+        return attention
+    refusal = _launch_refusal(replacement.get("launcher_diagnostic"), replacement.get("launcher_exit"))
+    if refusal is None:
+        return attention
+    attention = {**attention, "launch_reason": refusal["reason"],
+                 "next_step": _refusal_step(refusal, "The replacement")}
+    if not refusal["temporary"]:
+        attention.pop("next_action", None)
+        attention.pop("retry_when", None)
+    return attention
 
 
 def _wait_fields(attempts, rows, resume):
@@ -2711,7 +2814,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 "next_step": "This route was closed automatically after it sat unused; run parent_next_command "
                              "to compose the same work again."}
     if closed:
-        _restore_archived_route(jobs, route["route_id"])
+        known = _restore_archived_route(jobs, route["route_id"])
         if closed.get("finish_pending"):
             return {**result, "state": "needs-attention", "reason": "finish-pending",
                     "required_action": "resume-inline-finish", "outcome": closed}
@@ -2728,6 +2831,8 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         owner = closed.get("terminal_owner_attempt_id")
         rows = _rows(jobs)
         if owner and owner not in rows:
+            if not known:
+                return {**result, "state": "needs-attention", "outcome": closed, **ARCHIVE_UNREAD}
             raise ValueError("closed-route-owner-missing")
         publication = None
         delivery = []
@@ -3058,37 +3163,42 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     if aid not in rows:
         if refusal:
             return _capacity_wait(result, aid, "owner", refusal, resume, clock)
-        launch_reason = _launch_failure_reason(result["launches"][-1]) if result["launches"] else "-"
+        launch = result["launches"][-1] if result["launches"] else {}
+        launch_reason = _launch_failure_reason(launch)
+        refusal = _launch_refusal(launch.get("receipt"), launch.get("exit_code"))
+        explained = {"launch_reason": launch_reason, "next_step": _refusal_step(refusal)} if refusal else {}
         if launch_reason.startswith("execution-access-"):
-            return {**result, "state": "needs-attention", "reason": launch_reason,
-                    "launch_reason": launch_reason}
-        if result["launches"] and _launch_failure_reason(result["launches"][-1]).partition(":")[0] == "admission-busy":
+            return {**result, "state": "needs-attention", "reason": launch_reason, **explained}
+        if launch_reason.partition(":")[0] == "admission-busy":
             # The launcher's preparation timed out on a held admission lock before any row existed.
             return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
                     "required_action": "resume-later", "launch_reason": "admission-busy",
                     "recovery_command": resume,
                     "next_step": "The owner did not start: the artifact admission lock stayed busy. Nothing ran; "
                         "run resume_command again later (after about a minute) and it starts the owner again."}
-        if result["launches"]:
-            launch = result["launches"][-1]
-            receipt_text = launch.get("receipt") or ""
-            if ("reason=non-git-route-invalid" in receipt_text
-                    and "detail=source-mutating route" in receipt_text):
-                return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
-                        "required_action": "inspect-preparation",
-                        "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "
-                                      "git init 후 다시 시작하거나, 이 세션에서 --shape direct로 진행")}
-        return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted"}
+        receipt_text = launch.get("receipt") or ""
+        if ("reason=non-git-route-invalid" in receipt_text
+                and "detail=source-mutating route" in receipt_text):
+            return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
+                    "required_action": "inspect-preparation", "launch_reason": launch_reason,
+                    "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "
+                                  "git init 후 다시 시작하거나, 이 세션에서 --shape direct로 진행")}
+        return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted", **explained}
     status, metadata = rows[aid]
     if launched_now and _never_started(status, metadata):
         # One launch per start: the next start launches this same work again, so no wait is armed here.
-        reason = _launch_failure_reason(result["launches"][-1])
-        return {**result, "state": "needs-attention", "reason": "owner-launch-not-started",
-                "required_action": "resume-later", "owner_attempt_id": aid, "launch_reason": reason,
-                "recovery_command": resume,
-                "next_step": f"The owner did not start ({reason}); nothing ran and nothing failed. "
-                    "Run resume_command again later (for a busy admission lock, after about a minute); "
-                    "it starts the owner again."}
+        launch = result["launches"][-1]
+        reason = _launch_failure_reason(launch)
+        refusal = _launch_refusal(launch.get("receipt"), launch.get("exit_code"))
+        stopped = {**result, "state": "needs-attention", "reason": "owner-launch-not-started",
+                   "owner_attempt_id": aid, "launch_reason": reason, "recovery_command": resume}
+        if refusal and not refusal["temporary"]:
+            # Not resume-later: the runtime would start the same inputs again and be refused again.
+            return {**stopped, "required_action": "inspect-preparation", "next_step": _refusal_step(refusal)}
+        return {**stopped, "required_action": "resume-later",
+                "next_step": f"The owner did not start ({refusal['cause'] if refusal else reason}); nothing ran "
+                    "and nothing failed. Run resume_command again later (for a busy admission lock, after about "
+                    "a minute); it starts the owner again."}
     result.update(owner_attempt_id=aid, owner_started=metadata.get("launch_started") == "1",
                   # A later turn's number and session, or the session of an owner that took over from another.
                   **(_turn_fields(metadata, jobs) or ({"session": metadata["session"]} if metadata.get("session") else {})))
@@ -3130,7 +3240,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     wait_line = _replacement_wait_line(replacement, path)
                     if wait_line is not None:
                         attention["next_step"] = wait_line
-                    return attention
+                    return _with_replacement_refusal(attention, replacement)
             # The owner input path takes no text for a PASS row, so no correction is offered here.
             return {**{key: value for key, value in result.items() if key != "correction_command"},
                     "state": "needs-attention", "reason": "workflow-executor-exited",
@@ -3165,8 +3275,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     owner_choice = route_authority.decide_continuation(route, action="owner", jobs=jobs,
         status=status, metadata=metadata, facts={"answered": bool(dispatch_replacement._retained_corrections(jobs, aid)),
             "observed": route_authority.observed_stop(status, metadata, jobs)})
-    if owner_choice.state == "answer" and not replacement.get("parked_gate"):
-        owner_stop = route_authority.answerable_owner_end(status, metadata)
+    owner_stop = route_authority.answerable_owner_end(status, metadata)
+    if (owner_choice.state == "answer" and owner_stop in {"FAIL", "BLOCKED"}
+            and not replacement.get("parked_gate")):
         # It stopped for an answer no declared gate carries. The answer, sent to it, is the way on
         # (an answered stop is a pause, so a spent replacement budget does not end it).
         report = _owner_report(route, metadata)
@@ -3216,17 +3327,6 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                        "its files kept) and no owner runs again.")
                     + " Do not recompose the route."}
     if replacement.get("state") == "needs-attention":
-        if (not wait and replacement.get("reason") == "handover-unreadable"
-                and str(replacement.get("detail", "")).endswith("readable again on a second look")
-                and result.get("owner_started") and status in {"open", "running"}):
-            # The first read failed, the wait's own second read confirms the handover, and this
-            # same owner already started and is still live: that answer is running, not an alarm.
-            directive, reason, _ = parent_next(metadata.get("parent_completion_delivery", ""), aid, agent_home=ROOT)
-            return {**result, "state": "running", "parent_next": directive, "parent_next_reason": reason,
-                    "parent_next_command": resume + " --wait" if directive == "bounded-wait" else "",
-                    "next_step": "You are the parent session; the owner runs as a separate attempt. Do not kill, "
-                        "replace, or redo its work inline. Follow parent_next: end-turn means yield; "
-                        "bounded-wait means run parent_next_command once."}
         result["replacement_attention"] = [replacement]
         if replacement["reason"] == "replacement-capacity-wait":
             return _capacity_pause(result, replacement, resume)
@@ -3267,7 +3367,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             attention.pop("retry_when", None)
         if replacement["reason"] == "replacement-workflow-not-open":
             attention["close_command"] = _close_command(path, jobs)   # the way its next_step names
-        return attention
+        return _with_replacement_refusal(attention, replacement)
     if not owner_choice.allowed and owner_choice.state != "settle":
         attention = {**result, "state": "needs-attention", "reason": owner_choice.reason,
                 "next_action": owner_choice.next_action, "retry_when": owner_choice.retry_when,
@@ -3478,8 +3578,11 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     leg = unit_leg(route)
     if leg is None:
         return 2, {"state": "not-admitted", "reason": "correct-unit-route-required"}
+    known = _restore_archived_route(jobs, route["route_id"])
     rows = _rows(jobs)
     turns = UC.chain(rows, route["route_id"], leg["id"])
+    if not turns and not known:
+        return 69, {"state": "not-admitted", **ARCHIVE_UNREAD}
     if text is None:
         return 0, {"state": "unit-turns", "route_id": route["route_id"],
                    "turns": [{"turn": UC.turn_of(m), "attempt_id": a, "status": st,
@@ -3590,22 +3693,102 @@ def follow_up_owner_route(route) -> bool:
                 and "parent_cycle_id" not in route and len(nodes) == 1 and one_shot_owner(route))
 
 
+CORRECTION_NODE = "execute"   # the stage that makes the work; a correction of a closed team route starts here
+
+
+def _correction_source(route):
+    """The route a correction of this closed team route continues: itself, or the nearest route it continued
+    that has the making stage. None when no stage makes the work, or a plan leg's plan fixes what follows."""
+    if route.get("route_plan") is not None:
+        return None
+    from route_lineage import verified_route_lineage
+    lineage = verified_route_lineage(route) if route.get("continuation_contract_version") == 1 else [route]
+    return next((row for row in lineage if any(
+        node.get("id") == CORRECTION_NODE and node.get("dispatch_depth") == 2 for node in row.get("nodes") or [])), None)
+
+
+def _corrections_of(route) -> list:
+    """The routes `correct` made from this closed team route; one that closed before anything ran is not counted."""
+    from artifact_producer_routes import _closed_unexecuted_continuation, _indexed_route_children
+    from route_lineage import begins_own_cycle
+    source, root = _correction_source(route), Path(route["artifact_root"])
+    return [] if source is None else [
+        row for row in _indexed_route_children(root, source["route_id"], source["route_hash"])
+        if begins_own_cycle(row) and str(row.get("reason")).startswith(_correction_reason(route, ""))
+        and not _closed_unexecuted_continuation(root, row)]
+
+
+def _correction_reason(route, request_id) -> str:
+    return f"correct:{route['route_id']}:{request_id}"
+
+
+def corrected_as(route, text, request_id=None):
+    """The route this text is for: the newest route the corrections of a closed team route made, so one line of
+    work never forks. A text an earlier route already took stays with that route."""
+    while text and (made := _corrections_of(route)):
+        reason = _correction_reason(route, request_id or UC.request_id_for(route["route_id"], text))
+        if any(row["reason"] == reason for row in made):
+            break
+        route = made[-1]
+    return route
+
+
+def _correct_team_route(route, jobs, source, entry):
+    """The route that takes `entry`: the closed route's suffix from the making stage, in its own cycle.
+
+    The plan and its review are reused as they are; review, test and report run again on the correction. The
+    earlier route, its markers and its report are only read. The same text finds the route it already made."""
+    import artifact_producer
+    import workflow_state as WS
+    module, root = _route_module(), Path(route["artifact_root"])
+    reason = _correction_reason(route, entry["id"])
+    with WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs).lock():
+        made = _corrections_of(route)
+        same = next((row for row in made if row["reason"] == reason), None)
+        if same is not None:
+            return same, module.canonical_route_path(root, same["route_id"])
+        if made:   # another text got here first; the same command now follows it to its route (`corrected_as`)
+            raise UC.ContinueError("correct-route-corrected-meanwhile")
+        if not Path(route["cwd"]).is_dir():
+            raise UC.ContinueError(f"worktree-missing:{route['cwd']}")
+        cycle = artifact_producer.route_cycle_for(root, route)
+        results = (f"Its results are in {artifact_producer.cycle_dir(root, cycle['campaign_id'], cycle['cycle_id'], cycle)}"
+                   "/artifacts (read only; plan.md and checklist.md are there unless an earlier correction above "
+                   "names their folder). " if cycle else "")
+        request = continuation_work_request(route, jobs)
+        text = (f"{request['text'].rstrip()}\n\n## Correction after route {route['route_id']} ended PASS\n\n"
+                f"The work above is finished and its plan and plan review stand. {results}Do only the correction "
+                f"below; the review, test and report of this route cover it.\n\n{entry['text']}")
+        evidence = route_authority.route_in_force(source).get("dispatch_evidence")
+        successor = module.build_continuation_route(
+            source, resume_from_node=CORRECTION_NODE, requested_boundary=CORRECTION_NODE, reason=reason,
+            artifact_root=root, dispatch_evidence=evidence if evidence != source.get("dispatch_evidence") else None,
+            correction={"work_request": {**request, "text": text}, "parent_cycle_id": cycle and cycle["cycle_id"]})
+        if successor.get("first_runnable_blocker"):
+            raise UC.ContinueError(successor["first_runnable_blocker"])
+        target = module.canonical_route_path(root, successor["route_id"])
+        module.verify_route(successor)
+        module.publish_continuation_route(successor, source, target)
+        module._record_route_chain(successor, str(target), "continuation")
+        return successor, target
+
+
 def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs):
-    """`correct` with a message on a closed route whose one-shot owner ended PASS: keep `text` for the route's
-    next owner turn and start it, through the store, chain and reopening a unit route's next turn uses.
+    """`correct` with a message on a closed route its owner ended PASS. A one-shot owner's route keeps `text` for
+    its next owner turn and starts it, through the store, chain and reopening a unit route's next turn uses; a
+    team route continues as a new route from its making stage (`_correct_team_route`).
 
     Returns `(exit_code, receipt)`, or None when the route is not closed that way (its owner is still running,
-    settling or waiting for an answer): the owner input path then answers as before."""
+    settling or waiting for an answer, or it never had one): the owner input path then answers as before."""
     if text is None:
         return None
     from dispatch_notice_state import closed_outcome
     closed = closed_outcome(Path(path), route)
-    if closed:
-        _restore_archived_route(jobs, route["route_id"])
+    known = not closed or _restore_archived_route(jobs, route["route_id"])
     rows = _rows(jobs)
     turns = UC.chain(rows, route["route_id"], UC.OWNER)
     if not turns:
-        return None
+        return None if known else (69, {"state": "not-admitted", "route_id": route["route_id"], **ARCHIVE_UNREAD})
     reopened = not closed and UC.ready_to_continue(jobs, route, path, UC.OWNER, rows) is not None
     if not closed and not reopened:
         return None
@@ -3618,12 +3801,13 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
         # Not a PASS this route was closed on (an owner waiting for its answer, a stopped or unused route): the
         # owner input path answers as before, so a BLOCKED owner's answer keeps its own continuation.
         return None
-    if not follow_up_owner_route(route):
+    source = None if follow_up_owner_route(route) else _correction_source(route)
+    if source is None and not follow_up_owner_route(route):
         return 69, {"state": "not-admitted", "reason": "owner-continue-route-shape", "route_id": route["route_id"],
-                    "next_step": "Only a one-shot route its owner makes alone (no review, frame or resource node, "
-                                 "not a leg of an approved plan) takes a later request on its closed route. Earlier "
-                                 "review records stay as they are; compose the new request as a new route with the "
-                                 "review it needs."}
+                    "next_step": "Only a one-shot route its owner makes alone (no review, frame or resource node) or "
+                                 "a team route with an execute stage takes a later request once closed, and not as "
+                                 "a leg of an approved plan. Earlier review records stay as they are; compose the "
+                                 "new request as a new route with the review it needs."}
     try:
         require_route_parent(last_meta, jobs, last_id)
         kept = UC.submit(jobs, route["route_id"], text, request_id,
@@ -3638,6 +3822,16 @@ def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs
     except UC.ContinueError as exc:
         return 69, {"state": "not-admitted", "reason": str(exc)}
     entry = kept["entry"]
+    if source is not None:
+        try:
+            successor, target = _correct_team_route(route, jobs, source, entry)
+        except (OSError, ValueError) as exc:
+            return 69, {"state": "not-admitted", "reason": str(exc), "route_id": route["route_id"],
+                        "request_id": entry["id"],
+                        "next_step": "Nothing started and the closed route is unchanged. Clear the reason and send "
+                                     "the same command again; the text is one request however often it is sent."}
+        return 0, {**start_work(successor, target, jobs, **start_kwargs), "request_id": entry["id"],
+                   "duplicate": kept["duplicate"], "continues_route_id": route["route_id"]}
     new_id = UC.attempt_id_for(route["route_id"], UC.OWNER, entry["id"])
     if kept["duplicate"] and new_id in rows:
         return 0, {"state": "already-asked", "route_id": route["route_id"], "request_id": entry["id"],
@@ -3950,6 +4144,10 @@ def _close_unstarted_record_free(route, path, jobs, result, compose_argv):
 def start_work(route, path, jobs, *, wait=False, interview=None, answers=None,
                decision="proceed", run=subprocess.run, sleep=time.sleep, clock=time.time, compose_argv=None):
     import route_parent_close
+    refusal = handed_route_refusal(route["route_id"], jobs)
+    if refusal:
+        return {"route_id": route["route_id"], "route_file": str(Path(path).resolve()), "launches": [],
+                "owner_started": False, **refusal, "state": "needs-attention"}
     closing = route_parent_close.intent(route, jobs)
     if not closing:
         for _, metadata in _rows(jobs).values():
@@ -4110,7 +4308,9 @@ def _arm_capacity_resume(result, path, jobs):
                     f"{', '.join(result['live_pids'])} is still alive, so no replacement started. " if result.get("live_pids") else
                     "The answer is kept; the owner's exit cleanup is still being confirmed, so no replacement started. "
                     if result.get("reason") == "replacement-process-unverifiable" else
-                    "Nothing failed: the owner did not start and nothing ran. ")
+                    "Nothing failed: the owner did not start"
+                    + (f" ({result['launch_reason']})" if result.get("launch_reason") else "")
+                    + " and nothing ran. ")
                     + f"The runtime runs resume_command itself at {armed['resume_at']} and then leaves this session one "
                     "notice of the result; there is nothing to run now. resume_command stays valid to try earlier."}
     if armed.get("cause") == "launch-capacity":

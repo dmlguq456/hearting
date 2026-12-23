@@ -1123,24 +1123,24 @@ def model_reference(model: str | None, variant: str | None) -> str | None:
 def run_argv(*, binary: str = "opencode", cwd: str | None = None,
              agent: str | None = None, model: str | None = None,
              variant: str | None = None, session: str | None = None,
-             title: str | None = None, pure: bool = False,
-             standalone: bool = False,
+             title: str | None = None, pure: bool = False, output: str = "json",
              version: tuple[int, int, int] | None = None) -> list[str]:
     """Build a run command while preserving the V1 spelling and V2 cwd contract.
 
     The caller supplies ``cwd`` to ``Popen``/the shell. V2 removed ``--dir`` and
     ``--variant``; a V2 model variant is part of ``provider/model#variant``.
-    ``standalone`` is opt-in and has no effect on V1 or existing callers.
+    A V2 run always gets its own private server: a run that finds no shared service starts it, and
+    that service keeps the run's config home and cwd for every window the person opens later.
     """
     modern = is_v2(binary, version=version)
     result = [binary, "run"]
-    if modern and standalone:
+    if modern:
         result.append("--standalone")
     if not modern and pure:
         result.append("--pure")
     if not modern and cwd:
         result += ["--dir", cwd]
-    result += ["--format", "json"]
+    result += ["--format", output]
     if agent:
         result += ["--agent", agent]
     if session:
@@ -1201,6 +1201,22 @@ def credential_store_present(*, db_path: str | Path | None = None, environ=None)
         return con.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential' LIMIT 1"
         ).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
+    finally:
+        if con is not None:
+            con.close()
+
+
+def credential_stored(*, environ=None) -> bool:
+    """Whether V2 holds any login, read without its value. ``opencode auth list`` answers the same,
+    but starts the person's shared service from the caller's environment when none is running."""
+    uri = "file:" + quote(str(opencode_db_path(environ).resolve()), safe="/:\\") + "?mode=ro"
+    con = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        return con.execute(
+            "SELECT 1 FROM credential WHERE integration_id IS NOT NULL LIMIT 1").fetchone() is not None
     except (OSError, sqlite3.Error):
         return False
     finally:
@@ -1896,20 +1912,66 @@ def record_model_http_result(model: str, status: int, body: bytes | str | dict =
     return {"state": "unknown", "reason": "unclassified-http", "http_status": status}
 
 
-def _record_provider_command() -> int:
-    """Private plugin bridge; reads one bounded JSON value from stdin and prints no body."""
+def release_restart_claim(session_id: str, *, db_path: str | Path | None = None,
+                          environ=None) -> dict:
+    """Clear the mark that lets OpenCode's shared service resume one session by itself.
+
+    V2 sets ``session_v2.time_suspended`` when a session starts working and clears it when the
+    session settles; every start of the shared service resumes each root session still marked, even
+    while another process is running it. A Hearting worker is continued only by Hearting, so its own
+    process clears the mark right after it is set. This is the module's one write to the database:
+    that column of that session, the value OpenCode itself writes when a session settles.
+    """
+    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+        return {"state": "unknown", "reason": "session-id-invalid"}
+    path = Path(db_path) if db_path is not None else opencode_db_path(environ)
+    connection = None
+    try:
+        # mode=rw never creates a database that is not there.
+        uri = "file:" + quote(str(path.resolve()), safe="/:\\") + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=2)
+        with connection:
+            changed = connection.execute(
+                "UPDATE session_v2 SET time_suspended=NULL WHERE id=? AND time_suspended IS NOT NULL",
+                (session_id,)).rowcount
+        return {"state": "released" if changed else "absent", "reason": None}
+    except (OSError, sqlite3.Error) as exc:
+        return {"state": "unknown", "reason": "database-write-failed", "detail": str(exc)}
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _command() -> int:
+    """Private bridge for the plugin and the loop runners.
+
+    ``run`` becomes the OpenCode run itself, with the prompt on stdin; a provider response is one
+    bounded value on stdin, never printed."""
     import argparse
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("action", choices=("record-provider-response",))
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--status", required=True, type=int)
+    actions = parser.add_subparsers(dest="action", required=True)
+    record = actions.add_parser("record-provider-response", add_help=False)
+    record.add_argument("--model", required=True)
+    record.add_argument("--status", required=True, type=int)
+    release = actions.add_parser("release-restart-claim", add_help=False)
+    release.add_argument("--session", required=True)
+    run = actions.add_parser("run", add_help=False)
+    run.add_argument("--binary", default="opencode")
+    run.add_argument("--model")
+    run.add_argument("--format", choices=("default", "json"), default="default")
     args = parser.parse_args()
+    if args.action == "run":
+        argv = run_argv(binary=args.binary, cwd=os.getcwd(), model=args.model or None, output=args.format)
+        os.execvp(argv[0], argv)
     try:
-        raw = sys.stdin.buffer.read(64 * 1024 + 1)
-        if len(raw) > 64 * 1024:
-            result = {"state": "unknown", "reason": "response-too-large"}
+        if args.action == "release-restart-claim":
+            result = release_restart_claim(args.session)
         else:
-            result = record_model_http_result(args.model, args.status, raw)
+            raw = sys.stdin.buffer.read(64 * 1024 + 1)
+            if len(raw) > 64 * 1024:
+                result = {"state": "unknown", "reason": "response-too-large"}
+            else:
+                result = record_model_http_result(args.model, args.status, raw)
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0
     except Exception:
@@ -1918,7 +1980,7 @@ def _record_provider_command() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_record_provider_command())
+    raise SystemExit(_command())
 
 
 def _table_columns(connection, table):

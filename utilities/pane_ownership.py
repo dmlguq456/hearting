@@ -580,9 +580,16 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
         if not isinstance(info, dict) or info.get("pane_id") != pane:
             return ""
         join = sys.modules[name]._pane_shell_binding_result
-        binding, reason = join(pane, harness, info=info,
+        options = {"allow_unselected": True} if harness == "codex" else {}
+        binding, reason = join(pane, harness, info=info, **options,
                                **({"expected": expected} if expected is not None else {}))
-        if binding is None or reason or session_id is not None and binding["sid"] != session_id:
+        if binding is None or reason:
+            return ""
+        # A reopened Codex has no start hook until its first turn: its seat names no thread
+        # yet, so the one it was reopened with is asked for and Codex confirms it below.
+        reopened = harness == "codex" and binding["sid"] == "-"
+        sid = session_shell.codex_reopened_thread(binding) if reopened else binding["sid"]
+        if not sid or session_id is not None and sid != session_id:
             return ""
         inner = binding["native_pid"]
         owner = binding.get("broker_pid", binding["host_pid"])
@@ -608,19 +615,20 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
                                     socket_path=socket_path, tmux=tmux)
         if not latest or latest.get("pane_id") != pane:
             return ""
-        current, reason = join(pane, harness, expected=binding, info=latest)
+        current, reason = join(pane, harness, expected=binding, info=latest, **options)
         if current is None or reason:
             return ""
         # Attachment identity alone does not authorize input into a loaded-but-
         # unselected root. This is the same fresh check used by shell answers.
-        selected = (session_shell._codex_current_root(inner, binding["native_start"], binding["sid"])
-                    if harness == "codex" else _native_session(inner, harness) == binding["sid"])
+        selected = (session_shell.codex_reopened_shown(binding, sid) if reopened else
+                    session_shell._codex_current_root(inner, binding["native_start"], sid)
+                    if harness == "codex" else _native_session(inner, harness) == sid)
         if not selected:
             return ""
         if harness == "claude" and (_runtime(inner) != (harness, False)
                                      or _registered_worker(inner)):
             return ""
-        return binding["sid"] if _process(inner) == record else ""
+        return sid if _process(inner) == record else ""
     except (ImportError, OSError, subprocess.SubprocessError, ValueError, TypeError,
             AttributeError, KeyError):
         return ""
@@ -722,8 +730,10 @@ def _loader_verified_pane(pane, session_id, owner_pid, owner_start, *,
 
 
 def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
-                               codex_observation=None):
-    """Return exact live Codex TUI PID/start bindings for one native thread."""
+                               codex_observation=None, pids=None):
+    """Return exact live Codex TUI PID/start bindings for one native thread.
+
+    ``pids`` limits the look to those processes; each other window costs its own pane read."""
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
     from fleet.collectors import procscan
@@ -733,9 +743,8 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
     tmux_found = shutil.which("tmux")
     if not executable and not tmux_found:
         return []
-    try:
-        process_ids = [int(item) for item in os.listdir("/proc") if item.isdigit()]
-    except OSError:
+    process_ids = process_row.pids() if pids is None else pids
+    if process_ids is None:
         return []
     candidates = {}
     from fleet.collectors import codex as codex_collector
@@ -784,11 +793,11 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
 
 
 def codex_tui_pane_endpoint(session_id, *, pane_hint=None, executable=None,
-                            codex_observation=None):
+                            codex_observation=None, pids=None):
     """Return the unique proven ``(pane, socket_path)`` for a current Codex thread."""
     bindings = codex_tui_process_bindings(
         session_id, pane_hint=pane_hint, executable=executable,
-        codex_observation=codex_observation)
+        codex_observation=codex_observation, pids=pids)
     endpoints = {(item["pane"], item["socket_path"]) for item in bindings}
     return next(iter(endpoints)) if len(endpoints) == 1 else None
 
@@ -797,9 +806,8 @@ def codex_tui_processes_for_session(session_id, *, codex_observation=None):
     """Return exact live native Codex TUI process identities for a thread."""
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
-    try:
-        process_ids = [int(item) for item in os.listdir("/proc") if item.isdigit()]
-    except OSError:
+    process_ids = process_row.pids()
+    if process_ids is None:
         return []
     found = []
     from fleet.collectors import codex as codex_collector
@@ -976,8 +984,7 @@ def verified_pane(pane, harness, sid=None, *, pid=None, executable=None, server=
                         and str(target["start"]) == str(own[5])
                         and record.get("sessionId") == sid
                         and record.get("jobId") == target["job"]):
-                    words = [part for part in Path(f"/proc/{foreground[0]}/cmdline")
-                             .read_bytes().split(b"\0") if part]
+                    words = [part for part in process_row.argv(foreground[0]) or () if part]
                     job = target["job"].encode()
                     attached_bg = (len(words) == 3 and _native_claude_executable(os.fsdecode(words[0]))
                                    and words[1:] == [b"attach", job])

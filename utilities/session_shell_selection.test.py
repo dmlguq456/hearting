@@ -322,8 +322,8 @@ const row={pid:10,start:'s'},noop=()=>{};
 const c={performance,processRow:()=>row,rootNative:{pid:10,start:'s'},descends:()=>true,sameTerminal:()=>true,token:'t',harness:'claude',sequence:0,
  nativeFooter:null,paintedCommon:[],nativeContext:undefined,sid:'',nativeSelected:{},displayValues:{},panelModel:{},panelSections:undefined,panelLines:[],
  projectionKey:'',footer:'',footerSegments:[],routeDetail:false,routeScroll:0,selection:0,native:null,state:'unknown',nativeTurn:'',turnMark:0,
- seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,stoppedAt:0,typed:0,edited:0,retireKeys:new Set(),moused:0,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
- queueDisplay:noop,currentDelivery:null,releaseHeld:noop,setImmediate:noop,projection:noop,heldStop:noop,resetLatency:noop,
+ seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,stoppedAt:0,typed:0,edited:0,retireKeys:new Set(),moused:0,composer:require(require('node:path').join(process.argv[1],'../composer-keys.cjs'))(),composerCaret:()=>({}),typedRevision:-1,LONE_ESC_MS:100,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
+ queueDisplay:noop,scheduled:0,schedule:()=>{c.scheduled++;},currentDelivery:null,releaseHeld:noop,setImmediate:noop,projection:noop,heldStop:noop,resetLatency:noop,
  epoch:0,nativeEpoch:0,unselected:null,routePopup:null,routePage:0,upgradeNote:'',keyTail:'',paste:false,relay:false,screenRevision:0,screenSnapshot:()=>'',queueProjection:noop,
  source:op=>Promise.resolve(op==='readiness'?{ok:true,ready:true}:{})};
 vm.createContext(c);vm.runInContext(body+input,c);
@@ -337,8 +337,10 @@ const observed=()=>{
 const start=(sid,how,harness='claude',event='start')=>{c.harness=harness;return c.lifecycle({token:'t',harness,pid:10,start:'s',sid,seq:++seq,event,...(how?{source:how}:{})});};
 (async()=>{
  a.equal((await start('A','startup')).ok,true);observed();
+ // A start or selection schedules the frame that reads the screen (the context row) at once.
+ a.equal(c.scheduled,1,'a start schedules a frame');
  c.routePopup={sid:'A'};
- a.equal((await start('B','clear')).ok,true);
+ a.equal((await start('B','clear')).ok,true);a.equal(c.scheduled,2,'a select schedules a frame');
  a.equal(c.routePopup,null,"another session's popup rows are not kept");
  a.deepEqual(plain(c.nativeSelected),{model:'Opus 5.5',effort:'xhigh'});
  a.deepEqual(plain(c.displayValues),{model:'Opus 5.5',effort:'xhigh'},'its context starts empty');
@@ -373,6 +375,7 @@ const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const
 let reply={ok:true,ready:true},calls=0;
 const c={performance,harness:'opencode',sid:'',state:'idle',sequence:0,selection:0,epoch:0,screenRevision:0,
  nativeEpoch:0,submitted:-1,lastEnter:-1,stoppedAt:0,typed:0,edited:0,retireKeys:new Set(),moused:0,keyRevision:0,keyAt:0,keyTail:'',paste:false,relay:false,
+ composer:require(require('node:path').join(process.argv[1],'../composer-keys.cjs'))(),composerCaret:()=>({}),typedRevision:-1,LONE_ESC_MS:100,
  currentDelivery:null,empty:false,lastHold:'',KEY_QUIET_MS:2000,HOLD_OF:{},screenSnapshot:()=>'',
  queueDisplay:()=>{},queueProjection:()=>{},source:op=>{calls++;return Promise.resolve(op==='readiness'?reply:{});}};
 vm.createContext(c);vm.runInContext(input,c);

@@ -478,6 +478,46 @@ class PeerMessageTest(_TmpRootMixin, unittest.TestCase):
                          ("cancelled", None, "acknowledged"))
         self.assertEqual(latest["observation"]["receiver_receipt"]["ref"], ref)
 
+    def test_an_ended_recipient_with_a_successor_is_refused_without_a_process_walk(self):
+        import dispatch_seat_handover as handover
+        import peer_obligations
+        import peer_steward_native as native
+        path = mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools"), *sys.path])
+        path.start()
+        self.addCleanup(path.stop)
+        from fleet.collectors import steward
+
+        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
+        recipient = {"harness": "codex", "session_id": "ended-session", "name": "worker"}
+        _text, ref = peer_message.prepare_peer_message(
+            "[request] for a session that ended", sender, recipient, defer=True)
+        pending = peer_message._read_pending(ref)
+        store = peer_obligations.ObligationStore()
+        identity = {"server": "default", "pane": "", "harness": "codex", "session_id": "ended-session"}
+        duty = store.create("message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": pending["body_sha256"], "from": sender, "to": pending["to"]})
+        evidence = {"kind": "recipient-session-ended", "server": "default", "harness": "codex",
+                    "session_id": "ended-session", "lifetime": "ended",
+                    "recipient_binding": peer_message.pending_delivery_binding(pending, include_acked=True)}
+        # (lineage, end proof) -> (answer, whether the end proof is read)
+        cases = (("successor", "ended", "changed", False),
+                 ("ambiguous", "ended", "unknown", False),
+                 ("self", "live", "unknown", True),
+                 ("self", "unknown", "unknown", True),
+                 ("self", "ended", "cancelled", True))
+        for disposition, lifetime, answer, walked in cases:
+            with self.subTest(lineage=disposition, lifetime=lifetime), \
+                 mock.patch.object(handover, "lineage_graph", return_value={}), \
+                 mock.patch.object(handover, "_chain_end", return_value=("next-session", disposition)), \
+                 mock.patch.object(steward, "session_liveness", return_value="ended"), \
+                 mock.patch.object(native, "native_lifetime", return_value=lifetime) as proof:
+                self.assertEqual(peer_message.cancel_message_obligation(
+                    ref, duty_id=duty["id"], expected_revision=duty["revision"],
+                    identity=identity, message=pending, evidence=evidence), answer)
+                self.assertEqual(proof.called, walked)
+                self.assertEqual(store.get(duty["id"])["state"],
+                                 "cancelled" if answer == "cancelled" else "pending")
+
     def test_path_layout(self):
         self._record()
         path = self._ledger_file()
@@ -2346,6 +2386,62 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         # A round does not rewrite or re-claim the stale rows it skipped.
         self.assertEqual([peer_message._read_pending(ref)["state"] for ref in stale], ["pending"] * 3)
 
+    def fake_clock(self):
+        """This module's ``time`` with a clock only its own sleeps move."""
+        class Clock:
+            now = 100.0
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.now += seconds
+
+        clock = Clock()
+        patcher = mock.patch.object(peer_message, "time", clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return clock
+
+    def test_receiver_stops_waiting_for_a_held_row_at_its_limit(self):
+        text, ref = self.pending()
+        clock = self.fake_clock()
+        for wait_until, waited in ((None, peer_message._RECEIVE_LOCK_WAIT_S), (0.5, 0.5), (60.0,
+                                   peer_message._RECEIVE_LOCK_WAIT_S), (-1.0, 0.0)):
+            with self.subTest(wait_until=wait_until), peer_message.pending_lock(ref):
+                started = clock.now
+                with self.assertRaises(BlockingIOError):
+                    peer_message.receive_peer_message(
+                        text, self.recipient, wait_until=None if wait_until is None else started + wait_until)
+                self.assertAlmostEqual(clock.now - started, waited, delta=0.02)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+        self.assertEqual(peer_message.receive_peer_message(text, self.recipient), 0)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "received")
+
+    def test_opencode_boundary_receives_the_other_rows_beside_a_held_one_before_it_is_killed(self):
+        # The plugin kills this child 2.5 s after spawn, and claims may last until its deadline.
+        recipient = dict(self.recipient, harness="opencode", session_id="recipient-opencode")
+        _stale, live = self.hook_rows_with_stale_front(recipient, 3, stale_count=0)
+        clock = self.fake_clock()
+        spawned, deadline = clock.now, clock.now + peer_message._CONTEXT_CLI_BUDGET_S
+        with contextlib.ExitStack() as held:
+            class Output(io.StringIO):
+                def flush(self):
+                    super().flush()
+                    clock.now = deadline
+                    held.enter_context(peer_message.pending_lock(live[0]))
+
+            output = Output()
+            peer_message.emit_peer_context(recipient, "PostToolUse", stream=output, native_delivery=True,
+                                           deadline=deadline)
+        self.assertIn("peer body 0", output.getvalue())
+        self.assertLessEqual(clock.now - spawned, 2.1)
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in live],
+                         ["unverified", "received", "received"])
+
     def test_hook_row_whose_check_raises_stays_pending_and_the_boundary_goes_on(self):
         # A resume notice whose observation is unknown makes the check raise; the boundary
         # must still deliver the rows behind it instead of failing as a whole.
@@ -3724,8 +3820,8 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
         self.assertNotIn("handoff accept", text)
 
     def test_a_waiting_card_sealed_with_either_command_is_read_and_reused(self):
-        # A release that reads a command it does not know quarantines the waiting card, so a
-        # new card keeps the command every installed release knows and readers take both.
+        # A card sealed with the long form may still be waiting when the writer changes; reading
+        # it as unknown would quarantine it.
         sender = {"harness": "claude", "session_id": "old"}
         recipient = {"harness": "codex", "session_id": "new"}
         context = {"card_id": "card", "predecessor": sender, "successor": recipient}
@@ -3745,7 +3841,8 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
                     body, sender, recipient, defer=True, handoff=context), sealed)
         text, ref = peer_message.prepare_peer_message(
             "[handoff] new card", sender, recipient, defer=True, handoff=context)
-        self.assertIn(old + ref, text)
+        self.assertIn("\n" + launcher + ref + "\n", text)
+        self.assertNotIn("session_tidy.py", text)
 
     def test_unresolved_original_is_retained_and_bound_only_once_before_send(self):
         sender = {"harness": "claude", "session_id": "old"}
@@ -3904,6 +4001,45 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
         import dispatch_seat_handover as handover
         self.assertEqual(len([r for rows in handover._lineage_seats().values() for r in rows]), 1)
         self.assertEqual(len([d for d in self.store.list() if d["intent"]["kind"] == "retire"]), 1)
+
+    def test_the_command_a_card_carries_runs_as_written_and_accepts(self):
+        # The receiver's shell runs the card's line unchanged: `hearting` on PATH for a new card,
+        # AGENT_HOME for a card sealed with the earlier long form.
+        import session_tidy_runner as runner
+        root = Path(__file__).resolve().parents[1]
+        bin_dir = self.tmp_root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "hearting").symlink_to(root / "tools/install/harness.sh")
+        (bin_dir / "python3").symlink_to(sys.executable)
+        old = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept '
+        cases = {"new": (peer_message.handoff_accept_command, "hearting run session_tidy handoff accept ", {}),
+                 "old": (lambda ref: old + ref, old, {"AGENT_HOME": str(root)})}
+        for name, (writer, prefix, extra) in cases.items():
+            with self.subTest(card=name):
+                sender = {"harness": "claude", "session_id": "predecessor-" + name}
+                recipient = {"harness": "codex", "session_id": "successor-" + name}
+                context = {"card_id": "card-" + name, "target": "w1:p1",
+                           "predecessor": dict(sender, pane="w1:p1", server="default"),
+                           "successor": dict(recipient), "requester": dict(recipient)}
+                with mock.patch.object(peer_message, "handoff_accept_command", writer):
+                    text, ref = peer_message.prepare_peer_message(
+                        "[handoff] card " + name, sender, recipient, defer=True, handoff=context)
+                command = text.split(peer_message._HANDOFF_INTRO, 1)[1].split("\n", 1)[0]
+                self.assertEqual(command, prefix + ref)
+                row = peer_message._read_pending(ref)
+                row["state"] = "queued"  # handed to the successor's input
+                peer_message._save_pending(row)
+                env = runner.clean_env()
+                env.pop("TMUX", None)
+                env.update(extra, PATH=os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+                           AGENT_DISPATCH_JOBS=str(self.jobs_path),
+                           AGENT_ARTIFACT_ROOT=str(self.tmp_root / "artifacts"),
+                           CODEX_THREAD_ID=recipient["session_id"])
+                done = subprocess.run(["sh", "-c", command], cwd=self.tmp_root, env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("accepted=true", done.stdout)
+                self.assertTrue(peer_message._read_pending(ref)["acceptance"]["read_and_accepted"])
 
     def legacy_reference(self, body, sender, recipient):
         evidence = {"schema": "legacy-reference-fixture", "recipient": dict(recipient)}
@@ -5342,8 +5478,9 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
             code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "--kind", "codex"])
         self.assertEqual(code, 5, (lines, stderr))
-        self.assertTrue(lines[-1].startswith("started=true pane=w1:p2"), lines[-1])
-        self.assertIn("prompted=false reason=handoff-source-not-holder exit=5", lines[-1])
+        self.assertTrue(lines[-1].startswith("started=false pane=-"), lines[-1])  # no second window
+        self.assertEqual(self.start_calls, [])
+        self.assertIn("prompted=false reason=handoff-source-not-holder", lines[-1])
         self.assertIn("lineage=none", lines[-1])
         self.assertEqual(self._pending_handoffs(), [])
         self.assertEqual(self._pending_count(), 0)

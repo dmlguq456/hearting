@@ -23,6 +23,8 @@ except ImportError:  # a partial tree without it (e.g. a fixture release): no re
     def end_with_test(child):
         return child
 
+from process_row import argv as process_argv, descriptor_path, holds_exclusive_lock
+
 _ID_RE = re.compile(r"batch-[0-9a-f]{32}\Z")
 _MAX_BYTES = 128 * 1024
 _PENDING = {"observing", "delivery-pending", "unknown"}
@@ -300,13 +302,15 @@ def _fd_holds_lease(fd: int, lock_path: str | Path) -> bool:
         if path.is_symlink():
             return False
         expected = path.resolve(strict=True)
-        target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")))
+        target = Path(os.path.realpath(descriptor_path(fd) or ""))
         descriptor = os.fstat(fd)
         current = os.stat(expected, follow_symlinks=False)
         if (target != expected or not stat.S_ISREG(descriptor.st_mode)
                 or (descriptor.st_dev, descriptor.st_ino)
                 != (current.st_dev, current.st_ino)):
             return False
+        if sys.platform == "darwin":
+            return holds_exclusive_lock(fd)
         device = f"{os.major(current.st_dev):02x}:{os.minor(current.st_dev):02x}"
         inode = str(current.st_ino)
         fdinfo = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii")
@@ -396,7 +400,7 @@ def _fd_references_path(fd: int, expected_path: str | Path) -> bool:
         if path.is_symlink():
             return False
         expected = path.resolve(strict=True)
-        target = Path(os.path.realpath(os.readlink(f"/proc/self/fd/{fd}")))
+        target = Path(os.path.realpath(descriptor_path(fd) or ""))
         descriptor = os.fstat(fd)
         current = os.stat(expected, follow_symlinks=False)
         return (target == expected and stat.S_ISREG(descriptor.st_mode)
@@ -480,8 +484,23 @@ def _read_only_records(jobs: str | Path) -> tuple[tuple[Path, dict | None, Excep
     return tuple(records)
 
 
+def courier_open(jobs: str | Path, attempt: str) -> bool:
+    """Whether a Codex courier still owes this attempt's completion; a stopped one is started again for it."""
+    return any(record and record.get("state") in _PENDING and attempt in (record.get("effective_attempts") or ())
+               for _path, record, _error in _read_only_records(jobs))
+
+
 def _proc_lifetime(pid):
     """Return (state, start) without treating unreadable /proc as process death."""
+    if sys.platform == "darwin":
+        from dispatch_contract import process_observation
+        try:
+            visibility, start, state = process_observation(int(pid))
+        except (ValueError, TypeError):
+            return "unknown", None
+        if visibility == "missing" or state == "Z":
+            return "gone", None
+        return ("live", start) if visibility == "present" else ("unknown", None)
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
     except FileNotFoundError:
@@ -595,7 +614,10 @@ def _observer_argument_variants(pid, record: dict) -> tuple:
     parent never matches.
     """
     try:
-        argv = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        if sys.platform == "darwin":
+            argv = [word.decode() for word in process_argv(int(pid)) or ()]
+        else:
+            argv = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
         if len(argv) < 3 or Path(argv[1]).name != "codex-managed-completion.py":
             return ()
         options: dict[str, list[str]] = {}
@@ -899,14 +921,6 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
     script, child_env, binding = peer_obligations.service_script(
         "utilities/codex-managed-completion.py", service_current)
     jobs_paths = _jobs_paths(jobs)
-    # Open attempts without a batch sidecar still use this existing bounded
-    # lifecycle pass for observation and exact parent notice retention.
-    if jobs_paths:
-        try:
-            import dispatch_supervision
-            dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
-        except (OSError, ValueError, RuntimeError):
-            pass
     settlement_signatures = []
     # Discovery returns the canonical writer first, followed by compatibility
     # roots that are read-only under dispatch_state_roots(). Owner settlement
@@ -921,6 +935,16 @@ def ensure_observers(jobs: str | Path | None = None, *, service_current=None,
             # Keep this root's sidecar scan and later independent roots reachable.
             settlement_signatures.append((str(jobs_path), "owner-settlement-unavailable"))
             continue
+    # Open attempts without a batch sidecar still use this existing bounded
+    # lifecycle pass for observation and exact parent notice retention. It runs after
+    # the settlement, so an execution just closed as dead gets its completion notice
+    # alone and not a stall notice as well.
+    if jobs_paths:
+        try:
+            import dispatch_supervision
+            dispatch_supervision.update_open_attempt_stall_observations(jobs_paths[0])
+        except (OSError, ValueError, RuntimeError):
+            pass
     if observer_snapshot is not None and settlement_signatures:
         observer_snapshot["signature"] = tuple(sorted(
             (*observer_snapshot.get("signature", ()), *settlement_signatures)))
@@ -1984,65 +2008,6 @@ class OwnerSettlementReadContext:
         if unquiet_uncached:
             self._metrics["owner_unquiet_uncached"] += 1
 
-    def registered_owner_redrive(self, jobs: Path, status: str, raw: str,
-                                 metadata: dict, related_rows, *, lease_held: bool,
-                                 materialize, refresh=None):
-        """Share one bounded terminal materialization across runner consumers."""
-        attempt_id = metadata.get("attempt_id", "")
-        if not attempt_id:
-            materialize()
-            return False
-        deferred = self.unsettled_current(
-            jobs, status, raw, metadata, related_rows,
-            lambda _jobs, _metadata: lease_held)
-        key = (self._jobs_key(jobs), attempt_id)
-        if deferred is not None:
-            return True
-        try:
-            paths = _owner_unsettled_dependency_paths(jobs, status, metadata)
-        except Exception:
-            paths = None
-        # Capture the pre-attempt generation with a fresh stat. The eventual
-        # retry entry records post-attempt generations, so our own writes do
-        # not spuriously wake this owner on every pass.
-        self.note_unsettled_owner(jobs, "unknown", status, raw, metadata,
-                                  related_rows, paths, fresh=True)
-        try:
-            materialize()
-            if refresh is not None:
-                current = refresh()
-                if (current is None or current[0] != status or current[1] != raw
-                        or current[2].get("attempt_id") != attempt_id
-                        or self._fingerprint_rows(current[3])
-                            != self._fingerprint_rows(related_rows)):
-                    self.forget_unsettled_owner(jobs, attempt_id)
-                    return False
-            from dispatch_terminal_commit import owner_completion_state
-            from dispatch_contract import quiescence_record_scope
-            unquiet = False
-            try:
-                with quiescence_record_scope() as quiescence:
-                    state = owner_completion_state(jobs, status, metadata).state
-                unquiet = quiescence.unquiet
-            except Exception:
-                # A failed read stays a retryable `unknown` (the classify path's rule).
-                state = "unknown"
-            # The same reuse rule as the classify path: a verdict that read a live or
-            # unverifiable process, or has no input signature, is proved again next pass.
-            reusable = _unsettled_verdict_is_reusable(state, paths, unquiet)
-            self.record_owner_proof(
-                unquiet_uncached=state in {"pending", "unknown"} and unquiet and not reusable)
-            if state in {"pending", "unknown"} and reusable:
-                self.commit_unsettled_owner(
-                    jobs, attempt_id, state=state, lease_held=False)
-            else:
-                self.forget_unsettled_owner(jobs, attempt_id)
-            return False
-        except Exception:
-            self.commit_unsettled_owner(
-                jobs, attempt_id, state="unknown", lease_held=False)
-            raise
-
     def needs_scan(self, jobs: Path, lease_is_held) -> bool:
         key = self._jobs_key(jobs)
         prior = self._seen.get(key)
@@ -2263,7 +2228,11 @@ def _owner_unsettled_dependency_paths(jobs: Path, status: str, metadata: dict, *
 
 
 def _pending_owner_settlements(jobs: Path, *, context=None):
-    """Return exact owner rows whose existing terminal path still owes work."""
+    """Return the owner rows, and the open depth-1 legs, whose terminal path still owes work.
+
+    The last item of each is whether the execution is still held: an owner by its supervisor
+    lease, a leg by a process not proven gone.
+    """
     try:
         from dispatch_registry_cache import registry_read_scope, registry_view
         view = registry_view(jobs, append_only=True)
@@ -2356,8 +2325,9 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                                resume_proven=-1, reselected=()):
     from dispatch_contract import (
         SUPERVISOR_LEASE_KIND, parse_registry_metadata, quiescence_record_scope,
-        supervisor_lease_is_held,
+        supervisor_lease_is_held, unwatched_end_proven,
     )
+    from dispatch_registry_cache import open_parent_leg
     from dispatch_terminal_commit import owner_completion_state
 
     import peer_obligations
@@ -2382,6 +2352,17 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                     jobs, candidate.completion_metadata()["attempt_id"])
             continue
         meta = candidate.completion_metadata()
+        if meta.get("attempt_id") and open_parent_leg(fields[1], meta):
+            # A leg holds no supervisor lease: it is held until its end is proven and
+            # nobody else is left to close it.
+            if context is not None:
+                context.remember_active_owner(jobs, candidate)
+            try:
+                held = not unwatched_end_proven(meta)
+            except (OSError, ValueError, RuntimeError):
+                held = True
+            pending.append((order, fields[1], raw, meta, held))
+            continue
         if (meta.get("worker_type") != "owner" or meta.get("launch_started") != "1"
                 or meta.get("supervisor_lease") != SUPERVISOR_LEASE_KIND
                 or not meta.get("supervisor_lease_file") or not meta.get("log_file")
@@ -2645,6 +2626,7 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
     from dispatch_contract import supervisor_lease_is_held
     from dispatch_completion_join import (
         ChildRow, materialize_after_terminal_close, settle_finished_attempt,
+        settle_unwatched_attempt,
     )
     lease_is_held = supervisor_lease_is_held
     if context is not None and not context.needs_scan(jobs, lease_is_held):
@@ -2701,7 +2683,9 @@ def _resume_owner_settlements_pass(jobs: Path, *, context=None) -> None:
                 elif context is not None:
                     context.forget_unsettled_owner(jobs, attempt_id)
             else:
-                result = settle_finished_attempt(
+                settle = (settle_finished_attempt if meta.get("worker_type") == "owner"
+                          else settle_unwatched_attempt)
+                result = settle(
                     jobs, ChildRow(order, status, raw.split("\t")[4],
                                    meta["attempt_id"], raw, meta))
                 if not isinstance(result, dict) or not result.get("closed"):

@@ -366,10 +366,11 @@ portable passthrough, or compatibility debt.
 
 A plugin ID has one active discovery carrier for the observed runtime
 generation. Its implementation module is a separate dependency, not another
-discovery entry. Unknown generations preserve an existing layout and explicit
-disabled siblings; verification uses the selected carrier and its actual
-module. Generation changes retire only exact installer-owned leaves through
-the existing transaction, preserving user changes and disabled copies.
+discovery entry. An unknown generation keeps the carrier in use and explicit
+disabled siblings, but an exact installer-owned carrier still follows the active
+source. Verification uses the selected carrier and its actual module. Generation
+changes retire only exact installer-owned leaves through the existing
+transaction, preserving user changes and disabled copies.
 
 **Projection completeness**: a cross-adapter guard that checks whether every
 portable source item has a corresponding adapter-side projection must
@@ -465,9 +466,19 @@ live unless its optional `--stop-resources` selects the exactly linked runs.
 An interrupted close is continued by the existing execution observers. No
 adapter adds a cancellation command, reason requirement or approval step.
 
-Owner corrections are accepted independently of delivery. Codex active-turn
-steering is only accepted after a matching turn response; Claude and OpenCode
-next-turn transports deliver on a later owner turn. An owner parked on model
+Owner corrections are accepted independently of delivery. A correction sent
+while the owner's turn runs goes into that turn when its current tool call ends:
+Codex steers the turn (accepted only after a matching turn response), and on
+Claude the owner's own tool-end hook adds it as hook context beside that call's
+result (`dispatch_owner_input.hand_over_in_turn`). Only the native session bound
+to the attempt takes it, never a stage worker or a native subagent; what no tool
+call took goes with the next owner turn, and a turn that only closes the work
+takes none, so its sender is told it was not delivered. OpenCode delivers with
+the next owner turn: measured on 2.0.32, a text its plugin appends to a tool
+result is dropped when OpenCode cuts a result over 51,200 bytes or 2,000 lines
+after the hook, or when the call ran inside `execute`; and one put into a model
+request (`context` hook) is in that request only, "not persisted history"
+(https://opencode.ai/docs/build/plugins/server). An owner parked on model
 children receives a queued correction at the next checkpoint of the same
 30-second join pieces that carry resource attention
 (`join_with_resource_attention`): the children are not delivered, keep running
@@ -495,7 +506,7 @@ application.
   accepted without an item identifier; ambiguous sends may be repeated. Before
   every send/retry it checks exact consumed history and `thread/queue/list`.
   Pending or consumed items suppress resend. The durable Hearting ledger remains
-  open until exact consumption or explicit parent harvest is proven; queue
+  open until exact consumption or the parent's own read is proven; queue
   acceptance alone never means the parent processed a result.
 - After a prompt fallback has rendered and durably ACKed its exact records, the
   ACK carrier may best-effort delete the matching pending Hearting queue item.
@@ -718,7 +729,8 @@ stamp path in `core/HOOKS.md`.
   window), so a wave of starts arms one waiter per call, a filtered start
   receipt costs nothing while the row is open, any launcher prefix works, and
   a foreign command that merely mentions the utility cannot re-arm an attempt
-  already watched. A claim whose holder died (session restart, `--resume`),
+  already watched. A claim whose holder died (session restart, `--resume`, a
+  machine crash that left the record blank),
   lapsed (timeout, bridge error), or spent its wake on a gate record that has
   since closed is re-taken regardless of row age, even after the row ran to
   `done` (the wake is still owed); `ended` never is. An owner that finished
@@ -850,8 +862,29 @@ of a compatibility root never grants registry-write authority. Its independent
 sidecar-recovery pass still visits every configured discovery root. Activation
 only requests the existing obligation runner; the runner's periodic pass is what
 invokes `reconcile_pending_delivery` for the canonical registry, and no hook
-callback runs the global actor itself. That actor retains sole authority for
-pending materialization, known-dead expiry, and terminal retention pruning.
+callback runs the global actor itself. That actor alone expires known-dead
+recipients and prunes terminal retention; it makes no completion record.
+A completion record is made by the terminal close's first call and, when that
+call did not make it (the owner closed itself while its process was still
+draining, or the result was not yet approved), by the one carrier that waits for
+that execution: the Claude rewake hook, from inside its wait, because the
+settlement that wait looks for is made by the same call (its retained successor after the hook
+ends), the Codex completion observer, or, for OpenCode, the per-execution duty
+the resident runner already resumes, retained when the execution launches (and
+at the parent session's next activation for an execution launched before that
+retention existed); the OpenCode turn carrier itself only delivers records that
+already exist. The hook, the observer and the retained OpenCode duty call the
+same `dispatch_completion_join.ensure_completion_record`, which reaches the same
+idempotent `materialize_after_terminal_close`; its settlement and approval
+checks still decide whether the record may exist, so an unapproved result
+becomes no record, claim or body however often a carrier asks. The reason a
+record was not made is written once to the existing pending-delivery log and
+kept on the carrier's own duty or observation, and the carrier keeps asking
+inside its existing deadline. The Claude rewake hook stops sooner: once the
+creator has backed off to its longest step and no open notice of that attempt is
+left to announce, the hook ends that attempt's arm without a word, and the duty
+it retained with the resident runner keeps asking and delivers the completion
+when the record exists.
 Hooks read the runner-published recipient inbox and public run states instead of
 re-deriving global dispatch state. Missing or inaccessible PID evidence stays
 unknown; no prompt callback, Fleet reader, or exact-attempt request runs an
@@ -906,7 +939,17 @@ documented and are never read as state. Claude's `PostToolUse`
 (`hooks/peer-message-record.py post-tool`) hands the running turn the notices and peer
 messages owed to it through the same shared sweep and claim as its prompt carrier, but no
 completion: it only settles a completion the transcript already shows received and counts
-it for the follow-through, so one completion is shown once. The supplement is its `Stop`
+it for the follow-through, so one completion is shown once. Claude Code also runs the prompt
+hooks for each prompt or notification it takes from its queue at a tool boundary, before the
+transcript shows any of them. The prompt sweep (`hooks/dispatch-session-sweep.py`) reads from
+the transcript whether the turn is still running (its last message is a tool call or a tool
+result) and then keeps that same rule, so a completion queued behind a long tool is not carried
+a second time by the prompts taken with it. A turn that a notification opens takes every
+notification that waited with it (two wakes behind a compaction, 2026-12-23), so on a
+notification's prompt the sweep leaves a completion the rewake hook has claimed to that turn too,
+whether or not its wake went out (a hook can die in between; the turn's `Stop` then carries it);
+one the hook has not claimed, and any completion owed at a typed prompt, it carries as before.
+The supplement is its `Stop`
 (`peer-message-record.py stop`): it carries every completion the transcript does not show
 received (the rewake was not armed, the queue dropped it, the hook died) and what a prompt
 boundary could not show whole through Claude's documented `decision: block`, as Codex's
@@ -1040,7 +1083,7 @@ the completion marker of a `review-worker` node carries `reviewer_kind` (`regist
 
 ### 8.15. Terminal authority and actionable receipt under SD-97
 
-the terminal writer commits one result for the exact attempt. Later contradictory observations preserve the committed result and receipt, hold automatic consumption, and create a review obligation through the shared supervision notice. `dispatch-registry.py resolve-terminal-conflict` previews every unresolved observation; applying an exact row revision with a review report releases consumption while preserving the result. The attempt retains each review so a repeated observation cannot reopen it or hide another unresolved conflict. A terminal registry row with a complete foreground reap or detached group-drain receipt is execution-quiescent even when the observer namespace has exited; a stale summary/UI heartbeat cannot override that exact post-exit proof. Receipt schema v2 gives every joined child exactly one `required_action`: `complete-open`, `inspect-done-failure`, or `advance-completed`. The registered-owner supervisors, managed Codex gateway, Claude async-rewake bridge, pre-tool guard, and harvest selector consume that same action and status, so a terminal row cannot become an unharvestable `matched=0` receipt. Only an actionable model resume consumes the supervisor continuation limit; registry-only preparation and delivery bookkeeping do not. The default limit is route-derived rather than a fixed constant: use the larger of the compatibility floor and the bound route's declared node count plus one retry slot for each unique `resume_retry_boundaries` node. An explicit positive owner-launch override may replace that value. Missing, unreadable, mismatched, or unbound route evidence retains the finite compatibility floor; it never creates an unlimited supervisor. “Retains” includes D47-6's terminal reserve (`reserved_remaining >= 1`): the floor path is never discarded or reduced to a zero-reserve budget merely because route binding failed. A declared 13+ continuation chain therefore reaches terminal report harvest and final handoff, while attempts beyond the declared chain plus retry headroom remain `continuation-limit-exceeded`.
+the terminal writer commits one result for the exact attempt. Later contradictory observations preserve the committed result and receipt, hold automatic consumption, and create a review obligation through the shared supervision notice. The same review attempt's own finished FAIL over a PASS nothing has used yet replaces that PASS instead (`core/OPERATIONS.md`, conflicting terminal evidence). `dispatch-registry.py resolve-terminal-conflict` previews every unresolved observation; applying an exact row revision with a review report releases consumption while preserving the result. The attempt retains each review so a repeated observation cannot reopen it or hide another unresolved conflict. A terminal registry row with a complete foreground reap or detached group-drain receipt is execution-quiescent even when the observer namespace has exited; a stale summary/UI heartbeat cannot override that exact post-exit proof. Receipt schema v2 gives every joined child exactly one `required_action`: `complete-open`, `inspect-done-failure`, or `advance-completed`. The registered-owner supervisors, managed Codex gateway, Claude async-rewake bridge, pre-tool guard, and harvest selector consume that same action and status, so a terminal row cannot become an unharvestable `matched=0` receipt. Only an actionable model resume consumes the supervisor continuation limit; registry-only preparation and delivery bookkeeping do not. The default limit is route-derived rather than a fixed constant: use the larger of the compatibility floor and the bound route's declared node count plus one retry slot for each unique `resume_retry_boundaries` node. An explicit positive owner-launch override may replace that value. Missing, unreadable, mismatched, or unbound route evidence retains the finite compatibility floor; it never creates an unlimited supervisor. “Retains” includes D47-6's terminal reserve (`reserved_remaining >= 1`): the floor path is never discarded or reduced to a zero-reserve budget merely because route binding failed. A declared 13+ continuation chain therefore reaches terminal report harvest and final handoff, while attempts beyond the declared chain plus retry headroom remain `continuation-limit-exceeded`.
 
 ### 8.16. Owner route binding and duplicate launch receipt under SD-97
 

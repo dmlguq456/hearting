@@ -1,6 +1,6 @@
 """11-27 (the person, on the MEM row: "그러면 그 앞의 종류가 중요한데 그거 에따라서 컬러를 부여해주고"; of the design's two, "MEM 가(세 무리)").
 
-The kind word of a MEM record (the panel's row and the MEM popup's head) takes the color of its group, nothing else changes:
+The kind word of a MEM record (the panel's row and the MEM popup's) takes the color of its group, nothing else changes:
 * ``work``: a preference carrying a ``unit:``/``field:`` label in its capsule topics (the labels a worker's prompt is given
   records by): the request zone's teal (``zone_request``);
 * ``guide``: another type the worker bootstrap's own type fence takes (``mem_base.BOOTSTRAP_TYPE_FENCE``, read and evaluated as
@@ -11,7 +11,7 @@ The evidence is the shown record as stored now (fix 1, 11-28): the read-only que
 and topics too, for the record the row shows (the replacement of a superseded one); the type is judged whole, only the word drawn is
 cut. Where the read has no such record, the journal row's type with no labels. The memory system's writes and journal are untouched.
 The cells, the words, the cuts (``correction``, ``artifact-po…``), the narrow rule that drops the kind, and a colorless terminal
-are as they were. The expected rows are the design's ``mem/A`` and ``popup/A`` renders (PANEL-MEM-RESOURCES-USAGE-RENDERS-1127).
+are as they were. The expected rows are the design's ``mem/A`` renders (PANEL-MEM-RESOURCES-USAGE-RENDERS-1127).
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -61,14 +61,6 @@ ROWS = {
          "3": ["│  ◆ 2m fact The fixture has four GPUs.                    │", "│  ◇ 8m project Demo API migration.                        │", "│  ◆ 14m artifact-po… Open the sample chart.               │"],
          "4": ["│  ◆ 2m preference Use short chart captions.               │", "│  ◇ 8m preference Prefer a short summary.                 │", "│  ◆ 14m lesson Pin the demo clock.                        │"]},
 }
-# The design's `popup/A` heads (popup frames 32, 40 and 56 cells: the windows 36, 44 and 60).
-HEADS = {
-    36: {"1": ["◆ global · preference · 2m", "◇ project · decision · 8m", "◆ global · reference · 14m"],
-         "3": ["◆ global · fact · 2m", "◇ project · project · 8m", "◆ global · artifact-po… · 14"]},
-    60: {"2": ["◆ global · feedback · 2m", "◇ project · convention · 8m", "◆ global · correction · 14m"],
-         "4": ["◆ global · preference · 2m", "◇ project · preference · 8m", "◆ global · lesson · 14m"]},
-}
-
 NODE = r"""
 const assert=require('node:assert/strict'),path=require('node:path'),fs=require('node:fs');
 const view=require(path.join(process.argv[1],'panel-view.cjs'));
@@ -78,24 +70,20 @@ const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 const styles=job.mono?{dim:{},loc_repo:{},zone_request:{},zone_dispatch:{}}:{dim:{dim:true},loc_repo:{foreground:253},zone_request:{foreground:43},zone_dispatch:{foreground:99}};
 const out={};
 for(const [name,set] of Object.entries(job.sets)){
-  const items=set.map(([kind,tier,scope,age,text,group])=>({kind,tier,scope,age,text,body:text+' Check the example.',...(job.groups?{group}:{})}));
+  const items=set.map(([kind,tier,scope,age,text,group])=>({kind,tier,scope,age,text,id:'r'+age,day:'2026-11-27',...(job.groups?{group}:{})}));
   const model={styles,colors:256,no_color:job.mono===true,memory_items:items,...(job.messages?{messages:Array.from({length:job.messages},(_,i)=>({way:'←',who:'[7'+i+']',harness:'claude',when:'09:3'+i,kind:'reply',text:'note '+i,body:'note '+i,delivery:null}))}:{}),
     ...(job.backlog?{backlog_doc:{word:'BACKLOG',has_doc:true,total:3,counts:{topics:3},items:['a','b','c'].map((t,i)=>({key:'i:'+i,text:'item '+t,kind:'task',state:'ready'}))}}:{})};
   for(const width of job.widths){
     const r=view.render({width,height:job.height||40,side:true,tab:'records',model,state:'idle',harness:'claude',frame:0,since:0,brief:()=>null,sent:()=>[],cellWidth:cells,configuration:{}});
     const lines=r.rows.map(row=>row.map(p=>p.text).join(''));
-    const at=lines.findIndex(s=>/^│ MEM +› │$/.test(s));
+    const at=lines.findIndex(s=>/^│ MEM +│$/.test(s));
     // (12-02: a record's first row; its second, two cells further in, follows it)
     const all=[];for(let k=at+1;at>=0&&k<lines.length&&/^│  ([◆◇·] | {2}\S)/.test(lines[k]);k++)all.push(r.rows[k]);
     const rows=all.filter(row=>/^│  [◆◇·] /.test(row.map(p=>p.text).join('')));
     const cols=width,inner=view.popupWidth(cols,'table')-4;
-    const body=view.memoryBody({model,columns:inner,cellWidth:cells});
-    const shown=view.popup({cols,rows:50,band:0,kind:'table',title:[{text:'MEM',dim:true}],body,sections:['MEM'],current:0,model,configuration:{},cellWidth:cells,background:'dark'});
-    const heads=body.starts.map(i=>body[i]);
-    const popupLines=shown.rows.map(row=>row.map(p=>p.text).join(''));
+    const heads=view.memoryEntries({model,columns:inner,cellWidth:cells}).filter(e=>e.key).map(e=>e.rows[0]);
     out[name+':'+width]={rows:rows.map(row=>row.map(p=>({text:p.text,fg:p.foreground??null,dim:p.dim===true,bold:p.bold===true}))),
       heads:heads.map(row=>row.map(p=>({text:p.text,fg:p.foreground??null,dim:p.dim===true}))),
-      popup:popupLines.filter(s=>/[◆◇] (global|project) ·/.test(s)).map(s=>s.replace(/^[^│]*│ /,'').replace(/ *│[^│]*$/,'')),
       hits:r.hits.filter(h=>/^popup:MEM/.test(h.action)).map(h=>h.action)};
   }
 }
@@ -142,18 +130,14 @@ class MemKindColorTest(unittest.TestCase):
                             self.assertEqual((part["fg"], part["dim"]), (None, True), (width, name, part))
                 self.assertEqual(list(dict.fromkeys(got["hits"])), ["popup:MEM", "popup:MEM:0", "popup:MEM:1", "popup:MEM:2"])
 
-    def test_the_popup_head_colors_the_same_word_and_keeps_its_text(self):
-        drawn = render(SETS)
-        for width, sets in HEADS.items():
-            for name, want in sets.items():
-                got = drawn[f"{name}:{width}"]
-                self.assertEqual(got["popup"], want, (width, name))
-                for (kind, _tier, scope, age, _headline, group), head in zip(SETS[name], got["heads"]):
-                    self.assertEqual(text(head), " · ".join(["◆" if _tier == "durable" else "◇", scope, kind, age]).replace(" · ", " ", 1))
-                    colored = [(p["text"], p["fg"]) for p in head if p["fg"] in (43, 99)]
-                    self.assertEqual(colored, [(kind, KEY[group])] if group else [], (width, name, head))
-                    # (scope `project` and kind `project`: the scope stays dim.)
-                    self.assertTrue(all(p["dim"] for p in head if p["fg"] is None), head)
+    def test_the_popup_colors_the_same_word(self):
+        # (12-22: the popup is a list; its own tests in `session_shell_memory_list_1222.test.py`)
+        drawn = render(SETS, widths=(44, 60))
+        for name, rows in SETS.items():
+            for width in (44, 60):
+                for (kind, tier, _scope, _age, _headline, group), row in zip(rows, drawn[f"{name}:{width}"]["heads"]):
+                    self.assertTrue(text(row).startswith("  " + ("◆ " if tier == "durable" else "◇ ") + kind + " "), (width, name, row))
+                    self.assertEqual([(p["text"], p["fg"]) for p in row if p["fg"] in (43, 99)], [(kind, KEY[group])] if group else [], (width, name, row))
 
     def test_a_long_age_takes_the_kind_word_from_every_row_not_from_its_row_alone(self):
         # 12-01: at 36 a `2h 0m` row leaves its headline under 14 cells with `preference`; the word goes from all rows (no row with a color cue

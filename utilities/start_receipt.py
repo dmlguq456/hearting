@@ -116,6 +116,25 @@ def stdout_result(result):
     return slim
 
 
+_FINAL_ACTIONS = {"advance-completed", "inspect-done-failure"}
+
+
+def acknowledge_read(receipt, jobs):
+    """Ack the completions whose results this just printed `start` receipt gave its parent session.
+
+    A receipt carries a result as the attempt's own final outcome (`result`, `frame_results`) or as
+    the proven closure of a finished route. An outcome whose settlement is still open is not one yet:
+    its completion may follow the receipt at once, and that is still news to the parent."""
+    from dispatch_completion_join import acknowledge_parent_read
+    outcomes = [receipt.get("result"), *(receipt.get("frame_results") or [])]
+    attempts = {row.get("attempt_id") for row in outcomes if isinstance(row, dict)
+                and row.get("required_action") in _FINAL_ACTIONS}
+    closed = receipt.get("outcome")
+    if receipt.get("state") == "completed" and isinstance(closed, dict):
+        attempts.add(closed.get("terminal_owner_attempt_id"))
+    return acknowledge_parent_read(jobs, attempts)
+
+
 _ANSWER_ACTIONS = {"answer-blocked-owner", "answer-failed-owner"}
 _STEP_COMMANDS = ("recovery_command", "correction_command", "resume_command", "parent_next_command", "close_command")
 
@@ -139,6 +158,9 @@ def next_line(receipt, parented=None):
     """
     if not isinstance(receipt, dict) or not receipt:
         return ""
+    if receipt.get("continues_route_id"):
+        rest = next_line({key: value for key, value in receipt.items() if key != "continues_route_id"}, parented)
+        return f"{rest} · the correction runs as new route {receipt.get('route_id')}" if rest else ""
     state = receipt.get("state")
     action = receipt.get("required_action")
     command = receipt.get("parent_next_command")
@@ -209,11 +231,11 @@ def next_line(receipt, parented=None):
 
 
 def _parented(receipt, jobs):
-    """Open routes the launching session parents, or None.
+    """Open routes the launching session holds, or None.
 
     Counted only from the registry generation this launch already read while it is still
-    current, with the parent its own row names: nothing is read again and no identity is
-    looked up for it, so anything else leaves the line as it was."""
+    current, with the parent its own row names: the registry is not read again and no identity
+    is looked up for it, so anything else leaves the line as it was."""
     if (jobs is None or not isinstance(receipt, dict) or receipt.get("parent_next") != "end-turn"
             or (receipt.get("auto_resume") or {}).get("resume_at")):
         return None

@@ -208,17 +208,30 @@ const given=JSON.parse(require('fs').readFileSync(0,'utf8'));
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
   const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
+// 12-18: the document buttons wear the one button shape and no row ends in the press arrow:
+// trimmed/dropped here so the comparison reads words and places, not the dress (as panel_tabs).
+const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
+  if(String(p.text).trim()==='›'){if(String(r[i+1]?.text||'').startsWith('─')){if(out.at(-1)?.text===' ')out[out.length-1]={...out.at(-1),text:'─'};out.push({...p,text:'─'});}else if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
+const maskText=s=>{let r=s.replace(/›/g,'─');
+  const seg=r.split('│');
+  if(seg.length>2&&seg[1].trim()&&!seg[1].includes('╭')&&!r.includes('NOW')&&(seg[1].includes('hearting')||/STATUS|BACKLOG|─\s+─|…/.test(seg.slice(2).join('│')))){const mid=seg[1].split(/\s+(?:STATUS|BACKLOG)\b/)[0].replace(/…\s*$/,'').trimEnd();r='│'+mid+' │';}
+  if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
+  r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
+  return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:{...h,action:h.action.replace(/^(popup:MESSAGES):request:.*/,'$1')};   // (12-22: a request row's press names its request)
 const out=given.cases.map(c=>{
   const args={width:c.width,height:c.height,side:c.side??true,fill:true,state:'working',harness:'codex',frame:2,model:given.models[c.model],
     background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:c.folded??false,routeScroll:c.scroll??0};
   if(c.tab!==undefined)args.tab=c.tab;
   if(c.questions)args.brief=()=>given.questions[c.questions];
   if(c.settings!==undefined)args.settings={index:c.settings,value:{...pv.defaults}};
+  args.tabGap=false;   // (12-22: the empty row over the tab row, `session_shell_panel_tab_gap_1222`, is set aside here: with it the panel is the one a row lower without it.)
   if(c.probe)return {gives:!!pv.render(args,true)};
   const v=pv.render(args);
   const rows=v.rows.map(r=>r.map(p=>p.text).join(''));
-  const lean={rows:v.rows.map((r,i)=>i?r:unflag(r)),hits:v.hits.filter(h=>h.action!=='steward')};
-  if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),hits:lean.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify(lean)).digest('hex')};
+  const lean={rows:v.rows.map((r,i)=>undress(i?r:unflag(r))),hits:v.hits.filter(h=>h.action!=='steward')};
+  if(c.lean)return {rows:lean.rows.map(r=>r.map(p=>p.text).join('')),hits:lean.hits,routeArea:v.routeArea,digest:crypto.createHash('sha256').update(JSON.stringify({rows:lean.rows.map(r=>maskText(r.map(p=>p.text).join(''))),hits:lean.hits.map(normHit)})).digest('hex')};
   return {rows,parts:v.rows,hits:v.hits,routeArea:v.routeArea};
 });
 process.stdout.write(JSON.stringify(out));
@@ -260,7 +273,7 @@ def counts(view):
     """What the middles show, five counts: route rows, request rows (in the requests box), MESSAGES rows, BACKLOG rows, MEM rows."""
     area = view.get("routeArea") or {"top": -1, "bottom": -2}
     inside = lambda row: area["top"] <= row <= area["bottom"]
-    return (route_rows(view), rows_of(view, lambda action, row: action == "popup:MESSAGES" and inside(row)),
+    return (route_rows(view), rows_of(view, lambda action, row: action.startswith("popup:MESSAGES") and inside(row)),
             rows_of(view, lambda action, row: action == "popup:MESSAGES" and not inside(row)),
             rows_of(view, lambda action, row: action.startswith("popup:BACKLOG")), rows_of(view, lambda action, row: action.startswith("popup:MEM")))
 
@@ -344,7 +357,7 @@ class WorkTabBoxes(unittest.TestCase):
             self.assertEqual([h for _, h in found], ["2 DIRECT", "3 DISPATCH"], "\n".join(rows))
             (direct, _), (dispatch, _) = found
             for at in (direct, dispatch):
-                self.assertTrue(rows[at].endswith("›─╮ │"), rows[at])
+                self.assertTrue(rows[at].endswith("─╮ │"), rows[at])
             # the DIRECT box closes right above the DISPATCH box, and no zone rule stands in either
             self.assertTrue(rows[dispatch - 1].startswith("│ ╰─") and rows[dispatch - 1].endswith("╯ │"), rows[dispatch - 1])
             self.assertFalse(any(re.search(r"│ │ ─ (direct|dispatch|request) ─", row) for row in rows), "\n".join(rows))
@@ -373,7 +386,7 @@ class WorkTabBoxes(unittest.TestCase):
             _, rows, hits = under_tab_row(view)
             self.assertFalse(any("REQUEST" in row or "─ request" in row or "← [" in row or "→ [" in row or re.search(r" \+\d+ ─", row)
                                  for row in rows), where)
-            self.assertFalse({h["action"] for h in hits} & {"popup:MESSAGES", "tab:requests"}, where)
+            self.assertFalse([h["action"] for h in hits if h["action"].startswith(("popup:MESSAGES", "tab:requests"))], where)
             # where routes stand, they stand in their zones' boxes
             self.assertTrue(all("DIRECT" in h or "DISPATCH" in h for _, h in heads(view["rows"])), (where, view["rows"]))
             was, now = route_rows(old[where + ("work",)]), route_rows(view)
@@ -405,10 +418,11 @@ class WorkTabBoxes(unittest.TestCase):
             gives, gave_before = any(answer["gives"] for answer in answers[3 * i:3 * i + 3]), before[i]["gives"]
             (head, _, foot), (head0, _, foot0) = PANEL_TABS.Frame.frame(new[where + ("work",)]["rows"]), PANEL_TABS.Frame.frame(old[where + ("work",)]["rows"])
             if gives == gave_before:
-                self.assertEqual((head, foot), (head0, foot0), where)
+                self.assertEqual((PANEL_TABS.without_doc_buttons(head), PANEL_TABS.without_doc_buttons(foot)),
+                                 (PANEL_TABS.without_doc_buttons(head0), PANEL_TABS.without_doc_buttons(foot0)), where)
                 continue
             moved += 1
-            self.assertEqual(words(head + foot), words(head0 + foot0), where)
+            self.assertEqual(words(PANEL_TABS.without_doc_buttons(head + foot)), words(PANEL_TABS.without_doc_buttons(head0 + foot0)), where)
             self.assertIn((len(head0 + foot0) - len(head + foot)) * (1 if gives else -1), (1, 2, 3), where)
         self.assertGreater(moved, 0)
 
@@ -469,7 +483,8 @@ class WorkTabBoxes(unittest.TestCase):
                         # the requests tab but its request rows (12-01: the head names the harness alone, the one intended difference)
                         if all(gave(old[(data, width, h, "work")]["rows"]) == gave(new[(data, width, h, "work")]["rows"]) for h in range(height, height + 3)):
                             if tab == "requests":
-                                self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), where + (tab,))
+                                self.assertEqual(PANEL_TABS.without_doc_buttons(without_request_rows(now["rows"])),
+                                                 PANEL_TABS.without_doc_buttons(without_request_rows(was["rows"])), where + (tab,))
                             else:
                                 self.assertEqual(now["digest"], was["digest"], where + (tab,))
                             same += 1
@@ -496,8 +511,10 @@ class WorkTabBoxes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             before = render(cases, before_renderer(scratch))
         for case, was, now in zip(cases, before, render(cases)):
-            self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), case)
-            self.assertEqual((now["hits"], now.get("routeArea")), (was["hits"], was.get("routeArea")), case)
+            mask = PANEL_TABS.without_the_button_row if case.get("side") is False and not case.get("folded") else PANEL_TABS.without_doc_buttons
+            self.assertEqual(mask(without_request_rows(now["rows"])), mask(without_request_rows(was["rows"])), case)
+            self.assertEqual((PANEL_TABS.norm_button_hits(now["hits"]), now.get("routeArea")),
+                             (PANEL_TABS.norm_button_hits(was["hits"]), was.get("routeArea")), case)
         settings_forms = [{"side": True, "height": 30, "settings": 2}, {"side": True, "height": 12, "settings": 0}]
         settings_cases = [{"data": d, "width": w, "lean": True, **form, **({"tab": t} if t else {})}
                           for d in ("가", "요청17") for w in (36, 69, 100) for form in settings_forms for t in (None, *TABS)]
@@ -556,11 +573,11 @@ PINNED_TABS = (2546, 20, 15)
 PINNED_FOLDS = (20, 7)   # (sizes, the most MESSAGES rows folded at one: the request box takes its two-row form beside them)
 # Pin the centered settings popup separately from the old in-panel editor.
 PINNED_SETTINGS_DIGESTS = {
-    (36, 30, 2): "519c0fedca6ebb82c76492a65772e16dde6b62f3053568a375aa57ee650c0270",
+    (36, 30, 2): "e0796eac7a01b99cf3cc24a3648420761b9f1692bd77767ee95d804b54c5ae60",
     (36, 12, 0): "ae9d26f65fb19b8f5937cbc98d8fcc7878c860ebe51509f0ca29b2c0f8c61355",
-    (69, 30, 2): "97a75c31701f55c38c7bafeedafeba9005eab599a82e287d246a8b9c519ed636",
+    (69, 30, 2): "e8a1c0e1099fdd7b2f79da00cf83d825ba57b904acb5a61959aab5624ffae4aa",
     (69, 12, 0): "ef4af0b978f4f4377337aa33ee2b57cb382baf9cdc1a6118f9801b0fd9290403",
-    (100, 30, 2): "6972296f89e855a8e3df8e5a6265e139f337c9ddca0f2c3ea3ee355b4df57bcd",
+    (100, 30, 2): "2a9bdf47a4b388fae5d41c2ee41737462df62d11dc847a0a86f4ba383a212050",
     (100, 12, 0): "8567e41387326e42c5c7bc731b3cfe03e3af4acdba5a4451b53693a5b9b400d9"}
 
 

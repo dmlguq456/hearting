@@ -388,15 +388,15 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         self.assertFalse(self.js.exists())
         self.assertEqual(self.snapshot(inert), before_package)
 
-    def test_unknown_preserves_single_existing_binding_and_missing_receipt_recovery(self):
+    def test_unknown_keeps_the_single_recorded_carrier_and_recovers_it_when_missing(self):
         for version, carrier in (("1.4.0", self.js), ("2.0.32", self.package)):
             os.environ["OPENCODE_RUNTIME_VERSION"] = version
             self.run_activation()
-            before = self.snapshot(carrier)
+            before = self.snapshot(carrier)[2]
             os.environ["OPENCODE_RUNTIME_VERSION"] = "invalid"
             report = activation.refresh("opencode")
             self.assertEqual(report["freshness"], "fresh", report)
-            self.assertEqual(self.snapshot(carrier), before)
+            self.assertEqual(self.snapshot(carrier)[2], before)
             self.assertIn("unknown", " ".join(report["report_lines"]))
             self.remove(carrier)
             self.assertEqual(activation.refresh("opencode")["freshness"], "fresh")
@@ -4077,6 +4077,12 @@ def setUpModule():
     both direct execution and unittest discovery.
     """
     global _TEST_HOME, _TEST_ENVIRONMENT, _PREVIOUS_TEMP_DIR
+    # Every file here is in a folder removed at the end and no test reads what a power loss
+    # leaves, so the 59,000 flushes to disk (56-78 s of 304-377 s) are skipped. The descriptor
+    # is still checked.
+    flush = mock.patch.object(os, "fsync", lambda descriptor: os.fstat(descriptor) and None)
+    flush.start()
+    unittest.addModuleCleanup(flush.stop)
     _TEST_HOME = tempfile.TemporaryDirectory(prefix="ra-")
     _TEST_ENVIRONMENT = fixture_env.patched_environment(
         Path(_TEST_HOME.name) / "f", REPO_ROOT

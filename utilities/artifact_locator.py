@@ -279,9 +279,12 @@ def iter_campaign_dirs(root: Path) -> Iterator[Path]:
 
 
 # A folder as the index scan reads it (`_folder_place`), and the places one scan read:
-# each opened folder -> (the same read again, what it returned).
+# each opened folder -> (the same read again, what it returned). A place that was only
+# looked for (`artifact_request.has_execution_folder`) answers with a bool.
 Place = Tuple[Any, ...]
-Places = Dict[Path, Tuple[Callable[[], Place], Place]]
+Places = Dict[Path, Tuple[Callable[[], Any], Any]]
+# id -> its cycle record: `read_cycle_record`, or one scan's memory of what it already read.
+RecordOf = Callable[[str], Optional[Dict[str, Any]]]
 _NOT_CYCLE_DIRS = frozenset({"cycles", "journals", CAMPAIGN_EVENTS_DIR, CAMPAIGN_RECORDS_DIR})
 
 
@@ -317,19 +320,26 @@ def _folder_place(path: Path, wanted: Callable[[str], Any]) -> Place:
                                 and child.is_dir() and not child.is_symlink())))
 
 
-def _seen_place(seen: Optional[Places], path: Path, read: Callable[[], Place]) -> Place:
+def _seen_place(seen: Optional[Places], path: Path, read: Callable[[], Any]) -> Any:
     place = read()
     if seen is not None:
         seen[path] = (read, place)
     return place
 
 
-def iter_cycle_dirs(campaign: Path, *, _seen: Optional[Places] = None) -> Iterator[Tuple[Path, str]]:
+def iter_cycle_dirs(campaign: Path, *, skip_without_executions: bool = False,
+                    _seen: Optional[Places] = None) -> Iterator[Tuple[Path, str]]:
     """Yield new direct children and legacy ``cycles/*`` children.
 
     ``_seen`` (in process only) receives every folder this walk opens -- the
     campaign, ``cycles`` and each request's execution folder -- with the read
-    that judged it, so a begin can read the same places alike again."""
+    that judged it, so a begin can read the same places alike again.
+
+    ``skip_without_executions`` leaves a folder with no execution folder
+    unopened instead of reading its marker and record to learn it holds no
+    member; the paths yielded are the same, only a damaged marker there is not
+    refused. With ``_seen`` that absence is a place too: an execution folder
+    that appears before the begin looks again is seen then."""
 
     campaign = Path(campaign)
     direct = _seen_place(_seen, campaign, partial(_folder_place, campaign, _cycle_dir_name))
@@ -342,6 +352,10 @@ def iter_cycle_dirs(campaign: Path, *, _seen: Optional[Places] = None) -> Iterat
     for row in sorted(rows, key=lambda item: item[0].as_posix()):
         yield row
         import artifact_request
+        if skip_without_executions and not _seen_place(
+                _seen, row[0] / Path(*artifact_request.EXECUTIONS),
+                partial(artifact_request.has_execution_folder, row[0])):
+            continue
         for member in artifact_request.members(campaign.parent.parent, row[0], _seen=_seen):
             yield member, "request-execution"
 
@@ -361,12 +375,13 @@ def read_cycle_record(root: Path, cycle_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _manifest_cycle_id(root: Path, campaign: Path, path: Path,
-                       binding: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+                       binding: Optional[Mapping[str, Any]] = None,
+                       record_of: Optional[RecordOf] = None) -> Optional[str]:
     manifest_path = _exact_cycle_manifest_path(root, campaign, path)
     if manifest_path is None:
         return None
     value: Any = None
-    head = _sealed_cycle_head(root, binding, manifest_path)
+    head = _sealed_cycle_head(root, binding, manifest_path, record_of)
     if head is not None:
         value = head.get("cycle_id")
     else:
@@ -380,7 +395,8 @@ def _manifest_cycle_id(root: Path, campaign: Path, path: Path,
     return value
 
 
-def _sealed_cycle_head(root: Path, binding: Optional[Mapping[str, Any]], manifest_path: Path) -> Optional[Dict[str, Any]]:
+def _sealed_cycle_head(root: Path, binding: Optional[Mapping[str, Any]], manifest_path: Path,
+                       record_of: Optional[RecordOf] = None) -> Optional[Dict[str, Any]]:
     """The manifest's `cycle` value read as a stream, when the bytes are the ones the folder's record sealed
     (their digest is the record's `manifest_digest`), else None and the caller reads the document: a big sealed
     manifest costs a hash here, not a parse.  A manifest small enough to parse whole (`TOP_FIELDS_PARSE_LIMIT`) is
@@ -390,7 +406,7 @@ def _sealed_cycle_head(root: Path, binding: Optional[Mapping[str, Any]], manifes
         import artifact_manifest
         if os.lstat(manifest_path).st_size <= artifact_manifest.TOP_FIELDS_PARSE_LIMIT:
             return None
-        record = read_cycle_record(root, binding["cycle_id"]) if binding else None
+        record = (record_of or partial(read_cycle_record, root))(binding["cycle_id"]) if binding else None
         recorded = record.get("manifest_digest") if record else None
         if not isinstance(recorded, str):
             return None
@@ -478,13 +494,14 @@ def _campaign_from_manifests(path: Path) -> Optional[Dict[str, Any]]:
     return result
 
 
-def _cycle_id_for_open_dir(root: Path, campaign: Mapping[str, Any], path: Path, layout: str) -> Optional[str]:
+def _cycle_id_for_open_dir(campaign: Mapping[str, Any], path: Path, layout: str,
+                           record_of: RecordOf) -> Optional[str]:
     campaign_id = campaign.get("campaign_id")
     cycle_ids = campaign.get("cycles", []) if isinstance(campaign.get("cycles"), list) else []
     for cycle_id in cycle_ids:
         if not isinstance(cycle_id, str):
             continue
-        record = read_cycle_record(root, cycle_id)
+        record = record_of(cycle_id)
         if not record or record.get("campaign_id") != campaign_id:
             continue
         if layout == "readable" and record.get("locator") == path.name:
@@ -522,22 +539,25 @@ def _campaign_view(root: Path, campaign_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _cycle_entry_id(root: Path, campaign: Mapping[str, Any], campaign_id: str,
-                     cycle_path: Path, layout: str) -> Optional[str]:
+                     cycle_path: Path, layout: str,
+                     record_of: Optional[RecordOf] = None) -> Optional[str]:
     """The verified id for one cycle directory, or ``None`` if unresolved.
 
     Binding and manifest agree on the cycle ID. Campaign membership follows
     the containing folder, including before a hand move is reconciled.
+    ``record_of`` is a scan's memory of the records it read (`scan_campaign`).
     """
 
+    record_of = record_of or partial(read_cycle_record, root)
     binding = read_cycle_binding(cycle_path) if layout in {"readable", "request-execution"} else None
     # An ordinary cross-campaign rename leaves the old campaign in the
     # binding/manifest until the runtime observes it. The containing campaign
     # is the current location; the stable cycle ID still has to agree.
     campaign_path = (cycle_path.parents[3] if layout == "request-execution" else
                      cycle_path.parent.parent if cycle_path.parent.name == "cycles" else cycle_path.parent)
-    cycle_id = _manifest_cycle_id(root, campaign_path, cycle_path, binding)
+    cycle_id = _manifest_cycle_id(root, campaign_path, cycle_path, binding, record_of)
     if binding is not None and binding.get("campaign_id") != campaign_id:
-        record = read_cycle_record(root, binding["cycle_id"]) or {}
+        record = record_of(binding["cycle_id"]) or {}
         manifest = _exact_cycle_manifest(root, campaign_path, cycle_path) or {}
         old_campaign = (manifest.get("campaign") or {}).get("campaign_id")
         if binding["campaign_id"] not in (record.get("campaign_id"), old_campaign):
@@ -546,12 +566,12 @@ def _cycle_entry_id(root: Path, campaign: Mapping[str, Any], campaign_id: str,
         raise LocatorError("locator-cycle-binding-id-mismatch", cycle_path.as_posix())
     if cycle_id is None and binding is not None:
         bound_id = binding["cycle_id"]
-        bound_record = read_cycle_record(root, bound_id)
+        bound_record = record_of(bound_id)
         if bound_record is None:
             raise LocatorError("locator-cycle-binding-unverified", cycle_path.as_posix())
         cycle_id = bound_id
     if cycle_id is None:
-        cycle_id = _cycle_id_for_open_dir(root, campaign, cycle_path, layout)
+        cycle_id = _cycle_id_for_open_dir(campaign, cycle_path, layout, record_of)
     return cycle_id
 
 
@@ -589,8 +609,8 @@ def _add_campaign_row(add: Callable[..., None], campaign: Mapping[str, Any], cam
 
 
 def _add_cycle_row(root: Path, add: Callable[..., None], campaign_path: Path, cycle_id: str,
-                   cycle_path: Path, campaign_title: str) -> None:
-    record = read_cycle_record(root, cycle_id) or {}
+                   cycle_path: Path, campaign_title: str, record_of: Optional[RecordOf] = None) -> None:
+    record = (record_of or partial(read_cycle_record, root))(cycle_id) or {}
     add(
         cycle_id,
         cycle_path,
@@ -646,14 +666,27 @@ def scan_campaign(root: Path, campaign_path: Path, *,
     _add_campaign_row(add, campaign, campaign_path)
     unresolved = []
     assigned_ids = set()
-    for cycle_path, layout in iter_cycle_dirs(campaign_path, _seen=_reads.places if _reads is not None else None):
-        cycle_id = _cycle_entry_id(root, campaign, campaign_id, cycle_path, layout)
+    records: Dict[str, Dict[str, Any]] = {}
+
+    def record_of(cycle_id: str) -> Optional[Dict[str, Any]]:
+        """Each record is opened once a scan: a folder with no identity file is matched against all of them.
+        One that was not there is looked for again, as it always was."""
+        if cycle_id not in records:
+            record = read_cycle_record(root, cycle_id)
+            if record is None:
+                return None
+            records[cycle_id] = record
+        return records[cycle_id]
+
+    for cycle_path, layout in iter_cycle_dirs(campaign_path, skip_without_executions=True,
+                                              _seen=_reads.places if _reads is not None else None):
+        cycle_id = _cycle_entry_id(root, campaign, campaign_id, cycle_path, layout, record_of)
         if cycle_id is None:
             if layout == "readable" and (cycle_path / "artifacts").is_dir():
                 unresolved.append(cycle_path)
             continue
         assigned_ids.add(cycle_id)
-        _add_cycle_row(root, add, campaign_path, cycle_id, cycle_path, campaign_title)
+        _add_cycle_row(root, add, campaign_path, cycle_id, cycle_path, campaign_title, record_of)
     # A manual rename changes only the display locator. For an open cycle
     # there is no manifest yet, so bind the sole remaining record to the
     # sole remaining direct cycle directory. Ambiguity stays unresolved;
@@ -663,7 +696,7 @@ def scan_campaign(root: Path, campaign_path: Path, *,
     for cycle_id in cycle_ids:
         if not isinstance(cycle_id, str) or cycle_id in assigned_ids:
             continue
-        record = read_cycle_record(root, cycle_id)
+        record = record_of(cycle_id)
         if (
             record
             and record.get("campaign_id") == campaign_id

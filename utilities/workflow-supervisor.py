@@ -1192,9 +1192,11 @@ def _start_successor(armed, successor, key):
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         handle = open(log_path, "ab", buffering=0)
         stdout = handle
+    from parent_next_directive import RUNTIME_READER_ENV
     try:
         environment = {
             **os.environ,
+            RUNTIME_READER_ENV: "1",
             "AGENT_WORKFLOW_ROUTE_ID": armed["route_id"],
             "AGENT_WORKFLOW_NODE": successor,
             "AGENT_WORKFLOW_CLAIM": key,
@@ -4067,8 +4069,10 @@ def start_owner_continuation(route_path, jobs):
     """Run the shared resume handle once. Tests replace this function."""
     argv = [sys.executable, str(ROOT / "utilities/capability-route.py"), "start",
             "--route", str(Path(route_path).resolve()), "--jobs", str(jobs)]
+    from parent_next_directive import RUNTIME_READER_ENV
     completed = subprocess.run(argv, text=True, capture_output=True, check=False,
-                               timeout=OWNER_CONTINUATION_TIMEOUT_SECONDS)
+                               timeout=OWNER_CONTINUATION_TIMEOUT_SECONDS,
+                               env={**os.environ, RUNTIME_READER_ENV: "1"})
     lines = [line for line in completed.stdout.splitlines() if line.strip()]
     return completed.returncode, (json.loads(lines[-1]) if lines else {})
 

@@ -67,8 +67,8 @@ class ContinuationSupervisionTest(unittest.TestCase):
             key + "=" + str(value) for key, value in dict(attempt_id=aid, attempt_schema_version=2,
                 registered_worker=1, execution_surface="registered-headless", **metadata).items()) + "\n"
 
-    def bind(self, harness="claude", adopted=True):
-        self.jobs.write_text(self.row(self.owner, worker_type="owner", dispatch_depth=1, harness=harness,
+    def bind(self, harness="claude", adopted=True, **owner):
+        self.jobs.write_text(self.row(self.owner, worker_type="owner", dispatch_depth=1, harness=harness, **owner,
             owner_route_file=self.source.route_file, owner_route_id=self.source.route_id,
             owner_route_hash=self.source.route_hash, log_file=self.log) +
             (self.row("att-review", worker_type="stage", dispatch_depth=2, parent_attempt_id=self.owner,
@@ -98,6 +98,32 @@ class ContinuationSupervisionTest(unittest.TestCase):
         D.refresh_owner_route(self.args)
         self.assertEqual(self.args.route_id, self.source.route_id)
         self.assertIsNone(W.recover_waiting_continuation(self.args))
+
+    def test_after_a_hand_off_the_continuation_starts_as_the_receiver(self):
+        """This watcher was started under the session that launched the owner and still has its environment."""
+        import os
+        import dispatch_seat_handover as handover
+        from session_identity import identity, session_env
+        for harness in ("claude", "codex", "opencode"):
+            for handed in (False, True):
+                name = session_env()[harness][0]
+                with self.subTest(harness=harness, handed=handed), mock.patch.dict(os.environ, {
+                        name: "sender", "XDG_STATE_HOME": str(self.root / ("state-%s-%s" % (harness, handed)))}), \
+                        mock.patch.object(W, "classify_supervisor_log", return_value=SimpleNamespace(failure_class="contract")), \
+                        mock.patch("dispatch_supervision._pending", return_value=False), \
+                        mock.patch.object(W, "reconcile_supervisor_terminal", return_value="closed"), \
+                        mock.patch.object(W.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(
+                            dict(route_id=self.target.route_id, owner_started=True)))) as start:
+                    self.bind(harness, parent_sid="sender", parent_harness=harness)
+                    J.write_supervisor_state(self.state, self.owner, set(), phase="recovery")
+                    if handed:
+                        meta = handover.latest_rows(self.jobs)[self.owner][1]
+                        handover._append_transition_row(handover._assignment_seat(harness, "receiver"), {
+                            "ts": 1.0, "harness": harness, "sid": "receiver", "event": "handover", "source": "assign",
+                            "from": {"harness": harness, "sid": "sender"}, "bindings": [handover.binding_of(self.jobs, meta)]})
+                    self.assertTrue(W.recover_waiting_continuation(self.args))
+                    caller = identity(start.call_args.kwargs["env"])
+                    self.assertEqual((caller.harness, caller.session_id), (harness, "receiver" if handed else "sender"))
 
     def test_dead_supervisor_waits_then_uses_normal_start_and_reuses_repeat(self):
         for harness in ("claude", "codex", "opencode"):

@@ -1,0 +1,1 @@
+../../../../tools/install/herdr_recovery.test.py

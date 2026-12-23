@@ -464,6 +464,13 @@ def service_script(relative_script: str | Path, service_current: str | Path | No
 
 
 def _proc_start_identity(pid: int):
+    if sys.platform == "darwin":
+        import process_row
+        try:
+            found = process_row.observed(int(pid))[1]
+        except (ValueError, TypeError):
+            return None
+        return None if found is None or found["state"] == "Z" else found["start"]
     try:
         raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
         fields = raw[raw.rfind(")") + 2:].split()
@@ -1117,14 +1124,7 @@ def _safe_id(value: str) -> str:
 
 
 def _proc_start_for_store(pid: int):
-    try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
-        fields = raw[raw.rfind(")") + 2:].split()
-        if not fields or fields[0] in {"Z", "X"}:
-            return None
-        return fields[19]
-    except (OSError, ValueError, TypeError, IndexError):
-        return None
+    return _proc_start_identity(pid)
 
 
 def _pending_name_writer_gone(name: str) -> bool:
@@ -1264,7 +1264,7 @@ def _registered_terminal_source(root, storage, delivery_id, attempt_id, metadata
         root, storage, delivery_id, attempt_id, metadata, carrier) is not None
 
 
-def retain_registered_completion(jobs, attempt_id, session_id, carrier, *, holder=None,
+def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, holder=None,
                                  delivery_record=None, receiving_turn=None,
                                  request_context=None):
     """Retain an exact completion and, when supplied, its native receiving turn."""
@@ -1275,6 +1275,7 @@ def retain_registered_completion(jobs, attempt_id, session_id, carrier, *, holde
         row = current_attempt_row(Path(jobs), attempt_id)
     except JoinContractError:
         return
+    carrier = carrier or (row.metadata.get("parent_completion_delivery") if row is not None else None)
     harness = next((h for h in HARNESSES if parent_completion(h)["carrier"] == carrier), None)
     recipient_sid = (effective_parent(row.metadata, Path(jobs)) if row is not None else "")
     if (not harness or row is None or row.status not in {"open", "running", "done"}
@@ -2008,9 +2009,9 @@ def _retained_submission_current(message, members):
                 != (recipient.get("harness"), recipient.get("session_id"))
                 or record.get("claim_owner") != owner):
             return False
-        deadline = record.get("claim_deadline_ns")
         if (record.get("state") in {"claimed", "sent-ambiguous"}
-                and type(deadline) is int and deadline <= time.monotonic_ns()):
+                and type(record.get("claim_deadline_ns")) is int
+                and not pending.claim_is_live(record)):
             try:
                 pending.renew_unsubmitted_claim(root, storage, delivery_id,
                     claim_owner=owner, target_session=recipient["session_id"],
@@ -2070,9 +2071,21 @@ def registered_delivery_settled(message, *, roots=None, read_context=None):
     declared = message.get("dispatch_notices")
     if declared is not None and (not isinstance(declared, list) or len(bindings) != len(declared)):
         return False
-    return bool(bindings) and all(record["state"] in {"acked", "rejected", "expired"}
-                                  for _store, _duty, _row, record, _root, _storage, _delivery_id
-                                  in bindings)
+    return bool(bindings) and all(
+        record["state"] in {"acked", "rejected", "expired"} or _question_over(row, record, duty)
+        for _store, duty, row, record, _root, _storage, _delivery_id in bindings)
+
+
+def _question_over(row, record, duty):
+    """Whether this is a human gate of a route that has closed: a message not yet taken with it is not sent any more.
+    (An answer settles the record itself.) A route that cannot be read keeps it."""
+    from dispatch_notice_state import route_obligation_closed
+    from dispatch_session_sweep import is_human_gate_record
+    try:
+        return is_human_gate_record(record) and route_obligation_closed(
+            row.metadata, Path(duty["intent"]["identity"]["jobs"]))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
 
 
 def received_registered_ack(jobs, record, recipient_sid) -> bool:
@@ -3308,10 +3321,13 @@ class ObligationStore:
                       "observation": None, "result": None, "delivery": "pending",
                       "cleanup": "pending"}
             self._write_record(path, record)
-            return record
         finally:
             os.close(fd)
             self._invalidate_list_record(duty_id)
+        # The runner rests between passes; new work is what ends that rest.
+        from shared_readiness import wake_runner
+        wake_runner(self.root)
+        return record
 
     def retain_native_receiving_turn(self, duty_id: str, binding: dict, *,
                                      request_context: str | None = None,
@@ -3481,6 +3497,10 @@ class ObligationStore:
                             "native_request_context_conflict"):
                     if key in current_observation:
                         observation[key] = current_observation[key]
+                if "retire_held_told" in current_observation:
+                    # A later wait replaces the observation, not what was already reported.
+                    observation.setdefault("retire_held_told",
+                                           current_observation["retire_held_told"])
                 current_prepared = current_observation.get("continuation_prepared")
                 if isinstance(current_prepared, dict):
                     observation["continuation_prepared"] = current_prepared
@@ -3925,6 +3945,22 @@ class ObligationStore:
             record["updated_at"] = time.time()
             self._write_record(path, record)
             return record
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
+    def forget_transfer(self, duty_id: str, ref: str) -> None:
+        """Drop the sent message ``ref`` from the duty as it stands now, unless it names another by now."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if record is None or (record.get("observation") or {}).get("transfer_ref") != ref:
+                return
+            del record["observation"]["transfer_ref"]
+            record["revision"] = int(record.get("revision", 0)) + 1
+            record["updated_at"] = time.time()
+            self._write_record(path, record)
         finally:
             os.close(fd)
             self._invalidate_list_record(duty_id)
@@ -4410,6 +4446,17 @@ def _conflicting_retire_rows(view, attempt):
     return len({record.fields for record in view.completion_attempt_records(attempt)}) > 1
 
 
+def _retire_answering_row(view, metadata):
+    """The row whose holder answers for this one. A stage answers to its owner and goes where the
+    owner goes, though its own row keeps the session both were launched for. Without one readable
+    owner row of that same session, its own row decides."""
+    attempt = metadata.get("parent_attempt_id") if metadata.get("dispatch_depth") == "2" else ""
+    if not attempt or _conflicting_retire_rows(view, attempt):
+        return metadata
+    _status, owner = view.handover_attempt(attempt) or ("", {})
+    return owner if owner.get("parent_sid") == metadata.get("parent_sid") else metadata
+
+
 def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         jobs: str | Path | None = None,
                         execution_attempt_ids: tuple[str, ...] = (),
@@ -4594,14 +4641,15 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
         executor = (metadata.get("attempt_id") in execution_attempt_ids
                     and metadata.get("harness") == harness)
         if include_parent:
-            parent_owned = seat_owns(metadata, session_id, jobs_path,
+            answering = _retire_answering_row(view, metadata) if retiring else metadata
+            parent_owned = seat_owns(answering, session_id, jobs_path,
                                      read_context=read_context)
             if parent_owned is None and not executor:
                 # Whose work this is cannot be read now: neither this session's nor
                 # another's, so the observation is unknown, as for an unreadable registry.
                 return (), "unknown"
             parent_harness = effective_parent_harness(
-                metadata, jobs_path, read_context=read_context)
+                answering, jobs_path, read_context=read_context)
         else:
             parent_owned = False
             parent_harness = ""

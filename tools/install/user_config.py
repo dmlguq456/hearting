@@ -14,6 +14,7 @@ import fleet_config
 import herdr_integration
 import memory_sync_config
 import paths
+import personal_setup
 import report_bundle_config
 import routing_config
 import user_model_config  # noqa: F401  (documents the models.conf owner)
@@ -74,7 +75,9 @@ def _cairn_register_config():
 def _herdr_history_key():
     path = herdr_integration._history_path()
     return {"status": "valid" if herdr_integration.history_key_available() else "absent",
-            "ok": True, "path": str(path), "detail": "optional managed previous-conversation command"}
+            "ok": True, "path": str(path),
+            "detail": "disconnected by choice; hearting connect herdr" if fleet_config.herdr_disconnected()
+            else "optional managed previous-conversation command"}
 
 
 def _session_shell_policy():
@@ -147,6 +150,13 @@ SURFACES = (
         "seeded_by": "harness memory join --remote-url <git>",
         "when_absent": "memory stays local to this host",
         "validate": memory_sync_config.validate,
+    },
+    {
+        "id": "personal-setup",
+        "title": "your own check of this device (memory join, verify)",
+        "seeded_by": "user (optional JSON naming one command; never created by install)",
+        "when_absent": "`hearting memory join` says there is no check; `hearting verify` says nothing",
+        "validate": personal_setup.validate,
     },
     {
         "id": "session-tidy",

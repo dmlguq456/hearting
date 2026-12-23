@@ -61,7 +61,7 @@ with open(cfg['received'],'wb',buffering=0) as log:
             if not data or data==b'\x04':break
             if log.tell()+len(data)>1048576:raise RuntimeError('input log cap')
             log.write(data)
-            if data==b'x':os.write(1,b'x')
+            if data and not data.strip(b'x'):os.write(1,data)  # a busy machine reads two at once
             if data==b'\x02':os.write(1,b'\x1b[?2004l\x1b[?1004l\x1b[?25l')
             if data==b'\x03':os.write(1,b'\x1b[?2004h\x1b[?1004h\x1b[?25h')
         state=open(cfg['state']).read()
@@ -72,24 +72,34 @@ const fs=require('node:fs'),cfg=JSON.parse(fs.readFileSync(process.env.LOOP_CONF
 if(process.argv.some(a=>a.endsWith('/session-shell/host.cjs'))){
  process.env.HEARTING_SHELL_PYTHON=cfg.backend;
  const cp=require('node:child_process'),path=require('node:path');
- let caretText=null;
+ let caretText=null,unpainted=false,painted='';
  const blockPath=path.join(path.dirname(process.argv.find(a=>a.endsWith('/session-shell/host.cjs'))),'block-input.cjs');
  const create=require(blockPath);
  require.cache[blockPath].exports=(...args)=>{const b=create(...args),detail=b.detail;
-  b.detail=options=>{const rows=detail(options);caretText=null;if(b.typing)for(const row of rows){const at=row.findIndex(p=>p.caret);if(at>=0)caretText=row.slice(0,at+1).map(p=>p.text).join('');}return rows;};return b;};
+  b.detail=options=>{const rows=detail(options),was=caretText;caretText=null;if(b.typing)for(const row of rows){const at=row.findIndex(p=>p.caret);if(at>=0)caretText=row.slice(0,at+1).map(p=>p.text).join('');}if(caretText!==was)unpainted=true;return rows;};return b;};
  const cells=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
  let observations=0;
+ // The popup is laid out some ms before its frame is written, and a resized pane is painted some ms after it
+ // changes: until then the screen is the frame before, and the coming frame has its own observation. While this
+ // runs the host writes nothing, so a caret that is elsewhere is looked at again until tmux has read the whole
+ // frame; one that stays there is recorded.
  function observe(){
+  if(unpainted)return;
+  let found;const until=Date.now()+1000;
+  do{found=look();}while(found&&String(found.actual)!==String(found.expected)&&Date.now()<until);
+  if(found&&observations++<2000)fs.appendFileSync(cfg.frames,JSON.stringify(found)+'\n');
+ }
+ function look(){
   try{
-   const snap=cp.execFileSync('tmux',['-S',cfg.socket,'capture-pane','-p','-t','qi:0.0',';','display-message','-p','-t','qi:0.0','CURSOR=#{cursor_x},#{cursor_y}'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trimEnd().split('\n');
-   const actual=snap.pop().slice(7).split(',').map(Number),candidates=[];
-   if(caretText===null)return;
+   const snap=cp.execFileSync('tmux',['-S',cfg.socket,'capture-pane','-p','-t','qi:0.0',';','display-message','-p','-t','qi:0.0','CURSOR=#{cursor_x},#{cursor_y},#{pane_width}x#{pane_height}'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:2000}).trimEnd().split('\n');
+   const [x,y,size]=snap.pop().slice(7).split(','),actual=[+x,+y],candidates=[];
+   if(caretText===null||size!==painted)return;
    snap.forEach((line,y)=>{const at=line.indexOf('│ '+caretText);if(at>=0)candidates.push({actual,expected:[cells(line.slice(0,at+2)+caretText),y]});});
-   if(candidates.length&&observations++<2000)fs.appendFileSync(cfg.frames,JSON.stringify(candidates.at(-1))+'\n');
+   return candidates.at(-1);
   }catch{}
  }
  const write=process.stdout.write.bind(process.stdout);let total=0;
- process.stdout.write=function(data,...args){const bytes=Buffer.from(data);total+=bytes.length;if(total>2097152)throw Error('output cap');fs.appendFileSync(cfg.output,bytes);const result=write(data,...args);if(bytes.includes(Buffer.from('\x1b[?2026l')))setTimeout(observe,10);return result;};
+ process.stdout.write=function(data,...args){const bytes=Buffer.from(data);total+=bytes.length;if(total>2097152)throw Error('output cap');fs.appendFileSync(cfg.output,bytes);const result=write(data,...args);if(bytes.includes(Buffer.from('\x1b[?2026l'))){if(!bytes.includes(Buffer.from('\x1b[?2026h\x1b7'))){unpainted=false;painted=process.stdout.columns+'x'+process.stdout.rows;}setTimeout(observe,10);}return result;};
 }
 '''
 
@@ -323,7 +333,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
     def test_private_tmux_visible_choice_payload_table(self):
         if not shutil.which('tmux'):
             self.skipTest('tmux unavailable')
-        with tempfile.TemporaryDirectory(prefix='qm-') as temp:
+        with tempfile.TemporaryDirectory(prefix='qm-', ignore_cleanup_errors=True) as temp:  # the shell's helpers may still be writing
             root = Path(temp)
             runner = load('qm_isolation', ROOT/'tools/run-tests.py')
             env = runner.build_isolated_env(root, repo_root=ROOT)
@@ -389,20 +399,21 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 birth = Path(f'/proc/{server}/stat').read_text().rsplit(') ', 1)[1].split()[19]
                 def screen():
                     return tm('capture-pane', '-p', '-t', 'qi:0.0').splitlines()
-                def waitfor(predicate):
+                def waitfor(predicate, what=''):
+                    # A key is painted later than the send's delay on a busy machine: read again till the screen says it.
                     until = time.monotonic()+25
                     while time.monotonic() < until:
                         rows = screen()
                         if predicate(rows):
                             return rows
                         time.sleep(.08)
-                    self.fail('missing synthetic screen: '+'\n'.join(screen()))
+                    self.fail(f'missing synthetic screen: {what}\n'+'\n'.join(screen()))
                 def send(data):
                     raw = data.encode()
                     tm('send-keys', '-t', 'qi:0.0', '-H', *[f'{v:02x}' for v in raw])
                     time.sleep(.15)
                 def click(needle):
-                    rows = screen()
+                    rows = waitfor(lambda rows: any(needle in row for row in rows), needle)
                     y = next(y for y, row in enumerate(rows) if needle in row)
                     x = cells(rows[y].split(needle)[0])+1+(2 if needle.startswith('│ ') else 0)
                     send(f'\x1b[<0;{x};{y+1}M\x1b[<0;{x};{y+1}m')
@@ -428,9 +439,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 click('3  Item 3')
                             else:
                                 send(key)
-                        rows = screen()
-                        actual = [int(m.group(1)) for row in rows if (m := re.search(r'▶ ([123])  Item', row))]
-                        self.assertEqual(actual, mark, (layout, keys, rows))
+                        marked = lambda rows: [int(m.group(1)) for row in rows if (m := re.search(r'▶ ([123])  Item', row))]
+                        waitfor(lambda rows: marked(rows) == mark, (layout, keys, 'marks', mark))
                         before = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         send('\r')
                         if payload is None:
@@ -440,7 +450,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         after = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         sent = json.loads(after[-1])['answers']['q'] if len(after) > len(before) else None
                         self.assertEqual(sent, payload, (layout, keys))
-                        print('TMUX_RULE='+json.dumps(dict(layout=layout, keys=keys, mark=actual, sent=sent), ensure_ascii=False), flush=True)
+                        print('TMUX_RULE='+json.dumps(dict(layout=layout, keys=keys, mark=mark, sent=sent), ensure_ascii=False), flush=True)
                         send('\x1d')
                     send('\x04')
                 finally:
@@ -453,7 +463,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
 
     def test_private_tmux_caret_and_native_bytes(self):
         if not shutil.which('tmux'):self.skipTest('tmux unavailable')
-        with tempfile.TemporaryDirectory(prefix='qi-') as temp:
+        with tempfile.TemporaryDirectory(prefix='qi-',ignore_cleanup_errors=True) as temp:  # the shell's helpers may still be writing
             root=Path(temp)
             runner=load('qi_isolation',ROOT/'tools/run-tests.py')
             env=runner.build_isolated_env(root,repo_root=ROOT)
@@ -500,7 +510,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             until=time.monotonic()+25
                             while time.monotonic()<until:
                                 s=screen()
-                                if any(word in line for line in s):return s
+                                if any(re.search(word,line) for line in s):return s
                                 time.sleep(.1)
                             self.fail('missing '+word+'\n'+'\n'.join(screen()))
                         def wait_until(predicate,what,timeout=15):
@@ -513,13 +523,14 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             if isinstance(data,str):data=data.encode()
                             tm('send-keys','-t','qi:0.0','-H',*[f'{v:02x}' for v in data]);time.sleep(delay)
                         def click_answer_row():
-                            for y, line in enumerate(screen(), 1):
-                                match = re.search(r'│ (› ) *│', line)
+                            # The Tab before this is painted later than the send's delay on a busy machine.
+                            empty = r'│ (› ) *│'
+                            for y, line in enumerate(waitfor(empty), 1):
+                                match = re.search(empty, line)
                                 if match:
                                     x = cells(line[:match.start(1)]) + 1
                                     send(f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m')
                                     return
-                            self.fail('missing empty answer row')
 
                         def position(name):
                             # The host paints asynchronously: give its next frame a
@@ -539,7 +550,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         # Let the initial asynchronous projection settle its bottom-panel height.
                         # The frames file is written only once a caret exists (typing), so it
                         # cannot signal the first paint; keep the settle wait for the projection.
-                        waitfor('READY');waitfor('QUESTIONS');time.sleep(2)
+                        # (`QUESTIONS` alone stands before the first projection, `? QUESTIONS` under `Checking`.)
+                        waitfor('READY');waitfor('to answer');time.sleep(2)
                         for state in ('idle','working'):
                             (case/'state').write_text(state);time.sleep(.6)
                             begin=Path(cfg['output']).stat().st_size;clock=time.monotonic()
@@ -554,6 +566,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         # Native mode transitions still reach the terminal exactly once.
                         for control,flag in [(b'\x02',b'l'),(b'\x03',b'h')]:
                             start_mode=Path(cfg['output']).stat().st_size;send(control,.3)
+                            wait_until(lambda: all(b'\x1b[?'+mode+flag in Path(cfg['output']).read_bytes()[start_mode:] for mode in (b'2004',b'1004',b'25')),f'the modes of {control}')
                             raw_mode=Path(cfg['output']).read_bytes()[start_mode:]
                             for mode in (b'2004',b'1004',b'25'):
                                 self.assertEqual(raw_mode.count(b'\x1b[?'+mode+flag),1,(mode,raw_mode))
@@ -566,8 +579,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             pane_tty=tm('display-message','-p','-t','qi:0.0','#{pane_tty}').strip()
                             with open(pane_tty,'wb',buffering=0) as tty:
                                 tty.write(b'\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25l')
-                            time.sleep(.15)
-                            self.assertEqual(tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip(),'000')
+                            wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='000','the modes lost')
                             tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30')
                             wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='111','mode flags after resize')
                             start=Path(cfg['received']).stat().st_size
@@ -638,8 +650,9 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 server=int(tm('display-message','-p','#{pid}').strip())
                 birth=Path(f'/proc/{server}/stat').read_text().rsplit(') ',1)[1].split()[19]
                 try:
-                    time.sleep(.3);begin=Path(cfg['native_output']).stat().st_size;clock=time.monotonic()
+                    waitfor('READY');begin=Path(cfg['native_output']).stat().st_size;clock=time.monotonic()
                     for _ in range(10):send('x',.1)
+                    wait_until(lambda: Path(cfg['native_output']).stat().st_size-begin>=10,'every plain key echoed')
                     raw=Path(cfg['native_output']).read_bytes()[begin:]
                     plain_result=dict(seconds=round(time.monotonic()-clock,4),bytes=len(raw),escapes=raw.count(b'\x1b'))
                     self.assertEqual(raw,b'x'*10)

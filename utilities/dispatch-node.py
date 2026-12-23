@@ -21,6 +21,7 @@ from dispatch_lifecycle import (
 )
 import review_round_cap as REVIEW_ROUND_CAP
 import route_authority as ROUTE_AUTHORITY
+from dispatch_registry_archive import moved_rows
 import dispatch_subsession_advance as SUBSESSION
 
 _route_spec = importlib.util.spec_from_file_location(
@@ -308,6 +309,7 @@ def prior_round_attempts(jobs, route_id, node_id, *, exclude_slug=None, exclude_
   lines=Path(jobs).read_text(encoding="utf-8",errors="replace").splitlines()
  except OSError:
   return prior
+ lines=[*moved_rows(jobs,lines,route_ids),*lines]   # a generation closed long ago still spent its rounds
  for cols, meta in ROUTE.review_round_records(lines, route_ids, node_id,jobs=jobs):
   if not exclude_attempt and exclude_slug and cols[4]==exclude_slug and (meta.get("route_id") or meta.get("route"))==route_id: continue
   if exclude_attempt and meta.get("attempt_id")==exclude_attempt: continue
@@ -337,6 +339,7 @@ def subsession_purpose(jobs, route, node, chain_id, declared):
    break
  route_ids=({r["route_id"] for r in ROUTE.review_lineage_routes(route,node["id"])}
             if node.get("kind")=="review-worker" else {route["route_id"]})
+ lines=[*moved_rows(jobs,lines,route_ids),*lines]
  rows=[(cols[1],meta) for cols,meta in ROUTE.review_round_records(lines,route_ids,node["id"],jobs=jobs)]
  worker_type=node.get("worker_type") or ("review" if node.get("kind")=="review-worker" else "test")
  return "gap-retry" if ROUTE_AUTHORITY.gate_unmet(rows,worker_type) else declared

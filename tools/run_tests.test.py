@@ -931,6 +931,60 @@ class SymlinkNotFollowedFixture(RunTestsFixtureBase):
         self.assertIn("collected=1", result.stdout)
 
 
+class NamedSuiteSelectionFixture(unittest.TestCase):
+    """--select with suite files' own paths skips the tree walk and picks exactly
+    what the walk picks; every other selector still walks."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "repo"
+        self.mod = load_runner_module()
+        for rel in ("a.test.py", "lib/b.test.sh", "lib/deep/test_c.py", "lib-x/d.test.py",
+                    "lib/x[1].test.py", ".agent_reports/old.test.py", "lib/__pycache__/e.test.py"):
+            write_suite(self.root, rel, "raise SystemExit(0)\n")
+        (self.root / "lib" / "plain.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "linked.test.py").symlink_to(self.root / "a.test.py")
+        (self.root / "linkdir").symlink_to(self.root / "lib", target_is_directory=True)
+
+    def walked(self, patterns):
+        return [s for s in self.mod.collect_suites(self.root)
+                if any(self.mod.glob_match(self.mod.suite_relpath(self.root, s), g) for g in patterns)]
+
+    def test_named_files_match_the_walk(self):
+        for patterns in (["a.test.py"], ["lib/b.test.sh"], ["lib/deep/test_c.py"],
+                         ["lib/deep/test_c.py", "lib-x/d.test.py", "a.test.py", "lib/b.test.sh", "a.test.py"]):
+            with self.subTest(patterns=patterns):
+                named = self.mod.suites_named_by(self.root, patterns)
+                self.assertEqual(named, self.walked(patterns))
+                self.assertEqual(len(named), len(set(patterns)))
+
+    def test_anything_else_is_left_to_the_walk(self):
+        for patterns in ([], ["lib/*.test.sh"], ["lib"], ["lib/"], ["a.test.py", "lib/*"], ["./a.test.py"],
+                         ["lib/../a.test.py"], [str(self.root / "a.test.py")], ["gone.test.py"],
+                         ["lib/plain.py"], ["lib/x[1].test.py"], ["linked.test.py"], ["linkdir/b.test.sh"],
+                         [".agent_reports/old.test.py"], ["lib/__pycache__/e.test.py"], ["a.test.py/"]):
+            with self.subTest(patterns=patterns):
+                self.assertIsNone(self.mod.suites_named_by(self.root, patterns))
+
+    def test_a_named_run_does_not_walk_the_tree(self):
+        def census(*selectors):
+            args = ["--census", "--root", str(self.root)]
+            for selector in selectors:
+                args += ["--select", selector]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.mod._run_main(args), 0)
+            return out.getvalue()
+
+        before = census("lib/*", "a.test.py")
+        with mock.patch.object(self.mod, "collect_suites", side_effect=AssertionError("walked")):
+            self.assertEqual(census("a.test.py", "lib/b.test.sh"), "collected=2 py=1 sh=1\n")
+            with self.assertRaisesRegex(AssertionError, "walked"):
+                census("lib/*")
+        self.assertEqual(before, census("lib/*", "a.test.py"))
+
+
 class CompareBaselineFixture(RunTestsFixtureBase):
     def _write_report(self, name: str, rows: list[tuple[str, str, str]]) -> Path:
         p = self.root / name
@@ -1815,6 +1869,33 @@ class ChildStderrDiagnosticsFixture(RunTestsFixtureBase):
             self.assertIn("why", runner.collect_child_stderr(env))
             self.assertEqual(runner.collect_child_stderr(env), "")
 
+    def test_a_suites_temporary_folder_is_removed_while_its_helper_still_writes_there(self):
+        # A command a test runs leaves a detached helper that keeps writing under the fixture's
+        # folder; the folder's removal ends it first instead of failing with "Directory not empty".
+        (self.root / "utilities").mkdir(exist_ok=True)
+        lifetime = ROOT / "utilities" / "detached_lifetime.py"
+        (self.root / "utilities" / "detached_lifetime.py").symlink_to(lifetime)  # a Hearting tree
+        write_suite(self.root, "leftover.test.py", f"""
+            import os, subprocess, sys, tempfile, time
+            WRITER = ("import os, sys\\nn = 0\\nwhile True:\\n    n += 1\\n"
+                      "    d = os.path.join(os.environ['STATE'], 'pycache', str(n % 50))\\n"
+                      "    os.makedirs(d, exist_ok=True); open(os.path.join(d, 'f%d' % n), 'w').close()\\n")
+            COMMAND = ("import subprocess, sys; sys.path.insert(0, {str(lifetime.parent)!r}); "
+                       "import detached_lifetime; detached_lifetime.bind(subprocess.Popen("
+                       "[sys.executable, '-c', sys.argv[1]], start_new_session=True, "
+                       "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))")
+            for _ in range(3):
+                with tempfile.TemporaryDirectory() as folder:
+                    state = os.path.join(folder, "state")
+                    subprocess.run([sys.executable, "-c", COMMAND, WRITER], check=True,
+                                   env={{"PATH": os.environ["PATH"], "STATE": state}})
+                    while not os.path.isdir(os.path.join(state, "pycache", "49")):
+                        time.sleep(0.01)
+                assert not os.path.exists(folder), folder
+        """)
+        result, rows = self.run_fixture([], extra_args=["--retries", "0"])
+        self.assertEqual(rows[0]["verdict"], "PASS", result.stdout + result.stderr)
+
     def test_stderr_written_during_owned_process_settlement_is_in_the_result(self):
         runner = load_runner_module()
         with tempfile.TemporaryDirectory() as td:
@@ -1955,6 +2036,25 @@ class CiLikeProfileFixture(unittest.TestCase):
         repo = self.root / "repo"
         env = self.mod.build_isolated_env(self.root / "iso", repo)
         self.assertEqual(env["PYTHONPATH"], str(repo))
+
+    def test_isolated_env_keeps_bytecode_in_the_runs_own_root(self):
+        repo = self.root / "repo"
+        (repo / "pkg").mkdir(parents=True)
+        (repo / "pkg" / "mod.py").write_text("VALUE = 7\n", encoding="utf-8")
+        run_root = self.root / "iso"
+        env = self.mod.build_isolated_env(run_root, repo)
+        prefix = Path(env["PYTHONPYCACHEPREFIX"])
+        self.assertTrue(prefix.is_relative_to(run_root))
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", env)
+        # The runner's own hook is already compiled where a suite's Python looks for it.
+        self.assertEqual([p.name.split(".")[0] for p in prefix.rglob("*.pyc")], ["usercustomize"])
+        code = ("import importlib.util as u, pkg.mod, usercustomize as h; print(pkg.mod.__cached__); "
+                "print(u.cache_from_source(h.__file__))")
+        shown = subprocess.run([sys.executable, "-c", code], env=env, cwd=self.root,
+                               capture_output=True, text=True, check=True).stdout.splitlines()
+        for cached in map(Path, shown):
+            self.assertTrue(cached.is_file() and cached.is_relative_to(prefix), cached)
+        self.assertEqual([p for p in repo.rglob("*") if p.suffix == ".pyc"], [])
 
     def test_isolated_env_switches_the_workflow_group_review_off(self):
         # Sealing a cycle in a suite must not start a background model review.
@@ -3395,6 +3495,23 @@ class ShardCliFixture(RunTestsFixtureBase):
             args += ["--suite-list", str(out / "suite-list.tsv")]
         result = run_runner(args + (extra or []))
         return result, out
+
+    def test_a_shard_stores_the_fresh_checkouts_file_times_and_a_picked_run_does_not(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=Fixture", "-c", "user.email=f@example.invalid"]
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (["init", "-q"], ["add", "a.test.py"], ["commit", "-q", "-m", "a"]):
+            subprocess.run(git + args, check=True, env=env)
+        index = self.root / ".git" / "index"
+        # Git compares whole seconds: put the file and the index in the same past one.
+        same = time.time() - 60
+        for path in (self.root / "a.test.py", index):
+            os.utime(path, (same, same))
+        self.assertEqual(run_runner(self.base_args() + ["--select", "a.test.py"]).returncode, 0)
+        self.assertEqual(int(index.stat().st_mtime), int(same))
+        result, _ = self.run_shard(1, 3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(int(index.stat().st_mtime), int(same))
+        self.assertFalse(index.with_name("index.lock").exists())
 
     def write_census(self, extra=None):
         census = self.root / "out" / "census-suite-list.tsv"

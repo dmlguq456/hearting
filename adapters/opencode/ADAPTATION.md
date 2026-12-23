@@ -618,6 +618,28 @@ waiting at 20 s). Shorter
 retries keep OpenCode's own policy and its attempt ceiling (2 s back-off: 11 attempts, exit at
 82 s); interactive sessions are unchanged.
 
+**Service restart and workers (V2)**: a session is marked `session_v2.time_suspended` while it works,
+and every start of the shared service resumes each root session still marked, whatever process was
+running it (measured on 2.0.32: a killed worker ran again; a worker still running got a second
+runner, which also overwrote its running tool's result with "interrupted"). A registered worker's own
+process therefore clears its mark before the turn's first model request
+(`opencode_runtime.py release-restart-claim`; a failed try is repeated at the next request), and its `subagent` calls run in the foreground, because
+a background child is resumed from a separate job record and then wakes its parent. Only Hearting
+continues a worker: the owner's next turn (`run --session`) or a replacement. A person's
+conversations keep their mark and continue as before. A separate worker database (`OPENCODE_DB`) is
+not used: V2 keeps logins in that database, so a worker there would have none. Regression against the
+installed CLI: `utilities/opencode_worker_restart.test.py`.
+
+**Hearting runs never start the shared service (V2)**: a CLI call that finds no shared service starts
+it, and the service keeps that call's config home for every window opened later. On 2026-12-19 a Fleet
+title run came first after the service had stopped; the person's window then had only `glob` and `grep`
+and lost its instructions for three days. So `opencode_runtime.run_argv` always adds `--standalone` on
+V2 (workers, titles, summaries, and the loop runners through `opencode_runtime.py run`), and the two lookups whose subcommands have no such option read the
+database instead of the CLI: the stored-login check (no login value is read) and the check that a
+session still exists. Measured on 2.0.32: `run`, `models`, `auth list`, `session list|export|delete`,
+`mcp list` and `debug config` start the service; `--version`, `--help` and any `--standalone` call do
+not. Killing a standalone run ends its private server too.
+
 **Disclosed structural constraint (V1)**: `opencode run` V1 has a known bug
 (anomalyco/opencode#8203) where it **hangs indefinitely on API errors** (rate limit / 429)
 instead of exiting, and V1 has no retry hook. The launch early-exit-watch requires the child to *exit*, so a hang-on-limit
@@ -714,7 +736,8 @@ printed bounded-wait fallback; registration alone never promises a wake.
 Every registered dispatch-depth-1 owner, including quick and solo, uses this
 controller (no probe; route binding and execution supervision are separate), so
 `capability-route.py correct` is accepted from registration and a correction is
-delivered as the next `--session` turn of the same native session. One sent after the
+delivered as the next `--session` turn of the same native session, not inside the
+running turn (why: `core/ADAPTATION.md` §7.1). One sent after the
 owner ended BLOCKED continues the route through a replacement owner (shared
 `dispatch_replacement`). The first
 turn runs under a placeholder session that binds to the observed `sessionID`.
@@ -761,7 +784,7 @@ approval defaults. Cross-launch propagation is not implemented by this slice.
 
 ## Parent authority and peer transport
 
-Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable handover keeps the existing registered-parent fallback. The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
+Parent-only route actions use the shared current `effective_parent`. A readable handover chain grants them to its last confirmed recipient; an unreadable one grants them to nobody until it can be read (`handover-unreadable`). The OpenCode plugin reserves a pending delivery under its verified process identity, rechecks the native root, then marks the exact claim unverified immediately before `client.prompt(noReply: true)`. Each transition has its own 1500 ms subprocess bound; exact native history remains the only response-loss reconciliation.
 
 ## Resume and model fallback
 

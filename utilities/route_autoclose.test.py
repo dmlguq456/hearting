@@ -330,6 +330,73 @@ class RouteAutocloseTest(unittest.TestCase):
         self.sweep()
         self.assertEqual(self.outcome(route_file)["autoclose"]["reason"], "session-ended")
 
+    def test_the_end_of_the_session_that_handed_a_route_on_does_not_close_it(self):
+        """The receiver holds it: only the receiver's own end counts, whatever the old window left in its ledger."""
+        import dispatch_seat_handover as handover
+        self.claude_crashed("claude-sender")
+        self.claude_alive("claude-receiver")
+        files = {}
+        for name, receiver in (("held", "claude-receiver"), ("ended", "claude-gone")):
+            route_file, route = self.compose(name, "claude", "claude-sender")
+            files[name] = route_file
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+                handover._append_transition_row(handover._assignment_seat("claude", receiver), {
+                    "ts": time.time() - TWO_HOURS, "harness": "claude", "sid": receiver, "event": "handover", "source": "assign",
+                    "from": {"harness": "claude", "sid": "claude-sender"}, "bindings": [{
+                        "jobs": str(self.jobs), "attempt": "att-" + name, "route": route["route_id"], "hash": route["route_hash"],
+                        "node": "", "parent": "claude-sender"}]})
+            self.age(route_file, "claude", "claude-sender", TWO_HOURS)
+        self.claude_crashed("claude-gone")
+        self.sweep()
+        self.assertIsNone(self.outcome(files["held"]))
+        self.assertEqual(self.outcome(files["ended"])["autoclose"]["reason"], "session-ended")
+
+    def test_an_unreadable_handover_file_keeps_open_only_the_routes_of_its_own_seat(self):
+        """Whether the work of the seat's session went to the one that started there after it is unknown, so its
+        routes stay open. Every other route closes as before."""
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+        for sid in ("claude-crashed", "claude-seated", "claude-receiver"):
+            self.claude_crashed(sid)
+        damages = {"claude": lambda path: path.write_bytes(b""), "codex": lambda path: path.write_bytes(b'{"schema": 1, "se'),
+                   "opencode": lambda path: (path.write_bytes(b"{}"), path.chmod(0))}
+        free, held, files = [], [], []
+        def seated(harness, sid):
+            """`sid` booked its hand-over in a pane, the file cannot be read, and another session started there."""
+            now, seat = time.time() - EIGHT_DAYS, tidy.Seat("pane", "seat-of-" + sid, "w1:" + sid, harness=harness)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+                for later, who in enumerate((sid, sid + "-next")):
+                    tidy._append_ledger_entry(seat, {"ts": now + later, "first_seen": now + later, "harness": harness,
+                                                     "sid": who, "event": "start", "source": "clear"})
+                path = handover._snapshot_path(seat.key)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                damages[harness](path)
+                files.append(path)
+        for harness in ("claude", "codex", "opencode"):
+            for sid, routes in ((harness + "-crashed", free), (harness + "-seated", held)):
+                route_file, _route = self.compose(sid, harness, sid, start=False)
+                self.age(route_file, harness, sid)
+                routes.append(route_file)
+            seated(harness, harness + "-seated")
+        # A route handed on by `request --route` to a session whose own seat cannot be read.
+        route_file, route = self.compose("handed", "claude", "claude-crashed", start=False)
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+            handover._append_transition_row(handover._assignment_seat("claude", "claude-receiver"), {
+                "ts": time.time() - EIGHT_DAYS, "harness": "claude", "sid": "claude-receiver", "event": "handover",
+                "source": "assign", "from": {"harness": "claude", "sid": "claude-crashed"}, "bindings": [{
+                    "jobs": str(self.jobs), "attempt": "att-handed", "route": route["route_id"], "hash": route["route_hash"],
+                    "node": "", "parent": "claude-crashed"}]})
+        seated("claude", "claude-receiver")
+        self.age(route_file, "claude", "claude-crashed")
+        held.append(route_file)
+        self.sweep()
+        self.assertEqual([bool(self.outcome(path)) for path in free], [True] * 3)
+        self.assertEqual([self.outcome(path) for path in held], [None] * 4)
+        for path in files:
+            path.unlink()      # as the seat's next booking would replace it: only the ledger is left to answer
+        self.sweep()
+        self.assertEqual([bool(self.outcome(path)) for path in held], [True] * 4)
+
     def test_quick_route_without_owner_closes_with_its_honest_proof(self):
         self.claude_crashed("claude-crashed")
         route_file, route = self.compose("solo", "claude", "claude-crashed", intensity="quick", start=False)

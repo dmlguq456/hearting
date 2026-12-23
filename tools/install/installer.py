@@ -33,21 +33,24 @@ import extensions
 import distribution
 import codex_launcher
 import routing_config
+import harness_connect
 import report_bundle_config
 import memory_sync_config
 import compute_hosts_config
 import fleet_config
 import herdr_integration
 import user_config
+import personal_setup
 import host_probes
 import node_runtime
 import safe_fs
 import model_settings
+import herdr_recovery
 import session_shell_install
 from drivers import get_driver, RUNTIMES
 
 
-def _ui_text(key):
+def _ui_text(key, *, declared=False):
     """One line from the shared catalog; English fallback when it is unavailable."""
     try:
         catalog = Path(__file__).resolve().parents[1] / "i18n"
@@ -55,12 +58,14 @@ def _ui_text(key):
             sys.path.insert(0, str(catalog))
         import ui_text
 
-        return ui_text.text(key)
+        return ui_text.translator()(key) if declared else ui_text.text(key)
     except Exception:  # a missing catalog never blocks an install
         return None
 
 
 def _ensure_herdr_history_key(launcher_results, *, dry_run=False):
+    if fleet_config.herdr_disconnected():   # `hearting disconnect herdr`; only connect undoes it
+        return {"status": "skipped-disconnected", "changed": False}
     row = next((item for item in launcher_results if item.get("name") == "hearting"), None)
     allowed = {"created", "unchanged", "migrated-legacy"}
     if dry_run:
@@ -71,6 +76,16 @@ def _ensure_herdr_history_key(launcher_results, *, dry_run=False):
     if not dry_run and (not target.is_symlink() or not target.exists()):
         return {"status": "skipped-launcher", "changed": False}
     return herdr_integration.ensure_history_key(str(target), dry_run=dry_run)
+
+
+def _hang_herdr_history_key():
+    """The same key, for `hearting connect`: the launchers stand already."""
+    return _ensure_herdr_history_key(bootstrap.install_launchers(dry_run=True))
+
+
+def _autostart_text(result):
+    return result["status"] + (f" ({result['detail']})" if result["detail"] else "")
+
 
 # Exit codes map one-to-one to the PRD CLI table.
 EXIT_OK = 0
@@ -153,6 +168,17 @@ def build_parser():
     )
     p_uninstall.add_argument("target", nargs="?", choices=[*RUNTIMES, "all"], default=None)
 
+    # Which agent CLIs Hearting may give work to: `harnesses.enabled`, by name.
+    p_connect = sub.add_parser(
+        "connect", help="Show each agent CLI's install, sign-in and connection, and Herdr's, or connect one")
+    p_connect.add_argument("harness", nargs="?", choices=[*RUNTIMES, "herdr"])
+    p_connect.add_argument("--first", nargs="+", choices=RUNTIMES, help=argparse.SUPPRESS)  # the release installer's last step
+    p_connect.add_argument("--json", action="store_true")
+    p_disconnect = sub.add_parser(
+        "disconnect", help="Stop giving new work to one agent CLI, or take Hearting's key and boot start out of Herdr")
+    p_disconnect.add_argument("harness", choices=[*RUNTIMES, "herdr"])
+    p_disconnect.add_argument("--json", action="store_true")
+
     # Memory exchange policy: one portable file every adapter reads, plus the
     # one-shot join that turns a fresh store into a member of that exchange.
     p_memory = sub.add_parser(
@@ -199,6 +225,12 @@ def build_parser():
     p_shell.add_argument("action", choices=("enable", "disable", "status"))
     p_shell.add_argument("--dry-run", action="store_true")
     p_shell.add_argument("--json", action="store_true")
+    p_autostart = session_sub.add_parser(
+        "autostart", help="Start the Herdr server at boot with one systemd user service (default off)")
+    p_autostart.add_argument("action", choices=("enable", "disable", "status"))
+    p_autostart.add_argument("--dry-run", action="store_true")
+    p_autostart.add_argument("--json", action="store_true")
+    herdr_recovery.add_parsers(session_sub, _UsageExitParser)
     p_session_name = session_sub.add_parser(
         "name", help="Register a display name for a session (F-99c)")
     p_session_name.add_argument("name", help="The display name to register")
@@ -425,9 +457,43 @@ def _new_global_install(scope):
             and not state.exists() and not state.is_symlink())
 
 
-def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False):
+def _ensure_routing(targets, *, dry_run=False):
+    """The first policy file names every runtime already installed here, not only the ones this
+    command names: an older install without the file keeps giving work to all of them."""
+    return routing_config.ensure({*installed_runtimes("global"), *targets}, dry_run=dry_run)
+
+
+def _panel_off():
+    """``(reason, sentence)`` when an enabled panel would not open, else None. Never raises."""
     try:
-        result = session_shell_install.ensure(dry_run=dry_run, default_enabled=default_enabled)
+        reason = session_shell_install.panel_gap()
+    except Exception:  # a display observation never blocks an install
+        return None
+    if reason is None:
+        return None
+    words = _ui_text("session_shell.panel_off_" + reason, declared=True)
+    return reason, words or f"panel off ({reason})"
+
+
+def _panel_off_line():
+    off = _panel_off()
+    return "session shell: " + off[1] if off else None
+
+
+def _personal_setup(*, verify=False):
+    """The person's own check of this device, run once: ``(result, lines)``. Only shown, never a
+    reason for the command that asked to end differently."""
+    try:
+        result = personal_setup.check()
+        return result, personal_setup.lines(result, verify=verify)
+    except (Exception, KeyboardInterrupt) as exc:
+        return {"status": "failed", "detail": repr(exc)}, [f"personal setup check: not shown ({exc!r})"]
+
+
+def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeout=None):
+    try:
+        result = session_shell_install.ensure(
+            dry_run=dry_run, default_enabled=default_enabled, timeout=timeout)
         lines.append("session shell: " + result["status"])
     except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError,
             codex_launcher.CodexLauncherError) as exc:
@@ -467,7 +533,7 @@ def cmd_install(args):
     any_blocked = any(result["blocked"] for result in results)
 
     if not any_blocked:
-        routing = routing_config.ensure(runtimes, dry_run=args.dry_run)
+        routing = _ensure_routing(runtimes, dry_run=args.dry_run)
         lines.append(
             "routing-config: " + routing["status"] + " " + routing["path"]
             + " enabled=" + ",".join(routing["enabled"])
@@ -558,8 +624,9 @@ def cmd_install(args):
             )
 
     # A blocked install never seeds the new-install default; existing choices refresh as before.
-    _ensure_session_shell(lines, dry_run=args.dry_run, default_enabled=first_install and not any_blocked)
+    # Node first: the panel's assets are built with it.
     environment = [node_runtime.ensure_node(dry_run=args.dry_run)]
+    _ensure_session_shell(lines, dry_run=args.dry_run, default_enabled=first_install and not any_blocked)
     environment.extend(host_probes.run())
     for probe in environment:
         lines.append(f"environment: {probe['id']} -> {probe['status']} ({probe['detail']})")
@@ -570,10 +637,21 @@ def cmd_install(args):
         lines.extend("  " + line for line in user_config.lines(user_config_rows))
 
     exit_code = EXIT_BLOCKED if any_blocked else EXIT_FAIL if bootstrap_failed else EXIT_OK
+    # Only a first install picks by sign-in; an older one keeps every runtime it already used.
+    if first_install and not any_blocked and routing["status"] == "created":
+        try:
+            lines.extend(harness_connect.first(
+                runtimes, {*installed_runtimes("global"), *runtimes},
+                hang_key=_hang_herdr_history_key if first_install else None, color=_color(args))["lines"])
+        except Exception as exc:  # noqa: BLE001 -- never a reason for an install to fail
+            lines.append(f"harness connection: unchanged ({exc})")
     if exit_code == EXIT_OK:
         entrance = _ui_text("install.entrance")
         if entrance:
             lines.append(entrance)
+    panel = None if args.dry_run else _panel_off_line()
+    if panel:
+        lines.append(panel)
     return {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": checks,
             "drift": [], "exit": exit_code, "lines": lines, "environment": environment,
             "user_config": user_config_rows}
@@ -676,9 +754,18 @@ def cmd_verify(args):
         ok = ok and smoke_ok
     elif not launcher_skipped:
         ok = False
+    panel = _panel_off() if args.scope == "global" else None
+    if panel:
+        all_checks.append({"id": "session-shell.panel", "ok": False, "detail": panel[1]})
+        ok = False
     lines = [("✓" if c["ok"] else "✗") + f" {c['id']} {c['detail']}" for c in all_checks]
-    return {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,
-            "drift": [], "exit": EXIT_OK if ok else EXIT_VERIFY_FAIL, "lines": lines}
+    result = {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,
+              "drift": [], "exit": EXIT_OK if ok else EXIT_VERIFY_FAIL, "lines": lines}
+    setup, said = _personal_setup(verify=True)
+    if said:
+        lines.extend(said)
+        result["personal_setup"] = setup
+    return result
 
 
 def cmd_update(args):
@@ -766,6 +853,9 @@ def cmd_update(args):
                            if line.strip()), "launchctl failed")
             lines.append(f"auto-update: the daily check could not be registered again ({detail[:200]}); "
                          "next: run hearting auto-update enable")
+        panel = _panel_off_line()
+        if panel:  # said once, at the end (an activation's notice carries it too)
+            lines = [line for line in lines if not line.endswith(panel)] + [panel]
         checks = [{"id": "update.release", "ok": True,
                    "detail": f"{result['status']} {result['version']}"}]
         skipped_hints = {}
@@ -1294,6 +1384,8 @@ def cmd_uninstall(args):
     if full and args.scope == "global":
         history_restore = herdr_integration.restore_history_key(dry_run=args.dry_run)
         lines.append("uninstall: herdr history key — " + history_restore["status"])
+        autostart = herdr_integration.set_autostart(False, dry_run=args.dry_run)
+        lines.append("uninstall: herdr autostart — " + _autostart_text(autostart))
         fleet_launchers = bootstrap.uninstall_fleet_launchers(dry_run=args.dry_run)
         for fleet_launcher in fleet_launchers:
             status = fleet_launcher["status"]
@@ -1367,6 +1459,8 @@ def _runtime_emit_shape(command, reports, exit_code, lines):
 
 
 def cmd_runtime(args):
+    # A release activation runs under its caller's 300-second limit.
+    started = time.monotonic()
     first_install = args.runtime_command == "activate" and _new_global_install(args.scope)
     targets = _runtime_targets(args.runtime, args.runtime_command, args.scope)
     reports = []
@@ -1538,7 +1632,7 @@ def cmd_runtime(args):
             shared_launchers = bootstrap.install_launchers(dry_run=True)
             history_key = _ensure_herdr_history_key(shared_launchers)
             lines.append(f"herdr history key: {history_key['status']}")
-            routing = routing_config.ensure(targets)
+            routing = _ensure_routing(targets)
             lines.append(
                 "routing-config: " + routing["status"] + " " + routing["path"]
                 + " enabled=" + ",".join(routing["enabled"])
@@ -1627,7 +1721,19 @@ def cmd_runtime(args):
         except Exception as exc:
             mem_result = {"action": "failed", "detail": str(exc)}
         lines.append(f"bootstrap: mem-store -> {mem_result['action']} ({mem_result['detail']})")
-        _ensure_session_shell(lines, default_enabled=first_install)
+        # Node first: the panel's assets are built with it.
+        node = node_runtime.ensure_node(deadline=started + 150)
+        node_line = f"environment: {node['id']} -> {node['status']} ({node['detail']})"
+        lines.append(node_line)
+        _ensure_session_shell(lines, default_enabled=first_install,
+                              timeout=max(30, started + 270 - time.monotonic()))
+        panel = _panel_off_line()
+        if panel:
+            lines.append(panel)
+        # A release's installer and updater print only an activation's notices.
+        said = ([node_line] if node["status"] != "ok" else []) + ([panel] if panel else [])
+        if said and reports:
+            reports[0]["notices"] = [*reports[0].get("notices", []), *said]
 
     return _runtime_emit_shape(args.runtime_command, reports, exit_code, lines)
 
@@ -1759,6 +1865,36 @@ def cmd_auto_update(args):
     }
 
 
+def _color(args) -> bool:
+    return not getattr(args, "json", False) and sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def connect_harness(name, *, color=False):
+    """`hearting connect <name>`; the panel's settings window saves a connection through it too."""
+    def activate(runtime):
+        return cmd_runtime(build_parser().parse_args(
+            ["runtime", "activate", "--runtime", runtime, "--mode", "packaged"]))
+
+    return harness_connect.connect(name, installed_runtimes("global"), activate, color=color)
+
+
+def cmd_connect(args):
+    files = installed_runtimes("global")
+    if args.first:
+        return harness_connect.first(args.first, files, hang_key=_hang_herdr_history_key, color=_color(args))
+    if args.harness is None:
+        return harness_connect.status(files, color=_color(args))
+    if args.harness == "herdr":
+        return harness_connect.connect_herdr(_hang_herdr_history_key, color=_color(args))
+    return connect_harness(args.harness, color=_color(args))
+
+
+def cmd_disconnect(args):
+    if args.harness == "herdr":
+        return harness_connect.disconnect_herdr(color=_color(args))
+    return harness_connect.disconnect(args.harness, color=_color(args))
+
+
 def cmd_config(args):
     """Read-only view of the user-owned configuration registry."""
     rows = user_config.with_model_follow(user_config.status())
@@ -1825,8 +1961,11 @@ def cmd_memory(args):
         f" ({payload.get('reason', completed.stderr.strip()[:120] or 'no output')})")
     if ok:
         lines.append(f"sync exit: {payload.get('sync_exit_code', 'n/a')}")
+    # Joining is how a new device becomes one of the person's own, so what it lacks is said here.
+    setup, said = _personal_setup()
+    lines.extend(said)
     return {"operation": f"memory {operation}", "memory_sync": written,
-            "join": payload, "checks": [], "drift": [],
+            "join": payload, "personal_setup": setup, "checks": [], "drift": [],
             "exit": EXIT_OK if ok else EXIT_FAIL, "lines": lines}
 
 
@@ -1869,11 +2008,24 @@ def cmd_session(args):
                 result = {"status": "enabled" if enabled else reason, "changed": False}
             else:
                 result = session_shell_install.set_enabled(args.action == "enable", dry_run=args.dry_run)
+            line = "session shell: " + result["status"]
+            off = _panel_off() if args.action == "status" else None
+            if off:
+                result["panel"] = off[0]
+                line = "session shell: " + off[1]
             return {"operation": operation, "session_shell": result, "checks": [], "drift": [],
-                    "exit": EXIT_OK, "lines": ["session shell: " + result["status"]]}
+                    "exit": EXIT_OK, "lines": [line]}
         except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
             return {"operation": operation, "checks": [], "drift": [], "exit": EXIT_FAIL,
                     "lines": ["session shell: " + str(exc)]}
+    if args.session_command == "autostart":
+        result = (herdr_integration.autostart_status() if args.action == "status"
+                  else herdr_integration.set_autostart(args.action == "enable", dry_run=args.dry_run))
+        return {"operation": operation, "session_autostart": result, "checks": [], "drift": [],
+                "exit": EXIT_FAIL if result["status"] in ("failed", "preserved-foreign") else EXIT_OK,
+                "lines": ["session autostart: " + _autostart_text(result)]}
+    if args.session_command == "recovery":
+        return herdr_recovery.run(args)
     harness, session_id, err = _resolve_session_identity(args)
     if err:
         return {"operation": operation, "checks": [], "drift": [],
@@ -1909,6 +2061,8 @@ COMMANDS = {
     "install": cmd_install,
     "memory": cmd_memory,
     "config": cmd_config,
+    "connect": cmd_connect,
+    "disconnect": cmd_disconnect,
     "session": cmd_session,
     "verify": cmd_verify,
     "update": cmd_update,
