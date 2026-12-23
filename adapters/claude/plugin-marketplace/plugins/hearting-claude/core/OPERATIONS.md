@@ -3565,8 +3565,10 @@ the steward obtains the person's decision through the appropriate question surfa
 then sends the chosen answer with `hearting run questions answer <id>`, the same
 release path Fleet uses. `hearting run questions close <id>` withdraws the asking session's
 own question; one whose asker is proved ended with no live successor (ownerless) can also be
-closed by another session or a person at a shell, which stays on its record. Nothing closes
-by itself.
+closed by another session or a person at a shell, which stays on its record. An answer still
+on its way to an ownerless question is withdrawn with it and its delivery ended; a received
+one stays. While the asker's end cannot be verified, the close is refused as exactly that.
+Nothing closes by itself.
 Ordinary message questions are registered by `hearting run questions ask`; their
 private S4 source belongs to the exact harness and session, even when several
 sessions share one project or pane seat. Replacing a question affects only that
