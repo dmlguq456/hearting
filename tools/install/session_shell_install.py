@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 import codex_launcher
 import paths
@@ -231,14 +232,17 @@ def build_packages(source, target, *, node, npm, env, probe, failed, timeout=Non
 
     Build away from the published cache. A failed build cannot replace a
     working runtime and there is no build/network operation in the launcher.
+    ``timeout`` is for the whole build.
     """
+    end = None if timeout is None else time.monotonic() + timeout
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent) as directory:
         stage = Path(directory)
         for name in ("package.json", "package-lock.json"):
             shutil.copyfile(source / name, stage / name)
         for step in ([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], [node, *probe]):
-            code, output = run_step(step, cwd=stage, env=env, timeout=timeout)
+            left = None if end is None else max(0, end - time.monotonic())
+            code, output = run_step(step, cwd=stage, env=env, timeout=left)
             if code:
                 raise BuildFailed(failed, output)
         if ready is not None:
