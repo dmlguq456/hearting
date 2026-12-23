@@ -34,20 +34,24 @@ class MemoryJoinTest(unittest.TestCase):
         return code, [line for line in out.getvalue().splitlines() if not line.startswith("개인 설정")]
 
     def test_a_join_that_exchanged_reads_as_before(self):
-        code, lines = self.join(sync_exit_code=0)
+        code, lines = self.join(sync_exit_code=0, received=True)
         self.assertEqual((code, lines[-2:]), (0, ["join: joined (ok)", "sync exit: 0"]))
 
     def test_an_unreachable_remote_is_no_success_and_says_what_to_do(self):
-        code, lines = self.join(sync_exit_code=1, sync_reason="remote-unavailable")
+        code, lines = self.join(sync_exit_code=1, sync_reason="remote-unavailable", received=False)
         self.assertEqual(code, installer.EXIT_FAIL)
-        self.assertEqual(lines[-3:-1], ["join: joined (remote-unavailable)", "sync exit: 1"])
-        self.assertIn(f"{REMOTE}에 닿지 못했습니다", lines[-1])
+        self.assertEqual(lines[-2], "sync exit: 1 (remote-unavailable)")
+        self.assertIn(f"공유 기억({REMOTE})에 닿지 못했습니다", lines[-1])
         self.assertIn("gh auth login", lines[-1])
 
-    def test_another_unfinished_exchange_names_its_reason(self):
-        code, lines = self.join(sync_exit_code=2, sync_reason="remote-rewind")
+    def test_a_memory_that_came_in_part_names_the_reason(self):
+        code, lines = self.join(sync_exit_code=1, sync_reason="deferred-operations", received=False)
         self.assertEqual(code, installer.EXIT_FAIL)
-        self.assertIn("다 받지 못했습니다(remote-rewind)", lines[-1])
+        self.assertIn("다 받지 못했습니다(deferred-operations)", lines[-1])
+
+    def test_what_came_in_whole_is_a_success_though_something_else_is_left(self):
+        code, lines = self.join(sync_exit_code=1, sync_reason="push-retry-exhausted", received=True)
+        self.assertEqual((code, lines[-1]), (0, "sync exit: 1 (push-retry-exhausted)"))
 
 
 if __name__ == "__main__":

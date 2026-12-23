@@ -730,10 +730,11 @@ store; `harness memory status` reports the recorded policy. When the remote
 could not be reached the join says so and exits 1; the same command tries the
 exchange again.
 
-The exchange runs git without the person's configuration, except one value: for
-an `https://` remote it uses the credential helper their own git names for that
-URL (`gh auth login` sets one, macOS has its keychain). An `ssh` remote uses the
-key that ssh finds by itself.
+The exchange runs git without the person's configuration, except its login: for
+an `https://` remote their own `credential.*` settings come along, so git asks
+the helpers it always asks (`gh auth setup-git` registers one, macOS has its
+keychain). `MEM_SYNC_GIT_ASKPASS`, when set, is used instead. An `ssh` remote
+uses the key that ssh finds by itself.
 
 ## Environment overrides
 

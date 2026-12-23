@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import subprocess
 from typing import Callable, Iterable, Mapping
@@ -180,7 +181,7 @@ class GitExchange:
         self.guard_tip = guard_tip
         self._forbidden_roots = [Path(item).expanduser() for item in forbidden_roots]
         self._prepared = False
-        self._login: str | None = None
+        self._login: list[tuple[str, str]] | None = None
         self._hooks_dir = self.root / "disabled-hooks"
         if (
             not self.ref.startswith("refs/heads/")
@@ -414,22 +415,33 @@ class GitExchange:
         detail = re.sub(r"://[^/@\s]+@", "://***@", detail)
         return detail[-512:]
 
-    def _login_helper(self) -> str:
-        """The credential helper this person's own git uses for an https remote (gh, a keychain), or "".
+    # Where a credential helper finds the login it keeps.
+    _HELPER_ENV = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                   "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GNUPGHOME", "WSL_INTEROP")
+
+    def _login_config(self) -> list[tuple[str, str]]:
+        """This person's own `credential.*` git settings, in git's order, for an https remote; else nothing.
 
         Commands here read no git configuration, so an https remote had no login at all on a device
-        whose ordinary git reaches it (12-23). Only the helper's name is taken over; git asks it."""
+        whose ordinary git reaches it (12-23). With these git chooses and asks the helpers (gh, a
+        keychain) just as it does for them. `MEM_SYNC_GIT_ASKPASS`, when set, stays the only login."""
         if self._login is None:
-            self._login = ""
-            if self.remote.lower().startswith("https://"):
+            self._login = []
+            if self.remote.lower().startswith("https://") and not os.environ.get("MEM_SYNC_GIT_ASKPASS"):
                 env = {name: value for name, value in os.environ.items()
                        if not name.startswith("GIT_") or name.startswith("GIT_CONFIG_")}
+                found = b""
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     # From `/`: no repository's own configuration is read.
-                    self._login = subprocess.run(
-                        ["git", "-C", "/", "config", "--get-urlmatch", "credential.helper", self.remote],
+                    found = subprocess.run(
+                        ["git", "-C", "/", "config", "--null", "--get-regexp", r"^credential\."],
                         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                        timeout=10).stdout.decode("utf-8", errors="replace").strip()
+                        timeout=10).stdout
+                for entry in filter(None, found.decode("utf-8", errors="surrogateescape").split("\0")):
+                    name, _, value = entry.partition("\n")
+                    self._login.append((name, value))
+                if self._login:  # nobody may be there to answer a window
+                    self._login.append(("credential.interactive", "false"))
         return self._login
 
     def _command_env(self, args: tuple[str, ...]) -> tuple[list[str], dict[str, str]]:
@@ -471,14 +483,18 @@ class GitExchange:
             # the next validation walks the tree.
             "-c", "maintenance.autoDetach=false",
             "-c", "gc.autoDetach=false",
+            "--git-dir", str(self.root), *args,
         ]
-        if helper := self._login_helper():
-            command += ["-c", f"credential.helper={helper}"]
-            # Where a helper finds the login it keeps.
-            for name in ("XDG_CONFIG_HOME", "GH_CONFIG_DIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if login := self._login_config():
+            # In the environment, not the arguments: a helper line may hold what others should not list.
+            env["GIT_CONFIG_COUNT"] = str(len(login))
+            for index, (name, value) in enumerate(login):
+                env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = name, value
+            env["GCM_INTERACTIVE"] = "never"
+            env.pop("GIT_CONFIG")  # it would hide these from a helper's own `git config`
+            for name in self._HELPER_ENV:
                 if os.environ.get(name):
                     env[name] = os.environ[name]
-        command += ["--git-dir", str(self.root), *args]
         return command, env
 
     def _run(
@@ -489,11 +505,24 @@ class GitExchange:
         timeout: int = 30,
     ) -> subprocess.CompletedProcess:
         command, env = self._command_env(args)
+        # A helper that does not answer goes with the git that asked it. Only then a group of its own:
+        # ssh may ask its question at this terminal.
+        apart = bool(self._login_config())
         try:
-            result = subprocess.run(
-                command, input=input_bytes, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=timeout, check=False, env=env,
-            )
+            with subprocess.Popen(
+                command, stdin=subprocess.DEVNULL if input_bytes is None and apart else
+                None if input_bytes is None else subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=apart,
+            ) as process:
+                try:
+                    out, err = process.communicate(input_bytes, timeout=timeout)
+                except BaseException:
+                    if apart:
+                        with contextlib.suppress(OSError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    process.kill()
+                    raise
+            result = subprocess.CompletedProcess(command, process.returncode, out, err)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ExchangeUnavailable(f"git transport unavailable: {exc}") from exc
         if check and result.returncode != 0:

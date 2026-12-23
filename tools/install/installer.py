@@ -1965,17 +1965,17 @@ def cmd_memory(args):
         except json.JSONDecodeError:
             payload = {}
     ok = completed.returncode == 0 and payload.get("status") != "hard-failure"
-    unsent = payload.get("sync_reason") if ok and payload.get("sync_exit_code") else None
+    reason = payload.get("sync_reason")
     lines.append(
         f"join: {payload.get('migration_state', 'failed')}"
-        f" ({unsent or payload.get('reason', completed.stderr.strip()[:120] or 'no output')})")
+        f" ({payload.get('reason', completed.stderr.strip()[:120] or 'no output')})")
     if ok:
-        lines.append(f"sync exit: {payload.get('sync_exit_code', 'n/a')}")
-    if unsent:
-        # This store is ready, but the join was asked for the shared memory, and none of it is here yet.
+        lines.append(f"sync exit: {payload.get('sync_exit_code', 'n/a')}" + (f" ({reason})" if reason else ""))
+    if ok and payload.get("received") is False:
+        # This store is ready, but the join was asked for the shared memory, and that did not come.
         ok = False
-        lines.append(_ui_text("memory_join.unreached" if unsent == "remote-unavailable" else "memory_join.unfinished",
-                              remote=written["remote_url"], reason=unsent))
+        lines.append(_ui_text("memory_join.unreached" if reason == "remote-unavailable" else "memory_join.unfinished",
+                              remote=written["remote_url"], reason=reason))
     # Joining is how a new device becomes one of the person's own, so what it lacks is said here.
     setup, said = _personal_setup()
     lines.extend(said)

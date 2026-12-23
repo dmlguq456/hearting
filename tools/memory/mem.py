@@ -10216,13 +10216,18 @@ def _migration_join(args):
 
 
 def _join_exchange():
-    """The exchange a join ends with, and why it did not finish."""
+    """The exchange a join ends with, why it did not finish, and whether the shared memory came in.
+
+    An exchange can end unfinished with all of it here: a refused push, an old conflict."""
     # An applying migration leaf already holds the sync process lock, so
     # entering it again would report the caller's own lock as contention.
     exit_code = int(_sync_locked(json_output=False) or 0)
     status = _LAST_SYNC_STATUS or {}
-    return {"sync_exit_code": exit_code,
-            **({"sync_reason": status.get("reason") or status.get("status")} if exit_code else {})}
+    if not exit_code:
+        return {"sync_exit_code": 0, "received": True}
+    reason = status.get("reason") or status.get("status")
+    return {"sync_exit_code": exit_code, "sync_reason": reason,
+            "received": (status.get("phases") or {}).get("remote-fold") == "ok" and reason != "deferred-operations"}
 
 
 def _migration_current(module, epoch, *, writable=False, store=None):

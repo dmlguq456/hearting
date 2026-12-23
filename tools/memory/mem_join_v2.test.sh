@@ -75,13 +75,14 @@ OUT="$(run_late)"
 [ "$(printf '%s' "$OUT" | json migration_state)" = "joined" ] \
   && [ "$(printf '%s' "$OUT" | json sync_exit_code)" = "1" ] \
   && [ "$(printf '%s' "$OUT" | json sync_reason)" = "remote-unavailable" ] \
+  && [ "$(printf '%s' "$OUT" | json received)" = "False" ] \
   && ok "an unreachable remote is named beside the join" \
   || bad "an unreachable remote was not named: $OUT"
 git init -q --bare "$LATE"
 OUT="$(run_late)"
 [ "$(printf '%s' "$OUT" | json reason)" = "already-joined" ] \
   && [ "$(printf '%s' "$OUT" | json sync_exit_code)" = "0" ] \
-  && [ "$(printf '%s' "$OUT" | json sync_reason)" = "None" ] \
+  && [ "$(printf '%s' "$OUT" | json received)" = "True" ] \
   && ok "the same join exchanges once the remote is reached" \
   || bad "a repeated join did not exchange: $OUT"
 

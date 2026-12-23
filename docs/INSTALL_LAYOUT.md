@@ -81,8 +81,8 @@ which seals a fresh epoch, activates the writer fence, and folds the remote
 into the new store. `--dry-run` prints the policy without writing or joining,
 and `harness memory status` reports what is recorded.
 
-An `https://github.com/...` remote works as well on a machine where
-`gh auth login` is done. When the remote cannot be reached the join says so and
+An `https://github.com/...` remote works as well on a machine whose git logs in
+there (`gh auth login`, then `gh auth setup-git`). When the remote cannot be reached the join says so and
 exits 1; run the same command again once `git ls-remote <url>` works there.
 
 The store must be empty: a machine that already holds memory needs the

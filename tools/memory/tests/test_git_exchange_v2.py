@@ -51,36 +51,77 @@ class BareGitExchangeTest(unittest.TestCase):
             body=body,
         )
 
-    def _logged_in(self, remote):
-        """What git gets for a login at `example.invalid`, asked through the exchange's own command."""
+    def _login_exchange(self, remote, helpers, **environ):
+        """An exchange beside a person's git settings; their helper scripts run through its own commands."""
         config = self.root / "gitconfig"
-        config.write_text(
-            '[core]\n\thooksPath = /nowhere\n'
-            '[url "file:///nowhere/"]\n\tinsteadOf = https://example.invalid/\n'
-            '[credential "https://example.invalid"]\n\thelper =\n'
-            f"\thelper = !{self.root}/helper\n", encoding="utf-8")
-        helper = self.root / "helper"
-        helper.write_text('#!/bin/sh\n[ "$1" = get ] && echo username=me && echo "password=from-$XDG_CONFIG_HOME"\n')
-        helper.chmod(0o755)
+        config.write_text('[core]\n\thooksPath = /nowhere\n'
+                          '[url "file:///nowhere/"]\n\tinsteadOf = https://example.invalid/\n' + helpers,
+                          encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1",
+                                               "XDG_CONFIG_HOME": "/kept", **environ})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         exchange = new_exchange(self.root / "exchange-login.git", remote, REF)
-        keep = {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "XDG_CONFIG_HOME": "/kept"}
-        with mock.patch.dict(os.environ, keep):
-            exchange._prepare()
-            answer = exchange._run("credential", "fill", check=False,
-                                   input_bytes=b"protocol=https\nhost=example.invalid\n\n")
-            command, _env = exchange._command_env(("fetch",))
-        self.assertNotIn("nowhere", " ".join(command))
+        exchange._prepare()
+        return exchange
+
+    def _helper(self, name, body):
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+        return f"\thelper = !{path}\n"
+
+    def _fill(self, exchange, **how):
+        answer = exchange._run("credential", "fill", check=False,
+                               input_bytes=b"protocol=https\nhost=example.invalid\n\n", **how)
         return answer.stdout.decode().splitlines()
 
-    def test_an_https_remote_logs_in_as_the_persons_own_git_does(self):
-        answer = self._logged_in("https://example.invalid/owner/repo.git")
-        self.assertIn("username=me", answer)
-        self.assertIn("password=from-/kept", answer)
+    REMOTE = "https://example.invalid/owner/repo.git"
 
-    def test_no_other_remote_asks_a_credential_helper(self):
-        for remote in ("https://elsewhere.invalid/owner/repo.git", str(self.remote)):
-            with self.subTest(remote=remote):
-                self.assertNotIn("username=me", self._logged_in(remote))
+    def test_an_https_remote_logs_in_as_the_persons_own_git_does(self):
+        silent = self._helper("silent", "exit 0")
+        knows = self._helper("knows", '[ "$1" = get ] && echo username=me && echo "password=from-$XDG_CONFIG_HOME"')
+        for helpers in ("[credential]\n" + knows + silent,              # the first of two knows it
+                        '[credential]\n' + knows + '[credential "https://example.invalid"]\n' + silent,
+                        "[credential]\n" + silent + '[credential "https://example.invalid"]\n\thelper =\n' + knows):
+            with self.subTest(helpers=helpers):
+                exchange = self._login_exchange(self.REMOTE, helpers)
+                answer = self._fill(exchange)
+                self.assertIn("username=me", answer)
+                self.assertIn("password=from-/kept", answer)
+                command, env = exchange._command_env(("fetch",))
+                self.assertNotIn("helper", " ".join(command))
+                self.assertNotIn("nowhere", " ".join([*command, *env.values()]))
+
+    def test_a_helper_reads_its_own_settings_there(self):
+        store = self._helper("store", 'echo username=me; echo "password=$(git config credential.credentialStore)"')
+        exchange = self._login_exchange(self.REMOTE, "[credential]\n\tcredentialStore = plain\n" + store)
+        self.assertIn("password=plain", self._fill(exchange))
+
+    def test_other_remotes_and_an_askpass_take_nothing_over(self):
+        knows = "[credential]\n" + self._helper("knows", "echo username=me; echo password=x")
+        askpass = self.root / "askpass"
+        askpass.write_text("#!/bin/sh\necho asked\n")
+        askpass.chmod(0o755)
+        for remote, environ in ((str(self.remote), {}), ("git@example.invalid:owner/repo.git", {}),
+                                (self.REMOTE, {"MEM_SYNC_GIT_ASKPASS": str(askpass)})):
+            with self.subTest(remote=remote, environ=environ):
+                exchange = self._login_exchange(remote, knows, **environ)
+                self.assertNotIn("username=me", self._fill(exchange))
+                self.assertNotIn("GIT_CONFIG_COUNT", exchange._command_env(("fetch",))[1])
+
+    def test_a_helper_that_does_not_answer_ends_with_the_command(self):
+        pipe = self.root / "alive"
+        os.mkfifo(pipe)
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        exchange = self._login_exchange(self.REMOTE, "[credential]\n" + self._helper(
+            "stuck", f"exec 9>{pipe}; echo up >&9; sleep 60"))
+        with self.assertRaisesRegex(Exception, "timed out after 5 seconds"):
+            self._fill(exchange, timeout=5)
+        os.set_blocking(reader, True)          # reads to the end only once nobody holds the pipe
+        self.assertEqual(os.read(reader, 8), b"up\n")
+        self.assertEqual(os.read(reader, 8), b"")
 
     def test_two_writers_form_immutable_union_with_fast_forward_tips(self):
         op_a = self._op(REPLICA_A, "record-a", "alpha")
