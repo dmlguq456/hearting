@@ -92,7 +92,8 @@ class ComputeHostsConfigTests(unittest.TestCase):
                 set(rows),
                 {"compute-hosts", "fleet", "dispatch-defaults", "report-bundle", "memory-sync",
                  "models-conf.claude", "models-conf.codex", "models-conf.opencode",
-                 "session-tidy", "herdr-history-key", "session-shell", "show", "cairn-register"})
+                 "session-tidy", "herdr-history-key", "session-shell", "show", "cairn-register",
+                 "personal-setup"})
             self.assertEqual(rows["compute-hosts"]["status"], "missing")
             self.assertTrue(rows["compute-hosts"]["ok"])
             self.assertEqual(rows["session-shell"]["status"], "absent")

@@ -508,10 +508,11 @@ class CapacityResumeTest(unittest.TestCase):
     SOURCE_BOOT = "10000094-0000-4000-8000-0000000000a3"
     SOURCE_HOST = "f" * 32 + ":source"
 
-    def _owner_restored_elsewhere(self, *, fenced, owner_boot=SOURCE_BOOT, later_boot=None):
+    def _owner_restored_elsewhere(self, *, fenced, owner_boot=SOURCE_BOOT, later_boot=None, **row):
         """An owner that was running on the source when its state was saved; `self.jobs` is the restored registry.
 
-        `later_boot` is what the shared governor state says once the source has come back."""
+        `later_boot` is what the shared governor state says once the source has come back; `row` is more of
+        the owner's registry row."""
         import importlib
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "install"))
         recovery = importlib.import_module("herdr_recovery")
@@ -527,7 +528,7 @@ class CapacityResumeTest(unittest.TestCase):
         self.reseed(note="registered", failure_class="pass", pid="99999999", pid_start="456", pgid="99999999",
                     pid_ns="pid:[4026531836]", pid_scope="host-visible", owner_route_id="rt-cap",
                     owner_route_hash="sha256:cap", route_file=str(self.path))
-        self.set_status("att-owner", "open", launch_outcome="spawned", launch_claimed="1")
+        self.set_status("att-owner", "open", launch_outcome="spawned", launch_claimed="1", **row)
         env = {k: v for k, v in os.environ.items() if k not in {"HARNESS_STATE_ROOT", "AGENT_DISPATCH_JOBS"}}
         env["XDG_STATE_HOME"] = str(self.root / "source")
         saved, restored = self.root / "saved", self.root / "restored"
@@ -563,6 +564,18 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertEqual(self.start()["state"], "running")
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(source_jobs.read_bytes(), before)
+
+    def test_a_supervised_owner_is_replaced_though_its_log_stayed_on_the_source(self):
+        # What an ordinary launch writes. A saved state carries no worker log, so the recorded one is not here.
+        logs = self.root / "source" / "hearting" / "dispatch" / "logs"
+        settled = self._owner_restored_elsewhere(
+            fenced=True, worker_type="owner", registered_worker="1", launch_started="1", supervisor_lease="flock-v1",
+            supervisor_lease_file=str(logs / "att-owner.lease"), log_file=str(logs / "att-owner.claude.jsonl"))
+        self.assertTrue(settled["closed"], settled)
+        result = self.start()
+        self.assertEqual(result["state"], "running", result)
+        self.assertEqual(self.rows()[self.replacement_id()][1]["automatic_retry_of"], "att-owner")
+        self.assertEqual(len(self.calls), 1)
 
     def test_a_boot_the_source_journal_lost_is_known_from_the_claims_saved_with_it(self):
         settled = self._owner_restored_elsewhere(fenced=True, owner_boot="10000077-0000-4000-8000-000000000086")
