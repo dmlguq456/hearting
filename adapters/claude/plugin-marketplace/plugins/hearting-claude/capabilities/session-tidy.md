@@ -157,7 +157,8 @@ Manual and idle tidy end the same way: one native `/compact` in the same session
 for Claude, Codex and OpenCode alike. No tidy types `/clear` or `/new`, so the
 session id, its Fleet number, its supervisor role, its native background agents
 and its pending completion notices stay where they are, and the earlier
-conversation stays visible above the compaction. Inside herdr or tmux, `enqueue`
+conversation stays visible above the compaction. Inside herdr or tmux, or in any
+terminal when the session runs inside the Hearting session shell, `enqueue`
 also books that compaction for the calling window (`utilities/session_tidy_clear.py`,
 a detached helper that never waits for the memory tidy): once the turn has ended
 and the window is idle, `utilities/peer-steward.py clear` types `/compact` once,
@@ -166,7 +167,13 @@ notifications do not count), no form is open and the input box reads as empty.
 The compaction counts as confirmed only from that session's own native history
 after the claim (Claude's `compact_boundary` row, Codex's `compacted` row, or the
 session's PostCompact/compaction ledger row); a screen label or transport ACK is
-not evidence. The PostCompact of a booked compaction writes no card and queues
+not evidence. A window with no Herdr or tmux pane is typed by the shell itself
+(`utilities/session_tidy_shell.py`): the same request that types a peer message,
+accepted only while the native rests with an empty box and no unsettled key, with a
+draft put away counting as a draft. The shell reads the text from the booking, and a
+request it refuses types nothing, so the booking is looked at again. Claude's
+continue goes in the same way; Codex and OpenCode keep their own carriers. Rest-time
+(idle) booking still needs a pane or an exact-native seat. The PostCompact of a booked compaction writes no card and queues
 no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
@@ -175,7 +182,7 @@ While the shell's own screen holds the keys (`shell-editor-open`: settings, the 
 or a question), a manual booking waits inside its expiry and asks every 15 seconds; `/compact`
 goes in once the screen closes, under the same checks, and a screen that outlasts the booking
 ends it with the one result line naming that screen.
-A manual pane booking uses the same retry when the screen cannot be read
+A manual pane or shell booking uses the same retry when the screen cannot be read
 (`screen-unknown`), rechecking the booking and screen at each attempt. When an
 exact-native seat outside the Hearting shell cannot read its screen, the result
 line says the seat is outside the shell. After a confirmed compaction a manual booking asks
@@ -221,8 +228,8 @@ its claim, the row stays with its carrier and the result line says it cannot be
 taken back and may arrive with the next turn. A continue claim that wrote
 nothing ends `released` in the ledger, even after a cancel or a newer booking,
 and a later settle keeps it so, so the person's own `이어서해` counts as their
-prompt. Outside herdr or tmux the session prints the manual `/compact`
-command. A handoff compacts only the calling window, never the target, and that
+prompt. With no herdr or tmux pane and no Hearting shell window the session prints
+the manual `/compact` command. A handoff compacts only the calling window, never the target, and that
 window does not continue from a card marked as handed off; failed delivery
 preserves the card for normal continuation.
 

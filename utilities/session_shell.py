@@ -4001,9 +4001,13 @@ def _backend_operation(request: dict) -> dict:
         readiness = _input_readiness(binding, request)
         if not readiness.get("ready"):
             return {"ok": False, "reason": readiness.get("reason") or "not-idle-empty"}
+        claim = request.get("claim")
+        if isinstance(claim, dict) and claim.get("tidy"):
+            # A booked tidy, not a peer row: the text comes from the booking itself.
+            import session_tidy_shell
+            return session_tidy_shell.payload(binding, claim, unseen=bool(readiness.get("unseen")))
         peer = _peer_message()
         row = peer._read_pending(request.get("ref"))
-        claim = request.get("claim")
         # A window's first input (`_deliver_first_input`): this seat is still the home route, and
         # its native is the process the row was sealed for (same pid and birth).
         proof = peer.pending_first_input_process(row) if row else None
