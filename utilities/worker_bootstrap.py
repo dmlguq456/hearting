@@ -3367,7 +3367,12 @@ def _contract_read_prompt(args, harness: str) -> str:
         line = (f"- Read only the exposed {args.assigned_contract} Skill, named artifacts, and selected specialization. "
                 "General Claude custom subagents may still inherit project CLAUDE.md; do not manually load a full harness bootstrap.\n")
     else:
-        line = (f"- Read only the assigned {args.assigned_contract} Skill/mode and named artifact inputs. "
+        # By absolute path: OpenCode's native skill list withholds the stage and entry skills, and its
+        # file reader expands no variable.
+        skill = _REPO_ROOT / "adapters" / "opencode" / "skills" / args.assigned_contract / "SKILL.md"
+        assigned = (f"`{skill}` (open the file; the skill tool does not list it)" if skill.is_file()
+                    else f"the assigned {args.assigned_contract} Skill/mode")
+        line = (f"- Read only {assigned} and named artifact inputs. "
                 "Project instruction auto-load is not treated as physically masked; do not manually load a full harness bootstrap.\n")
     return line + _report_reference_line(args)
 
