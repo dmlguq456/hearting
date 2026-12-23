@@ -1124,8 +1124,8 @@ class HerdrPeerPromptScenario(Scenario):
         ev["herdr_agents_seen"] = [a.get("agent") for a in agents]
         detected = any(a.get("agent") == run.harness for a in agents)
         returned = waited.returncode == 0
-        run.note(f"pane prompt {'arrived' if arrived else 'did not arrive'}"
-                 f" ({' '.join(re.findall(r'(?:prompted|verify|state_before)=\S+', sent.stdout))})"
+        receipt = " ".join(re.findall(r"(?:prompted|verify|state_before)=\S+", sent.stdout))
+        run.note(f"pane prompt {'arrived' if arrived else 'did not arrive'} ({receipt})"
                  f"; {run.harness} detected={detected} (agents {ev['herdr_agents_seen']}); agent wait returned={returned}"
                  + (f"; suggestion visible={ev['suggestion_visible']}" if run.harness == "claude"
                     else ""))
