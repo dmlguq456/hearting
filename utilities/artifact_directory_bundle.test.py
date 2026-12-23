@@ -361,6 +361,29 @@ class RetiredBundleTests(unittest.TestCase):
                     B.read_retired(self.root, self.MARKER)
                 self.assertEqual(caught.exception.code, "retired-file-list-invalid")
 
+    def test_a_marker_may_say_the_tree_was_moved_and_a_wrong_place_makes_it_wrong(self):
+        self.delete()
+        self.mark()
+        self.assertIsNone(B.read_retired(self.root, self.MARKER).moved_to)
+        for path in ("P/campaigns/c/y/raw-results", "P/legacy/.claude_reports/x", "P/재생 음원/표지음", "P/a\u3000b"):
+            with self.subTest(path=path):
+                place = {"kind": "raw-data-root", "path": path}
+                self.mark(moved_to={**place, "note": "for people"})
+                self.assertEqual(B.read_retired(self.root, self.MARKER).moved_to, place)
+                self.assertEqual(self.verify(), ())
+        good = {"kind": "raw-data-root", "path": "P/x"}
+        for wrong in (None, "P/x", [], {}, {"path": "P/x"}, {**good, "kind": "cycle-relative"},
+                      *({**good, "path": path} for path in (None, 3, "", "/", "/P/x", "P/x/", "P//x", "./x", "P/../x", "..", "P/a\nb", "P/\ud800",
+                                                              "P/a\x85b", "P/a\x9fb", "P/a\u2028b", "P/a\u2029b"))):
+            with self.subTest(wrong=wrong):
+                self.mark()
+                body = json.loads((self.root / self.MARKER).read_text(encoding="utf-8"))
+                (self.root / self.MARKER).write_text(json.dumps({**body, "moved_to": wrong}), encoding="utf-8")
+                with self.assertRaises(B.DirectoryBundleError) as caught:
+                    B.read_retired(self.root, self.MARKER)
+                self.assertEqual(caught.exception.code, "retired-marker-invalid")
+                self.assertTrue(self.refused())
+
     def test_a_link_in_place_of_the_tree_is_not_a_deletion(self):
         self.mark()
         self.raw.rename(self.root / "moved")

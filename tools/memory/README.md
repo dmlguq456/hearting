@@ -119,10 +119,30 @@ A folder outside Git is named by the closest `.claude-project-id` at or above it
 another device, at another path, is the same project there. Without a label its name is its path on that device, as
 before. A Git repository keeps its own name (remote, or the label at its own root) even inside a labelled folder.
 
-- **Label a folder:** put one line in `<folder>/.claude-project-id` with a name no other project uses, for example
-  `seminar-2f81`. No command does this for you. Subfolders follow it; a subfolder with its own label is its own project.
+- **A new folder next to another project gets its label by itself** when the first project memory is written from it: the
+  folder's own words and eight random digits, for example `2026-12-seminar-2f81a09c`. Another project is a Git repository
+  or a labelled folder in the same parent folder: that is what tells a new project from a folder many things go into, such
+  as an `inbox` or an `archive`. Reading never creates a label. Subfolders follow it; a subfolder with its own label is
+  its own project.
+- **Even next to a project a folder keeps its path name** when a label could mix projects or hide something:
+  - a home folder and the folders directly in it, and hidden, system, temporary, mounted or Hearting's own folders;
+  - a folder that holds a repository or a labelled folder within two levels, or more than 100 folders or 1,000 entries
+    to look through (a data set);
+  - a folder whose path name, or a subfolder's, already has memories in this device's store (see the steps below);
+  - a folder that cannot be written to.
+- **Label a folder yourself** in those cases, and for the first project in a new place, where nothing next to it is a
+  project yet: put one line in `<folder>/.claude-project-id` with a name no other project uses. Edit or delete the file
+  the same way if a label turns out wrong; memories already stored stay under the old name.
 - **Do not label a home folder.** Every unlabelled folder below it would become one project, and devices that share the
   home folder's path name today would split.
+- **Write the first memory from the project's own folder.** One written from a subfolder stays under the subfolder's path
+  name, and then the project folder does not get a label by itself either. When the project folder holds a repository, a
+  subfolder next to that repository gets a label of its own: label such a project folder yourself first.
+- **Two devices before the first synchronization:** if each writes its first memory before it has the other's file, each
+  makes its own label and the file synchronizer keeps one or reports a conflict. Memories stored under the other label
+  are then not visible, and no command moves them. A folder that already has memories under another device's path name
+  cannot be recognized here either; run the steps below on that device. Let a new folder synchronize once after the first
+  memory before you work in it elsewhere.
 - **Copying a labelled folder** copies its name: the copy is the same project, since a synchronized copy and a new
   project started from a copy look alike. To make the copy a separate project, delete its label or write a new name.
 

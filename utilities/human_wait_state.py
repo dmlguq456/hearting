@@ -1281,8 +1281,8 @@ def message_holder(question, *, read_context=None, liveness=None):
     """``(harness, session id)`` this question belongs to now, or None as ``message_way``.
 
     The session that asked it until that one is proved ended, then the first its seat went on to that has not
-    ended (12-23): a handover is recorded when its card is sent, so neither one not accepted, refused or taken
-    back, nor an old window that goes on working, moves a question. A conversation a confirmed ``/clear`` replaced
+    ended (12-23): a handover is recorded when its card is accepted, and neither one taken back nor an old
+    window that goes on working moves a question. A conversation a confirmed ``/clear`` replaced
     has ended, whatever still holds it: Codex keeps the thread its ``/new`` left open for a while, with no window
     to read an answer in. With all of them ended it is the last, and nobody answers for it."""
     from dispatch_seat_handover import chain_end

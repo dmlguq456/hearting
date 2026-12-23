@@ -85,7 +85,7 @@ def _manifest_bundle_directories(document: Mapping[str, Any]) -> Set[str]:
 
 @dataclass(frozen=True)
 class _RetiredTree:
-    """A tree deleted in place after approval that the manifest does not say yet (§47 D-137).
+    """A tree deleted in place after approval, or moved, that the manifest does not say yet (§47 D-137).
 
     `places` are the folders left of it, `None` while files it calls deleted are still there;
     `facts` are the marker's and its file list's own `(path, digest, size)` with their fingerprints."""
@@ -108,7 +108,8 @@ class _RetiredTree:
         body, kept = self.retired.body, self.retired.kept
         return {"path": self.retired.directory, "marker": self.retired.locator,
                 "file_list": self.retired.file_list, "tree_digest": body["tree_digest"],
-                "bytes": body["total_bytes"], "files": body["file_count"] - len(kept), "kept": len(kept)}
+                "bytes": body["total_bytes"], "files": body["file_count"] - len(kept), "kept": len(kept),
+                **({"moved_to": self.retired.moved_to} if self.retired.moved_to else {})}
 
 
 def _file_fact(directory: Path, rel: str) -> Tuple[str, str, int, Tuple[int, ...]]:
