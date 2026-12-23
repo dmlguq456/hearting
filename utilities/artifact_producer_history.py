@@ -21,7 +21,7 @@ import artifact_locator
 import artifact_manifest
 
 from artifact_producer_store import (
-    _closed_record, _cycle_rel, _digest, _LayoutScan, _QUIET_HISTORY, _read_json,
+    _closed_record, _cycle_rel, _digest, _LayoutScan, _QUIET_HISTORY, _read_json, _read_many,
     _record_content_digest, _record_cycle_manifest_path, _write_atomic,
     _write_campaign_runtime_record, _write_cycle_record, campaign_dir, CAMPAIGN_RUNTIME_DIR,
     campaign_runtime_record, CONTRACT, cycle_record_path, journal_path, producer_dir,
@@ -570,7 +570,7 @@ def _observe_root_controls(root: Path, scan: _LayoutScan, *, now: Optional[float
     The earliest cycle also watches the campaign locator cache, so it is always observed."""
     memo = _read_control_memo(root)
     look_ns = time.time_ns()  # identities are judged against the moment before they were read
-    keys = {cid: _control_keys(root, cid, folder) for cid, folder in scan.cycles.items()}
+    keys = dict(zip(scan.cycles, _read_many(lambda item: _control_keys(root, *item), scan.cycles.items())))
     quiet = {cid: memo[cid] for cid, folder in scan.cycles.items()
              if keys[cid] is not None and isinstance(memo.get(cid), dict)
              and memo[cid].get("dir") == _cycle_rel(root, folder) and memo[cid].get("keys") == keys[cid]}
