@@ -1,8 +1,12 @@
-"""Read-only duplicate candidates for the current project (`mem duplicates`).
+"""Read-only duplicate candidates and related records of the current project (`mem duplicates`).
+
+Only two records whose bodies really overlap are a **duplicate candidate** (``overlaps``). A shared
+opening, headline, topic with entity, source or artifact makes them **related records**: in the
+2026-12-23 sample none of twenty such pairs said the same thing.
 
 The command lists evidence, never a verdict: it merges, supersedes and deletes
 nothing. A person reads both records and decides, then uses the guarded
-commands. Two records under the same headline can give opposite instructions,
+commands. Two records whose bodies overlap can still give opposite instructions,
 so the report always says whether the bodies differ.
 
 Population: active working and durable records of the current project that a
@@ -30,8 +34,13 @@ import sys
 MAX_BUCKET = 12
 REVIEW_PAIRS = 20
 # Strongest evidence first. It names the stratum a pair is sampled from.
-EVIDENCE_ORDER = ("same-body", "prefix80", "headline", "topic+entity",
+EVIDENCE_ORDER = ("same-body", "body-overlap", "prefix80", "headline", "topic+entity",
                   "source", "artifact", "headline-words")
+# Bodies overlap when their 5-character pieces are half the same (Jaccard), or when most of the
+# shorter body stands in the longer one.
+PIECE = 5
+OVERLAP_JACCARD = 0.5
+OVERLAP_CONTAINED = 0.7
 # Topics that restrict who a rule reaches; two records that differ here are
 # not interchangeable even when their words are close.
 AUDIENCE_PREFIXES = ("unit:", "field:", "repo:")
@@ -131,9 +140,48 @@ def _words_overlap(a, b):
     return (shared, every) if shared and 2 * shared >= every else None
 
 
-def _headline_families(records):
-    """Records linked, directly or in a chain, by half-shared headline words inside one tier."""
-    root = {rid: rid for rid in records}
+def overlaps(norms):
+    """``{(left, right): (jaccard, contained)}`` of every pair of normalized bodies that overlap."""
+    pieces = {rid: frozenset(norm[at:at + PIECE] for at in range(max(1, len(norm) - PIECE + 1)))
+              for rid, norm in norms.items() if norm}
+    once, shared = set(), set()
+    for own in pieces.values():
+        shared |= once & own
+        once |= own
+    holders = defaultdict(list)
+    for rid, own in pieces.items():
+        for piece in own & shared:
+            holders[piece].append(rid)
+    found = {}
+    for rid, own in pieces.items():
+        # Either rule puts at least two thirds of the shorter body's pieces in the longer one, so among
+        # any third of them and one more (here the rarest) at least one is there too.
+        common = own & shared
+        look = len(own) // 3 + 1 - (len(own) - len(common))
+        if look <= 0:
+            continue
+        near = {other for piece in sorted(common, key=lambda piece: (len(holders[piece]), piece))[:look]
+                for other in holders[piece]}
+        for other in near:
+            longer = pieces[other]
+            if other == rid or (len(longer), other) < (len(own), rid):
+                continue
+            both = len(own & longer)
+            jaccard, contained = both / (len(own) + len(longer) - both), both / len(own)
+            if jaccard >= OVERLAP_JACCARD or contained >= OVERLAP_CONTAINED:
+                found[tuple(sorted((rid, other)))] = (jaccard, contained)
+    return found
+
+
+def _headline_links(records):
+    """Pairs of one tier that share half of their headline words."""
+    return [(left, right) for left, right in itertools.combinations(sorted(records), 2)
+            if records[left]["tier"] == records[right]["tier"] and _words_overlap(records[left], records[right])]
+
+
+def _families(links):
+    """``(members, links)`` of the records linked directly or in a chain."""
+    root = {rid: rid for link in links for rid in link}
 
     def find(rid):
         while root[rid] != rid:
@@ -141,12 +189,8 @@ def _headline_families(records):
             rid = root[rid]
         return rid
 
-    links = []
-    for left, right in itertools.combinations(sorted(records), 2):
-        a, b = records[left], records[right]
-        if a["tier"] == b["tier"] and _words_overlap(a, b):
-            links.append((left, right))
-            root[find(left)] = find(right)
+    for left, right in links:
+        root[find(left)] = find(right)
     families = defaultdict(lambda: (set(), []))
     for left, right in links:
         members, pairs = families[find(left)]
@@ -162,12 +206,15 @@ def _first_difference(a, b):
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
 
-def _describe(a, b):
-    """Factual overlap of two records. No score and no judgement."""
+def _describe(a, b, overlap=None):
+    """Factual overlap of two records. No judgement."""
     evidence = []
     if a["words"] == b["words"]:
         evidence.append(("same-body", "body identical" if a["body"] == b["body"]
                          else "body identical except whitespace"))
+    if overlap:
+        evidence.append(("body-overlap", f"bodies overlap {overlap[0]:.0%},"
+                                         f" {overlap[1]:.0%} of the shorter one"))
     if a["norm"][:80] == b["norm"][:80]:
         evidence.append(("prefix80", "same opening 80 characters"))
     if a["norm_headline"] and a["norm_headline"] == b["norm_headline"]:
@@ -203,22 +250,27 @@ def analyze(records):
             groups[ids].add(kind)
         else:
             hits.update(itertools.combinations(ids, 2))
-    # Templated headlines would otherwise expand into every combination.
-    for members, linked in _headline_families(records):
-        if len(members) > MAX_BUCKET:
-            groups[tuple(sorted(members))].add("headline-words")
-        else:
-            hits.update(linked)
+    overlap = {}
+    for tier in {record["tier"] for record in records.values()}:
+        overlap.update(overlaps({rid: r["norm"] for rid, r in records.items() if r["tier"] == tier}))
+    # A template would otherwise expand into every combination.
+    for kind, links in (("body-overlap", list(overlap)), ("headline-words", _headline_links(records))):
+        for members, linked in _families(links):
+            if len(members) > MAX_BUCKET:
+                groups[tuple(sorted(members))].add(kind)
+            else:
+                hits.update(linked)
     pairs = []
     for left, right in sorted(hits):
         a, b = records[left], records[right]
-        evidence = _describe(a, b)
+        evidence = _describe(a, b, overlap.get((left, right)))
         kinds = {kind for kind, _ in evidence}
         audiences = [{t for t in r["topics"] if t.startswith(AUDIENCE_PREFIXES)} for r in (a, b)]
         pairs.append({
             "ids": (left, right),
             "kinds": kinds,
             "strongest": min(kinds, key=EVIDENCE_ORDER.index),
+            "duplicate": bool(kinds & {"same-body", "body-overlap"}),
             "evidence": [text for _, text in evidence],
             "raw_difference": _first_difference(a["body"], b["body"]),
             "normalized_difference": _first_difference(a["norm"], b["norm"]),
@@ -230,18 +282,23 @@ def analyze(records):
 
 
 def sample(pairs, limit=REVIEW_PAIRS):
-    """Take turns across the strata, in a stable hash order inside each.
+    """Duplicate candidates first, then related records; in each, take turns across the
+    strata, in a stable hash order inside a stratum.
 
     A stratum is a pair's strongest evidence. Turns keep a rare stratum from
     being drowned, so a precision figure belongs to a stratum, not to all pairs.
     """
-    strata = defaultdict(list)
-    for pair in pairs:
-        strata[pair["strongest"]].append(pair)
-    for members in strata.values():
-        members.sort(key=lambda p: hashlib.sha256("\0".join(p["ids"]).encode()).hexdigest())
-    turns = itertools.zip_longest(*(strata[kind] for kind in EVIDENCE_ORDER if kind in strata))
-    return [pair for turn in turns for pair in turn if pair is not None][:limit]
+    chosen = []
+    for duplicate in (True, False):
+        strata = defaultdict(list)
+        for pair in pairs:
+            if pair["duplicate"] is duplicate:
+                strata[pair["strongest"]].append(pair)
+        for members in strata.values():
+            members.sort(key=lambda p: hashlib.sha256("\0".join(p["ids"]).encode()).hexdigest())
+        turns = itertools.zip_longest(*(strata[kind] for kind in EVIDENCE_ORDER if kind in strata))
+        chosen += [pair for turn in turns for pair in turn if pair is not None]
+    return chosen[:limit]
 
 
 def _mechanical(records, exact):
@@ -264,14 +321,18 @@ def summary(records, excluded, pairs, groups, exact, chosen):
     tiers = Counter(r["tier"] for r in records.values())
     exact_sets, extra, strict_sets, strict_extra = _mechanical(records, exact)
     by_kind = Counter(kind for pair in pairs for kind in pair["kinds"])
+    duplicates = sum(pair["duplicate"] for pair in pairs)
     return [
-        "# duplicate candidates (read-only, current project)",
+        "# duplicate candidates and related records (read-only, current project)",
         f"records compared: {len(records)} (working={tiers['working']} durable={tiers['durable']})",
         f"records left out: {_counts(excluded, sorted(excluded))}",
-        f"candidate pairs: {len(pairs)}",
+        f"duplicate candidates: {duplicates} pairs (bodies overlap: {OVERLAP_JACCARD:.0%} of all their"
+        f" {PIECE}-character pieces, or {OVERLAP_CONTAINED:.0%} of the shorter one's)",
+        f"related records: {len(pairs) - duplicates} pairs (something else in common; not duplicates)",
         f"  by evidence (a pair can have several): {_counts(by_kind, EVIDENCE_ORDER)}",
         f"  by strongest evidence: {_counts(Counter(p['strongest'] for p in pairs), EVIDENCE_ORDER)}",
-        f"groups over {MAX_BUCKET} records, not expanded into pairs: {len(groups)}",
+        f"groups over {MAX_BUCKET} records, not expanded into pairs: {len(groups)}"
+        f" (bodies overlap in {sum('body-overlap' in kinds for _ids, kinds in groups)})",
         f"body identical except whitespace: {exact_sets} sets, {extra} extra records"
         f" (same type and source too: {strict_sets} sets, {strict_extra} extra)",
         f"review sample: {len(chosen)} of {REVIEW_PAIRS} pairs"
@@ -289,12 +350,13 @@ def review_document(mem_path, records, pairs, groups, exact, chosen, counts):
     """The private page a person reads and fills in."""
     show = f"python3 {shlex.quote(str(mem_path))} show"
     lines = [
-        "# 중복 후보 검토",
+        "# 중복 후보와 관련 기록 검토",
         "",
         "비공개 파일입니다. 기록 ID와 제목이 들어 있으니 저장소·메시지·모델 입력에 넣지 마세요.",
         "본문 칸은 싣지 않습니다. 다만 '(본문 첫 줄)'로 표시한 제목은 본문 일부입니다.",
         "판정 칸은 사람이 적습니다(같음 / 다름 / 모름). 이 도구는 판정하지 않고 기억을 바꾸지 않습니다.",
-        "제목이 같아도 본문이 반대 지시일 수 있으니 두 기록을 읽고 정하세요.",
+        "중복 후보는 본문이 실제로 겹치는 쌍이고, 관련 기록은 제목·주제·출처 같은 것만 같은 쌍입니다.",
+        "본문이 겹쳐도 반대 지시일 수 있으니 두 기록을 읽고 정하세요.",
         "",
         "```",
         *counts,
@@ -308,6 +370,7 @@ def review_document(mem_path, records, pairs, groups, exact, chosen, counts):
             body = (f"원문 다름 (첫 차이 {raw}, 길이 {pair['lengths'][0]}/{pair['lengths'][1]}; "
                     + ("기호·대소문자·공백을 접으면 같음)" if norm is None else f"접은 뒤 첫 차이 {norm})"))
         lines += ["", f"## {number}. 판정(사람):", "",
+                  f"- 구분: {'중복 후보' if pair['duplicate'] else '관련 기록'}",
                   f"- 근거: {', '.join(pair['evidence'])}", f"- 본문: {body}"]
         if pair["audience_differs"]:
             lines.append("- 주의: 적용 대상(unit·field·repo)이 서로 다름")

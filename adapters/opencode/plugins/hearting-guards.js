@@ -2072,23 +2072,6 @@ function collectPreflight(command, args, kept = "") {
   return [result.stdout, result.stderr].filter(Boolean).join("\n").trim()
 }
 
-// A compacted session no longer holds the candidates memory showed it, so its
-// display history is emptied through the one shared mem.py helper (fail-open).
-// A brand-new session ID starts with an empty history on its own.
-function forgetShownCandidates(sessionID) {
-  if (!sessionID || isWorkerSession()) return
-  try {
-    spawnSync(process.env.HEARTING_PYTHON || "python3", [path.join(root, "tools", "memory", "mem.py"),
-      "_seen-reset", "--session-id", sessionID], {
-      cwd: root,
-      env: { ...process.env, AGENT_HOME: root },
-      stdio: "ignore",
-      timeout: 3000,
-      killSignal: "SIGKILL",
-    })
-  } catch {}
-}
-
 function collectCandidates(args) {
   const [prompt, cwd, sid, turn] = args
   const command = [path.join(root, "hooks", "mem-recall-inject.sh"),
@@ -4246,11 +4229,11 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       await afterCompact(ctx, event)
       // The compacted session no longer holds this turn's card or candidates, and its
       // summary is built again, as Claude and Codex do at a compact start. The old one
-      // stays until the new one is there.
+      // stays until the new one is there. The history of shown candidates stays too (D-55);
+      // a new session id starts with an empty one.
       compactedSinceMemory.add(sid)
       turnContextBySession.delete(sid)
       cardBySession.delete(sid)
-      forgetShownCandidates(sid)
     }
     // session.idle fires after each turn (the session is waiting for the user).
     // It refreshes the summary and pane, starts the cycle checkpoint observation and

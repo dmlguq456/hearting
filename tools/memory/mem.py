@@ -122,7 +122,7 @@ from mem_base import (  # noqa: F401
     CANDIDATE_MAX_FTS_TERMS, CANDIDATE_MAX_QUERY_CHARS, CANDIDATE_MAX_RESULTS,
     CANDIDATE_MAX_UTF8_BYTES, CANDIDATE_PROBE_BUDGET_SECONDS, CANDIDATE_SEEN_LOCK_WAIT_SECONDS,
     CANDIDATE_SEEN_MAX_IDS, CANDIDATE_SEEN_SESSIONLESS, CANDIDATE_SEEN_TTL_SECONDS,
-    CAPSULE_LIST_FIELDS, DELIVERY_STATES, DOCTOR_DURABLE_SOFT_CEILING,
+    CAPSULE_LIST_FIELDS, DELIVERY_STATES,
     DOCTOR_WORKING_BLOAT_CEILING, enc_cwd, EXCHANGE_MAX_RUNS, EXCHANGE_NOTICE_REPEAT_SECONDS,
     EXCHANGE_READ_INTERVAL_SECONDS, EXCHANGE_RECEIVE_RETRY_SECONDS, EXCHANGE_RUN_LOCK,
     EXCHANGE_SCHEDULE_LOCK, EXCHANGE_SCOPE_START_SECONDS, EXCHANGE_SPAWN_GRACE_SECONDS,
@@ -2811,7 +2811,7 @@ def _seen_sweep(now, keep=None):
 
 
 def _seen_reset(session_id):
-    """Forget what this session was shown (compact/clear). Returns files removed."""
+    """Forget what this session was shown (``/clear``). Returns files removed."""
     sid = _seen_session(session_id)
     if not sid:
         return 0
@@ -2834,7 +2834,7 @@ def _seen_reset(session_id):
 
 
 def _seen_reset_main(argv):
-    """Hidden ``_seen-reset --session-id ID``: the one reset all three harnesses call."""
+    """Hidden ``_seen-reset --session-id ID``: the reset a bridge calls on ``/clear``."""
     sid = ""
     if "--session-id" in argv:
         try:
@@ -2869,11 +2869,11 @@ def _apply_candidate_receipt_main():
 
 
 def _seen_reset_from_hook_payload(payload):
-    """SessionStart ``source`` compact/clear empties that session's history."""
+    """SessionStart ``source`` clear empties that session's history; a compaction keeps it (D-55)."""
     if not isinstance(payload, dict):
         return
     source = payload.get("source")
-    if not isinstance(source, str) or source.strip().lower() not in ("compact", "clear"):
+    if not isinstance(source, str) or source.strip().lower() != "clear":
         return
     for key in ("session_id", "sessionID", "thread_id", "threadID"):
         sid = payload.get(key)
@@ -2934,9 +2934,14 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                deadline=None, project=None):
     """Expose capsule-only lexical indexes; a session sees each record once.
 
-    The ranked top ``limit`` is chosen exactly as before; the ones this session
-    was already shown are then dropped and their places stay empty. Bodies are
-    neither read nor touched unless MEM_CANDIDATE_BODY=1.
+    Of the ranked top ``limit``, those that carry too little of the prompt
+    (``reach.PROMPT_OVERLAP``) and those this session was already shown are
+    dropped and their places stay empty. Bodies are neither read nor touched
+    unless MEM_CANDIDATE_BODY=1.
+
+    A ``query`` of None searches nothing: the bridge could not tell what to
+    search, and the ``candidate-probe-error`` event, without a query digest, is
+    the only trace.
 
     ``deadline`` (``_probe_clock()`` value) bounds the git and FTS reads of a
     hook probe; past it nothing is shown and no record counts as seen.
@@ -2951,19 +2956,18 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                    else _bounded_project_key(Path.cwd(), deadline))
         if project is None:
             return []
-    query_hash = hashlib.sha256((query or "").encode()).hexdigest()
+    query_hash = "" if query is None else hashlib.sha256(query.encode()).hexdigest()
     deferred = [] if (hook and _candidate_defer_requested()) else None
     limit = max(1, min(int(limit), CANDIDATE_MAX_RESULTS))
     max_bytes = max(1, min(int(max_bytes), CANDIDATE_MAX_UTF8_BYTES))
     rows = []
-    scores = []
+    weak = 0
     lead_body = ""
     notes = {}
-    probe_ok = True
+    probe_ok = query is not None
     want_body = _candidate_body_enabled()
-    terms = _tokenize_query((query or "")[:CANDIDATE_MAX_QUERY_CHARS])[
-        :CANDIDATE_MAX_FTS_TERMS
-    ]
+    import reach
+    terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
     if deadline is not None and _probe_clock() >= deadline:
         return []
     if DB.is_file() and terms:
@@ -2986,26 +2990,24 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 con.execute("BEGIN")  # Keep the optional full body on the same snapshot as its capsule.
                 found = con.execute(
                     "SELECT r.id,r.tier,r.type,COALESCE(r.headline,''),"
-                    "bm25(records_capsule_fts) "
+                    "bm25(records_capsule_fts),r.topics "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
-                    "WHERE records_capsule_fts MATCH ? AND r.status='active' "
-                    f"AND {settled_preference_sql(con, 'r.id')} "
-                    "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
-                    "AND (r.scope='global' OR r.cwd_origin=?) "
-                    # Retired profile records stay archived for an explicit show,
-                    # but are never offered as automatic candidates.
-                    "AND r.type<>'profile' "
-                    f"AND {_recovery_fence_sql('r')} "
-                    f"AND {_unexpired_sql('r')} "
+                    "WHERE records_capsule_fts MATCH ? "
+                    f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
                     (expression, project, today(), limit),
                 ).fetchall()
-                rows = [tuple(row[:4]) for row in found]
-                scores = [row[4] for row in found]
-                if want_body and rows:
-                    second = scores[1] if len(scores) > 1 else 0.0
-                    if scores[0] <= second - CANDIDATE_BODY_MIN_GAP:
+                # A shared record labelled for another repository (``repo:``) is not for this one.
+                here = reach.for_repository(_this_module(), project)
+                found = [row for row in found if here(row[5])]
+                share = reach.prompt_overlap(_this_module(), con, project, terms,
+                                             [row[0] for row in found]) if found else {}
+                rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]
+                weak = len(found) - len(rows)
+                if want_body and rows and rows[0][0] == found[0][0]:
+                    second = found[1][4] if len(found) > 1 else 0.0
+                    if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
                         got = con.execute(
                             "SELECT body FROM records WHERE id=?", (rows[0][0],)
                         ).fetchone()
@@ -3090,7 +3092,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         "project": project, "query_sha256": query_hash,
         "result_count": len(result_ids), "result_ids": result_ids,
         "output_utf8_bytes": len(context.encode("utf-8")),
-        "suppressed_count": suppressed, "body_count": body_count,
+        "weak_count": weak, "suppressed_count": suppressed, "body_count": body_count,
     }
     pending = {
         "seen": pending_seen,
@@ -5393,15 +5395,28 @@ def migrate(apply=False, cleanup_native=False, cleanup_archive=None, all_project
 def near_dup_groups(con, where=None, params=()):
     """Return near-duplicate groups from one pass over selected records.
 
-    key = (tier, scope, norm_body(body)[:80])
-    Each returned ID list has more than one member. ``where`` and ``params``
-    pass through to db_iter_records; None selects all records.
+    ``where`` and ``params`` pass through to db_iter_records; None selects all records.
     """
-    seen = {}
-    for meta, body in db_iter_records(con, where, params):
-        key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
-        seen.setdefault(key, []).append(meta["id"])
-    return [ids for ids in seen.values() if len(ids) > 1]
+    return _near_dup_rows(db_iter_records(con, where, params))
+
+
+def _near_dup_rows(rows):
+    """ID lists of ``(meta, body)`` rows of one tier and scope that open with the same 80 normalized
+    characters and whose bodies really overlap (``duplicate_candidates.overlaps``); an opening alone is a
+    template, not a repeat. The opening keeps this cheap enough for a session start; ``mem duplicates``
+    compares every body."""
+    import duplicate_candidates
+    opening = {}
+    for meta, body in rows:
+        norm = norm_body(body)
+        opening.setdefault((meta.get("tier"), meta.get("scope"), norm[:80]), {})[meta["id"]] = norm
+    groups = []
+    for norms in opening.values():
+        if len(norms) > 1:
+            repeated = {rid for pair in duplicate_candidates.overlaps(norms) for rid in pair}
+            if repeated:
+                groups.append([rid for rid in norms if rid in repeated])
+    return groups
 
 
 def _visible_record(con, rid, all_projects=False, include_superseded=False):
@@ -5608,10 +5623,68 @@ def consume(rid):
         con.close()
 
 
-def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downgrade=False):
+# A record that only keeps how a promise ended opens by saying so ("[이행 2026-12-22 …]", "해결:",
+# "done (…)"; a noun that merely starts with the word, "완료 알림은 …", is no such opening) and closes by
+# saying that nothing is left. Only that statement puts it aside: the promise it replaced is out of sight
+# already, so work left in a record taken for finished would be gone from every reader. One more finished
+# record shown costs a line.
+_ENDED_OPENING = re.compile(
+    r"\W*(?:(?:이행|해결|완료)(?:됨|함|했음|했다|됐다)?(?: 확인)?|(?:done|fulfilled|resolved|completed)\b)"
+    r"\s*(?:[\]():：]|—|\d{4}-\d|\d{1,2}[-/]\d|\Z)", re.I)
+_QUOTATION = re.compile(r"「[^」]*」|『[^』]*』|\"[^\"\n]*\"|“[^”\n]*”")
+# The whole last sentence: said of one part ("검토 쪽은 남은 것 없음"), or with anything after it, it does
+# not speak for the record.
+_NOTHING_LEFT = re.compile(
+    r"(?:\A\W*\[[^\]\n]*\]|(?<=[.!?。])\s|\n)\s*(?:(?:남은|더 볼|더 할) (?:것|일|약속|문제)(?:은|이|도)? ?없(?:음|다|습니다)"
+    r"|nothing (?:is )?left(?: to do)?|no follow-?up(?: needed)?)[\s.!]*\Z", re.I)
+# With that statement, any of these outside a quotation still keeps the record shown.
+_SOMETHING_LEFT = re.compile(
+    r"남은|남아|남음|남긴|남겨|아직|미확인|미완|미결|예정|대기|보류|이어지|이어서|넘김|넘겼|맡김|맡겼"
+    r"|(?:진행|정정|확인|검토|작업|수정|학습) ?중"
+    r"|나중|후속|다음|해야|할 일|하지 않|못 |못했|안 됨|안 했|기다|필요"
+    r"|\b(?:left|remain\w*|pending|yet|still|to-?do|wait\w*|until|partly|partial\w*"
+    r"|later|next|follow-?up|except|but)\b", re.I)
+# Rules, choices and open work are never put aside by how they are worded.
+_NEVER_AN_ENDING = ("preference", "user-correction", "convention", "decision", "feedback", "lesson", "profile",
+                    "backlog", "task", "todo", *_OBLIGATION_TYPES)
+
+
+def says_it_ended(rtype, headline, body):
+    """True when a record's own words say its matter ended and that nothing is left (memory-system D-97)."""
+    if rtype in _NEVER_AN_ENDING or not _ENDED_OPENING.match(headline or ""):
+        return False
+    text = _QUOTATION.sub(" ", body or "")
+    closing = _NOTHING_LEFT.search(text)
+    if not closing:
+        return False
+    # A headline nobody wrote is the body's own beginning.
+    title = "" if _retry_text(body).startswith(_retry_text(headline)) else _QUOTATION.sub(" ", headline)
+    return not _SOMETHING_LEFT.search(f"{title}\n{text[:closing.start()]}")
+
+
+def _put_ending_aside(con, rid, closed_type):
+    """Tag the record that closed a promise as found by search only, when its own words say it ended.
+
+    Its session wrote that ending, so no reader needs the line again. Taking the closing back (delete this
+    record, then ``activate`` the promise) takes the tag with it. An older release ignores the tag."""
+    import reach
+    state = _record_state(con, rid)
+    tags = list(state.get("tags") or [])
+    if (closed_type not in _OBLIGATION_TYPES or any(str(tag).startswith(reach.SEARCH_ONLY_TAG) for tag in tags)
+            or not says_it_ended(state.get("type"), state.get("headline"), state.get("body"))):
+        return False
+    con.execute("UPDATE records SET tags=? WHERE id=?",
+                (json.dumps([*tags, f"{reach.SEARCH_ONLY_TAG}done"], ensure_ascii=False), rid))
+    _capture_v2_operation(con, "put", post_ids=[rid], reason="search-only")
+    return True
+
+
+def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downgrade=False, closes=False):
     """Replace a visible active record after checking the caller's guard under the write lock.
 
     Only a tidy undo marker may retire a direct preference without another direct instruction.
+    ``closes`` (a session's own ``mem supersede``) puts aside a record that says how the promise it
+    replaces ended. A tidy batch says that itself (``search_only``) and undoes it itself.
     """
     if rid == by_rid:
         print("[supersede] refused self-reference")
@@ -5676,8 +5749,11 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         )
         if before_commit is not None:
             before_commit(con, operation["op_id"])
+        aside = closes and _put_ending_aside(con, target, old_meta.get("type"))
         con.commit()
         print(f"[supersede] {rid} → {target}")
+        if aside:
+            print(f"[supersede] {target} says how it ended: recall finds it, nothing shows it by itself")
         _append_write_event("supersede", rid, tier=old_meta.get("tier"),
                             scope=old_meta.get("scope"), rtype=old_meta.get("type"),
                             snippet=f"superseded_by={target}")
@@ -5731,8 +5807,38 @@ def activate(rid, *, guard=None, before_commit=None):
         con.close()
 
 
+# A kept replacement becomes durable in its last days, today included, not after its last one: a device
+# whose release does not know the rule deletes the record as soon as it expires, and this change has to
+# reach that device first.
+KEEP_REPLACEMENT_DAYS = 3
+
+
+def _kept_replacements(con):
+    """Working records at the end of their life that a record without an end was replaced by.
+
+    Deleting one would leave that record pointing at nothing, so expiry makes it durable instead, and with
+    it every replacement after it. A chain whose records all expire goes as a whole, on whatever days; a
+    pending record never expires."""
+    limit = (datetime.date.fromisoformat(today()) + datetime.timedelta(days=KEEP_REPLACEMENT_DAYS)).isoformat()
+    ends = "tier='working' AND expires IS NOT NULL AND delivery_state!='pending'"
+    ending = {rid: (expires, successor) for rid, expires, successor in con.execute(
+        f"SELECT id,expires,superseded_by FROM records WHERE {ends}")}
+    lasting, waiting = set(), [target for (target,) in con.execute(
+        f"SELECT superseded_by FROM records WHERE status='superseded' AND superseded_by IS NOT NULL AND NOT ({ends})")]
+    while waiting:
+        rid = waiting.pop()
+        if rid in ending and rid not in lasting:
+            lasting.add(rid)
+            waiting.append(ending[rid][1])
+    return {rid for rid in lasting if ending[rid][0] < limit}
+
+
 def lifecycle(apply=False, dup_scan=True):
     """Report or apply working-record expiry; optionally flag durable near-duplicates.
+
+    A working record that a record without an end was replaced by becomes durable instead of being
+    deleted (``_kept_replacements``). Only its tier and expiry change, so two devices that do this on
+    different days write the same state.
 
     The background exchange passes ``dup_scan=False``: it only has to make the
     expiry the read side already hides real, not rescan the whole store.
@@ -5742,9 +5848,18 @@ def lifecycle(apply=False, dup_scan=True):
     try:
         if apply:
             con.execute("BEGIN IMMEDIATE")
+        kept_rows = [con.execute("SELECT id,scope,type,expires FROM records WHERE id=?", (rid,)).fetchone()
+                     for rid in sorted(_kept_replacements(con))]
+        for rid, _scope, _rtype, expires in kept_rows:
+            print(f"  [keep] {rid} (expires {expires}; an older record was replaced by it) → durable")
+            if apply:
+                con.execute("UPDATE records SET tier='durable', expires=NULL WHERE id=?", (rid,))
+                _capture_v2_operation(con, "put", post_ids=[rid], reason="graduate")
         # Expired working records.
-        expired_rows = list(db_iter_records(
-            con, "tier='working' AND expires IS NOT NULL AND expires < ?", (today(),)))
+        kept_ids = {row[0] for row in kept_rows}
+        expired_rows = [(meta, body) for meta, body in db_iter_records(
+            con, "tier='working' AND expires IS NOT NULL AND expires < ?", (today(),))
+            if meta["id"] not in kept_ids]
         # Flag durable near-duplicates.
         dups = near_dup_groups(con, "delivery_state!='pending'") if dup_scan else []
 
@@ -5786,6 +5901,8 @@ def lifecycle(apply=False, dup_scan=True):
             con.commit()
             _graveyard_flush(graveyard_lines)
             actor = _write_actor(default="lifecycle")
+            for rid, scope, rtype, _expires in kept_rows:
+                _append_write_event("graduate", rid, tier="durable", scope=scope, rtype=rtype, actor=actor)
             for meta, body in expired_ok:
                 _append_write_event("lifecycle-expire", meta["id"], tier=meta.get("tier"),
                                      scope=meta.get("scope"), rtype=meta.get("type"),
@@ -5795,7 +5912,8 @@ def lifecycle(apply=False, dup_scan=True):
             print(f"  [dup-flag] {ids}  (consolidation candidate; not auto-deleted)")
 
         suffix = f"(deleted {deleted})" if apply else ""
-        print(f"  → expired {len(expired_rows)}{suffix} · protected {len(protected)} · dup-flag {len(dups)}")
+        print(f"  → expired {len(expired_rows)}{suffix} · kept as durable {len(kept_rows)} · "
+              f"protected {len(protected)} · dup-flag {len(dups)}")
     finally:
         con.close()
     return [m for m, _ in expired_rows], dups
@@ -8561,17 +8679,6 @@ def doctor(json_output=False):
                           f"{len(stale_pending)} records (oldest {oldest_created}, "
                           f"no auto-expiry): {entries}{more}")
 
-        # Durable soft-ceiling excess by project.
-        over = con.execute(
-            "SELECT cwd_origin, COUNT(*) c FROM records WHERE tier='durable' AND scope='project' "
-            "GROUP BY cwd_origin HAVING c > ?", (DOCTOR_DURABLE_SOFT_CEILING,)).fetchall()
-        if not over:
-            _doctor_check(results, "durable-ceiling", "OK",
-                          f"at or below soft ceiling {DOCTOR_DURABLE_SOFT_CEILING}")
-        else:
-            _doctor_check(results, "durable-ceiling", "WARN",
-                          "; ".join(f"{c}={n}" for c, n in over))
-
         # Graveyard-to-DB parity; live graveyard IDs warrant restore review.
         alive_ids = {r[0] for r in con.execute("SELECT id FROM records").fetchall()}
     finally:
@@ -8696,54 +8803,16 @@ def register_postit(path):
 
 
 # ---------- inject helpers ----------
-def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
-    """Return read-only cleanup-candidate lines using an existing connection.
+def inject_cleanup_candidates(con, encc, max_groups=5):
+    """Read-only cleanup lines, each naming the records to act on: durable near-duplicates of this project,
+    to be read with ``mem show`` and, when they say the same, replaced with ``mem supersede``.
 
-    Surface durable near-duplicates, durable capacity excess, and working records
-    nearing expiry.
-    """
-    lines = []
-
-    # 1. Project-scoped durable near-duplicate groups in one pass. The line carries a record's words, so
-    # it reads behind the fence of every other line a session start shows.
+    A count nobody acts on is no line here. The lines carry a record's words, so they read behind the fence
+    of every other line a session start shows."""
     import reach
-    seen = {}
-    excerpts = {}  # ID to first-line excerpt; no re-query.
-    for meta, body in reach._rows(_this_module(), con, encc, "tier='durable' AND scope='project'"):
-        mid = meta["id"]
-        key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
-        seen.setdefault(key, []).append(mid)
-        if mid not in excerpts:
-            excerpts[mid] = _first_line(body)[:80]
-    dup_groups = [ids for ids in seen.values() if len(ids) > 1]
-    for ids in dup_groups[:max_groups]:
-        snip = excerpts.get(ids[0], "")
-        lines.append(f"- near-dup {ids}: {snip}")
-
-    # 2. Project-scoped durable capacity excess.
-    count_row = con.execute(
-        "SELECT COUNT(*) FROM records "
-        "WHERE status='active' AND tier='durable' AND scope='project' AND cwd_origin=?",
-        (encc,)
-    ).fetchone()
-    dur_count = count_row[0] if count_row else 0
-    if dur_count > soft_ceiling:
-        lines.append(f"- durable {dur_count} > soft ceiling {soft_ceiling}; consider consolidation")
-
-    # 3. Working records expiring within the next three days.
-    today_str = today()
-    deadline = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()
-    soon_row = con.execute(
-        "SELECT COUNT(*) FROM records "
-        "WHERE status='active' AND tier='working' AND cwd_origin=? "
-        "AND expires IS NOT NULL AND expires > ? AND expires <= ?",
-        (encc, today_str, deadline)
-    ).fetchone()
-    soon_count = soon_row[0] if soon_row else 0
-    if soon_count > 0:
-        lines.append(f"- {soon_count} working record(s) near expiry; review graduation or extension")
-
-    return lines
+    rows = list(reach._rows(_this_module(), con, encc, "tier='durable' AND scope='project'"))
+    bodies = {meta["id"]: body for meta, body in rows}
+    return [f"- near-dup {ids}: {_first_line(bodies[ids[0]])[:80]}" for ids in _near_dup_rows(rows)[:max_groups]]
 
 
 SESSION_START_REPEAT_SECONDS = 120
@@ -8841,7 +8910,7 @@ def _inject_seen(session_id, project, ids):
         pass
 
 
-def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, always_chars, snippet_chars):
+def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars):
     """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules."""
     import structure
     entries = []
@@ -8878,10 +8947,6 @@ def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, always_chars,
         for line in ("## 🧹 Cleanup signals (manual cleanup pass)",
                      *(line[:snippet_chars + 40] for line in signals), ""):
             _append_inject_line(entries, line)
-    # Surface only the count of masked injection-flagged records.
-    if flagged_cnt > 0:
-        _append_inject_line(entries, f"⚠️ injection-flagged {flagged_cnt} (excluded from recall/inject; inspect false positives)")
-        _append_inject_line(entries, "")
     left_out = {**chosen["left_out"], "cleanup": signal_count - len(signals)}
     omitted = [f"{name} {count}" for name, count in left_out.items() if count]
     if omitted:
@@ -8931,13 +8996,6 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
         stale = _exchange_stale_line(con)
         if stale:
             cleanup_lines.insert(0, "⚠️ " + stale)
-        # Count cwd-scoped injection-flagged working and durable records.
-        flagged_cnt = con.execute(
-            "SELECT COUNT(*) FROM records "
-            "WHERE status='active' AND (tier='working' OR (tier='durable' AND scope='project'))"
-            " AND cwd_origin=? AND injection_flag=1",
-            (encc,)
-        ).fetchone()[0]
     finally:
         con.close()
 
@@ -8956,7 +9014,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     widths = range(snippet_chars, 39, -5)
     for kept, full, width in [(signals, snippet_chars, snippet_chars),
                               *((alerts, snippet_chars, n) for n in widths), *((alerts, n, widths[-1]) for n in widths)]:
-        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), flagged_cnt,
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
                                             always_chars=full, snippet_chars=width)
         if max_chars <= 0 or len("\n".join(line for line, _ in entries)) <= max_chars:
             break
@@ -12185,7 +12243,8 @@ def _cli_main():
                    help="Include historical superseded records")
 
     ca = sub.add_parser("candidates", help="Expose bounded active capsule indexes")
-    ca.add_argument("query")
+    ca.add_argument("query", nargs="?",
+                    help="what to search; none: the bridge could not tell, which is noted as a probe error")
     ca.add_argument("--limit", type=_recall_limit, default=CANDIDATE_MAX_RESULTS)
     ca.add_argument("--max-bytes", type=int, default=CANDIDATE_MAX_UTF8_BYTES)
     ca.add_argument("--runtime")
@@ -12547,7 +12606,7 @@ def _cli_main():
     elif args.cmd == "consume":
         sys.exit(0 if consume(args.id) else 1)
     elif args.cmd == "supersede":
-        sys.exit(0 if supersede(args.id, args.by_id) else 1)
+        sys.exit(0 if supersede(args.id, args.by_id, closes=True) else 1)
     elif args.cmd == "activate":
         sys.exit(0 if activate(args.id) else 1)
     elif args.cmd == "recovery-records":
@@ -12636,8 +12695,7 @@ def _cli_main():
     elif args.cmd == "inject":
         hook_payload = {}
         if args.hook:
-            # SessionStart hands its JSON to stdin; compact/clear mean the
-            # model's context lost what the display history says it saw.
+            # SessionStart hands its JSON to stdin; clear starts the conversation over.
             hook_payload = _hook_stdin_payload()
             _seen_reset_from_hook_payload(hook_payload)
         inject(hook=args.hook, payload=hook_payload, session_id=args.session_id)

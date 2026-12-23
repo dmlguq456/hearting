@@ -119,8 +119,10 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
     outputs to look for -- the relocated name of a borrowed part, or the part
     output the catalog maps an external input to. The input's own name is
     always tried first, so a sealed source replays through `sealed.get`.
-    `made` are files earlier nodes of this graph write: such a name never means a prior
-    cycle's file, and reaches the node by the hand-on of the stage before it.
+    `made` are files earlier nodes of this graph write, a borrowed part's under the names it
+    declares: such a name never means a prior cycle's file, and reaches the node by the
+    hand-on of the stage before it. A plan's extra stage is not counted: its names are only
+    those of the stage it is shaped on.
     """
     producers = {}
     for candidate in base_nodes.values():
@@ -567,7 +569,8 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
         else:
             node["inputs"], sources = _compose_inputs(
                 origin_nodes, source_of[node_id], kept, find_input, alternates,
-                made={out for prior in nodes for out in prior["outputs"]})
+                made={out for prior in nodes if not prior.get("plan_stage")
+                      for out in meta[prior["id"]]["originals"]})
         if sources:
             node["input_sources"] = sources
             if set(sources) & set(input_names):

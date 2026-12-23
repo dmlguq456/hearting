@@ -933,16 +933,9 @@ def _write_runner_control(lock_fd: int, payload: bytes) -> None:
 
 
 def peer_state_root() -> Path:
-    # Lazy import keeps the shared store independent of peer-message's CLI load.
-    import importlib.util
-
-    path = Path(__file__).with_name("peer-message.py")
-    spec = importlib.util.spec_from_file_location("_peer_obligations_message", path)
-    if spec is None or spec.loader is None:
-        raise ObligationError("peer-state-root-unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return Path(module.peer_state_root()).resolve()
+    # Lazy import keeps the shared store independent of peer-message's CLI load. The module is
+    # loaded once: a store built per waiting message loaded it again each time (48 ms, 12-24).
+    return Path(_delivery_peer_module().peer_state_root()).resolve()
 
 
 def state_root_identity(path: str | Path) -> tuple[int, int] | None:
@@ -1463,13 +1456,15 @@ def retain_registered_notice(jobs, record):
 
 
 def _delivery_peer_module():
-    spec = importlib.util.spec_from_file_location(
-        "_peer_obligations_session_notice", Path(__file__).with_name("peer-message.py"))
-    module = sys.modules.get(spec.name)
-    if module is None:
+    name, path = "_peer_obligations_session_notice", Path(__file__).with_name("peer-message.py")
+    module = sys.modules.get(name)
+    if getattr(module, "__file__", None) != str(path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ObligationError("peer-state-root-unavailable")
         module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
+        sys.modules[name] = module  # Only once whole: another thread never reads a half-loaded one.
     return module
 
 
@@ -1752,11 +1747,13 @@ def _registered_delivery_bindings(message, roots=None, *, received_only=False,
                 if isinstance(item, dict)}):
         return
     try:
-        row = (current_attempt_row(jobs, binding["attempt_id"]) if read_context is None else
-               current_attempt_row(jobs, binding["attempt_id"], read_context=read_context))
         storage, delivery_id = binding["storage_recipient"], binding["delivery_id"]
         record = pending.read(root, storage, delivery_id)
-        if (row is None or not record or record.get("delivery_id") != delivery_id
+        if not record:
+            return  # Retired: the whole registry is not opened to say so.
+        row = (current_attempt_row(jobs, binding["attempt_id"]) if read_context is None else
+               current_attempt_row(jobs, binding["attempt_id"], read_context=read_context))
+        if (row is None or record.get("delivery_id") != delivery_id
                 or row.attempt_id not in record.get("attempt_ids", [])
                 or record.get("recipient_kind") != binding.get("carrier")
                 or record.get("recipient_digest") != pending.recipient_digest(storage)
@@ -2642,7 +2639,7 @@ class ObligationStore:
     def get(self, duty_id: str) -> dict | None:
         return _read_record(self._record_path(duty_id))
 
-    def message_delivery_terminal(self, message: dict) -> bool:
+    def message_delivery_terminal(self, message: dict, states=("complete", "cancelled")) -> bool:
         """Read the exact message duty, which may have settled without a receipt.
 
         Compatibility bool: an unreadable duty record reads as not terminal.
@@ -2650,11 +2647,11 @@ class ObligationStore:
         message_delivery_terminal_strict instead.
         """
         try:
-            return self.message_delivery_terminal_strict(message)
+            return self.message_delivery_terminal_strict(message, states)
         except (OSError, ValueError):
             return False
 
-    def message_delivery_terminal_strict(self, message: dict) -> bool:
+    def message_delivery_terminal_strict(self, message: dict, states=("complete", "cancelled")) -> bool:
         """Exact-duty terminal check that raises on an unreadable duty record.
 
         A genuinely missing duty (get returns None) is False (deliverable); only
@@ -2664,7 +2661,7 @@ class ObligationStore:
         duty_id = "message-" + message["ref"]
         record = self.get(duty_id)
         return (record is not None and record.get("id") == duty_id
-                and record.get("state") in {"complete", "cancelled"}
+                and record.get("state") in states
                 and record["intent"].get("kind") == "message"
                 and _message_intent_matches_transfer(record, message))
 
