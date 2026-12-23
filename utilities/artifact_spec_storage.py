@@ -113,6 +113,8 @@ def held_at(path, *, dir_fd=None, parts=(), directories=None):
 
 def read_bytes(path):
     """`Path(path).read_bytes()`, not repeated inside `held_reads` while unchanged."""
+    if _HELD.get() is None:
+        return Path(path).read_bytes()
     held = held_at(path)
     if held is not None:
         return held[0]
