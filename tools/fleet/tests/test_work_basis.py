@@ -249,6 +249,67 @@ class SameIdAcrossWorkersTest(Fixture):
                          ("same", "earlier", "earlier"))
         self.assertIn("재개 때 교정 알림: " + THIRD, self.screen())
 
+    def share(self, body, *topics, headline=None):
+        """One shared preference; returns its id."""
+        self.mem_run("add", "durable", "preference", body, "--scope", "global", "--headline", headline or body,
+                     *[part for topic in topics for part in ("--topic", topic)])
+        con = sqlite3.connect(self.store / "memory.db")
+        rid = con.execute("SELECT id FROM records WHERE body=?", (body,)).fetchone()[0]
+        con.close()
+        return rid
+
+    def test_a_resumed_worker_without_labels_hears_what_changed_in_the_shared_rules(self):
+        """A conductor holds the records for everyone in full and the latest preferences by title alone."""
+        everyone = self.share("모두에게: 재지 않은 것은 재지 않았다고 적는다.", "audience:all")
+        same, renamed, replaced, private = (
+            self.share(body, headline=f"공통 규칙 {n}") for n, body in enumerate(
+                ("표의 단위는 칸마다 적지 않고 머리글에 한 번만 적는다.", "회의 글은 결론부터 쓰고 까닭은 그 아래에 둔다.",
+                 "그림의 글씨는 본문의 글씨보다 작지 않게 한다.", "내보내는 파일의 이름에는 만든 날짜를 넣는다.")))
+        args = SimpleNamespace(worker_type="owner", unit=None, route_file=str(self.route_file), owner_route_binding=None,
+                               worktree=str(self.work), completion_gate=None, artifact_root=str(self.tmp),
+                               attempt_id="att-lead")
+        self.assertEqual(WB._work_style_labels(args), ())
+        section = WB.unit_bootstrap_prompt(args, "conduct", dict(os.environ))
+        block = WB.parse_delivered_memory("Intro\n" + section + "Assignment:\nx\n", "att-lead")
+        self.assertEqual({r["id"]: (r["form"], r["body"]) for r in block["records"]},
+                         {everyone: ("body", "모두에게: 재지 않은 것은 재지 않았다고 적는다."),
+                          **{rid: ("title", f"공통 규칙 {n}") for n, rid in enumerate((same, renamed, replaced, private))}})
+        self.attempt("att-lead", "Intro\n" + section + "Assignment:\nx\n", session="fresh", worker_type="owner")
+
+        def changes(attempt="att-lead", to="att-lead-2"):
+            return WB.memory_changes_block(self.jobs, attempt, attempt_id=to, labels=[], worktree=self.work)
+
+        self.assertEqual(changes(), "")
+        # A body behind an unchanged title is not news to a worker that only ever held the title.
+        self.sql("UPDATE records SET body='공통 규칙 0의 고친 본문.' WHERE id=?", same)
+        self.assertEqual(changes(), "")
+        self.sql("UPDATE records SET body='모두에게: 고친 말.' WHERE id=?", everyone)
+        self.sql("UPDATE records SET headline='공통 규칙 1은 이제 다르다' WHERE id=?", renamed)
+        newer = self.share("그림의 글씨는 본문의 글씨와 똑같은 크기로 맞춘다.")
+        self.mem_run("supersede", replaced, "--by", newer)
+        # What becomes the person's own from here on is not told, changed or not.
+        self.sql("UPDATE records SET headline='본창에서만 볼 말', topics='[\"audience:main\"]' WHERE id=?", private)
+        said = changes()
+        self.assertIn(f"- {everyone} [이후 갱신] 모두에게: 고친 말.", said)
+        self.assertIn(f"- {replaced} → {newer} [이후 대체] 그림의 글씨는 본문의 글씨와 똑같은 크기로 맞춘다.", said)
+        self.assertEqual(said.count("[이후 "), 2)                   # the third does not fit this turn's notice
+        self.assertNotIn("본창에서만", said)
+        self.assertNotIn(private, said)
+
+        def resumed(attempt, before, block):
+            turn = f"Dispatch metadata:\n- x\n\n{block}\n\nRequest for this turn:\ngo\n"
+            self.attempt(attempt, turn, session="resumed", continues_attempt_id=before, worker_type="owner")
+
+        # The next turn starts from what this one was told, and hears what was left over.
+        resumed("att-lead-2", "att-lead", said)
+        said = changes("att-lead-2", "att-lead-3")
+        self.assertEqual(said.count("[이후 "), 1)
+        self.assertIn(f"- {renamed} [이후 갱신] ", said)
+        resumed("att-lead-3", "att-lead-2", said)
+        self.assertEqual(changes("att-lead-3", "att-lead-4"), "")
+        self.sql("UPDATE records SET body='또 고친 말.' WHERE id=?", newer)
+        self.assertIn(f"- {newer} [이후 갱신] 또 고친 말.", changes("att-lead-3", "att-lead-4"))
+
     def test_a_title_only_delivery_is_not_shown_as_the_body(self):
         rid = self.prefer(FIRST)
         text = self.prompt_text("att-title")
