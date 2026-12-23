@@ -229,8 +229,8 @@ def _parse(raw: bytes) -> Dict[str, Any]:
         raise MetaError("json-invalid", exc.code) from exc
 
 
-def _membership(root: Path) -> Dict[str, Dict[str, Any]]:
-    return {row["cycle_id"]: row for row in producer.list_cycle_records(root)
+def _membership(root: Path, prior: Optional[Mapping[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    return {row["cycle_id"]: row for row in producer.list_cycle_records(root, prior=prior)
             if isinstance(row.get("cycle_id"), str)}
 
 
@@ -491,7 +491,7 @@ class MetaDoc:
 
 class Workspace:
     def __init__(self, root: Path, *, now: Optional[float], actor_by: str, session: Optional[str],
-                 reason: str, locked: bool) -> None:
+                 reason: str, locked: bool, prior: Optional[Mapping[str, Any]] = None) -> None:
         self.root = Path(root).resolve()
         self.now = now
         self.actor_by = actor_by
@@ -501,7 +501,7 @@ class Workspace:
         self.root_id, self.repo_id = _root_ids(self.root)
         self.txn = H.new_transaction_id()
         self.stamp = producer._rfc3339(now)
-        self.members = _membership(self.root)
+        self.members = _membership(self.root, prior)
         self.events: List[Dict[str, Any]] = []
         self.warnings: List[str] = []
         self.metas: Dict[str, MetaDoc] = {}
@@ -984,6 +984,7 @@ def run_write(root: Path, mutate: Callable[[Workspace], Any], *, dry_run: bool =
         result = mutate(ws)
         return {"status": "dry-run", "files": [row[0] for row in _targets(ws)], "changes": ws.diff(),
                 "pending_recovery": len(pending_intents(root)), "warnings": ws.warnings, "result": result}
+    prior = producer.cycle_records_before_lock(root)
     try:
         lock = admission._acquire_lock(
             root, admission.LOCK_TIMEOUT_DEFAULT if lock_timeout is None else lock_timeout)
@@ -991,7 +992,8 @@ def run_write(root: Path, mutate: Callable[[Workspace], Any], *, dry_run: bool =
         raise MetaError("admission-busy") from exc
     try:
         recovered = recover_locked(root)
-        ws = Workspace(root, now=now, actor_by=actor_by, session=session, reason=reason, locked=True)
+        ws = Workspace(root, now=now, actor_by=actor_by, session=session, reason=reason, locked=True,
+                       prior=prior)
         result = mutate(ws)
         outcome = commit(ws)
     finally:
