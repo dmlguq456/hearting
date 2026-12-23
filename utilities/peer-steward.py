@@ -9313,12 +9313,26 @@ RUNNER_REST_LIMIT_S = 30.0
 RUNNER_WATCH_REST_LIMIT_S = 5.0
 
 
-def _woken_duties(store, passed, read_context):
+def _completion_ready(duty, read_context):
+    """Whether this registered duty's attempt has ended and left the completion record to carry."""
+    import dispatch_pending_delivery as pending
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    try:
+        jobs = Path(identity["jobs"])
+        row = read_context.current_attempt_row(jobs, identity["attempt_id"])
+        return bool(row is not None and row.status == "done" and pending.record_path(
+            jobs.parent, row.metadata["parent_sid"], row.metadata["delivery_id"]).is_file())
+    except Exception:  # noqa: BLE001 - what cannot be read is not ready yet
+        return False
+
+
+def _woken_duties(store, passed, unready, read_context):
     """The duties a wake between passes can be about; ``passed`` ran in the last pass.
 
-    A wake names no duty. It comes from the producer of a new duty, or for a message
-    whose recipient may take it now; notices are cheap and always asked. Any other
-    duty the last pass ran waits for the next one."""
+    A wake names no duty. It comes from the producer of a new duty, from the close that
+    made a completion record (one of the ``unready`` duties the last pass found without
+    one), or for a message whose recipient may take it now; notices are cheap and always
+    asked. Any other duty the last pass ran waits for the next one."""
     duties = _runner_duties(store, store.list(fast_active_only=True))
     sessions = _pass_native_sessions(read_context)
     running = None if sessions is None else {
@@ -9341,6 +9355,7 @@ def _woken_duties(store, passed, read_context):
         return [duty for duty in duties
                 if duty["id"] not in passed
                 or (duty.get("intent") or {}).get("kind") in {"session-notice", "run-notice"}
+                or duty["id"] in unready and _completion_ready(duty, read_context)
                 or may_go_now(duty)]
 
 
@@ -9439,12 +9454,14 @@ def cmd_obligation_runner(args):
         except Exception:
             pass
 
-    def answer_wake(passed):
-        """Run what a wake can be about, so that the rest it interrupted can go on."""
+    def answer_wake(passed, unready):
+        """Run what a wake can be about, so that the rest it interrupted can go on.
+
+        True when an armed watch's result now waits on bound work."""
         store.begin_read_pass()
         try:
             read_context = PeerReadContext(registry_append_only=True)
-            woken = _woken_duties(store, passed, read_context)
+            woken = _woken_duties(store, passed, unready, read_context)
             if woken:
                 _reconcile_obligations(
                     store, woken, read_context=read_context, retry_state=duty_retry_state,
@@ -9455,7 +9472,10 @@ def cmd_obligation_runner(args):
             store.end_read_pass()
         with contextlib.suppress(Exception):
             root = _watch_root()
-            publish_watches({"watch_root": root, "watches": tuple(_watch_entries(root))})
+            snapshot = {"watch_root": root, "watches": tuple(_watch_entries(root))}
+            publish_watches(snapshot)
+            return _watch_readiness_pending(snapshot)
+        return False
 
     terminal_handoff_scan = True
     terminal_handoff_duties = []
@@ -9510,6 +9530,9 @@ def cmd_obligation_runner(args):
                 duties.append(duty)
         duties = _runner_duties(store, duties)
         passed = accepted_notice_ids | {duty["id"] for duty in duties}
+        unready = {duty["id"] for duty in duties
+                   if (duty.get("intent") or {}).get("kind") == "registered-batch"
+                   and not _completion_ready(duty, read_context)}
         observation_context = ObservationContext()
         handled_notice_ids = set(accepted_notice_ids)
         active_generation = [_active_index_generation(store)]
@@ -9664,7 +9687,8 @@ def cmd_obligation_runner(args):
                         pass
                 if time.monotonic() >= rest_until:
                     break
-                answer_wake(passed)
+                if answer_wake(passed, unready):
+                    rest_until = min(rest_until, time.monotonic() + RUNNER_WATCH_REST_LIMIT_S)
                 ready_fds, _, _ = select.select(
                     wait_fds, [], [], max(0.0, rest_until - time.monotonic()))
         elif wait_fds:
@@ -10164,14 +10188,13 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         "queued" if current.get("state") in {"pending", "queued"} else "unverified")
     reason = result.get("reason") or "awaiting-exact-receiver-ref"
     if outcome != "true" and (producer_binding is None or (
-            producer_binding.get("schema") == peer_message._SESSION_NOTICE_PRODUCER_SCHEMA
-            and binding is not None and result.get("hold") and current.get("state") == "pending")):
-        # A session notice (a Fleet answer, a run notice) whose shell window turned it away for
-        # a reason of its own (a popup, a draft, a turn) keeps its message duty from this first
-        # refusal, as an ordinary send does: every runner pass then retries it, and the host's
-        # wake when the window frees reaches it at once. Before, the duty waited for the notice
-        # courier's next turn over this recipient (12-11: two minutes). Any other outcome keeps
-        # the notice checkpoint's own recovery.
+            binding is not None and result.get("hold") and current.get("state") == "pending")):
+        # A runtime row (a Fleet answer, a run notice, a completion) whose shell window turned it
+        # away for a reason of its own (a popup, a draft, a turn) keeps its message duty from this
+        # first refusal, as an ordinary send does: every runner pass then retries it, and the host's
+        # wake when the window frees reaches it at once. Before, the duty waited for the next turn
+        # over its source duty (12-11: two minutes). Any other outcome keeps the source duty's own
+        # recovery.
         _schedule_message_obligation(current, duty_target, pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     # The receipt/via names name the path actually taken, not the attachment
