@@ -600,7 +600,9 @@ clean exit within the window whose log tail matches a limit/auth `DEATH_PATTERN`
 closes its own `jobs.log` row to `done,note=dead-<reason>[,reset=<x>]`, writes
 `usage-reset.opencode` under the canonical dispatch state root (the
 registry's parent directory, SD-112 §13.33.2 — never a release-relative path;
-SD-16 cache), and surfaces `early_death=`/`row_closed=`. It
+SD-16 cache), and surfaces `early_death=`/`row_closed=`. The window ends early once
+the log shows the model answering: a `text`, `reasoning` or `tool_use` part (`step_start`
+precedes the answer), or a supervised owner's `dispatch.supervisor.model-response` line. It
 also adds a `jobs_lock` flock so the SD-15 row-rewrite and concurrent appends cannot interleave.
 No retry — detection/closure/surfacing only.
 
