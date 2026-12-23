@@ -719,7 +719,7 @@ BACKLOG_WORDS = {"updated": "updated", "old": "old document", "none": "No backlo
 # 1 first; else none: the panel puts the item after the ranked ones, the newest first).  A wrong value leaves that cell undecided and the document opens.
 KIND_MARKS = {"fix": "FIX", "task": "TASK", "note": "NOTE", None: "TBD"}
 KIND_STYLES = {"fix": "lvl_y", "task": "lvl_g", "note": "dim", None: "dim"}
-STATE_MARKS = {"discuss": "Discuss", "ready": "Ready", "waiting": "Waiting", None: "—"}
+STATE_MARKS = {"discuss": "Discuss", "ready": "Ready", "waiting": "Waiting", "installed": "Installed", None: "—"}
 BOARD_STYLES = ("sect", "dim", "soft", "loc_repo", "lvl_y", "lvl_g")   # the styles the board's rows are painted in (the host paints them)
 
 
@@ -729,7 +729,7 @@ def _backlog_items():
 
 
 def parse_backlog(lines, detail=True):
-    """``{title, updated, groups}`` of a backlog document's lines; ``groups`` is ``[{name, topics, items}]`` and an item
+    """``{title, updated, groups, counts}`` of a backlog document's lines (``counts``: ``backlog_items.counts``'s); ``groups`` is ``[{name, topics, items}]`` and an item
     ``{text, kind, state, topic, area, area_key, date, priority, source, note, lines, detail, has_detail, at}`` (``utilities/backlog_items.py``'s job, its title
     and heading with the markdown taken off: ``text`` is ``(empty)`` for a bullet with no words; ``topic`` its topic's name or ``None``; ``topics`` the
     topic names the group's jobs stand under, in the order they first do).  ``lines`` (with ``detail``) are the
@@ -750,7 +750,7 @@ def parse_backlog(lines, detail=True):
         groups.append({"name": group["heading"] if topics else key_campaign, "key_campaign": key_campaign,
                        "topics": topics, "items": items})
     title = project_status._plain(parsed["title"]) if parsed["title"] else ""
-    return {"title": title, "updated": parsed["updated"], "groups": groups}
+    return {"title": title, "updated": parsed["updated"], "groups": groups, "counts": _backlog_items().counts(parsed)}
 
 
 def _backlog_rows(parsed):
@@ -766,29 +766,25 @@ def _backlog_rows(parsed):
 
 
 def _newest(rows):
-    """The rows newest first: the latest date first, the same date in the document's order, no date last."""
+    """The rows newest first: the latest date first, the same date in the document's order, no date last; the installed ones after them all."""
     import datetime
-    return sorted(rows, key=lambda row: (row[1]["date"] is None, -datetime.date.fromisoformat(row[1]["date"]).toordinal() if row[1]["date"] else 0,
+    return sorted(rows, key=lambda row: (row[1]["state"] == "installed", row[1]["date"] is None, -datetime.date.fromisoformat(row[1]["date"]).toordinal() if row[1]["date"] else 0,
                                          row[1]["at"]))
 
 
 def backlog_counts(parsed):
-    """``{fix, task, note, tbd, discuss, ready, waiting}``: the number of items of each kind (``tbd``: none) and of each state."""
-    counts = {"fix": 0, "task": 0, "note": 0, "tbd": 0, "discuss": 0, "ready": 0, "waiting": 0}
-    for group in parsed["groups"]:
-        for item in group["items"]:
-            counts[item.get("kind") or "tbd"] += 1
-            if item.get("state"):
-                counts[item["state"]] += 1
-    return counts
+    """``{fix, task, note, tbd, discuss, ready, waiting}``: the items left of each kind (``tbd``: none) and state, and ``installed`` where
+    there are some (installed, not seen working yet: beside the others, never in them)."""
+    counts = parsed["counts"]
+    return {name: counts[name] for name in ("fix", "task", "note", "tbd", "discuss", "ready", "waiting") + (("installed",) if counts["installed"] else ())}
 
 
 def backlog_total(parsed):
-    return sum(len(group["items"]) for group in parsed["groups"])
+    return parsed["counts"]["total"]
 
 
 def backlog_topics(parsed):
-    """Named topics with items, in first-seen order, shared by the panel badge and board.
+    """Named topics with items, in first-seen order: the board's (the number of topics shown is ``counts``'s, of those with an item left).
     Repeated headings in one campaign share a topic. The same name in different campaigns counts separately.
     """
     return list(dict.fromkeys((group["name"], name) for group in parsed["groups"] for name in group.get("topics") or []))
@@ -848,7 +844,7 @@ def backlog_board(parsed, old=False, now=None, cut=False, limit=None):
         for row, (campaign, name) in zip(items, pairs):
             row.append(index.get((campaign, name), -1))
         answer["topics"] = topics
-        answer["counts"] = dict(counts, topics=len(topics))
+        answer["counts"] = dict(counts, topics=parsed["counts"]["topics"])
     return answer
 
 
@@ -937,7 +933,7 @@ def backlog_view(root, own, width, now=None, want_list=False):
 
     def listing(limit=None):
         return backlog_board(parsed, old, now, cut, limit)
-    listing.total = backlog_total(parsed)
+    listing.total = sum(len(group["items"]) for group in parsed["groups"])      # (the rows there are to send, the installed ones with them)
     listing.board = True
     return make, listing, view
 
@@ -1019,7 +1015,7 @@ def panel_backlog_items(parsed, own, first=BACKLOG_ITEMS):
     ``ready``, ``waiting`` or ``""``; ``area`` the area's name or ``""``; ``date`` ``YYYY-MM-DD`` or ``""`` (the panel's drawing takes the
     four values as they are; the priority itself is not drawn, so it is not sent); ``key`` is the item's key on the board.  ``own`` is not
     used: the order is the document's, the same for every folder."""
-    chosen = sorted(_backlog_rows(parsed), key=lambda row: _panel_order(row[1]))[:first]
+    chosen = sorted((row for row in _backlog_rows(parsed) if row[1]["state"] != "installed"), key=lambda row: _panel_order(row[1]))[:first]
     items = [{"mark": "", "kind": item["kind"] or "tbd", "state": item["state"] or "", "area": item["area"] or "", "date": item["date"] or "",
               "text": transcript.clean(item["text"])[:PANEL_TEXT], "key": key} for _campaign, item, key in chosen]
     return items, backlog_total(parsed)
@@ -1030,7 +1026,7 @@ def panel_ranked_topics(parsed):
     ranks = {}
     for group in parsed["groups"]:
         for item in group["items"]:
-            if item.get("topic"):
+            if item.get("topic") and item["state"] != "installed":
                 key = (group["name"], item["topic"])
                 order = _panel_order(item)
                 if key not in ranks or order < ranks[key]:
@@ -1094,8 +1090,7 @@ def panel_lists(cwd, view, have=None, now=None):
                 parsed = parse_backlog(lines, detail=False)
                 items, total = panel_backlog_items(parsed, own)
                 counts = backlog_counts(parsed)
-                topics = backlog_topics(parsed)
-                counts["topics"] = len(topics)
+                topics = counts["topics"] = parsed["counts"]["topics"]
                 counts["items"] = total     # 12-02: the records tab's BACKLOG head, `topics · items`
                 topic_rows = panel_ranked_topics(parsed) if topics else None    # (12-03: a document with no topic shows its jobs)
             out["backlog"] = {"sign": sign, "has_doc": has, "items": items, "total": total, "more": more is True, "counts": counts}

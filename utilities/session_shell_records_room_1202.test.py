@@ -50,7 +50,7 @@ const MEM=[[LONG[0],'decision','10m'],['Short one','preference','1h'],[LONG[1],'
 const ITEMS=['Fit long titles','Fold the strip','Count the jobs','Keep the frame','Name the tabs','Sixth item','Seventh item','Eighth item']
   .map((text,i)=>({key:'i:'+i,mark:'',text,kind:['fix','task','note','task'][i%4],state:['discuss','ready','waiting',''][i%4],date:'2026-11-'+String(20+i)}));
 const backlog=c=>c.backlog==='none'?undefined:{word:'BACKLOG',has_doc:true,total:128,more:c.more===true,
-  counts:{fix:20,task:90,note:10,tbd:8,topics:39,...(c.backlog==='old'?{}:{items:128})},items:ITEMS.slice(0,c.items??8)};
+  counts:{fix:20,task:90,note:10,tbd:8,topics:39,...(c.backlog==='old'?{}:{items:128}),...(c.installed===undefined?{}:{installed:c.installed})},items:ITEMS.slice(0,c.items??8)};
 const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P('hearting')],selected:[P('Opus high')],context_side:[P('52%')],
   session_title:'Records room',now:'Comparing the records tab',route_count:c.routes??4,route_total:c.routes??4,routes:Array.from({length:c.routes??4},(_,i)=>route(i)),
   ...(c.label?{route_label:c.label}:{}),requests:requests(c.requests??2),
@@ -148,6 +148,16 @@ class RecordsRoom(unittest.TestCase):
         # A partial read marks both counts; short of cells the head is the topic badge as before.
         self.assertRegex(more["rows"][find(more["rows"], "BACKLOG 39+")], r"^│ +BACKLOG 39\+ · 128\+ +│$")
         self.assertRegex(narrow["rows"][find(narrow["rows"], "BACKLOG +39")], r"^│ +BACKLOG \+39 +│$")
+
+    def test_2_the_jobs_installed_and_not_seen_yet_stand_beside_the_pair(self):
+        plain, none, some, tight = render({"tab": "records"}, {"tab": "records", "installed": 0}, {"tab": "records", "installed": 7},
+                                          {"tab": "records", "installed": 7, "width": 26})
+        self.assertEqual(none["json"], plain["json"])
+        at = find(some["rows"], "BACKLOG 39")
+        self.assertRegex(some["rows"][at], r"^│ +BACKLOG 39 · 128 +7 installed +│$")
+        self.assertTrue(next(part for part in some["parts"][at] if "installed" in part["text"])["dim"])
+        self.assertEqual([row for i, row in enumerate(some["rows"]) if i != at], [row for i, row in enumerate(plain["rows"]) if i != at])
+        self.assertRegex(tight["rows"][find(tight["rows"], "BACKLOG 39")], r"^│ +BACKLOG 39 · 128 +│$")        # (it gives way first)
 
     def test_2_the_backend_sends_the_job_count_with_the_topics_and_the_host_passes_it(self):
         from fleet import session_status

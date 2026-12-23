@@ -898,7 +898,7 @@ function listItems(v,most=3){return (Array.isArray(v?.items)?v.items:[]).filter(
 function listCounts(v){const c=v?.counts;if(!c||typeof c!=='object')return null;const out={};
   for(const name of BACKLOG_KINDS){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=c[name];}
   for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
-  for(const name of ['topics','items'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
+  for(const name of ['topics','items','installed'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];   // (12-23 `installed`: not in the others)
   return out;}
 function listTotal(v,items){return Math.max(items.length,Number.isInteger(v?.total)&&v.total>=0?v.total:0);}
 function statusDoc(){
