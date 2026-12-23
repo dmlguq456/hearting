@@ -165,15 +165,18 @@ def capture_launch_permission_projection(args) -> dict[str, object]:
 
 
 def _predecessor_publish_branch(args) -> str | None:
-    """The branch the replaced owner was sealed to publish, or None when no seal names one.
+    """The branch the replaced owner was sealed to publish, or None when no seal of this work names one.
 
     Unreadable evidence keeps the ordinary computation, which admission then judges.
     """
     if getattr(args, "worker_type", None) != "owner" or not getattr(args, "jobs_path", None):
         return None
+    launch = getattr(args, "owner_route_binding", None) or args
     try:
         from dispatch_replacement import sealed_publish_branch
-        return sealed_publish_branch(args.jobs_path, args.automatic_retry_of)
+        return sealed_publish_branch(
+            args.jobs_path, args.automatic_retry_of, worktree=args.worktree,
+            route={key: getattr(launch, key, None) for key in ("route_id", "route_hash", "route_file")})
     except (OSError, ValueError, TypeError, KeyError):
         return None
 

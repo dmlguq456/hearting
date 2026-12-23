@@ -414,13 +414,29 @@ def _sealed_claude_owner(jobs, rows, attempt):
     return sealed if sealed is not None and sealed.get('harness') == 'claude' else None
 
 
-def sealed_publish_branch(jobs, attempt):
+def _same_owner_work(sealed, meta, *, worktree, route):
+    """Whether an owner's seal is for this worktree and for ``route`` or a verified ancestor of it.
+
+    An owner that moved to a continuation route is replaced on that route, so its seal names an
+    ancestor. The caller names the predecessor itself; a seal of other work grants it nothing."""
+    key = 'owner_route' if sealed.get('owner_route_id') else 'route'
+    source = {'route_id': sealed.get(f'{key}_id'), 'route_hash': meta.get(f'{key}_hash')}
+    return bool(source['route_id'] and sealed.get('worktree') == str(Path(worktree).resolve())
+                and DC._retry_route_related(source, route))
+
+
+def sealed_publish_branch(jobs, attempt, *, worktree, route):
     """The branch an owner attempt's sealed rules let it publish, "" when they publish nothing.
 
-    ``None`` when no seal answers: not provably an owner, a Codex seal, whose sandbox grants
-    name no branch, or one taken while a Git operation withheld every commit and push."""
+    ``worktree`` and ``route`` (id, hash and file) are the launch that names the attempt.
+    ``None`` when no seal answers: not provably an owner of the same work, a Codex seal, whose
+    sandbox grants name no branch, or one taken while a Git operation withheld every commit and
+    push."""
     import commit_policy
-    sealed = _sealed_owner(jobs, _rows(registry_text(jobs)), attempt) or {}
+    rows = _rows(registry_text(jobs))
+    sealed = _sealed_owner(jobs, rows, attempt)
+    if sealed is None or not _same_owner_work(sealed, rows[attempt][1], worktree=worktree, route=route):
+        return None
     applied = sealed.get('applied_permissions') or {}
     if (applied.get('commit_policy') or {}).get('may_commit') is False:
         return None

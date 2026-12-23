@@ -541,6 +541,29 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
                 self.assertEqual(self._publications(self._sealed_permissions(result["attempt_id"])), [])
                 self.assertEqual(self._turn_publications(adapter, result["attempt_id"], route), [])
 
+    def test_naming_another_routes_dead_owner_gives_no_publication_to_its_branch(self):
+        # `--automatic-retry-of` is an ordinary launcher argument, so an owner of another route
+        # can name any dead owner. Its rules stay on its own branch.
+        first = self.worktree
+        for adapter in ("claude", "opencode"):
+            with self.subTest(adapter=adapter):
+                self.worktree = first
+                origin, _route, _resume = self._dead_owner_on_a_moved_branch(adapter, start="other-task")
+                self.assertIn("git push origin HEAD:refs/heads/other-task",
+                              self._publications(self._sealed_permissions(origin)))
+                self.worktree = self.root / (adapter + "-second-worktree")
+                subprocess.run(["git", "-C", str(first), "worktree", "add", "-q", "-B", "my-task-" + adapter,
+                                str(self.worktree)], check=True)
+                route = self.route(adapter)
+                forged = unique_attempt_id("att-" + hashlib.sha256(("forged-" + adapter).encode()).hexdigest()[:32])
+                status, output = self.start(adapter, forged, self.request(forged), route=route,
+                                            automatic_retry_of=origin, capture_native=True)
+                self.assertEqual(status, 0, output)
+                published = self._publications(self._sealed_permissions(forged))
+                self.assertIn("git push origin HEAD:refs/heads/my-task-" + adapter, published)
+                self.assertFalse([rule for rule in published if "other-task" in rule])
+                self.assertEqual(self._turn_publications(adapter, forged, route), published)
+
     def test_each_owner_tree_runs_on_the_release_its_launch_resolved(self):
         # Launched through a moving pointer (`<share>/hearting/current`), the owner gets the
         # release the pointer named at launch, as the row records it (OPERATIONS §5.9a), so a
