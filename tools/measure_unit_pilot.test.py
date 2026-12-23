@@ -232,7 +232,7 @@ class MeasureTest(Fixture):
 
 # A line the form review marked as exposed when moved below must stay in the musts section.
 MUSTS = {
-    "qa/code-review": ("Read-only", "spec/pipeline_state.yaml", "**Round 1.** Block (🔴) only reproducible findings", "Round ≥ 2 — closure check",
+    "qa/code-review": ("Read-only", "spec/pipeline_state.yaml", "**Round 1, look first**", "**Round 1.** Block (🔴) only reproducible findings", "Round ≥ 2 — closure check",
                        "`late` ones that meet the bar", "Verdict tokens:", "they are not caps", "Unchanged code is NOT a review target",
                        "A PASS remains attached to the content it reviewed", "reusing command evidence never substitutes"),
     "qa/test": ("stop-on-failure", "Handed-over checks", "Never remove or relocate an existing reviewer", "runtime observation",

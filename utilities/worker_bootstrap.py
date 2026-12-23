@@ -292,21 +292,59 @@ _KEEP_EXISTING = (
 )
 
 
-def maker_owner_prompt(route) -> str:
+# The units, besides every ``dev/*``, that plan, make or code-review work and so carry the person's decisions.
+_DECISION_UNITS = ("plan/plan-author", "design/maker", "qa/code-review")
+
+
+def user_decisions_prompt(worktree) -> str:
+    """Where the person's earlier decisions are and the one rule on them, naming every `USER-DECISIONS.md` Git
+    tracks under the work folder. Reads the index only, never the working tree. No file, no Git or any failure
+    is ``""``: the first instruction stays as it was and the launch goes on."""
+    if not worktree:
+        return ""
+    try:
+        import artifact_context
+        done = subprocess.run(["git", "-C", str(worktree), "ls-files", "-z", "--", ":(glob)**/USER-DECISIONS.md"],
+                              capture_output=True, env=artifact_context._readonly_git_env(), timeout=3, check=False)
+        if done.returncode != 0:
+            return ""
+        paths = [f"`{Path(worktree) / name.decode('utf-8')}`" for name in done.stdout.split(b"\0") if name]
+    except Exception:
+        return ""
+    if not paths:
+        return ""
+    return (f"The user's earlier decisions are recorded in {', '.join(paths)}. Read the lines that cover what you "
+            "touch. Where the Assignment differs from a decision there, keep the decision and name the mismatch in "
+            "your report; where the Assignment quotes the user's own newer words, follow those words. The "
+            "same holds for the expected values of tests that guard a decision.\n\n")
+
+
+def worker_decisions_prompt(args) -> str:
+    """`user_decisions_prompt` for a stage or unit worker that plans, makes or code-reviews; ``""`` for any other.
+    An owner that makes the work gets it through `maker_owner_prompt`."""
+    unit = getattr(args, "unit", None) or ""
+    if getattr(args, "worker_type", None) == "owner" or not (unit in _DECISION_UNITS or unit.startswith("dev/")):
+        return ""
+    return user_decisions_prompt(getattr(args, "worktree", None))
+
+
+def maker_owner_prompt(route, worktree=None) -> str:
     """For an owner that makes the route's work itself (it has no unit text): keep what exists, then the
-    fundamentals of the route's field, the lines a unit gets. ``""`` for a team route's owner, whose
-    stages carry them. Text only."""
+    fundamentals of the route's field, the lines a unit gets, then the person's recorded decisions
+    (`user_decisions_prompt`). ``""`` for a team route's owner, whose stages carry them. Text only."""
     if not one_shot_owner(route):
         return ""
+    decisions = user_decisions_prompt(worktree)
+    over = ", except over the user's earlier decisions named in the last paragraph here" if decisions else ""
     lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
-             "grant no permission; the Assignment wins any conflict. A decision only a person can make goes on "
+             f"grant no permission; the Assignment wins any conflict{over}. A decision only a person can make goes on "
              "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]
     field = _sealed_field(route)
     fundamentals = field_fundamentals(_REPO_ROOT, field)
     if fundamentals:
         lines += [f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):",
                   *(f"- {line}" for line in fundamentals)]
-    return "\n".join(lines) + "\n\n"
+    return "\n".join(lines) + "\n\n" + decisions
 
 
 @functools.lru_cache(maxsize=1)
@@ -2057,7 +2095,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         return ""
     try:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        maker = maker_owner_prompt(route)
+        maker = maker_owner_prompt(route, getattr(args, "worktree", None) or route.get("cwd"))
         import dispatch_stage_advance
         from route_lineage import begins_own_cycle
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
@@ -2946,7 +2984,7 @@ def assignment_prompt(args, task: str, environ) -> str:
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     pass
             steps = owner_route_steps_prompt(args, environ)
-            return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
+            return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
                     f"{plan_prompt}{owner_scope}{steps}{owner_gate_prompt(args)}"
                     f"{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
@@ -2963,7 +3001,7 @@ def assignment_prompt(args, task: str, environ) -> str:
         steps = owner_route_steps_prompt(args, environ)
         plan_leg = plan_leg_prompt(route, getattr(args, 'route_node', None),
                                    getattr(args, 'report_file', None))
-        return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
+        return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
                 f"{assignment_hint(route, getattr(args, 'route_node', None))}"
                 f"{plan_leg}"
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
