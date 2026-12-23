@@ -4,9 +4,13 @@
 An explicit foreground command.  Each batch selects this project's oldest unclassified records (the
 current-read fence, preferences and profiles excluded, records already reviewed left out), gives their
 cards to the same memory worker the conversation tidy uses, and applies its answer with
-``mem tidy-apply``: classification only, kept in the local ``structure_inferred`` table, reversible
-with ``mem tidy-undo <batch>``.  Records, sync and delivery do not change.  A worker session is
-refused.  A failed batch marks its records ``failed`` so the next run moves on to later records.
+``mem tidy-apply``: classification only, kept in local tables, reversible with ``mem tidy-undo <batch>``.
+Records, sync and delivery do not change.  A worker session is refused.  A failed batch marks its
+records ``failed`` so the next run moves on to later records.
+
+Where the user set a list of the project's parts, a record without a topic gets its topic and its part in
+one batch; when none is left, the batches give the other records their part alone (``"fill": "parts"``),
+so undoing one of those takes back parts and nothing else.  Without a list only topics are asked for.
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Optional
 
 HERE = Path(__file__).resolve().parent
@@ -28,7 +33,8 @@ import tidy_decisions as td  # noqa: E402
 
 MAX_BATCH = 40
 MAX_BATCHES = 50
-LOCK_WAIT = 60.0
+LOCK_NOTICE = 5.0       # another tidy is running: say so after this long, then wait for it
+BETWEEN_BATCHES = 1.0   # a tidy already waiting for the lock takes its turn between two batches
 
 
 def _batch_id() -> str:
@@ -43,35 +49,51 @@ def _clamp(value, low, high, default) -> int:
     return max(low, min(high, number))
 
 
-def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_reviewed: bool) -> Optional[dict]:
-    """The structure-mode input document for one batch, read from one snapshot; None when nothing is left."""
+def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_reviewed: bool,
+                exclude=()) -> Optional[dict]:
+    """The structure-mode input document for one batch, read from one snapshot; None when nothing is left.
+    ``exclude``: records an earlier batch of this run already offered."""
     project = td.project_origin(mem, cwd)
 
     def read(con):
         # One committed state, read only: the serving store is not opened for writing (a dry run
         # leaves the database file byte for byte as it was).
+        parts = structure.part_list(mem, con, project)
         ids = structure.select_unclassified(mem, con, project, limit=size, order="oldest",
-                                            include_reviewed=include_reviewed)
+                                            include_reviewed=include_reviewed, exclude=exclude)
+        fill = "" if ids else "parts"
+        if fill:
+            ids = structure.select_without_part(mem, con, project, limit=size, include_reviewed=include_reviewed,
+                                                exclude=exclude)
         if not ids:
             return None
         visible = structure.fence_ids(mem, con, project)
         hist_visible = structure.history_visible_ids(mem, con, project)
-        cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible) for rid in ids]
-        groups = structure.mechanical_groups(mem, con, ids, project, visible=visible)
-        linked = structure.linked_context(mem, con, ids, project, visible=visible, hist_visible=hist_visible)
-        vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible, ids=ids)
+        cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible,
+                                       parts=structure.part_names(parts)) for rid in ids]
+        groups, linked, vocabulary = [], [], []
+        if not fill:
+            groups = structure.mechanical_groups(mem, con, ids, project, visible=visible)
+            linked = structure.linked_context(mem, con, ids, project, visible=visible, hist_visible=hist_visible)
+            vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible, ids=ids)
         offered = [*ids, *(rid for g in groups for rid in g["ids"]), *(c["id"] for c in linked)]
-        return ids, cards, groups, linked, vocabulary, structure.bases_of(con, offered)
+        return parts, fill, cards, groups, linked, vocabulary, structure.bases_of(con, offered)
 
     found = mem._one_committed_state(read)
     if found is None:
         return None
-    _ids, cards, groups, linked, vocabulary, bases = found
-    return {"schema_version": 1, "mode": "structure", "batch_id": batch, "cwd": cwd, "project_key": project,
-            "records": [c for c in cards if c], "topic_vocabulary": vocabulary, "mechanical_groups": groups,
-            "linked_context": linked, "bases": bases,
-            "limits": {"max_classify": MAX_BATCH, "max_topics": structure.MAX_TOPICS_PER_ACTION,
-                       "max_candidates": structure.MAX_CANDIDATES}}
+    parts, fill, cards, groups, linked, vocabulary, bases = found
+    doc = {"schema_version": 1, "mode": "structure", "batch_id": batch, "cwd": cwd, "project_key": project,
+           "records": [c for c in cards if c], "topic_vocabulary": vocabulary, "mechanical_groups": groups,
+           "linked_context": linked, "bases": bases,
+           "limits": {"max_classify": MAX_BATCH, "max_topics": structure.MAX_TOPICS_PER_ACTION,
+                      "max_candidates": structure.MAX_CANDIDATES}}
+    if parts:
+        doc["project_parts"] = structure.offered_parts(parts)
+        doc["limits"]["max_parts"] = structure.MAX_PARTS
+    if fill:
+        doc["fill"] = fill
+    return doc
 
 
 def list_batches(mem, structure, cwd: str) -> int:
@@ -80,17 +102,22 @@ def list_batches(mem, structure, cwd: str) -> int:
     if not rows:
         print("[tidy] 이 프로젝트의 분류 묶음이 없습니다")
         return 0
-    for batch, mode, topics, candidates, reviews, first in rows:
-        extra = f" · 분류만: mem tidy-undo {batch} --classification-only" if mode == "conversation" else ""
-        print(f"[tidy] 묶음 {batch} [{mode}] 주제 {topics} · 후보 {candidates} · 검토 {reviews} · {first}"
-              f" — 되돌리기: mem tidy-undo {batch}{extra}")
+    for row in rows:
+        batch = row["batch"]
+        extra = f" · 분류만: mem tidy-undo {batch} --classification-only" if row["mode"] == "conversation" else ""
+        parts = f"부분 {row['parts']} · " if row["parts"] else ""
+        print(f"[tidy] 묶음 {batch} [{row['mode']}] 주제 {row['topics']} · 후보 {row['candidates']} · {parts}"
+              f"검토 {row['reviews']} · {row['first']} — 되돌리기: mem tidy-undo {batch}{extra}")
     return 0
 
 
 def _mark_failed(mem, structure, doc: dict) -> None:
     rows = [(card["id"], doc["batch_id"], doc["project_key"], "structure", doc["bases"].get(card["id"]), "failed")
             for card in doc["records"] if doc["bases"].get(card["id"])]
-    mem.structure_review_write(rows)
+    if not doc.get("fill"):
+        mem.structure_review_write(rows)
+    if "project_parts" in doc:
+        mem.structure_review_write(rows, parts=[row["part"] for row in doc["project_parts"]])
 
 
 def run_batch(mem, structure, cwd: str, harness: str, doc: dict) -> tuple:
@@ -103,7 +130,7 @@ def run_batch(mem, structure, cwd: str, harness: str, doc: dict) -> tuple:
     allowed = {c["id"] for c in doc["records"]} | {rid for g in doc["mechanical_groups"] for rid in g["ids"]} | {
         c["id"] for c in doc["linked_context"]}
     bundle = runner.Bundle(path, digest, cursors=[], empty=False, unread=[], allowed_ids=allowed)
-    bundle.mode = "structure"
+    bundle.mode, bundle.fill = "structure", doc.get("fill", "")
     item = {"id": batch, "harness": harness, "sid": "", "cwd": cwd, "seat": {}, "origin": "structure"}
     clean = False
     try:
@@ -121,6 +148,16 @@ def run_batch(mem, structure, cwd: str, harness: str, doc: dict) -> tuple:
         runner.end_batch_files(item, run_dir, clean)
 
 
+def _take_lock():
+    """The one tidy lock, waiting for a running tidy as long as the queue's own runner would; None past that."""
+    fd = runner.acquire_runner_lock(LOCK_NOTICE)
+    if fd is None:
+        wait = runner.tunable("LOCK_WAIT")
+        print(f"[tidy] 다른 정리가 실행 중입니다. 끝나기를 기다립니다(최대 {wait / 60:.0f}분)", flush=True)
+        fd = runner.acquire_runner_lock(wait)
+    return fd
+
+
 def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1, dry_run: bool = False,
         include_reviewed: bool = False, list_only: bool = False) -> int:
     if st.is_worker():
@@ -136,31 +173,40 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
         return list_batches(mem, structure, cwd)
     size = _clamp(batch_size, 1, MAX_BATCH, MAX_BATCH)
     count = _clamp(batches, 1, MAX_BATCHES, 1)
+    if dry_run:  # reads one snapshot and writes nothing, so it needs no turn of its own
+        doc = build_input(mem, structure, cwd, _batch_id(), size=size, include_reviewed=include_reviewed)
+        if doc is None:
+            print("[tidy] 미분류 기록 없음")
+            return 0
+        raw = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+        what = ("부분만 · " if doc.get("fill") else "주제와 부분 · ") if "project_parts" in doc else ""
+        print(f"[tidy] dry-run: 대상 {len(doc['records'])}건 · 카드 {len(doc['records'])} · {what}"
+              f"묶음 {raw} bytes — 기억은 바뀌지 않았습니다")
+        return 0
     code = 0
-    for _number in range(count):
-        fd = runner.acquire_runner_lock(LOCK_WAIT)
+    offered: set = set()
+    for number in range(count):
+        if number:
+            time.sleep(BETWEEN_BATCHES)
+        fd = _take_lock()
         if fd is None:
-            print("[tidy] 다른 정리가 실행 중입니다. 잠시 뒤 다시 실행하세요", file=sys.stderr)
+            print("[tidy] 다른 정리가 아직 실행 중입니다. 잠시 뒤 같은 명령을 다시 실행하면 이어집니다", file=sys.stderr)
             return 1
         try:
             batch = _batch_id()
-            doc = build_input(mem, structure, cwd, batch, size=size, include_reviewed=include_reviewed)
+            doc = build_input(mem, structure, cwd, batch, size=size, include_reviewed=include_reviewed,
+                              exclude=offered if include_reviewed else ())
             if doc is None:
                 print("[tidy] 미분류 기록 없음")
                 break
-            if dry_run:
-                raw = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
-                print(f"[tidy] dry-run: 대상 {len(doc['records'])}건 · 카드 {len(doc['records'])} · "
-                      f"묶음 {raw} bytes — 기억은 바뀌지 않았습니다")
-                break
+            offered.update(card["id"] for card in doc["records"])
             code, line = run_batch(mem, structure, cwd, harness, doc)
-            print(line)
+            print(line, flush=True)
             if code:
                 break
         finally:
             os.close(fd)
-    if not dry_run:
-        print(report_line(mem, structure, cwd))
+    print(report_line(mem, structure, cwd))
     return code
 
 
@@ -169,9 +215,11 @@ def report_line(mem, structure, cwd: str) -> str:
     doc = mem._one_committed_state(lambda con: structure.report(mem, con, project))
     c = doc["structure"]["projectActive"]
     left = c["unclassifiedUnreviewed"]
+    s = doc["structure"]
+    parts = f" · 부분 {c['withPart']} (남음 {s['withoutPartToOffer']} · 가장 큰 부분 {s['largestPart']})" if s["parts"] else ""
     return (f"[structure] 활성 {c['count']} · 주제 {c['withSubjectTopic']} (추론만 {c['withInferredTopicOnly']}) · "
             f"미분류 남음 {left} · 검토 {c['unclassifiedReviewed']} · 건너뜀 {c['unclassifiedSkipped']} · "
-            f"실패 {c['unclassifiedFailed']} · 묶음 {doc['structure']['inferredBatches']}")
+            f"실패 {c['unclassifiedFailed']} · 묶음 {s['inferredBatches']}{parts}")
 
 
 def main(argv=None) -> int:

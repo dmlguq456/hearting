@@ -10,7 +10,11 @@ two local tables of the same ``memory.db``:
   has that fingerprint is not shown.
 * ``structure_review`` — one row per (record, batch): what the batch decided.
 
-Neither table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
+A project whose user set a list of its parts (``part_list``) has two more: ``structure_part`` (record →
+part, at most two a record) and ``structure_part_review``.  They are tables of their own because a
+release that does not know them would read a new kind in ``structure_inferred`` as a candidate link.
+
+No such table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild, and
 ``PRAGMA user_version`` is not raised, so an older release opening the same store
 ignores them.  Every function takes ``mem`` (the loaded ``mem`` module) and an open
 connection; nothing here imports ``mem``.
@@ -33,12 +37,15 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import unicodedata
 
 import duplicate_candidates
 
 ROUTING_KINDS = ("field", "unit", "repo", "audience")
 INFERRED_TABLE = "structure_inferred"
 REVIEW_TABLE = "structure_review"
+PART_TABLE = "structure_part"
+PART_REVIEW_TABLE = "structure_part_review"
 KIND_TOPIC = "topic"
 KIND_CANDIDATE = "candidate"
 RELATED = "related:"
@@ -47,6 +54,12 @@ MAX_INFERRED_TOPICS = 12
 MAX_RELATED = 5
 MAX_CANDIDATES = 5
 MAX_ARTIFACT_REFS = 4
+MAX_PARTS = 2
+# A project's list of parts is one record: the user's own, edited in one place (``part_list``).
+PARTS_TYPE = "convention"
+PARTS_SOURCE = "project-parts"
+_PART_LINE_RE = re.compile(r"^\s*[-*]\s+(?P<name>.+?)\s*(?:\((?:이전|was)\s*:\s*(?P<former>.*?)\)\s*)?"
+                           r"(?::\s+(?P<about>.*))?$")
 MAX_LINK_CARDS = 5
 MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
@@ -98,6 +111,18 @@ _SCHEMA = (
         basis TEXT NOT NULL, outcome TEXT NOT NULL, at TEXT NOT NULL,
         PRIMARY KEY (record_id, batch))""",
     f"CREATE INDEX IF NOT EXISTS {REVIEW_TABLE}_batch ON {REVIEW_TABLE}(project_key, batch)",
+)
+_PART_SCHEMA = (
+    f"""CREATE TABLE IF NOT EXISTS {PART_TABLE} (
+        record_id TEXT NOT NULL, part TEXT NOT NULL, part_key TEXT NOT NULL, batch TEXT NOT NULL,
+        project_key TEXT NOT NULL, mode TEXT NOT NULL, basis TEXT NOT NULL, created TEXT NOT NULL,
+        PRIMARY KEY (record_id, part_key, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {PART_TABLE}_batch ON {PART_TABLE}(project_key, batch)",
+    f"""CREATE TABLE IF NOT EXISTS {PART_REVIEW_TABLE} (
+        record_id TEXT NOT NULL, batch TEXT NOT NULL, project_key TEXT NOT NULL, mode TEXT NOT NULL,
+        basis TEXT NOT NULL, outcome TEXT NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (record_id, batch))""",
+    f"CREATE INDEX IF NOT EXISTS {PART_REVIEW_TABLE}_batch ON {PART_REVIEW_TABLE}(project_key, batch)",
 )
 
 
@@ -192,17 +217,29 @@ def bases_of(con, ids) -> dict:
     return out
 
 
-def tables_exist(con) -> bool:
+def _held(con, *names) -> list:
+    """The ``names`` that are tables of this store."""
     try:
-        return con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)",
-                           (INFERRED_TABLE, REVIEW_TABLE)).fetchone()[0] == 2
+        found = {name for (name,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                                 f"AND name IN ({','.join('?' * len(names))})", names)}
     except sqlite3.Error:
-        return False
+        return []
+    return [name for name in names if name in found]
+
+
+def tables_exist(con) -> bool:
+    return len(_held(con, INFERRED_TABLE, REVIEW_TABLE)) == 2
 
 
 def ensure_tables(con) -> None:
     """Create the two local tables when missing; ``user_version`` is left as it is."""
     for statement in _SCHEMA:
+        con.execute(statement)
+
+
+def _ensure_part_tables(con) -> None:
+    """Likewise for the two part tables, on a project's first part or part review."""
+    for statement in _PART_SCHEMA:
         con.execute(statement)
 
 
@@ -322,85 +359,246 @@ def inferred_members(mem, con, project, topic=None, *, visible=None) -> dict:
     return {names[key]: ids for key, ids in members.items() if ids}
 
 
+def _review_state(con, table, rid, basis) -> tuple:
+    rows = con.execute(f"SELECT outcome FROM {table} WHERE record_id=? AND basis=? ORDER BY at, rowid",
+                       (rid, basis)).fetchall()
+    if not rows:
+        return "", 0
+    return rows[-1][0], sum(1 for (outcome,) in rows if outcome == "skipped")
+
+
 def review_state(con, rid) -> tuple:
     """``(latest outcome, skipped count)`` of the living review rows bound to the current fingerprint."""
     if not tables_exist(con):
         return "", 0
-    current = record_basis(con, rid)
-    rows = con.execute(f"SELECT outcome FROM {REVIEW_TABLE} WHERE record_id=? AND basis=? ORDER BY at, rowid",
-                       (rid, current)).fetchall()
-    if not rows:
-        return "", 0
-    return rows[-1][0], sum(1 for (outcome,) in rows if outcome == "skipped")
+    return _review_state(con, REVIEW_TABLE, rid, record_basis(con, rid))
+
+
+def _review_write(con, table, rows) -> int:
+    now = _now()
+    count = 0
+    for rid, batch, project_key, mode, basis, outcome in rows:
+        if outcome not in REVIEW_OUTCOMES or not basis:
+            continue
+        cur = con.execute(f"INSERT OR IGNORE INTO {table} VALUES (?,?,?,?,?,?,?)",
+                          (rid, batch, project_key, mode, basis, outcome, now))
+        count += cur.rowcount or 0
+    return count
 
 
 def review_write(con, rows) -> int:
     """Insert ``(record_id, batch, project_key, mode, basis, outcome)`` rows; an existing (record,
     batch) row keeps its first outcome."""
     ensure_tables(con)
-    now = _now()
-    count = 0
-    for rid, batch, project_key, mode, basis, outcome in rows:
-        if outcome not in REVIEW_OUTCOMES or not basis:
-            continue
-        cur = con.execute(f"INSERT OR IGNORE INTO {REVIEW_TABLE} VALUES (?,?,?,?,?,?,?)",
-                          (rid, batch, project_key, mode, basis, outcome, now))
-        count += cur.rowcount or 0
-    return count
+    return _review_write(con, REVIEW_TABLE, rows)
+
+
+def part_review_write(con, rows, names) -> int:
+    """Likewise for the parts, apart from the topics' review.  ``names`` are the parts the worker chose
+    from: a record none of them fitted is offered again once the list names another one."""
+    _ensure_part_tables(con)
+    return _review_write(con, PART_REVIEW_TABLE, [
+        (rid, batch, project_key, mode, _part_basis(basis, names), outcome)
+        for rid, batch, project_key, mode, basis, outcome in rows if basis])
+
+
+_BATCH_TABLES = (INFERRED_TABLE, REVIEW_TABLE, PART_TABLE, PART_REVIEW_TABLE)
 
 
 def batch_projects(con, batch) -> set:
-    if not tables_exist(con):
-        return set()
-    return {row[0] for table in (INFERRED_TABLE, REVIEW_TABLE)
+    return {row[0] for table in _held(con, *_BATCH_TABLES)
             for row in con.execute(f"SELECT DISTINCT project_key FROM {table} WHERE batch=?", (batch,))}
 
 
 def batch_modes(con, batch, project_key) -> set:
-    if not tables_exist(con):
-        return set()
-    return {row[0] for table in (INFERRED_TABLE, REVIEW_TABLE)
+    return {row[0] for table in _held(con, *_BATCH_TABLES)
             for row in con.execute(f"SELECT DISTINCT mode FROM {table} WHERE batch=? AND project_key=?",
                                    (batch, project_key))}
 
 
-def delete_batch(con, batch, project_key) -> tuple:
-    """Delete one batch's rows of one project → (topics, candidates, review rows) removed."""
-    if not tables_exist(con):
-        return 0, 0, 0
-    topics = con.execute(f"DELETE FROM {INFERRED_TABLE} WHERE batch=? AND project_key=? AND kind=?",
-                         (batch, project_key, KIND_TOPIC)).rowcount
-    candidates = con.execute(f"DELETE FROM {INFERRED_TABLE} WHERE batch=? AND project_key=? AND kind=?",
-                             (batch, project_key, KIND_CANDIDATE)).rowcount
-    reviews = con.execute(f"DELETE FROM {REVIEW_TABLE} WHERE batch=? AND project_key=?",
-                          (batch, project_key)).rowcount
-    return topics, candidates, reviews
+def delete_batch(con, batch, project_key) -> dict:
+    """Delete one batch's rows of one project → how many ``topics``, ``candidates``, ``parts`` and
+    ``reviews`` (records looked at) went.  Another batch's rows stay, those of the same record included."""
+    held = _held(con, *_BATCH_TABLES)
+
+    def gone(table, extra="", *params):
+        return con.execute(f"DELETE FROM {table} WHERE batch=? AND project_key=?{extra}",
+                           (batch, project_key, *params)).rowcount if table in held else 0
+
+    return {"topics": gone(INFERRED_TABLE, " AND kind=?", KIND_TOPIC),
+            "candidates": gone(INFERRED_TABLE, " AND kind=?", KIND_CANDIDATE), "parts": gone(PART_TABLE),
+            "reviews": max(gone(REVIEW_TABLE), gone(PART_REVIEW_TABLE))}
 
 
 def batches(con, project_key) -> list:
-    """``[(batch, mode, topics, candidates, reviews, first_created)]`` of one project, oldest first."""
-    if not tables_exist(con):
-        return []
+    """This project's batches, oldest first: ``{"batch", "mode", "topics", "candidates", "parts",
+    "reviews", "first"}``."""
     info = {}
-    for batch, mode, kind, n, first in con.execute(
-            f"SELECT batch, mode, kind, COUNT(*), MIN(created) FROM {INFERRED_TABLE} WHERE project_key=? "
-            "GROUP BY batch, mode, kind", (project_key,)):
-        entry = info.setdefault(batch, {"modes": set(), KIND_TOPIC: 0, KIND_CANDIDATE: 0, "review": 0, "first": first})
-        entry["modes"].add(mode)
-        entry[kind] += n
-        entry["first"] = min(entry["first"], first)
-    for batch, mode, n, first in con.execute(
-            f"SELECT batch, mode, COUNT(*), MIN(at) FROM {REVIEW_TABLE} WHERE project_key=? GROUP BY batch, mode",
-            (project_key,)):
-        entry = info.setdefault(batch, {"modes": set(), KIND_TOPIC: 0, KIND_CANDIDATE: 0, "review": 0, "first": first})
-        entry["modes"].add(mode)
-        entry["review"] += n
-        entry["first"] = min(entry["first"], first)
+
+    def add(field, sql):
+        for batch, mode, n, first in con.execute(sql, (project_key,)):
+            entry = info.setdefault(batch, {"batch": batch, "mode": "structure", "topics": 0, "candidates": 0,
+                                            "parts": 0, "reviews": 0, "first": first})
+            if mode == "conversation":
+                entry["mode"] = mode
+            # A batch reviews one set of records, for their topics, their parts or both.
+            entry[field] = max(entry[field], n) if field == "reviews" else entry[field] + n
+            entry["first"] = min(entry["first"], first)
+
+    held = _held(con, *_BATCH_TABLES)
+    for field, table, kind, at in (("topics", INFERRED_TABLE, KIND_TOPIC, "created"),
+                                   ("candidates", INFERRED_TABLE, KIND_CANDIDATE, "created"),
+                                   ("parts", PART_TABLE, "", "created"), ("reviews", REVIEW_TABLE, "", "at"),
+                                   ("reviews", PART_REVIEW_TABLE, "", "at")):
+        if table in held:
+            only = f" AND kind='{kind}'" if kind else ""
+            add(field, f"SELECT batch, mode, COUNT(*), MIN({at}) FROM {table} WHERE project_key=?{only} GROUP BY batch, mode")
+    return sorted(info.values(), key=lambda entry: (entry["first"], entry["batch"]))
+
+
+# ---------------------------------------------------------------------------
+# Parts of a project (D-89): the user's list, and the parts tidy gave its records
+# ---------------------------------------------------------------------------
+
+def part_key(name) -> str:
+    return " ".join(unicodedata.normalize("NFC", name).split()).casefold() if isinstance(name, str) else ""
+
+
+def part_list(mem, con, project) -> list:
+    """This project's parts as its user set them: ``[{"part", "about", "former"}]``, ``[]`` without a list.
+
+    The list is one record of the project (type ``PARTS_TYPE``, source ``PARTS_SOURCE``) and each of its
+    lines ``- name: what belongs there`` is a part; the rest is prose.  ``- name (was: old; older)`` keeps
+    what was filed under a former name.  Another project's list and a record a current read may not serve
+    (superseded, flagged, in conflict) are no list."""
+    case = duplicate_candidates.exclusion_case(mem, con)
+    row = con.execute(f"SELECT r.body FROM records r WHERE r.scope='project' AND r.cwd_origin=? AND r.type=? "
+                      f"AND r.source=? AND ({case})='' ORDER BY r.updated DESC, r.rowid DESC LIMIT 1",
+                      (project, PARTS_TYPE, PARTS_SOURCE, mem.today())).fetchone()
+    out, seen = [], set()
+    for line in str(row[0] or "").splitlines() if row else ():
+        found = _PART_LINE_RE.match(line)
+        name = " ".join(found.group("name").split()) if found else ""
+        if not 0 < len(name) <= TOPIC_DISPLAY_MAX or _CONTROL_RE.search(name) or part_key(name) in seen:
+            continue
+        seen.add(part_key(name))
+        out.append({"part": name, "about": " ".join((found.group("about") or "").split()),
+                    "former": [old.strip() for old in (found.group("former") or "").split(";") if old.strip()]})
+    return out
+
+
+def offered_parts(parts) -> list:
+    """The list as the tidy worker gets it: each name with what belongs there."""
+    return [{"part": entry["part"], **({"about": entry["about"]} if entry["about"] else {})} for entry in parts]
+
+
+def part_names(parts) -> dict:
+    """``{key: name on the list}`` for every name that stands for one part now: the listed ones, and a
+    former name exactly one part gives."""
+    names = {part_key(entry["part"]): entry["part"] for entry in parts}
+    former = defaultdict(set)
+    for entry in parts:
+        for old in entry["former"]:
+            former[part_key(old)].add(entry["part"])
+    for key, owners in former.items():
+        if key not in names and len(owners) == 1:
+            names[key] = next(iter(owners))
+    return names
+
+
+def _part_basis(basis, names) -> str:
+    raw = json.dumps([basis, sorted({part_key(name) for name in names})], ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def parts_of(con, rid, names) -> list:
+    """``[(part, batch)]`` of ``rid``: rows bound to its current fingerprint whose name is still one of
+    ``names`` (``part_names`` of its project's list), shown as the list spells it now."""
+    if not names or not _held(con, PART_TABLE):
+        return []
+    out = {}
+    for key, batch in con.execute(f"SELECT part_key, batch FROM {PART_TABLE} WHERE record_id=? AND basis=? "
+                                  "ORDER BY created, rowid", (rid, record_basis(con, rid))):
+        if key in names:
+            out.setdefault(names[key], batch)
+    return list(out.items())
+
+
+def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
+    """File one record under ``parts`` inside the caller's transaction → ``{"error", "parts", "dropped"}``.
+
+    The one place a part is written.  The record must be this project's own and hold the fingerprint the
+    worker saw; a name that is not on this project's list, read here, is dropped, and so is what goes past
+    ``MAX_PARTS`` a record.  The row holds the list's spelling, never the worker's."""
+    result = {"error": "", "parts": [], "dropped": []}
+    row = con.execute("SELECT scope, cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
+    if row is None or tuple(row) != ("project", project_key):
+        result["error"] = "nonexistent" if row is None else "other-project"
+        return result
+    if basis != record_basis(con, rid):
+        result["error"] = "stale-input"
+        return result
+    names = part_names(part_list(mem, con, project_key))
+    have = {part for part, _batch in parts_of(con, rid, names)}
+    now = _now()
+    for given in parts:
+        name = names.get(part_key(given))
+        why = ("not-in-list" if not name else "already-present" if name in have
+               else "record-part-cap" if len(have) >= MAX_PARTS else "")
+        if why:
+            result["dropped"].append(("parts", why))
+            continue
+        _ensure_part_tables(con)
+        con.execute(f"INSERT OR IGNORE INTO {PART_TABLE} VALUES (?,?,?,?,?,?,?,?)",
+                    (rid, name, part_key(name), batch, project_key, mode, basis, now))
+        have.add(name)
+        result["parts"].append(name)
+    return result
+
+
+def part_members(mem, con, project, *, visible=None) -> dict:
+    """``{part: [ids]}`` of the visible records of ``project``, every listed part in the list's order."""
+    parts = part_list(mem, con, project)
+    names = part_names(parts)
+    members = {entry["part"]: [] for entry in parts}
+    if not members or not _held(con, PART_TABLE):
+        return members
+    visible = fence_ids(mem, con, project) if visible is None else visible
+    held = {rid for (rid,) in con.execute(f"SELECT DISTINCT record_id FROM {PART_TABLE} WHERE project_key=?", (project,))}
+    for rid in sorted(held & set(visible)):
+        for part, _batch in parts_of(con, rid, names):
+            members[part].append(rid)
+    return members
+
+
+def part_records(mem, con, project, name) -> list:
+    """Ids of the visible records of the part ``name`` stands for, ``[]`` when it names none."""
+    part = part_names(part_list(mem, con, project)).get(part_key(name))
+    return part_members(mem, con, project)[part] if part else []
+
+
+def select_without_part(mem, con, project, *, limit=None, include_reviewed=False, exclude=()) -> list:
+    """Ids of this project's visible records tidy may classify that have no part, oldest first, topic or
+    not; ``[]`` without a list.  A record already looked at with this list is left out, as in
+    ``select_unclassified``."""
+    parts = part_list(mem, con, project)
+    names = part_names(parts)
+    listed = [entry["part"] for entry in parts]
+    reviewed = _held(con, PART_REVIEW_TABLE) and not include_reviewed
     out = []
-    for batch, entry in info.items():
-        mode = "conversation" if "conversation" in entry["modes"] else "structure"
-        out.append((batch, mode, entry[KIND_TOPIC], entry[KIND_CANDIDATE], entry["review"], entry["first"]))
-    return sorted(out, key=lambda row: (row[5], row[0]))
+    rows = _fence_rows(mem, con, project) if parts else {}
+    for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
+        if limit is not None and len(out) >= limit:
+            break
+        if rid in exclude or parts_of(con, rid, names):
+            continue
+        if reviewed:
+            outcome, skipped = _review_state(con, PART_REVIEW_TABLE, rid, _part_basis(record_basis(con, rid), listed))
+            if outcome in SETTLED_OUTCOMES or skipped >= MAX_SKIPS:
+                continue
+        if not classify_problem(mem, con, rid, project):
+            out.append(rid)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -470,9 +668,11 @@ def classify_problem(mem, con, rid, project) -> str:
     reason = exclusion_reason(mem, con, rid, project)
     if reason:
         return {"superseded": "inactive", "pending": "pending-protected"}.get(reason, reason)
-    rtype = con.execute("SELECT type FROM records WHERE id=?", (rid,)).fetchone()[0]
+    rtype, source = con.execute("SELECT type, source FROM records WHERE id=?", (rid,)).fetchone()
     if rtype in NOT_CLASSIFIED_TYPES:
         return f"{rtype}-excluded"
+    if (rtype, source) == (PARTS_TYPE, PARTS_SOURCE):
+        return "parts-list-excluded"
     return ""
 
 
@@ -643,7 +843,8 @@ def _link_summary(mem, con, rid, visible, hist_visible) -> list:
     return out
 
 
-def record_card(mem, con, rid, *, visible, hist_visible) -> dict:
+def record_card(mem, con, rid, *, visible, hist_visible, parts=None) -> dict:
+    """What the tidy worker sees of one record; ``parts``: ``part_names`` of its project's list."""
     row = con.execute("SELECT id, tier, type, created, headline, body, tags, entities, artifact_refs, source, "
                       "topics, links FROM records WHERE id=?", (rid,)).fetchone()
     if row is None:
@@ -664,6 +865,9 @@ def record_card(mem, con, rid, *, visible, hist_visible) -> dict:
     if inferred["topics"] or inferred["candidates"]:
         card["inferred"] = {"topics": [t for t, _b in inferred["topics"]],
                             "candidates": [c for c, _b in inferred["candidates"] if c in visible]}
+    held = [part for part, _b in parts_of(con, rid, parts)]
+    if held:
+        card.setdefault("inferred", {"topics": [], "candidates": []})["parts"] = held
     return card
 
 
@@ -921,6 +1125,8 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
     index = shared_items(mem, con, project, visible)
     mechanical = {rid for rid in active if mechanical_candidates(mem, con, rid, project, visible=visible, index=index)}
     preferences = sum(1 for rid in active if rows[rid]['type'] == 'preference')
+    by_part = part_members(mem, con, project, visible=visible)
+    with_part = set().union(*by_part.values())
     review = {}
     for rid in active:
         review[rid] = review_state(con, rid)
@@ -944,7 +1150,8 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
                                    if k not in subject and k not in canon and k not in explicit}),
             unclassifiedReviewed=len(reviewed), unclassifiedFailed=len(failed), unclassifiedSkipped=len(skipped),
             unclassifiedUnreviewed=len(unclassified - reviewed - failed - skipped),
-            preferencesExcluded=sum(1 for k in group if rows[k]['type'] == 'preference'))
+            preferencesExcluded=sum(1 for k in group if rows[k]['type'] == 'preference'),
+            withPart=len(group & with_part))
 
     groups = defaultdict(set)
     for rid in active:
@@ -960,7 +1167,8 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
         inferredBatches=len(batches(con, project)), preferencesExcluded=preferences,
         subjectTopicGroups=len(groups), groupsWithTwoPlus=sum(len(m) > 1 for m in groups.values()),
         groupsMultiType=sum(len({rows[k]['type'] for k in m}) > 1 for m in groups.values()),
-        groupsWithPast=with_past)
+        groupsWithPast=with_past, parts=len(by_part), largestPart=max(map(len, by_part.values()), default=0),
+        withoutPartToOffer=len(select_without_part(mem, con, project)))
     return {"legacy": legacy, "structure": structure}
 
 

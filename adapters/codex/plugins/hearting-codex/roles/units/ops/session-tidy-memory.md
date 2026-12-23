@@ -56,7 +56,7 @@ only — no Markdown fence, no prose:
   {"kind": "add", "type": "decision", "tier": "durable", "body": "...",
    "topics": ["memory-structure"], "related": ["<id>"], "candidates": ["<id>"]},
   {"kind": "supersede", "old_id": "<existing id>", "body": "...", "topics": ["..."]},
-  {"kind": "classify", "record_id": "<id>", "topics": ["..."], "candidates": ["<id>"]},
+  {"kind": "classify", "record_id": "<id>", "topics": ["..."], "candidates": ["<id>"], "parts": ["<listed name>"]},
   {"kind": "reinforce", "target_id": "<existing id>"},
   {"kind": "add", "type": "preference", "tier": "durable", "body": "...", "origin": "direct",
    "evidence": {"session": "<sid>", "quote": "<the user's words, verbatim>"}, "topics": ["field:docs"]},
@@ -137,7 +137,8 @@ only — no Markdown fence, no prose:
   sample titles; `inferred` marks a name only an earlier tidy gave, a candidate name and not
   evidence), `recent_unclassified` (cards of the last 21 days without a topic),
   `linked_context` (records outside the batch linked to it; use them only as `related` or
-  `candidates` targets), and in structure mode `records` and `mechanical_groups`.
+  `candidates` targets), `project_parts` (only where the user listed this project's parts: each
+  name with what belongs there), and in structure mode `records` and `mechanical_groups`.
 - Output: on `add`/`supersede`, `topics` (at most 3) and `candidates` (input ids, at most 5)
   are stored as inferred classification apart from the record; `related` (at most 5) lists
   input ids the conversation itself connects; `artifact_refs` at most 4. `classify` takes
@@ -149,11 +150,19 @@ only — no Markdown fence, no prose:
   titles). Types, dates, the project name and routing labels such as `field:`/`unit:` are not
   topics. When unclear, leave the record unclassified. Shared identifiers are candidates, not
   the same decision.
+- **Parts.** With `project_parts` in the input, also give each `add`, `supersede` and `classify`
+  `parts`: the one listed part the record is about, and a second only when it is as much about that
+  one. Copy the name exactly as listed. A part is where a person would look for the record, so judge
+  by its subject, not by who did the work or which tool it mentions. When none fits, leave `parts`
+  out; any name not on the list is dropped. When a part fits and no topic does, `classify` with
+  `parts` alone. Without `project_parts`, give no `parts`.
+- When the input says `"fill": "parts"`, its `records` already have what topics they get: `classify`
+  every record with `parts` alone, and list in `unclassified` only those no part fits.
 - `related` only for records the conversation connects, not for similar content. Card
   `links` and `history` are usable evidence of the same work. Records with the same text and
   different `field:`/`unit:` labels were split by scope on purpose; do not group them again.
-- When superseding, repeat only those `inferred` topics of the old card that still fit as the
-  new action's `topics`; they do not carry over by themselves.
+- When superseding, repeat only those `inferred` topics and parts of the old card that still fit as
+  the new action's `topics` and `parts`; they do not carry over by themselves.
 - In structure mode (the prompt says so), only classify; when two active records of the same
   work contradict, list them in `conflicts` and supersede nothing. Do not classify preferences.
 

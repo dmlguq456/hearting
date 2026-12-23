@@ -11,6 +11,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import datetime
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -49,6 +50,13 @@ SMART_FINISHER = textwrap.dedent('''\
     elif policy == "classify-records":
         for card in data.get("records", [])[:spec.get("count", 40)]:
             actions.append({"kind": "classify", "record_id": card["id"], "topics": [spec.get("topic", "fixture-topic")]})
+    elif policy == "file-parts":
+        listed = [row["part"] for row in data.get("project_parts", [])]
+        for number, card in enumerate(data.get("records", []) + data.get("recent_unclassified", [])):
+            action = {"kind": "classify", "record_id": card["id"], "topics": [spec.get("topic", "fixture-topic")]}
+            if listed:
+                action["parts"] = [listed[number % len(listed)], "A name of no list"]
+            actions.append(action)
     if spec.get("mode") == "bad-json":
         open(output, "w").write("{not json at all")
     else:
@@ -285,6 +293,92 @@ class StructureCommandTest(StructureRunnerCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.sql("SELECT COUNT(*) FROM records")[0][0], count)
         self.assertEqual(self.pending_count(), 1)
+
+    def set_list(self, *names):
+        result = self.mem("add", "durable", "convention", "The parts of this project.\n" + "".join(
+            f"- {name}: what belongs there\n" for name in names), "--source", "project-parts")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def parts(self):
+        try:
+            return self.sql("SELECT record_id, part, batch FROM structure_part ORDER BY record_id, part")
+        except sqlite3.OperationalError:
+            return []
+
+    def test_with_a_list_unfiled_records_get_both_first_then_the_others_their_part_alone(self):
+        self.set_list("Archive", "Reading room")
+        filed = [self.seed(f"Record number {n} with a topic of its own.", "--topic", "filed-topic") for n in range(2)]
+        unfiled = [self.seed(f"Record number {n} about the archive layout.") for n in range(3)]
+        shared = self.seed("Every report starts with its result.", "--scope", "global", rtype="lesson")
+        self.scenario([], default={"mode": "ok", "policy": "file-parts", "topic": "archive-layout"})
+        dry = self.structure("--dry-run", "--batch-size", "20")
+        self.assertIn("대상 3건 · 카드 3 · 주제와 부분 · ", dry.stdout)
+        run = self.structure("--batches", "5", "--batch-size", "20")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        both, alone = self.saved_input(1), self.saved_input(2)
+        self.assertEqual(sorted(c["id"] for c in both["records"]), sorted(unfiled))
+        self.assertEqual((both.get("fill"), sorted(c["id"] for c in alone["records"])), (None, sorted(filed)))
+        self.assertEqual(both["project_parts"], alone["project_parts"])
+        self.assertEqual(both["project_parts"][0], {"part": "Archive", "about": "what belongs there"})
+        self.assertEqual((alone["fill"], alone["topic_vocabulary"], alone["linked_context"]), ("parts", [], []))
+        self.assertNotIn("fill: parts", self.calls()[0]["prompt"])
+        self.assertIn("fill: parts", self.calls()[1]["prompt"])
+        self.assertEqual(sorted(r for r, _p, _b in self.parts()), sorted(filed + unfiled))
+        self.assertEqual({p for _r, p, _b in self.parts()}, {"Archive", "Reading room"})
+        self.assertEqual(sorted(self.inferred()), sorted((r, "archive-layout") for r in unfiled))   # no topic for the filed
+        self.assertNotIn(shared, json.dumps([both, alone]))
+        self.assertIn("미분류 기록 없음", run.stdout)
+        self.assertIn(" · 부분 5 (남음 0 · 가장 큰 부분 3)", run.stdout)
+        batch = self.parts()[[r for r, _p, _b in self.parts()].index(filed[0])][2]
+        topics = self.sql("SELECT * FROM structure_inferred ORDER BY record_id")
+        listed = next(line for line in self.structure("--list").stdout.splitlines() if batch in line)
+        self.assertIn("주제 0 · 후보 0 · 부분 2 · 검토 2", listed)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.assertEqual(sorted(r for r, _p, _b in self.parts()), sorted(unfiled))
+        self.assertEqual(self.sql("SELECT * FROM structure_inferred ORDER BY record_id"), topics)
+        self.assertIn("부분 2", self.structure("--batches", "1").stdout)      # the undone ones are offered again
+
+    def test_a_failed_parts_batch_moves_on_and_reviewed_records_are_each_offered_once(self):
+        self.set_list("Archive")
+        ids = [self.seed(f"Filed record number {n:02d} for the parts window.", "--topic", "filed-topic") for n in range(3)]
+        self.scenario([], default={"mode": "bad-json"})
+        self.assertEqual(self.structure("--batches", "3", "--batch-size", "2").returncode, 1)
+        self.assertEqual((self.parts(), self.sql("SELECT name FROM sqlite_master WHERE name='structure_review'")), ([], []))
+        self.scenario([], default={"mode": "ok", "policy": "file-parts"})
+        self.assertEqual(self.structure("--batches", "3", "--batch-size", "2").returncode, 0)
+        self.assertEqual(len(self.parts()), 1)
+        self.scenario([], default={"mode": "ok", "policy": "static"})
+        calls = len(self.calls())
+        again = self.structure("--batches", "5", "--batch-size", "1", "--include-reviewed")
+        self.assertEqual((again.returncode, len(self.calls()) - calls), (0, 2), again.stdout)
+        self.assertEqual(len({r for r, _p, _b in self.parts()} | set(ids)), 3)
+
+    def test_a_conversation_tidy_files_new_records_and_an_absent_list_changes_nothing(self):
+        self.seed("Shelves are numbered from the door.")
+        self.tidy("sid-a", "shelves talk", policy="file-parts")
+        self.assertNotIn("project_parts", self.saved_input(1))
+        self.assertEqual(self.parts(), [])
+        self.set_list("Archive", "Reading room")
+        rid = self.seed("Shelves are painted white.")
+        self.tidy("sid-a", "shelves talk again", policy="file-parts")
+        data = self.saved_input(2)
+        self.assertEqual([row["part"] for row in data["project_parts"]], ["Archive", "Reading room"])
+        self.assertEqual([(r, p) for r, p, _b in self.parts()], [(rid, "Archive")])
+
+    def test_a_running_tidy_is_waited_for_and_the_dry_run_needs_no_turn(self):
+        self.seed("Unfiled record behind another tidy.")
+        self.scenario([], default={"mode": "ok", "policy": "classify-records", "topic": "after-waiting"})
+        lock = self.state / "runner.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with lock.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertIn("대상 1건", self.structure("--dry-run").stdout)
+            refused = self.structure("--batches", "1", HEARTING_TIDY_LOCK_WAIT="0.5")
+            self.assertEqual((refused.returncode, self.inferred()), (1, []))
+            self.assertIn("끝나기를 기다립니다", refused.stdout)
+            self.assertIn("같은 명령을 다시 실행하면 이어집니다", refused.stderr)
+        self.assertEqual(self.structure("--batches", "1").returncode, 0)
+        self.assertEqual(len(self.inferred()), 1)
 
     def test_batch_size_is_capped_at_forty(self):
         for n in range(45):
