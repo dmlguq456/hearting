@@ -9324,6 +9324,43 @@ def _trust_unchanged_ledgers():
 
 
 
+# The longest rest a long pass earns, and the same while a watch's result waits on
+# bound work: only a pass sees that work end, so no wake would cut the rest short.
+RUNNER_REST_LIMIT_S = 30.0
+RUNNER_WATCH_REST_LIMIT_S = 5.0
+
+
+def _woken_duties(store, passed, read_context):
+    """The duties a wake between passes can be about; ``passed`` ran in the last pass.
+
+    A wake names no duty. It comes from the producer of a new duty, or for a message
+    whose recipient may take it now; notices are cheap and always asked. Any other
+    duty the last pass ran waits for the next one."""
+    duties = _runner_duties(store, store.list(fast_active_only=True))
+    sessions = _pass_native_sessions(read_context)
+    running = None if sessions is None else {
+        (row.get("harness"), row.get("sid")) for row in sessions}
+
+    def may_go_now(duty):
+        intent, observation = duty.get("intent") or {}, duty.get("observation") or {}
+        ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
+        if intent.get("kind") != "message" or not isinstance(ref, str) or not ref:
+            return False
+        try:
+            row = peer_message._read_pending(ref)
+            recipient = peer_message.pending_delivery_recipient(row, read_context=read_context)
+        except Exception:  # noqa: BLE001 - a row that cannot be read waits for the next pass
+            return False
+        return bool(recipient and row.get("state") == "pending" and (
+            running is None or (recipient.get("harness"), recipient.get("session_id")) in running))
+
+    with read_context.pinned_lineage():
+        return [duty for duty in duties
+                if duty["id"] not in passed
+                or (duty.get("intent") or {}).get("kind") in {"session-notice", "run-notice"}
+                or may_go_now(duty)]
+
+
 def _owner_scan_proofs(settlement_context, owner_scan):
     """The proofs an unfinished owner scan has made so far, else None (a runner wait signal part)."""
     metrics = getattr(settlement_context, "metrics", None)
@@ -9397,10 +9434,52 @@ def cmd_obligation_runner(args):
         settlement_context.close()
 
     duty_retry_state = {}
+
+    def publish_watches(snapshot):
+        """One complete readiness pass over the armed watches."""
+        if not runner_incarnation:
+            return
+        try:
+            # Service work may have changed jobs.log. Pin this publish's own
+            # generation before selecting rows so every owner gate in it sees
+            # the same full view.
+            readiness_context = PeerReadContext(registry_append_only=True)
+            # One lineage observation serves every pane of this publish
+            # pass (each pane otherwise re-stats every seat ledger).
+            # ... and one /proc walk for the liveness of every pane's bound work
+            # (publishing is observe-only; a walk per pane read ~1,400 pids each).
+            with _runner_watch_registry_scope(snapshot), readiness_context.pinned_lineage(), \
+                    _observation_process_scope():
+                _publish_watch_readiness(
+                    store, snapshot, read_context=readiness_context,
+                    incarnation=runner_incarnation)
+        except Exception:
+            pass
+
+    def answer_wake(passed):
+        """Run what a wake can be about, so that the rest it interrupted can go on."""
+        store.begin_read_pass()
+        try:
+            read_context = PeerReadContext(registry_append_only=True)
+            woken = _woken_duties(store, passed, read_context)
+            if woken:
+                _reconcile_obligations(
+                    store, woken, read_context=read_context, retry_state=duty_retry_state,
+                    notice_selection=notice_selection, runner_incarnation=runner_incarnation)
+        except Exception:  # noqa: BLE001 - the next pass reads everything again
+            pass
+        finally:
+            store.end_read_pass()
+        with contextlib.suppress(Exception):
+            root = _watch_root()
+            publish_watches({"watch_root": root, "watches": tuple(_watch_entries(root))})
+
     terminal_handoff_scan = True
     terminal_handoff_duties = []
     recover_steward_roles = True
+    from peer_read_context import PeerReadContext
     while True:
+        pass_started = time.monotonic()
         start_readiness_worker()
         if not _runner_lock_current(store, args.lock_fd):
             # Its state root was removed or replaced (e.g. a finished test's
@@ -9410,7 +9489,6 @@ def cmd_obligation_runner(args):
             if wake_fd is not None:
                 os.close(wake_fd)
             return 0
-        from peer_read_context import PeerReadContext
         from runtime_observation import ObservationContext
         # A retained notice already has an active marker. Give that accepted
         # work its own read pass before any cold/legacy discovery or role scan;
@@ -9448,6 +9526,7 @@ def cmd_obligation_runner(args):
             if replay_key not in _HANDOFF_ACCEPTANCE_REPLAYED:
                 duties.append(duty)
         duties = _runner_duties(store, duties)
+        passed = accepted_notice_ids | {duty["id"] for duty in duties}
         observation_context = ObservationContext()
         handled_notice_ids = set(accepted_notice_ids)
         active_generation = [_active_index_generation(store)]
@@ -9510,23 +9589,7 @@ def cmd_obligation_runner(args):
             store.prune_terminal_obligations(time_budget=0.1)
         except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
             pass
-        if runner_incarnation:
-            try:
-                # This is one complete readiness pass after service work may
-                # have changed jobs.log. Pin its own generation before selecting
-                # rows so every owner gate in the pass sees the same full view.
-                readiness_context = PeerReadContext(registry_append_only=True)
-                # One lineage observation serves every pane of this publish
-                # pass (each pane otherwise re-stats every seat ledger).
-                # ... and one /proc walk for the liveness of every pane's bound work
-                # (publishing is observe-only; a walk per pane read ~1,400 pids each).
-                with _runner_watch_registry_scope(external_snapshot), readiness_context.pinned_lineage(), \
-                        _observation_process_scope():
-                    _publish_watch_readiness(
-                        store, external_snapshot, read_context=readiness_context,
-                        incarnation=runner_incarnation)
-            except Exception:
-                pass
+        publish_watches(external_snapshot)
         # Global cleanup and derived-observation publishing run on every pass
         # after its delivery work. Each duty keeps its own due check and the
         # shared maintenance budget, so a quiet pass costs only a small state
@@ -9603,12 +9666,26 @@ def cmd_obligation_runner(args):
         _release_freed_memory(min_interval=0.0)
         readiness_fds = _runner_readiness_fds()
         wait_fds = ([wake_fd] if wake_fd is not None else []) + readiness_fds
-        if wait_fds:
-            ready_fds, _, _ = select.select(wait_fds, [], [], delay)
-            if wake_fd is not None and wake_fd in ready_fds:
+        if wake_fd is not None:
+            # Rest at least as long as this pass took: nearly all of a long pass finds
+            # what the last one found. A wake during that share is answered by itself;
+            # after it (at once, when the pass was short) a wake starts the next pass.
+            share = min(RUNNER_REST_LIMIT_S, time.monotonic() - pass_started)
+            if share > RUNNER_WATCH_REST_LIMIT_S and _watch_readiness_pending(external_snapshot):
+                share = RUNNER_WATCH_REST_LIMIT_S
+            rest_until = time.monotonic() + share
+            ready_fds, _, _ = select.select(wait_fds, [], [], max(delay, share))
+            while wake_fd in ready_fds:
                 with contextlib.suppress(OSError):
                     while os.read(wake_fd, 4096):
                         pass
+                if time.monotonic() >= rest_until:
+                    break
+                answer_wake(passed)
+                ready_fds, _, _ = select.select(
+                    wait_fds, [], [], max(0.0, rest_until - time.monotonic()))
+        elif wait_fds:
+            select.select(wait_fds, [], [], delay)
         else:
             time.sleep(delay)
 

@@ -28,10 +28,14 @@ ADAPTERS={
 FAKE_WORKER_TIMEOUT="30"
 
 
-def fake_shell(harness, payload):
+def fake_shell(harness, payload, app_server=None):
  # Version inspection is preparation, not a worker payload or counted spawn.
  version = ('[ "$1" = --version ] && { echo 1.19.0; exit 0; }\n'
             if harness == "opencode" else "")
+ # So is codex's `app-server --help` probe. A payload that sleeps also slept through it: for its
+ # whole nap (available), or up to the wrapper's 10 s limit (not). `app_server` is that answer at once.
+ if harness == "codex" and app_server is not None:
+  version = f'[ "$1 $2" = "app-server --help" ] && exit {app_server}\n'
  return "#!/bin/sh\n" + version + payload
 
 
@@ -249,7 +253,7 @@ class AdapterV11Test(unittest.TestCase):
   with tempfile.TemporaryDirectory() as td:
    root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
    fakebin=root/"bin"; fakebin.mkdir(); fake=fakebin/harness
-   fake.write_text(fake_shell(harness,"exec sleep 60\n"),encoding="utf-8"); fake.chmod(0o755)
+   fake.write_text(fake_shell(harness,"exec sleep 60\n",app_server=69),encoding="utf-8"); fake.chmod(0o755)
    self.seed_parent(jobs,repo,harness=harness)
    wrapper=self.load_wrapper(harness)
    command=self.command(harness,"start",repo,jobs,logs)+["--foreground-timeout","5"]
@@ -298,7 +302,7 @@ class AdapterV11Test(unittest.TestCase):
      root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
      fakebin=root/"bin"; fakebin.mkdir(); started=root/"payload-started"
      fake=fakebin/harness
-     fake.write_text(fake_shell(harness,f"echo started > '{started}'\nexec sleep 3\n"));fake.chmod(0o755)
+     fake.write_text(fake_shell(harness,f"echo started > '{started}'\nexec sleep 3\n",app_server=0));fake.chmod(0o755)
      wrapper=self.load_wrapper(harness)
      if kind=="orphan":
       argv=["dispatch-headless.py","--start","--worktree",str(repo),"--slug","watcher-owner",
@@ -1934,7 +1938,7 @@ class AdapterV11Test(unittest.TestCase):
     root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
     fakebin=root/"bin"; fakebin.mkdir()
     fake=fakebin/harness
-    fake.write_text(fake_shell(harness,"exec sleep 60\n"),encoding="utf-8"); fake.chmod(0o755)
+    fake.write_text(fake_shell(harness,"exec sleep 60\n",app_server=69),encoding="utf-8"); fake.chmod(0o755)
     wrapper=self.load_wrapper(harness)
     import json
     from dispatch_capacity_evidence import launch_scope
@@ -2014,7 +2018,7 @@ class AdapterV11Test(unittest.TestCase):
     root=Path(td); repo,art=self.fixture(root); jobs=root/"jobs.log"; logs=root/"logs"
     fakebin=root/"bin"; fakebin.mkdir()
     fake=fakebin/harness
-    fake.write_text(fake_shell(harness,"exec sleep 60\n"),encoding="utf-8"); fake.chmod(0o755)
+    fake.write_text(fake_shell(harness,"exec sleep 60\n",app_server=69),encoding="utf-8"); fake.chmod(0o755)
     wrapper=self.load_wrapper(harness)
     if harness=="opencode":
      attempt_id=fixture_processes.unique_attempt_id("att-opencode-governor-transfer-never-launched")

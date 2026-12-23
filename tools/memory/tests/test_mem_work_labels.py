@@ -44,7 +44,6 @@ class WorkLabelsTest(unittest.TestCase):
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "CLAUDE", "FLEET_"))}
-        env.pop("PYTHONPYCACHEPREFIX", None)
         env.update({"HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state"),
                     "MEM_STORE": str(self.root / "store"), "MEM_EXCHANGE_AUTO": "0", "TMPDIR": "/tmp",
                     "MEM_RECALL_EVENTS": str(self.root / "events.jsonl"),

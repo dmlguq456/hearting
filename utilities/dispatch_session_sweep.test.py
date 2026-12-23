@@ -3631,14 +3631,19 @@ try {
     }
     assert.ok(prompts.length, JSON.stringify(logs));
   }
-  // Give any wrongly armed session a further tick to show itself.
-  await new Promise((resolve) => setTimeout(resolve, 6500));
+  // Give any wrongly armed session a further tick (0.5 s here) and 1.5 s more to show itself,
+  // counted from the look itself. A look that must not begin leaves nothing to wait for: 6.5 s.
+  const noLook = SCENARIO === "unavailable" || SCENARIO === "foreign-pid";
+  const looked = () => logs.some((r) => r?.extra?.stage === "roots");
+  for (let i = 0; i < 300 && !noLook && !looked(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!noLook) assert.ok(looked(), "the setup pass never looked: " + JSON.stringify(logs));
+  await new Promise((resolve) => setTimeout(resolve, noLook ? 6500 : 2000));
   const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
   console.log(JSON.stringify({ prompts, armed }));
 } finally { await cleanup(); }
 '''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario)) \
             .replace("FLAKY_REF", json.dumps(peer_rows.get(self.SID, "")))
-        js = self.admitted_plugin_script(js, selection=False)
+        js = self.admitted_plugin_script(js, selection=False, quick_look=True)
         run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
                              env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
@@ -3706,7 +3711,7 @@ try {
 
     def test_opencode_batch_hold_ready_and_already_received_prompt_counts(self):
         held_ids = self.seed_cycle_batch(materialize_second=False, member_count=24)
-        held = self.run_plugin(self.IDLE_THEN_WAIT)
+        held = self.run_plugin(self.IDLE_THEN_WAIT, quick_look=True)
         self.assertEqual(held["prompts"], [])
         self.assertTrue(all(PD.read(self.root, self.SID, did)["state"] == "pending"
                             for did in held_ids[:1]))
@@ -3738,7 +3743,7 @@ try {
         native_body = SWEEP.delivery_context([(self.root, [
             {**record, SWEEP.STORAGE_KEY: self.SID} for record in received_records])])
         already_received = self.run_plugin(
-            self.IDLE_THEN_WAIT,
+            self.IDLE_THEN_WAIT, quick_look=True,
             native_messages=[{"info": {"sessionID": self.SID, "role": "user"},
                               "parts": [{"type": "text", "text": native_body}]}])
         self.assertEqual(already_received["prompts"], [])
@@ -3802,7 +3807,15 @@ try {
             native_node.symlink_to(shutil.which("node"))
         return str(native_node)
 
-    def admitted_plugin_script(self, script, *, selection=True):
+    # The carrier looks at a resting session every 5 s, and these drivers wait for that look.
+    # In their own process it comes every 0.5 s; what one look does and may take is unchanged.
+    QUICK_LOOK = r'''
+const nativeInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => nativeInterval(fn, ms === 5000 ? 500 : ms, ...args);
+globalThis.quickLook = true;
+'''
+
+    def admitted_plugin_script(self, script, *, selection=True, quick_look=False):
         # A private Node process with a synthetic process-bound TUI selection
         # and native SDK responses. The production plugin/root reader is exact.
         prelude = r'''
@@ -3821,11 +3834,12 @@ if (WRITE_SELECTION) carrierFs.writeFileSync(`${selection}/${process.pid}-${ownS
     response: {ok: true, status: 200}}),
   status: async () => ({data: {}, response: {ok: true, status: 200}}),
 '''
-        return prelude + script.replace("const session = {", "const session = {" + api, 1)
+        return (prelude + (self.QUICK_LOOK if quick_look else "")
+                + script.replace("const session = {", "const session = {" + api, 1))
 
     def run_plugin(self, body, *, prompt_async="accept", restored_selector=False,
                    extra_env=None, native_messages=None, claim_change=False, claim_expire=False,
-                   claim_receipt=False, late_native_text=None):
+                   claim_receipt=False, late_native_text=None, quick_look=False):
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         if restored_selector:
             fixture = self.root.parent / "restored-plugin/adapters/opencode/plugins/hearting-guards.js"
@@ -3917,7 +3931,8 @@ console.log(JSON.stringify({prompts, logs}));
                 "p.received_ack_identity(after,sid,did)==identity")
         if extra_env:
             env.update(extra_env)
-        run = subprocess.run([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(js)],
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e",
+                              self.admitted_plugin_script(js, quick_look=quick_look)],
                              env=env, cwd=str(self.root),
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -3928,7 +3943,10 @@ const out = {env: {}};
 await hooks["shell.env"]({sessionID: "ses-oc-parent"}, out);
 globalThis.carrierEnv = out.env.AGENT_PARENT_COMPLETION_CARRIER;
 await hooks.event({event: {type: "session.idle", properties: {sessionID: "ses-oc-parent"}}});
-for (let i = 0; i < 200; i++) {
+// With a quick look: the idle event's pass and a timer's pass both ended without a prompt.
+const twoPassesEnded = () => globalThis.quickLook && logs.filter(row => row.service === "hearting-completion-carrier"
+  && row.extra?.stage === "skip" && row.extra?.reason !== "delivery-in-flight").length >= 2;
+for (let i = 0; i < 200 && !twoPassesEnded(); i++) {
   await new Promise(r => setTimeout(r, 50));
   if (prompts.length || logs.some(row => row.service === "hearting-completion-carrier"
       && row.extra?.stage === "settle" && row.extra?.reason === "native-receipt-before-send")) break;
@@ -4057,7 +4075,7 @@ console.log(JSON.stringify({prompts, logs}));
         self.assertIn("\n" + marker, carrier_body)
         messages = [{"info": {"sessionID": self.SID, "role": "user"},
                      "parts": [{"type": "text", "text": carrier_body}]}]
-        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=messages)
+        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=messages, quick_look=True)
         self.assertEqual(result["prompts"], [])
         self.assertEqual(self.state(), "acked")
         self.assertEqual(PD.read(self.root, self.SID, did)["attempts"], 1)
@@ -4671,7 +4689,7 @@ console.log(JSON.stringify({prompts, logs}));
         native = [{"info": {"sessionID": self.SID, "role": "user"},
                    "parts": [{"type": "text", "text": prior_body}]}]
 
-        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=native)
+        result = self.run_plugin(self.IDLE_THEN_WAIT, native_messages=native, quick_look=True)
 
         self.assertEqual(result["prompts"], [])
         self.assertEqual(PD.read(self.root, self.SID, first_id)["state"], "acked")
@@ -5026,14 +5044,19 @@ const session = {messages: async () => ({data: nativeMessages}), promptAsync: as
 const hooks = await AgentHarnessGuards({client: {app: {log: async (entry) => {logs.push(entry.body)}}, session}, directory: process.cwd()});
 await hooks["shell.env"]({sessionID: "ses-oc-parent"}, {env: {}});
 await hooks.event({event: {type: "session.idle", properties: {sessionID: "ses-oc-parent"}}});
-await new Promise(r => setTimeout(r, WAIT));
+const rootsKnown = () => logs.some(row => row.extra?.stage === "roots" && row.extra?.reason === "resolved");
+if (WARM) {
+  for (let i = 0; i < 300 && !rootsKnown(); i++) await new Promise(r => setTimeout(r, 50));
+  await new Promise(r => setTimeout(r, 1000));
+}
 console.log("ready");
 for (let i = 0; i < 200 && !prompts.length; i++) await new Promise(r => setTimeout(r, 100));
 await new Promise(r => setTimeout(r, 1000));
 hooks.dispose();
 console.log(JSON.stringify({prompts, logs}));
-'''.replace("WAIT", "5500" if cached_roots else "0")
-                node = subprocess.Popen([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(script)],
+'''.replace("WARM", json.dumps(cached_roots))
+                node = subprocess.Popen([self.native_node(), "--input-type=module", "-e",
+                                         self.admitted_plugin_script(script, quick_look=True)],
                                         env=env, cwd=self.root, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
                 try:
@@ -5083,7 +5106,8 @@ console.log(JSON.stringify({prompts}));
 process.exit(0);
 '''
         self.env()
-        node = subprocess.Popen([self.native_node(), "--input-type=module", "-e", self.admitted_plugin_script(js)],
+        node = subprocess.Popen([self.native_node(), "--input-type=module", "-e",
+                                 self.admitted_plugin_script(js, quick_look=True)],
                                 env=self.env(), cwd=str(self.root),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

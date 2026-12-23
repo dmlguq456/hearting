@@ -819,6 +819,28 @@ def resolve_git_executable() -> str | None:
     return None
 
 
+def store_checkout_file_times(root: Path) -> None:
+    """Let one `git status` store the checkout's file times before the suites start.
+
+    Git trusts a file's stored time only when it is older than the index, in
+    whole seconds. A fresh checkout writes both within the same second or so,
+    and suites run with GIT_OPTIONAL_LOCKS=0, which never stores the answer:
+    each `git status` they start opened 3398 files again instead of 29
+    (0.053 s against 0.014 s, 2026-12-23). Best effort: a failure costs time only.
+    """
+    git_exe = resolve_git_executable()
+    if git_exe is None:
+        return
+    try:
+        subprocess.run(
+            [git_exe, "-C", str(root), "status", "--porcelain"],
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "1"}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def probe_git_containment(git_exe: str, candidate: Path) -> str:
     """Classify one candidate: "outside" (proven non-repository), "inside"
     (a real worktree), or "uncertain". Only a Git error that literally says
@@ -2997,6 +3019,10 @@ def _run_main(argv: list[str]) -> int:
         return 65
 
     today = datetime.date.today().isoformat()
+
+    # A shard starts from a fresh checkout; a hand-picked run leaves the user's index alone.
+    if args.shard:
+        store_checkout_file_times(root)
 
     before_leak = set() if args.no_leak_sweep else live_state_snapshot()
     global_fd_stop_event = threading.Event()

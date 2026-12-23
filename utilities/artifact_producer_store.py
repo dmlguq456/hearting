@@ -20,7 +20,7 @@ import re
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import artifact_admission
 import artifact_payload
@@ -240,6 +240,19 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError, UnicodeError):
         return None
     return value if isinstance(value, dict) else None
+
+
+_READERS = 8  # they wait for the file server: more of them only raise the machine's load
+
+
+def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
+    """`[read(item) for item in items]`, several at a time.
+
+    On a network share a read whose attributes the client no longer remembers waits for a round trip, and a
+    scan of the root is thousands of them in a row. `read` only reads: it takes no lock and writes nothing."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(_READERS) as pool:
+        return list(pool.map(read, items))
 
 
 def _fsync_dir(path: Path) -> None:

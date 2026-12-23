@@ -40,6 +40,7 @@ import compute_hosts_config
 import fleet_config
 import herdr_integration
 import user_config
+import personal_setup
 import host_probes
 import node_runtime
 import safe_fs
@@ -479,6 +480,16 @@ def _panel_off_line():
     return "session shell: " + off[1] if off else None
 
 
+def _personal_setup(*, verify=False):
+    """The person's own check of this device, run once: ``(result, lines)``. Only shown, never a
+    reason for the command that asked to end differently."""
+    try:
+        result = personal_setup.check()
+        return result, personal_setup.lines(result, verify=verify)
+    except (Exception, KeyboardInterrupt) as exc:
+        return {"status": "failed", "detail": repr(exc)}, [f"personal setup check: not shown ({exc!r})"]
+
+
 def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeout=None):
     try:
         result = session_shell_install.ensure(
@@ -748,8 +759,13 @@ def cmd_verify(args):
         all_checks.append({"id": "session-shell.panel", "ok": False, "detail": panel[1]})
         ok = False
     lines = [("✓" if c["ok"] else "✗") + f" {c['id']} {c['detail']}" for c in all_checks]
-    return {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,
-            "drift": [], "exit": EXIT_OK if ok else EXIT_VERIFY_FAIL, "lines": lines}
+    result = {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,
+              "drift": [], "exit": EXIT_OK if ok else EXIT_VERIFY_FAIL, "lines": lines}
+    setup, said = _personal_setup(verify=True)
+    if said:
+        lines.extend(said)
+        result["personal_setup"] = setup
+    return result
 
 
 def cmd_update(args):
@@ -1945,8 +1961,11 @@ def cmd_memory(args):
         f" ({payload.get('reason', completed.stderr.strip()[:120] or 'no output')})")
     if ok:
         lines.append(f"sync exit: {payload.get('sync_exit_code', 'n/a')}")
+    # Joining is how a new device becomes one of the person's own, so what it lacks is said here.
+    setup, said = _personal_setup()
+    lines.extend(said)
     return {"operation": f"memory {operation}", "memory_sync": written,
-            "join": payload, "checks": [], "drift": [],
+            "join": payload, "personal_setup": setup, "checks": [], "drift": [],
             "exit": EXIT_OK if ok else EXIT_FAIL, "lines": lines}
 
 
