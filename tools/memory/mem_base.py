@@ -200,6 +200,67 @@ def _folder_label(folder):
         return ""
 
 
+def _is_git_directory(path):
+    """Whether git itself takes ``path`` for a git directory; a bare repository is one."""
+    return all(os.path.exists(os.path.join(path, name)) for name in ("HEAD", "objects", "refs"))
+
+
+def _repository_label(cwd):
+    """The label on top of the repository git finds from ``cwd`` (a worktree's main repository), or ''.
+
+    Reads the files git reads, in git's order, so naming a project takes no further git call. A label of
+    any other repository would show another project's memories, so in doubt there is none. Nothing here raises.
+    """
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_COMMON_DIR"):
+        return ""       # the environment names the repository, not the folder
+    try:
+        here = Path(cwd).resolve()
+        for top in (here, *here.parents):
+            git = top / ".git"
+            if git.is_file():
+                git = top / git.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+                if (git / "commondir").is_file():
+                    git = git / (git / "commondir").read_text(encoding="utf-8").strip()
+                break
+            if _is_git_directory(git):
+                break
+            if _is_git_directory(top):      # a bare repository, or a folder inside ``.git``
+                git = top
+                break
+        else:
+            return ""
+        git = git.resolve()
+        return _folder_label(git.parent if git.name == ".git" else top)
+    except Exception:
+        return ""
+
+
+class _AddressName(str):
+    """A ``git:`` project name that carries the label found on top of its repository."""
+
+    label = ""
+
+
+def project_names(project):
+    """The project names whose records ``project`` reads and may change: its own, then its label's.
+
+    A folder that kept memories under its label is named by its git address from the day it gets one.
+    What it kept stays under the label and is read together, never moved: a copy of the folder carries
+    the same label (memory-system D-96). A new record is stored under ``project`` alone. The label comes
+    with the name ``project_key`` returned; a name written out reads only itself.
+    """
+    label = getattr(project, "label", "")
+    return [project, "id:" + label] if label else [project]
+
+
+# A record of one of ``project_names``; bind ``_names_json(project)`` to its one ``?``.
+_NAMES_SQL = "cwd_origin IN (SELECT value FROM json_each(?))"
+
+
+def _names_json(project):
+    return json.dumps(project_names(project))
+
+
 def _is_repository(folder):
     """Whether ``folder`` is the top of a repository or worktree. An empty ``.git`` directory is not one."""
     git = os.path.join(folder, ".git")
@@ -2044,7 +2105,7 @@ def _snap_label(body):
 
 def _visible_conflict_projects(con, current):
     """A rename must not hide the sole conflicted record before it can move."""
-    visible = set(sync_v2.project_aliases(con, current)) | {'global'}
+    visible = set(sync_v2.project_aliases(con, current)) | set(project_names(current)) | {'global'}
     candidates = {row[0] for row in con.execute(
         "SELECT DISTINCT project_key FROM sync_conflicts WHERE resolved_by IS NULL")}
     owner = current.rsplit('/', 1)[0] + '/' if current.startswith('git:github.com/') else ''

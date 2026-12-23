@@ -4137,7 +4137,8 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                 recipient = "no longer qualifies for this recipient"
             elif labels is None or not project:
                 recipient = "recipient qualification unknown"
-            elif (scope == "global" or origin == project) and _mem.bootstrap_qualifies(topics, labels, project):
+            elif ((scope == "global" or origin in _mem.project_names(project))
+                  and _mem.bootstrap_qualifies(topics, labels, project)):
                 recipient = "still qualifies for this recipient"
             else:
                 recipient = "no longer qualifies for this recipient"

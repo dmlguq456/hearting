@@ -62,7 +62,7 @@ def invisible_records(con, mem, roots, depth):
     labels = collections.defaultdict(set)
     for folder in folders:
         key = mem.project_key(folder, seed=False)
-        labels[mem._folder_label(folder)].add(key)
+        labels[mem._folder_label(folder)].update(mem.project_names(key))    # every name read there
     records, names = collections.Counter(), collections.Counter()
     for key, count in con.execute("SELECT cwd_origin,COUNT(*) FROM records "
                                   "WHERE status='active' AND scope='project' GROUP BY 1"):

@@ -201,11 +201,13 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         git(folder, "init")
         self.assertEqual(self._keys(folder), ["id:" + LABEL] * 2)
         git(folder, "remote", "add", "origin", "https://example.invalid/team/talk.git")
-        self.assertFalse(self._sees("a", old_id, "orchid"))
+        self.assertTrue(self._sees("a", old_id, "orchid"))      # read under the label (test_folder_label_address.py)
+        self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {"id:" + LABEL})
         receipt = self._move()
         self.assertEqual([(item["from"], item["record_count"]) for item in receipt["migrations"]],
                          [("id:" + LABEL, 2)])
         self.assertEqual(receipt["to"], "git:example.invalid/team/talk")
+        self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {receipt["to"]})
         for rid in (old_id, sub_id):
             self.assertTrue(self._sees("a", rid, "orchid"))
         self._ok("a", "reinforce", sub_id)
