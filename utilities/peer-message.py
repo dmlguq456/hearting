@@ -1382,10 +1382,12 @@ _PENDING_BYTES = 16 * 1024
 # Derived per-session index of the retained pending rows: ``rows`` names the
 # rows a session receives and ``sent`` the rows it sent. It is a discovery
 # hint only: every row it names is still re-read and re-verified through
-# `_read_pending` before a caller acts on it. The runner publishes it with
-# `rebuild_recipient_index`; a pending write keeps an existing session entry
-# current, and the Stop and context hooks read it instead of opening every
-# sibling row.
+# `_read_pending` before a caller acts on it. A pending write puts its row in
+# its recipient's list (starting one if there is none), so a message boundary
+# reads that list and nothing else, however many other windows wrote since. The
+# runner publishes certified lists with `rebuild_recipient_index`, which also
+# adds a row whose index write never ran; the other readers take a list only
+# while it is certified and otherwise open every row.
 # 2: the harvest scan also reads peer-request rows (lineage successors), so an
 # index published by schema 1 may be missing rows it claims complete.
 _RECIPIENT_INDEX_SCHEMA = 2
@@ -2454,7 +2456,7 @@ def read_recipient_index(dispatch_root, harness, session_id, *, sent=False, cand
     never delivers anything on its own. ``sent=True`` also requires the
     session's sender list under the same rule and returns it as ``.sent``.
 
-    ``candidates=True`` gives the Claude hook previously indexed refs without
+    ``candidates=True`` gives a message boundary the listed refs without
     checking the global file set. They are hints and carry no completeness.
     """
     harness = str(harness or "").lower()
@@ -2510,7 +2512,8 @@ def _publish_recipient_index(pending, recipient, rows, names, *, sent=None, disp
     publish derives it from the pending store (see `_recipient_index_write_root`).
     ``sent`` is the session's own sent rows when the same pass observed them.
     ``generation`` is the session's write generation read before that pass; a
-    write for this session since then (or an unknown one) publishes nothing.
+    write for this session since then (or an unknown one) certifies nothing and
+    only adds the rows the list lacks (`_add_index_hints`).
     """
     dispatch_root = (_recipient_index_write_root() if dispatch_root is None
                      else Path(dispatch_root).expanduser())
@@ -2525,19 +2528,47 @@ def _publish_recipient_index(pending, recipient, rows, names, *, sent=None, disp
         with _recipient_index_lock(path, wait=False):
             if generation is not None and (generation == _UNKNOWN_INDEX_GENERATION
                                            or _index_generation(path) != generation):
-                return None  # The scan may have missed that write; never certify it.
+                # The scan may have missed that write; never certify it.
+                _add_index_hints(pending, path, harness, session_id, rows, sent)
+                return None
             _atomic_index_write(path, _index_payload(harness, session_id, rows, names, sent))
         return str(path)
     except (OSError, ValueError):
         return None
 
 
-def _update_recipient_index(row, *, created, claude_seed=None):
-    """Keep existing session indexes current after one pending write.
+def _add_index_hints(pending, path, harness, session_id, rows, sent):
+    """Add to one session's list the observed rows it lacks, under its lock.
+
+    Only a row whose file is still the observed one is added, so one received or
+    rewritten since the pass read it does not come back."""
+    payload = _index_json(path)
+    if (not _valid_index_payload(payload, harness, session_id, candidates=True)
+            or payload.get("source_roots") != [str(_pending_dir())]):
+        payload = _index_payload(harness, session_id, [], [], sent=[])
+    lists, added = {}, False
+    for field, observed in (("rows", rows), ("sent", sent)):
+        current = payload.get(field)
+        current = list(current) if _valid_index_entries(current) else []
+        known = {entry["ref"] for entry in current}
+        for entry in observed or ():
+            if entry["ref"] in known:
+                continue
+            with contextlib.suppress(OSError):
+                if (pending / (entry["ref"] + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]:
+                    current.append(entry)
+                    added = True
+        lists[field] = current
+    if added:
+        _atomic_index_write(path, dict(payload, complete=False, **lists))
+
+
+def _update_recipient_index(row, *, created, index_seed=None):
+    """Keep session indexes current after one pending write.
 
     The row's delivery recipient keeps it in ``rows`` and its sender in
-    ``sent`` (one file when they are the same session). A new Claude delivery
-    can also start its recipient's file with an incomplete hint.
+    ``sent`` (one file when they are the same session). A row for a session
+    without a usable file starts one with an incomplete list.
     """
     dispatch_root = _recipient_index_write_root()
     if dispatch_root is None:
@@ -2548,29 +2579,28 @@ def _update_recipient_index(row, *, created, claude_seed=None):
         if key is not None:
             lists.setdefault(key, set()).add(field)
     for (harness, session_id), fields in lists.items():
-        seed = (claude_seed[1] if claude_seed is not None and "rows" in fields
-                and (harness, session_id) == claude_seed[0] else None)
+        seed = (index_seed[1] if index_seed is not None and "rows" in fields
+                and (harness, session_id) == index_seed[0] else None)
         _update_session_index(dispatch_root, harness, session_id, row, fields, created=created, seed=seed)
 
 
 def _update_session_index(dispatch_root, harness, session_id, row, fields, *, created, seed=None):
-    """Apply one row write, retaining stale refs as hints for Claude.
+    """Apply one row write, retaining the other refs as a boundary's hints.
 
     Every write first bumps the session's generation, so a publisher whose
     scan overlapped it does not certify. The published name set must be
     exactly the current one (minus this row when it was just created);
     anything else means another write was not observed, so the index can no
-    longer prove its lists.
+    longer prove its lists and stays incomplete.
     """
     try:
         path = recipient_index_path(dispatch_root, harness, session_id)
         with _recipient_index_lock(path) as lock_fd:
             _bump_index_generation(lock_fd)
             payload = _index_json(path)
-            hints = harness == "claude"
-            if (not _valid_index_payload(payload, harness, session_id, candidates=hints)
-                    or hints and payload.get("source_roots") != [str(_pending_dir())]):
-                if not (hints and created and seed is not None and row["state"] == "pending"):
+            if (not _valid_index_payload(payload, harness, session_id, candidates=True)
+                    or payload.get("source_roots") != [str(_pending_dir())]):
+                if row.get("state") == "received":
                     return
                 # This write and the intent lookup know individual refs, while
                 # the full recipient scan owns completeness.
@@ -2608,12 +2638,6 @@ def _update_session_index(dispatch_root, harness, session_id, row, fields, *, cr
                         and (not created or own in names)
                         and len(proven) == payload["file_count"]
                         and _pending_names_digest(proven) == payload["files_digest"])
-            if not complete and not hints:
-                if names is None:
-                    return
-                with contextlib.suppress(OSError):
-                    os.unlink(path)
-                return
             if not created and all(current[field] is None for field in fields):
                 return
             entry = None
@@ -2845,7 +2869,7 @@ def _stamp_handover(row):
     return row
 
 
-def _save_pending(row, *, claude_seed=None):
+def _save_pending(row, *, index_seed=None):
     row = _stamp_handover(row)
     path = _pending_path(row["ref"])
     created = not os.path.lexists(path)
@@ -2872,7 +2896,7 @@ def _save_pending(row, *, claude_seed=None):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)  # Own temporary payload only.
-    _update_recipient_index(row, created=created, claude_seed=claude_seed)
+    _update_recipient_index(row, created=created, index_seed=index_seed)
 
 
 def bind_dispatch_notice(ref, binding):
@@ -2942,10 +2966,27 @@ def _quarantine_pending(path, expected):
         return False
 
 
+def _quarantine_unreadable(path, expected, exc):
+    """Set aside one row that failed its read for damage, and say so once.
+
+    Preserve without ack. Only the successful move diagnoses the row, so concurrent
+    callbacks and later commands do not repeat warnings. A lock or temporary I/O
+    failure proves no damage; the next ordinary callback can read it in place."""
+    if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
+        return
+    if expected is not None and _quarantine_pending(path, expected):
+        ref = path.stem if re.fullmatch(r"[0-9a-f]{32}", path.stem) else "invalid-ref"
+        print(f"peer-pending-invalid ref={ref}", file=sys.stderr)
+
+
 def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False,
-                          deadline=None, candidates=False, inactive=None, later=None):
+                          deadline=None, candidates=False, also=None, later=None):
     """Rows named by a current session index, or ``None`` to take the full scan.
 
+    ``candidates`` (a message boundary) takes the listed refs however old the index is and never
+    asks for the full scan: a new message is in the list its write put it in, and one whose index
+    write never ran is added by the runner's rebuild. ``also`` is the window whose conversation
+    this background session holds, so what was still addressed there is read from its list.
     ``sent`` adds the rows this session sent, in the full scan's ref order; with ``later``
     (see ``_pending_rows``) their refs go there unread. An entry marked as over is passed by.
     ``deadline`` stops reading as the full scan does; unread rows stay on disk.
@@ -2958,12 +2999,15 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
     if not candidates and not indexed.complete:
         return None
     received_entries = {entry["ref"]: entry for entry in indexed}
+    if candidates and also:
+        for entry in read_recipient_index(dispatch_root, "claude", also, candidates=True):
+            received_entries.setdefault(entry["ref"], entry)
     received_refs = received_entries.keys()
     sent_refs = {entry["ref"] for entry in indexed.sent}
     order = None
-    if candidates:
+    if candidates and recipient.get("harness") == "claude":
         # Read old index entries without a timestamp before the new ones.
-        created = {entry["ref"]: entry.get("created") for entry in indexed.sent + indexed}
+        created = {entry["ref"]: entry.get("created") for entry in [*indexed.sent, *received_entries.values()]}
 
         def order(ref):
             stamp = created[ref]
@@ -2971,7 +3015,6 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
             return ref not in received_refs, age_key, ref
 
     rows = []
-    deliverable = False
     ended = {}
     only_sent = [] if later is None else sorted(sent_refs - received_refs, key=order)
     duties = None if later is None else _message_duties()
@@ -2983,19 +3026,21 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
         over = ref in received_refs and _ended_index_entry(received_entries[ref], pending)
         if ref not in sent_refs and (over or candidates and _skip_claude_hook_hint(
                 received_entries[ref], receiver, pending, now)):
-            if inactive is not None:
-                inactive.add(ref)
             continue
         if over and later is not None:
             only_sent.append(ref)
             continue
+        path, expected = pending / (ref + ".json"), None
         try:
+            if candidates:
+                expected = path.lstat()
             row = _read_pending(ref, roots=roots() if callable(roots) else roots)
         except UnsupportedPendingSchema:
             # A newer schema is another reader's; its bytes stay in place.
             continue
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             if candidates:
+                _quarantine_unreadable(path, expected, exc)
                 continue
             # The full scan owns quarantine and retry semantics.
             return None
@@ -3017,18 +3062,11 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
                 only_sent.append(ref)
                 continue
             if over:
-                if inactive is not None:
-                    inactive.add(ref)
                 continue
         if (not _registered_delivery_settled(row, read_context=read_context)
                 and (outgoing or not _closed_undeliverable(row))):
             rows.append(row)
-            if candidates and incoming:
-                deliverable |= row["state"] == "pending" or _recoverable_claude_hook_row(row, now)
     _mark_ended_entries(recipient, ended)
-    if candidates and not deliverable and not (deadline is not None and time.monotonic() >= deadline):
-        if not read_recipient_index(*session, sent=sent).complete:
-            return None
     if later is not None:
         later.extend(only_sent)
     return rows
@@ -3067,7 +3105,7 @@ _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
 
 def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False, received_match=None,
-                  deadline=None, ref=None, indexed_candidates=False, claude_seed=None, later=None):
+                  deadline=None, ref=None, indexed_candidates=False, index_seed=None, later=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
     One the runner closed as undeliverable is listed for its sender, not for its recipient.
@@ -3077,8 +3115,11 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     reach stay exactly as they are on disk, so the next boundary, the Stop
     path or the runner still delivers them; a stopped scan publishes no index.
 
-    A Claude send can collect recipient hints in ``claude_seed`` (session key,
+    A deferred send can collect recipient hints in ``index_seed`` (session key,
     entries) during its strict intent lookup, alongside the ordinary results.
+
+    ``indexed_candidates`` is a message boundary's read: only what the session's
+    index lists, however old it is (`_indexed_pending_rows`), never every row.
 
     ``later`` (a list) makes this the listing a boundary hands messages over from: only
     rows for ``recipient`` come back, the refs of the rows it only sent go to ``later``
@@ -3106,8 +3147,8 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     # The session index is discovery for the non-strict recipient call
     # (`pending_messages`) and for one session's own received-or-sent call
     # (`emit_peer_context`). Intent reuse, sender-only or mixed-session scans
-    # and the full scans keep reading every row, and a missing/stale index
-    # falls back to that same full scan below.
+    # and the full scans keep reading every row. Outside a boundary, a missing
+    # or stale index falls back to that same full scan below.
     use_index = (recipient is not None and not strict and ref is None
                  and (sender is None or _same_transfer_session(sender, recipient)))
     # A background session that holds a window's conversation also takes the rows still
@@ -3118,20 +3159,21 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
               if recipient is not None and not strict and ref is None
               and isinstance(recipient, dict) and recipient.get("harness") == "claude"
               and isinstance(recipient.get("session_id"), str) else None)
-    if origin:
+    if origin and not indexed_candidates:
         use_index = False
-    if (use_index and recipient.get("harness") == "claude" and isinstance(recipient.get("session_id"), str)
+    if (use_index and not indexed_candidates and recipient.get("harness") == "claude"
+            and isinstance(recipient.get("session_id"), str)
             and _parked_link("successor", recipient["session_id"])):
         # While this window's conversation is held elsewhere, the rows it still names but its
         # background session took are not in this scan; an index published now would look
         # current after the link ends and keep hiding them. Neither read nor publish one.
         use_index = False
-    inactive = set() if indexed_candidates else None
     if use_index:
         indexed = _indexed_pending_rows(pending, recipient, roots=roots,
                                         read_context=read_context,
                                         sent=sender is not None, deadline=deadline,
-                                        candidates=indexed_candidates, inactive=inactive, later=later)
+                                        candidates=indexed_candidates,
+                                        also=origin["viewer_sid"] if origin else None, later=later)
         if indexed is not None:
             for row in indexed:
                 yield row
@@ -3166,11 +3208,6 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             verified_all = False
             break
         path = pending / name
-        if inactive and path.stem in inactive:
-            # The fallback looks for missed refs. Leave skipped history to a
-            # full scan before certifying a complete index for other readers.
-            verified_all = False
-            continue
         raw_row, raw = _raw_pending_row(path)
         if isinstance(raw_row, dict):
             if raw_row.get("state") == "received" and not (received_match and received_match(raw_row)):
@@ -3187,19 +3224,11 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             continue
         except (OSError, ValueError) as exc:
             verified_all = False
-            if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
-                if strict:
-                    # Preparation cannot turn unavailable retained state into
-                    # a fresh send. Keep established corruption quarantine below.
-                    raise
-                # A lock or temporary I/O failure proves no damage; the next
-                # ordinary callback can read this entry in its original place.
-                continue
-            # Preserve without ack. Only the successful move diagnoses the row,
-            # so concurrent callbacks and later commands do not repeat warnings.
-            if expected is not None and _quarantine_pending(path, expected):
-                ref = path.stem if re.fullmatch(r"[0-9a-f]{32}", path.stem) else "invalid-ref"
-                print(f"peer-pending-invalid ref={ref}", file=sys.stderr)
+            if strict and isinstance(exc, OSError) and exc.errno != errno.ELOOP:
+                # Preparation cannot turn unavailable retained state into
+                # a fresh send. Keep established corruption quarantine below.
+                raise
+            _quarantine_unreadable(path, expected, exc)
             continue
         if not row or (row["state"] == "received" and not (received_match and received_match(row))):
             continue
@@ -3208,8 +3237,8 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         current_recipient = pending_delivery_recipient(row, read_context=read_context)
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
-        if claude_seed is not None and expected is not None and row["state"] != "received":
-            seed_key, entries = claude_seed
+        if index_seed is not None and expected is not None and row["state"] != "received":
+            seed_key, entries = index_seed
             for field, endpoint in (("rows", current_recipient), ("sent", row["from"])):
                 if _index_key(endpoint) == seed_key:
                     entries[field].append(_pending_index_entry(row, expected.st_mtime_ns))
@@ -3386,10 +3415,11 @@ def _registered_delivery_settled(row, *, read_context=None):
         return False
 
 
-def pending_messages(recipient, *, deadline=None):
+def pending_messages(recipient, *, deadline=None, indexed_candidates=False):
     """Read exact SID-bound payloads through the recorded recipient lineage.
 
-    ``deadline`` bounds a hook boundary's read (see ``_pending_rows``).
+    ``deadline`` bounds a hook boundary's read and ``indexed_candidates`` keeps it to the
+    session's index (see ``_pending_rows``).
     """
     if not _valid_transfer_endpoint(recipient):
         return []
@@ -3405,7 +3435,8 @@ def pending_messages(recipient, *, deadline=None):
         from peer_obligations import ObligationStore
         terminal_owner = ObligationStore()
     with read_context.pinned_lineage():
-        for row in _pending_rows(recipient=recipient, read_context=read_context, deadline=deadline):
+        for row in _pending_rows(recipient=recipient, read_context=read_context, deadline=deadline,
+                                 indexed_candidates=indexed_candidates):
             current = pending_delivery_recipient(row, read_context=read_context)
             if _same_transfer_session(current, recipient):
                 # A still-pending row whose exact message duty already ended opens
@@ -3717,15 +3748,15 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                     and (same_request(row) or (row.get("refs", []) == list(refs)
                                               and row.get("request") == request_seal and matches_target(row))))
 
-    claude_seed = None
-    if defer and recipient.get("harness") == "claude" and _valid_transfer_endpoint(recipient):
+    index_seed = None
+    if defer and _valid_transfer_endpoint(recipient):
         # Reuse the intent walk to find predecessors and outstanding sends,
         # including refs that a previous writer could not index.
-        claude_seed = (_index_key(recipient), {"rows": [], "sent": []})
+        index_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
     def existing():
         for row in _pending_rows(strict=True, received_match=first_input_candidate,
-                                 claude_seed=claude_seed):
+                                 index_seed=index_seed):
             # Nothing carries a closed one any more: the same words sent again are a new message.
             if same_intent(row) and not _closed_undeliverable(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
@@ -3836,8 +3867,8 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             pending["body_ref"] = transfer["body_ref"]
         if transfer and isinstance(transfer.get("display"), dict):
             pending["display"] = {key: transfer["display"][key] for key in ("form", "kind", "sha256")}
-        if claude_seed is not None:
-            _save_pending(pending, claude_seed=claude_seed)
+        if index_seed is not None:
+            _save_pending(pending, index_seed=index_seed)
         else:
             _save_pending(pending)
         if prepared is not None:
@@ -6189,7 +6220,7 @@ def retry_pending_codex(recipient, *, deadline=None):
     """One native receiver callback; accepted/ambiguous transfers are not resent."""
     duties = _message_duties()
     # A message with nothing left to hand over takes none of the three places.
-    rows = (row for row in pending_messages(recipient, deadline=deadline)
+    rows = (row for row in pending_messages(recipient, deadline=deadline, indexed_candidates=True)
             if not _message_ended(row, "codex", duties))
     for row in itertools.islice(rows, 3):
         if deadline is not None and time.monotonic() >= deadline:
@@ -6353,7 +6384,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
     # (``sent_refs``) concerns nothing but the late-delivery notice, which takes the time left.
     sent_refs = []
     rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=scan_deadline,
-                              indexed_candidates=claude and native_delivery, later=sent_refs))
+                              indexed_candidates=True, later=sent_refs))
     body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
     if body_boundary:
@@ -6715,7 +6746,7 @@ def cmd_pending(args):
     if not claim_ref and not queued_ref and not resuming_ref and not received_ref:
         # The OpenCode idle callback itself owns delivery. Listing is side-effect
         # free so it does not recursively start another continuation decision.
-        rows = pending_messages(recipient)
+        rows = pending_messages(recipient, indexed_candidates=True)
         cursors = getattr(args, "v2_window", None)
         if recipient["harness"] == "opencode" and cursors is not None:
             rows = _v2_pending_window(rows, *cursors)

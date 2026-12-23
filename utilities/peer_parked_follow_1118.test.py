@@ -314,8 +314,9 @@ class Parked(unittest.TestCase):
         root = peer_message._recipient_index_write_root()
         result = peer_message.rebuild_recipient_index(root)
         self.assertTrue(result["complete"])
-        self.assertFalse(peer_message.recipient_index_path(root, "claude", OLD).is_file())
-        self.assertTrue(peer_message.recipient_index_path(root, "claude", NEW).is_file())
+        # The write's own list may be there; the pass never certifies it while the row is held.
+        self.assertFalse(peer_message.read_recipient_index(root, "claude", OLD).complete)
+        self.assertTrue(peer_message.read_recipient_index(root, "claude", NEW).complete)
         self.bg.kill()
         self.bg.wait()
         peer_message._PARKED_MEMO.clear()
