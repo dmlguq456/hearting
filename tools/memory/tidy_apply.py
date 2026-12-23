@@ -799,14 +799,16 @@ class Batch:
             return None, "duplicate"  # another project's session already keeps these very words for all
         if not found and room <= 0:
             return None, "over-budget"
-        self._name_project(action["body"])
+        if scope != GLOBAL:  # a rule of every project names no folder
+            self._name_project(action["body"])
+            origin = self.pkey
         links = pref["links"] + ["tidy-batch:" + self.batch_id]
         place = {"scope": scope} if scope == GLOBAL else {}
         if found:
             op = self.journal.intent(op="update", id=found, source=source, before=before,
                                      body_sha=_sha(mem.sanitize(action["body"])[0]), planned=None, **place)
         else:
-            source = mem.preference_source("project", self.pkey, pref["topics"], pref["subject"])  # holds the name
+            source = mem.preference_source(scope, origin, pref["topics"], pref["subject"])  # holds the name
             op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label,
                                      planned=None, **place)  # filled just before the write; still None: never written
         keep = {"strength": before["strength"], "delivery_state": before["delivery_state"]} if found else {}
