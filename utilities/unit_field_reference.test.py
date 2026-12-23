@@ -16,6 +16,7 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -610,7 +611,7 @@ class ThreeHarnessRenderTest(unittest.TestCase):
             self.assertIn(_must_layer("qa/code-review"), prompt)
             self.assertEqual(prompt.count("WS-ONE keep reviews short."), 1)
             self.assertIn("exactly these three newline-delimited", prompt)
-            self.assertLess(len(prompt.encode("utf-8")), 15000)
+            self.assertLess(len(prompt.encode("utf-8")), 15400)
         code = self.review_leg("claude", "code")
         self.assertIn("## 갈래의 기본 — code", code)
         self.assertIn("Hold these in view; they set no order, tool or depth.", code)
@@ -621,6 +622,183 @@ class ThreeHarnessRenderTest(unittest.TestCase):
         raw = W.unit_persona_body(ROOT, "qa/code-review", None)
         self.assertIn(raw, unknown)
         self.assertEqual(unknown.count("**Framework-specific pitfalls**"), 1)
+
+
+def _decision_rule(*paths):
+    return (f"The user's earlier decisions are recorded in {', '.join(f'`{p}`' for p in paths)}. Read the lines "
+            "that cover what you touch. Where the task text you were given (work request, released task context, "
+            "corrections or Assignment) differs from a decision there, keep the decision and name the mismatch in "
+            "your report; where that text quotes the user's own newer words, follow those words. The same holds "
+            "for the expected values of tests that guard a decision.\n\n")
+
+
+class UserDecisionsTest(unittest.TestCase):
+    """A Git-tracked `USER-DECISIONS.md` reaches the first instruction of every worker that plans, makes or
+    code-reviews there, once; without one the instruction is byte for byte what it was."""
+
+    HARNESSES = ("claude", "codex", "opencode")
+    STAGE = {"id": "execute", "kind": "pipeline-stage", "unit": "dev/refactor", "dispatch_depth": 2,
+             "depends_on": [], "outputs": ["dev_logs/**"]}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.adapters = {harness: _adapter(harness) for harness in cls.HARNESSES}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+
+    def folder(self, name, *files, git=True, tracked=True):
+        root = self.tmp / name
+        root.mkdir()
+        if git:
+            subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+        for file in files:
+            path = root / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("- D-1: keep the bar folded.\n", encoding="utf-8")
+        if git and tracked and files:
+            subprocess.run(["git", "-C", str(root), "add", "--", *files], check=True, capture_output=True)
+        return root
+
+    def route(self, *nodes):
+        route = {"route_id": "rt-decisions", "route_hash": "sha256:" + "a" * 64, "capability": "autopilot-code",
+                 "capability_mode": "dev", "field": "code", "artifact_root": str(self.tmp / "reports"),
+                 "effective_intensity": "quick", "human_gates": [], "human_gate_bindings": [], "nodes": list(nodes)}
+        path = self.tmp / f"route-{len(list(self.tmp.glob('route-*.json')))}.json"
+        path.write_text(json.dumps(route), encoding="utf-8")
+        return str(path)
+
+    def one_text(self, build):
+        """The first instruction, identical across the three harnesses."""
+        texts = {harness: build(adapter) for harness, adapter in self.adapters.items()}
+        self.assertEqual(len(set(texts.values())), 1)
+        return texts["claude"]
+
+    def maker(self, worktree):
+        args = argparse.Namespace(worker_type="owner", route_node=None, route_file=None, worktree=str(worktree),
+                                  owner_route_binding=argparse.Namespace(
+                                      route_file=self.route(MakerOwnerTextTest.ONE_SHOT)))
+        return self.one_text(lambda h: h.assignment_prompt(args, "Fix it.", {}))
+
+    def stage(self, worktree, unit, worker_type="stage"):
+        args = argparse.Namespace(worker_type=worker_type, route_node="execute", route_file=self.route(self.STAGE),
+                                  owner_route_binding=None, worktree=str(worktree), unit=unit)
+        with mock.patch.object(W, "resolve_node_scope", return_value=argparse.Namespace(output_dir=None)), \
+                mock.patch.object(W, "_child_scope_environment", return_value={}), \
+                mock.patch.object(W, "node_scope_prompt", return_value="Node scope: fixed.\n"):
+            return self.one_text(lambda h: h.assignment_prompt(args, "Fix it.", {}))
+
+    def unit_leg(self, worktree, unit="qa/code-review", worker_type="review"):
+        args = argparse.Namespace(
+            capability="unit", capability_mode="default", worker_mode=unit, qa="quick", intensity="quick",
+            dispatch_depth=1, worker_type=worker_type, attempt_id="att-decisions", assigned_contract="unit",
+            route_node="unit", route_file=self.route(), route_id="rt-decisions", owner_route_binding=None,
+            unit=unit, worktree=str(worktree), artifact_root=str(self.tmp), parent_attempt_id=None,
+            continues_attempt_id=None, completion_gate=None)
+
+        def build(adapter):
+            with mock.patch.object(W, "resolve_node_scope", return_value={}), \
+                    mock.patch.object(W, "_child_scope_environment", return_value={}), \
+                    mock.patch.object(W, "node_scope_prompt", return_value="Node scope: fixed.\n"), \
+                    mock.patch.object(W, "_bootstrap_memory_block", return_value=""), \
+                    mock.patch.object(adapter.DISPATCH_MAIN, "dispatch_metadata_prompt",
+                                      return_value="Dispatch metadata:\n"):
+                return adapter.DISPATCH_MAIN.unit_leg_prompt(adapter._ADAPTER, args, "Review the diff.\n")
+        return self.one_text(build)
+
+    def builds(self, worktree):
+        return {"maker owner": self.maker(worktree),
+                "plan stage": self.stage(worktree, "plan/plan-author"),
+                "execute stage": self.stage(worktree, "dev/frontend"),
+                "design build stage": self.stage(worktree, "design/maker"),
+                "code review stage": self.stage(worktree, "qa/code-review", worker_type="review"),
+                "code review unit route": self.unit_leg(worktree)}
+
+    def without_paragraph(self, worktree):
+        with mock.patch.object(W, "user_decisions_prompt", return_value=""):
+            return self.builds(worktree)
+
+    def test_a_tracked_file_reaches_each_first_instruction_once(self):
+        root = self.folder("with", "app/USER-DECISIONS.md", "app/NOT-USER-DECISIONS.md")
+        rule = _decision_rule(root / "app" / "USER-DECISIONS.md")
+        plain = self.without_paragraph(root)
+        for name, text in self.builds(root).items():
+            with self.subTest(name):
+                self.assertEqual(text.count(rule), 1, text)
+                self.assertEqual(text.count("USER-DECISIONS.md"), 1, text)
+                before = text.replace(rule, "", 1)
+                if name == "maker owner":      # the header names the one thing that now holds over the Assignment
+                    over = ", except over the user's earlier decisions, in the paragraph below this list"
+                    self.assertIn(f"the Assignment wins any conflict{over}. ", before)
+                    before = before.replace(over, "")
+                self.assertEqual(before, plain[name])
+
+    def test_the_rule_covers_a_stage_whose_task_stands_in_the_work_request(self):
+        # A stage's Assignment is often only a general heading; its task is in the request block above it.
+        import work_intent
+        root = self.folder("staged", "USER-DECISIONS.md")
+        route_file = self.route(self.STAGE)
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        route["work_request"] = {"text": "Keep tap-to-open as it is now.\n"}
+        Path(route_file).write_text(json.dumps(route), encoding="utf-8")
+        args = argparse.Namespace(worker_type="stage", route_node="execute", route_file=route_file,
+                                  route_id="rt-decisions", owner_route_binding=None, worktree=str(root),
+                                  unit="dev/frontend", jobs=str(self.tmp / "no-jobs.log"), parent_attempt_id=None)
+        with mock.patch.object(W, "resolve_node_scope", return_value=argparse.Namespace(output_dir=None)), \
+                mock.patch.object(W, "_child_scope_environment", return_value={}), \
+                mock.patch.object(W, "node_scope_prompt", return_value="Node scope: fixed.\n"):
+            text = self.one_text(lambda h: W.released_task_prompt(args)
+                                 + h.assignment_prompt(args, "Run the requested portable harness work.", {}))
+        request, assignment = text.split("Assignment:\n", 1)
+        self.assertIn("Keep tap-to-open as it is now.", request)
+        self.assertNotIn("tap-to-open", assignment)
+        self.assertTrue(work_intent.REQUEST_PREFIX.lower().startswith("work request"))
+        self.assertIn("Where the task text you were given (work request, released task context, corrections or "
+                      "Assignment) differs from a decision there, keep the decision", assignment)
+
+    def test_a_file_in_a_merge_conflict_is_named_once(self):
+        root = self.folder("conflict", "USER-DECISIONS.md")
+        blob = subprocess.run(["git", "-C", str(root), "hash-object", "-w", "USER-DECISIONS.md"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(root), "rm", "-q", "--cached", "USER-DECISIONS.md"], check=True)
+        subprocess.run(["git", "-C", str(root), "update-index", "--index-info"], check=True, text=True,
+                       input="".join(f"100644 {blob} {stage}\tUSER-DECISIONS.md\n" for stage in (1, 2, 3)))
+        self.assertEqual(W.user_decisions_prompt(str(root)), _decision_rule(root / "USER-DECISIONS.md"))
+
+    def test_every_tracked_file_is_named_wherever_it_lies(self):
+        root = self.folder("many", "USER-DECISIONS.md", "app/my ui/USER-DECISIONS.md", "lib/USER-DECISIONS.md")
+        rule = _decision_rule(*(root / name for name in
+                                ("USER-DECISIONS.md", "app/my ui/USER-DECISIONS.md", "lib/USER-DECISIONS.md")))
+        self.assertEqual(W.user_decisions_prompt(str(root)), rule)
+
+    def test_no_file_or_no_git_leaves_every_instruction_as_it_was(self):
+        for name, root in (("no file", self.folder("none", "README.md")),
+                           ("untracked file", self.folder("untracked", "USER-DECISIONS.md", tracked=False)),
+                           ("not a repository", self.folder("plain", "USER-DECISIONS.md", git=False))):
+            with self.subTest(name), mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.tmp)}):
+                self.assertEqual(self.builds(root), self.without_paragraph(root))
+                for text in self.builds(root).values():
+                    self.assertNotIn("USER-DECISIONS", text)
+                self.assertIn("the Assignment wins any conflict. A decision only a person", self.maker(root))
+
+    def test_a_failed_lookup_never_blocks_the_launch(self):
+        root = self.folder("fail", "USER-DECISIONS.md")
+        for failure in (subprocess.TimeoutExpired("git", 3), OSError("no git"), ValueError("bad")):
+            with self.subTest(failure), mock.patch.object(W.subprocess, "run", side_effect=failure):
+                self.assertEqual(W.user_decisions_prompt(str(root)), "")
+        self.assertEqual(W.user_decisions_prompt(str(self.tmp / "missing")), "")
+        self.assertEqual(W.user_decisions_prompt(None), "")
+
+    def test_other_workers_do_not_get_it(self):
+        root = self.folder("others", "USER-DECISIONS.md")
+        for unit in ("qa/plan-review", "qa/test", "editorial/report", "general/explore"):
+            with self.subTest(unit):
+                self.assertNotIn("USER-DECISIONS", self.stage(root, unit))
+        team = argparse.Namespace(worker_type="owner", route_node=None, route_file=self.route(self.STAGE),
+                                  owner_route_binding=None, worktree=str(root), unit="_kernel/owner")
+        self.assertNotIn("USER-DECISIONS", W.owner_route_steps_prompt(team, {}) + W.worker_decisions_prompt(team))
 
 
 if __name__ == "__main__":
