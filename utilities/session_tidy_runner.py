@@ -490,7 +490,7 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True) -> dict:
                         for rid in recent_ids]
         batch_ids = [row["id"] for row in existing] + recent_ids
         linked = structure.linked_context(mem, con, batch_ids, project, visible=visible, hist_visible=hist_visible)
-        vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible)
+        vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible, ids=recent_ids or batch_ids)
         bases = structure.bases_of(con, [*batch_ids, *(c["id"] for c in linked)])
         con.rollback()
     finally:

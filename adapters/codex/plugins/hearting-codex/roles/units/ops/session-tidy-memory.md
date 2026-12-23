@@ -114,8 +114,9 @@ only — no Markdown fence, no prose:
 
 ### Structure
 
-- Inputs: `existing_records[]` cards, `topic_vocabulary` (project topics with counts and two
-  sample titles), `recent_unclassified` (cards of the last 21 days without a topic),
+- Inputs: `existing_records[]` cards, `topic_vocabulary` (project topics with counts and
+  sample titles; `inferred` marks a name only an earlier tidy gave, a candidate name and not
+  evidence), `recent_unclassified` (cards of the last 21 days without a topic),
   `linked_context` (records outside the batch linked to it; use them only as `related` or
   `candidates` targets), and in structure mode `records` and `mechanical_groups`.
 - Output: on `add`/`supersede`, `topics` (at most 3) and `candidates` (input ids, at most 5)
@@ -124,9 +125,11 @@ only — no Markdown fence, no prose:
   `record_id`, `topics`, `candidates`. `unclassified` lists `recent_unclassified` (structure
   mode: `records`) ids you leave unclassified; structure mode may list `conflicts`.
 - A topic names the work or subject concretely (`memory-structure`, `pr-2397-preference-store`).
-  Reuse a vocabulary topic only for the same work (check its sample titles). Types, dates,
-  the project name and routing labels such as `field:`/`unit:` are not topics. When unclear,
-  leave the record unclassified. Shared identifiers are candidates, not the same decision.
+  Before naming a new one, look for the same work in the vocabulary, `inferred` names included,
+  and on the cards, and reuse that name exactly; only for the same work (check its sample
+  titles). Types, dates, the project name and routing labels such as `field:`/`unit:` are not
+  topics. When unclear, leave the record unclassified. Shared identifiers are candidates, not
+  the same decision.
 - `related` only for records the conversation connects, not for similar content. Card
   `links` and `history` are usable evidence of the same work. Records with the same text and
   different `field:`/`unit:` labels were split by scope on purpose; do not group them again.
