@@ -708,7 +708,10 @@ makes (the inferred classification exists only on this machine).
 There is no automatic distiller (D-78): the main session decides in the moment
 what to write, and any write it makes must declare one of `decision`,
 `user-correction`, `unresolved-obligation`, or `artifact-pointer`; the latter
-requires `artifact_refs` and must not duplicate artifact prose. Guarded
+requires `artifact_refs` and must not duplicate artifact prose. A manual write of an
+`unresolved-obligation` or `obligation` record keeps its writing session among the
+entities as `maker-session:<harness>:<session id>` (left empty when the session is
+unknown); a later replacement keeps the first writer, and the steward check reads it. Guarded
 mutation commands (merge/prune/supersede/delete/restore) are called directly by
 the acting agent — main session or a manual cleanup pass (D-80) — after reading
 `curate-snapshot`. Each command enforces its own project whitelist. Pending
