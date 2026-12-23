@@ -6994,6 +6994,10 @@
    "en": "still waiting: {reason}. Tried again at the next `hearting show`",
    "ko": "아직 대기: {reason}. 다음 `hearting show` 때 다시 시도"
   },
+  "show.cairn.earlier.placing": {
+   "en": "still waiting: {reason}",
+   "ko": "아직 대기: {reason}"
+  },
   "show.cairn.earlier.refused": {
    "en": "refused: {reason}. {note}",
    "ko": "거절: {reason}. {note}"
@@ -7041,6 +7045,10 @@
   "show.cairn.pending": {
    "en": "Cairn registration waiting{which} — {reason}. Tried again at the next `hearting show`",
    "ko": "케언 등록 대기{which} — {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.placing": {
+   "en": "Cairn registration waiting{which} — {reason}",
+   "ko": "케언 등록 대기{which} — {reason}"
   },
   "show.cairn.problem.blocked": {
    "en": "\"blocked_folders\" must be a list of absolute paths",
@@ -7169,6 +7177,10 @@
   "show.cairn.why.inbox-paused": {
    "en": "it is in the Cairn inbox, with no answer yet; Cairn says: {detail}",
    "ko": "케언 접수함에 놓았고 아직 답이 없음(케언이 적은 까닭: {detail})"
+  },
+  "show.cairn.why.inbox-placing": {
+   "en": "being placed in the Cairn inbox: it goes on in the background and is recorded when done; see `hearting show --status`",
+   "ko": "케언 접수함에 놓는 중 — 뒤에서 이어 놓고 있고, 끝나면 기록에 남음. `hearting show --status`에서 확인"
   },
   "show.cairn.why.inbox-stalled": {
    "en": "not placed in the Cairn inbox yet: the shared folder does not answer",
