@@ -396,18 +396,45 @@ def launch_input(jobs, aid, meta):
 _CARRY_CHAIN_LIMIT = 64
 
 
-def _sealed_claude_owner(jobs, rows, attempt):
-    """The sealed input of a Claude owner attempt, or ``None`` when it is not provably one."""
+def _sealed_owner(jobs, rows, attempt):
+    """The sealed input of an owner attempt, or ``None`` when it is not provably one."""
     if attempt not in rows:
         return None
     _fields, meta = rows[attempt]
     if meta.get('worker_type') != 'owner':
         return None
     try:
-        sealed = launch_input(jobs, attempt, meta)
+        return launch_input(jobs, attempt, meta)
     except DC.DispatchContractError:
         return None
-    return sealed if sealed.get('harness') == 'claude' else None
+
+
+def _sealed_claude_owner(jobs, rows, attempt):
+    sealed = _sealed_owner(jobs, rows, attempt)
+    return sealed if sealed is not None and sealed.get('harness') == 'claude' else None
+
+
+def sealed_publish_branch(jobs, attempt):
+    """The branch an owner attempt's sealed rules let it publish, "" when they publish nothing.
+
+    ``None`` when no seal answers: not provably an owner, a Codex seal, whose sandbox grants
+    name no branch, or one taken while a Git operation withheld every commit and push."""
+    import commit_policy
+    sealed = _sealed_owner(jobs, _rows(registry_text(jobs)), attempt) or {}
+    applied = sealed.get('applied_permissions') or {}
+    if (applied.get('commit_policy') or {}).get('may_commit') is False:
+        return None
+    if sealed.get('harness') == 'claude':
+        tools = (applied.get('claude') or {}).get('allowed_tools')
+        commands = None if tools is None else [
+            rule[len('Bash('):-1] for rule in tools if rule.startswith('Bash(') and rule.endswith(')')]
+    elif sealed.get('harness') == 'opencode' and applied.get('opencode_permission') is not None:
+        import opencode_runtime
+        commands = [pattern for pattern, effect in opencode_runtime.opencode_permission_rules_for_action(
+            applied['opencode_permission'], 'bash') or () if effect == 'allow']
+    else:
+        commands = None
+    return None if commands is None else commit_policy.published_branch(commands)
 
 
 def carried_allowed_tools(jobs, retry_of, *, harness, worker_type, agent_home, current_home=None):
@@ -423,9 +450,9 @@ def carried_allowed_tools(jobs, retry_of, *, harness, worker_type, agent_home, c
     moved to ``agent_home``: no rule is added and none is removed, so nothing a release grants
     later reaches the replacement. ``None`` leaves the ordinary launch computation in place:
     no predecessor, a stage or other harness, a sealed input that does not prove itself, a
-    lineage that stayed on one release (a branch change there keeps being refused), or a list
-    that names no path in its release (one sealed while a Git operation was in progress),
-    which has nothing to move."""
+    lineage that stayed on one release (which computes the same list again, for the branch
+    ``sealed_publish_branch`` names), or a list that names no path in its release (one sealed
+    while a Git operation was in progress), which has nothing to move."""
     if not retry_of or worker_type != 'owner' or harness != 'claude':
         return None
     current = os.path.realpath(str(ROOT if current_home is None else current_home))

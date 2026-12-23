@@ -1223,7 +1223,6 @@ def main(argv: list[str]) -> int:
     rc = DISPATCH_MAIN.resolve_launch_models(_ADAPTER, args, model_error_fields={"child_spawned": "0"})
     if rc is not None:
         return rc
-    args.resolved_permission_posture = resolve_permission_posture(args)
     try:
         validate_interactive_parent_launch(args)
     except DispatchContractError as exc:
@@ -1287,8 +1286,7 @@ def main(argv: list[str]) -> int:
                 "(the ordinary allow list is computed and admission judges it)",
                 file=sys.stderr,
             )
-        if args.carried_allowed_tools is not None:
-            args.resolved_permission_posture = resolve_permission_posture(args)
+    args.resolved_permission_posture = resolve_permission_posture(args)
     try:
         from review_input import prepare_request as prepare_review_input
         prepare_review_input(args)

@@ -365,9 +365,11 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
 
         fixture = self._release_move_lineage()
         vb, origin = fixture["vb"], fixture["origin"]
-        # A launcher without the fix computes the allow list afresh and is refused for it.
+        # A launcher without the fix computes the allow list afresh, publication rules of the
+        # checked-out branch included, and is refused for it.
         refused = []
-        with mock.patch.object(replacement, "carried_allowed_tools", return_value=None):
+        with mock.patch.object(replacement, "carried_allowed_tools", return_value=None), \
+                mock.patch.object(replacement, "sealed_publish_branch", return_value=None):
             first = fixture["advance"](origin, release=vb, launches=refused)
         self.assertEqual(refused[0][1] != 0, True, refused)
         self.assertIn("replacement-input-tuple-mismatch", refused[0][2])
@@ -399,7 +401,9 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
 
         fixture = self._release_move_lineage()
         launches = []
-        with mock.patch.object(replacement, "carried_allowed_tools", side_effect=RuntimeError("boom")):
+        # No sealed branch either, so the fresh list really differs and admission has it to judge.
+        with mock.patch.object(replacement, "carried_allowed_tools", side_effect=RuntimeError("boom")), \
+                mock.patch.object(replacement, "sealed_publish_branch", return_value=None):
             fixture["advance"](fixture["origin"], release=fixture["vb"], launches=launches)
         status, output = launches[0][1], launches[0][2]
         # The failure is one existing-format caution line naming only the exception type; the launch
@@ -408,6 +412,134 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
         self.assertNotIn("boom", output)
         self.assertNotEqual(status, 0, output)
         self.assertIn("replacement-input-tuple-mismatch", output)
+
+    # rt-65ac8ab53e797dd8: a worker moved the route's worktree to another branch at the same
+    # commit, the owner died with the host, and every `start --route` was refused because the
+    # launcher named the branch checked out now in the publication rules.
+    def _dead_owner_on_a_moved_branch(self, adapter, *, start="task-route"):
+        import dispatch_contract as contract
+        import dispatch_replacement as replacement
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.worktree), *args], check=True)
+        bare = self.root / "origin.git"
+        if not bare.exists():
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            git("remote", "add", "origin", str(bare))
+        git("checkout", "-q", "-B", start)
+        output_dir = self.artifacts / "campaigns" / "fixture" / "cycle" / "artifacts"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        self.env["AGENT_ARTIFACT_OUTPUT_DIR"] = str(output_dir)
+        self.env["CLAUDE_SESSION_ID"] = "fixture-parent-session"
+        self.worker.write_text(
+            "import os,pathlib,sys,time\n"
+            "marker=pathlib.Path(sys.argv[1]); release=pathlib.Path(sys.argv[2])\n"
+            "pathlib.Path(sys.argv[1] + '.ctx').write_text("
+            "os.environ.get('AGENT_OWNER_RUNTIME_PERMISSION_CONTEXT', ''))\n"
+            "marker.write_text(str(os.getpid()))\n"
+            "while not release.exists(): time.sleep(.01)\n")
+        route = self.route(adapter)
+        request = self.request(adapter + "-moved-branch")
+        origin = unique_attempt_id(
+            "att-" + hashlib.sha256((adapter + start).encode()).hexdigest()[:32])
+        status, output = self.start(adapter, origin, request, route=route, capture_native=True)
+        self.assertEqual(status, 0, output)
+        pid = int(self.row(origin)[1]["pid"])
+        os.killpg(pid, 9)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        self.assertTrue(contract.close_attempt_row(self.jobs, origin, "dead-exact-pid"))
+        git("checkout", "-q", "-B", "task-moved")
+
+        def resume(attempt, launches):
+            def launch(command, *, env=None, **_kwargs):
+                def option(name):
+                    return command[command.index(name) + 1]
+                launch_env = {**(env or {}), "AGENT_ARTIFACT_OUTPUT_DIR": str(output_dir)}
+                result, text = self.start(
+                    adapter, option("--attempt-id"), request, route=route,
+                    automatic_retry_of=option("--automatic-retry-of"),
+                    prompt_file=Path(option("--prompt-file")), runtime_env=launch_env,
+                    slug=option("--slug"), capture_native=True)
+                launches.append((option("--attempt-id"), result, text))
+                return subprocess.CompletedProcess(command, result, text, "")
+            with mock.patch.dict(os.environ, dict(self.env), clear=True):
+                with mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None):
+                    with mock.patch.object(replacement, "_reuse_snapshot", return_value={
+                            "completed": [], "cycle_id": "cyc-fixture",
+                            "producer_id": "prod-fixture", "gate_releases": []}):
+                        return replacement.advance(self.jobs, attempt, run=launch, resume_capacity=True)
+        return origin, route, resume
+
+    def _sealed_permissions(self, attempt):
+        import dispatch_replacement as replacement
+        return replacement.launch_input(self.jobs, attempt, self.row(attempt)[1])["applied_permissions"]
+
+    def _turn_publications(self, adapter, attempt, route):
+        """The publication rules this attempt's next supervised turn runs with."""
+        from types import SimpleNamespace
+        import dispatch_replacement as replacement
+        supervisor = load_module("moved_branch_session_supervisor",
+                                 ROOT / "utilities/claude-session-supervisor.py")
+        turn = SimpleNamespace(runtime_harness=adapter, parent_attempt_id=attempt,
+                               worktree=str(self.worktree), allowed_tool=[], permission_mode="")
+        env = dict(self.env, AGENT_OWNER_ROUTE_FILE=str(route[0]), AGENT_OWNER_RUNTIME_PERMISSION_CONTEXT=(
+            self.root / (attempt + ".started.ctx")).read_text())
+        with mock.patch.dict(os.environ, env, clear=True):
+            supervisor.refresh_owner_runtime_permissions(turn)
+            if adapter == "claude":
+                return self._publications({"claude": {"allowed_tools": turn.allowed_tool}})
+            return self._publications(replacement._applied_permissions(SimpleNamespace(
+                opencode_config_content=os.environ["OPENCODE_CONFIG_CONTENT"], worktree=str(self.worktree))))
+
+    @staticmethod
+    def _publications(applied):
+        rules = [rule[len("Bash("):-1] for rule in (applied.get("claude") or {}).get("allowed_tools", ())]
+        rules += list(((applied.get("opencode_permission") or {}).get("bash")) or {})
+        return sorted(rule for rule in rules if rule.startswith(("git push", "gh pr")))
+
+    def test_a_dead_owner_is_replaced_after_its_worktree_moved_to_another_branch(self):
+        import dispatch_replacement as replacement
+        for adapter in ("claude", "codex", "opencode"):
+            with self.subTest(adapter=adapter):
+                origin, route, resume = self._dead_owner_on_a_moved_branch(adapter)
+                refused = []
+                if adapter != "codex":  # a Codex seal is a sandbox grant and names no branch
+                    # A launcher that reads only the checked-out branch is refused, every time.
+                    with mock.patch.object(replacement, "sealed_publish_branch", return_value=None):
+                        resume(origin, refused)
+                    self.assertNotEqual(refused[0][1], 0, refused)
+                    self.assertIn("replacement-input-tuple-mismatch", refused[0][2])
+                    self.assertIn("axis=adapter-permission", refused[0][2])
+                launches = []
+                result = resume(origin, launches)
+                self.assertEqual([status for _, status, _ in launches], [0], (result, launches))
+                replaced = result["attempt_id"]
+                # The refused candidate is resealed and started, not replayed or doubled.
+                self.assertEqual({attempt for attempt, *_ in refused + launches}, {replaced})
+                before, after = map(self._sealed_permissions, (origin, replaced))
+                for key in ("claude", "opencode_permission", "commit_policy", "nested_headless_network"):
+                    self.assertEqual(after.get(key), before.get(key), key)
+                if adapter == "codex":
+                    continue
+                published = self._publications(after)
+                self.assertIn("git push origin HEAD:refs/heads/task-route", published)
+                self.assertFalse([rule for rule in published if "task-moved" in rule])
+                # Each later turn of the replacement keeps the same rules.
+                self.assertEqual(self._turn_publications(adapter, replaced, route), published)
+
+    def test_a_replacement_owner_gains_no_publication_its_predecessor_never_had(self):
+        for adapter in ("claude", "opencode"):
+            with self.subTest(adapter=adapter):
+                origin, route, resume = self._dead_owner_on_a_moved_branch(adapter, start="main")
+                self.assertEqual(self._publications(self._sealed_permissions(origin)), [])
+                launches = []
+                result = resume(origin, launches)
+                self.assertEqual([status for _, status, _ in launches], [0], (result, launches))
+                self.assertEqual(self._publications(self._sealed_permissions(result["attempt_id"])), [])
+                self.assertEqual(self._turn_publications(adapter, result["attempt_id"], route), [])
 
     def test_each_owner_tree_runs_on_the_release_its_launch_resolved(self):
         # Launched through a moving pointer (`<share>/hearting/current`), the owner gets the

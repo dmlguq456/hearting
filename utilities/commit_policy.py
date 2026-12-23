@@ -44,6 +44,8 @@ MERGE_MUTATION_COMMANDS = (
     "git stash", "git clean", "git update-index", "gh pr create", "gh pr edit",
 )
 RUNTIME_PERMISSION_CONTEXT_ENV = "AGENT_OWNER_RUNTIME_PERMISSION_CONTEXT"
+# The push `task_publish_commands` grants, read back from a sealed launch's rules.
+_PUBLISH_PUSH = re.compile(r"git push origin HEAD:refs/heads/(\S+)")
 
 
 def worktree_mutating_write_scope(write_scope: str | None) -> bool:
@@ -155,9 +157,25 @@ def capture_launch_permission_projection(args) -> dict[str, object]:
     is not a durable authorization record; ``assert_launch_permission_projection``
     re-observes Git at the existing fenced launch boundary.
     """
+    if getattr(args, "automatic_retry_of", None):
+        args.sealed_publish_branch = _predecessor_publish_branch(args)
     projection = runtime_permission_projection(args)
     args._launch_permission_projection = copy.deepcopy(projection)
     return copy.deepcopy(projection)
+
+
+def _predecessor_publish_branch(args) -> str | None:
+    """The branch the replaced owner was sealed to publish, or None when no seal names one.
+
+    Unreadable evidence keeps the ordinary computation, which admission then judges.
+    """
+    if getattr(args, "worker_type", None) != "owner" or not getattr(args, "jobs_path", None):
+        return None
+    try:
+        from dispatch_replacement import sealed_publish_branch
+        return sealed_publish_branch(args.jobs_path, args.automatic_retry_of)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 def launch_permission_projection(args) -> dict[str, object]:
@@ -255,6 +273,8 @@ def runtime_permission_context_env(args, **adapter_context) -> dict[str, str]:
         ),
         "attempt_id": str(getattr(args, "attempt_id", "") or ""),
     }
+    if getattr(args, "sealed_publish_branch", None) is not None:
+        context["sealed_publish_branch"] = args.sealed_publish_branch
     context.update(adapter_context)
     return {RUNTIME_PERMISSION_CONTEXT_ENV: json.dumps(
         context, sort_keys=True, separators=(",", ":"))}
@@ -282,6 +302,8 @@ def read_runtime_permission_context(environ=None) -> dict[str, object] | None:
     carried = value.get("carried_allowed_tools")
     if carried is not None and (not isinstance(carried, list)
                                 or any(not isinstance(rule, str) for rule in carried)):
+        raise ValueError("owner-runtime-permission-context-invalid")
+    if not isinstance(value.get("sealed_publish_branch", ""), str):
         raise ValueError("owner-runtime-permission-context-invalid")
     return value
 
@@ -334,6 +356,12 @@ def task_publish_scope(args) -> dict[str, str] | None:
     request wording is not a second authorization check. A `report` scope,
     stage/review workers, other capabilities, and protected/default refs
     receive no scope.
+
+    An owner publishes the branch checked out in its worktree. A replacement
+    owner publishes the branch its predecessor was sealed with
+    (``args.sealed_publish_branch``; empty when that seal published nothing),
+    whatever branch a worker left checked out, so its permissions equal the
+    ones it takes over.
     """
     if (getattr(args, "worker_type", None) != "owner"
             or getattr(args, "dispatch_depth", None) != 1):
@@ -382,11 +410,9 @@ def task_publish_scope(args) -> dict[str, str] | None:
         operation, known = git_operation_state(worktree)
         if not known or operation is not None:
             return None
-        symbolic = subprocess.run(["git", "-C", str(worktree), "symbolic-ref", "-q", "HEAD"],
-                                  text=True, capture_output=True, check=True, timeout=5).stdout.strip()
-        if not symbolic.startswith("refs/heads/"):
-            return None
-        branch = symbolic[len("refs/heads/"):]
+        branch = getattr(args, "sealed_publish_branch", None)
+        if branch is None:
+            branch = _checked_out_branch(worktree)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
             return None
         default_ref = subprocess.run(
@@ -402,19 +428,31 @@ def task_publish_scope(args) -> dict[str, str] | None:
             return None
         origin = subprocess.run(["git", "-C", str(worktree), "remote", "get-url", "origin"],
                                 text=True, capture_output=True, check=True, timeout=5)
-        head = subprocess.run(["git", "-C", str(worktree), "rev-parse", "HEAD"],
-                              text=True, capture_output=True, check=True, timeout=5).stdout.strip()
-        branch_head = subprocess.run(
-            ["git", "-C", str(worktree), "rev-parse", "--verify", f"refs/heads/{branch}"],
-            text=True, capture_output=True, check=True, timeout=5,
-        ).stdout.strip()
-        if not origin.stdout.strip() or branch_head != head:
+        if not origin.stdout.strip():
             return None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     return {"branch": branch, "base": base, "route_id": str(route["route_id"]),
             "artifact_root": str(artifact_root_path),
             "body_file": str(output_dir / "dev_logs" / "pr-description.md")}
+
+
+def _checked_out_branch(worktree) -> str:
+    """The branch whose tip is this worktree's HEAD, or "" for a detached HEAD."""
+    def git(*command):
+        return subprocess.run(["git", "-C", str(worktree), *command],
+                              text=True, capture_output=True, check=True, timeout=5).stdout.strip()
+    symbolic = git("symbolic-ref", "-q", "HEAD")
+    if (not symbolic.startswith("refs/heads/")
+            or git("rev-parse", "--verify", symbolic) != git("rev-parse", "HEAD")):
+        return ""
+    return symbolic[len("refs/heads/"):]
+
+
+def published_branch(commands) -> str | None:
+    """The branch a launch's allowed commands publish: "" for none, None when they name several."""
+    named = {match.group(1) for match in map(_PUBLISH_PUSH.fullmatch, commands) if match}
+    return None if len(named) > 1 else next(iter(named), "")
 
 
 def task_publish_commands(scope: dict[str, str]) -> tuple[str, ...]:

@@ -5297,6 +5297,38 @@ class ReplacementTest(unittest.TestCase):
             self.assertIsNone(R.carried_allowed_tools(self.jobs,'att-p',harness='claude',worker_type='owner',
                                                       agent_home=va))
 
+    def test_the_sealed_publish_branch_is_read_only_from_an_owner_seal_that_names_one(self):
+        import opencode_runtime
+        push='git push origin HEAD:refs/heads/route-branch'
+        def claude(*rules):
+            return {'resolved_permission_posture':{'mode':'allowlist','mode_flag':'acceptEdits',
+                    'allowed_tools':['Read',*rules],'inherited_default_mode':'default'}}
+        def opencode(**bash):
+            return {'agent':None,'opencode_config_content':json.dumps({'permission':{'bash':{'*':'ask',**bash}}})}
+        def sealed(attempt,harness,fields,*,worker_type='owner',may_commit=True,digest=None):
+            args=SimpleNamespace(attempt_id=attempt,jobs_path=self.jobs,worktree=str(self.root),route_id='rt-test',
+                route_node='frame',launch_lifecycle='detached',
+                _launch_permission_projection={'may_commit':may_commit},
+                replacement_input_argv=['--start','--attempt-id',attempt,'--prompt-text','the raw task'],**fields)
+            fragment=R.seal_launch_input(args,harness,'the raw task')
+            meta={**self.meta,'attempt_id':attempt,'worker_type':worker_type,'harness':harness,
+                  **D.parse_registry_metadata(fragment)}
+            if digest:meta['replacement_input_digest']=digest
+            self.write(meta,append=True)
+            return R.sealed_publish_branch(self.jobs,attempt)
+        with mock.patch.object(opencode_runtime,'is_v2',return_value=False):
+            self.assertEqual(sealed('att-pb-claude','claude',claude(f'Bash({push})')),'route-branch')
+            self.assertEqual(sealed('att-pb-open','opencode',opencode(**{push:'allow'})),'route-branch')
+            # The seal is read, and it publishes nothing.
+            self.assertEqual(sealed('att-pb-claude-none','claude',claude('Bash(git status *)')),'')
+            self.assertEqual(sealed('att-pb-open-none','opencode',opencode(**{push:'deny'})),'')
+            # No seal answers: the ordinary computation stays.
+            self.assertIsNone(sealed('att-pb-codex','codex',{'approval':'never'}))
+            self.assertIsNone(sealed('att-pb-merge','claude',claude(),may_commit=False))
+            self.assertIsNone(sealed('att-pb-stage','claude',claude(f'Bash({push})'),worker_type='stage'))
+            self.assertIsNone(sealed('att-pb-digest','claude',claude(f'Bash({push})'),digest='0'*64))
+            self.assertIsNone(R.sealed_publish_branch(self.jobs,'att-pb-unknown'))
+
     def test_historical_read_axis_mismatch_is_detailed_on_normal_and_never_started_reentry(self):
         import route_authority
 

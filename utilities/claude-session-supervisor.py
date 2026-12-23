@@ -1022,6 +1022,7 @@ def refresh_owner_runtime_permissions(args) -> None:
         route_hash=context["route_hash"],
         artifact_root=context.get("artifact_root"),
         artifact_output_dir=context.get("artifact_output_dir"),
+        sealed_publish_branch=context.get("sealed_publish_branch"),
         owner_route_binding=None,
     )
     state = commit_policy.runtime_permission_projection(projection_args)
