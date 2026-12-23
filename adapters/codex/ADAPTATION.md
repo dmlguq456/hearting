@@ -670,7 +670,10 @@ limit/auth `DEATH_PATTERN`, the wrapper closes its own `jobs.log` row to
 `done,note=dead-<reason>[,reset=<x>]`, writes `usage-reset.codex` under the
 canonical dispatch state root (the registry's parent directory, SD-112
 §13.33.2 — never a release-relative path; SD-16 usage-check cache), and
-surfaces `early_death=`/`row_closed=` on stdout. No retry — detection,
+surfaces `early_death=`/`row_closed=` on stdout. The window ends early once the
+log shows the model answering: an `agent_message`, `reasoning`, command, file, MCP or
+web-search `item.*` (`userMessage` is the prompt's echo), or a supervised owner's
+`dispatch.supervisor.model-response` line. No retry — detection,
 closure, and surfacing only; re-dispatch/harness failover is the orchestrator's semantic
 zone (⑧). `adapters/codex/bin/dispatch-liveness.py` adds the shared `route_authority.scan_anchored_death` log-tail scan (axis 6,
 SD-15b) that judges an open row DEAD when its dispatch log shows a limit/auth pattern,

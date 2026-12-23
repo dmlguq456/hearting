@@ -242,7 +242,10 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-_READERS = 8  # they wait for the file server: more of them only raise the machine's load
+# They wait for the file server. Opens a second there (2026-12-24): 13,700 with 8, 24,000 with 16,
+# 36,700 with 32, and 29,900 with 64, where another process's open takes three times as long.
+# 16, so that two scans at once stay at 32.
+_READERS = 16
 
 
 def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
@@ -1134,8 +1137,8 @@ def _campaigns_by_key(root: Path, key: str) -> List[Dict[str, Any]]:
     if not campaigns.is_dir():
         return []
     rows = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
-        record = _read_json(entry / "campaign.json")
+    entries = list(artifact_locator.iter_campaign_dirs(root))
+    for entry, record in zip(entries, _read_many(lambda item: _read_json(item / "campaign.json"), entries)):
         if record and record.get("key") == key:
             folded = artifact_campaign.fold_campaign(root, entry / "campaign.json", record)
             folded["_campaign_path"] = str(entry / "campaign.json")

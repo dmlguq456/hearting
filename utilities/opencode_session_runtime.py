@@ -18,6 +18,7 @@ import frame_repository
 import tempfile
 import time
 from dispatch_contract import supervisor_lease_path
+from route_authority import ANSWER_MARKER_TYPE, answers_launch
 import opencode_runtime
 
 
@@ -258,6 +259,9 @@ def run_turn(args, prompt: str, *, emit, idle_reset: bool = False,
                   "parent_attempt_id": args.parent_attempt_id,
                   "session_id": session, "cwd": args.worktree})
             publish_permission_projection()
+        if not getattr(args, "model_answer_announced", False) and answers_launch(value):
+            args.model_answer_announced = True  # the launcher's early watch ends on this line
+            emit({"type": ANSWER_MARKER_TYPE, "parent_attempt_id": getattr(args, "parent_attempt_id", "")})
         part = value.get("part") or {}
         message = part.get("messageID") if isinstance(part, dict) else None
         if isinstance(message, str) and message:

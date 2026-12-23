@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import fcntl
 from contextlib import redirect_stdout
@@ -54,6 +55,72 @@ def load(harness: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class EarlyWatchWindowTest(unittest.TestCase):
+    """SD-15: the early watch ends once the attempt log shows the model answering."""
+
+    ANSWERS = {
+        "claude": {"type": "assistant", "message": {"role": "assistant", "model": "claude-x-1", "content": []}},
+        "supervisor": {"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-x"},
+        "codex-message": {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}},
+        "codex-command": {"type": "item.started", "item": {"type": "command_execution", "command": "ls"}},
+        "codex-reasoning": {"type": "item.completed", "item": {"type": "reasoning"}},
+        "opencode-text": {"type": "text", "sessionID": "ses_1", "part": {"type": "text", "text": "hi"}},
+        "opencode-tool": {"type": "tool_use", "sessionID": "ses_1", "part": {"type": "tool"}},
+    }
+    NOT_ANSWERS = [
+        {"type": "system", "subtype": "init", "model": "claude-x-1"},
+        {"type": "assistant", "error": "rate_limit", "message": {"role": "assistant", "model": "claude-x-1"}},
+        {"type": "assistant", "is_api_error_message": True, "message": {"role": "assistant", "model": "claude-x-1"}},
+        {"type": "assistant", "message": {"role": "assistant", "model": "<synthetic>",
+                                          "content": [{"type": "text", "text": "You've hit your limit"}]}},
+        {"type": "user", "message": {"role": "user", "content": "assistant"}},
+        {"type": "dispatch.supervisor.session", "session_id": "s"},
+        {"type": "dispatch.supervisor.turn-started"},
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "item.completed", "item": {"type": "userMessage"}},
+        {"type": "item.completed", "item": {"type": "error", "message": "warning"}},
+        {"type": "step_start", "part": {"type": "step-start"}},
+    ]
+
+    def watch(self, events, seconds, code="import time; time.sleep(30)"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        log = Path(temp.name) / "attempt.jsonl"
+        log.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        if code == "pass":
+            proc.wait()
+        started = time.monotonic()
+        death = C.watch_early_death(proc, log, seconds)
+        return death, time.monotonic() - started
+
+    def test_window_ends_when_the_log_shows_the_model_answering(self):
+        for name, answer in self.ANSWERS.items():
+            with self.subTest(name):
+                death, waited = self.watch([{"type": "system", "subtype": "init"}, answer], 6)
+                self.assertIsNone(death)
+                self.assertLess(waited, 3)
+
+    def test_without_an_answer_the_whole_window_is_watched(self):
+        death, waited = self.watch(self.NOT_ANSWERS, 1.2)
+        self.assertIsNone(death)
+        self.assertGreaterEqual(waited, 1.2)
+
+    def test_an_exited_child_is_judged_whatever_its_log_answered(self):
+        events = [self.ANSWERS["claude"]]
+        temp_death = "You've hit your session limit · resets 3pm"
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        log = Path(temp.name) / "attempt.jsonl"
+        log.write_text("".join(json.dumps(event) + "\n" for event in events) + temp_death + "\n",
+                       encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"])
+        proc.wait()
+        self.assertEqual(C.watch_early_death(proc, log, 6), ("session-limit", "3pm"))
 
 
 class WrapperCommonTest(unittest.TestCase):

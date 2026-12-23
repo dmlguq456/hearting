@@ -56,6 +56,7 @@ meet its gate or slice. Continue in the same attempt while you can make progress
 within the approved scope. Use `BLOCKED` only when no judgment was reached and
 missing authority, missing input, an unresolved runtime condition, or a person's
 decision prevents further progress. Name what blocks progress on the blocker line.
+A `PASS` with a remark writes `blocker: none — <remark>`.
 A producing stage's handed-over check is not
 one of its unfinished items. `artifact: -` is allowed only for atomic read-only support
 with no durable output.
