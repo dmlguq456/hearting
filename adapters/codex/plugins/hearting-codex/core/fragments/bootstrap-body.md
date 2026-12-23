@@ -109,7 +109,7 @@ the old window.
 
 - §0.x `core/WORKFLOW.md`, §5.x `core/OPERATIONS.md`; `core/CORE.md`,
   `core/CONVENTIONS.md`, `core/MEMORY.md`, `capabilities/README.md`,
-  `roles/README.md`; adapter `README.md`, `ADAPTATION.md`
+  `roles/README.md`, `roles/MODES.md`; adapter `README.md`, `ADAPTATION.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
 - Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; done: `hearting run backlog close`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
