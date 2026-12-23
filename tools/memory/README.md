@@ -629,7 +629,7 @@ Retired, expired, flagged, disputed and conflicted records, another project's re
 another project, and a record tagged `reach:search-only:<reason>` are never shown by themselves; `recall` and `show` still
 find the last kind. To have a record always shown, save the same text again with the label **and the topics it already has**
 (a repeated save replaces the whole topic list): `mem add durable <type> "<same text>" --topic <each topic it has> --topic
-audience:main`. A line ends with `…_` and the last six characters of its id (`mem recall <six characters>` finds it), and a
+audience:main`, with `--scope global` for a record all projects share. A line ends with `…_` and the last six characters of its id (`mem recall <six characters>` finds it), and a
 shown record is not offered again to that session as a prompt candidate.
 
 The everyday reads show the classification already made on lines they already chose. They never select, rank,
