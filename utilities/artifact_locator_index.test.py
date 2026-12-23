@@ -2221,7 +2221,11 @@ class RecordLookupReadsTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve() / "reports"
+        self.tmp = Path(tmp.name).resolve()
+        self._use("reports")
+
+    def _use(self, name):
+        self.root = self.tmp / name
         self.campaigns = self.root / "campaigns"
 
     @staticmethod
@@ -2343,6 +2347,45 @@ class RecordLookupReadsTest(unittest.TestCase):
             damage(self.campaigns / loc.INDEX_JSON)
             answer, reads = self._find()
             self.assertEqual((answer, len(reads)), ("2026-12-01_topic-1", 5))
+
+    def test_only_the_last_index_of_each_root_is_held(self):
+        with mock.patch.dict(loc._HINT_CACHE, clear=True):
+            for name in ("one", "two"):
+                self._use(name)
+                self._index(3)
+            for number in (4, 5, 6):
+                for name in ("one", "two"):
+                    self._use(name)
+                    self._add(number)
+                    loc.rebuild_indexes(self.root)
+                    self.assertEqual(self._find(number)[0], f"2026-12-01_topic-{number}")
+            self.assertEqual(len(loc._HINT_CACHE), 2)
+
+    def test_roots_looked_up_in_turn_do_not_push_each_other_out(self):
+        for name in ("one", "two"):
+            self._use(name)
+            self._index(3)
+        with mock.patch.object(loc, "_load_index", side_effect=loc._load_index) as load:
+            for _ in range(3):
+                for name in ("one", "two"):
+                    self._use(name)
+                    self.assertEqual(self._find(), ("2026-12-01_topic-1", ["2026-12-01_topic-1"]))
+        self.assertEqual(load.call_count, 2)
+
+    def test_a_reader_that_finishes_late_does_not_leave_its_older_index(self):
+        self._index(3)
+        load = loc._load_index
+
+        def overtaken(root):
+            older = load(root)
+            self._add(4)
+            loc.rebuild_indexes(root)
+            with mock.patch.object(loc, "_load_index", load):   # another thread reads the newer index meanwhile
+                self.assertIn(self._campaign_id(4), loc.indexed_campaign_folders(root))
+            return older
+        with mock.patch.object(loc, "_load_index", overtaken):
+            self.assertNotIn(self._campaign_id(4), loc.indexed_campaign_folders(self.root))
+        self.assertIn(self._campaign_id(4), loc.indexed_campaign_folders(self.root))
 
 
 class RowWriterCensusTest(unittest.TestCase):
