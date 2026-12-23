@@ -212,7 +212,9 @@ class LaunchRegistryReadTest(unittest.TestCase):
         self.assertEqual(len(matches), 1, report["out"][-2000:])
         return matches[0].split("\t")
 
-    def test_a_larger_registry_costs_at_most_twice_its_size_in_reads(self):
+    def test_a_larger_registry_is_not_read_again_at_every_step(self):
+        # One whole read, and a second where another process wrote within the last 0.1 s.
+        # Reading it at every step costs 17 to 21 times the added rows.
         for harness in HARNESSES:
             with self.subTest(harness=harness):
                 small, large = self.launch(harness), self.launch(harness, rows=LARGE_ROWS)
@@ -220,7 +222,7 @@ class LaunchRegistryReadTest(unittest.TestCase):
                     self.assertEqual(report["code"], 0, report["out"][-2000:])
                     self.assertIn("launch_started=1", self.ours(report)[5])
                 extra = large["size"] - small["size"]
-                self.assertLess(large["rchar"] - small["rchar"], 2 * extra,
+                self.assertLess(large["rchar"] - small["rchar"], 3 * extra,
                                 f"read {(large['rchar'] - small['rchar']) / extra:.1f}x the added rows")
 
     def test_rows_written_by_another_process_during_the_launch_are_kept(self):
