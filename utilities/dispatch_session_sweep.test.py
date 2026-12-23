@@ -207,6 +207,12 @@ def _log_fixture_env(test_file: str, home: str, xdg: str, harness: str) -> None:
         handle.write(f"{test_file}\t{home}\t{xdg}\t{harness}\n")
 
 
+def _claude_reply(sid):
+    """The model's reply Claude Code writes after what a hook or a wake put into the conversation."""
+    return {"type": "assistant", "sessionId": sid, "message": {
+        "id": "msg-1", "model": "claude-fixture", "content": [{"type": "text", "text": "Read."}]}}
+
+
 class _SlowRecoveryBarrier:
     """Hold the detached probe after entry until the test releases it."""
 
@@ -792,7 +798,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                 "<task-notification><task-id>fixture</task-id>"
                 "<summary>Stop hook feedback</summary>" + marker +
                 "</task-notification>")},
-        }) + "\n", encoding="utf-8")
+        }) + "\n" + json.dumps(_claude_reply("sess-owner")) + "\n", encoding="utf-8")
         payload = {"hook_event_name": "UserPromptSubmit", "cwd": cwd,
                    "transcript_path": str(transcript)}
         output = io.StringIO()
@@ -1169,7 +1175,7 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
             return recipient_receipt.claude_feedback_evidence([{
                 "type": "user", "sessionId": "sess-owner",
                 "summary": "Stop hook feedback", "message": {"content": marker},
-            }], "sess-owner")
+            }, _claude_reply("sess-owner")], "sess-owner")
 
         results = [None, None]
         def carrier(index):
@@ -2230,7 +2236,7 @@ class SweepBatchBoundaryTest(IsolatedRootMixin, unittest.TestCase):
                     evidence[0] = receipt.claude_feedback_evidence([{
                         "type": "user", "sessionId": self.SID, "summary": "Stop hook feedback",
                         "message": {"content": receipt.receipt_marker(self.read(ids[0]), self.SID)},
-                    }], self.SID)
+                    }, _claude_reply(self.SID)], self.SID)
                 observe, _observed, acted = self.later_observer(received, evidence=lambda: evidence[0])
                 with contextlib.ExitStack() as stack:
                     if ack_failure:
@@ -2283,7 +2289,7 @@ class SweepBatchBoundaryTest(IsolatedRootMixin, unittest.TestCase):
                     evidence[0] = receipt.claude_feedback_evidence([{
                         "type": "user", "sessionId": self.SID, "summary": "Stop hook feedback",
                         "message": {"content": receipt.receipt_marker(current, self.SID)},
-                    }], self.SID)
+                    }, _claude_reply(self.SID)], self.SID)
                 observe, _observed, acted = self.later_observer(received, evidence=lambda: evidence[0])
                 self.assertEqual(self.sweep(observe)[0], [])
                 self.assertTrue(acted)
@@ -2302,7 +2308,7 @@ class SweepBatchBoundaryTest(IsolatedRootMixin, unittest.TestCase):
                         return receipt.claude_feedback_evidence([{
                             "type": "user", "sessionId": self.SID, "summary": "Stop hook feedback",
                             "message": {"content": receipt.receipt_marker(self.read(ids[0]), self.SID)},
-                        }], self.SID)
+                        }, _claude_reply(self.SID)], self.SID)
                     if record["delivery_id"] == ids[3] and later != "unavailable":
                         return receipt.claude_feedback_evidence([], "foreign-session" if later == "foreign" else self.SID)
                     return None
@@ -5855,8 +5861,9 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
             PD.mark_sent_ambiguous(self.root, "sess-A", record["delivery_id"], claim_owner=owner)
         return PD.read(self.root, "sess-A", record["delivery_id"])
 
-    def _transcript(self, sid, *records):
-        """`sid`'s native transcript, holding the wake that carried each record's exact receipt."""
+    def _transcript(self, sid, *records, died=False):
+        """`sid`'s native transcript, holding the wake that carried each record's exact receipt and the model's reply
+        to it, or, when the turn ``died``, the usage-limit error Claude Code writes in the reply's place."""
         import claude_project_dir
         import dispatch_recipient_receipt as recipient_receipt
         runtime_home = self.root.parent / ("claude-home-" + uuid.uuid4().hex[:8])
@@ -5871,8 +5878,37 @@ class ReplacedSessionNoticeTest(IsolatedRootMixin, unittest.TestCase):
             "message": {"content": ("<task-notification><task-id>fixture</task-id>"
                                     "<summary>Stop hook feedback</summary>" + markers
                                     + "</task-notification>")},
+        }) + "\n" + json.dumps({
+            "type": "assistant", "sessionId": sid,
+            **({"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429} if died else {}),
+            "message": {"id": "msg-1", "role": "assistant", "model": "<synthetic>" if died else "claude-fixture",
+                        "content": [{"type": "text", "text": "You've hit your limit" if died else "Read."}]},
         }) + "\n", encoding="utf-8")
         return runtime_home, path
+
+    def test_a_completion_whose_turn_died_unread_is_told_once_to_the_session_a_clear_starts(self):
+        """12-23: the wake reached the earlier conversation, its model call met the usage limit, and the person typed
+        `/clear`. The model had read nothing, so the next conversation is told of the completion, once."""
+        for died in (True, False):
+            with self.subTest(died=died):
+                meta, record = self._completion(attempt="att-clear-died-%s" % died)
+                self._start("sess-A", "startup")
+                carried = self._carried(record, lease_seconds=0.000001)
+                self._prompt("sess-A", transcript=self._transcript("sess-A", carried, died=died))
+                self.assertEqual(self._state(record)[0], "sent-ambiguous" if died else "acked")
+                self._start("sess-B", "clear")
+                told = [meta["attempt_id"] in self._prompt("sess-B") for _prompt in range(3)]
+                self.assertEqual(told, [died, False, False])
+
+    def test_a_completion_answered_before_a_clear_but_not_closed_yet_is_not_told_again(self):
+        """The model replied and the person cut the turn (no Stop) and typed `/clear` before anybody closed the record."""
+        meta, record = self._completion()
+        self._start("sess-A", "startup")
+        home, _path = self._transcript("sess-A", self._carried(record, lease_seconds=0.000001))
+        self._start("sess-B", "clear")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
+            self.assertNotIn(meta["attempt_id"], self._prompt("sess-B"))
+        self.assertEqual(self._state(record)[0], "acked")
 
     def test_next_prompt_in_the_same_runtime_shows_one_notice_then_the_record_expires(self):
         import dispatch_seat_handover as handover

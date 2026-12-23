@@ -93,7 +93,9 @@ class AnswerReceiptMarker(unittest.TestCase):
                     if harness == "claude":
                         event = {"type": "user", "sessionId": sid, "isMeta": True,
                                  "message": {"content": rr.CLAUDE_STOP_FEEDBACK_PREFIX + "\n" + text}}
-                        evidence = rr.claude_feedback_evidence([event], sid)
+                        reply = {"type": "assistant", "sessionId": sid, "message": {
+                            "id": "msg-1", "content": [{"type": "text", "text": "Read."}]}}
+                        evidence = rr.claude_feedback_evidence([event, reply], sid)
                     elif harness == "codex":
                         evidence = rr.codex_consumed_evidence(session_id=sid, client_message_id="c1",
                                                               confirmed_client_message_id="c1", expected_message=text)
