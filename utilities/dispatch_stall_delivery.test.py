@@ -709,8 +709,9 @@ class UnverifiedEndNoticeTest(unittest.TestCase):
                 ("FAIL", "the check failed", self.report, f". Read that result: {self.report} (last written {written})"),
                 ("BLOCKED", "which port to use?", self.report,
                  f". Read that result: {self.report} (last written {written}){blocked}"),
-                ("BLOCKED", "which port to use?", "-", blocked)):
-            with self.subTest(verdict=verdict, artifact=artifact):
+                ("BLOCKED", "which port to use?", "-", blocked),
+                ("BLOCKED", "none", self.report, f". Read that result: {self.report} (last written {written})")):
+            with self.subTest(verdict=verdict, blocker=blocker, artifact=artifact):
                 text = self.notice(self.result(f"artifact: {artifact}", f"verdict: {verdict}", f"blocker: {blocker}"))
                 self.assertIn(f"{head}(verdict {verdict}); only the check that its processes ended remains"
                               f"{rest}. This notice did not start", text)

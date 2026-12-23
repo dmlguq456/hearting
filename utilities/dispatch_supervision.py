@@ -2303,7 +2303,7 @@ def _handed_over_text(metadata: dict, observation: dict | None) -> str:
             written = time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))
             instead = " instead of starting the work again" if verdict == "PASS" else ""
             text += f". Read that result{instead}: {path} (last written {written})"
-        if verdict == "BLOCKED":
+        if verdict == "BLOCKED" and terminal.get("blocker_detail_excerpt"):
             text += (f". Blocker reported: {terminal['blocker_detail_excerpt']} "
                      f"(the last lines of {metadata['log_file']})")
         return text
