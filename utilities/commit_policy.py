@@ -171,12 +171,9 @@ def _predecessor_publish_branch(args) -> str | None:
     """
     if getattr(args, "worker_type", None) != "owner" or not getattr(args, "jobs_path", None):
         return None
-    launch = getattr(args, "owner_route_binding", None) or args
     try:
-        from dispatch_replacement import sealed_publish_branch
-        return sealed_publish_branch(
-            args.jobs_path, args.automatic_retry_of, worktree=args.worktree,
-            route={key: getattr(launch, key, None) for key in ("route_id", "route_hash", "route_file")})
+        from dispatch_replacement import launch_work, sealed_publish_branch
+        return sealed_publish_branch(args.jobs_path, args.automatic_retry_of, **launch_work(args))
     except (OSError, ValueError, TypeError, KeyError):
         return None
 

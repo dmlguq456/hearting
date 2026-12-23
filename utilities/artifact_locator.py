@@ -1424,12 +1424,14 @@ def _load_index(root: Path) -> Optional[Dict[str, str]]:
     return dict(payload)
 
 
-# Module-memoized `INDEX.json` reads, keyed by the file identity that would
-# change if anyone replaced it: realpath plus (dev, ino, size, mtime_ns). The
-# memo is never trusted on its own -- every hit still goes through
-# `_verify_candidate`'s record check -- so a stale entry can only ever cost a
-# fallback scan, never a wrong answer.
-_HINT_CACHE: Dict[Tuple[Any, ...], Dict[str, str]] = {}
+# Module-memoized `INDEX.json` reads: for each root's realpath, the last one read
+# and the file identity that would change if anyone replaced it, (dev, ino, size,
+# mtime_ns). Only the last, because a resident reader outlives many indexes. The
+# pair is stored in one assignment, so threads never see one index's identity with
+# another's rows. The memo is never trusted on its own -- every hit still goes
+# through `_verify_candidate`'s record check -- so a stale entry can only ever cost
+# a fallback scan, never a wrong answer.
+_HINT_CACHE: Dict[str, Tuple[Optional[Tuple[int, ...]], Dict[str, str]]] = {}
 
 
 def _hint_map(root: Path) -> Dict[str, str]:
@@ -1437,15 +1439,27 @@ def _hint_map(root: Path) -> Dict[str, str]:
     json_path = campaigns_dir(root) / INDEX_JSON
     try:
         st = json_path.stat()
-        key: Tuple[Any, ...] = (str(root), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        identity: Optional[Tuple[int, ...]] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
-        key = (str(root), None)
-    cached = _HINT_CACHE.get(key)
-    if cached is not None:
-        return cached
+        identity = None
+    held = _HINT_CACHE.get(str(root))
+    if held is not None and held[0] == identity:
+        return held[1]
     loaded = _load_index(root) or {}
-    _HINT_CACHE[key] = loaded
+    _HINT_CACHE[str(root)] = (identity, loaded)
     return loaded
+
+
+def indexed_campaign_folders(root: Path) -> Dict[str, str]:
+    """campaign id -> its folder name under `campaigns/`, as `INDEX.json` lists it. A hint like
+    every other row: the caller proves the folder it uses against that folder's own record."""
+
+    folders: Dict[str, str] = {}
+    for identifier, rel in _hint_map(root).items():
+        base, _, name = rel.partition("/")
+        if base == "campaigns" and name and "/" not in name and _CAMPAIGN_ID.fullmatch(identifier):
+            folders[identifier] = name
+    return folders
 
 
 def _campaign_entries(root: Path) -> List[str]:

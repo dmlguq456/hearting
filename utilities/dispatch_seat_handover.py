@@ -49,7 +49,7 @@ import threading
 import contextlib
 import copy
 import datetime
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import importlib.util
 import json
@@ -93,8 +93,9 @@ class LineageGraph:
     seat_unresolved: frozenset
     binding_conflicts: frozenset = frozenset()
     # Seats whose handover snapshot cannot be read (and when it was written), and the sessions one leaves unresolved.
-    unread_seats: object = MappingProxyType({})
-    unread: object = MappingProxyType({})
+    # A factory, not a shared value: Python 3.11 refuses a mappingproxy as a dataclass default.
+    unread_seats: object = field(default_factory=lambda: MappingProxyType({}))
+    unread: object = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _lineage_generation(info):
