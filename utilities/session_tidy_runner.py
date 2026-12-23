@@ -336,10 +336,11 @@ def reconcile_reservation_queue(seat: "st.Seat") -> bool:
     """Restart the accepted queued operation carried by this seat's clear reservation."""
     try:
         import session_tidy_clear as clear
-        req = clear.read_reservation(seat.key)
+        key = clear.booking_seat(seat).key
+        req = clear.read_reservation(key)
     except BaseException:
         return False
-    if not req or (req.get("seat") or {}).get("key") != seat.key:
+    if not req or (req.get("seat") or {}).get("key") != key:
         return False
     qid = str(req.get("queue_id") or "")
     item = read_item(qid) if qid else None

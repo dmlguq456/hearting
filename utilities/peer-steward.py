@@ -4577,6 +4577,27 @@ def _codex_turn_in_progress(thread_id):
         return False
 
 
+def _shell_window(agent):
+    """A watch target with no window value of its own is named by the Hearting shell window it runs
+    in, when that shell reads its turn. The window's terminal owner names it (kept across a host
+    hand-over), so a new session there replaces the old watch as in a pane."""
+    if agent.get("pane") not in {None, "", "-"}:
+        return agent
+    try:
+        import session_shell
+        binding, _reason = session_shell.exact_binding(agent.get("harness"), agent.get("session_id"))
+    except Exception:  # noqa: BLE001 - an optional reader keeps the refusal
+        return agent
+    if (binding is None or binding.get("native_pid") != agent.get("pid")
+            or terminal_surface.shell_turn(binding) == "unknown"):
+        return agent
+    owner = "broker" if "broker_pid" in binding else "host"
+    return {**agent, "pane": f"{_SHELL_WINDOW}{binding[owner + '_pid']}.{binding[owner + '_start']}"}
+
+
+_SHELL_WINDOW = "shell:"       # never a Herdr or tmux pane id: nothing is asked of either for it
+
+
 def cmd_watch(args):
     root = _watch_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -4619,11 +4640,12 @@ def cmd_watch(args):
     if not isinstance(resolved, dict) or not isinstance(native_agent_row, dict):
         return _unavailable("native-target-" + str(resolve_reason or "unresolved"))
     state = native_agent_row.get("agent_status") or "unknown"
-    agent = {"harness": resolved.get("harness"), "session_id": resolved.get("session_id"),
-             "name": native_agent_row.get("name") or target,
-             "pane": native_agent_row.get("pane_id") or resolved.get("pane") or "-",
-             "pid": native_agent_row.get("pid"), "pid_start": native_agent_row.get("pid_start"),
-             "pid_namespace": native_agent_row.get("pid_namespace")}
+    agent = _shell_window({
+        "harness": resolved.get("harness"), "session_id": resolved.get("session_id"),
+        "name": native_agent_row.get("name") or target,
+        "pane": native_agent_row.get("pane_id") or resolved.get("pane") or "-",
+        "pid": native_agent_row.get("pid"), "pid_start": native_agent_row.get("pid_start"),
+        "pid_namespace": native_agent_row.get("pid_namespace")})
     if not peer_message.usable_session_id(agent.get("session_id")):
         return _unavailable("native-session-unresolved")
     # An unbound fresh pane is still a valid target. Its pane lock also serializes
@@ -4685,12 +4707,13 @@ def cmd_watch(args):
         if seat_fd is not None:
             os.close(seat_fd)
         return _unavailable("native-target-" + str(current_reason or "unresolved"))
-    current_agent = {"harness": current_identity.get("harness"),
-                     "session_id": current_identity.get("session_id"),
-                     "name": current_row.get("name") or target,
-                     "pane": current_row.get("pane_id") or current_identity.get("pane") or "-",
-                     "pid": current_row.get("pid"), "pid_start": current_row.get("pid_start"),
-                     "pid_namespace": current_row.get("pid_namespace")}
+    current_agent = _shell_window({
+        "harness": current_identity.get("harness"),
+        "session_id": current_identity.get("session_id"),
+        "name": current_row.get("name") or target,
+        "pane": current_row.get("pane_id") or current_identity.get("pane") or "-",
+        "pid": current_row.get("pid"), "pid_start": current_row.get("pid_start"),
+        "pid_namespace": current_row.get("pid_namespace")})
     if (_HERDR_SESSION or "default") != server:
         os.close(alias_fd)
         if seat_fd is not None:
@@ -4708,6 +4731,9 @@ def cmd_watch(args):
             os.close(seat_fd)
         return _unavailable("watch-target-pane-changed")
     agent = current_agent
+    # A shell window is no terminal's pane: a supervision record keeps none, so no Herdr or tmux
+    # window list is asked whether it closed.
+    marked_pane = None if agent["pane"].startswith(_SHELL_WINDOW) else agent["pane"]
 
     logical_key = _logical_watch_claim_key(steward_sid, agent, until, server)
     logical_claim = root / f"{logical_key}.arm"
@@ -4828,7 +4854,7 @@ def cmd_watch(args):
             # its holder refuses (no longer naming the target) arms nothing: this watch stands.
             refused = []
             marked = _mark_observed(agent["harness"], agent["session_id"], agent.get("name") or target,
-                                    from_identity=(steward_sid, steward_harness), pane=agent.get("pane"),
+                                    from_identity=(steward_sid, steward_harness), pane=marked_pane,
                                     target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
                                     server=native_agent_row.get("server") or server,
                                     admit=lambda: not _watch_ending(existing_paths) and (
@@ -5019,7 +5045,7 @@ def cmd_watch(args):
         # release refuses it (a follow's holder too); a watch already settled keeps its entry.
         resolved_name = agent["name"] if agent["name"] != "-" else target
         marked = _mark_observed(agent["harness"], agent["session_id"], resolved_name,
-                                from_identity=(steward_sid, steward_harness), pane=agent["pane"],
+                                from_identity=(steward_sid, steward_harness), pane=marked_pane,
                                 target_cwd=native_agent_row.get("cwd"), steward_seat=steward_seat,
                                 server=native_agent_row.get("server") or server,
                                 admit=lambda: not _watch_ending(paths, _TARGET_RELEASED) and (not follows or follows()))
@@ -10812,17 +10838,23 @@ def _clear_look(target, req):
 
 
 def _native_tidy_command(args, req, *, continuing):
-    """Keep the exact-job transport under the same peer-steward judgement ledger."""
-    from session_tidy_native import command
+    """A booking with no pane to type into (Claude's exact job, or the Hearting shell window),
+    under the same peer-steward judgement ledger."""
     action, word = ("continue", "continued") if continuing else ("clear", "cleared")
-    started = time.monotonic()
-    verdict = command(req, args.request, args.nonce, continuing=continuing, screen_ready=_screen_ready)
-    outcome = verdict[word]
     harness, old = req.get("harness"), req.get("sid")
+    started = time.monotonic()
+    if req.get("transport") == "shell":
+        import session_tidy_shell
+        verify, target = "shell", session_tidy_shell.target_name(harness, old)
+        verdict = session_tidy_shell.command(req, args.request, args.nonce, continuing=continuing)
+    else:
+        from session_tidy_native import command
+        verify, target = "native", f"native:{req['seat']['native']['job']}"
+        verdict = command(req, args.request, args.nonce, continuing=continuing, screen_ready=_screen_ready)
+    outcome = verdict[word]
     new = verdict.get("new_session") or req.get("new_session")
-    target = f"native:{req['seat']['native']['job']}"
     receipt = (f"action={action} {word}={outcome} harness={harness} old_session={old} "
-               f"new_session={new or '-'} verify=native ms={int((time.monotonic() - started) * 1000)}"
+               f"new_session={new or '-'} verify={verify} ms={int((time.monotonic() - started) * 1000)}"
                + (f" reason={verdict['reason']}" if verdict.get("reason") else "")
                + (f" detail={verdict['detail']}" if verdict.get("detail") else ""))
     try:
@@ -10867,6 +10899,9 @@ def cmd_clear(args):
     `action=clear` in the receipt) per judgement.
     """
     import session_tidy_clear as clear
+    booked = _read_json(Path(args.request)) or {}
+    if booked.get("transport") == "shell":
+        return _native_tidy_command(args, booked, continuing=False)
     req, why = clear.validate_request(args.request, args.nonce)
     if req and (req.get("seat") or {}).get("kind") == "native":
         return _native_tidy_command(args, req, continuing=False)
@@ -11114,7 +11149,7 @@ def _continue_look(target, req):
     return None
 
 
-def _continue_composer_reason(target, harness="codex"):
+def _continue_composer_reason(target, harness="codex", *, seat=None):
     """Why a continue must not start a turn now: the input box holds the person's writing, a form
     is open, or the screen cannot be read; else None.
 
@@ -11127,7 +11162,7 @@ def _continue_composer_reason(target, harness="codex"):
     refusal = _tmux_input_refusal(target)
     if refusal:
         return refusal
-    lines, why = _read_screen_reason(target)
+    lines, why = _read_screen_reason(target, seat=seat)
     if lines is None:
         return why or "screen-unknown"
     return _screen_ready(harness, lines)
@@ -11136,10 +11171,15 @@ def _continue_composer_reason(target, harness="codex"):
 def cmd_continue(args):
     """Deliver the booked no-trailer continue to the exact native receiver."""
     import session_tidy_clear as clear
+    booked = _read_json(Path(args.request)) or {}
+    shell = booked.get("transport") == "shell"
+    if shell and booked.get("harness") == "claude":
+        # Claude's continue is typed; Codex's queue and OpenCode's plugin carry theirs below.
+        return _native_tidy_command(args, booked, continuing=True)
     req, why = clear.validate_continue(args.request, args.nonce)
     if req and (req.get("seat") or {}).get("kind") == "native":
         return _native_tidy_command(args, req, continuing=True)
-    if _surface_missing(args.target):
+    if not shell and _surface_missing(args.target):
         print("continued=failed reason=" + ("tmux-not-found" if terminal_surface.is_tmux_pane(args.target)
                                             else "herdr-not-found"))
         return _CLEAR_EXIT["failed"]
@@ -11150,10 +11190,13 @@ def cmd_continue(args):
 
     harness, old_sid = req.get("harness"), req.get("sid")
     new_sid, target = req.get("new_session"), args.target
+    if shell:
+        import session_tidy_shell
+        target = session_tidy_shell.target_name(harness, new_sid)
     text = clear.followup_text(req)
     started = time.monotonic()
     verify = "private-pending"
-    pane = (req.get("seat") or {}).get("pane")
+    pane = (req.get("seat") or {}).get("pane") or None
     claim_id = None
     transfer_ref = (req.get("continued") or {}).get("transfer_ref")
 
@@ -11206,13 +11249,24 @@ def cmd_continue(args):
             return "queued"     # the writing in the box or a passing doubt; nothing was bound
         return _look_outcome(reason)
 
+    def look():
+        return session_tidy_shell.continue_reason(req) if shell else _continue_look(target, req)
+
+    def composer():
+        if not shell:
+            return _continue_composer_reason(target, harness)
+        seat, gone = session_tidy_shell.attachment(harness, new_sid)
+        return gone if seat is None else _continue_composer_reason(target, harness, seat=seat)
+
     reason = None
     for round_no in range(_CONTINUE_LOOK_ROUNDS):
-        reason = _continue_look(target, req)
+        reason = look()
         if reason is None or not reason.startswith(("not-idle-", "new-session-unknown")):
             break
         if round_no + 1 < _CONTINUE_LOOK_ROUNDS:
-            if reason.startswith("not-idle-"):
+            if shell:
+                terminal_surface.wait_native(harness, new_sid, ("idle", "done"), _CONTINUE_SETTLE_MS)
+            elif reason.startswith("not-idle-"):
                 _run_herdr_wait(target, ["idle", "done"], _CONTINUE_SETTLE_MS)
             else:
                 # Each look re-reads the pane and the native record, which may lag the clear;
@@ -11226,19 +11280,19 @@ def cmd_continue(args):
     req, why = clear.validate_continue(args.request, args.nonce)
     if req is None:
         return finish("skipped", why)
-    reason = _continue_look(target, req)
+    reason = look()
     if not reason:
         # Before the claim on every harness: a draft or an open form holds the continue unbound.
-        reason = _continue_composer_reason(target, harness)
+        reason = composer()
     if reason:
         return finish(held(reason), reason)
     req, why = clear.claim_continue(args.request, args.nonce)
     if req is None:
         return finish("skipped", why)
     claim_id = (req.get("continued") or {}).get("claim_id")
-    reason = _continue_look(target, req)
+    reason = look()
     if not reason and harness in ("codex", "opencode"):
-        reason = _continue_composer_reason(target, harness)
+        reason = composer()
     if reason:
         clear.release_unsent_continue(req)
         return finish(held(reason), reason)
