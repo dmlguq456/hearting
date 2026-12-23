@@ -7498,6 +7498,10 @@
    "en": "classified {count}",
    "ko": "분류 {count}"
   },
+  "tidy.apply.common": {
+   "en": "for all projects {count}",
+   "ko": "모든 프로젝트 공통 {count}"
+  },
   "tidy.apply.conflicts": {
    "en": "suspected conflicts {count}",
    "ko": "충돌 의심 {count}"

@@ -50,6 +50,7 @@ import sqlite3
 import stat
 import sys
 import time
+import unicodedata
 from typing import Iterator, Optional
 
 _HERE = Path(__file__).resolve().parent
@@ -89,6 +90,7 @@ class Chunk:
     skipped_oversize: int = 0
     blocked: str = ""      # "open-question": stopped before an unanswered question
     said: list = dataclasses.field(default_factory=list)   # [offset in text, row time] of each ``[user]`` line
+    own: list = dataclasses.field(default_factory=list)    # offsets of the ``[user]`` lines surely the person's own (``_own_line``)
     error: str = ""
     unit: str = "byte"     # "byte" (Claude, Codex) | "rowid" (OpenCode V1) | "seq" (OpenCode 2)
     total: int = 0         # end of the snapshot this chunk was cut from
@@ -749,6 +751,51 @@ def _row_parts(text: str) -> list:
     return [(peer, text[lo:hi].strip()) for peer, lo, hi in parts] or [(False, text)]
 
 
+OWN_LINE_MAX = 800
+# Someone else's words inside a line: markup a harness or hook writes, a sender's mark, a speaker's name
+# before the words, a quoted line.
+_OWN_DOUBT = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|<<|\[Pasted |\((?:peer|runtime)-from:"
+                        r"|— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)"
+                        r"|^[^\s:：]{1,20}(?: [^\s:：]{1,20}){0,3} ?(?::\s|：)|^\[[^\]]{1,20}\]\s|^\S{1,20}> ")
+_APOSTROPHE = re.compile(r"(?<=[A-Za-z])['’](?=[A-Za-z])")
+_QUOTE_MARKS = frozenset("\"'`´＂＇｀〝〞〟❛❜❝❞〈〉⟨⟩《》≪≫「」『』｢｣【】〔〕")
+
+
+def _quotes(line: str) -> bool:
+    """Any quotation mark at all: a mark that closes may touch the next word (Korean particles do), so
+    only an apostrophe between two Latin letters is none."""
+    return any(ch in _QUOTE_MARKS or unicodedata.category(ch) in ("Pi", "Pf") for ch in _APOSTROPHE.sub("", line))
+
+
+def _typed_row(harness: str, data) -> bool:
+    """Whether the harness recorded this row as typed at the person's prompt.
+
+    Claude names a row's origin and prompt source, Codex the kind of every item in it; a row without
+    that mark does not say who wrote it.  OpenCode files what it writes itself under other types."""
+    if harness == "opencode":
+        return True
+    if not isinstance(data, dict):
+        return False
+    if harness == "claude":
+        note = data.get("attachment") if data.get("type") == "attachment" else None
+        origin = (note if isinstance(note, dict) else data).get("origin")
+        if (origin.get("kind") if isinstance(origin, dict) else origin) != "human" or "hookText" in data:
+            return False
+        return note.get("commandMode") == "prompt" if isinstance(note, dict) else \
+            data.get("promptSource") in ("typed", "queued")
+    meta = (data.get("payload") or {}).get("internal_chat_message_metadata_passthrough")
+    kinds = meta.get("content_item_kinds") if isinstance(meta, dict) else None
+    return isinstance(kinds, list) and bool(kinds) and all(kind == "user.text" for kind in kinds)
+
+
+def _own_line(text: str) -> bool:
+    """One typed line with nobody else's words in it.  A Codex record marks no paste, and the others only
+    one of four lines or more, so a row of several lines may hold one anywhere and never counts."""
+    line = text.strip()
+    return (0 < len(line) <= OWN_LINE_MAX and len(line.splitlines()) == 1 and not _OWN_DOUBT.search(line)
+            and not _quotes(line) and bool(_rt._human_language_text(line)))
+
+
 def _split_answer(answer: str, labels: list, multi: bool) -> list:
     """Chosen labels out of the joined answer text; a free-text answer stays whole."""
     answer = (answer or "").strip()
@@ -1002,8 +1049,9 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
         return rows, new_cursor, new_cursor >= size, skipped
 
 
-def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: bool) -> None:
-    """Record the time of every user part before rendering. Fleet keeps the original row."""
+def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: bool, typed: bool = False) -> None:
+    """Record the time of every user part before rendering. Fleet keeps the original row.
+    ``typed``: the whole native row is this one text, and the harness says the person typed it."""
     if role != "user":
         texts.append(f"[{role}] {text}" if role else text)
         return
@@ -1011,6 +1059,8 @@ def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: 
     parts = [(False, text)]
     if peer:
         parts = [(True, text)] if _peer_row(text) else _row_parts(text)
+        if typed and parts == [(False, text.strip())] and _own_line(text):
+            chunk.own.append(len(texts))
     for is_peer, piece in parts:
         if not is_peer:
             chunk.said.append([len(texts), when])
@@ -1018,12 +1068,13 @@ def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: 
 
 
 def _join_lines(chunk: Chunk, texts: list) -> None:
-    """``chunk.text`` from its lines; each ``said`` entry then holds its line's offset in that text."""
+    """``chunk.text`` from its lines; ``said`` and ``own`` then hold their lines' offsets in that text."""
     starts, at = [], 0
     for line in texts:
         starts.append(at)
         at += len(line) + 1
     chunk.said = [[starts[index], stamp] for index, stamp in chunk.said]
+    chunk.own = [starts[index] for index in chunk.own]
     chunk.text = "\n".join(texts)
 
 
@@ -1054,8 +1105,9 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
             continue
         chunk.rows += 1
         role, blocks = _dialogue_blocks(data, harness, peer)
+        typed = peer and role == "user" and len(blocks) == 1 and _typed_row(harness, data)
         for text in blocks:
-            _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer)
+            _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer, typed)
         if harness == "claude":
             chunk.choices.extend(_claude_choices(data, uses))
         else:
@@ -1163,7 +1215,8 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
                 continue
             text = _rt._opencode_text(part).strip()
             if text:  # when its message was made (``time_created``), never when the row last changed
-                _add_dialogue(chunk, texts, role, text, row[6] if len(row) > 6 else None, peer)
+                _add_dialogue(chunk, texts, role, text, row[6] if len(row) > 6 else None, peer,
+                              typed=_typed_row("opencode", part))
     _join_lines(chunk, texts)
 
 

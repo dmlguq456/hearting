@@ -306,7 +306,7 @@ class ClosedSetTest(TidyApplyCase):
 
     def test_scope_type_body_and_source_rules(self):
         result, batch = self.apply([
-            self.add_action(1, scope="global"),
+            self.add_action(1, scope="everywhere"),
             self.add_action(2, type="profile"),
             self.add_action(3, type="handoff"),
             self.add_action(4, tier="forever"),
@@ -317,7 +317,7 @@ class ClosedSetTest(TidyApplyCase):
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
         reasons = [r["reason"] for r in self.result_json(batch)["rejected"]]
-        self.assertEqual(reasons, ["scope-not-project", "type-invalid", "type-invalid", "tier-invalid",
+        self.assertEqual(reasons, ["scope-invalid", "type-invalid", "type-invalid", "tier-invalid",
                                    "body-too-large", "source-reserved", "duplicate-source",
                                    "supersede-needs-body-xor-new-ref"])
 
