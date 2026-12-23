@@ -5586,6 +5586,14 @@
    "en": "Results land in each project's `.agent_reports/`; open its `README.md` or run `hearting reports`.",
    "ko": "결과는 각 프로젝트의 `.agent_reports/`에 쌓입니다. 그 안의 `README.md`를 열거나 `hearting reports`를 실행하세요."
   },
+  "memory_join.unfinished": {
+   "en": "the shared memory did not arrive whole ({reason}). Run the same command again; `mem doctor` says more.",
+   "ko": "공유 기억을 다 받지 못했습니다({reason}). 같은 명령을 다시 실행하세요. 자세한 것은 `mem doctor`가 말합니다."
+  },
+  "memory_join.unreached": {
+   "en": "could not reach the shared memory from this device: {remote}. Make `git ls-remote {remote}` work here (https: `gh auth login`, then `gh auth setup-git`; ssh: this device's key on GitHub), then run the same command again.",
+   "ko": "이 기기에서 공유 기억({remote})에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`과 `gh auth setup-git`, ssh면 GitHub에 이 기기의 키 등록) 같은 명령을 다시 실행하세요."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
