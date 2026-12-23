@@ -152,6 +152,9 @@ def free_port():
         return sock.getsockname()[1]
 
 
+LOOPBACK = r'localhost|127\.0\.0\.1'     # opens only on the machine that printed it
+
+
 class ShowTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='hs-')
@@ -255,8 +258,9 @@ class ShowTests(unittest.TestCase):
         self.set_config(port=port)
         done = self.run_show(str(self.page / '분석 결과.html'), '--name', 'analysis')
         self.assertEqual(done.returncode, 0, done.stderr)
-        match = re.search(rf'http://localhost:{port}/(analysis-[0-9a-f]{{16}})/(\S+)', done.stdout)
-        self.assertIsNotNone(match, done.stdout)
+        match = re.search(rf'http://localhost:{port}/(analysis-[0-9a-f]{{16}})/(\S+)',
+                          self.run_show('--status').stdout)
+        self.assertIsNotNone(match)
         segment, entry = match.groups()
         self.assertEqual(entry, '%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
         self.assertIn('Server self-check: 5/5 files served', done.stdout)
@@ -399,8 +403,8 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(self.request(port, first.split(str(port), 1)[1])[0], 200)
         self.kill_server()
         done = self.run_show(str(self.page))
-        self.assertIn(first, done.stdout)                       # same folder, same address
         self.assertIn('started again on the same port', done.stdout)
+        self.assertIn(first, self.run_show('--status').stdout)  # same folder, same address
 
     def test_sessions_handing_pages_at_once_share_one_server_and_port(self):
         self.set_config(port=free_port())
@@ -428,7 +432,7 @@ class ShowTests(unittest.TestCase):
             moved = self.read_config()['port']
             self.assertNotEqual(moved, held)
             self.assertIn(f'Port {held} is held by another account or program', done.stdout)
-            self.assertIn(f'http://localhost:{moved}/', done.stdout)
+            self.assertIn(f'http://localhost:{moved}/', self.run_show('--status').stdout)
         finally:
             holder.close()
         self.kill_server()
@@ -517,9 +521,43 @@ class ShowTests(unittest.TestCase):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'down'})
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn('Laptop: not delivered (no connection to the laptop)', done.stdout)
+        self.assertIn('  No link to open on the laptop — no connection to the laptop\n', done.stdout)
         self.assertIn('State: handed over, not yet confirmed', done.stdout)
         self.assertNotIn('file://', done.stdout)
+        self.assertNotIn('Link (', done.stdout)
+        self.assertNotRegex(done.stdout, LOOPBACK)
+
+    def test_only_status_names_the_servers_own_address_and_never_as_a_link(self):
+        port = free_port()
+        self.set_config(port=port)                              # no way from this server to a laptop
+        done = self.run_show(str(self.page))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('  No link to open on the laptop — there was no way to send it to the laptop from this server\n',
+                      done.stdout)
+        self.assertNotIn('Link (', done.stdout)
+        self.assertNotRegex(done.stdout, LOOPBACK)
+        self.assertIn('Give the person the lines above as they are.', done.stdout)
+        status = self.run_show('--status').stdout
+        self.assertIn(f'  Opens on the server screen only (not on the laptop): http://localhost:{port}/', status)
+        self.assertIn('  No link to open on the laptop — ', status)
+        self.assertNotIn('Link (', status)
+        url = self.show_json(str(self.page))['bundle']['url']  # programs still read it
+        self.assertTrue(url.startswith(f'http://localhost:{port}/'), url)
+
+    def test_an_arrived_copy_is_the_one_link_and_an_unsent_version_says_so(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        done = self.run_show(str(self.page))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        links = [line for line in done.stdout.splitlines() if line.startswith('  Link')]
+        self.assertEqual(len(links), 1, done.stdout)
+        self.assertTrue(links[0].startswith('  Link (laptop file): file://'), links)
+        self.assertNotIn('No link to open', done.stdout)
+        self.assertNotRegex(done.stdout, LOOPBACK)
+        (self.page / 'style.css').write_text('body { color: red }', encoding='utf-8')
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'down'})
+        self.assertIn('  No link to open this version on the laptop — no connection to the laptop\n', done.stdout)
+        self.assertIn('Laptop: the last verified copy still opens: file://', done.stdout)
+        self.assertNotRegex(done.stdout, LOOPBACK)
 
     def test_laptop_copy_is_compared_and_leaves_other_folders_alone(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_user': 'someone',
@@ -712,12 +750,13 @@ class ShowTests(unittest.TestCase):
         registry.write_text(json.dumps(data))
         done = self.run_show('--status')
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('No link to open on the laptop — the copy stopped', done.stdout)
 
     def test_a_partial_copy_is_reported_as_incomplete(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'partial'})
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('No link to open on the laptop — the copy is incomplete', done.stdout)
         self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
         self.assertIn('State: handed over, not yet confirmed', done.stdout)
         report = self.show_json('--status')['bundles'][0]
@@ -912,7 +951,7 @@ class ShowTests(unittest.TestCase):
         done = self.run_show(str(self.page), '--name', 'analysis',
                              extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4', 'FAKE_SSH_TAR_LOG': str(log)})
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('No link to open on the laptop — the copy stopped', done.stdout)
         self.assertFalse(os.path.lexists(self.laptop_home / 'agent_delivery' / 'analysis'))
         rid = self.show_json('--status')['bundles'][0]['id']
         state = self.delivery(rid)
@@ -961,7 +1000,7 @@ class ShowTests(unittest.TestCase):
         recorded = manifest.read_text(encoding='utf-8').replace(first['laptop']['bundle_sha256'], '0' * 64)
         manifest.write_text(recorded, encoding='utf-8')         # as if this version had been sent with other bytes
         done = self.run_show(str(self.page))
-        self.assertIn('Laptop: not delivered (the laptop holds other content under the same version; left as it is)',
+        self.assertIn('No link to open this version on the laptop — the laptop holds other content under the same version; left as it is',
                       done.stdout)
         state = self.delivery(rid)
         self.assertEqual((state['target']['state'], state['verified']['version_id']), ('conflict', version))
@@ -1031,7 +1070,7 @@ class ShowTests(unittest.TestCase):
         log = self.tar_log()
         done = self.run_show(str(deck), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'type/body.woff2@start',
                                                'FAKE_SSH_TAR_LOG': str(log)})
-        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('No link to open this version on the laptop — the copy stopped', done.stdout)
         self.assertIn('Laptop: the last verified copy still opens: ' + v1['laptop']['url'], done.stdout)
         state = self.delivery(rid)
         two = state['target']['version_id']
@@ -1125,7 +1164,7 @@ class ShowTests(unittest.TestCase):
         def cut(member):
             done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': member})
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout, member)
+            self.assertRegex(done.stdout, r'No link to open (this version )?on the laptop — the copy stopped', member)
             self.assertEqual(self.receiving(rid), [], member)
             self.assertEqual(self.leftovers(rid), [], member)
             return done
@@ -1262,7 +1301,7 @@ class ShowTests(unittest.TestCase):
         (self.store(rid) / 'incoming').symlink_to(outside)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         done = self.run_show(str(self.page))
-        self.assertIn('Laptop: not delivered (a Hearting folder on the laptop is a link; left alone)', done.stdout)
+        self.assertIn('No link to open this version on the laptop — a Hearting folder on the laptop is a link; left alone', done.stdout)
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{one}')
 
@@ -1275,7 +1314,7 @@ class ShowTests(unittest.TestCase):
         time.sleep(1.1)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'end@start'})
-        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('No link to open this version on the laptop — the copy stopped', done.stdout)
         state = self.delivery(rid)
         two = state['target']['version_id']
         self.assertEqual((state['target']['state'], state['target']['reasons'], state['target']['received']),
@@ -1350,7 +1389,7 @@ class ShowTests(unittest.TestCase):
                 (deck / 'doc.css').write_text('h1{color:' + gone + '-again}')
                 for member in ('manifest.tsv', 'end@start'):
                     done = self.run_show(str(deck), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': member})
-                    self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout, member)
+                    self.assertIn('No link to open on the laptop — the copy stopped', done.stdout, member)
                     self.assertNotIn('last verified copy', done.stdout, member)
                     state = self.delivery(rid)
                     self.assertEqual((state['verified'], state['last_success_at']), (None, success), member)
@@ -1635,7 +1674,7 @@ class ShowTests(unittest.TestCase):
         full = self.run_show(str(self.page), '--name', 'analysis', extra={      # the disk fills right after publishing
             'FAKE_SSH_RECV_FROM': 'build() { ',
             'FAKE_SSH_RECV_TO': 'build() { [ "$publish" = 1 ] && { trap "" XFSZ; ulimit -f 0; }; '})
-        self.assertIn('Laptop: not delivered (the copy stopped)', full.stdout)
+        self.assertIn('No link to open on the laptop — the copy stopped', full.stdout)
         self.assertNotIn('Link (laptop file)', full.stdout)
         rid = self.registered_id()
         store = self.store(rid)
@@ -2271,7 +2310,7 @@ class ShowTests(unittest.TestCase):
         before = self.delivery(rid)
         (self.page / 'notes.txt').write_text('unrelated work beside the page', encoding='utf-8')     # back to the first
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'end@start'})
-        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('No link to open this version on the laptop — the copy stopped', done.stdout)
         state = self.delivery(rid)
         self.assertEqual((state['target']['version_id'], state['target']['state']), (one, 'interrupted'))
         self.assertEqual((state['verified']['version_id'], state['last_success_at']), (two, before['last_success_at']))
@@ -2348,8 +2387,8 @@ class ShowTests(unittest.TestCase):
                 mock.patch('sys.stdout', new_callable=io.StringIO) as printed:
             code = D.cmd_show(str(self.page), None, False)
         self.assertIn(code, (0, 1))
-        self.assertIn('Link (office PC through VS Code, server screen): http://localhost:', printed.getvalue())
-        self.assertIn('Laptop: not delivered (the copy could not be started on this computer)', printed.getvalue())
+        self.assertNotRegex(printed.getvalue(), LOOPBACK)
+        self.assertIn('No link to open this version on the laptop — the copy could not be started on this computer', printed.getvalue())
 
     def test_names_that_split_lines_elsewhere_keep_the_state_readable(self):
         self.laptop_config()
@@ -2382,8 +2421,8 @@ class ShowTests(unittest.TestCase):
         page = folder / 'odd\\name.html'
         page.write_text('<p>entry</p>', encoding='utf-8')
         done = self.run_show(str(page), '--name', 'slash-entry')
-        self.assertIn("Laptop: not delivered (the entry page's name holds a backslash, which cannot be opened here; "
-                      "rename it)", done.stdout)
+        self.assertIn("No link to open on the laptop — the entry page's name holds a backslash, which cannot be opened "
+                      "here; rename it\n", done.stdout)
 
     def test_scratch_an_attempt_killed_outright_left_is_cleared_later(self):
         self.laptop_config()
@@ -2412,7 +2451,7 @@ class ShowTests(unittest.TestCase):
         log = self.tar_log()
         done = self.run_show(str(folder), '--name', 'names',
                              extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'sp ace.txt', 'FAKE_SSH_TAR_LOG': str(log)})
-        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('No link to open on the laptop — the copy stopped', done.stdout)
         report = self.show_json(str(folder), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
         self.assertEqual((report['state'], report['matched'], report['sent']), ('arrived', 4, 1))
         self.assertEqual(self.payloads(log)[1], ['sp ace.txt'])

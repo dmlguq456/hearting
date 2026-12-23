@@ -617,6 +617,19 @@ def project_key(cwd=None, seed=False):
     return "id:" + val if val else enc_cwd(cwd)
 
 
+def _folder_project(value):
+    """The project a caller named with ``value``: a folder's path stands for that folder's project.
+
+    Stored as written, a path would be a name that no session looks under.
+    """
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        if not value.startswith("."):
+            return value
+        path = Path(os.path.abspath(path))
+    return project_key(path, seed=True) if path.is_dir() else enc_cwd(path)
+
+
 def _name_new_folder(folder, cwd):
     """Label ``folder`` as its first memory is written, or '' to keep its path name.
 
@@ -6245,12 +6258,11 @@ def _folder_move_sources(con, current, label, asked):
     counts = dict(con.execute(
         "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
         "GROUP BY cwd_origin").fetchall())
-    if current.startswith("git:"):
-        old = "id:" + label
-        return ({old: counts[old]} if old in counts else {},
-                {name: "folder-has-a-git-address" for name in asked}, [])
     moves, refused, overlaps = {}, {}, []
     for name in sorted({*counts, *asked}):
+        if name == "id:" + label != current and name in counts:
+            moves[name] = counts[name]
+            continue
         if name.startswith(("git:", "id:")) or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
@@ -6274,13 +6286,17 @@ def _folder_move_sources(con, current, label, asked):
 def move_folder_memories(asked=(), *, apply=False, json_output=False):
     """Show, or with ``apply`` move, the records this folder's label should hold.
 
-    Old names are its path names (and those of its subfolders), or the label
-    itself once the folder has a git address.
+    Old names are its path names (and those of its subfolders), and the label
+    once the folder has a git address. Every release accepts a move that names
+    a label, so path names reach an address in two moves, through the label or,
+    in a repository without one, a name made from the address.
     """
     cwd = Path.cwd()
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    if not label and current.startswith("git:"):
+        label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
     result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
     if not _rekey_evidence_holds("id:" + label, "", evidence):
@@ -6295,14 +6311,17 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         result.update(reason="names-not-movable", refused=refused)
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
-    backup = None
-    for old, count in moves.items():
-        item = {"state": "planned", "from": old, "record_count": count}
+    backup, stop = None, "id:" + label
+    steps = [(old, stop) for old in moves if old != stop]
+    if stop != current and (stop in moves or (steps and apply)):
+        steps.append((stop, current))
+    for old, target in steps:
+        item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
         if apply:
-            item = _rekey_project(old, current, evidence, return_result=True, backup=backup)
+            item = _rekey_project(old, target, evidence, return_result=True, backup=backup)
             backup = item.get("backup") or backup
         result["migrations"].append(
-            {key: item[key] for key in ("state", "reason", "from", "record_count", "migration_id", "backup")
+            {key: item[key] for key in ("state", "reason", "from", "to", "record_count", "migration_id", "backup")
              if key in item})
     states = {item["state"] for item in result["migrations"]}
     result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
@@ -11955,7 +11974,7 @@ def _cli_main():
     a.add_argument("--scope", choices=SCOPES, default="project")
     a.add_argument("--tags", default="")
     a.add_argument("--links", default="")
-    a.add_argument("--cwd-origin")
+    a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
     a.add_argument("--alias", action="append", default=None)
@@ -12273,6 +12292,8 @@ def _cli_main():
             # evidence:/approval: link is not ground from here (the origin tag then
             # drops in write_preference and the write stays unkeyed).
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
+        if args.cwd_origin:
+            args.cwd_origin = _folder_project(args.cwd_origin)
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
                       auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",
