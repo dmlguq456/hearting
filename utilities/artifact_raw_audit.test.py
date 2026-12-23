@@ -288,7 +288,11 @@ class MoveListTests(PipelineFixture):
         self.assertEqual(ckpt["sha256"], hashlib.sha256(data).hexdigest())
         self.assertEqual(ckpt["bytes"], len(data))
         self.assertEqual(ckpt["destination"], str(self.db / "ProjA/experiments/slug/runs/run1/ckpt/last.pt"))
-        self.assertEqual((ckpt["layout"], ckpt["hold"]), ("checkpoint", []))
+        # Held since rules 5: one file moved out of a folder a run resumes from leaves the rest behind.
+        self.assertEqual((ckpt["layout"], ckpt["hold"]), ("checkpoint", ["checkpoint-folder"]))
+        self.assertEqual((ckpt["release_kind"], ckpt["release"]),
+                         ("approve", "이어 학습에 쓰는 폴더의 파일은 그 폴더째 묻는다; 읽는 쪽 없음: 묶음 승인 후보"))
+        self.assertEqual(ckpt["bundle"]["path"], "experiments/slug/runs/run1/ckpt")
         self.assertEqual(ckpt["evidence"][0]["format"], "zip")
         group = rows["campaigns/camp1/cycSealed/artifacts/experiments/e1/outputs/r1/c1/wav"]
         self.assertEqual(group["destination"], str(
@@ -399,6 +403,29 @@ class MoveListTests(PipelineFixture):
         rows = self.rows_by_suffix(result)
         self.assertIn("destination-conflict", rows["experiments/slug/runs/run1/ckpt/last.pt"]["hold"])
         self.assertEqual(conflict.read_bytes(), b"already here")
+
+    def test_nothing_that_would_split_a_checkpoint_folder_is_movable(self):
+        root = self.zoo / "ProjA" / ".claude_reports"
+        cycle = "campaigns/c/y"
+        self.put(root, f"{cycle}/manifest.json", b"{}")
+        resume = f"{cycle}/artifacts/one/checkpoints-r3/exp/resume"
+        self.put(root, f"{resume}/e1/state.json", b"s" * 3000)            # large: a row of its own
+        for i in range(6):
+            self.put(root, f"{resume}/e{i}/model.pt", b"w" * 10)          # a group inside the folder
+            self.put(root, f"{cycle}/artifacts/two/plain{i}.npz", b"a" * 10)
+            self.put(root, f"{cycle}/artifacts/three/plain{i}.npz", b"b" * 10)
+        self.put(root, f"{cycle}/artifacts/two/ckpt/last.pt", b"w" * 10)  # a group above it that takes one file of it
+        self.put(root, f"{cycle}/artifacts/three/ckpt.pt", b"w" * 10)     # a file of that name is no folder
+        th = A.Thresholds(large_file_bytes=2000, group_files=5, group_bytes=10 ** 9)
+        A.scan([root], self.raw_out, self.report_out, th, now=FAR_FUTURE)
+        A.hash_candidates(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz")
+        result = A.move_list(self.raw_out / "candidates.jsonl.gz", self.raw_out / "hashes.jsonl.gz",
+                             A.alias_map([root]), self.db, th)
+        holds = {os.path.relpath(r["source"], root / cycle / "artifacts"): r["hold"] for r in result["rows"]}
+        self.assertEqual(holds, {"one/checkpoints-r3/exp/resume/e1/state.json": ["checkpoint-folder"],
+                                 "one/checkpoints-r3/exp/resume": ["checkpoint-folder"],
+                                 "two": ["checkpoint-folder"], "three": []})
+        self.assertEqual({r["bundle"]["path"] for r in result["rows"] if "one/" in r["source"]}, {"artifacts/one/checkpoints-r3"})
 
     def test_legacy_destination_names_the_physical_root(self):
         root = self.zoo / "ProjA" / ".claude_reports"
@@ -714,6 +741,24 @@ class ReaderTests(Fixture):
                                      else {"rows": 1, "bytes": 100})
                     self.assertEqual(result["bundles"][-1]["state"], "retired")      # the ones still there come first
 
+    def test_a_moved_bundle_says_where_it_went_and_is_not_called_deleted(self):
+        place = {"kind": "raw-data-root", "path": "ProjA/campaigns/camp/2026-01-01_src/raw-results"}
+        self.cycle("2026-01-01_src", {"artifacts/raw-results/keep.npz": b"k" * 3000}, raw=5)
+        self.audit()
+        self.retire("2026-01-01_src", kept=["keep.npz"], moved_to=place)
+        for result, left in ((self.again(), {"rows": 1, "bytes": 100}), (self.audit(), {"rows": 0, "bytes": 0})):
+            line = self.bundle(result, "2026-01-01_src")
+            self.assertEqual((line["state"], line["release_kind"], line["retirement"]["moved_to"]), ("moved", "moved", place))
+            self.assertEqual(line["release"], f"옮김: 2026-12-23에 원자료 자리로 옮김(새 자리 {place['path']}, 까닭 끝남), "
+                                              "파일 5개 100 B, 남긴 파일 1개")
+            self.assertEqual((result["summary"]["moved"], result["summary"]["retired"]), (left, {"rows": 0, "bytes": 0}))
+            self.assertEqual(self.row(result, "keep.npz")["release"], "옮긴 묶음에서 남기기로 한 파일이라 그대로 둠")
+        text = "\n".join(A._render_bundles({k: result[k] for k in ("bundles", "chains", "readers_read")}))
+        self.assertIn("| 옮김 |", text)
+        self.assertIn("옮긴 묶음 1개: 원자료 자리로 옮긴 파일 5개, 100 B", text)
+        self.assertNotIn("물러난 묶음", text)
+        self.assertNotIn("| 물러남 |", text)
+
     def test_the_files_a_retired_bundle_keeps_are_rows_that_stay(self):
         self.cycle("2026-01-01_src", {"artifacts/raw-results/keep.npz": b"k" * 3000}, raw=5)
         self.audit()
@@ -727,7 +772,10 @@ class ReaderTests(Fixture):
     def test_a_marker_that_does_not_hold_says_why_and_the_bundle_is_held_as_before(self):
         for name, changes, why in (("2026-01-01_count", {"file_count": 4}, "표지를 믿을 수 없음"),
                                    ("2026-01-02_kept", {"kept": ["m9.mat"]}, "표지를 믿을 수 없음"),
-                                   ("2026-01-03_early", {"delete": False}, "지울 파일이 아직 남음")):
+                                   ("2026-01-03_early", {"delete": False}, "지울 파일이 아직 남음"),
+                                   ("2026-01-05_place", {"moved_to": {"kind": "raw-data-root", "path": "/P/x"}}, "표지를 믿을 수 없음"),
+                                   ("2026-01-06_moving", {"moved_to": {"kind": "raw-data-root", "path": "P/x"}},
+                                    "옮길 파일이 아직 남음, 맞추면 옮김으로 봄")):
             with self.subTest(name):
                 self.cycle(name, raw=5)
                 self.retire(name, **{"delete": False, **changes})
@@ -1496,7 +1544,7 @@ class InventoryTests(RemoteFixture):
 class CliTests(Fixture):
     def test_scan_and_move_list_commands_write_only_the_two_roots(self):
         root = self.zoo / "ProjA" / ".claude_reports"
-        self.put(root, "experiments/s/runs/r/ckpt/m.pt", b"w" * 50)
+        self.put(root, "experiments/s/runs/r/data/m.npz", b"w" * 50)
         common = ["--root", str(root), "--raw-out", str(self.raw_out), "--report-out", str(self.report_out),
                   "--db-root", str(self.db), "--large-file-bytes", "10", "--recent-seconds", "0"]
         self.assertEqual(A.main(["scan", *common]), 0)

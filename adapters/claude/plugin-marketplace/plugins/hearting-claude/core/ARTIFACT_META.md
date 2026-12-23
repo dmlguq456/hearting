@@ -1081,7 +1081,9 @@ Keys, in this order: `schema_version`, `contract`, `event_id`, `transaction_id`,
   close/reopen is `update` of `state` with plain state names; a delete is `operation=delete`,
   `field=state`, `before.value` = `{manifest_digest: sha256:…|null, path}`, `after.value` null.
   A file added, changed, or deleted after a close stays `kind=artifact`, `target.type=artifact`,
-  `field` = the file's relative path, `before`/`after` = digest and size.
+  `field` = the file's relative path, `before`/`after` = digest and size. A raw folder that left by its
+  marker (`<name>.retired.json`) is one line for the whole folder: `delete`, or `move` with the new place
+  below the raw data root in `after.value.moved_to`.
 - `operation` = `add` | `update` | `move` | `delete`. `field` is a field path
   (`campaign.title`, `cycles.<cycle_id>.summary`, `branches.CMD`, `groups.<group_id>`) or,
   for a file, its root-relative path.
