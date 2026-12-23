@@ -82,13 +82,15 @@ When the person's words set a direction, not a task, offer once, in one line
 ## Following the runtime
 
 A receipt's `required_action` and `next_step` come first, e.g. presenting a
-registered question. Then do what the printed `next:` line says; when it ends
-the turn, no wait, poll, re-run, or recap: the runtime wakes you. The receipt's
-other commands are handles, not orders. Work closed PASS takes a follow-up in
-scope through its `correction_command --message-file <file>`.
+registered question. Then do what the printed `next:` line says, or
+`parent_next=` where output has only that. `end-turn`: end the turn with no
+wait, poll, re-run, or recap; the runtime wakes you. `bounded-wait`: run
+`parent_next_command` once. The receipt's other commands are handles, not
+orders. Work closed PASS takes a follow-up in scope through its
+`correction_command --message-file <file>`.
 
-No `next:` line in view: read the printed `receipt_file`; a missing directive
-is not `end-turn`, so keep launch output unfiltered.
+Neither in view: read the printed `receipt_file`; a missing directive is not
+`end-turn`, so keep launch output unfiltered.
 
 To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
@@ -159,5 +161,7 @@ Portable behavior contract = `roles/response-policy.md`.
 - Register every question to the person, including the §0.4 card (진행(권장) /
   수정 / 중단), with `hearting run questions ask`: pickable answers as `--choice`
   options (2+, one recommended); plain text is the fallback.
+- CronCreate, ScheduleWakeup, Monitor, and backgrounded waits follow the shared
+  "Do not build your own waiting" guidance above.
 - Codex plugin jobs are not in `jobs.log`: send Codex work that needs tracking
   or gates through registered dispatch.

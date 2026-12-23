@@ -412,8 +412,13 @@ before committing|expose-change-before-committing clause
 using `--shape team --capability <kind> --graph <stage,…>` for person-named stages|person-named stage shape clause
 `required_action` and `next_step` come first|a registered question comes before ending the turn
 are handles, not orders|resume/correction handle clause
+`bounded-wait`: run `parent_next_command` once|parent_next values where no next line is printed
 BOOTSTRAP_PARITY_EOF
 done
+grep -Fq 'CronCreate, ScheduleWakeup, Monitor, and backgrounded waits' "$ROOT/adapters/claude/CLAUDE.md" || {
+  echo "not ok - the waiting rule no longer names Claude's own scheduling tools" >&2
+  exit 1
+}
 if grep -Fq '## Projected Portable Details' "$ROOT/adapters/codex/skills/autopilot-code/SKILL.md"; then
   echo "not ok - entry-router Codex Skill preloads projected details" >&2
   exit 1
