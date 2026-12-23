@@ -55,6 +55,14 @@ _MESSAGE_RECEIVER_PROVENANCE = "validated-peer-ref-receiver-v1"
 _LEGACY_PENDING_RECEIPT_PROVENANCE = "validated-legacy-pending-receipt-v1"
 _OBLIGATION_RETENTION_NS = 14 * 86400 * 1_000_000_000
 _READINESS_RETENTION_NS = 86400 * 1_000_000_000
+# How long a duty nobody is left to take stays open, from its acceptance; then the runner
+# closes it as not delivered. One of these reasons on a closed duty says this rule closed it.
+_UNDELIVERABLE_NS = 30 * 86400 * 1_000_000_000
+UNDELIVERABLE_REASONS = frozenset({
+    "recipient-never-found",           # a message whose address never became a session
+    "recipient-ended-with-successor",  # a message to an ended session; its successor is not sent it
+    "successor-session-ended",         # a completion whose job's last confirmed holder ended too
+})
 _RETENTION_DUE_NS = 300 * 1_000_000_000
 # Stat-only re-checks a rebuild makes before it calls the record set settled.
 _REBUILD_SETTLE_ROUNDS = 3
@@ -118,6 +126,13 @@ def _with_current_message_watch_binding(message, binding, action, failure):
 
 class ObligationError(ValueError):
     pass
+
+
+def undeliverable_due(duty) -> bool:
+    """Whether a duty is old enough to close once nobody is left to take it."""
+    accepted = duty.get("accepted_at")
+    return (type(accepted) in (int, float)
+            and time.time_ns() - accepted * 1e9 >= _UNDELIVERABLE_NS)
 
 
 def _code_root() -> Path:
@@ -3810,8 +3825,12 @@ class ObligationStore:
                     return record
                 if evidence.get("server") != (identity.get("server") or "default"):
                     return record
-                if evidence.get("kind") not in {"recipient-session-absent", "recipient-session-ended",
-                                                   "first-input-process-dead", "request-withdrawn"}:
+                kind = evidence.get("kind")
+                if kind not in {"recipient-session-absent", "recipient-session-ended",
+                                "first-input-process-dead", "request-withdrawn",
+                                "recipient-never-found", "recipient-ended-with-successor"}:
+                    return record
+                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record):
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")
@@ -3836,7 +3855,10 @@ class ObligationStore:
                             or evidence.get("session_id") != effective.get("session_id")
                             or evidence.get("harness") != effective.get("harness")):
                         return record
-                elif evidence.get("kind") == "recipient-session-ended":
+                elif kind == "recipient-never-found":
+                    if effective.get("session_id") is not None:
+                        return record
+                elif kind in {"recipient-session-ended", "recipient-ended-with-successor"}:
                     if (evidence.get("harness") != effective.get("harness")
                             or evidence.get("session_id") != effective.get("session_id")
                             or evidence.get("lifetime") != "ended"):
@@ -3853,7 +3875,7 @@ class ObligationStore:
                         graph = handover.lineage_graph()
                         _successor, disposition = handover._chain_end(
                             graph, effective.get("harness"), effective.get("session_id"))
-                        if disposition != "self":
+                        if disposition != ("self" if kind == "recipient-session-ended" else "successor"):
                             return record
                     except Exception:
                         return record

@@ -3793,7 +3793,18 @@ observes the disposition of its own duty.
 The message courier no longer cancels delivery from a terminal-window census;
 until a Hearting-record replacement lands (the watch/check step of the same
 change) an undeliverable row stays pending under its one carrier with the
-existing one-hour sender notice. Where cancellation applies, it follows an exact
+existing one-hour sender notice, for at most thirty days from its duty's
+acceptance. The runner then closes as not delivered a message whose address has been
+no session so far (`recipient-never-found`) and one whose recipient session ended
+with a confirmed successor (`recipient-ended-with-successor`; the successor is not
+sent it). A finished job's completion that old closes the same way once the last
+confirmed holder the job was handed to has ended too (`successor-session-ended`:
+its delivery record expires; the job's result and registry row stay). A sender with
+no word of its message yet is told first, by one notice naming all of its closing
+messages; one already told, already ended or without an address gets no notice.
+Age alone closes nothing: a recipient that lives or whose end is unconfirmed, and
+running work, keep their duty. The same text sent again later is a new message.
+Where cancellation applies, it follows an exact
 observation that the original recipient is gone. The cancellation closes that
 delivery attempt; it does not claim receipt or success, and it preserves the
 transfer and its evidence. Missing or unreadable rows, incomplete observations,
