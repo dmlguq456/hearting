@@ -483,8 +483,8 @@ class SourceSubjectTest(unittest.TestCase):
         output = self.repo / "campaigns/camp/cycle/artifacts"
         output.mkdir(parents=True)
         (output / "summary-stats.json").write_text("{}\n")
-        run = {"id": "eval-run", "kind": "resource-runner", "depends_on": [],
-               "write_scope": ["run.json", "logs/**"]}
+        run = {"id": "eval-run", "kind": "resource-runner", "completion_gate": "hash-bound-eval",
+               "depends_on": [], "write_scope": ["run.json", "logs/**"]}
         metrics = {"id": "metrics", "kind": "pipeline-stage", "depends_on": ["eval-run"],
                    "write_scope": ["metrics.jsonl", "summary-stats.json"]}
         diagnose = {"id": "diagnose", "kind": "review-worker", "completion_gate": "lab-diagnose",
@@ -501,6 +501,16 @@ class SourceSubjectTest(unittest.TestCase):
             self.assertEqual(SUBJECT.observe(route, diagnose)["digest"], before)
             (output / "summary-stats.json").write_text('{"n": 1}\n')
             self.assertNotEqual(SUBJECT.observe(route, diagnose)["digest"], before)
+            # Right after another measured run, its record is what the diagnosis judges: it stays bound.
+            host = {"id": "host-run", "kind": "resource-runner", "completion_gate": "resource-exit",
+                    "depends_on": [], "write_scope": ["run.json", "logs/**"]}
+            after_host = {**diagnose, "depends_on": ["host-run"], "inputs": ["task", "run.json", "logs/**"]}
+            for nodes in ([host, after_host], [run, {**host, "depends_on": ["eval-run"]}, after_host]):
+                route["nodes"] = nodes
+                (output / "run.json").write_text('{"seconds": 1}\n')
+                before = SUBJECT.observe(route, after_host)["digest"]
+                (output / "run.json").write_text('{"seconds": 2}\n')
+                self.assertNotEqual(SUBJECT.observe(route, after_host)["digest"], before)
 
     def test_emptied_media_folder_keeps_its_earlier_result(self):
         # The in-route media stage (the route that already passed): an emptied

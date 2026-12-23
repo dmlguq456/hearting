@@ -735,9 +735,12 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
                 or value in logical_directories)
 
     unbound = {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}
-    if node.get("completion_gate") == "lab-diagnose":
-        # A diagnosis reads the run record to find the raw results; finishing that record
-        # afterwards (status, best) changes nothing it judged.
+    if node.get("completion_gate") == "lab-diagnose" and not any(
+            "run.json" in (by_id[item].get("write_scope") or ()) and by_id[item].get("completion_gate") != "hash-bound-eval"
+            for item in node.get("depends_on") or () if item in by_id):
+        # After an evaluation a diagnosis reads the run record to find the raw results; finishing that
+        # record afterwards (status, best) changes nothing it judged.  Right after another run
+        # (`host-run`) the record is what it judges, and stays bound.
         unbound.add("run.json")
     selectors = [value for value in (node.get("inputs") or ())
                  if isinstance(value, str) and value and "<" not in value and ">" not in value

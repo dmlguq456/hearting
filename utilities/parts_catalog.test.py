@@ -621,6 +621,22 @@ class LabEvalPartsTest(CatalogBase):
                       if node.get("kind") != "runtime-terminal"]
             self.assertFalse("raw-results/" in json.dumps(route) + "".join(briefs), graph)
 
+    def test_a_diagnosis_after_a_host_run_reads_the_record_that_run_made(self):
+        self.assertEqual(self.node(self.compose("autopilot-lab", "eval", "host-run,diagnose"), "diagnose")["inputs"],
+                         ["task", "run.json", "logs/**"])
+        # A prior cycle of the campaign has a `run.json` too; the one this route makes is meant.
+        self.cycle(("run.json", "summary-stats.json"), "lab-host", "autopilot-lab", "eval")
+        route = self.compose("autopilot-lab", "eval", "host-run,diagnose", campaign_key="lab-host")
+        R.verify_route(route, R.ROOT)
+        diagnose = self.node(route, "diagnose")
+        self.assertEqual(diagnose["inputs"], ["summary-stats.json", "run.json", "logs/**"])
+        self.assertEqual(sorted(diagnose["input_sources"]), ["summary-stats.json"])
+        # With no run of its own, the analysis reads the prior record, which says where the raw results are.
+        route = self.compose("autopilot-lab", "eval", "metrics,diagnose,report", campaign_key="lab-host")
+        diagnose = self.node(route, "diagnose")
+        self.assertEqual((diagnose["inputs"], sorted(diagnose["input_sources"])),
+                         (["run.json", "summary-stats.json"], ["run.json"]))
+
     def test_a_route_sealed_with_the_old_declaration_still_verifies_as_it_was(self):
         old = json.loads(json.dumps(TOPO.load_registry()))
         recipe = next(row for row in old["recipes"]
