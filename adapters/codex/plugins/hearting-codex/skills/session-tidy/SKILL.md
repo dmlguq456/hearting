@@ -88,7 +88,7 @@ composer and no open form, leaving its cell and name to the successor. The
 successor replies with its accept command's `say=` line, which says why an old
 window is still open; it closes by itself once that clears. If work arrives
 first, run the same command again: the same successor gets the newer card, or a
-new one starts if its window was closed. A failed start or a successor closed
+new one starts if its window was closed or refused the card. A failed start or a successor closed
 first leaves this session open. `--from <세션> --kind <하네스>` does the same for
 a session a supervisor or user names.
 

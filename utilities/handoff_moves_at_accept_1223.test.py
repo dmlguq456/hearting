@@ -39,9 +39,25 @@ class MovesAtAccept(same_seat.without_its_tests(same_seat.WatchBase)):
         self.seat(self.harness, self.harness)
         self.desk = same_seat.RouteDesk(self)
 
-    def hand(self, text="진행 중: 카드"):
-        code, lines, _err = self._run(["handoff", "--text", text])
+    def hand(self, text="진행 중: 카드", *how):
+        code, lines, _err = self._run(["handoff", *how, "--text", text])
         return code, lines[-1]
+
+    def received(self):
+        """Every card sent so far reached its window, which has not accepted it."""
+        for row in self._pending_handoffs():
+            with peer_message.pending_lock(row["ref"]):
+                peer_message._save_pending(dict(peer_message._read_pending(row["ref"]), state="received"))
+
+    def went_to(self):
+        """How many windows the handoffs opened, and the window of the newest card."""
+        return len(self.start_calls), self.newest()["handoff"]["successor"]["pane"]
+
+    def next_window(self, harness, sid, pane="w1:p3"):
+        """The window the next started session gets."""
+        self.identities[pane] = dict(self.identities["w1:p2"], harness=harness, session_id=sid, pane=pane,
+                                     name=f"{harness}-predeces", foreground={"pid": 33, "start": "303"})
+        self.successor_sid, self.successor_pane = sid, pane
 
     def ends(self, *metas):
         """The jobs end and the runtime publishes their completions."""
@@ -154,6 +170,73 @@ class MovesAtAccept(same_seat.without_its_tests(same_seat.WatchBase)):
         self.jobs_path.write_bytes(whole)
         self.runner.resume_handoff_acceptance(ref, steward=self.steward)
         self.assertEqual(self.holders(since), [NEW])
+
+    def test_a_second_handoff_before_the_acceptance_goes_to_the_same_window(self):
+        for text, sid in (("첫 카드", NEW), ("두 번째 카드", NEW), ("받은 뒤의 카드", NEW), ("/clear 뒤의 카드", "cleared")):
+            if sid == "cleared":        # the new window cleared itself: the session that got the cards is over
+                self.tidy._append_ledger_entry(self.tidy._pane_seat_of("w1:p2"), {
+                    "event": "succession", "source": "tidy-clear", "harness": self.harness, "from": NEW, "sid": sid,
+                    "ts": time.time()})
+                self.over, self.successor_sid = {NEW}, sid
+                self.identities["w1:p2"]["session_id"] = sid
+            with self.subTest(text=text):
+                self.assertEqual((self.hand(text)[0], self.went_to()), (0, (1, "w1:p2")))
+                self.assertEqual((self.newest()["to"]["session_id"], text in self.bodies[-1]), (sid, True))
+            self.received()
+            self._advance(1, harness=self.harness)
+
+    def test_a_window_that_has_no_session_yet_is_the_same_window_while_its_process_lives(self):
+        self.successor_sid = None
+        self.hand("첫 카드"), self.hand("두 번째 카드")
+        self.assertEqual(self.went_to(), (1, "w1:p2"))
+        self.next_window(self.harness, "second")
+        with same_seat.base.patch_split(self.steward, "_pid_identity_ok", side_effect=lambda pid, _start: pid != 22):
+            self.hand("세 번째 카드")
+        self.assertEqual(self.went_to(), (2, "w1:p3"))
+
+    def test_a_waiting_window_that_was_closed_is_not_waited_for(self):
+        self.hand()
+        self.received()
+        self.hand_off_to_a_second()                            # it opens a new one, as after an accepted handoff
+        self.assertEqual(self.went_to(), (2, "w1:p3"))
+
+    def two_cards_accepted(self, *, newest_first):
+        mine = self.desk.running("mine", OLD)
+        self.hand("첫 카드")
+        self._advance(1, harness=self.harness)
+        self.hand("두 번째 카드")
+        self.received()
+        first, second = (row["ref"] for row in sorted(self._pending_handoffs(), key=lambda row: row["created"],
+                                                      reverse=newest_first))
+        self.runner.accept_handoff(first, self.caller(), steward=self.steward)
+        after = self.desk.running("after", OLD)                # started once the seat had gone on: the old window's own
+        self.runner.accept_handoff(second, self.caller(), steward=self.steward)
+        self.assertEqual((self.holders(mine, after), len(self._lineage_rows("w1:p2")),
+                          len(self.store.list(kinds={"retire"}))), ([NEW, OLD], 1, 1))
+        self.ends(mine, after)
+        self.assertEqual((self.told(), self.told()), ((["att-after"], ["att-mine"]), ([], [])))
+
+    def test_two_cards_in_one_window_hand_the_work_on_once(self):
+        self.two_cards_accepted(newest_first=False)
+
+    def test_two_cards_in_one_window_hand_the_work_on_once_the_newest_first(self):
+        self.two_cards_accepted(newest_first=True)
+
+    def test_a_named_window_or_harness_gets_the_card_while_another_window_waits(self):
+        other = {"claude": "codex", "codex": "opencode", "opencode": "claude"}[self.harness]
+        self.hand("첫 카드")
+        self.received()
+        self.next_window(other, "peer", pane="w1:p4")
+        for named in (["w1:p4"], ["--from", "w1:p1", "w1:p4"]):
+            with self.subTest(named=named):
+                self.assertEqual((self._run(["handoff", *named])[0], self.went_to()), (0, (1, "w1:p4")))
+        self.next_window(other, "second")
+        for how, windows, pane in ((["--kind", other], 2, "w1:p3"), ([], 2, "w1:p3"),   # unnamed: the newest that waits
+                                   (["--kind", self.harness], 2, "w1:p2"), (["--kind", other], 2, "w1:p3")):
+            with self.subTest(how=how):
+                self._advance(1, harness=self.harness)
+                self.assertEqual((self.hand(f"카드 {how}", *how)[0], self.went_to()), (0, (windows, pane)))
+                self.received()
 
     def test_what_cannot_be_handed_on_is_refused_before_a_card_is_made_and_writes_nothing(self):
         mine = self.desk.running("mine", OLD)

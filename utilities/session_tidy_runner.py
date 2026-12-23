@@ -1591,7 +1591,7 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
             predecessor_harness=context["predecessor"]["harness"],
             successor_sid=successor["session_id"], successor_harness=successor["harness"],
             env=os.environ, successor_seat=successor_seat, after=context.get("after"),
-            again=bool(context.get("same_seat")) and "supervision_moved" not in acceptance)
+            again=row["created"] if context.get("same_seat") and "supervision_moved" not in acceptance else None)
     except handover.RegistryUnreadable as exc:
         # The acceptance itself is already durable. Its binding handover is
         # unknown, not empty, so leave the continuation unsettled: the existing
@@ -1971,7 +1971,7 @@ def own_seat_handoff(caller, *, kind=None, name=None) -> tuple[str, int]:
     steward = _handoff_steward()
     # A Codex command runs in the shared service, outside its window: the session's own record has it.
     source = steward._caller_pane() or steward._proven_pane(harness, sid) or f"{harness}:{sid}"
-    line, code = supervised_handoff(source, kind=kind or harness, name=name, own=True)
+    line, code = supervised_handoff(source, kind=kind or harness, name=name, own=True, named=kind is not None)
     t, started = st._ui_translator(), line.startswith("started=") and not line.startswith("started=false")
     # No lineage at all means it stopped before any card was made for the new session.
     sent = "lineage=none" not in line and (
@@ -1984,11 +1984,31 @@ def own_seat_handoff(caller, *, kind=None, name=None) -> tuple[str, int]:
     return line + "\nsay=" + said, code
 
 
-def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=False) -> tuple[str, int]:
+def _window_awaiting_acceptance(steward, harness, sid, kind):
+    """The pane of the newest window still there that has a card of this session's own handoff and has not taken
+    the seat over, or None. ``kind``: only one of the harness the person named."""
+    peer = steward.peer_message
+    cards = [row for row in peer._pending_rows(sender={"harness": harness, "session_id": sid},
+                                               received_match=lambda row: bool(row.get("handoff")))
+             if (row.get("handoff") or {}).get("same_seat") and not peer._closed_undeliverable(row)]
+    for row in sorted(cards, key=lambda card: card["created"], reverse=True):
+        window = row["handoff"]["successor"]
+        process = window.get("foreground") or {}
+        over = (steward._heir_ended(window) if window.get("session_id") else  # one with no session yet: its process
+                not (steward._handoff_lifetime_valid(process)
+                     and steward._pid_identity_ok(process["pid"], process["start"])))
+        if kind in (None, window["harness"]) and not over:
+            return window.get("pane")
+    return None
+
+
+def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=False,
+                       named=True) -> tuple[str, int]:
     """One seat transfer: name the source and its successor harness.
 
     ``own``: the source runs this itself (`own_seat_handoff`); it is mid-turn by definition and
-    does not supervise the window it starts. Steps are: resolve the source, judge
+    does not supervise the window it starts. ``named``: the person chose ``kind``; an
+    unnamed one is the source's own. Steps are: resolve the source, judge
     card/transcript state read-only, start the successor in the source's own cell (``--kind``;
     a source that already has its successor sends that one the newer card instead),
     re-resolve that successor, seal a card
@@ -2048,6 +2068,8 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None, own=Fa
                                         transcript=transcript_status,
                                         verdict="prompted=false reason=handoff-source-not-holder"), 5
             steward.end_heirless_retires(own_window, (heir.harness, heir.session_id))
+        elif waiting := _window_awaiting_acceptance(steward, p_harness, p_sid, kind if named else None):
+            kind, target = None, waiting
     if kind is not None:
         start_args = argparse.Namespace(
             name=name or steward.successor_placeholder(kind, p_sid), kind=kind, pane=None, beside=p_pane,
