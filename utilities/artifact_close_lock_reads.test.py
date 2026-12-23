@@ -196,6 +196,37 @@ class CloseLockReadsTest(CloseFixture):
         self.assertFalse(adm.holds_lock(self.root))
 
 
+class StartKeepsItsScanTest(CloseFixture):
+    def test_another_start_during_the_scan_does_not_scan_the_campaign_again(self):
+        """A start scans its campaign with no lock held. Starts that join the campaign meanwhile
+        make it ask again; it keeps that scan and reads only their cycles."""
+        self.grow(cycles=4, slots=0)
+        real_prepare, real_scan = loc.prepare_index_update, loc.scan_campaign
+        joined, scans, inside = [], [], []
+
+        def prepare(*args, **kwargs):
+            update = real_prepare(*args, **kwargs)
+            if not inside and len(joined) < 2:
+                inside.append(True)
+                joined.append(self.begin()[2]["cycle_id"])
+                inside.pop()
+            return update
+
+        def scan(*args, **kwargs):
+            if not inside:
+                scans.append(Path(args[1]).name)
+            return real_scan(*args, **kwargs)
+
+        with mock.patch.object(loc, "prepare_index_update", side_effect=prepare), \
+                mock.patch.object(loc, "scan_campaign", side_effect=scan):
+            _route, _route_file, result = self.begin()
+        self.assertEqual(len(joined), 2)
+        self.assertEqual(len(scans), 1, scans)
+        self.assert_index_matches_full_rescan()
+        for cycle_id in (*joined, result["cycle_id"]):
+            self.assertEqual(self.status_of(cycle_id), "open")
+
+
 class WriteAfterTheReadTest(CloseFixture):
     def setUp(self):
         super().setUp()
