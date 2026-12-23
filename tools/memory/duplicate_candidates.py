@@ -83,7 +83,7 @@ def load(mem, db_file, project, *, authorizer=None):
             item = dict(row)
             del item["excluded"]
             item["body"] = item["body"] or ""
-            item["entities"] = set(mem._normalize_capsule_list(item["entities"]))
+            item["entities"] = {e for e in mem._normalize_capsule_list(item["entities"]) if not mem.is_maker_entity(e)}
             item["artifacts"] = set(mem._normalize_capsule_list(item.pop("artifact_refs")))
             item["topics"] = set()
             records[item["id"]] = item
