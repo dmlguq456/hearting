@@ -615,6 +615,11 @@ class Batch:
 
     # -- choice records --------------------------------------------------
 
+    def _name_project(self, body: str) -> None:
+        """The project's name for a write that nothing refuses any more: a new folder gets its label here (D-96)."""
+        self.pkey = td.project_origin(self.mem, self.cwd, seed=self.mem.quality_ok(body)[0])
+        self.journal.doc["project_key"] = self.result["project_key"] = self.pkey
+
     def write_choice(self, payload: dict, pending_path: Optional[Path]) -> None:
         mem = self.mem
         found = td.existing_decision(mem, payload, self.pkey)
@@ -623,6 +628,7 @@ class Batch:
             if pending_path:
                 td.discard_pending(pending_path)
             return
+        self._name_project(td.decision_body(payload))
         op = self.journal.intent(op="add", source=payload["source"], tier=td.DECISION_TIER,
                                  type=td.DECISION_TYPE, via="choice")
         status, rid = td.write_decision(mem, payload, self.pkey)
@@ -793,12 +799,14 @@ class Batch:
             return None, "duplicate"  # another project's session already keeps these very words for all
         if not found and room <= 0:
             return None, "over-budget"
+        self._name_project(action["body"])
         links = pref["links"] + ["tidy-batch:" + self.batch_id]
         place = {"scope": scope} if scope == GLOBAL else {}
         if found:
             op = self.journal.intent(op="update", id=found, source=source, before=before,
                                      body_sha=_sha(mem.sanitize(action["body"])[0]), planned=None, **place)
         else:
+            source = mem.preference_source("project", self.pkey, pref["topics"], pref["subject"])  # holds the name
             op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label,
                                      planned=None, **place)  # filled just before the write; still None: never written
         keep = {"strength": before["strength"], "delivery_state": before["delivery_state"]} if found else {}
@@ -914,6 +922,7 @@ class Batch:
                     authored=structure.subject_topics(topics)))
 
         report: dict = {}
+        self._name_project(body)
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,

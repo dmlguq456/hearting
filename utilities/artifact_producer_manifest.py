@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -25,8 +26,8 @@ import artifact_directory_bundle
 import route_lineage
 
 from artifact_producer_store import (
-    _canonical, _digest, _fsync_dir, _read_json, _reference_path, _rfc3339, _stream_file_facts,
-    _walk_cycle_files, _write_exclusive, ALGORITHM_VERSION, BUCKET_TYPES, cycle_dir,
+    _canonical, _digest, _fsync_dir, _json_bytes, _read_json, _reference_path, _rfc3339, _stream_file_facts,
+    _walk_cycle_files, _write_atomic, _write_exclusive, ALGORITHM_VERSION, BUCKET_TYPES, cycle_dir,
     journal_path, MEDIA_TYPES, PRIMARY_CANDIDATES, producer_dir, ProducerError, read_campaign,
     read_cycle_record, RECORD_SEGMENTS, SHARED_KINDS, STATUS_DOCUMENT_NAMES, SUPPORT_SEGMENTS,
     USER_DOCUMENT_NAMES,
@@ -589,6 +590,78 @@ def _publish_bundle_descriptors(root: Path, cycle_id: str, cycle_directory: Path
             "title": tree.directory[len("artifacts/"):],
         }
     return facts, metadata
+
+
+BACKGROUND_RAW_DATA_BYTES = 64 * 1024 * 1024
+
+
+def _read_outside_raw_data(root: Path, directory: Path, *,
+                           budget: Optional[Any] = None) -> Optional[artifact_directory_bundle.Outside]:
+    """What this cycle keeps below the raw data root (§47 D-138), read with no lock held.
+
+    None when it keeps nothing there or no raw data root is set.  A background close reads at most
+    `BACKGROUND_RAW_DATA_BYTES`, in half of the time its `budget` has left: past either the record says
+    so and the close goes on, instead of running out of time in every sweep."""
+    import artifact_request
+    import worker_bootstrap
+    if worker_bootstrap.raw_data_dir_resolution(root, "")[1] in ("not-configured", "setting-invalid", "overlap"):
+        return None
+    project = worker_bootstrap.raw_data_project_dir(root, worker_bootstrap.raw_data_root_setting())
+    folder = worker_bootstrap.cycle_raw_data_dir(project, root, directory)
+    if not folder:
+        return None
+    stop = None
+    if budget is not None:
+        now, end, read = time.monotonic(), budget.deadline(), 0
+
+        def stop(size: int) -> bool:
+            nonlocal read
+            read += size
+            return (read > BACKGROUND_RAW_DATA_BYTES
+                    or end is not None and time.monotonic() >= now + max(0.0, end - now) / 2)
+
+    return artifact_directory_bundle.read_outside(
+        project.parent, Path(folder).relative_to(project.parent).as_posix(),
+        skip=("/".join(artifact_request.EXECUTIONS),),      # an execution cycle records its own
+        stop=stop)
+
+
+def _with_raw_data_record(directory: Path, outside: artifact_directory_bundle.Outside,
+                          facts: Sequence[Tuple[str, str, int]]) -> Tuple[List[Tuple[str, str, int]], str]:
+    """Write `raw-data.location.json` and, when there is a list, `raw-data.files.tsv`.
+
+    Returns the manifest facts with these files in them, and the location's path or why nothing was
+    written: a close never fails on this record.  The location goes first, so a pair that a stopped
+    close left behind is known as ours and written again; a file of another origin keeps its name
+    and the record takes the next one."""
+    folder = artifact_directory_bundle.DESCRIPTOR_DIRECTORY
+    facts, number = list(facts), 1
+    try:
+        (directory / folder).mkdir(parents=True, exist_ok=True)
+        os.close(artifact_directory_bundle._open_directory_chain(directory / folder))
+        while True:
+            stem = f"{folder}/raw-data" + (f"-{number}" if number > 1 else "")
+            location, listed = stem + ".location.json", stem + ".files.tsv"
+            ours = (_read_json(directory / location) or {}).get("schema") == artifact_directory_bundle.LOCATION_SCHEMA
+            if ours or not any(os.path.lexists(directory / rel) for rel in (location, listed)):
+                break
+            number += 1
+    except OSError as exc:
+        return facts, f"not written: {exc}"
+    facts = [row for row in facts if row[0] not in (location, listed)]
+    file_list = outside.listing and {"path": listed, "sha256": hashlib.sha256(outside.listing).hexdigest()}
+    files = {location: _json_bytes({**outside.body, "file_list": file_list})}
+    if outside.listing:
+        files[listed] = outside.listing
+    try:
+        (directory / listed).unlink(missing_ok=True)
+        for rel, data in files.items():
+            _write_atomic(directory / rel, data)
+    except OSError as exc:
+        for rel in files:
+            (directory / rel).unlink(missing_ok=True)
+        return facts, f"not written: {exc}"
+    return facts + [(rel, "sha256:" + hashlib.sha256(data).hexdigest(), len(data)) for rel, data in files.items()], location
 
 
 def _is_support_locator(rel: str) -> bool:

@@ -205,6 +205,7 @@ from artifact_producer_manifest import (  # noqa: F401
     _is_cycle_root_support, _is_record_locator, _is_support_locator, _media_type,
     _observe_marker_directory, _output_paths, _output_placements, _outside_inclusion_rule,
     _payload_inner, _payload_root, _placed_locator, _publish_bundle_descriptors,
+    _read_outside_raw_data, _with_raw_data_record,
     _resolve_shared_pin, _scan_directory_bundles, _shared_pin_reference_path,
     _shared_pin_revision_path, _STATUS_RANK, _status_rank, _TEMPORARY_FILE_SUFFIXES,
     _unmanifestable_reason, _with_audience, artifact_audience, build_manifest,
