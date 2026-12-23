@@ -132,31 +132,31 @@ fi
 [ "$EVENT" = UserPromptSubmit ] || exit 0
 [ -n "$PROMPT" ] && [ -n "$CWD" ] && [ -f "$MEM_PY" ] || exit 0
 
-# What to search (memory-system D-55a, utilities/prompt_recall_query.py): a prompt
+# What to search (memory-system D-55, D-55a, utilities/prompt_recall_query.py): a prompt
 # that answers this session's own registered question searches with that question
-# and the answer, sealed by Hearting or typed by the person; a sealed runtime notice
-# that is no answer, and an answer to a secret question, search nothing; any other
-# prompt is searched as it is. The helper only reads; a failure keeps the earlier
-# behavior (a runtime notice is not searched).
-QUERY=$PROMPT
+# and the answer, sealed by Hearting or typed by the person; a runtime notice that is
+# no answer, and an answer to a secret question, search nothing; any other prompt is
+# searched without its wrapping. The helper only reads; when it fails or cannot tell,
+# nothing is searched, since the prompt may be the answer to a secret question, and
+# mem.py, given no query, notes one candidate-probe-error event.
+HELPER=$AGENT_HOME/utilities/prompt_recall_query.py
+[ -f "$HELPER" ] || HELPER=$HOOK_DIR/../utilities/prompt_recall_query.py  # the one this hook came with
 DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
-  "$AGENT_HOME/utilities/prompt_recall_query.py" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
-  || DECISION=
+  "$HELPER" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
+  || DECISION=undecided
 NL='
 '
 case "$DECISION" in
   skip) exit 0 ;;
   "search$NL"*) QUERY=${DECISION#"search$NL"} ;;
-  prompt) ;;
-  *)
-    case "$PROMPT" in *"(runtime-from:"*) exit 0 ;; esac
-    ;;
+  prompt) QUERY=$PROMPT ;;
+  *) QUERY= ;;
 esac
-[ -n "$QUERY" ] || exit 0
 
-args=(candidates "$QUERY" --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
+args=(candidates --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
+[ -z "$QUERY" ] || args+=(-- "$QUERY")  # a prompt may start with a dash
 
 (cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true
 exit 0
