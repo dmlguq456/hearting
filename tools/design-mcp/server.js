@@ -160,6 +160,22 @@ function resolvePreviewUrl(p) {
   return { url: `http://127.0.0.1:${httpPort}/${path.basename(abs)}`, abs };
 }
 
+// The preview address as the tool hands it back: the lines `hearting view` and
+// `hearting open` print, from the shared catalog (English, like every tool result).
+// On the person's own computer (macOS or Windows) it is their link.
+export function previewAddress(url, platform = process.platform) {
+  const keys = platform === "darwin" || platform === "win32"
+    ? ["show.link.own"]
+    : ["show.link.server", "show.link.server_note"];
+  let messages = {};
+  try {
+    messages = JSON.parse(fs.readFileSync(new URL("../i18n/messages.json", import.meta.url), "utf8")).messages;
+  } catch {} // the preview still works without the catalog
+  return keys.map(
+    (key) => messages[key]?.en.replace("{url}", url) ?? `${key} url=${url}`,
+  );
+}
+
 // Wrap an eval_js snippet: a single bare expression is auto-returned;
 // anything with ; / newline / `return` is treated as a function body.
 function wrapEval(code) {
@@ -203,10 +219,10 @@ server.tool(
       await pg.goto(url, { waitUntil, timeout: 20000 });
       return jsonText({
         ok: true,
-        url,
         title: await pg.title(),
         viewport: { width: viewportWidth, height: viewportHeight },
         consoleErrors: consoleBuffer.filter((l) => l.type === "error").length,
+        address: previewAddress(url),
       });
     } catch (e) {
       return errText(`preview failed: ${String(e?.message || e)}`);

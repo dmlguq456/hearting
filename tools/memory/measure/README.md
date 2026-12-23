@@ -19,7 +19,7 @@ memory reaches sessions and workers. The first values were taken on 2026-12-23.
 |---|---|---|
 | Does memory reach the session that needs it? | `reach_measure.py` | `count`, `sample`, `score` |
 | Are project and common records in the right place? | `scope_measure.py` | `count`, `sample`, `score` |
-| How much carries a topic or a project part? | `groups_measure.py` | `count` |
+| How much carries a topic or a project part, and is the part right? | `groups_measure.py` | `count`, `sample`, `score` |
 | How much is out of date? | `stale_measure.py` | `count`, `sample`, `score` |
 
 ```sh
@@ -33,6 +33,8 @@ python3 $M/scope_measure.py count --label-root <folder that holds your projects>
 python3 $M/scope_measure.py score <judged file>
 
 python3 $M/groups_measure.py count
+python3 $M/groups_measure.py sample --out <new private file>
+python3 $M/groups_measure.py score <judged file>
 python3 $M/stale_measure.py count
 python3 $M/stale_measure.py score <judged file>
 ```
@@ -49,6 +51,8 @@ Notes for comparing:
 - `reach_measure.py score` also runs the 2026-12-23 word-overlap simulation on
   the judged lines. Its tokenizer is kept as it was, so it stays one ruler when
   the production search changes.
+- `groups_measure.py count` counts a part only while it is on the project's list and its record is
+  unchanged since. `largest_part_percent` is the largest part's share of the records with a part.
 - `scope_measure.py count` finds the folders behind `id:` project names only
   under the `--label-root` folders given; without one those records are reported
   as `label_not_checked`.

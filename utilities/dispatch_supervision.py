@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from collections import OrderedDict
+import base64
 import threading
 import hashlib
 import glob
@@ -902,6 +903,14 @@ def confirmed_execution_attempts(jobs, attempts) -> set[str]:
     return confirmed
 
 
+_REASON_PID = re.compile(r"^(proc\w*-\w+):\d+:")
+
+
+def _reason_kind(reason) -> str:
+    """An observation's reason without the pid it names: a wait that moves to another process is the same wait."""
+    return _REASON_PID.sub(r"\1:", str(reason or ""))
+
+
 def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
                                      progress_window_seconds=300.0,
                                      max_quiet_windows=2, persist=True, worktree=None,
@@ -1089,7 +1098,7 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
 
         prior = state.get("stall_observation") if isinstance(state.get("stall_observation"), dict) else {}
         # Recorded only while a bounded state holds, so a same-reason value is this state's start.
-        unknown_since = prior.get("unknown_since") if prior.get("reason") == reason else now
+        unknown_since = prior.get("unknown_since") if _reason_kind(prior.get("reason")) == _reason_kind(reason) else now
         if observation_state in {"unknown", "settling"}:
             try:
                 persisted_unknown_since = float(unknown_since)
@@ -2267,6 +2276,30 @@ def _settling_text(receipt: dict, settled: list[tuple[str, str]]) -> str:
             + commands + residue)
 
 
+def _handed_over_text(metadata: dict) -> str:
+    """What an unverified attempt's own log already settles: the verdict it handed over, and its
+    artifact with the time it was last written. "" while the log ends without a valid result."""
+    try:
+        from codex_dispatch_terminal import inspect_terminal_attempt
+        terminal = inspect_terminal_attempt(
+            metadata.get("log_file"), worktree=metadata.get("_stall_worktree"),
+            artifact_root_metadata=metadata.get("artifact_root"), worker_type=metadata.get("worker_type"),
+            artifact_binding=metadata)
+        if terminal.get("state") != "valid":
+            return ""
+        text = (f"the worker already handed over its result (verdict "
+                f"{terminal.get('assessment_verdict') or terminal['verdict']}); only the check that its "
+                "processes ended remains")
+        encoded = str(terminal.get("artifact_path_b64") or "")
+        if encoded:
+            path = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
+            written = time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))
+            text += f". Read that result instead of starting the work again: {path} (last written {written})"
+        return text
+    except Exception:  # noqa: BLE001 -- an unreadable result keeps the ordinary unverified text
+        return ""
+
+
 def render_text(receipt: dict, *, continued: dict | None = None, notice_context=None,
                 lang: str | None = None) -> str:
     receipt = validate(receipt)
@@ -2304,8 +2337,9 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
                                 f"reason={reason}; required_action={action}{detail}.{authority}")
                 continue
             if not observation or observation.get("state") == "unknown":
-                messages.append(f"{route_id}/{route_node} attempt {aid}: execution or progress is unverified; "
-                                "do not infer that it ended")
+                messages.append(f"{route_id}/{route_node} attempt {aid}: "
+                                + (_handed_over_text(metadata)
+                                   or "execution or progress is unverified; do not infer that it ended"))
             elif observation.get("reason") == "execution-absent":
                 messages.append(f"{route_id}/{route_node} attempt {aid}: no exact runtime/command process "
                                 "is present; a carrier may still be alive")

@@ -21,6 +21,7 @@ import artifact_identity
 import artifact_lifecycle
 import artifact_manifest
 import artifact_directory_bundle
+from artifact_spec_storage import held_facts, held_value, read_bytes
 
 from artifact_producer_store import (
     _canonical, _digest, _ensure_dir, _json_bytes, _read_json, _record_cycle_manifest_path,
@@ -134,7 +135,7 @@ def _sealed_source_files(directory: Path, record: Mapping[str, Any], source_rel:
         if path.is_file():
             rel = path.relative_to(source_path).as_posix() if source_path.is_dir() else path.name
             try:
-                digest_value, size = _stream_file_facts(path)
+                digest_value, size = held_facts(path) or _stream_file_facts(path)
             except (OSError, ProducerError) as exc:
                 raise ProducerError("source-invalid", str(path)) from exc
             actual[rel] = (digest_value, size)
@@ -297,7 +298,7 @@ def _verify_completed_spec_publication(root: Path, reference: Mapping[str, Any],
 def _spec_admission_base(root: Path, source_path: Path, reference_id: str,
                          base_revision: Optional[str]) -> Optional[str]:
     receipt_path = source_path / SPEC_BASE_RECEIPT
-    receipt = _read_json(receipt_path) if source_path.is_dir() else None
+    receipt = held_value(receipt_path, _read_json) if source_path.is_dir() else None
     if receipt is None and os.path.lexists(receipt_path):
         raise ProducerError("shared-base-invalid", SPEC_BASE_RECEIPT)
     if receipt is None:
@@ -313,7 +314,8 @@ def _spec_admission_base(root: Path, source_path: Path, reference_id: str,
         if base is not None:
             if receipt["reference_id"] != reference_id:
                 raise ProducerError("shared-base-reference-mismatch", reference_id)
-            revision = _read_json(root / "shared/spec" / reference_id / "revisions" / str(base) / REVISION_RECORD_NAME)
+            revision = held_value(root / "shared/spec" / reference_id / "revisions" / str(base) / REVISION_RECORD_NAME,
+                                  _read_json)
             if revision is None or revision.get("content_digest") != receipt["content_digest"]:
                 raise ProducerError("shared-base-invalid", str(base))
         elif receipt["reference_id"] is not None or receipt["content_digest"] is not None:
@@ -336,7 +338,7 @@ def _spec_bytes(directory: Path, *, revision: bool = False) -> Dict[str, bytes]:
             raise ProducerError("shared-base-invalid", rel)
         if revision and rel == REVISION_RECORD_NAME:
             continue
-        result[rel] = path.read_bytes()
+        result[rel] = read_bytes(path)
     return result
 
 
@@ -440,7 +442,7 @@ class _VerifiedRevisionTree(_MappingABC):
             try:
                 if target.is_symlink() or not target.is_file():
                     raise ProducerError("shared-revision-integrity", self._revision_id)
-                data = target.read_bytes()
+                data = read_bytes(target)
             except OSError as exc:
                 raise ProducerError("shared-revision-integrity", self._revision_id) from exc
             if len(data) != row["byte_size"] or _digest(data) != row["sha256"]:
