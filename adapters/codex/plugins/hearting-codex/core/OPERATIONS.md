@@ -3802,7 +3802,8 @@ made, once the last confirmed holder the job was handed to has ended too
 (`successor-session-ended`: its delivery record expires; the job's result and
 registry row stay). A sender with no word of its message yet then gets one notice
 naming all of its messages that did close; one already told, already ended or without
-an address gets none. No session takes a closed message any more, on whatever harness
+an address gets none. The message's duty stays open (`cleanup-pending`) until then, so
+a later pass makes the notice this one could not. No session takes a closed message any more, on whatever harness
 it is opened again; the same text sent again is a new message. Age alone closes
 nothing: a recipient that lives or whose end is unconfirmed, and running work, keep
 their duty.

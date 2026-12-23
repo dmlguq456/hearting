@@ -789,23 +789,136 @@ class UndeliverableMessageTest(fixture._TmpRootMixin, unittest.TestCase):
                 refs = [self.send("%s %d" % (moment, number), "nobody", sender=sender) for number in range(3)]
                 with mock.patch.object(target, name, side_effect=Died), self.assertRaises(Died):
                     self.run_pass()
+                told = self.boundary(sender)  # The sender's own hook runs before the next pass does.
                 for _pass in range(2):
                     self.run_pass()
                 self.assertEqual([self.outcome(ref) for ref in refs], [self.CLOSED] * 3)
-                told = self.boundary(sender) + self.boundary(sender)
+                told += self.boundary(sender) + self.boundary(sender)
                 self.assertEqual([told.count("- ref " + ref) for ref in refs], [1, 1, 1])
                 self.assertNotIn("전달 미확인", told)
                 self.assertEqual(self.boundary(sender), "")
-        with self.subTest("before the notice is made: the sender's own hook warns it once"):
-            sender = {"harness": "claude", "session_id": "sender-hook", "name": None}
-            ref = self.send("closed and not told", "nobody", sender=sender)
+        with self.subTest("before the notice is made"):
+            sender = {"harness": "claude", "session_id": "sender-early", "name": None}
+            refs = [self.send("early %d" % number, "nobody", sender=sender) for number in range(3)]
             with mock.patch.object(peer_steward, "_ensure_sender_delay_notice", side_effect=Died), \
                  self.assertRaises(Died):
                 self.run_pass()
-            self.run_pass()
-            self.assertEqual(self.outcome(ref), self.CLOSED)
-            self.assertIn(ref[:8], self.boundary(sender))
+            # The runner owes this sender its notice: the sender's own hook adds no warning of its own.
             self.assertEqual(self.boundary(sender), "")
+            self.assert_told_once(refs, sender)
+        with self.subTest("between two closings"):
+            sender = {"harness": "claude", "session_id": "sender-between", "name": None}
+            refs = [self.send("between %d" % number, "nobody", sender=sender) for number in range(3)]
+            real, seen = self.peer.cancel_message_obligation, []
+
+            def cancel(ref, **proof):
+                seen.append(ref)
+                if len(seen) == 2:
+                    raise Died
+                return real(ref, **proof)
+
+            with mock.patch.object(self.peer, "cancel_message_obligation", side_effect=cancel), \
+                 self.assertRaises(Died):
+                self.run_pass()
+            self.assert_told_once(refs, sender)
+
+    def assert_told_once(self, refs, sender):
+        """However often the runner goes on from here, one notice names each of ``refs`` once."""
+        before = len(self.notices())
+        for _pass in range(3):
+            self.run_pass()
+        self.assertEqual([self.outcome(ref) for ref in refs], [self.CLOSED] * len(refs))
+        self.assertEqual(len(self.notices()) - before, 1)
+        told = self.boundary(sender)
+        self.assertEqual([told.count("- ref " + ref) for ref in refs], [1] * len(refs))
+        self.assertNotIn("전달 미확인", told)
+        self.run_pass()
+        self.assertEqual((self.boundary(sender), len(self.notices()) - before), ("", 1))
+
+    def while_the_notice_is_made(self, before):
+        """Run one pass in which ``before(row)`` happens right before the sender's notice is made."""
+        real = peer_steward._ensure_sender_delay_notice
+
+        def tell(row, *args, **options):
+            before(row)
+            return real(row, *args, **options)
+
+        with mock.patch.object(peer_steward, "_ensure_sender_delay_notice", side_effect=tell):
+            self.run_pass()
+
+    def test_a_notice_that_cannot_be_made_now_is_made_by_a_later_pass(self):
+        real, busy = self.peer.pending_lock, []
+
+        def pending_lock(key, *args, **options):
+            if key in busy:  # Another writer holds this row for a moment.
+                busy.remove(key)
+                raise BlockingIOError(key)
+            return real(key, *args, **options)
+
+        ended = {"harness": "claude", "session_id": "sid-ended", "name": "worker"}
+        window = {"harness": "claude", "session_id": None, "name": "w1:p7", "pane_id": "w1:p7"}
+        self.successors["sid-ended"] = "sid-next"
+        for sender in ({"harness": "claude", "session_id": "sender-busy", "name": None}, window):
+            with self.subTest(sender=sender["session_id"]), \
+                 mock.patch.object(self.peer, "pending_lock", side_effect=pending_lock):
+                self.lifetimes["sid-ended"] = "ended"
+                refs = [self.send("work %s %d" % (sender["session_id"], number), to, sender=sender)
+                        for number, to in enumerate(("nobody", "no-one", ended))]
+                before = len(self.notices())
+                self.while_the_notice_is_made(lambda row: busy.append(row["ref"]))
+                self.assertEqual((busy, len(self.notices()) - before), ([], 0))
+                # They are closed all the same: no session takes them while the sender is still to be told.
+                self.lifetimes["sid-ended"] = "live"
+                self.assertEqual([bool(self.peer._delivery_over(self.peer._read_pending(ref))) for ref in refs],
+                                 [True] * 3)
+                self.assertNotIn("work", self.boundary(ended))
+                if sender is not window:
+                    self.assertEqual(self.boundary(sender), "")
+                for _pass in range(3):
+                    self.run_pass()
+                self.assertEqual([self.outcome(ref)[0] for ref in refs], ["cancelled"] * 3)
+                notice, = [duty for duty in self.notices() if set(duty["intent"].get("closing") or ()) & set(refs)]
+                self.assertEqual(sorted(notice["intent"]["closing"]), sorted(refs))
+                self.assertEqual(len(self.notices()) - before, 1)
+                if sender is not window:
+                    told = self.boundary(sender)
+                    self.assertEqual([told.count("- ref " + ref) for ref in refs], [1, 1, 1])
+                    self.assertNotIn("전달 미확인", told)
+
+    def test_a_message_its_sender_was_just_warned_about_leaves_the_others_their_notice(self):
+        refs = [self.send("work %d" % number, "nobody") for number in range(3)]
+        warned = []
+
+        def hook(row):
+            if not warned:
+                warned.append(row["ref"])
+                self.update(row["ref"], sender_notice_at=time.time(), sender_notice_receipt="context-emitted")
+
+        self.while_the_notice_is_made(hook)
+        self.assert_told_once([ref for ref in refs if ref not in warned], self.SENDER)
+        self.assertEqual(self.outcome(warned[0]), self.CLOSED)
+
+    def test_a_message_that_cannot_be_marked_keeps_the_notice_single(self):
+        refs = [self.send("work %d" % number, "nobody") for number in range(3)]
+        with mock.patch.object(peer_steward, "_mark_senders_told", return_value=False):
+            for _pass in range(2):
+                self.run_pass()
+        self.assertEqual((len(self.notices()), {self.outcome(ref)[0] for ref in refs}), (1, {"cleanup-pending"}))
+        self.run_pass()
+        self.assertEqual([self.outcome(ref) for ref in refs], [self.CLOSED] * 3)
+        told = self.boundary(self.SENDER)
+        self.assertEqual([told.count("- ref " + ref) for ref in refs], [1, 1, 1])
+        self.assertNotIn("전달 미확인", told)
+        self.assertEqual((self.boundary(self.SENDER), len(self.notices())), ("", 1))
+
+    def test_a_damaged_duty_does_not_empty_its_sessions_list(self):
+        ended = {"harness": "codex", "session_id": "sid-reader", "name": None}
+        refs = [self.send("work %d" % number, ended) for number in range(3)]
+        for ref, observation in zip(refs, ("damaged", ["recipient-never-found"], {"reason": ["damaged"]})):
+            record = self.store.get("message-" + ref)
+            record["observation"] = observation
+            self.store._write_record(self.store._record_path(record["id"]), record)
+        self.assertEqual({row["ref"] for row in self.peer.pending_messages(ended)}, set(refs))
 
     def test_a_closed_message_never_reaches_a_reopened_session_of_any_harness(self):
         import codex_queue_delivery

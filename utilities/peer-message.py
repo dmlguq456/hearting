@@ -3212,7 +3212,7 @@ def _request_send_held(row, recipient, *, first_input=False):
 
 
 def _closed_undeliverable(row):
-    """Whether the runner closed this message because nobody was left to take it.
+    """The duty of a message the runner closed because nobody was left to take it, else None.
 
     Its sender was told it is not sent again, so no session takes it, whatever its harness.
     Every listing asks this of every waiting row. A duty is never older than its message, so
@@ -3220,13 +3220,13 @@ def _closed_undeliverable(row):
     from peer_obligations import closed_undeliverable, undeliverable_due
     created = row.get("created")
     if type(created) in (int, float) and not undeliverable_due(created):
-        return False
+        return None
     return closed_undeliverable(row["ref"], peer_state_root())
 
 
 def _delivery_over(row):
     """Whether no session may take this row any more; asked under its lock before every hand-over."""
-    return _closed_undeliverable(row) or _registered_delivery_settled(row)
+    return bool(_closed_undeliverable(row)) or _registered_delivery_settled(row)
 
 
 def _registered_delivery_settled(row, *, read_context=None):
@@ -5190,7 +5190,7 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 duty_id, expected_revision=expected_revision, ref=ref,
                 body_digest=current.get("body_sha256"), identity=identity,
                 message=current, evidence=evidence)
-            if result and result.get("state") == "cancelled":
+            if result and result.get("state") in {"cancelled", "cleanup-pending"}:
                 return "cancelled"
             return "changed"
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -6308,6 +6308,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 from peer_obligations import ObligationStore
                 if ObligationStore().get("delay-" + row["ref"]):
                     continue
+                if (_closed_undeliverable(current) or {}).get("state") == "cleanup-pending":
+                    continue  # The runner has closed it and is about to tell this sender itself.
                 from peer_request import suppress_sender_delay_notice
                 if suppress_sender_delay_notice(current, overdue=True):
                     continue

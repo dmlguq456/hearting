@@ -976,13 +976,22 @@ def obligations_root(root: str | Path | None = None) -> Path:
     return directory
 
 
-def closed_undeliverable(ref: str, state_root: str | Path) -> bool:
-    """Whether the runner closed this message because nobody was left to take it: one read of its duty."""
+def closed_as_undeliverable(duty) -> bool:
+    """Whether the runner closed this duty because nobody was left to take what it carries.
+
+    A message's duty then stays open (``cleanup-pending``) until its sender has been told."""
+    observation = (duty or {}).get("observation")
+    reason = observation.get("reason") if isinstance(observation, dict) else None
+    return isinstance(reason, str) and reason in UNDELIVERABLE_REASONS
+
+
+def closed_undeliverable(ref: str, state_root: str | Path) -> dict | None:
+    """The duty of a message closed as undeliverable, else None. One read; a damaged record closed nothing."""
     try:
-        record = _read_record(obligations_root(state_root) / (_safe_id("message-" + ref) + ".json")) or {}
+        duty = _read_record(obligations_root(state_root) / (_safe_id("message-" + ref) + ".json"))
     except (OSError, ValueError):
-        return False
-    return (record.get("observation") or {}).get("reason") in UNDELIVERABLE_REASONS
+        return None
+    return duty if closed_as_undeliverable(duty) else None
 
 
 RUNNER_DUTY_DIRECTORY = "runner-duties"
@@ -3909,9 +3918,12 @@ class ObligationStore:
                     "reason": evidence["kind"],
                     "terminal_evidence": dict(evidence),
                 })
-                record["state"] = "cancelled"
+                # Nobody hands an undeliverable message over from here on, but its sender has still
+                # to be told: its duty ends after that, so that a later pass can take the telling up.
+                owed = kind in UNDELIVERABLE_REASONS
+                record["state"] = "cleanup-pending" if owed else "cancelled"
                 record["delivery"] = "failed"
-                record["cleanup"] = "complete"
+                record["cleanup"] = "pending" if owed else "complete"
                 record["observation"] = updated_observation
                 record["revision"] = int(record.get("revision", 0)) + 1
                 record["updated_at"] = time.time()
