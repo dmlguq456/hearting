@@ -1495,6 +1495,33 @@ def retain_ordinary_notice(jobs, record):
     return session_notice.retain_pending(jobs, record)
 
 
+def _copy_unanswered(message, record, storage) -> bool:
+    """Whether the receiving model has not replied to this received copy yet: its turn is starting, or died on an API
+    error. The receiver's hook proves only that the copy was put in. The record then stays as it is; the next look, by
+    any carrier, closes it once a reply follows. A person's answer, a Codex turn (its own duty follows that), a copy
+    the conversation holds in a form its receipt cannot be read from, and a conversation that cannot be read settle on
+    the receipt, as nothing could tell their next carrier that they are there."""
+    from dispatch_recipient_receipt import conversation_evidence, identity_binding, IDENTITY_KEY
+    recipient = message.get("to") or {}
+    if (recipient.get("harness") not in {"claude", "opencode"} or message.get("body_ref")
+            or "answer_binding" in (record.get("receipt") or {})):
+        return False
+    try:
+        evidence = conversation_evidence(recipient["harness"], recipient["session_id"], record, storage)
+        binding = (record["delivery_id"], identity_binding(record[IDENTITY_KEY]))
+        if evidence is None or binding in evidence["bindings"]:
+            return False
+        if binding in evidence["unanswered"] or recipient["harness"] != "claude":
+            return binding in evidence["unanswered"]
+        # Claude Code writes the prompt after its hooks, so a copy received a moment ago is not in the transcript yet.
+        from datetime import datetime
+        replied_at = evidence["replied_at"]
+        return not replied_at or datetime.fromisoformat(
+            replied_at.replace("Z", "+00:00")).timestamp() < float(message["received_at"])
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
 def _ordinary_notice_target(identity, carrier, *, read_context=None):
     from harness_capabilities import parent_completion
     from dispatch_seat_handover import _notice_recipient_binding
@@ -1623,6 +1650,8 @@ def acknowledge_ordinary_notice_delivery(message, *, roots=None):
         matched = True
         settled = record
         if record.get("state") in pending_delivery.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 settled = pending_delivery.ack_received(
                     root, storage, delivery_id, expected_identity=identity,
@@ -2115,11 +2144,11 @@ def received_registered_ack(jobs, record, recipient_sid) -> bool:
 
 
 def acknowledge_registered_delivery(message, *, roots=None):
-    """Settle only a delivery proven by this exact recipient-side peer receipt.
+    """Settle only a delivery proven by this exact recipient-side peer receipt and a model reply after it.
 
     Return true when the receipt is bound to the current delivery, even if the
-    queue write needs a later retry. Callers use that fact to avoid preparing a
-    duplicate transfer while preserving the open delivery for recovery.
+    queue write needs a later retry or no reply follows it yet. Callers use that fact to
+    avoid preparing a duplicate transfer while preserving the open delivery for recovery.
     """
     if message.get("state") != "received":
         return False
@@ -2133,6 +2162,8 @@ def acknowledge_registered_delivery(message, *, roots=None):
         matched = True
         settled = record
         if record["state"] in pending.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 from dispatch_recipient_receipt import IDENTITY_KEY
                 identity = record[IDENTITY_KEY]
@@ -2163,6 +2194,8 @@ def acknowledge_session_notice_delivery(message, *, roots=None):
             message, roots, received_only=True):
         matched = True
         if record.get("state") in pending.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 from dispatch_recipient_receipt import IDENTITY_KEY
                 identity = record[IDENTITY_KEY]

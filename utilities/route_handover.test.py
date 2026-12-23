@@ -416,8 +416,9 @@ class Cases:
                  "origin": {"kind": "task-notification", "producer": "session-task"},
                  "message": {"content": "<task-notification><summary>Stop hook feedback</summary>%s</task-notification>"
                              % "\n".join(receipt_marker(record, A) for record in records)}}
+        reply = {"type": "assistant", "sessionId": sid, "message": {"id": "msg-1", "content": [{"type": "text", "text": "ok"}]}}
         self.transcript(sid).parent.mkdir(parents=True, exist_ok=True)
-        self.transcript(sid).write_text(json.dumps(event) + "\n")
+        self.transcript(sid).write_text(json.dumps(event) + "\n" + json.dumps(reply) + "\n")
 
     def boundary(self, sid, *, later=0):
         """``sid``'s next hook or idle call, reading its own native record as that harness does."""
@@ -1580,28 +1581,43 @@ class Native:
         return codex_completion.deliver_to_native_queue(args, self.receipt(meta["attempt_id"], success), {meta["attempt_id"]})
 
     def messages(self, sid):
+        # As the OpenCode 2 plugin hands them over: the user messages alone.
         with sqlite3.connect(self.store) as db:
-            rows = db.execute("SELECT data FROM session_message WHERE session_id=? ORDER BY seq", (sid,)).fetchall()
+            rows = db.execute("SELECT data FROM session_message WHERE session_id=? AND type='user' ORDER BY seq",
+                              (sid,)).fetchall()
         return [{"info": {"sessionID": sid, "role": "user"}, "parts": [{"type": "text", "text": json.loads(raw)["text"]}]}
                 for (raw,) in rows]
 
-    def shown(self, sid, text):
-        """What the carrier of ``sid``'s harness puts into its conversation."""
+    def shown(self, sid, text, *, died=False):
+        """What the carrier of ``sid``'s harness puts into its conversation, and the model's reply to it: the turn's
+        first tool call. ``died``: the call met the usage limit, and the harness wrote its error instead."""
         self.turns += 1
         if self.sessions[sid] == "opencode":
+            reply = ({"content": [], "error": {"type": "api", "message": "429"}} if died else
+                     {"content": [{"type": "tool", "name": "bash", "state": {"status": "completed"}}]})
             with sqlite3.connect(self.store) as db:
-                db.execute("INSERT INTO session_message VALUES (?, 'user', ?, ?)", (sid, self.turns, json.dumps({"text": text})))
+                db.executemany("INSERT INTO session_message VALUES (?, ?, ?, ?)", [
+                    (sid, "user", 2 * self.turns, json.dumps({"text": text})),
+                    (sid, "assistant", 2 * self.turns + 1, json.dumps(reply))])
             return
         event = {"type": "user", "sessionId": sid, "promptSource": "system", "turnOrigin": "task_notification",
                  "origin": {"kind": "task-notification", "producer": "session-task"},
                  "message": {"content": "<task-notification><summary>Stop hook feedback</summary>%s</task-notification>" % text}}
+        self.claude_says(sid, event, died=died)
+
+    def claude_says(self, sid, event, *, died=False):
+        """``event`` in ``sid``'s transcript, then the model's reply or the error in its place."""
+        reply = {"type": "assistant", "sessionId": sid, "message": {
+            "id": "msg-%d" % self.turns, "model": "<synthetic>" if died else "claude-fixture", "content": [
+                {"type": "text", "text": "You've hit your limit"} if died else {"type": "tool_use", "id": "t1", "name": "Bash"}]},
+            **({"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429} if died else {})}
         self.transcript(sid).parent.mkdir(parents=True, exist_ok=True)
         with self.transcript(sid).open("a") as handle:
-            handle.write(json.dumps(event) + "\n")
+            handle.write(json.dumps(event) + "\n" + json.dumps(reply) + "\n")
 
-    def woken(self, sid, meta, *, read=True):
+    def woken(self, sid, meta, *, read=True, died=False):
         """The carrier that wakes ``sid`` sends it this completion. ``read``: it is in the conversation; nothing has
-        acknowledged it yet, because the turn's first tool call comes now."""
+        acknowledged it yet, because the turn's first tool call comes now. ``died``: that call never came."""
         storage, delivery = meta["parent_sid"], meta["delivery_id"]
         if self.sessions[sid] == "codex" and storage == sid:
             self.courier(meta)
@@ -1612,14 +1628,14 @@ class Native:
             text = self.plugin(sid)
             self.assertIn(delivery, text)
             if read:
-                self.shown(sid, text)
+                self.shown(sid, text, died=died)
             return text
         else:
             from dispatch_recipient_receipt import receipt_marker
             record = pending.claim(self.jobs.parent, storage, delivery, claim_owner="hook", lease_seconds=30.0, jobs=self.jobs)
             pending.mark_sent_ambiguous(self.jobs.parent, storage, delivery, claim_owner="hook")
             if read:
-                self.shown(sid, receipt_marker(record, storage))
+                self.shown(sid, receipt_marker(record, storage), died=died)
             return receipt_marker(record, storage)
 
     def plugin(self, sid):
@@ -1647,6 +1663,11 @@ class Native:
         with contextlib.redirect_stdout(out):
             claude_prompt._process_session({"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "go on",
                                             "transcript_path": str(self.transcript(sid))}, sid)
+        if out.getvalue():
+            self.turns += 1
+            self.claude_says(sid, {"type": "attachment", "sessionId": sid, "attachment": {
+                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
+                "content": [json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]]}})
         return out.getvalue()
 
     def kept(self, meta):
@@ -1781,6 +1802,23 @@ class Received(Native):
                     self.lease_ends()
                     self.assertEqual((self.looks(meta, to, first), self.kept(meta)), ([to], "acked"))
 
+
+    def test_what_a_dead_turn_left_unread_reaches_the_receiver_once(self):
+        """12-23: the sender's wake was in its conversation, the model call met the usage limit, and the route went to
+        a session of any harness. The sender's model read nothing, so the completion is the receiver's, once. (A Codex
+        turn that failed keeps its own duty open; its receipt is not judged here.)"""
+        if self.harness == "codex":
+            return
+        for to in (B, X, Y):
+            for first in ("sender", "receiver", "runner"):
+                name = "died-%s-%s" % (self.sessions[to], first)
+                with self.subTest(to=self.sessions[to], first=first):
+                    meta = self.finished(name)
+                    self.woken(A, meta, died=True)
+                    self.lease_ends()
+                    self.assertEqual((self.next(A), self.runner(meta), self.kept(meta) == "acked"), ("", [], False))
+                    self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    self.assertEqual((self.looks(meta, to, first), self.kept(meta)), ([to], "acked"))
 
     def test_a_wake_a_busy_sender_reads_after_the_hand_off_is_not_sent_again(self):
         """It was on its way when the route moved and enters the sender's conversation later: the receiver's own look,
@@ -1968,6 +2006,35 @@ class ClaudePair(Received, Cases, unittest.TestCase):
         self.shown_to(B, record)
         self.assertEqual(self.hand(C, "rt-chain", who=B)[0], 0)
         self.assertEqual((self.boundary(B), self.state(meta), self.boundary(C, later=3600)), ([], "acked", []))
+
+    def test_a_copy_the_shell_put_in_whose_turn_died_goes_to_the_receiver_once(self):
+        """The runner typed the completion into A's resting window. A's hook recorded that it arrived, and the turn
+        died before the model replied: nothing is typed there again, and after a hand-off the receiver has it once."""
+        for to in (B, X, Y):
+            for first in ("sender", "receiver", "runner"):
+                name = "typed-%s-%s" % (self.sessions[to], first)
+                with self.subTest(to=self.sessions[to], first=first):
+                    meta = self.finished(name)
+                    peer_obligations.retain_registered_completion(
+                        self.jobs, meta["attempt_id"], A, meta["parent_completion_delivery"])
+                    self.transcript(A).parent.mkdir(parents=True, exist_ok=True)
+                    self.transcript(A).touch()
+                    self.runner_sends(meta)
+                    row, = self.copies(meta)
+                    self.assertEqual(peer_message.receive_peer_message(row["text"], row["to"]), 0)
+                    self.claude_says(A, {"type": "user", "sessionId": A, "message": {
+                        "content": '\n\n<pasted_content id="1">\n%s\n</pasted_content id="1">\n' % row["text"]}}, died=True)
+                    self.lease_ends()
+                    self.runner_sends(meta)
+                    self.assertEqual((self.next(A), len(self.copies(meta)), self.kept(meta)), ("", 1, "sent-ambiguous"))
+                    self.assertEqual(self.hand(to, "rt-" + name)[0], 0)
+                    self.assertEqual((self.looks(meta, to, first), self.kept(meta)), ([to], "acked"))
+
+    def copies(self, meta):
+        """The messages the runner sealed for this completion."""
+        folder = peer_message._pending_dir()
+        rows = [json.loads(path.read_text()) for path in folder.glob("*.json")]
+        return [row for row in rows if meta["delivery_id"] in (row.get("refs") or ())]
 
     def test_a_receiver_that_looks_first_finds_the_senders_receipt(self):
         """A busy sender reads its wake long after the carrier's lease ended, so the receiver's own pass can come

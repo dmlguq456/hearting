@@ -37,6 +37,123 @@ class RecipientReceiptTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    CLAUDE_REPLY = {"type": "assistant", "sessionId": "session-recipient",
+                    "message": {"id": "msg-1", "model": "claude-fixture", "content": [{"type": "text", "text": "ok"}]}}
+    OPENCODE_REPLY = {"info": {"sessionID": "session-recipient", "role": "assistant"},
+                      "parts": [{"type": "text", "text": "ok"}]}
+
+    def _in_the_conversation(self):
+        """This record's delivery in each shape Claude Code's transcript keeps one (2.1.325-2.1.354)."""
+        import dispatch_session_sweep as sweep
+        marker = receipt.receipt_marker(self.record, self.storage)
+        sent = sweep.COMPLETION_DELIVERY_HEADER + "\n- done\n" + marker
+        copy = sent + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + "a" * 32 + ")"
+        said = lambda content, **more: {"type": "user", "sessionId": self.session,  # noqa: E731
+                                        "message": {"content": content}, **more}
+        hook = lambda event, text: {"type": "attachment", "sessionId": self.session, "attachment": {  # noqa: E731
+            "type": "hook_additional_context", "hookEvent": event, "content": [text]}}
+        block = "<task-notification><summary>Stop hook feedback</summary></task-notification>"
+        note = block + "<system-reminder>" + marker + "</system-reminder>"
+        return {
+            "a wake": said(note, origin={"kind": "task-notification"}, promptSource="system",
+                           turnOrigin="task_notification"),
+            "a wake taken into a running turn": {"type": "attachment", "sessionId": self.session, "attachment": {
+                "type": "queued_command", "commandMode": "task-notification", "prompt": note,
+                "origin": {"kind": "task-notification"}}},
+            "a Stop block": said("Stop hook feedback:\n" + sent, isMeta=True),
+            "the prompt hook's context": hook("UserPromptSubmit", sent),
+            "the shell's copy": said('\n\n<pasted_content id="1">\n' + copy + '\n</pasted_content id="1">\n'),
+            "the shell's copy taken into a running turn": {"type": "attachment", "sessionId": self.session, "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
+                "prompt": '<pasted_content id="1">\n' + copy + '\n</pasted_content id="1">'}},
+            "the shell's one-line copy": hook("UserPromptSubmit", "Hearting delivery; the full text:\n" + copy),
+            "a tool hook's context under a peer message": hook("PostToolUse", "[ab] a peer's words\n\n" + sent),
+            "a failed tool's": hook("PostToolUseFailure", sent),
+        }
+
+    def test_a_receipt_counts_once_a_reply_of_that_conversations_model_follows_it(self):
+        """12-23 07:35: the wake was in the transcript, the call met the usage limit, and the error Claude Code wrote
+        in the reply's place was no reply. A receipt with none after it keeps carriers off and stays open."""
+        pair = [(self.delivery_id, receipt.binding_digest(self.record, self.storage))]
+        reply = self.CLAUDE_REPLY
+        no_reply = {
+            "nothing yet": [],
+            "the usage limit": [{**reply, "isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429,
+                                 "message": {**reply["message"], "model": "<synthetic>"}}],
+            "a line Claude Code wrote itself": [{**reply, "message": {**reply["message"], "model": "<synthetic>"}}],
+            "a subagent's reply": [{**reply, "isSidechain": True}],
+            "another session's reply": [{**reply, "sessionId": "other"}],
+            "the person's next words": [{"type": "user", "sessionId": self.session, "message": {"content": "hi"}}],
+        }
+        for shape, event in self._in_the_conversation().items():
+            for why, after in no_reply.items():
+                with self.subTest(shape=shape, after=why):
+                    seen = receipt.claude_feedback_evidence([reply, event, *after], self.session)
+                    self.assertEqual((seen["bindings"], seen["unanswered"]), ([], pair))
+                    late = receipt.claude_feedback_evidence(
+                        [reply, event, *after, {**reply, "message": {**reply["message"], "id": "msg-2"}}], self.session)
+                    self.assertEqual((late["bindings"], late["unanswered"]), (pair, []))
+
+    def test_the_rest_of_a_response_begun_before_the_receipt_is_no_reply_to_it(self):
+        # Measured 12-23: 30 of 603 tool-hook contexts sit between two pieces of one response.
+        piece = lambda block: {**self.CLAUDE_REPLY, "message": {  # noqa: E731
+            "id": "msg-1", "model": "claude-fixture", "content": [block]}}
+        events = [piece({"type": "tool_use", "id": "t1"}),
+                  self._in_the_conversation()["a tool hook's context under a peer message"],
+                  piece({"type": "tool_use", "id": "t2"})]
+        seen = receipt.claude_feedback_evidence(events, self.session)
+        self.assertEqual((seen["bindings"], len(seen["unanswered"])), ([], 1))
+
+    def test_a_receipt_quoted_in_a_conversation_is_neither_answered_nor_waiting(self):
+        marker = receipt.receipt_marker(self.record, self.storage)
+        copy = self._in_the_conversation()["the shell's copy"]["message"]["content"]
+        for name, event in {
+                "typed alone": {"type": "user", "message": {"content": marker}},
+                "typed with a person's words after it": {"type": "user", "message": {"content": copy + "\nwhat is this?"}},
+                "typed so while a turn ran": {"type": "attachment", "attachment": {
+                    "type": "queued_command", "commandMode": "prompt", "prompt": copy + "\nwhat is this?"}},
+                "a tool's output": {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t", "content": copy}]}},
+                "another hook's context": {"type": "attachment", "attachment": {
+                    "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": ["seen: " + marker]}},
+                "what a session start showed": {"type": "attachment", "attachment": {
+                    "type": "hook_additional_context", "hookEvent": "SessionStart",
+                    "content": self._in_the_conversation()["the prompt hook's context"]["attachment"]["content"]}},
+        }.items():
+            with self.subTest(name):
+                seen = receipt.claude_feedback_evidence([{"sessionId": self.session, **event}, self.CLAUDE_REPLY], self.session)
+                self.assertEqual((seen["bindings"], seen["unanswered"]), ([], []))
+
+    def test_an_unanswered_receipt_is_received_and_not_settled(self):
+        self._mark_sent_ambiguous()
+        event = self._in_the_conversation()["a wake"]
+        look = lambda *after: receipt.settle_native_receipt(  # noqa: E731
+            self.root, self.storage, "claude", self.session, self.record,
+            receipt.claude_feedback_evidence([event, *after], self.session), acked_by="test")
+        self.assertEqual(look(), {"received": True, "settled": False, "reason": receipt.UNANSWERED})
+        self.assertEqual(pending.read(self.root, self.storage, self.delivery_id)["state"], "sent-ambiguous")
+        self.assertEqual(look(self.CLAUDE_REPLY)["settled"], True)
+
+    def test_an_opencode_turn_that_ended_in_an_error_has_not_answered(self):
+        """OpenCode leaves an assistant row with no part of the model's (701 of 701 rows with a 401 or 500)."""
+        marker = receipt.receipt_marker(self.record, self.storage)
+        pair = (self.delivery_id, receipt.binding_digest(self.record, self.storage))
+        body = "Hearting delivery context\n" + marker
+        user = {"info": {"sessionID": self.session, "role": "user"}, "parts": [{"type": "text", "text": body}]}
+        failed = {"info": {"sessionID": self.session, "role": "assistant",
+                           "error": {"name": "APIError", "data": {"statusCode": 429}}}, "parts": []}
+        cut = {**failed, "parts": [{"type": "reasoning", "text": "Let me"}]}
+        look = lambda *rows: (lambda seen: (seen["bindings"], seen["unanswered"]))(  # noqa: E731
+            receipt.opencode_messages_evidence(list(rows), self.session, [{"text": body, "bindings": [pair]}]))
+        self.assertEqual(look(user, failed), ([], [pair]))
+        self.assertEqual(look(user, failed, self.OPENCODE_REPLY), ([pair], []))
+        self.assertEqual(look(user, cut), ([pair], []))
+        # The handed rows show no assistant at all: the session's own store says, and one that cannot be read
+        # withholds nothing.
+        for stored, answer in ((([], [body]), ([], [pair])), (([body], []), ([pair], [])), (None, ([pair], []))):
+            with self.subTest(stored=stored), mock.patch.object(receipt, "_opencode_user_texts", return_value=stored):
+                self.assertEqual(look(user), answer)
+
     def _mark_sent_ambiguous(self):
         pending.claim(self.root, self.storage, self.delivery_id,
                       claim_owner="test-carrier", lease_seconds=30,
@@ -188,13 +305,13 @@ class RecipientReceiptTest(unittest.TestCase):
             {"info": {"sessionID": self.session, "role": "user"},
              "parts": [{"type": "text", "text": body}]},
         ]
-        evidence = receipt.opencode_messages_evidence(messages, self.session, expected)
+        evidence = receipt.opencode_messages_evidence([*messages, self.OPENCODE_REPLY], self.session, expected)
         self.assertEqual(evidence["bindings"], [(self.delivery_id, marker.split()[-1])])
         self.assertEqual(evidence["source"], "opencode-session-messages")
         peer_shape = receipt.opencode_messages_evidence([{
             "info": {"sessionID": self.session, "role": "user"},
             "message": {"content": body},
-        }], self.session, expected)
+        }, self.OPENCODE_REPLY], self.session, expected)
         self.assertEqual(peer_shape["bindings"], evidence["bindings"])
         claude = receipt.claude_feedback_evidence([
             {"type": "assistant", "sessionId": self.session,
@@ -205,6 +322,7 @@ class RecipientReceiptTest(unittest.TestCase):
              "message": {"content": marker}},
             {"type": "user", "sessionId": self.session,
              "summary": "Stop hook feedback", "message": {"content": marker}},
+            self.CLAUDE_REPLY,
         ], self.session)
         self.assertEqual(claude["bindings"], [(self.delivery_id, marker.split()[-1])])
 
@@ -219,7 +337,7 @@ class RecipientReceiptTest(unittest.TestCase):
                 "<summary>Stop hook feedback</summary>" + marker +
                 "</task-notification>")},
         }
-        evidence = receipt.claude_feedback_evidence([native], self.session)
+        evidence = receipt.claude_feedback_evidence([native, self.CLAUDE_REPLY], self.session)
         self.assertEqual(evidence["bindings"], [(self.delivery_id, marker.split()[-1])])
         for invalid in (
             {**native, "sessionId": "foreign"},
@@ -227,8 +345,8 @@ class RecipientReceiptTest(unittest.TestCase):
             {**native, "message": {"content": "quoted " + marker}},
             {**native, "message": {"content": "<task-notification>partial" + marker}},
         ):
-            observed = receipt.claude_feedback_evidence([invalid], self.session)
-            self.assertFalse(observed["bindings"])
+            observed = receipt.claude_feedback_evidence([invalid, self.CLAUDE_REPLY], self.session)
+            self.assertFalse(observed["bindings"] or observed["unanswered"])
 
     def test_only_a_transcript_ending_on_a_tool_shows_a_running_claude_turn(self):
         def said(kind, *blocks, **extra):
@@ -310,7 +428,8 @@ class RecipientReceiptTest(unittest.TestCase):
                   "promptSource": "system", "turnOrigin": "task_notification",
                   "message": {"content": ("<task-notification><summary>Stop hook feedback"
                                           "</summary>" + marker + "</task-notification>")}}
-        evidence = receipt.claude_feedback_evidence([native], self.storage)
+        evidence = receipt.claude_feedback_evidence(
+            [native, {**self.CLAUDE_REPLY, "sessionId": self.storage}], self.storage)
         refused = receipt.settle_native_receipt(
             self.root, self.storage, "claude", self.storage, self.record, evidence,
             acked_by="test")
@@ -462,7 +581,8 @@ class RecipientReceiptTest(unittest.TestCase):
             "message": {"content": (
                 "<task-notification><task-id>fixture</task-id>"
                 "<summary>Stop hook feedback</summary>" + marker +
-                "</task-notification>")}}) + "\n", encoding="utf-8")
+                "</task-notification>")}}) + "\n"
+            + json.dumps({**self.CLAUDE_REPLY, "sessionId": sid or self.session}) + "\n", encoding="utf-8")
         return home, path, marker
 
     def _tmp_dir(self):
@@ -508,7 +628,7 @@ class RecipientReceiptTest(unittest.TestCase):
         _home2, row_foreign, _ = self._transcript_home(sid="foreign")
         again = receipt.claude_transcript_evidence(
             transcript_path=row_foreign, session_id=self.session, runtime_home=str(_home2))
-        self.assertFalse(again["bindings"])
+        self.assertFalse(again["bindings"] or again["unanswered"])
 
 
 if __name__ == "__main__":
