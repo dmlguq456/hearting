@@ -359,7 +359,10 @@ command may (the 50-minute headless command ceiling); a command that outlives it
 and the advisory names its program; the same advisory may identify an exact terminal result whose
 existing route settlement or completion marker remains pending, once nobody live is left to take
 it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
-within the same two windows. Normal long
+within the same two windows. An unverified wait that moves from one unreadable process to
+another is the same wait, not a new notice. When the unverified attempt's log already ends with a
+valid result, the advisory says so, names its artifact with the time it was last written, and says
+only the check that its processes ended remains. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
@@ -1757,6 +1760,11 @@ denied same-UID parents only, carries another attempt's tag, names this attempt 
 born after this attempt's leader (another task's sandbox). It still waits when any process on
 that walk, the ancestor included, is a zombie, is exiting or may have adopted it (a PID-namespace
 init or a Hearting subreaper), and when the ancestor's task is older than this attempt.
+A denied process that lives outside the user namespace recorded at launch (`launch_user_ns`) is
+outside the attempt when this observer is in that same one (a terminal server under `bwrap` beside
+ordinary logins), because a process enters only namespaces below its own; its
+`/proc/<pid>/uid_map` stays readable and shows it. An attempt launched outside and judged from
+inside, a row without the record, and a process whose namespace maps the same ids still wait.
 A worker's governor adopts its orphans (child subreaper) without waiting for them; ending with
 no child left, it writes `lineage_empty=<pid>:<pid_start>` on its row (skipped after a brief
 try while the registry lock stays busy), and a denied environment
@@ -3145,7 +3153,10 @@ remaining work from existing sources only — the holder repository's open recor
 shown as one to raise with the user, not one to assign; a record handed off — every route
 it names is one the holder launched that still runs, or it names a peer request the holder
 or its confirmed predecessor sent that is still open and whose recipient has not ended — is
-neither offered nor counted as remaining work), peer requests still queued for
+neither offered nor counted as remaining work; an obligation record another session wrote —
+the memory write names its writer — is that session's, not the holder's, unless the holder
+took over from it through a confirmed `/clear` or handover, or the writer is proven ended
+with no successor), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
 out) — and prints each as a `next=` action (for example
 `next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
@@ -4295,8 +4306,10 @@ location hint, not identity. Shared readiness remains target-bound and cannot se
 by itself. Unknown observations remain pending and reconnect through the same watch id.
 A target with no session id cannot arm a new watch (`target-session-unresolved`). The
 location is the window value the target's own native process carries (`HERDR_PANE_ID` or
-`TMUX_PANE`), however its window was opened; a target with none cannot arm a watch
-(`watch-target-window-unknown`). A
+`TMUX_PANE`), however its window was opened. A target with none that runs inside the
+Hearting session shell, when that shell reads its turn, is located by that shell window
+(`shell:<owner>`, which no Herdr or tmux call reads; the watch stays on the session it was armed for);
+otherwise it cannot arm a watch (`watch-target-window-unknown`). A
 protocol-2 arm without native PID birth remains unknown; the observer does not adopt the
 first session later reported in that pane. `prompt` and `retire` keep their existing
 native-turn and screen guards for a pane that has no session yet. A message cancelled

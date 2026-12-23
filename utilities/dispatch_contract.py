@@ -155,7 +155,8 @@ from dispatch_contract_process import (  # noqa: F401
     _declared_supervisor_lease_metadata, _denied_process_cgroup,
     _denied_process_outside_attempt, _detached_group_drain_receipt, _foreground_reap_receipt,
     _forked_across_uid_boundary, _in_user_manager_scope, _namespace_extinct_quiescence,
-    _open_supervisor_lease, _parent_leader_pids, _PID_NAMESPACE_LINK,
+    _open_supervisor_lease, _outside_launch_user_namespace, _outside_observer_user_namespace,
+    _parent_leader_pids, _PID_NAMESPACE_LINK,
     _portable_cleanup_receipt, _portable_teardown_receipt_digest, _post_exit_receipt_reason,
     _proc_observation, _process_group_from_scan, _PROCESS_TABLE_SCAN,
     _procfs_root_namespace_member, _recorded_launch_cgroup, _recorded_pid_namespace_state,
@@ -178,7 +179,7 @@ from dispatch_contract_process import (  # noqa: F401
     orphan_unobservable, process_environ,
     process_observation, process_start_ticks, process_state, process_table_scan_outside,
     process_table_scan_scope,
-    process_unified_cgroup, ProcessTableScan, prove_attempt_quiescence,
+    process_unified_cgroup, process_user_namespace_identity, ProcessTableScan, prove_attempt_quiescence,
     quiescence_record_scope,
     recorded_pid_namespace_state, remove_supervisor_lease, residue_live_pids,
     resolve_parent_extinction, runtime_ancestry_binding, scan_process_table,
@@ -593,6 +594,8 @@ def spawn_claimed_attempt(
                 if previous not in lineage:
                     lineage.append(previous)
                 identity["owner_identity_lineage"] = "+".join(lineage)
+                if initial[3].get("launch_user_ns") != identity.get("launch_user_ns"):
+                    identity["launch_user_ns"] = ""  # no one namespace holds both leaders' descendants
             prepared = _prepare_attempt_launch(
                 jobs, attempt_id, parent_binding=parent_binding, respawn_of=respawn_of,
                 preclaim=preclaim, expected_fields=initial[2])

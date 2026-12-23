@@ -3787,11 +3787,12 @@ def stage_notice_display(seat: Seat, harness: str, sid: str) -> tuple:
     (``waiting_notice_display``) always takes precedence at the callers."""
     try:
         import session_tidy_clear
-        paths = [str(session_tidy_clear.reservation_path(seat.key))]
+        key = session_tidy_clear.booking_seat(seat).key
+        paths = [str(session_tidy_clear.reservation_path(key))]
     except Exception:
         return "", []
     try:
-        req = session_tidy_clear.read_reservation(seat.key)
+        req = session_tidy_clear.read_reservation(key)
     except Exception:
         return "", paths
     if not isinstance(req, dict):
@@ -4141,7 +4142,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
     if event == "start":
         with contextlib.suppress(BaseException):
             import session_tidy_clear
-            req = session_tidy_clear.read_reservation(seat.key)
+            req = session_tidy_clear.read_reservation(session_tidy_clear.booking_seat(seat).key)
             if req and req.get("harness") == harness and req.get("sid") == sid:
                 session_tidy_clear.reconcile_pending(seat)
     if event in ("start", "prompt"):

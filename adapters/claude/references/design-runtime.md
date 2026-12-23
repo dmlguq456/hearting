@@ -6,10 +6,15 @@ portable static-render fallback.
 
 ## Design MCP setup and verification
 
+Installing or updating Hearting prepares the packages and the headless browser
+for every installed release; nothing is installed inside `~/.claude/tools`, which
+belongs to one release. When something is missing, `hearting verify` names it on
+its `design-tools` line and `hearting update` tries again. Only registering the
+server is yours to do, once:
+
 ```sh
-test -d "$HOME/.claude/tools/design-mcp/node_modules" && echo 'design-mcp:installed' || echo 'design-mcp:needs-install'
+hearting verify | grep design-tools || echo 'design-mcp:prepared'
 claude mcp list 2>/dev/null | grep -q '^design:' && echo 'design-mcp:registered' || echo 'design-mcp:unregistered'
-(cd ~/.claude/tools/design-mcp && npm install)
 claude mcp add design --scope user -- node ~/.claude/tools/design-mcp/server.js
 (cd ~/.claude/tools/design-mcp && npm run smoke)
 claude mcp list 2>/dev/null | grep -i figma

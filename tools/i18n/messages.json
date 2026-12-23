@@ -1402,6 +1402,38 @@
    "en": "↳ Work done: {name} — {result}",
    "ko": "↳ 작업 끝: {name} — {result}"
   },
+  "design_tools.gap_browser_download": {
+   "en": "design tools (page preview and screenshots) off — the headless browser could not be downloaded{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — headless 브라우저를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_browser_libraries": {
+   "en": "design tools (page preview and screenshots) off — the browser does not start; system libraries are missing{detail}. Install them, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 브라우저가 뜨지 않습니다. 빠진 시스템 라이브러리{detail}를 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_browser_start": {
+   "en": "design tools (page preview and screenshots) off — the browser does not start{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 브라우저가 뜨지 않습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_checkout": {
+   "en": "design tools (page preview and screenshots) off — this checkout lacks their packages or browser{detail}. Run `npm ci` and `npx playwright install chromium --only-shell` there.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 이 저장소 폴더에 패키지나 브라우저가 없습니다{detail}. 그 폴더에서 `npm ci`와 `npx playwright install chromium --only-shell`을 실행하세요."
+  },
+  "design_tools.gap_node": {
+   "en": "design tools (page preview and screenshots) off — Node 20.9.0 or newer is missing{detail}. Install it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — Node가 없습니다{detail}. Node 20.9.0 이상을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_npm": {
+   "en": "design tools (page preview and screenshots) off — npm is missing{detail}. Install it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — npm이 없습니다{detail}. npm을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_packages": {
+   "en": "design tools (page preview and screenshots) off — their packages could not be installed{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 패키지를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_unfinished": {
+   "en": "design tools (page preview and screenshots) off — they are not prepared yet{detail}. The next `hearting update` goes on with it.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 준비가 아직 끝나지 않았습니다{detail}. 다음 `hearting update`가 이어서 합니다."
+  },
   "direction.default_means": {
    "en": "Start in the direction both legs agreed on",
    "ko": "두 갈래가 함께 낸 방향대로 시작합니다"
@@ -5862,10 +5894,6 @@
    "en": "No artifact matches {query}.",
    "ko": "\"{query}\"에 해당하는 산출물이 없습니다."
   },
-  "open.viewer": {
-   "en": "Viewer: {url}",
-   "ko": "뷰어: {url}"
-  },
   "owner.changed": {
    "en": "Owner changed: requested {requested} → {actual} — {reason}",
    "ko": "담당 변경: 요청 {requested} → {actual} — {reason}"
@@ -7390,9 +7418,17 @@
    "en": "No link to open this version on the laptop — {reason}",
    "ko": "이번 판을 노트북에서 열 링크 없음 — {reason}"
   },
+  "show.link.own": {
+   "en": "Link: {url}",
+   "ko": "링크: {url}"
+  },
   "show.link.server": {
    "en": "Opens on the server screen only (not on the laptop): {url}",
    "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
+  },
+  "show.link.server_note": {
+   "en": "Do not give that address to the person as a link; to hand them a page, run `hearting show <file|folder>`.",
+   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지를 건네려면 `hearting show <파일|폴더>`를 쓰세요."
   },
   "show.next": {
    "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
@@ -7597,6 +7633,10 @@
   "tidy.apply.partial": {
    "en": "partly applied ({count} done)",
    "ko": "부분 적용 {count}건"
+  },
+  "tidy.apply.parts": {
+   "en": "parts {count}",
+   "ko": "부분 {count}"
   },
   "tidy.apply.reinforced": {
    "en": "reinforced {count}",
@@ -8169,10 +8209,6 @@
   "viewer.raw": {
    "en": "View raw",
    "ko": "원문 보기"
-  },
-  "viewer.start": {
-   "en": "Artifact viewer: {url}",
-   "ko": "산출물 뷰어: {url}"
   },
   "viewer.too_large": {
    "en": "This document is too large to render.",

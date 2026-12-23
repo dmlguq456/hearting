@@ -20,6 +20,12 @@ The follow-up (2026-12-02) keeps that last act light and bounded: the import wai
 and the registry lock is only tried briefly (`lock_tries`); a busy lock leaves no fact and the
 governor ends as it did before the fact existed. Scenes W1-W6 fix that and the reader's
 narrowing conditions one by one.
+
+A worker that leaves a helper behind has no such fact. When its terminal server runs under
+`bwrap`, every process of the account outside that user namespace is unreadable, and one of
+them alone used to hold the end back for good (2026-12-23). Scenes U1-U3 run this file again
+inside a real `bwrap` beside such a process: the end follows, while an attempt launched outside
+and an unreadable child of the attempt itself still wait.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -185,6 +191,16 @@ raise SystemExit(g.main())
 LOCK_HOLDER = ("import fcntl,pathlib,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f.fileno(),fcntl.LOCK_EX);"
                " pathlib.Path(sys.argv[2]).write_text('1'); time.sleep(5.0);"
                " pathlib.Path(sys.argv[3]).write_text(repr(time.monotonic()))")
+# The real watcher, with the host's refusals held out as in the in-process scans (U1).
+WATCH = r'''
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+import dispatch_contract_process as P
+real, own = P._tag_access_observation, set(sys.argv[2].split(","))
+P._tag_access_observation = lambda entry, start="": real(entry, start) if entry.name in own else ("", "")
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
 
 
 def row_text(metadata, status="done"):
@@ -299,7 +315,7 @@ class LineageFactTest(unittest.TestCase):
         self.owned.append((governor.pid, identity["pid_start"]))
         self.addCleanup(lambda: governor.poll() is None and governor.kill() or governor.wait(10))
         self.own_pid(directory, "job.pid")
-        metadata = {**identity, "attempt_id": attempt, "launch_lifecycle": "detached", "launch_started": "1",
+        metadata = {**identity, **D.process_launch_cgroup(governor.pid), "attempt_id": attempt, "launch_lifecycle": "detached", "launch_started": "1",
                     "worker_type": worker_type, "route_id": "rt-lineage-fact", "route_node": "plan",
                     "note": "completed-supervisor"}
         self.append_row(metadata, status)
@@ -644,6 +660,105 @@ class LineageFactTest(unittest.TestCase):
         code, _tail, meta, directory, _fields = self.run_once("bwrap-ended")
         self.assertEqual(code, 0)
         self.assertEqual(self.fact(meta), self.leader(meta))
+
+    # -- U1-U3: judged from a user namespace of its own, beside a process outside it -------------
+    def sandboxed(self, scene, meta=None):
+        """Run one `inside_*` scene of this file in a new user namespace; a process of this account
+        that stays outside it is born when the scene asks for one (`outside_process`)."""
+        sandbox = ["bwrap", "--unshare-user", "--dev-bind", "/", "/", "--die-with-parent", "--"]
+        probe = shutil.which("bwrap") and subprocess.run([*sandbox, "true"], capture_output=True, timeout=20)
+        if not probe or probe.returncode != 0:
+            if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":   # the CI job that installs bwrap runs it
+                self.fail(f"bwrap is required for this scene: {probe and probe.stderr!r}")
+            self.skipTest("bwrap is absent or refused here (unprivileged user namespaces)")
+        shared = self.base / "outside"
+        shared.mkdir()
+        (shared / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        with open(shared / "scene.out", "w", encoding="utf-8") as out:
+            inside = subprocess.Popen([*sandbox, sys.executable, __file__, f"LineageFactTest.{scene}"],
+                                      env={**os.environ, "QLF_OUTSIDE": str(shared)}, stdout=out, stderr=out)
+        self.addCleanup(lambda: inside.poll() is None and inside.kill() or inside.wait(10))
+        while inside.poll() is None and not (shared / "wanted").exists():
+            time.sleep(0.01)
+        outside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+        self.addCleanup(lambda: outside.poll() is None and outside.kill() or outside.wait(10))
+        (shared / "outside.tmp").write_text(str(outside.pid))
+        (shared / "outside.tmp").replace(shared / "outside.pid")
+        code = inside.wait(timeout=120)
+        text = (shared / "scene.out").read_text(encoding="utf-8")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("skipped", text)
+        print("".join(line for line in text.splitlines(True) if line.startswith("U")), end="", flush=True)
+
+    def outside_process(self):
+        shared = Path(os.environ["QLF_OUTSIDE"])
+        (shared / "wanted").touch()
+        return self.own_pid(shared, "outside.pid", unreadable=True)
+
+    def test_a_user_namespace_u1_an_ended_worker_does_not_wait_for_a_process_outside(self):
+        self.sandboxed("inside_an_ended_worker")
+
+    def inside_an_ended_worker(self):
+        governor, directory, attempt = self.start("untagged")
+        outside, outside_start = self.outside_process()
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        self.own_pid(directory, "leak.pid")
+        _fields, meta = self.row(attempt)
+        self.assertIsNone(self.fact(meta))       # it left a helper, so no fact places the denial outside
+        read = self.verdicts(meta)
+        print(f"U1 launched and judged inside: {read}", flush=True)
+        self.assertEqual((read["verdict"][0], read["batch"][0], read["tags"], read["readiness"][0]),
+                         ("quiescent", "quiescent", "empty", "ready"))
+        self.assertEqual(meta["launch_user_ns"], os.readlink("/proc/self/ns/user"))
+        # A row written before the namespace was recorded keeps its wait.
+        old = self.verdicts({key: value for key, value in meta.items() if key != "launch_user_ns"})
+        self.assertEqual(old["verdict"], ("unverifiable", REASON, f"blocker_pid={outside}"))
+        self.assertEqual(old["batch"], old["verdict"])
+        env = {key: value for key, value in self.environment(attempt).items() if key != "AGENT_DISPATCH_ATTEMPT_ID"}
+        watcher = subprocess.run(
+            [sys.executable, "-c", WATCH, str(HERE), str(outside), str(WATCHER), "--jobs", str(self.jobs),
+             "--attempt-id", attempt, "--pid", meta["pid"], "--pid-start", meta["pid_start"], "--pgid", meta["pgid"],
+             "--interval", "0.02"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(watcher.returncode, 0, watcher.stderr)
+        self.assertTrue(alive(outside, outside_start))
+        self.assertEqual(self.row(attempt)[1].get("launch_outcome"), "governed-process-group-drained")
+
+    def test_a_user_namespace_u2_an_attempt_launched_outside_still_waits_when_judged_inside(self):
+        code, _tail, meta, directory, _fields = self.run_once("untagged")
+        self.own_pid(directory, "leak.pid")
+        self.assertEqual((code, self.fact(meta)), (0, None))
+        self.assertEqual(self.verdicts(meta)["verdict"][0], "quiescent")
+        self.sandboxed("inside_a_foreign_launch", meta)
+
+    def inside_a_foreign_launch(self):
+        meta = json.loads((Path(os.environ["QLF_OUTSIDE"]) / "meta.json").read_text(encoding="utf-8"))
+        outside, _start = self.outside_process()
+        self.assertNotEqual(meta.get("launch_user_ns"), os.readlink("/proc/self/ns/user"))
+        read = self.verdicts(meta)
+        print(f"U2 launched outside, judged inside: {read}", flush=True)
+        self.assertEqual(read["verdict"], ("unverifiable", REASON, f"blocker_pid={outside}"))
+        self.assertEqual(read["batch"], read["verdict"])
+
+    def test_a_user_namespace_u3_an_unreadable_child_of_the_attempt_still_waits(self):
+        self.sandboxed("inside_an_unreadable_child")
+
+    def inside_an_unreadable_child(self):
+        governor, directory, attempt = self.start("tagged-nodump")
+        self.outside_process()
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        leak, leak_start = self.own_pid(directory, "leak.pid", unreadable=True)
+        _fields, meta = self.row(attempt)
+        read = self.verdicts(meta)
+        print(f"U3 its own unreadable child lives: {read}", flush=True)
+        # The child alone: the process outside is not counted beside it (`+1`).
+        self.assertEqual(read["verdict"], ("unverifiable", REASON, f"blocker_pid={leak}"))
+        self.assertEqual(read["batch"], read["verdict"])
+        (directory / "stop-leak").touch()
+        deadline = time.monotonic() + 10
+        while alive(leak, leak_start) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.verdicts(meta)["verdict"][0], "quiescent")
 
     # -- W1, W2: the registry lock is only tried briefly; a free one still takes the fact ----------
     def test_w1_w2_a_busy_registry_lock_leaves_no_fact_and_the_end_as_today(self):

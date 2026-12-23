@@ -104,7 +104,7 @@ usage: preflight.sh read <file> [session-id]
        preflight.sh stages [--capability <name>] [--json]
        preflight.sh capability <name> [cwd] [session-id]
        preflight.sh skill <name> [cwd] [session-id]
-       preflight.sh memory [cwd]
+       preflight.sh memory [cwd] [session-id]
        preflight.sh candidates <prompt> <cwd> <session-id> [turn-id]
        preflight.sh recall <query> [cwd] [session-id]
        preflight.sh recall-gate <cwd> (--decision recall|skip --reason <reason> [--query <query>] | --outcome applied|miss --gate-id <id>) [options]
@@ -367,7 +367,7 @@ EOF
     ;;
   memory)
     cwd=${2:-$PWD}
-    (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/tools/memory/mem.py" inject)
+    (cd "$cwd" && AGENT_HOME="$AGENT_ROOT" "${HEARTING_PYTHON:-python3}" "$ROOT/tools/memory/mem.py" inject --session-id "${3:-}")
     ;;
   candidates)
     [ "$#" -ge 4 ] || { echo "opencode preflight: candidates requires prompt, cwd, and session-id" >&2; exit 64; }

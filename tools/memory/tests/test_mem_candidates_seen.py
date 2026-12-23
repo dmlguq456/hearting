@@ -309,12 +309,17 @@ def load_mem(case):
     return module
 
 
+# The summary marks its own lines as shown (test_mem_reach.py); a start that shows none of these
+# records leaves only the reset to see.
+NO_LINES = {"MEM_INJECT_MAX_DURABLE": "0"}
+
+
 class ResetSignalTest(SeenTestCase):
 
     def start(self, source, session, **extra):
         payload = json.dumps({"hook_event_name": "SessionStart", "source": source,
                               "session_id": session})
-        result = self.mem("inject", "--hook", stdin=payload, **extra)
+        result = self.mem("inject", "--hook", stdin=payload, env=NO_LINES, **extra)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_claude_compact_and_clear_empty_the_history_but_resume_and_startup_do_not(self):
@@ -370,7 +375,7 @@ class ResetSignalTest(SeenTestCase):
         self.candidates(session)
         payload = json.dumps({"source": "compact", "session_id": session})
         result = subprocess.run(["sh", "-c", command], input=payload, text=True,
-                                cwd=self.project, env=self.environment(), timeout=60,
+                                cwd=self.project, env=self.environment(**NO_LINES), timeout=60,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(ids_in(self.candidates(session))), 3)
@@ -394,7 +399,7 @@ class ResetSignalTest(SeenTestCase):
                                       "session_id": session, "cwd": str(self.project)})
                 result = subprocess.run(
                     [sys.executable, str(CODEX_START)], input=payload, text=True,
-                    env=self.environment(), cwd=self.project, timeout=60,
+                    env=self.environment(**NO_LINES), cwd=self.project, timeout=60,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(ids_in(self.candidates(session))), 3 if forgets else 0)
