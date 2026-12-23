@@ -1373,6 +1373,18 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
             "review. Do not start the review before your work is committed.\n\n")
 
 
+def one_shot_review_pin_prompt(route) -> str:
+    """For the same owner, when its review's tool is pinned: how the parent moves the pin. Owners told not to use
+    that tool ended BLOCKED asking for a review to be opened elsewhere, not knowing the route could go on."""
+    from route_authority import move_pin_command, sealed_pin_harness
+    harness = sealed_pin_harness(route, worker_type="review")
+    if not harness:
+        return ""
+    return (f"The review is pinned to {harness}. If you are told not to use {harness}, end `BLOCKED` with this on the "
+            f"blocker line: the parent session moves the pin with `{move_pin_command(route, 'review')}` and corrects "
+            "this same route, which then starts the review.\n\n")
+
+
 def route_start_command(route_file, node_id: str, *, jobs=None, reviewed_evidence=None) -> str:
     """The exact command that starts `node_id` of a sealed route (text only; the start gate still decides)."""
     script = entrypoint(_REPO_ROOT, "utilities/stage-dispatch-fallback.py")
@@ -2137,7 +2149,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         if not stages and not transactions:
             return maker
         if one_shot_review_route(route):
-            review = one_shot_review_prompt(route, route_file)
+            review = one_shot_review_prompt(route, route_file) + one_shot_review_pin_prompt(route)
             if "one-shot" in transactions:
                 return _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review + maker
             return review + maker

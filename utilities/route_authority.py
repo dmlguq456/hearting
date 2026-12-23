@@ -1626,6 +1626,12 @@ def selection_pin(route, *, worker_type: str | None) -> dict | None:
     return selection_pin_from_rows(pins, worker_type=worker_type)
 
 
+def move_pin_command(route, worker_type: str | None) -> str:
+    """What this route's parent session runs to give a pinned step another tool; the route goes on."""
+    return (f"hearting run capability-route start --route {route.get('route_id')} "
+            f"--pin {pin_target(worker_type)}=<harness>")
+
+
 def sealed_pin_harness(route, *, worker_type: str | None) -> str | None:
     """The harness pinned for the launch's pin target, or None: the sealed pin,
     or the route parent's later recorded change (`route_in_force`)."""

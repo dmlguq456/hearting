@@ -142,6 +142,23 @@ class SoloTestNode(S2.Base):
         self.assertIsNone(RF.one_shot_test_node(route))
         self.assertEqual(route["completion_gates"], ["code-impl-review", "quick-complete"])
 
+    def test_an_owner_whose_review_is_pinned_is_told_how_the_parent_moves_the_pin(self):
+        """12-22: nine finished works ended BLOCKED because their review was pinned to a tool the person had stopped."""
+        import route_authority as RA
+        route = self.solo("standard")
+        steps = lambda: W.owner_route_steps_prompt(self.owner_args(route), {})  # noqa: E731
+        plain = steps()
+        self.assertNotIn("--pin", plain)
+        route["selection_pins"] = {"review": {"harness": "codex", "model": None, "effort": None}}
+        pinned = steps()
+        command = f"`hearting run capability-route start --route {route['route_id']} --pin review=<harness>`"
+        self.assertIn("The review is pinned to codex. If you are told not to use codex, end `BLOCKED`", pinned)
+        self.assertEqual(pinned.count(command), 1)
+        # the pin the parent moved to is the one named from then on
+        RA.record_pin_change(route, target="review", pin={"harness": "claude", "model": None, "effort": None},
+                             by={"harness": "claude", "session_id": "parent"}, source=None, tuples=[], candidates=[])
+        self.assertIn("The review is pinned to claude.", steps())
+
     def test_a_kind_that_declares_no_verify_node_keeps_the_review_legs_alone(self):
         recipe = json.loads(json.dumps(R.TOPO.resolve_recipe(R.TOPO.load_registry(), "autopilot-code", "dev")))
         self.assertEqual(recipe["one_shot_review"]["verify_node"], "test")

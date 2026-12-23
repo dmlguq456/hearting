@@ -5078,7 +5078,9 @@ class FallbackTest(unittest.TestCase):
   own=self.cli_verdict(out)
   self.assertEqual(own["reason"],"worker-pin-unavailable")
   self.assertEqual(own["detail"],"the worker is pinned to claude; claude cannot take this step now "
-                                 "(launch-error), and a pinned step is not moved to another tool")
+                                 "(launch-error), and a pinned step is not moved to another tool; the route's parent "
+                                 f"session moves the pin: `hearting run capability-route start --route {route['route_id']} "
+                                 "--pin worker=<harness>`")
   trace=own["attempt_trace"]
   self.assertIn("/codex/conductor:skipped-worker-pin",trace)
   self.assertIn(":native-subagent:skipped-worker-pin",trace)
