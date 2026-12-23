@@ -1299,6 +1299,9 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         return result
 
     pkey = td.project_origin(mem, cwd)
+    if doc.get("actions") or (isinstance(input_doc, dict) and input_doc.get("user_choices")) or any(
+            td.project_origin(mem, payload.get("cwd") or cwd) == pkey for _path, payload in td.list_pending()):
+        pkey = td.project_origin(mem, cwd, seed=True)  # this batch has something to write
     batch = Batch(mem, batch_id, cwd, pkey, directory)
     batch.input_doc = input_doc if isinstance(input_doc, dict) else {}
     batch.reapply = reapply

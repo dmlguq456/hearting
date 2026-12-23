@@ -23,12 +23,14 @@
   the closest `.claude-project-id` at or above it; and only then by its path.
   The label travels inside the folder, so a synchronized copy is the same
   project on every device and at every path. Repositories inside a labelled
-  folder keep their own names. A person decides to label a folder outside Git;
-  no command creates that label. `reattribute --folder` lists the memories
-  still stored under the folder's path names, `--apply` moves them through the
-  same `rekey` as a repository rename, and `reattribute --undo` moves them
-  back. A path name that also fits a folder of another project is listed as an
-  overlap and moves only when `--from` names it. **Moving is safe only once
+  folder keep their own names. The first project memory written in a new folder
+  outside Git creates that label; reading creates none. A folder that may hold
+  several projects, already has memories under its path name, or cannot be
+  written to keeps its path name until a person labels it.
+  `reattribute --folder` lists the memories still stored under the folder's
+  path names, `--apply` moves them through the same `rekey` as a repository
+  rename, and `reattribute --undo` moves them back. A path name that also fits
+  a folder of another project is listed as an overlap and moves only when `--from` names it. **Moving is safe only once
   every device that shares the memory runs a release with this command.** An
   older one that receives a move can stop its memory exchange for every
   project, not only this one; it also stops seeing the moved records

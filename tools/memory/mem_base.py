@@ -19,7 +19,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from artifact_root_selection import select_artifact_root
 from claude_project_dir import encode_project_dir_component
@@ -202,11 +204,13 @@ def _folder_label(folder):
         return ""
 
 
-def _folder_label_above(cwd):
+def _folder_label_above(cwd, name_new=None):
     """The label of the closest labelled folder at or above ``cwd`` outside git, or ''.
 
     A repository git gave no answer for keeps its path name instead of taking
     an outer folder's label. An empty ``.git`` directory is not a repository.
+    ``name_new(folder)`` is given only by a write: with no label found it may
+    create one and returns it, or '' to keep the path name. Nothing here raises.
     """
     try:
         here = Path(cwd).resolve()
@@ -214,10 +218,115 @@ def _folder_label_above(cwd):
             if (folder / ".git").is_file() or (folder / ".git" / "HEAD").exists():
                 return ""
             if os.path.lexists(folder / ".claude-project-id"):
-                return _folder_label(folder)
+                return _settled_label(folder) if name_new else _folder_label(folder)
+        if name_new:
+            return name_new(here)
     except Exception:
         pass
     return ""
+
+
+# Where nobody keeps a project: system, install and temporary folders.
+_SYSTEM_ROOTS = tuple(map(Path, (
+    "/Applications", "/Library", "/System", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/nix",
+    "/opt", "/private", "/proc", "/run", "/sbin", "/snap", "/sys", "/tmp", "/usr", "/var")))
+# Folders people keep many projects in, wherever they are.
+_SHELF_NAME = re.compile(
+    r"desktop|documents|downloads|(?:onedrive|dropbox)(?:\W.*)?|(?:google|my) ?drive|"
+    r"(?:내 )?문서|바탕 ?화면|다운로드|내 드라이브", re.I)
+
+
+def _is_shelf_name(name):
+    return bool(_SHELF_NAME.fullmatch(unicodedata.normalize("NFC", name)))
+
+
+def _place_holds_projects(folder, home, own_roots):
+    """Whether resolved ``folder`` is by its place not one project: a home folder, one directly in it
+    or above it, a system, temporary, hidden or mounted folder, or one of Hearting's ``own_roots``."""
+    home = Path(home).resolve()
+    outside = (*_SYSTEM_ROOTS, Path(tempfile.gettempdir()).resolve())
+    own = [Path(root).resolve() for root in own_roots]
+    return (len(folder.parts) <= 2 or any(part.startswith(".") for part in folder.parts)
+            or home in (folder, folder.parent) or any(folder in root.parents for root in (home, *own))
+            or any(root in (folder, *folder.parents) for root in (*outside, *own))
+            or _is_shelf_name(folder.name) or os.path.ismount(folder))
+
+
+def _looks_like_one_project(folder, limit=200, depth=3):
+    """Whether what ``folder`` holds is one project's: no repository or labelled folder within ``depth``
+    levels, and not only subfolders. More than ``limit`` folders to open is no answer, so False."""
+    waiting, opened = [(folder, 0)], 0
+    while waiting:
+        if opened == limit:
+            return False
+        here, level = waiting.pop(0)
+        opened += 1
+        files, folders = 0, []
+        with os.scandir(here) as entries:
+            for entry in entries:
+                if level and entry.name in (".git", ".claude-project-id"):
+                    return False
+                if entry.name.startswith(".") or entry.name.lower() in ("desktop.ini", "thumbs.db"):
+                    continue
+                if entry.is_dir():
+                    folders.append(entry)
+                else:
+                    files += 1
+        if level == 0 and folders and (not files or any(_is_shelf_name(entry.name) for entry in folders)):
+            return False
+        if level < depth:
+            waiting += [(entry.path, level + 1) for entry in folders]
+    return True
+
+
+def _path_names_fit(names, folder, cwd):
+    """Whether one of the stored project ``names`` is, or may be, the path name of ``folder`` (also
+    written ``cwd``) or of a folder below it. A longer name whose folder is not here counts."""
+    own = {encode(str(path)) for path in (folder, cwd) for encode in (enc_cwd, encode_project_dir_component)}
+    for name in names:
+        if not name or name.startswith(("git:", "id:")):
+            continue
+        name = enc_cwd(name.removeprefix("root:"))
+        if name in own:
+            return True
+        if any(name.startswith(prefix + "-") for prefix in own):
+            places = [place.resolve() for place in _enc_cwd_folders(name)]
+            if not places or any(folder in place.parents for place in places):
+                return True
+    return False
+
+
+def _settled_label(folder):
+    """``folder``'s label for a write; an empty file is given a second, as another session may be
+    writing it right now."""
+    for _ in range(20):
+        label = _folder_label(folder)
+        if label or not os.path.lexists(folder / ".claude-project-id"):
+            return label
+        time.sleep(0.05)
+    return ""
+
+
+def _seed_folder_label(folder):
+    """Create ``folder``'s label, its own words plus random digits, and return the label it has now.
+
+    Of two sessions only one creates the file; the other takes that name.
+    """
+    marker = folder / ".claude-project-id"
+    label = f"{slugify(unicodedata.normalize('NFC', folder.name), n=6)}-{os.urandom(4).hex()}"
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        return _settled_label(folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(label + "\n")
+    except OSError:
+        marker.unlink(missing_ok=True)
+        return ""
+    sys.stderr.write(f"[project_key] named {folder} \"{label}\" (.claude-project-id): "
+                     "its memories follow the folder\n")
+    return label
 
 
 def _enc_cwd_folders(enc):
