@@ -11162,7 +11162,7 @@ def _continue_composer_reason(target, harness="codex", *, seat=None):
     refusal = _tmux_input_refusal(target)
     if refusal:
         return refusal
-    lines, why = _read_screen_reason(target, seat=seat)
+    lines, why = _read_screen_reason(target) if seat is None else _read_screen_reason(target, seat=seat)
     if lines is None:
         return why or "screen-unknown"
     return _screen_ready(harness, lines)
