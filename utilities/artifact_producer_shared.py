@@ -7,6 +7,7 @@ Split out of `artifact_producer.py`, which re-exports every name defined here.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -20,6 +21,7 @@ import artifact_identity
 import artifact_lifecycle
 import artifact_manifest
 import artifact_directory_bundle
+from artifact_spec_storage import held_reads, held_value, read_files
 
 from artifact_producer_store import (
     _canonical, _copy_tree_files, _digest, _ensure_dir, _fsync_dir, _json_bytes, _KEY_RE,
@@ -54,7 +56,7 @@ from artifact_producer_spec import (
 )
 
 from artifact_producer_finalize import (
-    _recover_locked,
+    _recover_locked, _recovery_open_candidates,
 )
 
 
@@ -254,12 +256,12 @@ def _finished_spec_publication(root: Path, reference: Mapping[str, Any], cycle_i
     if base_revision is not None:
         caller_base: Any = None if base_revision == "none" else base_revision
     else:
-        receipt = _read_json(source_path / SPEC_BASE_RECEIPT) if source_path.is_dir() else None
+        receipt = held_value(source_path / SPEC_BASE_RECEIPT, _read_json) if source_path.is_dir() else None
         caller_base = receipt.get("revision_id") if isinstance(receipt, dict) and "revision_id" in receipt \
             else _UNKNOWN_BASE
     publications = (known_publications if known_publications is not None else (
-        (prior_id, _read_json(root / "shared/spec" / reference["shared_reference_id"] / "revisions" / prior_id
-                             / REVISION_RECORD_NAME) or {})
+        (prior_id, held_value(root / "shared/spec" / reference["shared_reference_id"] / "revisions" / prior_id
+                              / REVISION_RECORD_NAME, _read_json) or {})
         for prior_id in reversed(list(reference.get("revisions", [])))))
     for prior_id, prior in publications:
         provenance = prior.get("source", {})
@@ -570,7 +572,7 @@ def _code_cycle_publication_decision(root: Path, record: Mapping[str, Any],
         manifest_path = _record_cycle_manifest_path(root, record)
         source_path = manifest_path.parent / source_rel
         if _path_entry_present(source_path / SPEC_BASE_RECEIPT):
-            seed = _read_json(source_path / SPEC_BASE_RECEIPT)
+            seed = held_value(source_path / SPEC_BASE_RECEIPT, _read_json)
             if not isinstance(seed, Mapping):
                 return {"obligation": True}
             if _code_spec_tree_changed(root, record, source_rel, source_path, seed):
@@ -694,7 +696,8 @@ def completed_spec_publication(root: Path, *, cycle_id: str, settle: bool = Fals
     One call proves each immutable shared revision it reads once (see
     `shared_revision_read_scope`); a caller's enclosing read pass extends that.
     """
-    with shared_revision_read_scope():
+    # Settling admits: what these checks read is what the admission below them reads again.
+    with shared_revision_read_scope(), held_reads() if settle else contextlib.nullcontext():
         return _completed_spec_publication(
             root, cycle_id=cycle_id, settle=settle, references=references,
             known_publications=known_publications)
@@ -766,7 +769,7 @@ def _completed_spec_publication(root: Path, *, cycle_id: str, settle: bool = Fal
             if not has_source:
                 return result
 
-        seed = _read_json(seed_path) if seed_present or source_path.is_dir() else None
+        seed = held_value(seed_path, _read_json) if seed_present or source_path.is_dir() else None
         spec_reference_id = None
         if capability == "autopilot-spec":
             if seed_present and seed is None:
@@ -911,7 +914,8 @@ def admit_shared(root: Path, **kwargs: Any) -> Dict[str, Any]:
     The entrance links each spec topic to its latest revision, so a publication redraws it
     the way a seal does (`finalize`): best effort, without waiting, outside the admission
     lock. Neither a slow refresh nor its failure changes the admission."""
-    result = _admit_shared(root, **kwargs)
+    with held_reads() if kwargs.get("kind") == "spec" else contextlib.nullcontext():
+        result = _admit_shared(root, **kwargs)
     if kwargs.get("kind") == "spec" and result.get("status") == "admitted":
         try:
             import artifact_entrance  # lazy: an admission never depends on the entrance
@@ -919,6 +923,64 @@ def admit_shared(root: Path, **kwargs: Any) -> Dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 -- the entrance never changes or fails an admission
             print(f"artifact_entrance skipped error={type(exc).__name__}", file=sys.stderr)
     return result
+
+
+def _prepare_spec_reads(root: Path, cycle_id: str, source: str, reference_id: Optional[str],
+                        key: Optional[str], base_revision: Optional[str]) -> None:
+    """Read, before the admission lock, the spec files the publication checks under it (§45 D-124).
+
+    It decides nothing and refuses nothing: `_admit_shared` makes every check as before, on the
+    reference as it is then.  A file read here is not read again there while its stat mark is the
+    same (`held_reads`); one that changed, or a newer latest, is read under the lock."""
+    def quietly(read, *args):
+        try:
+            return read(*args)
+        except Exception:  # noqa: BLE001 -- the locked path raises what there is to raise
+            return None
+
+    def reference_row():
+        if reference_id:
+            return _read_json(_reference_path(root, "spec", reference_id))
+        if key:
+            return find_reference_by_key(root, "spec", key)
+        rows = list_references(root, "spec")
+        return rows[0] if len(rows) == 1 else None
+
+    record = quietly(read_cycle_record, root, cycle_id)
+    if not record or record.get("state") != "sealed":
+        return
+    source_rel = source if source.startswith("artifacts/") else "artifacts/" + source
+    if ".." in source_rel.split("/"):
+        return
+    try:
+        source_rel = _placed_locator(source_rel, _output_placements(root, record))
+        source_path = cycle_dir(root, record["campaign_id"], cycle_id, record) / source_rel
+    except Exception:  # noqa: BLE001 -- as above
+        return
+    if source_path.is_symlink() or not source_path.is_dir():
+        return
+    quietly(_spec_bytes, source_path)
+    reference = quietly(reference_row)
+    if not reference:
+        return
+    ref_id = reference.get("shared_reference_id")
+    ids = list(reference.get("revisions", []))
+    finished_id, finished = quietly(_finished_spec_publication, root, reference, cycle_id, source_rel,
+                                    record, source_path, base_revision) or (None, None)
+    if finished is None:
+        receipt = quietly(held_value, source_path / SPEC_BASE_RECEIPT, _read_json) or {}
+        wanted = [receipt.get("revision_id", base_revision), reference.get("latest_revision_id")]
+    else:  # returned as it is: only what proves it is read
+        proof = finished.get("spec_merge") or {}
+        index = ids.index(finished_id)
+        wanted = [finished_id, proof.get("base_revision_id"), proof.get("latest_revision_id"),
+                  ids[index - 1] if index else None]
+    for revision_id in dict.fromkeys(wanted):
+        if revision_id in ids and not quietly(_legacy_adopted_spec_base, root, reference, revision_id):
+            quietly(read_files, root, ref_id, revision_id)
+    if finished is None:
+        import artifact_spec_current
+        quietly(artifact_spec_current.hold_view, root, ref_id)
 
 
 def _admit_shared(
@@ -953,11 +1015,16 @@ def _admit_shared(
     if key and not _KEY_RE.match(key):
         raise ProducerError("reference-key-invalid", key)
     alloc = allocator or artifact_identity.IdAllocator()
+    if kind == "spec":
+        with contextlib.suppress(Exception):  # whatever it could not read, the locked path judges
+            _prepare_spec_reads(root, cycle_id, source, reference_id, key, base_revision)
     prescan = _prescan_cycle(root, cycle_id)  # the cycle's own files, read before the lock (§45 D-124)
+    open_candidates = _recovery_open_candidates(root, cycle_id)  # so is the sweep's look at open cycles
     lock_fd = artifact_admission._acquire_lock(root, artifact_admission.LOCK_TIMEOUT_DEFAULT, now=now)
     try:
         pre = read_cycle_record(root, cycle_id)
-        sweep = _recover_locked(root, now=now, target_campaign_id=pre["campaign_id"] if pre else None)
+        sweep = _recover_locked(root, now=now, target_campaign_id=pre["campaign_id"] if pre else None,
+                                open_candidates=open_candidates)
         sweep_unresolved = sweep.get("unresolved", [])
         record = read_cycle_record(root, cycle_id)
         if record is None:
