@@ -3961,10 +3961,14 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
             told += reversed(judged["changes"])
             previous = memory_predecessor(meta)
     # Oldest notice first: a title told again, or a record in its place, is what the session knows now. Told
-    # in full it is a body from then on, and its digest is in that footer.
+    # in full it is a body from then on, whatever was known of it, and its digest is in that footer.
     for change in reversed(told):
         target = change["to"] or change["id"]
-        if titles.pop(change["id"], None) is not None and change["title_only"] and target not in bodies:
+        by_title = titles.pop(change["id"], None) is not None or target in titles
+        if not change["title_only"]:
+            bodies.add(target)
+            titles.pop(target, None)
+        elif by_title and target not in bodies:
             titles[target] = change["text"]
     return ({rid: digest for rid, digest in baselines.items() if digest is not None and rid not in titles}, titles)
 

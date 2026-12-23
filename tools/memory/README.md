@@ -87,7 +87,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `stats` | Print a grouped store snapshot. |
 | `log [--limit 20] [--action] [--tier] [--actor] [--json]` | Read the bounded write-event timeline (D-38), complementing the `stats` snapshot. |
 | `doctor` | Run bounded read-only local and v2 protocol checks covering integrity, schema/index invariants, pending/capacity/graveyard/dump consistency, and outbox/peer/migration state. Exit 0 is clean, 1 is WARN, and 2 is FAIL. |
-| `inject [--hook] [--session-id ID]` | Build bounded SessionStart context from working and durable records, chosen in `reach.py`. Defaults to 2,000 characters and 20 bullets; `--hook` emits `additionalContext` JSON and reads the SessionStart hook JSON on stdin without waiting for it: `source` `clear` empties that session's candidate history. May name inferred topics shared by two or more shown lines (D-94). |
+| `inject [--hook] [--session-id ID]` | Build bounded SessionStart context from working and durable records, chosen in `reach.py`. Defaults to 2,000 characters and 21 bullets; `--hook` emits `additionalContext` JSON and reads the SessionStart hook JSON on stdin without waiting for it: `source` `clear` empties that session's candidate history. May name inferred topics shared by two or more shown lines (D-94). |
 | `sync [--json]` | Explicit full maintenance (nothing runs it at session end): lifecycle maintenance, index rebuild, and the compatibility projection. Does not absorb built-in file memory (D-79). With remote sync explicitly enabled, finalize/render/fetch/validate/integrate/fold/export/push/fresh-confirm immutable operations. `--json` emits the versioned status and phase outcomes described below. |
 | `conflicts` | List bounded unresolved conflict identities without adopting a provisional body. |
 | `show-conflict <id>` | Show every full concurrent variant with explicit labels. |
@@ -109,8 +109,8 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. When the older one is a promise and the newer one says that it ended and that nothing is left, the newer one gets the tag `reach:search-only:done` (below). |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
-| `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
-| `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch. `--classification-only` removes only this project's classification rows of the batch. |
+| `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. A document with `"mode": "user-list"` is a list the user chose from (see "Where a preference came from"). Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
+| `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch (a list the user chose leaves that record and undoes the rest). `--classification-only` removes only this project's classification rows of the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
 
 ## Folder labels
@@ -634,6 +634,34 @@ something left outside a quotation (`대기`, `예정`, `pending` …), it does 
 promise is out of sight already, so work left in its closing record has no other reader. A preference, correction, convention, decision, feedback, lesson or open promise never gets it.
 Taking the closing back (delete that record, then `mem activate <promise>`) takes the tag with it.
 
+**A list the user chose from (memory-system D-89, D-97).** The other way a rule reaches every project. The user's own
+session applies one document with `mem tidy-apply <list.json>`; no other command, and no input file:
+
+```json
+{"schema_version": 1, "mode": "user-list", "batch_id": "common-rules", "answer": {"question": "S4:0123abcd", "date": "2026-12-24"},
+ "actions": [
+  {"kind": "add", "body": "Put the date in the first column of every table.", "origin": "direct",
+   "said": "2026-12-02T12:00:00+09:00", "topics": ["field:docs"]},
+  {"kind": "reach", "record_id": "<id>", "basis": "<structure.record_basis when it was listed>", "search_only": "promoted"},
+  {"kind": "reach", "record_id": "<id>", "basis": "…", "topics": ["audience:main"]}]}
+```
+
+`add` stores the text exactly as the user saw it, as one shared preference whose ground is the answer (`evidence:` for a
+rule the user once said, `origin: direct`; `approval:` for one an agent noticed, `observed`) and whose time is when it was
+first said, so later words still change it. `topics` takes labels only (`audience:`, `field:`, `unit:`, `repo:`).
+`reach` changes only where a kept record of any project reaches: the labels it gains, the tag
+`reach:search-only:<reason>`, or a lesson turned into a preference, since a lesson never reaches a worker (no other type
+changes: such an entry is skipped as `not-a-lesson`). A list may hold marks alone. The whole document is checked before anything is written. An entry that no longer holds (the text is already
+shared, the record changed since it was listed, is retired, pending, or has unsettled sync variants) is skipped with its
+reason in `result.json`. A run that stopped goes on with the same command.
+
+The tidy worker cannot take this way: the runner gives its actions their own `mode` and always an input file, a list with
+an input file is refused, and so is any worker session. In a tidy batch the answer is no ground for a common rule.
+`mem tidy-undo <batch>` takes back the whole list. It never refuses all of it for one later change: labels and marks come
+off whatever else was written on the record since, and a rule that was written again since stays, with their number in the
+last line. A record with unsettled sync variants waits; run the undo again after `mem resolve`. Two machines that change one
+record before they exchange leave such variants, so run `mem sync` right before and after a list.
+
 ## Structure: topics, history, links (memory-system D-89–D-93)
 
 | Layer | Stored in | Written by | Read as |
@@ -725,7 +753,7 @@ every device the list travels to, so set the list once they all run such a relea
 
 What a session start shows is chosen in `reach.py` (memory-system D-97), in this order:
 
-1. up to eight records labelled `audience:all` (everyone) or `audience:main` (a person's own window), this project's own
+1. up to nine records labelled `audience:all` (everyone) or `audience:main` (a person's own window), this project's own
    first, then the latest said; a line tells how many more there are;
 2. this project's open work, eight lines: promises not yet received, working or durable, and untaken deliveries first,
    latest first; then the other working records by strength and update; then durable promises older than three weeks, in
@@ -735,7 +763,7 @@ What a session start shows is chosen in `reach.py` (memory-system D-97), in this
 
 Retired, expired, flagged, disputed and conflicted records, another project's records, a record whose `repo:` label names
 another project, and a record tagged `reach:search-only:<reason>` are never shown by themselves, in a cleanup signal
-either (the one signal names durable records that open alike and whose bodies overlap); `recall` and `show` still find the last kind. To have a record always shown, save the same text again with the label **and the topics it already has**
+either (the one signal names durable records that open alike and whose bodies overlap); `recall` and `show` still find the last kind and say why (`· search only: <reason>`). To have a record always shown, save the same text again with the label **and the topics it already has**
 (a repeated save replaces the whole topic list): `mem add durable <type> "<same text>" --topic <each topic it has> --topic
 audience:main`, with `--scope global` for a record all projects share. A line ends with `…_` and the last six characters of its id (`mem recall <six characters>` finds it), and a
 shown record is not offered again to that session as a prompt candidate.
@@ -903,7 +931,7 @@ uses the key that ssh finds by itself.
 - `MEM_INJECT_MAX_CHARS`, `MEM_INJECT_MAX_BULLETS`,
   `MEM_INJECT_MAX_WORKING`, `MEM_INJECT_MAX_DURABLE`,
   `MEM_INJECT_CLEANUP_LINES`, and `MEM_INJECT_SNIPPET_CHARS` tune bounded
-  injection budgets. Defaults are 2,000 characters, 20 bullets, 8 working,
+  injection budgets. Defaults are 2,000 characters, 21 bullets, 8 working,
   4 durable (after the always-shown lines; these three are set in `reach.py`), 2 cleanup lines, and 100 characters
   per snippet. When the lines do not fit, the cleanup lines go first and the
   snippets are shortened, down to 40 characters and the always-shown ones last,
