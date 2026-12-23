@@ -275,7 +275,11 @@ let typed = 0;
 // not show (`composerTouched`).
 let edited = 0;
 // What those keys may have left there that an empty-looking box does not show (`composer-keys.cjs`).
-let composer = composerKeys();
+let composer = composerKeys(undefined,stashShown);
+function stashShown(){
+  const buffer=terminal.buffer.active;
+  return harness==='claude'&&Array.from({length:terminal.rows},(_,y)=>buffer.getLine(buffer.viewportY+y)?.translateToString(true)||'').some(line=>line.trimEnd().endsWith('draft stashed'));
+}
 // Why the last reading, which takes a message, does not let the window be closed: `draft` or
 // `draft-unknown`, for a text that may stand there unseen ('' when it does). Read beside `empty` only.
 let unseen = '';
@@ -3813,7 +3817,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;composer=composerKeys(seed.composer??(edited>Math.max(submitted,lastEnter,0)?{}:undefined));cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;composer=composerKeys(seed.composer??(edited>Math.max(submitted,lastEnter,0)?{}:undefined),stashShown);cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;

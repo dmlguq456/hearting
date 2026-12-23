@@ -12,6 +12,8 @@ native (``fixtures.session_shell_rig``); no model, account or user pane is used.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
+import subprocess
 import time
 import unittest
 from unittest import mock
@@ -23,7 +25,7 @@ from fixtures.session_shell_rig import ROOT, SID, AnswerReachesIdleShellTest, Sh
 ENTRY = ROOT / "utilities/session-shell/entry.py"
 QUIET = 2.0   # host.cjs KEY_QUIET_MS
 # What leaves the box empty on the screen, each key as a terminal sends it.
-KEYS = {"a key of unknown effect": ["\x11"], "Alt+letter": ["\x1bq"], "a CSI u key": ["\x1b[99;5u"], "Ctrl-S over an empty box": ["\x13"],
+KEYS = {"a key of unknown effect": ["\x11"], "Alt+letter": ["\x1bq"], "a CSI u key": ["\x1b[99;5u"], "Ctrl+Backspace": ["\x1b[127;5u"], "Ctrl-S over an empty box": ["\x13"],
         "Right": ["\x1b[C"], "Backspace past the start": ["ab", "\x7f", "\x7f", "\x7f"]}
 
 
@@ -118,24 +120,51 @@ class EmptyLookingWindowTest(AnswerReachesIdleShellTest):
 
     def test_a_draft_given_back_late_is_never_sent_with_a_message(self):
         # Ctrl-S brings back the person's own unsent text, and this native paints it only seconds later:
-        # its old screen still shows an empty box. The same after a message's Enter gave it back once.
+        # its old screen still shows an empty box. So too when a message's Enter gave it back once, and
+        # whatever keys stood between that change nothing on the screen (after the last pair only its
+        # "draft stashed" still tells).
         rig = ShellRig(self, ENTRY, "given-back", env={"ARI_NATIVE_BACK_LAG": "5"}).start()
         rig.type("MY-UNSENT-NOTE")
         rig.wait(lambda: "MY-UNSENT-NOTE" in rig.screen(), "the draft never painted")
-        for number in range(2):
-            with self.subTest(round=number):
+        given_back = lambda: "MY-UNSENT-NOTE" in rig.screen() and "draft stashed" not in rig.screen()   # noqa: E731
+        for name, keys in (("a message", None), ("nothing", []), ("Backspace", ["\x7f"]), ("Alt+letter, Enter", ["\x1bq", "\r"])):
+            with self.subTest(between=name):
                 rig.type("\x13")
                 rig.wait(lambda: "draft stashed" in rig.screen(), "Ctrl-S never put the draft away")
-                time.sleep(QUIET + 0.2)
-                if not number:   # an empty-looking box: the message goes in, and Claude gives the draft back
+                if keys is None:   # an empty-looking box: the message goes in, and Claude gives the draft back
+                    time.sleep(QUIET + 0.2)
                     self.assertTrue(session_shell.deliver_pending(self.message("PEER-OVER-A-STASH"), "claude", SID).get("ok"))
-                    rig.wait(lambda: "MY-UNSENT-NOTE" in rig.screen() and "draft stashed" not in rig.screen(), "the draft never came back")
-                    continue
-                self.press(rig, ["\x13"])
-                result = session_shell.deliver_pending(self.message("PEER-TOO-EARLY"), "claude", SID)
-                self.assertEqual(result.get("reason"), "not-idle-empty", result)
-        rig.wait(lambda: "MY-UNSENT-NOTE" in rig.screen(), "the draft never came back")
+                else:
+                    self.press(rig, [*keys, "\x13"])
+                    result = session_shell.deliver_pending(self.message("PEER-TOO-EARLY"), "claude", SID)
+                    self.assertEqual(result.get("reason"), "not-idle-empty", result)
+                rig.wait(given_back, "the draft never came back")
         self.assertFalse([row for row in rig.prompts() if "MY-UNSENT-NOTE" in row["prompt"]])
+
+    def test_which_ctrl_s_gives_a_draft_back(self):
+        # The keys alone, before the native painted any of them: `waits` is whether the last one has to be
+        # painted first, `kept` whether a draft is still put away after it.
+        code = r"""
+const composerKeys=require(process.argv[1]);
+console.log(JSON.stringify(JSON.parse(process.argv[2]).map(([keys,shown])=>{
+  const composer=composerKeys(undefined,()=>shown);let waits=null;
+  for(const key of keys)waits=key==='\r'?composer.enter():key.length>1?composer.escape(key,false):composer.byte(key.charCodeAt(0),false);
+  return [waits,composer.seed().kept];
+})));"""
+        stash = ["a", "\x13"]
+        rows = [(stash, False, [False, True])] + [([*stash, *between, "\x13"], False, [True, False]) for between in (
+            [], ["\x7f"], ["\x15"], ["\x1b[127;5u"], ["x", "\x7f"], ["x", "\x7f", "\r"], ["\x7f", "\x13", "\x13"])]
+        rows += [([*between, "\x13"], False, [False, kept]) for between, kept in (([], False), (["x", "\x7f"], False), (["\x1bq"], True))]
+        rows += [(["\x13"], True, [True, False]), ([*stash, "\x1b[115;5u"], False, [True, False]), ([*stash, "\x1bq", "\x13"], False, [True, True])]
+        rows += [([key], False, [waits, False]) for key, waits in (
+            ("\x1b[A", True), ("\x12", True), ("\x1b[114;5u", True), ("\x1b[27;5;114~", True), ("\x1f", True), ("\x1b[45:95;6u", True),
+            ("\x1b[127;5u", False), ("\x1b[99;5u", False))]
+        answer = subprocess.run(["node", "-e", code, str(ROOT / "utilities/session-shell/composer-keys.cjs"),
+                                 json.dumps([row[:2] for row in rows])], capture_output=True, text=True, timeout=30)
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        for (keys, shown, want), got in zip(rows, json.loads(answer.stdout), strict=True):
+            with self.subTest(keys=keys, shown=shown):
+                self.assertEqual(got, want)
 
     def test_a_text_that_shows_still_holds_the_window_after_the_same_keys(self):
         rig = ShellRig(self, ENTRY, "still-held").start()

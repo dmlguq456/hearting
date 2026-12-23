@@ -36,7 +36,7 @@ function escapeKind(key, quiet) {
   if (/^\x1b(?:\[[\d;]*|O)[AB]$/.test(key)) return 'recall';
   if (key === '\x1b[3~' || key === '\x1bd') return 'erase-right';
   if (/^\x1b(?:\r|\[13(?:;[\d:]+)?u|\[27;\d+;13~)$/.test(key)) return 'newline';   // Alt- or Shift-Enter
-  return key === '\x1b\x7f' ? 'erase' : quiet ? '' : 'unknown';
+  return /^\x1b(?:\x7f|\[127;[35](?::1)?u)$/.test(key) ? 'erase' : quiet ? '' : 'unknown';   // Alt- or Ctrl-Backspace
 }
 // The keys that bring a whole text into the composer: a past prompt (Up, Ctrl-P, Ctrl-R), a yank, a
 // pasted picture, an undo; and the Ctrl-S that gives back a draft put away (`byte`), the person's own
@@ -44,8 +44,12 @@ function escapeKind(key, quiet) {
 // after. Any other key only changes what already shows, and on an empty box paints nothing, so a wait
 // for that paint had no end (12-23: Backspace, Enter, Right or Ctrl-U in an empty Claude window).
 const BRINGS = /^(?:[\x10\x12\x16\x19\x1f]|\x1b(?:\[[\d;]*|O)A)$/;
+// Ctrl and a key as the CSI u protocol or modifyOtherKeys sends them: the same key as its one byte.
+// Ctrl-Shift-minus is the undo there.
+const CTRL = /^\x1b\[(?:(\d+)(?::\d*)*;5(?::1)?u|27;5;(\d+)~)$/, UNDO = /^\x1b\[(?:45(?::\d*)*;6(?::1)?u|27;6;(?:45|95)~)$/;
 
-module.exports = function composerKeys(seed) {
+// `stashShown`: whether the native's screen says now that a draft is put away.
+module.exports = function composerKeys(seed, stashShown = () => false) {
   let state = {behind:0, blanks:false, visible:false, kept:false}, wide = [];
   // (12-22's host also kept `odd`, an unknown key that nothing but the person's next prompt ended)
   if (seed && Number.isSafeInteger(seed.behind) && seed.behind >= 0)
@@ -53,20 +57,21 @@ module.exports = function composerKeys(seed) {
       visible:seed.visible === true, kept:seed.kept === true};
   else if (seed) state = {behind:FAR, blanks:true, visible:true, kept:false};   // keys no host kept: anything
 
-  // `blanks` before each character typed since the last other key: a Backspace takes that one back
-  // exactly (a letter typed to see whether the box answers, a word typed and erased).
+  // `blanks` and `visible` before each character typed since the last other key: a Backspace takes that
+  // one back exactly (a letter typed to see whether the box answers, a word typed and erased), so an
+  // Enter after it sends nothing and gives no draft back.
   let run = [];
   function text(char, pasted) {
     if (pasted) run = [];
-    else if (!run.length || !/^[\p{M}\p{Cf}\p{Emoji_Modifier}]$/u.test(char)) run.push(state.blanks);
+    else if (!run.length || !/^[\p{M}\p{Cf}\p{Emoji_Modifier}]$/u.test(char)) run.push([state.blanks, state.visible]);
     state.blanks = BLANK.test(char); state.visible ||= !state.blanks;
   }
   function change(kind) {
     if (kind === 'newline') return text('\n');
-    if (kind === 'back' && run.length) { state.blanks = run.pop(); return; }
+    if (kind === 'back' && run.length) { [state.blanks, state.visible] = run.pop(); return; }
     run = [];
     const held = state.visible || state.blanks;
-    if (kind === 'back' || kind === 'erase') state.blanks = true;
+    if (kind === 'back' || kind === 'erase') state.blanks ||= held || !state.kept;   // behind a draft put away the box is empty
     // A completion, a yank or a pasted picture: something shows, a blank may have come with it.
     else if (kind === 'fill') state.visible = state.blanks = true;
     // A past prompt taken back: it shows, and the caret may stand before it (OpenCode).
@@ -86,9 +91,9 @@ module.exports = function composerKeys(seed) {
   return {
     // Whether the native has to paint after this key (`BRINGS`), here and in `byte`.
     escape(key, quiet) {
-      // Ctrl and a key as the CSI u protocol sends them: the same key as its one byte.
-      const ctrl = /^\x1b\[(\d+)(?::\d*)*;5(?::1)?u$/.exec(key);
-      if (ctrl && ctrl[1] >= 0x40 && ctrl[1] < 0x80) return this.byte(ctrl[1] & 0x1f, false);
+      const ctrl = CTRL.exec(key), code = ctrl && (ctrl[1] ?? ctrl[2]);
+      if (UNDO.test(key)) return this.byte(0x1f, false);
+      if (code >= 0x40 && code < 0x7f) return this.byte(code & 0x1f, false);
       const kind = escapeKind(key, quiet); change(kind); return kind === 'newline' || BRINGS.test(key);
     },
     unknown() { change('unknown'); },
@@ -98,7 +103,10 @@ module.exports = function composerKeys(seed) {
       if (byte < 0x80) {
         wide = [];
         if (!pasted && char !== '\n' && (char < ' ' || char === '\x7f')) {
-          const back = char === '\x13' && state.kept && !state.visible && !state.blanks;
+          // The screen knows of a draft put away that these keys lost (an older host's, an Enter after a
+          // key of unknown effect); the keys know of one it has not painted yet.
+          if (char === '\x13' && stashShown()) state.kept = true;
+          const back = char === '\x13' && state.kept;
           change(CONTROL[char] ?? 'unknown');
           return back || BRINGS.test(char);
         }

@@ -243,6 +243,7 @@ while True:
             if mode=='lag' and warmed:
                 paint(draft);time.sleep(float(os.environ.get('ARI_NATIVE_LAG','1.5')))
             draft+=char if char>=' ' or char=='\n' else '';paint(draft);continue
+        if stashed and not draft:continue   # an Enter over an empty box sends nothing, so gives nothing back
         line,draft,stashed=draft,stashed,''   # the person's own Enter gives a put-away draft back
         history.append(line)
         if line=='bgtask':
