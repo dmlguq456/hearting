@@ -7027,8 +7027,8 @@
    "ko": "설정한 폴더의 `inbox.json`이 케언 접수함의 것이 아님"
   },
   "show.cairn.why.inbox-paused": {
-   "en": "the Cairn inbox is paused: {detail}",
-   "ko": "케언 접수함이 잠시 멈춤: {detail}"
+   "en": "it is in the Cairn inbox, with no answer yet; Cairn says: {detail}",
+   "ko": "케언 접수함에 놓았고 아직 답이 없음(케언이 적은 까닭: {detail})"
   },
   "show.cairn.why.inbox-unreadable": {
    "en": "the Cairn inbox could not be read",

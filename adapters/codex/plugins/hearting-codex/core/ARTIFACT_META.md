@@ -901,7 +901,9 @@ the command's do; one for another attempt or request is never used. A bundle
 still there is never written over, and one gone without a usable answer is
 placed again (not within two minutes of placing it, since a shared folder shows
 files late). Nothing is placed when `inbox.json` is missing or of another
-schema, does not accept `plain`, or says `paused` (its reason is shown). When
+schema, or does not accept `plain`. Its `paused` is Cairn's reason why answers
+are late, maybe for one bundle only: pages are placed all the same, and the
+waiting line shows it until it is lifted. When
 the real path of any file to send is under a blocked folder, nothing is placed
 and the line says so. Both files are another program's: read up to a limit, no
 link followed, absolute paths left out of what is shown. Only Cairn clears the

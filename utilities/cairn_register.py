@@ -286,9 +286,10 @@ def validate_user_config() -> dict:
         return {'status': 'invalid', 'ok': False, 'path': setting['path'],
                 'detail': PROBLEMS_EN[setting['problem']].format(key=setting['key']) + '; fix or remove it'}
     if 'inbox_path' in setting:
-        problem = Inbox(setting).look().get('problem')
-        detail = (f"hands pages to the inbox {setting['inbox_path']} as {setting['host']}"
-                  f" ({'not usable now: ' + problem if problem else 'an inbox now'}); blocked folders: "
+        look = Inbox(setting).look()
+        now = 'not usable now: ' + look['problem'] if 'problem' in look else \
+            'an inbox now' + (f"; paused: {look['paused']}" if 'paused' in look else '')
+        detail = (f"hands pages to the inbox {setting['inbox_path']} as {setting['host']} ({now}); blocked folders: "
                   f"{', '.join(setting['blocked_folders']) or 'none'}; no laptop copy over ssh")
     else:
         detail = f"registers through {setting['cli_path']} into {setting['server_root']}; no laptop copy over ssh"
@@ -987,7 +988,7 @@ def _copy_chunks(path: Path):
 class Inbox:
     """The shared folder where a host without a Cairn server hands its waiting copies to one that has it.
 
-    <inbox>/inbox.json                              Cairn's: that this is an inbox, whether it takes bundles now
+    <inbox>/inbox.json                              Cairn's: that this is an inbox, what it takes, why answers are late
     <inbox>/incoming/<host>/<registration ID>/      the waiting copy with an envelope; only Cairn removes it
     <inbox>/results/<host>/<registration ID>.json   Cairn's answer: the command's exit code and its one line
 
@@ -1048,7 +1049,11 @@ class Inbox:
         return data if isinstance(data, dict) else None
 
     def look(self) -> dict:
-        """inbox.json, once per command: `inbox_id`, or `problem` (why nothing is placed now) and its `detail`."""
+        """inbox.json, once per command: `inbox_id`, or `problem` (why nothing is placed now).
+
+        `paused` is Cairn's reason why an answer is late, maybe one bundle's: shown while waiting, and never a
+        reason not to place, or one host's bundle would stop every host's.
+        """
         if self._look is None:
             self._look = self._read_inbox()
         return self._look
@@ -1064,14 +1069,14 @@ class Inbox:
         if data is None or data.get('schema') != INBOX_SCHEMA or not isinstance(inbox_id, str) \
                 or not 0 < len(inbox_id) <= 200:
             return {'problem': 'inbox-other'}
-        if data.get('paused'):
-            paused = data['paused']
-            return {'problem': 'inbox-paused',
-                    'detail': _clip(_without_paths(paused), 300) if isinstance(paused, str) else None}
         accepts = data.get('accepts')
         if not isinstance(accepts, list) or ENCODING not in accepts:
             return {'problem': 'inbox-no-plain'}
-        return {'inbox_id': inbox_id}
+        paused = data.get('paused')
+        if not paused:
+            return {'inbox_id': inbox_id}
+        return {'inbox_id': inbox_id,
+                'paused': (_clip(_without_paths(paused), 300) if isinstance(paused, str) else None) or '?'}
 
     def result(self, record: dict) -> dict | None:
         """Cairn's final answer to the attempt the record waits for, judged like the command's; None without one."""
@@ -1117,9 +1122,9 @@ class Inbox:
         """Place the waiting copy unless it is there already; the answer comes later (`result`)."""
         look = self.look()
         if 'problem' in look:
-            return {'state': 'pending', 'reason': look['problem'],
-                    **({'detail': look['detail']} if look.get('detail') else {})}
-        waiting = {'state': 'pending', 'reason': 'inbox-waiting'}
+            return {'state': 'pending', 'reason': look['problem']}
+        waiting = {'state': 'pending', **({'reason': 'inbox-paused', 'detail': look['paused']} if 'paused' in look
+                                          else {'reason': 'inbox-waiting'})}
         rid, before = record['registration_id'], record.get('placed') or {}
         if before.get('inbox_id') == look['inbox_id'] \
                 and 0 <= _now_ms() - (_ms(before.get('sent_at')) or 0) < RESULT_LATE_SECONDS * 1000:
@@ -1606,7 +1611,7 @@ class Turn:
         # In the queue only when its copy is there and its record does not say refused or unsent.
         queued = self.store.queued(facts.get('rid')) and not (mine and record['state'] in ('fix', 'unsent'))
         info.update(state='pending' if queued or reason == 'held' else 'deferred', reason=reason, **cause)
-        if reason == 'inbox-paused' and mine and record.get('detail'):      # Cairn's words on why it takes nothing now
+        if reason == 'inbox-paused' and mine and record.get('detail'):      # Cairn's words on why the answer is late
             info['detail'] = record['detail']
         return info
 

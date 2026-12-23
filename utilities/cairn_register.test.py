@@ -2297,19 +2297,42 @@ class InboxTests(CairnRegisterTests):
                  ('inbox-other', lambda: self.cairn.open(inbox_id=...)),
                  ('inbox-no-plain', lambda: self.cairn.open(accepts=['sealed'])),
                  ('inbox-no-plain', lambda: self.cairn.open(accepts=...)),
-                 ('inbox-paused', lambda: self.cairn.open(paused='디스크 여유가 부족함(/srv/cairn/store)')))
+                 # `paused` beside any of them changes nothing: still not placed, for the same reason.
+                 ('inbox-no-plain', lambda: self.cairn.open(accepts=['sealed'], paused='점검')),
+                 ('inbox-other', lambda: self.cairn.open(schema='someone.else/v1', paused='점검')))
         for reason, change in cases:
             change()
             [again] = self.look_again().retried
             self.assertEqual((again['state'], again['reason']), ('pending', reason))
             self.assertFalse((self.cairn.root / 'incoming').exists(), reason)
-        self.assertIn('the Cairn inbox is paused: 디스크 여유가 부족함(…/store). Tried again', self.lines())
-        self.assertEqual(self.info()['detail'], '디스크 여유가 부족함(…/store)')
         self.cairn.open()
         self.look_again()
         self.cairn.take()
         self.look_again()
         self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_a_paused_inbox_still_gets_the_page_and_its_reason_shows_until_lifted(self):
+        plain = 'it is in the Cairn inbox, with no answer yet. Tried again'
+        paused = 'it is in the Cairn inbox, with no answer yet; Cairn says: 디스크 여유가 부족함(…/store). Tried again'
+        self.cairn.open(paused='디스크 여유가 부족함(/srv/cairn/store)')
+        self.assertIn(paused, self.show_page().stdout)
+        [folder] = self.cairn.bundles()
+        self.cairn.check(folder)
+        self.assertEqual({k: self.info()[k] for k in ('state', 'reason', 'detail')},
+                         {'state': 'pending', 'reason': 'inbox-paused', 'detail': '디스크 여유가 부족함(…/store)'})
+        attempt = self.cairn.envelope(folder)['attempt']
+        # Lifted, then written again while the page waits: the line follows, and nothing is placed again.
+        for change, words in (({}, plain), ({'paused': '디스크 여유가 부족함(/srv/cairn/store)'}, paused), ({}, plain)):
+            self.cairn.open(**change)
+            self.look_again()
+            self.assertIn(words, self.lines())
+            self.assertEqual('detail' in self.info(), bool(change))
+            self.assertEqual(self.cairn.envelope(folder)['attempt'], attempt)
+        # A long reason is cut, and one that is no text still says there is one.
+        for reason, shown in (('가' * 400, '가' * 300), (True, '?')):
+            self.cairn.open(paused=reason)
+            self.look_again()
+            self.assertEqual(self.info()['detail'], shown)
 
     def test_an_answer_already_written_counts_while_the_inbox_is_paused(self):
         self.show_page()
@@ -2556,6 +2579,8 @@ class InboxSettingTests(unittest.TestCase):
             (Path(td) / 'inbox' / 'inbox.json').write_text(json.dumps(CairnSide.SAFE))
             setting.write_text(json.dumps({**value, 'blocked_folders': []}))
             self.assertIn('as mpwav (an inbox now); blocked folders: none;', C.validate_user_config()['detail'])
+            (Path(td) / 'inbox' / 'inbox.json').write_text(json.dumps({**CairnSide.SAFE, 'paused': '점검(/srv/cairn)'}))
+            self.assertIn('as mpwav (an inbox now; paused: 점검(…/cairn)); blocked', C.validate_user_config()['detail'])
             setting.write_text(json.dumps({**value, 'cli_path': td}))
             row = C.validate_user_config()
             self.assertEqual((row['status'], row['ok']), ('invalid', False))
