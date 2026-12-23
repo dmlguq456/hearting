@@ -86,13 +86,27 @@ def _history_file_ref(row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     return {"digest": row["content_digest"], "bytes": row["byte_size"]}
 
 
+def _gone_tree_ref(tree: Mapping[str, Any]) -> Dict[str, Any]:
+    """The after value of a tree that left by its marker.
+
+    The recorder refuses a value over its limit and the line would be dropped, so a new place too long to
+    stand beside the rest stands alone; the line's target is the marker, which has all of it."""
+    value = {"retired": tree["marker"], "files": tree["files"], "kept": tree["kept"]}
+    if not tree.get("moved_to"):
+        return {"value": value}
+    value["moved_to"] = tree["moved_to"]
+    module = _history_module()
+    whole = module.value_ref(value) if module else {"value": value}
+    return whole if "value" in whole else module.value_ref({"moved_to": tree["moved_to"]})
+
+
 def _refresh_history_lines(root: Path, record: Mapping[str, Any], directory: Path,
                            previous: Mapping[str, Any], refreshed: Mapping[str, Any],
                            changes: Mapping[str, Sequence[str]], *, trigger: str,
                            excluded_roots: Sequence[str] = (),
                            now: float) -> List[Dict[str, Any]]:
     """One `make_event` argument set for each file added, changed or removed since the close, and one for
-    each tree deleted in place after approval, whose files, marker and file list have none of their own.
+    each tree deleted in place after approval, or moved, whose files, marker and file list have none of their own.
 
     File content is only ever a digest and a size.  The IDs come from the cycle, the
     new document and the file, and the time is fixed here, so a line that is built again
@@ -111,9 +125,10 @@ def _refresh_history_lines(root: Path, record: Mapping[str, Any], directory: Pat
         told |= {tree["marker"], tree["file_list"]}
         lines.append({
             "kind": "artifact", "target_type": "artifact", "target_id": marker["artifact_id"],
-            "target_path": f"{cycle_rel}/{tree['path']}", "operation": "delete", "field": tree["path"],
+            "target_path": f"{cycle_rel}/{tree['path']}",
+            "operation": "move" if tree.get("moved_to") else "delete", "field": tree["path"],
             "before": {"digest": tree["tree_digest"], "bytes": tree["bytes"]},
-            "after": {"value": {"retired": tree["marker"], "files": tree["files"], "kept": tree["kept"]}},
+            "after": _gone_tree_ref(tree),
             "reason": trigger, "transaction_id": transaction_id,
             "event_id": _history_id("hevt", "retired", cycle_id, revision_id, tree["path"]),
             "now": now, **actor})

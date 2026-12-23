@@ -2,7 +2,8 @@
 
 A raw tree a person approved for deletion in place leaves a marker beside the descriptors,
 `<name>.retired.json` (§47 D-137): the tree's sealed numbers, the list of the files it had, and
-the files that were kept.  This module only reads it; nothing here deletes raw data or writes one.
+the files that were kept.  With `moved_to` the tree was not deleted but moved, to that path below the
+raw data root.  This module only reads it; nothing here deletes or moves raw data or writes one.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ MAX_DESCRIPTOR_BYTES = 64 * 1024
 DESCRIPTOR_DIRECTORY = "artifacts/_internal/directory-bundles"
 RETIRED_SCHEMA = "hearting-retired-bundle/v1"
 RETIRED_SUFFIX = ".retired.json"
+RAW_DATA_ROOT = "raw-data-root"
 MAX_RETIRED_BYTES = 8 * 1024 * 1024
 MAX_FILE_LIST_BYTES = 256 * 1024 * 1024
 
@@ -57,13 +59,15 @@ class Retired:
     """One tree deleted in place after approval, as its marker tells it.
 
     `files` is the whole tree before the deletion (path below `directory` -> digest, size); `kept` are the
-    ones that stay.  `body` is the marker itself, with the words written for people."""
+    ones that stay.  `body` is the marker itself, with the words written for people.  `moved_to` is the new
+    place (`kind`, `path`) of a tree that was moved; None when it was deleted."""
     locator: str
     file_list: str
     directory: str
     body: Mapping[str, Any]
     files: Mapping[str, Tuple[str, int]]
     kept: frozenset
+    moved_to: Mapping[str, str] | None = None
 
     def deleted(self, rel: str) -> Tuple[str, int] | None:
         """(digest, size) of a cycle-relative path the marker says is gone, else None."""
@@ -548,11 +552,23 @@ def read_retired(cycle_root: Path, locator: str) -> Retired:
     strangers = sorted(inner - files.keys())
     if strangers:
         raise wrong(f"kept file is not in the file list: {strangers[0]}")
-    return Retired(locator, listed["path"], directory, body, files, inner)
+    moved_to = None
+    if "moved_to" in body:
+        place = body["moved_to"] if isinstance(body["moved_to"], dict) else {}
+        if place.get("kind") != RAW_DATA_ROOT or not _below_a_root(place.get("path")):
+            raise wrong(f"moved_to is not {{kind: {RAW_DATA_ROOT}, path: a path below that root}}")
+        moved_to = {"kind": RAW_DATA_ROOT, "path": place["path"]}
+    return Retired(locator, listed["path"], directory, body, files, inner, moved_to)
 
 
 def _in_payload(path: str) -> bool:
     return path.startswith(("artifacts/", "_internal/")) and artifact_manifest.validate_locator_path(path).ok
+
+
+def _below_a_root(path: Any) -> bool:
+    """A plain path below some root.  Wider than a cycle locator: raw data keeps names like `.claude_reports` and 음원."""
+    return (isinstance(path, str) and not {"", ".", ".."} & set(path.split("/"))
+            and not any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in path))
 
 
 def _below(directory: str, path: str) -> str:

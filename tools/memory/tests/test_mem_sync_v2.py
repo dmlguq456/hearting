@@ -16,6 +16,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from helpers import MEMORY_DIR, git, init_bare, load_module
 
@@ -1048,6 +1049,16 @@ assert calls[0] >= 2, calls
         self.assertEqual((status["reason"], status["exit_code"]), ("local-phase-failed", 2))
         self.assertEqual(status["phases"]["lifecycle"], "failed")
         self.assertEqual(status["phases"]["remote-push"], "not-reached")
+
+    def test_a_join_counts_unread_operations_as_not_received(self):
+        # A newer device's operations this release cannot read were "joined (ok)" beside a missing memory.
+        mem = load_module("mem")
+        folded = {"phases": {"remote-fold": "ok"}, "quarantine_ids": [], "deferred_ids": []}
+        for status, received in (({}, True), ({"reason": "blocked-operations"}, True), ({"phases": {}}, False),
+                                 ({"quarantine_ids": ["a" * 64]}, False), ({"deferred_ids": ["b" * 64]}, False)):
+            with self.subTest(status=status), mock.patch.object(mem, "_sync_locked", return_value=1), \
+                    mock.patch.object(mem, "_LAST_SYNC_STATUS", {**folded, **status}):
+                self.assertIs(mem._join_exchange()["received"], received)
 
     def _assert_access_dates_follow_the_fold(self, name):
         mem, protocol = load_module("mem"), load_module("protocol_v2")
