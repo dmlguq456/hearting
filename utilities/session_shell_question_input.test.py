@@ -399,20 +399,21 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 birth = Path(f'/proc/{server}/stat').read_text().rsplit(') ', 1)[1].split()[19]
                 def screen():
                     return tm('capture-pane', '-p', '-t', 'qi:0.0').splitlines()
-                def waitfor(predicate):
+                def waitfor(predicate, what=''):
+                    # A key is painted later than the send's delay on a busy machine: read again till the screen says it.
                     until = time.monotonic()+25
                     while time.monotonic() < until:
                         rows = screen()
                         if predicate(rows):
                             return rows
                         time.sleep(.08)
-                    self.fail('missing synthetic screen: '+'\n'.join(screen()))
+                    self.fail(f'missing synthetic screen: {what}\n'+'\n'.join(screen()))
                 def send(data):
                     raw = data.encode()
                     tm('send-keys', '-t', 'qi:0.0', '-H', *[f'{v:02x}' for v in raw])
                     time.sleep(.15)
                 def click(needle):
-                    rows = screen()
+                    rows = waitfor(lambda rows: any(needle in row for row in rows), needle)
                     y = next(y for y, row in enumerate(rows) if needle in row)
                     x = cells(rows[y].split(needle)[0])+1+(2 if needle.startswith('│ ') else 0)
                     send(f'\x1b[<0;{x};{y+1}M\x1b[<0;{x};{y+1}m')
@@ -438,9 +439,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 click('3  Item 3')
                             else:
                                 send(key)
-                        rows = screen()
-                        actual = [int(m.group(1)) for row in rows if (m := re.search(r'▶ ([123])  Item', row))]
-                        self.assertEqual(actual, mark, (layout, keys, rows))
+                        marked = lambda rows: [int(m.group(1)) for row in rows if (m := re.search(r'▶ ([123])  Item', row))]
+                        waitfor(lambda rows: marked(rows) == mark, (layout, keys, 'marks', mark))
                         before = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         send('\r')
                         if payload is None:
@@ -450,7 +450,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         after = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         sent = json.loads(after[-1])['answers']['q'] if len(after) > len(before) else None
                         self.assertEqual(sent, payload, (layout, keys))
-                        print('TMUX_RULE='+json.dumps(dict(layout=layout, keys=keys, mark=actual, sent=sent), ensure_ascii=False), flush=True)
+                        print('TMUX_RULE='+json.dumps(dict(layout=layout, keys=keys, mark=mark, sent=sent), ensure_ascii=False), flush=True)
                         send('\x1d')
                     send('\x04')
                 finally:
@@ -566,6 +566,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         # Native mode transitions still reach the terminal exactly once.
                         for control,flag in [(b'\x02',b'l'),(b'\x03',b'h')]:
                             start_mode=Path(cfg['output']).stat().st_size;send(control,.3)
+                            wait_until(lambda: all(b'\x1b[?'+mode+flag in Path(cfg['output']).read_bytes()[start_mode:] for mode in (b'2004',b'1004',b'25')),f'the modes of {control}')
                             raw_mode=Path(cfg['output']).read_bytes()[start_mode:]
                             for mode in (b'2004',b'1004',b'25'):
                                 self.assertEqual(raw_mode.count(b'\x1b[?'+mode+flag),1,(mode,raw_mode))
@@ -578,8 +579,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             pane_tty=tm('display-message','-p','-t','qi:0.0','#{pane_tty}').strip()
                             with open(pane_tty,'wb',buffering=0) as tty:
                                 tty.write(b'\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25l')
-                            time.sleep(.15)
-                            self.assertEqual(tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip(),'000')
+                            wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='000','the modes lost')
                             tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30')
                             wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='111','mode flags after resize')
                             start=Path(cfg['received']).stat().st_size
