@@ -1285,6 +1285,10 @@ def _append_ledger_entry(seat: Seat, entry: dict) -> None:
     _fold_ledger(seat)
     if physical != _native_ledger_path(seat):
         _fold_ledger(physical_seat(seat))
+    if transition:
+        with contextlib.suppress(Exception):
+            import dispatch_seat_handover as handover
+            handover.carry_successor_messages(entry)
 
 
 def record_tidy_claim(seat: Seat, *, harness: str, sid: str, claim_id: str, nonce: str,

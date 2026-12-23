@@ -1933,6 +1933,25 @@ def _revalidate_snapshot_steward(seat, harness: str, sid: str, payload: dict) ->
     return {"schema": 1, "roles": roles, "watches": watches}
 
 
+def carry_successor_messages(row: dict) -> None:
+    """A recorded move of a session takes its waiting requests and watch results to the new one's list.
+
+    Both ledger appenders (this module's and ``session_tidy._append_ledger_entry``) call this once
+    the row is durable. The list is a derived hint, so a failure never fails the writer; the
+    runner's index rebuild adds what was missed.
+    """
+    try:
+        if row.get("event") not in {"handover", "succession"}:
+            return
+        origin = _st()._handover_origin(row)
+        target = (row.get("harness"), row.get("sid"))
+        if origin is None or origin == target:
+            return
+        _peer_message().carry_listed_rows(origin, target)
+    except Exception:  # noqa: BLE001 - derived observation only
+        return
+
+
 def _append_transition_row(seat, row: dict) -> None:
     """Atomically publish one fsynced transition before any predecessor is retired.
 
@@ -1966,6 +1985,7 @@ def _append_transition_row(seat, row: dict) -> None:
     # canonical row is already committed and must not be reported as an uncommitted hop.
     with contextlib.suppress(Exception):
         st._fold_ledger(seat)
+    carry_successor_messages(row)
 
 
 def _bump_dispatch_edge_generation(jobs=None) -> None:
