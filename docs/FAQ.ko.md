@@ -75,7 +75,8 @@ Code 작업자에만 적용됩니다. Codex 작업자는 Codex의 `workspace-wri
 에이전트가 만든 HTML 페이지(시안, 분석 페이지)는 `hearting show`로 받습니다.
 `~/.config/hearting/show.json`에 노트북이 적혀 있으면 노트북 사본과 거기서 열리는 링크가
 옵니다. 사용자 미리보기 서버의 고정 주소는 그 서버 화면에서만 열립니다
-(`hearting show --status`). 복사할 때마다 사본 옆 목록 한 장
+(`hearting show --status`). 하팅이 사용자 자신의 맥 · 윈도우 PC에서 돌면 그 주소가
+곧 링크이고 복사는 하지 않습니다. 복사할 때마다 사본 옆 목록 한 장
 (`<노트북 폴더>/index.html`)도 새로 써지니, 이 한 장을 열어 두고 새로고침하면 모든
 전달을 찾을 수 있습니다. `hearting show --status`가 브라우저에서 열렸는지 알려 줍니다.
 

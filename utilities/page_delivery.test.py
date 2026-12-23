@@ -527,6 +527,42 @@ class ShowTests(unittest.TestCase):
         self.assertNotIn('Link (', done.stdout)
         self.assertNotRegex(done.stdout, LOOPBACK)
 
+    def run_show_on(self, platform, *args, extra=None):
+        """The real command in its own process, told it runs on `platform`."""
+        script = ('import sys; sys.path.insert(0, sys.argv.pop(1)); import page_delivery; sys.platform = sys.argv.pop(1); '
+                  'sys.exit(page_delivery.main(sys.argv[1:]))')
+        return subprocess.run([sys.executable, '-c', script, str(HERE), platform, *args], cwd=self.base,
+                              capture_output=True, text=True, env={**self.env, **(extra or {})}, timeout=120)
+
+    def test_on_the_persons_own_computer_the_preview_address_is_the_link_and_nothing_is_copied(self):
+        calls = self.base / 'ssh-calls'
+        down = {'FAKE_SSH_MODE': 'down', 'FAKE_SSH_CALLS': str(calls)}
+        port = free_port()
+        self.set_config(port=port, laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        for platform in ('darwin', 'win32'):
+            with self.subTest(platform):
+                done = self.run_show_on(platform, str(self.page), extra=down)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                status = self.run_show_on(platform, '--status', extra=down)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                for out in (done.stdout, status.stdout):
+                    links = [line for line in out.splitlines() if line.startswith('  Link')]
+                    self.assertEqual(len(links), 1, out)
+                    self.assertTrue(links[0].startswith(f'  Link: http://localhost:{port}/'), out)
+                    self.assertIn('State: ', out)
+                    for absent in ('Laptop', 'laptop', 'server screen', 'No link to open'):
+                        self.assertNotIn(absent, out)
+                data = json.loads(self.run_show_on(platform, str(self.page), '--json', extra=down).stdout)
+                self.assertIsNone(data['bundle']['laptop'])
+                self.assertEqual(data['bundle']['url'], links[0].split('Link: ', 1)[1])
+        self.assertFalse(calls.exists(), 'nothing is sent over ssh on the person\'s own computer')
+        # A record an earlier hand-over left with a laptop copy says nothing about it there either.
+        self.run_show_on('linux', str(self.page), extra=down)
+        self.assertTrue(calls.exists())
+        status = self.run_show_on('darwin', '--status', extra=down).stdout
+        self.assertIn(f'  Link: http://localhost:{port}/', status)
+        self.assertNotIn('laptop', status.lower())
+
     def test_only_status_names_the_servers_own_address_and_never_as_a_link(self):
         port = free_port()
         self.set_config(port=port)                              # no way from this server to a laptop
