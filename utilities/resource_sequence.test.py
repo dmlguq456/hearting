@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'tools'))
 from fixture_processes import unique_attempt_id  # noqa: E402
+from fixtures.host_scan import Descendants, scan_only  # noqa: E402
 spec = importlib.util.spec_from_file_location('sequence_fixture', HERE / 'workflow_supervisor.test.py')
 FIX = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = FIX
@@ -2646,6 +2647,7 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
         self.assertEqual(marker_path.read_bytes(), marker_bytes)
 
     def _superseded_resource_fixture(self):
+        scan_only(self, Descendants())  # an unreadable process of another suite keeps the old attempt unsettled
         route, path, jobs, registry, output, ledger = self.fixture()
         owner, _owner_input = self.live_owner(route, jobs, registry)
         (output / 'run.json').write_text('{"state":"done"}\n')
@@ -2820,7 +2822,7 @@ class ResourceSequenceTest(FIX.WorkflowFixture):
                      mock.patch.object(WS.WorkflowLedger, 'set_workflow_state',
                         lambda instance, *a, **kw: after(instance, workflow, 'workflow', *a, **kw)):
                     processes, failed = self.launch(route, path, jobs, registry, output, first)
-                self.assertTrue(crashed)
+                self.assertTrue(crashed, failed.get('launch_error'))
                 self.assertEqual(processes, [])
                 self.assertFalse(failed['payload_spawned'])
                 following = self.next_body(registry, 'continued-correction', output, final=True)
