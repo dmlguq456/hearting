@@ -259,9 +259,14 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
         big = refused["too many folders to tell"] = self._work(root / "x" / "data")
         for number in range(100):
             (big / f"d{number}").mkdir()
+        data = refused["too many files to tell"] = self._work(root / "x" / "recordings")
+        for number in range(1000):
+            (data / ("figures" if number % 2 else "") / f"{number}.wav").touch()
         broken = refused["a repository git cannot answer for"] = self._work(root / "x" / "broken")
         (broken / ".git").write_text("gitdir: /gone/worktrees/x\n")
         fine = self._work(root / "x" / "talk")
+        for number in range(400):
+            (fine / "figures" / f"{number}.png").touch()
         got = self._json("print(json.dumps([write(f) for f in sys.argv[1:]]))", fine, *refused.values())
         self.assertEqual(got[0], "id:" + self._label_of(fine))
         for (why, folder), name in zip(refused.items(), got[1:]):

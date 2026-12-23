@@ -248,13 +248,19 @@ def _never_named_place(folder, home, own_roots):
             or any(root in (folder, *folder.parents) for root in roots) or os.path.ismount(folder))
 
 
-# How many folders one look around a new folder may touch; a slow network folder takes a tenth of a second each.
+# How much one look around a new folder may touch, on a slow network folder a tenth of a second for each
+# folder and some milliseconds for each entry: a data set next to a project can hold thousands of files.
 _LOOK_LIMIT = 100
+_ENTRY_LIMIT = 1000
 
 
-def _subfolders(folder):
+def _subfolders(folder, looked):
+    """The folders in ``folder``. ``looked`` counts every entry of one look; past the limit nobody can
+    tell what is there, and the folder keeps its path name as after any other error."""
     with os.scandir(folder) as entries:
         for entry in entries:
+            if next(looked) >= _ENTRY_LIMIT:
+                raise OSError(f"too much to look through: {folder}")
             if not entry.name.startswith(".") and entry.is_dir():
                 yield Path(entry.path)
 
@@ -268,15 +274,15 @@ def _beside_a_project(folder):
 
     Its own name or files cannot tell a new project from a folder many things go into (``inbox``, ``archive``).
     """
-    return any(map(_is_project, itertools.islice(_subfolders(folder.parent), _LOOK_LIMIT)))
+    return any(map(_is_project, itertools.islice(_subfolders(folder.parent, itertools.count()), _LOOK_LIMIT)))
 
 
 def _holds_a_project(folder, depth=2):
     """Whether a repository or a labelled folder is within ``depth`` levels below ``folder``, or there are
     too many folders to tell."""
-    waiting, seen = [(folder, 1)], 0
+    waiting, seen, looked = [(folder, 1)], 0, itertools.count()
     for here, level in waiting:         # grows while it is walked
-        for below in _subfolders(here):
+        for below in _subfolders(here, looked):
             seen += 1
             if seen > _LOOK_LIMIT or _is_project(below):
                 return True

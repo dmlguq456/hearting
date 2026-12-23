@@ -126,7 +126,8 @@ before. A Git repository keeps its own name (remote, or the label at its own roo
   its own project.
 - **Even next to a project a folder keeps its path name** when a label could mix projects or hide something:
   - a home folder and the folders directly in it, and hidden, system, temporary, mounted or Hearting's own folders;
-  - a folder that holds a repository or a labelled folder within two levels, or more than 100 folders to look through;
+  - a folder that holds a repository or a labelled folder within two levels, or more than 100 folders or 1,000 entries
+    to look through (a data set);
   - a folder whose path name, or a subfolder's, already has memories in this device's store (see the steps below);
   - a folder that cannot be written to.
 - **Label a folder yourself** in those cases, and for the first project in a new place, where nothing next to it is a
@@ -135,7 +136,8 @@ before. A Git repository keeps its own name (remote, or the label at its own roo
 - **Do not label a home folder.** Every unlabelled folder below it would become one project, and devices that share the
   home folder's path name today would split.
 - **Write the first memory from the project's own folder.** One written from a subfolder stays under the subfolder's path
-  name, and then the project folder does not get a label by itself either.
+  name, and then the project folder does not get a label by itself either. When the project folder holds a repository, a
+  subfolder next to that repository gets a label of its own: label such a project folder yourself first.
 - **Two devices before the first synchronization:** if each writes its first memory before it has the other's file, each
   makes its own label and the file synchronizer keeps one or reports a conflict. Memories stored under the other label
   are then not visible, and no command moves them. A folder that already has memories under another device's path name
