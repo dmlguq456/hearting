@@ -5053,16 +5053,19 @@ class MessageCompletionTests(unittest.TestCase):
             self.f.consume(signal, wire)
         self.assertEqual(self.source(signal)["lifecycle"], "answered")
 
-    def test_another_session_on_the_seat_leaves_the_old_question_unresolved(self):
+    def test_another_session_on_the_seat_takes_the_old_question_on(self):
+        # 12-22: a confirmed handover passes the question on with the seat (question_handover_1223).
         import session_tidy as tidy
         signal, envelope = self.f.ask(incarnation={"pid": os.getpid(), "proc_start": state._proc_start_ticks(os.getpid())})
         seat = self.f.seat()
         tidy._append_ledger_entry(seat, {"event": "succession", "source": "tidy-clear", "harness": "claude",
             "sid": "successor", "from": {"harness": "claude", "sid": signal["session_id"]}, "ts": time.time()})
-        self.assertFalse(state.read_selected_request(envelope)["support"]["supported"])
+        self.assertTrue(state.read_selected_request(envelope)["support"]["supported"])
         self.f.submit(envelope)
-        self.assertIsNone(self.f.record(signal))
-        self.assertEqual(self.source(signal)["lifecycle"], "open")
+        _calls, _ref, row = self.f.courier(signal, to=("claude", "successor"))
+        self.assertEqual(row["to"]["session_id"], "successor")
+        self.f.consume(signal, row["text"], sid="successor")
+        self.assertEqual(self.source(signal)["lifecycle"], "answered")
 
 
 class WakeSourceTests(unittest.TestCase):

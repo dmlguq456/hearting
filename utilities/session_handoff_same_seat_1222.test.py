@@ -561,6 +561,19 @@ class TakenBackTest(WatchBase):
     def test_a_successor_not_confirmed_over_changes_nothing(self):
         self.assertEqual(self.after_accepting(over=[])[0], ["w1:p1"])
 
+    def test_an_open_question_goes_to_the_successor_and_holds_no_window_open(self):
+        import human_wait_state as waits
+        self.seat("claude", "claude")
+        seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), "claude", "predecessor")
+        with mock.patch.object(waits, "_request_producer"):
+            asked = waits.register_message("claude", "predecessor", seat, "Which one?", choices=("this", "that"),
+                                           sequence=self.tidy.read_prompt_seq(seat), cwd=str(self.tmp_root))
+        self.assertTrue(str(waits._questions_path("claude", "predecessor")).startswith(str(self.tmp_root)))
+        self.assertEqual(waits.message_holder(asked), ("claude", "predecessor"))
+        self.assertEqual(self.after_accepting(over=[])[0], ["w1:p1"])       # the exit is typed all the same
+        self.assertEqual(self.keeps_open(), [])
+        self.assertEqual(waits.message_holder(asked, liveness=lambda *_: "live"), ("claude", "successor"))
+
     def test_a_successor_that_handed_on_itself_has_not_ended(self):
         self.assertEqual(self.hand_off()[0], 0)
         _line, row = self.accept(waits="draft")

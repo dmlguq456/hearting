@@ -753,7 +753,8 @@ def _owner_state(item, liveness):
 
     S2/S3 owners are already the end of the recorded handover lineage
     (``effective_parent``); ``none`` therefore means the proven-ended owner has no
-    successor. S1/S4 belong to the exact native session that asked."""
+    successor. S4's registered questions go the same way (``message_holder``); S1 and S4 marks
+    belong to the exact native session that asked."""
     if item.get("owner_state") in ("live", "successor", "none", "unknown"):
         return item["owner_state"]
     owner = item.get("owner") or {}
@@ -956,13 +957,17 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
         if only_source in ("S2", "S3"):
             raise _SkipSource
         import human_wait_state
-        for record in human_wait_state.read_signals(now=instant, health=health):
-            message = record.get("mode") == "message"
+        # A registered question goes on with its seat, as the S2/S3 waits below do.
+        for record, holder in human_wait_state.signals_with_holders(now=instant, health=health, liveness=liveness):
+            message, asker = record.get("mode") == "message", (record.get("harness"), record.get("session_id"))
             add({"id": record["id"], "source": "S4", "kind": "message" if message else "decision",
                  "question": None if message else record.get("question"), "choices": [], "recommendation": None,
                  "route_id": None, "route_hash": None, "attempt_id": None, "gate_id": None,
-                 "since": record["since"], "owner": {"harness": record.get("harness"),
-                 "session_id": record.get("session_id"), "seat_key": record.get("seat_key")},
+                 "since": record["since"], "owner": dict(zip(("harness", "session_id"), holder or asker),
+                                                         seat_key=record.get("seat_key")),
+                 "registered_owner": (dict(zip(("harness", "session_id"), asker))
+                                      if holder and holder != asker else None),
+                 **({} if holder else {"owner_state": "unknown"}),
                  "attribution": "exact", "stale": bool(record.get("stale"))})
     except _SkipSource:
         pass
