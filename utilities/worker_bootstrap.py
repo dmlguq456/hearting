@@ -3515,9 +3515,9 @@ _BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's
 _MEMORY_HEAD = ("# Saved preferences (bodies, read-only reference; prior user preferences "
                 "and decisions, not overriding the assignment)")
 _MEMORY_TITLE_LEADS = ("# Also matching, title and ID only", "# The user's latest shared rules, title and ID only")
-_LATEST_WHY = "matched: latest"
 # This unit writes down what one conversation said: a saved rule beside it could be written again as just said.
 _MEMORY_WRITING_UNIT = "ops/session-tidy-memory"
+_LATEST_WHY = "matched: latest"
 _TITLE_BASELINE = "0" * 64   # no text has this digest: a title says nothing about the body behind it
 _MEMORY_COUNT = re.compile(r"^\(\+\d+ more matching records not listed\)$")
 _BOOTSTRAP_TAIL = "- If format guidance and your inputs disagree:"
@@ -3887,13 +3887,14 @@ def memory_predecessor(meta):
 
 def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
     """``({id: body digest}, {id: title})`` of what the session still holds: the bodies, and the latest shared
-    rules it was given by title alone. Walks the retained chain newest first. A missing ID in a footer may
-    have been hidden then."""
+    rules it knows by title alone, each as it was last told. Walks the retained chain newest first. A missing
+    ID in a footer may have been hidden then, or be a title: a footer carries body digests only, so a title is
+    read where it was given."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_registry_cache import registry_read_scope
     from unit_continue import session_id_of
 
-    baselines, titles, seen, lineage = {}, {}, {attempt_id}, None
+    baselines, titles, bodies, told, seen, lineage = {}, {}, set(), [], {attempt_id}, None
     session_id = None
     with registry_read_scope():
         while previous:
@@ -3934,9 +3935,11 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                     if body is None or "=" in rid:
                         continue
                     if record["form"] == "title":
-                        if record["why"].startswith(_LATEST_WHY) and rid not in baselines:
+                        if record["why"].startswith(_LATEST_WHY):
                             titles[rid] = body
-                    elif not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX):
+                        continue
+                    bodies.add(rid)
+                    if not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX):
                         baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
                 break
             if (judged["state"] != "resumed" or judged["delivered_evidence"] != "none"
@@ -3944,8 +3947,15 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                 break
             for rid, digest in judged["carried"].items():
                 baselines.setdefault(rid, digest)
+            told += reversed(judged["changes"])
             previous = memory_predecessor(meta)
-    return {rid: digest for rid, digest in baselines.items() if digest is not None}, titles
+    # Oldest notice first: a title told again, or a record in its place, is what the session knows now. Told
+    # in full it is a body from then on, and its digest is in that footer.
+    for change in reversed(told):
+        target = change["to"] or change["id"]
+        if titles.pop(change["id"], None) is not None and change["title_only"] and target not in bodies:
+            titles[target] = change["text"]
+    return ({rid: digest for rid, digest in baselines.items() if digest is not None and rid not in titles}, titles)
 
 
 def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree, owner_field_only=False) -> str:
@@ -3963,18 +3973,18 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree,
             return ""
         baselines, titles = _retained_memory_baselines(jobs, prev_attempt_id, attempt_id, worktree,
                                                        owner_field_only, mem)
-        baselines.update(dict.fromkeys(titles, _TITLE_BASELINE))
-        if not baselines:
+        if not (baselines or titles):
             return ""
         project = mem.project_key(worktree)
-        refs = [{"id": rid, "body_sha256": digest} for rid, digest in baselines.items()]
+        refs = [{"id": rid, "body_sha256": digest}
+                for rid, digest in {**baselines, **dict.fromkeys(titles, _TITLE_BASELINE)}.items()]
         visible, changes = mem.reference_view(refs, project=project, labels=labels,
                                               owner_field_only=owner_field_only)
-        # Of a rule given by title alone, only another title or a record in its place is news.
-        kept = {rid for rid, title in titles.items()
-                if rid in visible and mem.bootstrap_title(visible[rid]["headline"]) == title}
-        baselines.update({rid: visible[rid]["body_sha256"] for rid in kept})
-        changes = [change for change in changes if "to" in change or change["id"] not in kept]
+        # Of a rule known by title alone, only another title or a record in its place is news. The title
+        # was told by a first prompt or by a notice, each with its own length.
+        same = {rid for rid, title in titles.items() if rid in visible
+                and title in (visible[rid]["headline"], mem.bootstrap_title(visible[rid]["headline"]))}
+        changes = [change for change in changes if "to" in change or change["id"] not in same]
         lines, reported = [], {}
         for change, line in mem.reference_change_lines(changes):
             lines.append(line)

@@ -3244,7 +3244,10 @@ def _reference_recipient_matches(topics, known, main_session, owner_field_only=F
 
 
 def _reference_headline(headline):
-    return " ".join(str(headline or "").split())[:120]
+    """A title on one line of at most 120 characters. A cut one ends in ``…``, since a sentence may say
+    "do not" at its end; a second pass changes nothing."""
+    clean = " ".join(str(headline or "").split())
+    return clean if len(clean) <= 120 else clean[:119].rstrip() + "…"
 
 
 def reference_snapshot(ids, *, project, labels, main_session=False, strict=False, owner_field_only=False,
@@ -3460,8 +3463,7 @@ def bootstrap_clean_body(body, per_record_bytes=1600):
 
 
 def bootstrap_title(headline):
-    """A record's title exactly as a worker prompt carries it; a cut one ends in ``…``, since a Korean
-    sentence says "do not" at its end."""
+    """A record's title exactly as a worker prompt carries it: ``_reference_headline`` within its bytes."""
     clean = _reference_headline(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or ""))
     if len(clean.encode("utf-8")) <= _BOOTSTRAP_TITLE_BYTES:
         return clean

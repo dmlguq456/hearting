@@ -99,6 +99,17 @@ class AmountTest(WorkerCase):
         self.assertRegex(cut, r"… · matched: latest$")
         self.assertIn(" 짧은 규칙은 그대로 보인다 · matched: latest", whole)
 
+    def test_a_long_title_of_one_byte_letters_says_so_too(self):
+        rid = self.shared("Report what ran and what it cannot show.")
+        words = "When a review finds nothing, list the commands you ran and their limits, and do not claim a pass "
+        for length, whole in ((120, True), (121, False), (128, False), (170, False)):
+            title = (words + "for any of them " * 9)[:length - 1] + "."
+            self.sql("UPDATE records SET headline=? WHERE id=?", (title, rid))
+            line = next(line for line in self.boot().splitlines() if line.startswith("- ["))
+            shown = line.split(f"{rid} ", 1)[1].split(" · matched: ")[0]
+            self.assertEqual(shown == title, whole, (length, shown))
+            self.assertEqual(shown.endswith("…"), not whole, (length, shown))
+
     def test_no_store_and_no_matching_record_print_nothing(self):
         self.put("a preference of this project only")
         self.assertEqual(self.boot().strip(), "")

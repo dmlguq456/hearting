@@ -405,9 +405,10 @@ saved rule could be written again as if just said. The two parts are:
   held only where it was said.
 
 A record in either part is left out when it states a `unit:`, `field:` or `repo:` the
-worker does not have. `audience:main` never reaches a worker. A title longer than 130
-bytes is cut and ends in `…`. A resumed worker is told when one of these titles changed
-or another record took its place, as it is for the bodies.
+worker does not have. `audience:main` never reaches a worker. A title longer than 120
+characters or 130 bytes is cut and ends in `…`. A resumed worker is told when one of these
+titles changed or another record took its place, as it is for the bodies; a new body behind
+an unchanged title is not told.
 
 A labelled record may state three kinds of condition: `unit:`, `field:`, and
 `repo:<project key>` (the key `mem` gives a project record's origin, for a rule that

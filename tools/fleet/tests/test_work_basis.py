@@ -275,9 +275,7 @@ class SameIdAcrossWorkersTest(Fixture):
                          {everyone: ("body", "모두에게: 재지 않은 것은 재지 않았다고 적는다."),
                           **{rid: ("title", f"공통 규칙 {n}") for n, rid in enumerate((same, renamed, replaced, private))}})
         self.attempt("att-lead", "Intro\n" + section + "Assignment:\nx\n", session="fresh", worker_type="owner")
-
-        def changes(attempt="att-lead", to="att-lead-2"):
-            return WB.memory_changes_block(self.jobs, attempt, attempt_id=to, labels=[], worktree=self.work)
+        changes, resumed = self.changes, self.resumed
 
         self.assertEqual(changes(), "")
         # A body behind an unchanged title is not news to a worker that only ever held the title.
@@ -296,10 +294,6 @@ class SameIdAcrossWorkersTest(Fixture):
         self.assertNotIn("본창에서만", said)
         self.assertNotIn(private, said)
 
-        def resumed(attempt, before, block):
-            turn = f"Dispatch metadata:\n- x\n\n{block}\n\nRequest for this turn:\ngo\n"
-            self.attempt(attempt, turn, session="resumed", continues_attempt_id=before, worker_type="owner")
-
         # The next turn starts from what this one was told, and hears what was left over.
         resumed("att-lead-2", "att-lead", said)
         said = changes("att-lead-2", "att-lead-3")
@@ -307,8 +301,75 @@ class SameIdAcrossWorkersTest(Fixture):
         self.assertIn(f"- {renamed} [이후 갱신] ", said)
         resumed("att-lead-3", "att-lead-2", said)
         self.assertEqual(changes("att-lead-3", "att-lead-4"), "")
+        # The record that took the place was told by its title too: its body is not news, its title is.
         self.sql("UPDATE records SET body='또 고친 말.' WHERE id=?", newer)
+        self.assertEqual(changes("att-lead-3", "att-lead-4"), "")
+        self.sql("UPDATE records SET headline='그림의 글씨는 따로 정한다' WHERE id=?", newer)
         self.assertIn(f"- {newer} [이후 갱신] 또 고친 말.", changes("att-lead-3", "att-lead-4"))
+
+    def changes(self, attempt="att-lead", to="att-lead-2", labels=()):
+        return WB.memory_changes_block(self.jobs, attempt, attempt_id=to, labels=list(labels), worktree=self.work)
+
+    def resumed(self, attempt, before, block):
+        turn = f"Dispatch metadata:\n- x\n\n{block}\n\nRequest for this turn:\ngo\n"
+        self.attempt(attempt, turn, session="resumed", continues_attempt_id=before, worker_type="owner")
+
+    def lead(self):
+        """The first prompt of an owner that conducts, kept as its launcher wrote it."""
+        args = SimpleNamespace(worker_type="owner", unit=None, route_file=str(self.route_file), owner_route_binding=None,
+                               worktree=str(self.work), completion_gate=None, artifact_root=str(self.tmp),
+                               attempt_id="att-lead")
+        section = WB.unit_bootstrap_prompt(args, "lead", dict(os.environ))
+        self.attempt("att-lead", "Intro\n" + section + "Assignment:\nx\n", session="fresh", worker_type="owner")
+        return section
+
+    def test_a_rule_known_by_its_title_stays_one_after_a_notice_about_another(self):
+        long = "표의 단위는 칸마다 적지 않고 머리글에 한 번만 적으며, 단위가 서로 다른 칸이 섞이면 표를 둘로 나누고 그 까닭을 표 아래에 적는다."
+        kept, other = (self.share(body, headline=title) for body, title in (
+            (long, "표의 단위는 머리글에만 적는다"), ("회의 글은 결론부터 쓰고 까닭은 그 아래에 둔다.", "회의 글의 차례")))
+        self.lead()
+        self.sql("UPDATE records SET headline='회의 글의 새 차례' WHERE id=?", other)
+        said = self.changes()
+        self.assertEqual(said.count("[이후 "), 1)
+        self.assertNotIn(kept, said)                                # a title is not carried as if its body had been given
+        self.resumed("att-lead-2", "att-lead", said)
+        self.sql("UPDATE records SET body=body || ' 표가 하나뿐이어도 같다.' WHERE id=?", kept)
+        self.assertEqual(self.changes("att-lead-2", "att-lead-3"), "")
+        self.sql("UPDATE records SET headline='표의 단위는 칸마다 적는다' WHERE id=?", kept)
+        said = self.changes("att-lead-2", "att-lead-3")
+        self.assertIn(f"- {kept} [이후 갱신] 표의 단위는 칸마다 적는다 (mem show {kept} --no-touch)", said)
+        # That notice gave a title again, so the next one is judged by it.
+        self.resumed("att-lead-3", "att-lead-2", said)
+        self.sql("UPDATE records SET body=body || ' 그림도 같다.' WHERE id=?", kept)
+        self.assertEqual(self.changes("att-lead-3", "att-lead-4"), "")
+        self.sql("UPDATE records SET headline='표의 단위는 다시 머리글에만 적는다' WHERE id=?", kept)
+        self.assertEqual(self.changes("att-lead-3", "att-lead-4").count("[이후 "), 1)
+
+    def test_a_body_that_takes_the_place_of_a_title_is_still_followed_as_a_body(self):
+        body = "재지 않은 것은 재지 않았다고 적고, 어림한 값에는 어림이라고 적으며, 남이 잰 값에는 누가 언제 쟀는지를 함께 적는다."
+        everyone = self.share(body, "audience:all", headline="재지 않은 것")
+        title = self.share("어림한 값에는 물결표를 붙이고 어떻게 어림했는지를 적는다.", headline="어림한 값")
+        self.lead()
+        self.mem_run("supersede", title, "--by", everyone)
+        said = self.changes()
+        self.assertIn(f"- {title} → {everyone} [이후 대체] 재지 않은 것 (mem show {everyone} --no-touch)", said)
+        self.resumed("att-lead-2", "att-lead", said)
+        self.assertEqual(self.changes("att-lead-2", "att-lead-3"), "")
+        self.sql("UPDATE records SET body=body || ' 표에서도 같다.' WHERE id=?", everyone)
+        self.assertIn(f"- {everyone} [이후 갱신] ", self.changes("att-lead-2", "att-lead-3"))
+
+    def test_a_long_title_in_a_notice_says_that_it_was_cut(self):
+        rid = self.share("Say which commands ran and what they cannot show, " + "in full, " * 20 + "every time.",
+                         headline="When a review finds nothing")
+        self.lead()
+        title = ("When a review finds nothing you must still list the commands you ran and their limits, and you do NOT "
+                 "ever claim a pass for them")
+        self.assertGreater(len(title), 120)
+        self.sql("UPDATE records SET headline=? WHERE id=?", title, rid)
+        said = self.changes()
+        self.assertIn(f"- {rid} [이후 갱신] {title[:119].rstrip()}… (mem show", said)
+        self.resumed("att-lead-2", "att-lead", said)
+        self.assertEqual(self.changes("att-lead-2", "att-lead-3"), "")
 
     def test_a_title_only_delivery_is_not_shown_as_the_body(self):
         rid = self.prefer(FIRST)
