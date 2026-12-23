@@ -1009,7 +1009,7 @@ class BoundaryTests(CairnRegisterTests):
         self.assertNotIn('Cairn', plain.stdout + self.run_show('--status').stdout)
         # A reason that is not UTF-8 is written safely, with or without a setting.
         odd = self.show_page(None, '--reason', os.fsdecode(b'bad \xff byte'))
-        self.assertIn('Link (office PC', odd.stdout)
+        self.assertIn('Link (laptop file)', odd.stdout)
         self.assertEqual(self.bundle()['asked'], {'reason': 'bad ? byte'})
 
     def test_an_unusable_setting_hands_over_at_the_address_and_leaves_what_waits(self):
@@ -1031,7 +1031,8 @@ class BoundaryTests(CairnRegisterTests):
             self.set_modes('stored')
             done = self.show_page(other)
             self.assertIn(f'Cairn setting error — {words} ({path}). Nothing is registered', done.stdout)
-            self.assertIn('Link (office PC through VS Code, server screen): http://localhost:', done.stdout)
+            self.assertIn('  State: ', done.stdout)
+            self.assertNotRegex(done.stdout, r'localhost|127\.0\.0\.1')
             self.assertEqual(len(self.calls()), 1)
             self.assertEqual(self.ssh_calls(), [])
         self.assertEqual(kept, sorted((p.relative_to(self.show_state()), p.read_bytes()) for p in
@@ -1124,7 +1125,7 @@ class BoundaryTests(CairnRegisterTests):
 
     def test_nothing_on_the_cairn_side_fails_the_command(self):
         self.set_cairn()
-        link = 'Link (office PC through VS Code, server screen): http://localhost:'
+        link = '  State: handed over, not yet confirmed'
         # The Cairn folder is a file.
         self.show_state().mkdir(parents=True)
         (self.show_state() / 'cairn').write_text('not a folder')
@@ -1702,7 +1703,7 @@ class EarlierRegistrationTests(CairnRegisterTests):
         """The page's own block: from its head to the 'give the links' line."""
         lines = out.splitlines()
         start = next(i for i, x in enumerate(lines) if x and not x.startswith((' ', 'Preview', '미리보기')))
-        end = next(i for i, x in enumerate(lines) if x.startswith(('Give the person', '위 링크를')))
+        end = next(i for i, x in enumerate(lines) if x.startswith(('Give the person', '위 줄을')))
         return lines[start:end]
 
     def test_another_pages_refusal_comes_after_the_links_naming_that_page(self):
@@ -1890,7 +1891,7 @@ class RoundThreeFixTests(CairnRegisterTests):
         (arts / 'spec' / 'figures').mkdir(parents=True)
         (arts / 'spec' / 'figures' / 'bg.png').write_bytes(b'\x89PNG-bg')
         out = self.run_show(str(arts)).stdout
-        self.assertIn('Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)',
+        self.assertIn('Not sent to Cairn: 1 file the entry page does not reach',
                       out)
 
 
@@ -2625,7 +2626,7 @@ class InboxTests(CairnRegisterTests):
                  "    with open_folder(self, *a, **k) as fd:\n        yield fd\nC.Inbox._folder = stalled")
         done = self.start_show(str(self.page_dir / 'index.html'), disk='py:' + stall)
         first = []
-        while not any(text.startswith('  Link (') for text in first):
+        while not any(text.startswith('  State: ') for text in first):
             text = done.stdout.readline()
             self.assertTrue(text, first)
             first.append(text)
@@ -2639,7 +2640,8 @@ class InboxTests(CairnRegisterTests):
         self.assertEqual(done.returncode, 0, err)
         self.assertLess(time.monotonic() - waited, 12)
         self.assertEqual(rest.count('Cairn registration waiting (v1)'), 1)
-        self.assertEqual((''.join(first) + rest).count('  Link ('), 1)
+        self.assertEqual((''.join(first) + rest).count('  State: '), 1)
+        self.assertNotRegex(''.join(first) + rest, r'localhost|127\.0\.0\.1')
         self.assertNotIn('\n\n', ''.join(first) + rest)
         self.assertEqual(len(self.cairn.bundles()), 1)
 

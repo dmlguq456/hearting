@@ -638,15 +638,18 @@ runtime. It checks the folder, registers it with the person's preview server,
 fetches the served files, copies the folder to the laptop when one is
 configured, and prints:
 
-- `http://localhost:<port>/<name>-<code>/<page>`, for the office PC through VS
-  Code port forwarding and for the server's own screen;
-- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived;
+- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
+  line saying there is no link to open on the laptop and why (with Cairn set up,
+  its registration line instead);
 - `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
 
-`hearting show --status [<id | name | path>]` prints the same later; a browser
+`hearting show --status [<id | name | path>]` prints the same later, and alone
+prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
+address opens on the server's own screen only, not on the person's laptop, and
+is never handed to the person as a link (`--json` keeps it in `url`). A browser
 request appears there once the person opens the page. These lines are output
 only: nothing waits for them and nothing refuses work because of them.
 
