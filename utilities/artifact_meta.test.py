@@ -1162,9 +1162,12 @@ class CommandTest(MetaBase):
         raw = self.raw_meta_path(self.A).read_bytes()
         mark("none")
         self.assertEqual(self.raw_meta_path(self.A).read_bytes(), raw)
-        self.assertEqual([(e["operation"], e["before"], e["after"], e["reason"]) for e in self.events()
-                          if e["field"] == "campaign.presentation_kind"][1:],
-                         [("delete", {"value": "archive_bundle"}, {"value": None}, "다시 보통 캠페인으로")])
+        # Lines of one second carry no order of their own.
+        changes = {e["operation"]: e for e in self.events() if e["field"] == "campaign.presentation_kind"}
+        self.assertEqual(sorted(changes), ["add", "delete"])
+        off = changes["delete"]
+        self.assertEqual((off["before"], off["after"], off["reason"]),
+                         ({"value": "archive_bundle"}, {"value": None}, "다시 보통 캠페인으로"))
         with self.assertRaisesRegex(M.MetaError, "presentation-model-forbidden"):
             self.set(self.A, by="model", presentation_kind=None)
 
