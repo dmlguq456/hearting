@@ -32,6 +32,7 @@ from helpers import (
     tombstone_evidence,
     validate_operation,
 )
+import protocol_v2
 from protocol_v2 import MAX_FOLD_OPERATIONS, ProtocolError
 
 
@@ -79,6 +80,34 @@ class CanonicalJsonTest(unittest.TestCase):
         for name, raw in bad_inputs.items():
             with self.subTest(name=name), self.assertRaises(Exception):
                 canonical_loads(raw)
+
+    def test_a_plain_value_and_the_checked_encoder_give_the_same_answer(self):
+        # Python's own encoder takes the plain values. Bytes and refusals must be `_encode`'s.
+        def nested(depth, value):
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        def answer(encode, value):
+            try:
+                return encode(value)
+            except ProtocolError as exc:
+                return exc.code, str(exc)
+
+        limit, text = protocol_v2.MAX_NESTING, protocol_v2.MAX_STRING_BYTES
+        for value in ({"\uffff": 1, "\U0001f600": 2, "z": [], "a": {}, "": None}, "\x00\x1f\x7f\u2028\"\\/가", [True, 1, -1, 10 ** 40],
+                      (1, ["a"]), {"a": (1,)}, [1.5], {"a": float("nan")}, {1: 2}, {"a": {None: 1}}, "\ud800", {"\udfff": 1}, b"x",
+                      "x" * text, "x" * (text + 1), "가" * (text // 3 + 1), ["x" * text, "y"], {"k" * (text + 1): 1},
+                      *(nested(depth, leaf) for depth in (limit - 1, limit, limit + 1) for leaf in (1, [], {}))):
+            with self.subTest(value=repr(value)[:60]):
+                self.assertEqual(answer(protocol_v2._canonical_unbounded, value),
+                                 answer(lambda item: (protocol_v2._encode(item) + "\n").encode("utf-8"), value))
+
+    def test_a_payload_stands_in_its_envelope(self):
+        made = validate_operation(make_operation(replica_id=REPLICA_A, counter=1, record_id="record-가", body="본문 \"x\""))
+        payload_raw = canonical_bytes(made.payload)
+        self.assertEqual(protocol_v2.payload_bytes(made.op_id, made.raw), payload_raw)
+        self.assertEqual(protocol_v2.envelope_bytes(made.op_id, payload_raw), made.raw)
 
     def test_encoder_rejects_float_anywhere(self):
         for value in (1.0, float("nan"), {"nested": [float("inf")]}, -0.0):

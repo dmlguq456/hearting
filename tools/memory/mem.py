@@ -10227,7 +10227,8 @@ def _join_exchange():
         return {"sync_exit_code": 0, "received": True}
     reason = status.get("reason") or status.get("status")
     return {"sync_exit_code": exit_code, "sync_reason": reason,
-            "received": (status.get("phases") or {}).get("remote-fold") == "ok" and reason != "deferred-operations"}
+            "received": (status.get("phases") or {}).get("remote-fold") == "ok"
+                        and not status.get("deferred_ids") and not status.get("quarantine_ids")}
 
 
 def _migration_current(module, epoch, *, writable=False, store=None):
@@ -11355,7 +11356,7 @@ def _migration_command_locked(args):
                     "SELECT manifest_bytes FROM sync_migration_seals "
                     "WHERE epoch_id=? AND seal_kind='evidence'", (args.epoch,)
                 ).fetchone()
-                local_envelopes = _sync_envelopes(read)
+                local_envelopes = [protocol_v2.canonical_loads(raw) for raw in _sync_envelopes(read)]
                 artifacts = sync_v2.migration_artifacts(read, args.epoch)
                 required_artifacts = {"snapshot", "snapshot-seed", "delta-seed",
                     "fence", "delta", "no-tail", "evidence", "equality",
