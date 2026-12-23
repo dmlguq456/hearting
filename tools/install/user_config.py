@@ -14,6 +14,7 @@ import fleet_config
 import herdr_integration
 import memory_sync_config
 import paths
+import personal_setup
 import report_bundle_config
 import routing_config
 import user_model_config  # noqa: F401  (documents the models.conf owner)
@@ -149,6 +150,13 @@ SURFACES = (
         "seeded_by": "harness memory join --remote-url <git>",
         "when_absent": "memory stays local to this host",
         "validate": memory_sync_config.validate,
+    },
+    {
+        "id": "personal-setup",
+        "title": "your own check of this device (memory join, verify)",
+        "seeded_by": "user (optional JSON naming one command; never created by install)",
+        "when_absent": "`hearting memory join` says there is no check; `hearting verify` says nothing",
+        "validate": personal_setup.validate,
     },
     {
         "id": "session-tidy",
