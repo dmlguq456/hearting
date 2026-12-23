@@ -561,19 +561,6 @@ class TakenBackTest(WatchBase):
     def test_a_successor_not_confirmed_over_changes_nothing(self):
         self.assertEqual(self.after_accepting(over=[])[0], ["w1:p1"])
 
-    def test_an_open_question_goes_to_the_successor_and_holds_no_window_open(self):
-        import human_wait_state as waits
-        self.seat("claude", "claude")
-        seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), "claude", "predecessor")
-        with mock.patch.object(waits, "_request_producer"):
-            asked = waits.register_message("claude", "predecessor", seat, "Which one?", choices=("this", "that"),
-                                           sequence=self.tidy.read_prompt_seq(seat), cwd=str(self.tmp_root))
-        self.assertTrue(str(waits._questions_path("claude", "predecessor")).startswith(str(self.tmp_root)))
-        self.assertEqual(waits.message_holder(asked), ("claude", "predecessor"))
-        self.assertEqual(self.after_accepting(over=[])[0], ["w1:p1"])       # the exit is typed all the same
-        self.assertEqual(self.keeps_open(), [])
-        self.assertEqual(waits.message_holder(asked, liveness=lambda *_: "live"), ("claude", "successor"))
-
     def test_a_successor_that_handed_on_itself_has_not_ended(self):
         self.assertEqual(self.hand_off()[0], 0)
         _line, row = self.accept(waits="draft")
@@ -622,6 +609,53 @@ class TakenBackTest(WatchBase):
                          (["second"] * 3 + ["other", "second"], []))
         self.assertFalse(self.handover.lineage_graph().binding_conflicts)
         self.assertEqual([argv[-3:] for argv in self.finish(row)[0]], [["rename", "w1:p3", "backlog"]])
+
+
+class OpenQuestionTest(TakenBackTest):
+    """A question the old window has open through the real ``handoff``: its own until that window has ended (12-23)."""
+    locals().update({n: None for n in dir(TakenBackTest) if n.startswith("test_")})
+
+    def ask(self, text="Which one?"):
+        import human_wait_state as waits
+        seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), self.old, "predecessor")
+        with mock.patch.object(waits, "_request_producer"):
+            asked = waits.register_message(self.old, "predecessor", seat, text, choices=("this", "that"),
+                                           sequence=self.tidy.read_prompt_seq(seat), cwd=str(self.tmp_root))
+        self.assertTrue(str(waits._questions_path(self.old, "predecessor")).startswith(str(self.tmp_root)))
+        return asked
+
+    def holder(self, asked, over=()):
+        import human_wait_state as waits
+        return waits.message_holder(asked, liveness=lambda _h, sid: "ended" if sid in over else "live")[1]
+
+    def test_a_card_sent_and_then_accepted_moves_it_when_the_window_closes(self):
+        self.seat("claude", "claude")
+        asked = self.ask()
+        self.assertEqual(self.hand_off()[0], 0)
+        self.assertEqual(self.holder(asked), "predecessor")                       # not accepted yet
+        _line, row = self.accept(waits="draft")
+        self.assertEqual([self.holder(q) for q in (asked, self.ask("A later one?"))], ["predecessor"] * 2)
+        sent, _duty = self.retire_pass(self.store.get(row["acceptance"]["retire_id"]))
+        self.assertEqual((sent, self.keeps_open()), (["w1:p1"], []))              # the question holds nothing open
+        self.assertEqual(self.holder(asked, over={"predecessor"}), "successor")
+
+    def test_a_refused_card_leaves_it_with_the_window_that_stays(self):
+        self.seat("claude", "claude")
+        asked = self.ask()
+        refuse = lambda *a, **k: print("prompted=false reason=draft target=w1:p2") or 5  # noqa: E731
+        with mock.patch.object(self.steward, "cmd_prompt", side_effect=refuse):
+            self.assertEqual(self.hand_off()[0], 5)
+        self.assertEqual(self.holder(asked), "predecessor")
+
+    def test_a_handoff_with_no_card_hands_nothing_on(self):
+        self.seat("claude", "codex")
+        meta, asked = self._register_job(), self.ask()
+        code, lines, _err = self._run(["handoff", "w1:p2"])
+        self.assertEqual((code, "reason=no-card" in lines[-1], self._pending_handoffs()), (1, True, []), lines)
+        self.assertEqual((self.holders(meta), self.holder(asked, over={"predecessor"})), (["predecessor"], "predecessor"))
+        self._write_source_card("card", prompt_seq=0)                             # with one, all goes as before
+        self.assertEqual(self._run(["handoff", "w1:p2"])[0], 0)
+        self.assertEqual(self.holders(meta), ["successor"])
 
 
 class RouteDesk(routes.Cases):

@@ -222,7 +222,11 @@ class AnswerRowWithoutObservationTest(unittest.TestCase):
                                       "harness": "claude", "from": SID, "sid": "fixture-successor",
                                       "ts": time.time()}) + "\n")
         broken.chmod(0o600)
-        # The seat went on: the next collection lists the questions as its new session's (12-22).
+        # The seat went on and this session ended: the next collection lists the questions as the new one's (12-23).
+        ended = self.f.peer.steward_marker_path("claude", SID)
+        ended.parent.mkdir(parents=True, exist_ok=True)
+        ended.write_text(json.dumps({"harness": "claude", "session_id": SID,
+                                     "session_end": {"reason": "exit", "at": time.time()}}))
         self.assertTrue(waits._refresh_cache())
         successor = self.project()
         self.assertEqual(successor["questions"], [])

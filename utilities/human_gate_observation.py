@@ -957,7 +957,7 @@ def read_answer_waits(*, jobs_paths, sessions=(), now=None, owner_liveness=None,
         if only_source in ("S2", "S3"):
             raise _SkipSource
         import human_wait_state
-        # A registered question goes on with its seat, as the S2/S3 waits below do.
+        # A registered question goes on with its seat once the session that asked it has ended.
         for record, holder in human_wait_state.signals_with_holders(now=instant, health=health, liveness=liveness):
             message, asker = record.get("mode") == "message", (record.get("harness"), record.get("session_id"))
             add({"id": record["id"], "source": "S4", "kind": "message" if message else "decision",

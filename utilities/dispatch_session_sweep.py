@@ -1474,8 +1474,9 @@ def _notice_text(root: Path, record: dict, cache: dict | None = None) -> str:
     from session_notice import render_text
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if "answer_binding" in receipt:
-        from session_notice import consumer_text
-        return consumer_text(receipt)
+        from session_notice import QUESTION_KEY, consumer_text
+        asked = record.get(QUESTION_KEY)
+        return (f"Question the session before you asked the person: {asked}\n" if asked else "") + consumer_text(receipt)
     original = render_text(receipt)
     refreshed = _refreshed_notice_text(root, record, {} if cache is None else cache)
     if refreshed is None or refreshed == receipt.get("text"):

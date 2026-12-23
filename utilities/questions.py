@@ -14,8 +14,8 @@ who answers it now, and whether it is current, older or ownerless. A steward rel
 that summary with the recommendation to its person through its own native question
 surface; it never answers on the person's behalf.
 
-A question goes on with its seat: after a confirmed handover the session that holds the seat now is
-its owner here, gets the answer and closes it (``human_wait_state.message_holder``).
+A question goes on with its seat: once the session that asked it has ended, the first one its seat was
+handed on to that has not is its owner here, gets the answer and closes it (``human_wait_state.message_holder``).
 
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
 id closes, every other question and draft stays. A question whose holder ended (ownerless) can

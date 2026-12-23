@@ -1271,8 +1271,8 @@ def message_way(question, *, read_context=None):
     cannot be read (one torn ledger anywhere fails the common observation): not a proved end, it only defers.
 
     ``question`` is its record, or a binding or envelope of it. It belongs to a session id, not a process: a
-    native resume, a restart or a compaction keeps it (11-14). A confirmed handover takes it on to the next
-    session with the seat (12-22); it stays stored, and its answer addressed, under the one that asked."""
+    native resume, a restart or a compaction keeps it (11-14). It stays stored, and its answer addressed,
+    under the session that asked; the seat's way on says who may take it over (``message_holder``)."""
     from dispatch_seat_handover import seat_way
     return seat_way(question["session_id"], question["harness"], read_context=read_context)
 
@@ -1280,15 +1280,17 @@ def message_way(question, *, read_context=None):
 def message_holder(question, *, read_context=None, liveness=None):
     """``(harness, session id)`` this question belongs to now, or None as ``message_way``.
 
-    The last session on its way; when that one is proved ended, the last before it that is not (the person
-    closed the new window and went back). With all of them ended it is the last, and nobody answers for it."""
+    The session that asked it until that one is proved ended, then the first its seat went on to that has not
+    ended (12-23): a handover is recorded when its card is sent, so neither one not accepted, refused or taken
+    back, nor an old window that goes on working, moves a question. With all of them ended it is the last, and
+    nobody answers for it."""
     way = message_way(question, read_context=read_context)
     if not way or len(way) == 1:
         return way and way[0]
     if liveness is None:
         from human_gate_observation import _session_liveness_probe
         liveness = _session_liveness_probe()
-    return next((pair for pair in reversed(way) if liveness(*pair) != "ended"), way[-1])
+    return next((pair for pair in way if liveness(*pair) != "ended"), way[-1])
 
 
 def signals_with_holders(*, now=None, health=None, liveness=None):
@@ -1472,9 +1474,11 @@ def _answer_attachment_current(attachment, envelope):
     from session_shell import answer_attachment_current
     current = answer_attachment_current(attachment)
     if current is False and message and window == asker:
-        # The asking window closed: an answer bound to it goes on with a seat that was handed on.
+        # The asking window closed: an answer bound to it goes on with a seat that was handed on, once that
+        # session's end is proved; until then it waits.
         way = message_way(envelope)
-        return None if way is None else len(way) > 1
+        if way is None or len(way) > 1:
+            return message_holder(envelope) not in (None, asker) or None
     return current
 
 
@@ -1959,12 +1963,17 @@ _RECALL_ANSWER_CHARS = 4000
 _RECALL_SHORT_ANSWER = 200
 
 
+def question_line(question):
+    """A question's words on one bounded line."""
+    return " ".join(str(question or "").split())[:_RECALL_QUESTION_CHARS]
+
+
 def _recall_text(question, answer):
     """The search text: the question, then the chosen answer, each on one bounded line.
 
     A long free answer is new words of its own: it goes first, so the probe's bounded term list
     keeps them, and the question follows."""
-    asked = " ".join(str(question or "").split())[:_RECALL_QUESTION_CHARS]
+    asked = question_line(question)
     chosen = " ".join(str(answer or "").split())[:_RECALL_ANSWER_CHARS]
     if len(chosen) > _RECALL_SHORT_ANSWER:
         return (chosen + "\n" + asked).strip()

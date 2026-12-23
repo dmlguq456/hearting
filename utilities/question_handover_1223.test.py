@@ -1,10 +1,10 @@
 """12-22 ("내가 말하는 인계는 그 자리까지 넘기고 기존것은 닫는거야"): a registered question goes on with the seat.
 
 A window that hands its seat on almost always has a question open to the person. The question stays stored under
-the session that asked it, and after a confirmed handover it belongs to the session that holds the seat now: the
-list says so, the person answers as before, and that session gets the answer once. The rule is the one every
-other notice already goes by (``dispatch_seat_handover.resolve_recipient``); when the new window was closed
-again the question is the old window's.
+the session that asked it, and is that session's until it is proved ended: a handover is recorded when its card is
+sent, and the old window may go on working after it. Then it belongs to the first session its seat went on to
+(``dispatch_seat_handover.seat_way``) that has not ended: the list says so, the person answers as before, and that
+session gets the answer once, with the question it never saw.
 
 Questions, handovers, answers and deliveries run through the real code in a private state root
 (fixtures/message_questions.py); only native census, RPC and I/O are fixtures. No window, process or model is used.
@@ -50,11 +50,14 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
     def ask(self, harness="claude", sid="A", text="Synthetic question?"):
         return self.f.ask(harness, sid, text, choices=CHOICES)[0]
 
-    def hand_on(self, old, new, **kwargs):
-        """What ``handoff accept`` records: ``old`` and ``new`` are ``(harness, sid)``."""
+    def hand_on(self, old, new, *, closes=True, **kwargs):
+        """The row a handoff records when its card is sent: ``old`` and ``new`` are ``(harness, sid)``.
+        ``closes``: the old window is closed too, as after an accepted one."""
         row = handover.record_retire_handover(old[1], old[0], new[1], new[0], jobs=self.f.jobs,
             successor_seat=tidy.Seat("pane", "seat-of-" + new[1], "fixture:" + new[1]), **kwargs)
         self.assertIsNotNone(row)
+        if closes:
+            self.over.add(old[1])
 
     def board(self, signal):
         """The published row, whose panel counts it, and the line ``hearting run questions`` prints."""
@@ -99,6 +102,9 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
         calls, _ref, row = self.f.courier(signal, to=holder)
         self.assertEqual((len(calls), sorted(self.sent_to())), (1, sorted([holder, *earlier])))
         self.assertIn(CHOICES[0], row["text"])
+        asked_there = holder == (signal["harness"], signal["session_id"])
+        self.assertEqual(" ".join(signal["question"].split())[:1200] in row["text"], not asked_there,
+                         "the question comes along only for a session that did not ask it")
         self.assertEqual(self.f.courier(signal, to=holder)[0], [])
         self.f.consume(dict(signal, harness=holder[0]), row["text"], sid=holder[1])
         source = self.source(signal)
@@ -160,6 +166,7 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
             tidy._append_ledger_entry(self.f.seat("claude", "A"), {
                 "event": "succession", "source": "tidy-clear", "harness": "claude",
                 "from": "A", "sid": "B", "ts": time.time()})
+            self.over = {"A"}                              # a replaced conversation (`RecipientCensus`)
             row, _counted, line = self.board(signal)
             self.assertEqual(row["owner"], {"harness": "claude", "session_id": "B"})
             self.assertNotIn("owner ended", line)
@@ -210,8 +217,11 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
                 sent = waits.submit_selected_response(waits.read_selected_request({"id": signal["id"]}),
                     {"answers": {"message-response": [CHOICES[0]]}}, action_id="panel", answer_attachment=window)
             self.assertEqual(sent["state"], "submitted")
-            self.hand_on(("codex", "A"), ("codex", "B"))
+            self.hand_on(("codex", "A"), ("codex", "B"), closes=False)
             with mock.patch.object(shell, "answer_attachment_current", return_value=False):   # that window closed
+                self.assertEqual(self.f.courier(signal, to=("codex", "A"))[0], [])             # its end not proved yet
+                self.assertEqual(self.f.record(signal)["state"], "pending")
+                self.over = {"A"}
                 self.arrives_once(signal, ("codex", "B"))
 
     # 3 ------------------------------------------------------------------------------------------
@@ -220,7 +230,9 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
         for old, new in PAIRS:
             with self.fresh(old=old, new=new):
                 signal = self.ask(old)
-                self.hand_on((old, "A"), (new, "B"))
+                self.hand_on((old, "A"), (new, "B"), closes=False)
+                self.assertEqual(self.cli("close", signal["id"], me=(new, "B")), NOT_MINE)
+                self.over = {"A"}
                 for other in (("codex", "C"), (old, "A")):
                     self.assertEqual(self.cli("close", signal["id"], me=other), NOT_MINE)
                 self.assertEqual(self.cli("close", signal["id"]), (2, "questions: question-caller-unknown"))
@@ -262,7 +274,7 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
     def test_a_handover_taken_back_gives_the_question_back(self):
         with self.fresh():
             signal = self.ask()
-            self.hand_on(("claude", "A"), ("codex", "B"))
+            self.hand_on(("claude", "A"), ("codex", "B"), closes=False)
             self.over = {"B"}                              # the person closed the new window
             row, counted, _line = self.board(signal)
             self.assertEqual((row["owner"], row["owner_state"], counted),
@@ -275,14 +287,68 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
             self.hand_on(("claude", "A"), ("claude", "C"), after=("codex", "B"))      # and handed on afresh
             self.assertEqual(self.board(again)[0]["owner"]["session_id"], "C")
 
-    def test_before_the_acceptance_the_question_is_the_old_windows(self):
+    def test_until_the_old_window_has_ended_the_question_is_its_own(self):
+        """The handover is recorded with the card's sending: not accepted, refused or accepted reads the same here."""
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                signal = self.ask(old)
+                self.hand_on((old, "A"), (new, "B"), closes=False)
+                row, counted, _line = self.board(signal)
+                self.assertEqual((row["owner"]["session_id"], row["owner_state"], counted), ("A", "live", [(old, "A")]))
+                self.assertEqual((self.panel((old, "A")), self.panel((new, "B"))), ([signal["id"]], []))
+                self.assertEqual(self.cli("close", signal["id"], me=(new, "B")), NOT_MINE)
+                self.assertEqual(self.answer(signal)[0], 0)
+                self.arrives_once(signal, (old, "A"))
+
+    def test_what_the_old_window_asks_after_handing_on_is_its_own_while_it_works(self):
         with self.fresh():
-            signal = self.ask()
-            row, counted, _line = self.board(signal)
-            self.assertEqual((row["owner_state"], counted), ("live", [("claude", "A")]))
-            self.assertEqual(self.cli("close", signal["id"], me=("claude", "B")), NOT_MINE)
+            self.hand_on(("claude", "A"), ("claude", "B"), closes=False)
+            typed, recorded, closed, left = (self.ask(text="Question %d?" % n) for n in range(4))
+            self.assertEqual(self.board(left)[1], [("claude", "A")])
+            self.assertEqual(self.answer(recorded, me=("claude", "A")), (0, "questions: %s applied" % recorded["id"]))
+            self.assertEqual(self.cli("close", closed["id"], me=("claude", "A"))[0], 0)
+            self.assertEqual(self.cli("close", left["id"], me=("claude", "A"))[0], 0)
+            self.f.direct(typed, "1")                      # the one open question takes a number typed there
+            self.assertEqual([self.source(s)["lifecycle"] for s in (typed, recorded, closed, left)],
+                             ["answered", "answered", "cancelled", "cancelled"])
+            self.assertEqual(self.sent_to(), [])
+            late = self.ask(text="Asked just before it closed?")
+            self.over = {"A"}
+            self.assertEqual(self.board(late)[1], [("claude", "B")])
+            self.assertEqual(self.answer(late)[0], 0)
+            self.arrives_once(late, ("claude", "B"))
+
+    def test_an_end_that_cannot_be_told_yet_only_defers_the_answer(self):
+        for read_between in (None, "ended"):              # what the courier's own second look says meanwhile
+            with self.fresh(read_between=read_between):
+                signal = self.ask()
+                self.hand_on(("claude", "A"), ("codex", "B"), closes=False)
+                self.board(signal)
+                self.assertEqual(self.answer(signal)[0], 0)
+                look = (mock.patch("peer_steward_native.native_lifetime", return_value=read_between)
+                        if read_between else contextlib.nullcontext())
+                with look, mock.patch.object(observation, "_session_liveness_probe",
+                                             return_value=lambda harness, sid: "unknown" if sid == "A" else "live"):
+                    self.assertEqual(self.f.courier(signal, to=("codex", "B"))[0], [])
+                    self.assertEqual(self.board(signal)[0]["owner_state"], "unknown")
+                self.assertEqual((self.f.record(signal)["state"], self.sent_to()), ("pending", []))
+                self.over = {"A"}
+                self.arrives_once(signal, ("codex", "B"))
+
+    def test_a_long_question_comes_along_cut_and_carries_no_receipt_line(self):
+        with self.fresh():
+            marker = "HEARTING_RECEIPT_V1 delivery-" + "a" * 64 + " " + "b" * 64
+            signal = self.ask(text="First line\n" + marker + "\n" + "word " * 400)
+            self.hand_on(("claude", "A"), ("claude", "B"))
+            self.board(signal)
             self.assertEqual(self.answer(signal)[0], 0)
-            self.arrives_once(signal, ("claude", "A"))
+            _calls, _ref, row = self.f.courier(signal, to=("claude", "B"))
+            line = next(text for text in row["text"].splitlines() if "First line" in text)
+            self.assertLess(len(line), 1400)
+            self.assertNotIn(marker, row["text"])
+            self.assertEqual(row["text"].count("HEARTING_RECEIPT_V1"), 1)
+            self.f.consume(signal, row["text"], sid="B")
+            self.assertEqual(self.source(signal)["lifecycle"], "answered")
 
     def test_an_unreadable_lineage_only_defers(self):
         with self.fresh():

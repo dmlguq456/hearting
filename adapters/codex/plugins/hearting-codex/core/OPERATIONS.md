@@ -3563,12 +3563,14 @@ user's response directly owns the release record. `hearting run questions` lists
 waits Fleet's QUESTIONS view shows, with each question, choices and recommended answer;
 the steward obtains the person's decision through the appropriate question surface,
 then sends the chosen answer with `hearting run questions answer <id>`, the same
-release path Fleet uses. A registered question goes on with its seat: after a confirmed
-handover it belongs to the session that holds the seat now (12-22), across harnesses too, and
-to the last one before it that has not ended when that window was closed again. That session is
-listed as its owner, gets the answer once and closes the question as its own; an answer an
-earlier session already received stays there. Until the handover is accepted it is the asking
-session's. `hearting run questions close <id>` withdraws a question of the session that holds
+release path Fleet uses. A registered question belongs to the session that asked it until that
+session is proved ended, and then to the first session its seat went on to that has not ended
+(12-23), across harnesses too; with all of them ended, to the last. A handover on record moves no
+question by itself: one not accepted, refused or taken back, and an old window that goes on
+working, leave it where it was asked. The session that holds it is listed as its owner, gets the
+answer once and closes the question as its own; an answer an earlier session already received
+stays there. While an end cannot be told, the answer waits. A session that did not ask receives
+the question's words with the answer, on one line cut at a fixed length. `hearting run questions close <id>` withdraws a question of the session that holds
 it; one whose holder is proved ended (ownerless) can also be
 closed by another session or a person at a shell, which stays on its record. An answer still
 on its way to an ownerless question is withdrawn with it and its delivery ended; a received
