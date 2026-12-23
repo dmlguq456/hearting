@@ -235,6 +235,19 @@ class StructureCommandTest(StructureRunnerCase):
         self.assertEqual(self.inferred(), [])
         self.assertIn("분류 3", self.structure("--batches", "1").stdout)   # undone records are unfiled again
 
+    def test_a_later_tidy_of_either_kind_sees_the_names_an_earlier_one_inferred(self):
+        self.seed("Archive boxes are stacked by year.")
+        self.scenario([], default={"mode": "ok", "policy": "classify-records", "topic": "archive-layout"})
+        self.assertEqual(self.structure("--batches", "1").returncode, 0)
+        named = {"topic": "archive-layout", "count": 1, "inferred": True, "samples": ["Archive boxes are stacked by year."]}
+        self.seed("Archive shelves are numbered from the door.")
+        self.tidy("sid-a", "archive shelves talk", policy="static")
+        self.assertEqual(self.saved_input(2)["topic_vocabulary"], [named])
+        self.scenario([], default={"mode": "ok", "policy": "classify-records", "topic": "archive-layout"})
+        self.assertEqual(self.structure("--batches", "1").returncode, 0)
+        self.assertEqual(self.saved_input(3)["topic_vocabulary"], [named])
+        self.assertEqual([topic for _rid, topic in self.inferred()], ["archive-layout"] * 2)
+
     def test_a_worker_session_is_refused_and_nothing_left_ends_quietly(self):
         refused = self.structure("--batches", "1", AGENT_SESSION_ROLE="worker")
         self.assertEqual(refused.returncode, 2)
