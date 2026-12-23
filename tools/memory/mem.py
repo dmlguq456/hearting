@@ -30,7 +30,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 
 # Before the package imports below: under load their time counts toward the
@@ -4011,8 +4011,16 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 topic_clause, topic_params = _topic_filter(con, topic)
                 # Explicit lookup also finds the records tidy classified under this topic (D-92).
                 import structure
+                here, live = project_key(Path.cwd()), "r.status='active'"
                 inferred_topic_ids = next(iter(structure.inferred_members(
-                    _this_module(), con, project_key(Path.cwd()), topic).values()), [])
+                    _this_module(), con, here, topic).values()), [])
+                if not inferred_topic_ids and not con.execute(
+                        "SELECT 1 FROM record_topics t JOIN records r ON r.id=t.record_id WHERE "
+                        f"{topic_clause} AND (r.scope='global' OR r.cwd_origin=?) AND "
+                        f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} "
+                        "AND (r.injection_flag=0 OR r.injection_flag IS NULL) LIMIT 1",
+                        [*topic_params, here, today()]).fetchone():
+                    inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
             settled = settled_preference_sql(con, "r.id")
 
@@ -4363,12 +4371,13 @@ def _this_module():
 
 
 def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
-                    guard=None):
-    """Add inferred topics/candidates of one record to the local classification table (memory-system D-89).
+                    guard=None, parts=()):
+    """Add inferred topics/candidates/parts of one record to the local classification tables (memory-system D-89).
 
     The record row, its indexes and the v2 operation log are only read: no operation, write event or
     exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
-    to refuse.  Returns ``structure.add_inferred``'s result, ``{"error": reason}`` when refused."""
+    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` written, ``{"error": reason}``
+    when refused."""
     import structure
     con = get_con()
     try:
@@ -4376,11 +4385,16 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
         why = guard(con) if guard is not None else ""
         if why:
             con.rollback()
-            return {"error": why, "topics": [], "candidates": [], "dropped": []}
+            return {"error": why, "topics": [], "candidates": [], "parts": [], "dropped": []}
         row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
         result = structure.add_inferred(con, rid, batch, project_key=project_key, mode=mode, basis=basis,
                                         topics=topics, candidates=candidates, target_bases=target_bases,
                                         authored=structure.subject_topics(row[0] if row else "[]"))
+        result["parts"] = []
+        if parts and not result["error"]:
+            filed = structure.add_parts(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
+                                        basis=basis, parts=parts)
+            result.update(error=filed["error"], parts=filed["parts"], dropped=result["dropped"] + filed["dropped"])
         if result["error"]:
             con.rollback()
         else:
@@ -4391,7 +4405,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
 
 
 def structure_delete_batch(batch, project_key):
-    """Delete one batch's classification and review rows of one project → (topics, candidates, reviews)."""
+    """Delete one batch's classification and review rows of one project → ``structure.delete_batch``'s counts."""
     import structure
     con = get_con()
     try:
@@ -4403,8 +4417,9 @@ def structure_delete_batch(batch, project_key):
         con.close()
 
 
-def structure_review_write(rows):
-    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count."""
+def structure_review_write(rows, parts=None):
+    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count.
+    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics."""
     import structure
     rows = list(rows)
     if not rows:
@@ -4412,7 +4427,7 @@ def structure_review_write(rows):
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        count = structure.review_write(con, rows)
+        count = structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts)
         con.commit()
         return count
     finally:
@@ -4425,11 +4440,69 @@ def _inferred_topic_counts(con, pkey, limit):
     return sorted(((name, len(ids)) for name, ids in members.items()), key=lambda kv: (-kv[1], kv[0]))[:limit]
 
 
+def _record_subjects(con, pkey):
+    """``{id: {topic key: topic}}`` of this project's visible records, authored and inferred together."""
+    import structure
+    visible = structure.fence_ids(_this_module(), con, pkey)
+    held = {rid: {} for rid in visible}
+    for rid, topics_json in con.execute("SELECT id,topics FROM records WHERE scope='project' AND cwd_origin=?", (pkey,)):
+        if rid in held:
+            held[rid].update((structure.topic_key(name), name) for name in structure.subject_topics(topics_json))
+    for name, ids in structure.inferred_members(_this_module(), con, pkey, visible=visible).items():
+        for rid in ids:
+            held[rid].setdefault(structure.topic_key(name), name)
+    return held
+
+
+def _topic_sizes(ids, held):
+    """``[(topic, count)]`` over ``ids``, largest first."""
+    counts, shown = Counter(), {}
+    for rid in ids:
+        for key, name in held[rid].items():
+            counts[key] += 1
+            shown.setdefault(key, name)
+    return [(shown[key], counts[key]) for key in sorted(counts, key=lambda key: (-counts[key], key))]
+
+
+def _parts_lines(con, pkey):
+    """``mem topics``: the project's parts, each with its largest topics (memory-system D-92); [] without a list."""
+    import structure
+    members = structure.part_members(_this_module(), con, pkey)
+    if not members:
+        problem = structure.part_list_problem(_this_module(), con, pkey)
+        return [f"# parts ({problem})"] if problem else []
+    held = _record_subjects(con, pkey)
+    lines = [f"# parts ({len(members)}, inferred)"]
+    for part, ids in members.items():
+        top = ", ".join(f"{name} {count}" for name, count in _topic_sizes(ids, held)[:3])
+        lines.append(f"  {part}: {len(ids)}" + (f" · {top}" if top else ""))
+    return [*lines, f"  (no part): {sum(1 for _ in structure.without_part(_this_module(), con, pkey))}"]
+
+
+def _part_lines(con, pkey, query, limit):
+    """``mem topics <part>``: that part's topics, then its records, newest first; [] when it names no part."""
+    import structure
+    part = structure.part_names(structure.part_list(_this_module(), con, pkey)).get(structure.part_key(query))
+    if part is None:
+        return []
+    ids = set(structure.part_records(_this_module(), con, pkey, part))
+    held = _record_subjects(con, pkey)
+    rows = [row for row in con.execute(
+        "SELECT id,tier,scope,type,headline,status FROM records WHERE scope='project' AND cwd_origin=? "
+        "ORDER BY updated DESC,id", (pkey,)) if row[0] in ids][:limit]
+    return [f"# part: {part} ({len(ids)}, inferred)", "## topics",
+            *(f"  {name}: {count}" for name, count in _topic_sizes(ids, held)[:limit]),
+            f"  (no topic): {sum(not held[rid] for rid in ids)}", f"## records ({len(rows)} of {len(ids)}, newest first)",
+            *(f"  [{tier}/{scope}/{rtype}/{status}] {rid}: {headline or ''} · inferred"
+              for rid, tier, scope, rtype, headline, status in rows)]
+
+
 def topics(query=None, limit=30, include_superseded=False):
     """List normalized active topics or records for one exact topic.
 
     The authored-topic lines are unchanged; inferred topics (memory-system D-92) follow in their own
-    section, and one topic's records are grouped as current by type, past and other."""
+    section, and one topic's records are grouped as current by type, past and other. A project whose user
+    set a list of its parts shows them first, and a part's name lists that part."""
     import structure
     con = get_con()
     try:
@@ -4450,12 +4523,14 @@ def topics(query=None, limit=30, include_superseded=False):
                                           superseded_ids=superseded)
             successors = {row[0]: (con.execute("SELECT superseded_by FROM records WHERE id=?", (row[0],)).fetchone()
                                    or [None])[0] for row in group["past_rows"]}
+            part_lines = _part_lines(con, pkey, query, limit)
         else:
             rows = con.execute(
                 "SELECT t.topic,COUNT(*) FROM record_topics t JOIN records r ON r.id=t.record_id "
                 f"WHERE {status} AND {visible} GROUP BY t.topic ORDER BY COUNT(*) DESC,t.topic LIMIT ?",
                 (pkey, limit)).fetchall()
             inferred_counts = _inferred_topic_counts(con, pkey, limit)
+            part_lines = _parts_lines(con, pkey)
     finally:
         con.close()
 
@@ -4463,6 +4538,9 @@ def topics(query=None, limit=30, include_superseded=False):
         rid, tier, scope, rtype, headline, record_status = row
         print(f"  [{tier}/{scope}/{rtype}/{record_status}] {rid}: {headline or ''}{suffix}")
 
+    if query and part_lines and not rows and not group["current"]:
+        print("\n".join(part_lines))
+        return rows
     if query:
         print(f"# topic: {query}")
         if group["current"]:
@@ -4483,7 +4561,11 @@ def topics(query=None, limit=30, include_superseded=False):
                 line(row)
         if not rows and not group["current"]:
             print("(no topic matches)")
+        if part_lines:
+            print("\n".join(part_lines))
         return rows
+    if part_lines:
+        print("\n".join(part_lines))
     print("# topics")
     for topic_name, count in rows:
         print(f"  {topic_name}: {count}")
@@ -5392,6 +5474,9 @@ def _show_structure(con, rid, meta, project, *, full):
     topic_bits += [f"inferred({batch}): {', '.join(names)}" for batch, names in by_batch.items()]
     if topic_bits:
         lines.append("topics: " + " · ".join(topic_bits))
+    parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, project)))
+    if parts_held:
+        lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
     hist = structure.history(me, con, rid)
     hist_bits = []
     replaces = [r for r in hist["replaces"] if r in hist_visible]
@@ -7661,6 +7746,11 @@ def structure_command(args):
                   f"failed {c['unclassifiedFailed']})")
         print(f"[structure] batches {s['inferredBatches']} · topic groups {s['subjectTopicGroups']} "
               f"(2+ records {s['groupsWithTwoPlus']}, several types {s['groupsMultiType']}, with past {s['groupsWithPast']})")
+        if s["parts"]:
+            print(f"[structure] parts {s['parts']} · records with a part {s['projectActive']['withPart']} of "
+                  f"{s['projectActive']['count']} · largest {s['largestPart']} · without one: to offer "
+                  f"{s['withoutPart'].get('toOffer', 0)}, none fits {s['withoutPart'].get('unclassified', 0)}, "
+                  f"skipped {s['withoutPart'].get('skipped', 0)}, failed {s['withoutPart'].get('failed', 0)}")
         return 0
     if args.structure_cmd == "select":
         limit = max(1, min(int(args.limit), 200))
@@ -7672,10 +7762,13 @@ def structure_command(args):
     if not rows:
         print("(no classification batches in this project)")
         return 0
-    for batch, mode, topics_n, candidates_n, reviews_n, first in rows:
+    for row in rows:
+        batch = row["batch"]
         undo = f"mem tidy-undo {batch}" + (f" (classification only: mem tidy-undo {batch} --classification-only)"
-                                           if mode == "conversation" else "")
-        print(f"{batch} [{mode}] topics {topics_n} · candidates {candidates_n} · reviewed {reviews_n} · {first} — {undo}")
+                                           if row["mode"] == "conversation" else "")
+        parts_n = f"parts {row['parts']} · " if row["parts"] else ""
+        print(f"{batch} [{row['mode']}] topics {row['topics']} · candidates {row['candidates']} · {parts_n}"
+              f"reviewed {row['reviews']} · {row['first']} — {undo}")
     return 0
 
 

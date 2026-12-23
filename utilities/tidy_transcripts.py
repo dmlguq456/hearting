@@ -788,12 +788,20 @@ def _typed_row(harness: str, data) -> bool:
     return isinstance(kinds, list) and bool(kinds) and all(kind == "user.text" for kind in kinds)
 
 
+def _typed_by_hearting(line: str) -> bool:
+    """A bare line Hearting itself types into a window: the two follow-ups of a session tidy.  What else it
+    types carries a sender's mark, opens with a name and a colon (Codex's automatic continuation), is a slash
+    command, or is longer than one line may be (the card request)."""
+    import session_tidy_clear as clear  # the module that types them owns their words; it reads this one too
+    return line in (clear.CONTINUE_TEXT, clear.STATUS_ONLY_TEXT)
+
+
 def _own_line(text: str) -> bool:
     """One typed line with nobody else's words in it.  A Codex record marks no paste, and the others only
     one of four lines or more, so a row of several lines may hold one anywhere and never counts."""
     line = text.strip()
     return (0 < len(line) <= OWN_LINE_MAX and len(line.splitlines()) == 1 and not _OWN_DOUBT.search(line)
-            and not _quotes(line) and bool(_rt._human_language_text(line)))
+            and not _quotes(line) and bool(_rt._human_language_text(line)) and not _typed_by_hearting(line))
 
 
 def _split_answer(answer: str, labels: list, multi: bool) -> list:

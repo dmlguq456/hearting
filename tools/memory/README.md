@@ -68,7 +68,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `bootstrap-context [--query <q>...] [--topic <label>...] [--turn <route>] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles any worker's prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). `reach.py` chooses: up to three records labelled `audience:all`, then the records matching an exact `--topic` label (every condition a record states must hold; see Work-style records), then the query groups, and last the titles of the user's four latest shared preferences. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
 | `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
-| `topics [topic] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). |
+| `topics [topic or part] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). A project with a list of parts shows them first, each with its largest topics; a part's name lists that part's topics and records. See "Parts of a project". |
 | `structure report [--json] \| select \| batches \| graph [--out FILE]` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands; write a new private anonymous relation file for a viewing app (D-95). See "Structure". |
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
@@ -607,12 +607,19 @@ transcript reader marks those lines (`sessions[].own`): the harness recorded the
 (Claude `origin.kind` and `promptSource`, Codex `content_item_kinds`; OpenCode files its own text under other
 types), and the row is one line without markup, a quotation mark, code, or a speaker's name before the words. A row
 of several lines never counts, since a Codex record marks no paste and the others only one of four lines or more; nor
-does an answer, whose words the agent wrote. A single line pasted bare, or typed into the window by a tool that leaves no sender mark,
-looks typed: there the worker's judgment is the only check. Anything short of
-that is written for the project as before and the reason is in the result's `common_declined`. A common rule changes
-only by its id (a `source_key` is ignored: two projects may pick one name for two rules) and keeps its labels; one
-without a key (a correction, an older preference) is replaced only while it is as the worker read it and by words
-said later. `mem tidy-undo` treats a common rule like any other: a rule changed since, by any project's session, stays.
+does an answer, whose words the agent wrote, or a line Hearting types into a window itself. A single line pasted bare,
+or typed there by another tool that leaves no sender mark, still looks typed.
+
+The rule's own text, its headline included, must come from the line it quotes: at least a quarter of its words stand
+there (Hangul by pairs of syllables), and no word of it begins only in a text that may be someone else's, a `[peer]` row
+or a `[user]` row not marked as typed. A change of a kept rule does not count the words that rule already had. Someone
+else's text put in other words is not recognised; there the quarter and the worker's judgment remain.
+
+Anything short of that is written for the project as before and the reason is in the result's `common_declined`
+(`body-not-from-that-line` when the text is not the line's). A common rule changes only by its id (a `source_key` is
+ignored: two projects may pick one name for two rules) and keeps its labels; one without a key (a correction, an older
+preference) is replaced only while it is as the worker read it and by words said later. `mem tidy-undo` treats a common
+rule like any other: a rule changed since, by any project's session, stays.
 `common_rules` (at most 10, nearest to the user's own lines) take their places from the 60 of `existing_records`.
 
 `"search_only": "done"` on an add or supersede stores the tag `reach:search-only:done` on the record of a finished
@@ -627,16 +634,17 @@ preference, a correction and an open obligation. A reader that does not know the
 | Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
+| Part | local table `structure_part`, at most two a record | `mem tidy-apply`: the `parts` the tidy worker gives, only names on the project's list | `mem topics`, `mem topics <part>`, `recall --topic <part>`, `show`, marked `inferred`; never selects, ranks or delivers a record |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
 
-The two local tables (`structure_inferred`, `structure_review`) live in `memory.db` and are created on first use without
-raising `user_version`. They are not records: no v2 operation, export, dump, import or rebuild carries them, so an
+The local tables (`structure_inferred`, `structure_review`; for the parts `structure_part`,
+`structure_part_review`) live in `memory.db` and are created on first use without raising `user_version`. They are not records: no v2 operation, export, dump, import or rebuild carries them, so an
 older release on the same store and every other machine see exactly what they saw before. A row is bound to the
 fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project:
 when the record changes the row is no longer shown and the record counts as unclassified again.
 
 A supersede carries the old record's routing labels first, then its authored topics, artifact refs and explicit
-links; an inferred topic is not copied (the worker repeats the ones that still fit). Duplicate signals are never
+links; an inferred topic or part is not copied (the worker repeats the ones that still fit). Duplicate signals are never
 consolidated: a `duplicate_group` action and a representative with a member's own text are refused
 (`duplicate-consolidation-retired`); a correction replacing several members through one `new_ref` needs members of
 exactly the same text and writes one representative per routing-label set (`split_groups`). An ordinary write that
@@ -646,7 +654,10 @@ prints one line; `mem history --restore` and `mem activate` remain the explicit 
 Older records are classified only on request: `hearting run session_tidy structure [--dry-run] [--batches N]
 [--batch-size N≤40] [--include-reviewed] [--list]` gives the oldest unclassified records of this project to the
 memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
-the conversation tidy; a failed batch marks its records `failed` so the next run moves on.
+the conversation tidy; a failed batch marks its records `failed` so the next run moves on. While another tidy runs
+the command says so and waits for it (at most 30 minutes; then it ends with 1, and the same command goes on from
+where it stopped). Between two batches a waiting tidy takes its turn. `--dry-run` never waits. `mem tidy-undo
+<batch>` of a failed batch offers its records again.
 
 Restore: `mem tidy-undo <batch>` (record operations within the 60-day journal window, then the batch's rows);
 `mem tidy-undo <batch> --classification-only` (this project's rows only, no time limit). A structure batch holds
@@ -662,7 +673,45 @@ its own tidy or structure command, and a store rebuilt from a dump runs the stru
 leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInferredTopicOnly`,
 `withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
 (records with no subject topic, authored or inferred, split by their last review — the set the structure command
-offers), `inferredBatches` and topic-group counts.
+offers), `withPart`, `inferredBatches`, topic-group counts, and for the parts `parts` (on the list), `largestPart`
+and `withoutPart` (`toOffer`, or why a record is not offered: `unclassified` when no part fits, `skipped`, `failed`).
+
+### Parts of a project (memory-system D-89–D-92)
+
+Hundreds of topics are too many to start from. A project's user can name its parts, about ten, and tidy then files
+each record under one of them, or two. The list is one ordinary record of the project, written once and edited in
+the same place:
+
+```sh
+cat parts.txt
+project-parts
+- <name>: <what belongs there>
+- <name>: <what belongs there>
+mem add durable convention "$(cat parts.txt)" --source project-parts --tags reach:search-only:parts-list
+```
+
+Each line `- <name>: <what belongs there>` that starts at the margin is a part; other lines are prose. `mem topics` shows
+the list as it was read, or says why none was. The first line becomes the record's title, so keep it free of the parts'
+words. Give the tag on every edit: only a durable record that carries it is the list, so no tidy of any release can
+write one, and a release that follows memory-system D-97 never shows such a record by itself. An older one may, on
+every device the list travels to, so set the list once they all run such a release.
+
+- **Only listed names.** The name is looked up in this project's stored list when the row is written, and the row
+  takes the list's spelling. Any other name is dropped. A project without a list gets topics only and no part
+  tables. Records of every project (`global`) are not filed.
+- **A changed list.** `- <new name> (was: <old name>; <older>): …` (or `(이전: …)`) keeps what was filed under the
+  former names, so a rename or a merge needs no new run. A name that is gone, or claimed by two parts (a split), hides
+  its rows without deleting them; those records count as without a part and are offered again. The write guard
+  against late retries refuses an earlier text of the same record: go back to it with `mem history --restore`, and
+  to a list an older release's tidy replaced with `mem tidy-undo <that batch>`.
+- **Older records.** `hearting run session_tidy structure` gives a record without a topic its topic and part in one
+  batch; when none is left it gives the others their part alone, whatever topics they have. A batch of parts alone
+  writes no topic, candidate or topic review, so `mem tidy-undo <batch>` of it takes back its parts and nothing else.
+- **Tidy only reads the list**: replacing, reinforcing or filing it, or writing one, is refused.
+- An older release on the same store does not know the tables. Its `tidy-undo` leaves a batch's parts; this
+  release's `tidy-undo <batch>` takes them back afterwards.
+
+`tools/memory/measure/groups_measure.py` counts the records with a part and draws a sample to judge.
 
 ### Reading notes (memory-system D-94)
 
