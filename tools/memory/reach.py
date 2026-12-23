@@ -4,7 +4,7 @@ One order for the three places that show memory by themselves; a place differs o
 takes, and this file is the one home of the order and of the fence every place shares:
 
   order                                      session start      prompt candidates  worker's first text
-  1 always: ``audience:`` labels             8 lines            -                  ``all`` only, 3 bodies
+  1 always: ``audience:`` labels             9 lines            -                  ``all`` only, 3 bodies
   2 labels of this work (unit, field, repo)  -                  -                  bodies, 4 with 1
   3 the user's latest rules                  2 shared, 2 here   -                  shared preferences, 4 titles
   4 words that match                         -                  3 lines            -
@@ -31,9 +31,9 @@ RULE_TYPES = ("preference", "user-correction")
 PROMISE_TYPE = "unresolved-obligation"   # something a session promised or left open
 
 # How much a session start takes. MEM_INJECT_MAX_BULLETS, _WORKING and _DURABLE override the last three.
-START_ALWAYS = 8
+START_ALWAYS = 9
 START_RULES = 2                          # from each of the two scopes
-START_LINES = 20                         # every line together
+START_LINES = 21                         # every line together: a full first part takes no line from the rest
 START_WORK = 8
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")

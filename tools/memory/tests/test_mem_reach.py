@@ -115,16 +115,16 @@ class ChoiceTest(ReachCase):
 
     def test_labelled_records_past_the_limit_are_told_not_dropped_in_silence(self):
         self.put("this project's purpose", rtype="decision", topics=["audience:main"], back=50)
-        for n in range(9):
+        for n in range(10):
             self.put(f"shared standing rule {n}", scope="global", topics=["audience:main"], back=n)
         for n in range(2):
             self.put(f"newest shared rule {n}", scope="global", rtype="user-correction")
         text = self.text()
         lines = self.sections(text)[ALWAYS]
-        self.assertEqual(len(lines), 8)
+        self.assertEqual(len(lines), 9)
         self.assertTrue(lines[0].startswith("this project's purpose"), lines)   # its own never gives way to a shared one
         self.assertIn("(+2 more always-shown records not listed)", text)
-        self.assertNotIn("standing rule 7", text)
+        self.assertNotIn("standing rule 8", text)
 
     def test_saving_the_same_text_with_the_label_keeps_it_shown(self):
         """The documented way to label a record: the same text, its topics and the label."""
@@ -219,16 +219,16 @@ class OpenWorkTest(ReachCase):
         waiting = self.put("WAITING " + self.LONG, tier="working", rtype="handoff", back=5,
                            delivery_state="pending", expires=None)
         self.open_items(12, "newer item {} " + self.LONG, strength=3)
-        for n in range(9):
+        for n in range(10):
             self.put(f"standing {n} " + self.LONG, rtype="decision", topics=["audience:main"])
         for n in range(5):
             self.put(f"shared {n} " + self.LONG, scope="global")
             self.put(f"local {n} " + self.LONG, rtype="user-correction")
         text = self.text()
         shown = self.sections(text)
-        self.assertEqual([len(shown[part]) for part in (ALWAYS, WORK, RULES)], [8, 8, 4], text)
+        self.assertEqual([len(shown[part]) for part in (ALWAYS, WORK, RULES)], [9, 8, 4], text)
         self.assertLessEqual(len(text), 2000)
-        self.assertLessEqual(sum(line.startswith("- ") for line in text.splitlines()), 20)
+        self.assertLessEqual(sum(line.startswith("- ") for line in text.splitlines()), 21)
         self.assertTrue(shown[WORK][0].startswith(f"[pending:{waiting}] WAITING"), shown[WORK])
         self.assertTrue(shown[WORK][1].startswith("PROMISE"), shown[WORK])
         self.assertTrue(shown[WORK][1].endswith(promise[-6:]))

@@ -745,7 +745,7 @@ every device the list travels to, so set the list once they all run such a relea
 
 What a session start shows is chosen in `reach.py` (memory-system D-97), in this order:
 
-1. up to eight records labelled `audience:all` (everyone) or `audience:main` (a person's own window), this project's own
+1. up to nine records labelled `audience:all` (everyone) or `audience:main` (a person's own window), this project's own
    first, then the latest said; a line tells how many more there are;
 2. this project's open work, eight lines: promises not yet received, working or durable, and untaken deliveries first,
    latest first; then the other working records by strength and update; then durable promises older than three weeks, in
@@ -921,7 +921,7 @@ uses the key that ssh finds by itself.
 - `MEM_INJECT_MAX_CHARS`, `MEM_INJECT_MAX_BULLETS`,
   `MEM_INJECT_MAX_WORKING`, `MEM_INJECT_MAX_DURABLE`,
   `MEM_INJECT_CLEANUP_LINES`, and `MEM_INJECT_SNIPPET_CHARS` tune bounded
-  injection budgets. Defaults are 2,000 characters, 20 bullets, 8 working,
+  injection budgets. Defaults are 2,000 characters, 21 bullets, 8 working,
   4 durable (after the always-shown lines; these three are set in `reach.py`), 2 cleanup lines, and 100 characters
   per snippet. When the lines do not fit, the cleanup lines go first and the
   snippets are shortened, down to 40 characters and the always-shown ones last,
