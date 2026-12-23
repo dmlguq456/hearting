@@ -2236,7 +2236,7 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
-    # Cairn's inbox is a shared folder that can stall: the links are said before it is touched.
+    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched.
     links_first = cairn.inbox is not None and not as_json
     if links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, cairn=cairn, registered=False)

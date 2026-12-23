@@ -881,7 +881,7 @@ its work says so even when an earlier attempt of the same version was refused
 (only received stays received); a folder that cannot be listed is never taken as empty,
 and a missing or broken record is rebuilt from its waiting copy's request
 when one is there, never made anew. Nothing on the
-Cairn side fails `hearting show` or `--status`: the links and the rest of the
+Cairn side fails `hearting show` or `--status`: the page's lines and the rest of the
 output always come. A received one's copy goes at once, refused copies after
 seven days (only while no command holds the registration) and half-made ones
 after one; records stay, and what still waits is never tidied. Received on
@@ -917,7 +917,7 @@ known, now or from an earlier registration's record, and is not under a blocked
 folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
 not taken back and not placed again: its answer is still read, and its line
 says the folder was blocked afterwards. A copy or a hard link of a blocked file
-is not recognised. `hearting show` prints the links before it touches the
+is not recognised. `hearting show` prints the page's lines before it touches the
 inbox. One command waits ten seconds in all for the shared folder, whatever it
 does there (`--json`, `--status`, the refresh worker and `harness config
 status` too); then the registration waits, the line says the shared folder does

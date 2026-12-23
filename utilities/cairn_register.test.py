@@ -2704,7 +2704,8 @@ class InboxTests(CairnRegisterTests):
     def test_every_command_ends_when_the_shared_folder_does_not_answer(self):
         page = str(self.page_dir / 'index.html')
         out = self.timed(page)
-        self.assertIn('  Link (', out)
+        self.assertIn('  State: ', out)
+        self.assertNotRegex(out, r'localhost|127\.0\.0\.1')
         self.assertIn('Cairn registration waiting (v1) — ' + self.STALLED, out)
         rid = self.pointer()['registration_id']
         self.assertEqual((self.pending(), self.rec()['state'], self.rec()['reason']), ([rid], 'pending', 'inbox-stalled'))
