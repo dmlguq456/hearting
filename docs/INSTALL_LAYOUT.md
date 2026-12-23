@@ -241,6 +241,18 @@ harness install claude
   The operation records an original-checksum backup and a transaction journal.
   The legacy plugin generator is an optional distribution artifact and is not
   part of Phase 1 activation.
+- **No signature lines on commits and pull requests:** the Claude settings
+  carry `attribution` = `{"commit": "", "pr": "", "sessionUrl": false}`. It is a
+  default, not an enforced value: activation adds it only when `settings.json`
+  has no `attribution` key, a value the user wrote (any value, including a
+  partial object) stays without a conflict, and uninstall removes it only if
+  activation added it and it is unchanged. A value copied with a fresh
+  `settings.json` therefore stays after uninstall. Every registered Claude
+  worker home gets the same default when it is built; a home already built for a
+  running attempt is not rewritten. Codex has no local switch: its
+  `Co-authored-by` trailer and pull-request line follow the commit attribution
+  setting of the signed-in ChatGPT account (API-key sign-in has none), so turn
+  it off there. The OpenCode CLI adds no signature line of its own.
 - **Hook coexistence semantics** (`runtime_activation.py` merge contract):
   pre-existing user hook entries are preserved verbatim and keep their array
   position; harness entries are appended after them within each event, so on

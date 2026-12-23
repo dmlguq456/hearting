@@ -1,7 +1,7 @@
 """Upgrade migration for the user's `~/.claude/settings.json`.
 
-The managed install merges only hooks, statusLine, env, autoMemoryEnabled and idleCompaction
-into the user's file and never writes `permissions`, so Hearting does not read
+The managed install merges only hooks, statusLine, env, autoMemoryEnabled, idleCompaction
+and attribution into the user's file and never writes `permissions`, so Hearting does not read
 or judge permission settings (`harness config status` has no row for them).
 This module removes retired harness hook registrations, preserving the user's
 own settings, and carries the one default Claude reads from its global config

@@ -911,6 +911,11 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
         settings = read_json(source / 'settings.json')
         settings['enabledPlugins'] = {name: False for name in settings.get('enabledPlugins', {})}
         settings['autoMemoryEnabled'] = False
+        # No signature line on a worker's commits and pull requests, also where
+        # the user's settings do not say so yet; a value they wrote stays.
+        attribution = read_json(agent_home / 'adapters/claude/settings.json').get('attribution')
+        if attribution is not None:
+            settings.setdefault('attribution', attribution)
         settings.pop('extraKnownMarketplaces', None)
         settings.pop('statusLine', None)
         utilities_dir = agent_home / 'utilities'
