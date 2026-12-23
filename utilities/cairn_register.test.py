@@ -311,10 +311,10 @@ class CairnRegisterTests(unittest.TestCase):
     def set_modes(self, modes: str):
         self.modes.write_text(modes)
 
-    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180):
+    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180, before=None):
         return subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), str(limit), str(sweep), disk, *args],
                               cwd=self.base, capture_output=True, text=True, env={**self.env, **(extra or {})},
-                              timeout=timeout)
+                              timeout=timeout, preexec_fn=before)
 
     def start_show(self, *args, disk='ok'):
         """The real command, started and left running (its output is read with `communicate`)."""
@@ -2224,7 +2224,7 @@ class InboxTests(CairnRegisterTests):
         (self.cairn.root / 'inbox.json').unlink()
         self.show_page()
         self.cairn.open()
-        synced, seen, rename, fsync = set(), [], os.rename, os.fsync
+        synced, seen, rename, fsync = set(), self.base / 'seen', os.rename, os.fsync    # it is placed in a child process
 
         def note_sync(fd):
             synced.add(os.fstat(fd).st_ino)
@@ -2234,12 +2234,12 @@ class InboxTests(CairnRegisterTests):
             if str(src).startswith('.tmp-hreg_'):
                 [tmp] = self.cairn.unseen()
                 self.assertEqual((tmp.name, tmp.parent.name, self.cairn.bundles()), (src, 'cnn', []))
-                seen.append(({p.stat().st_ino for p in (tmp, *tmp.rglob('*'))} - synced,
-                             self.cairn.envelope(tmp)['attempt'] == self.rec()['placed']['attempt']))
+                seen.write_text(json.dumps([len({p.stat().st_ino for p in (tmp, *tmp.rglob('*'))} - synced), len(synced) > 5,
+                                            self.cairn.envelope(tmp)['attempt'] == self.rec()['placed']['attempt']]))
             rename(src, dst, **kw)
         with mock.patch.object(C.os, 'rename', note_rename), mock.patch.object(C.os, 'fsync', note_sync):
             self.look_again()
-        self.assertEqual(seen, [(set(), True)])
+        self.assertEqual(json.loads(seen.read_text()), [0, True, True])
         self.cairn.check(self.cairn.bundles()[0])
 
     def test_a_bundle_already_there_is_never_written_over(self):
@@ -2562,6 +2562,40 @@ class InboxTests(CairnRegisterTests):
         self.show_page()
         self.assertNotIn('COMPANY', json.dumps(self.cairn.check(folder)))
 
+    def test_a_page_keeps_its_artifact_id_when_the_manifest_cannot_be_read(self):
+        """Blocked folders or not: the producer's ID, or nothing is placed; never another ID for the same page."""
+        manifest = self.page_dir.parents[1] / 'manifest.json'
+        listed = json.dumps({'artifact_revisions': [
+            {'artifact_id': 'art_' + 'e' * 32, 'locator': {'path': 'artifacts/spec/index.html'}}]})
+        for walls in ([], [str(self.work / 'company')]):
+            with self.subTest(walls=len(walls)):
+                self.another_host(f'host-{len(walls)}')
+                self.set_inbox(blocked_folders=walls)
+                for body, text in (('first', listed), ('second', '{'), ('third', None)):
+                    self.make_page(self.page_dir, '실용신안 명세서 v1', body)
+                    manifest.unlink(missing_ok=True)
+                    if text is not None:
+                        manifest.write_text(text)
+                    self.show_page()
+                requests = [self.cairn.check(p) for p in self.cairn.bundles() if p.parent.name == self.host]
+                self.assertEqual({r['artifact']['id'] for r in requests}, {'art_' + 'e' * 32})
+                self.assertEqual(sorted(r['revision']['label'] for r in requests),
+                                 [f'v{n} · {self.host}' for n in (1, 2, 3)])
+        # Fixed before any registration noted its file: nothing goes until the manifest can be read again.
+        self.another_host('host-new')
+        self.set_inbox(blocked_folders=[str(self.work / 'company')])
+        (self.config / 'hearting' / 'cairn-register.json').rename(self.base / 'later.json')
+        manifest.write_text(listed)
+        self.show_page()
+        (self.base / 'later.json').rename(self.config / 'hearting' / 'cairn-register.json')
+        manifest.write_text('{')
+        self.assertIn('Not registered on Cairn (v1) — the file that gave this page its artifact ID', self.show_page().stdout)
+        self.assertEqual([p for p in self.cairn.bundles() if p.parent.name == self.host], [])
+        manifest.write_text(listed)
+        self.show_page()
+        [folder] = [p for p in self.cairn.bundles() if p.parent.name == self.host]
+        self.assertEqual(self.cairn.check(folder)['artifact']['id'], 'art_' + 'e' * 32)
+
     def test_a_producers_id_recorded_from_a_blocked_manifest_never_goes_later(self):
         wall = self.work / 'company'
         wall.mkdir()
@@ -2572,10 +2606,8 @@ class InboxTests(CairnRegisterTests):
         self.assertIn('`blocked_folders`', self.show_page().stdout)
         self.assertIn('COMPANY-ID', json.dumps(self.bundle()['first_artifacts']))    # the page's first ID, here only
         manifest.unlink()
-        self.show_page()
-        request = self.cairn.check(self.cairn.bundles()[0])
-        self.assertNotIn('COMPANY', json.dumps(request))
-        self.assertEqual(request['artifact']['id'], D.artifact_ref(str(self.page_dir), 'index.html')['artifact_id'])
+        self.assertIn('Not registered on Cairn', self.show_page().stdout)       # nor another ID in its place
+        self.assertFalse((self.cairn.root / 'incoming').exists())
 
     # -- blocked only after it was placed -----------------------------------
     def test_a_folder_blocked_after_placing_leaves_the_state_true_and_says_so(self):
@@ -2645,6 +2677,182 @@ class InboxTests(CairnRegisterTests):
         self.assertNotIn('\n\n', ''.join(first) + rest)
         self.assertEqual(len(self.cairn.bundles()), 1)
 
+    # -- a shared folder that does not answer ---------------------------------
+    STALLED = 'not placed in the Cairn inbox yet: the shared folder does not answer. Tried again at the next'
+    # Every step below the inbox waits for the flag `go`; the command waits one second for all of them.
+    STALL = ("import contextlib\nC.INBOX_SECONDS, C.HOLD_SECONDS = 1.0, 0.2\nopen_folder = C.Inbox._folder\n"
+             "@contextlib.contextmanager\ndef stalled(self, *a, **k):\n    wait_for('go', 60)\n"
+             "    with open_folder(self, *a, **k) as fd:\n        yield fd\nC.Inbox._folder = stalled")
+    # Only the second file written stalls: the bundle is half made in its unseen folder.
+    STALL_PUT = ("C.INBOX_SECONDS, C.HOLD_SECONDS = 1.0, 0.2\nput, names = C._put, []\n"
+                 "def stalled(parent, name, chunks):\n    names.append(name)\n    if len(names) == 2:\n"
+                 "        open(os.path.join(os.path.dirname(os.environ['FAKE_SSH_LOG']), 'child'), 'w').write(str(os.getpid()))\n"
+                 "        wait_for('go', 60)\n    return put(parent, name, chunks)\nC._put = stalled")
+
+    # Only the sync after the rename stalls: the bundle is placed, and its child does not come back in time.
+    STALL_SYNC = ("C.INBOX_SECONDS, C.HOLD_SECONDS = 1.0, 0.2\nfsync = os.fsync\ndef stalled(fd):\n"
+                  "    if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':\n        wait_for('go', 60)\n"
+                  "    fsync(fd)\nos.fsync = stalled")
+
+    def timed(self, *args, stall=None, **how):
+        started = time.monotonic()
+        done = self.run_show(*args, disk='py:' + (stall or self.STALL), timeout=50, **how)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertLess(time.monotonic() - started, 15)         # the stand-in stall lasts sixty seconds
+        return done.stdout
+
+    def test_every_command_ends_when_the_shared_folder_does_not_answer(self):
+        page = str(self.page_dir / 'index.html')
+        out = self.timed(page)
+        self.assertIn('  Link (', out)
+        self.assertIn('Cairn registration waiting (v1) — ' + self.STALLED, out)
+        rid = self.pointer()['registration_id']
+        self.assertEqual((self.pending(), self.rec()['state'], self.rec()['reason']), ([rid], 'pending', 'inbox-stalled'))
+        data = json.loads(self.timed(page, '--json'))
+        self.assertEqual((data['bundle']['cairn']['state'], data['bundle']['cairn']['reason']), ('pending', 'inbox-stalled'))
+        self.assertIn(self.STALLED, self.timed('--status'))
+        self.assertFalse((self.cairn.root / 'incoming').exists())
+        # The next command, once the folder answers, places it; then its answer is what cannot be read for a while.
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('pending', 'inbox-waiting'))
+        self.cairn.take()
+        self.assertIn('it was placed in the Cairn inbox, and the shared folder does not answer', self.timed('--status'))
+        self.look_again()
+        self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_all_steps_of_a_command_share_one_limit(self):
+        for name in ('one', 'two', 'three'):
+            self.show_page(self.make_page(self.reports / 'research' / name, name, name))
+        folder = C.Inbox._folder
+
+        @contextlib.contextmanager
+        def slow(inbox, *parts, **how):
+            time.sleep(20)
+            with folder(inbox, *parts, **how) as fd:
+                yield fd
+        started = time.monotonic()
+        with mock.patch.object(C, 'INBOX_SECONDS', 0.6), mock.patch.object(C.Inbox, '_folder', slow):
+            turn = self.look_again()
+            with self.here():
+                self.assertIn('(not usable now: inbox-stalled)', C.validate_user_config()['detail'])
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual([r['reason'] for r in turn.retried], ['inbox-unread'])    # the others wait for the next command
+
+    def test_a_placement_cut_off_finishes_once_and_is_never_seen_half_made(self):
+        out = self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_PUT)
+        self.assertIn(self.STALLED, out)
+        self.assertEqual((len(self.cairn.unseen()), self.cairn.bundles()), (1, []))
+        # While it still hangs, no other command places the same registration beside it.
+        self.assertEqual(self.look_again().retried, [])
+        self.assertIn('another command is sending it', self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_PUT))
+        self.assertEqual((len(self.cairn.unseen()), self.cairn.bundles()), (1, []))
+        before = self.rec()
+        attempt = before['placed']['attempt']
+        (self.base / 'flags' / 'go').touch()
+        deadline = time.monotonic() + 20
+        while 'sent_at' not in self.rec()['placed'] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        [folder] = self.cairn.bundles()
+        self.cairn.check(folder)
+        self.assertEqual((self.cairn.envelope(folder)['attempt'], self.cairn.unseen()), (attempt, []))
+        self.assertEqual([self.rec()[k] for k in ('tries', 'last_try_at')], [before[k] for k in ('tries', 'last_try_at')])
+        self.assertIn('it is in the Cairn inbox, with no answer yet', self.lines())
+        # Taken with its answer late to show, it is not placed a second time; then the answer is its own.
+        self.cairn.take()
+        result = self.cairn.result_file(folder)
+        result.rename(self.base / 'late.json')
+        self.look_again(late=600)
+        self.assertEqual(self.cairn.bundles(), [])
+        (self.base / 'late.json').rename(result)
+        self.look_again()
+        self.assertEqual((self.rec()['state'], self.rec()['status']), ('accepted', 'stored'))
+
+    def test_a_bundle_placed_whose_child_does_not_come_back_is_said_to_be_placed(self):
+        out = self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_SYNC)
+        self.assertIn('it is in the Cairn inbox, with no answer yet', out)
+        [folder] = self.cairn.bundles()
+        record = self.rec()
+        self.assertEqual((record['reason'], record['tries']), ('inbox-waiting', 1))
+        self.assertIsNotNone(C._ms(record['placed']['sent_at']))
+        # Cairn takes it, its answer late to show; the child ends. It is not placed a second time.
+        self.cairn.take()
+        result = self.cairn.result_file(folder)
+        result.rename(self.base / 'late.json')
+        (self.base / 'flags' / 'go').touch()
+        deadline = time.monotonic() + 20
+        while not self.look_again(late=600).retried and time.monotonic() < deadline:     # held until the child ends
+            time.sleep(0.05)
+        self.assertEqual((self.cairn.bundles(), self.rec()['reason']), ([], 'inbox-waiting'))
+        (self.base / 'late.json').rename(result)
+        self.look_again()
+        self.assertEqual((self.rec()['state'], self.rec()['status']), ('accepted', 'stored'))
+
+    def test_the_command_writing_at_the_same_moment_does_not_take_back_that_it_was_placed(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        fsync, after = os.fsync, []
+
+        def command_writes(fd):         # its own word, from what it read before the child wrote
+            if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':
+                record = self.rec()
+                placed = {k: v for k, v in record['placed'].items() if k != 'sent_at'}
+                self.record_file(record['registration_id']).write_text(json.dumps(
+                    {**record, 'placed': placed, 'reason': 'inbox-stalled', 'tries': 7}))
+            fsync(fd)
+
+        def here(work, seconds, **how):
+            value = work()
+            after.append(self.rec())
+            return value
+        with mock.patch.object(C, '_apart', here), mock.patch.object(C.os, 'fsync', command_writes):
+            self.look_again()
+        self.assertEqual((after[-1]['reason'], after[-1]['tries'], 'sent_at' in after[-1]['placed']),
+                         ('inbox-waiting', 7, True))
+
+    def test_a_command_called_with_its_stdin_closed_keeps_the_limit_and_the_record(self):
+        page = str(self.page_dir / 'index.html')
+        done = self.run_show(page, before=lambda: os.close(0))
+        self.assertIn('it is in the Cairn inbox, with no answer yet', done.stdout)
+        self.assertIsNotNone(C._ms(self.rec()['placed']['sent_at']))
+        self.cairn.take()
+        self.look_again()
+        self.assertEqual(self.rec()['state'], 'accepted')
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'second')
+        self.assertIn(self.STALLED, self.timed(page, stall=self.STALL_PUT, before=lambda: os.close(0)))
+        self.assertNotIn('sent_at', self.rec()['placed'])
+
+    def test_the_child_keeps_only_what_it_is_given_whatever_its_number(self):
+        code = ("import json, os, sys\nsys.path.insert(0, sys.argv[1])\nimport cairn_register as C\n"
+                "keep = tuple(int(n) for n in sys.argv[3].split(','))\nout = os.open(sys.argv[2], os.O_RDWR | os.O_CREAT)\n"
+                "os.dup2(out, 40)\nfor fd in keep:\n    os.dup2(40, fd)\n"
+                "same = lambda fd: os.path.samestat(os.fstat(fd), os.stat(sys.argv[2]))\n"
+                "def alive(fd):\n    try:\n        return bool(os.fstat(fd))\n    except OSError:\n        return False\n"
+                "seen = C._apart(lambda: [[fd for fd in range(64) if alive(fd)], [fd for fd in range(3) if alive(fd) and same(fd)],"
+                " all(same(fd) for fd in keep)], 5, keep=keep)\nos.write(40, json.dumps(seen).encode())\n")
+        for keep in ((0,), (1,), (2,), (0, 1), (0, 2), (0, 1, 2), (0, 9), (9,), (20, 30)):
+            with self.subTest(keep=keep):
+                path = self.base / 'seen.json'
+                path.unlink(missing_ok=True)
+                subprocess.run([sys.executable, '-c', code, str(HERE), str(path), ','.join(map(str, keep))], env=self.env,
+                               timeout=60, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                alive, low, kept = json.loads(path.read_text())
+                self.assertTrue(kept)
+                self.assertEqual(low, [fd for fd in keep if fd < 3])        # nothing else stands in for stdio
+                self.assertTrue({0, 1, 2, *keep} <= set(alive))
+                self.assertEqual(len(alive), len({0, 1, 2, *keep}) + 1)     # and the pipe its answer goes through
+
+    def test_a_placement_that_died_is_placed_by_the_next_command(self):
+        self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_PUT)
+        os.kill(int((self.base / 'child').read_text()), signal.SIGKILL)
+        deadline = time.monotonic() + 20
+        while not self.cairn.bundles() and time.monotonic() < deadline:
+            self.look_again(late=600)           # at once, not after the time an answer may be late
+        [folder] = self.cairn.bundles()
+        self.cairn.take(folder)
+        self.look_again()
+        self.assertEqual((self.rec()['state'], len(self.cairn.unseen())), ('accepted', 1))     # Cairn clears the rest
+
     # -- several hosts, one Cairn -------------------------------------------
     def hand_over_from(self, host: str, page=None) -> dict:
         """The request one host places for a page, with Cairn's answer read back."""
@@ -2701,7 +2909,17 @@ class DirectWayUnchangedTests(CairnRegisterTests):
             self.assertEqual((request['artifact']['id'], request['revision']['label']), (artifact, 'v1'))
             self.assertEqual(request['registration_id'], 'hreg_' + hashlib.sha256(
                 f"{artifact}\n{version}\n{request['attention']['id']}".encode()).hexdigest()[:32])
-            self.assertEqual(set(self.rec(page)) & {'source', 'placed'}, set())
+            self.assertEqual(set(self.rec(page)) & {'source', 'placed', 'metas', 'named_by'}, set())
+
+    def test_no_shared_folder_is_touched_without_an_inbox(self):
+        never = "def never(*a, **k):\n    touch('touched')\n    raise SystemExit(9)\nC._apart = C.Inbox.__init__ = never"
+        for set_up in (lambda: None, self.set_cairn):
+            set_up()
+            for args in ((str(self.page_dir / 'index.html'),), ('--status',)):
+                done = self.run_show(*args, disk='py:' + never)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.rec()['state'], 'accepted')
+        self.assertFalse((self.base / 'flags' / 'touched').exists())
 
 
 class InboxSettingTests(unittest.TestCase):
