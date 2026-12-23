@@ -3981,6 +3981,17 @@ def _print_related_section(info):
         print("  (`mem recall <six characters after …_>` finds one)")
 
 
+def _put_aside(con, ids):
+    """``{id: reason}`` of the ``ids`` tagged ``reach:search-only:<reason>``."""
+    from reach import SEARCH_ONLY_TAG
+    found = {}
+    for rid, raw in con.execute(f"SELECT id, tags FROM records WHERE id IN ({','.join('?' * len(ids))}) "
+                                "AND instr(COALESCE(tags,''), ?)", (*ids, SEARCH_ONLY_TAG)):
+        found[rid] = ", ".join(tag[len(SEARCH_ONLY_TAG):] for tag in json.loads(raw)
+                               if str(tag).startswith(SEARCH_ONLY_TAG))
+    return found
+
+
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
            include_superseded=False, gate_id=None):
@@ -4183,6 +4194,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     f"WHERE {topic_clause}", topic_params)}
                 inferred_only = set(inferred_topic_ids) - authored_hits
 
+            # A record put aside is found only here; its line says why (memory-system D-97).
+            put_aside = _put_aside(con, [row[0] for row in rows_final[:limit]])
+
             # Opt-in embedding neighbors trail the FTS results (never displace
             # them), read on this same connection. Read-only recall
             # (--no-touch) gets none: no model call, no download, no writes.
@@ -4258,7 +4272,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 {"tier": rt, "scope": rs, "type": rtype, "id": rid,
                  "delivery_state": hit_states.get(rid, "ordinary"), "body": snip,
                  **({"embedding_neighbor": True} if rid in neighbor_ids else {}),
-                 **({"inferred_topic": True} if rid in inferred_only else {})}
+                 **({"inferred_topic": True} if rid in inferred_only else {}),
+                 **({"search_only": put_aside[rid]} if rid in put_aside else {})}
                 for rt, rs, rtype, rid, snip in hits]}, sort_keys=True, ensure_ascii=False))
         else:
             if not hits:
@@ -4268,6 +4283,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if rid in neighbor_ids:
                     identifier += " (임베딩 이웃)"
                 mark = " · inferred" if rid in inferred_only else ""
+                mark += f" · search only: {put_aside[rid]}" if rid in put_aside else ""
                 if full:
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:

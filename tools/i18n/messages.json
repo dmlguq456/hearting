@@ -7606,6 +7606,10 @@
    "en": "parts {count}",
    "ko": "부분 {count}"
   },
+  "tidy.apply.reached": {
+   "en": "reach changed {count}",
+   "ko": "닿을 곳 바뀜 {count}"
+  },
   "tidy.apply.reinforced": {
    "en": "reinforced {count}",
    "ko": "강화 {count}"
@@ -8129,6 +8133,10 @@
   "tidy.undo.gone": {
    "en": "record {record} is gone",
    "ko": "{record} 기록이 없어졌습니다"
+  },
+  "tidy.undo.kept": {
+   "en": "{count} changed since and stay as they are",
+   "ko": "그 뒤 바뀐 {count}건은 그대로 두었습니다"
   },
   "tidy.undo.no_marker": {
    "en": "could not create the undo marker",

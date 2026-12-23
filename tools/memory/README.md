@@ -109,8 +109,8 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
-| `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
-| `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch. `--classification-only` removes only this project's classification rows of the batch. |
+| `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. A document with `"mode": "user-list"` is a list the user chose from (see "Where a preference came from"). Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
+| `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch (a list the user chose leaves that record and undoes the rest). `--classification-only` removes only this project's classification rows of the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
 
 ## Folder labels
@@ -626,6 +626,34 @@ rule like any other: a rule changed since, by any project's session, stays.
 matter: search finds it, and a reader that follows memory-system D-97 does not show it by itself. It is refused on a
 preference, a correction and an open obligation. A reader that does not know the tag shows the record as before.
 
+**A list the user chose from (memory-system D-89, D-97).** The other way a rule reaches every project. The user's own
+session applies one document with `mem tidy-apply <list.json>`; no other command, and no input file:
+
+```json
+{"schema_version": 1, "mode": "user-list", "batch_id": "common-rules", "answer": {"question": "S4:0123abcd", "date": "2026-12-24"},
+ "actions": [
+  {"kind": "add", "body": "Put the date in the first column of every table.", "origin": "direct",
+   "said": "2026-12-02T12:00:00+09:00", "topics": ["field:docs"]},
+  {"kind": "reach", "record_id": "<id>", "basis": "<structure.record_basis when it was listed>", "search_only": "promoted"},
+  {"kind": "reach", "record_id": "<id>", "basis": "…", "topics": ["audience:main"]}]}
+```
+
+`add` stores the text exactly as the user saw it, as one shared preference whose ground is the answer (`evidence:` for a
+rule the user once said, `origin: direct`; `approval:` for one an agent noticed, `observed`) and whose time is when it was
+first said, so later words still change it. `topics` takes labels only (`audience:`, `field:`, `unit:`, `repo:`).
+`reach` changes only where a kept record of any project reaches: the labels it gains, the tag
+`reach:search-only:<reason>`, or a lesson turned into a preference, since a lesson never reaches a worker. A list may hold
+marks alone. The whole document is checked before anything is written. An entry that no longer holds (the text is already
+shared, the record changed since it was listed, is retired, pending, or has unsettled sync variants) is skipped with its
+reason in `result.json`. A run that stopped goes on with the same command.
+
+The tidy worker cannot take this way: the runner gives its actions their own `mode` and always an input file, a list with
+an input file is refused, and so is any worker session. In a tidy batch the answer is no ground for a common rule.
+`mem tidy-undo <batch>` takes back the whole list. It never refuses all of it for one later change: labels and marks come
+off whatever else was written on the record since, and a rule that was written again since stays, with their number in the
+last line. A record with unsettled sync variants waits; run the undo again after `mem resolve`. Two machines that change one
+record before they exchange leave such variants, so run `mem sync` right before and after a list.
+
 ## Structure: topics, history, links (memory-system D-89–D-93)
 
 | Layer | Stored in | Written by | Read as |
@@ -727,7 +755,7 @@ What a session start shows is chosen in `reach.py` (memory-system D-97), in this
 
 Retired, expired, flagged, disputed and conflicted records, another project's records, a record whose `repo:` label names
 another project, and a record tagged `reach:search-only:<reason>` are never shown by themselves, in a cleanup signal
-either; `recall` and `show` still find the last kind. To have a record always shown, save the same text again with the label **and the topics it already has**
+either; `recall` and `show` still find the last kind and say why (`· search only: <reason>`). To have a record always shown, save the same text again with the label **and the topics it already has**
 (a repeated save replaces the whole topic list): `mem add durable <type> "<same text>" --topic <each topic it has> --topic
 audience:main`, with `--scope global` for a record all projects share. A line ends with `…_` and the last six characters of its id (`mem recall <six characters>` finds it), and a
 shown record is not offered again to that session as a prompt candidate.

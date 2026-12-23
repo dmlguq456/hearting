@@ -52,6 +52,23 @@ reaches.  Anything short of that is written for this project as before, with the
 ``"search_only": "done"`` on the record of a finished matter becomes the tag ``reach:search-only:done``:
 found when searched, not shown by itself.
 
+A list the user chose from (memory-system D-89, D-97) is the other way a rule reaches every project::
+
+    {"schema_version": 1, "mode": "user-list", "batch_id": "...",
+     "answer": {"question": "<id of the question>", "date": "YYYY-MM-DD"},
+     "actions": [
+       {"kind": "add", "body": "<the text the user saw>", "origin": "direct" | "observed", "said": "<ISO time>",
+        "topics": ["audience:main"], "search_only": "<reason>"},
+       {"kind": "reach", "record_id": "<id>", "basis": "<structure.record_basis when listed>",
+        "topics": ["field:lab"], "type": "preference", "search_only": "<reason>"}]}
+
+``add`` writes one shared preference whose ground is that answer, said when the user first said it.  ``reach``
+changes only where a kept record, of any project, reaches: labels it gains, the search-only tag, or a lesson turned
+into a preference (a lesson never reaches a worker).  Only the user's own session applies one, without an input
+file; the runner always gives the tidy worker's actions an input and their own mode, so that worker cannot.  The
+same undo takes back what the batch wrote and leaves what someone wrote since: a mark comes off a record that
+changed, a rule that changed stays.
+
 Order of work: the user's own choices (``input.user_choices`` plus the waiting
 folder ``decisions/pending``) first, each as one ``decision`` record unless its
 source exists; then the model's actions, which share what is left of the ten new
@@ -118,6 +135,13 @@ SEARCH_ONLY_TAG = "reach:search-only:"
 SEARCH_ONLY_REASONS = ("done",)
 # A rule or an open promise is never put out of sight.
 SEARCH_ONLY_NEVER = ("preference", "user-correction", "unresolved-obligation")
+# A list the user chose from; its answer is the ground (memory-system D-89).
+LIST_MODE = "user-list"
+LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only"},
+               "reach": {"kind", "record_id", "basis", "topics", "type", "search_only"}}
+REASON_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+QUESTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{3,127}$")
+REPO_RE = re.compile(r"^repo:\S.*$")
 
 
 class ApplyError(Exception):
@@ -282,6 +306,35 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     return _sha(json.dumps(snapshot, sort_keys=True, ensure_ascii=False)) == op["record_state"]
 
 
+def _set_reach(mem, rid: str, change, reason: str, guard, before_commit=None) -> str:
+    """Write ``change(tags, topics, type)`` to one record under the write lock; '' or why nothing was written.
+    Nothing else of the record moves: not its words, its dates or its status."""
+    con = mem.get_con()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT tags, topics, type, tier, scope FROM records WHERE id=?", (rid,)).fetchone()
+        why = "nonexistent" if row is None else guard(con)
+        if not why:
+            held = json.loads(row[0] or "[]"), json.loads(row[1] or "[]"), row[2]
+            tags, topics, rtype = wanted = change(*held)
+            why = ("unchanged" if wanted == held else
+                   "labels-overflow" if len(mem._normalize_capsule_list(topics)) < len(topics) else "")
+        if why:
+            con.rollback()
+            return why
+        con.execute("UPDATE records SET tags=?, topics=?, type=? WHERE id=?",
+                    (json.dumps(tags, ensure_ascii=False), json.dumps(topics, ensure_ascii=False), rtype, rid))
+        mem._sync_capsule_row(con, rid)
+        operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason=reason)
+        if before_commit:
+            before_commit(operation["op_id"])
+        con.commit()
+        mem._append_write_event(reason, rid, tier=row[3], scope=row[4], rtype=rtype, actor=ACTOR)
+        return ""
+    finally:
+        con.close()
+
+
 def _op_scope(op: dict) -> str:
     """Where a journal step's record lives; a step without the field is this project's."""
     return GLOBAL if op.get("scope") == GLOBAL else "project"
@@ -436,6 +489,63 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     return None
 
 
+def _list_item_problem(mem, action) -> str:
+    """Why one entry of a list the user chose is not usable, else ''."""
+    kind = action.get("kind") if isinstance(action, dict) else None
+    if kind not in LIST_FIELDS:
+        return "unknown kind"
+    if set(action) - LIST_FIELDS[kind]:
+        return "unknown field"
+    topics, why = action.get("topics", []), action.get("search_only")
+    if not isinstance(topics, list) or not all(
+            isinstance(t, str) and (AUDIENCE_RE.match(t) or REPO_RE.match(t)) for t in topics):
+        return "topics must be labels"
+    if why is not None and not (isinstance(why, str) and REASON_RE.match(why)):
+        return "search_only must be a short reason"
+    if kind == "add":
+        body = action.get("body")
+        if not isinstance(body, str) or len(body) > MODEL_BODY_MAX or not mem.quality_ok(body)[0]:
+            return "body missing, too short or too long"
+        if mem.sanitize(body)[0] != body:
+            return "body would not be stored as the user saw it"
+        if action.get("origin") not in ("direct", "observed"):
+            return "origin must be direct or observed"
+        # Without a time, words the user says later could not be known to come after it, and would never change it.
+        return "" if isinstance(action.get("said"), str) and mem.said_time(action["said"]) else (
+            "said must be a time with its zone")
+    if not all(isinstance(action.get(name), str) and action[name] for name in ("record_id", "basis")):
+        return "record_id and basis are needed"
+    if action.get("type") not in (None, "preference"):
+        return "type may only become preference"
+    return "" if topics or why or action.get("type") else "nothing to change"
+
+
+def _list_problem(mem, doc: dict, input_doc) -> str:
+    """Why a list the user chose is not applied at all, else ''. All of it is read before anything is written."""
+    if st.is_worker():
+        return "only the user's own session applies a list the user chose"
+    if input_doc is not None:
+        return "a user-list takes no input file"
+    answer, actions = doc.get("answer"), doc.get("actions")
+    try:
+        datetime.date.fromisoformat(answer["date"])
+        grounded = bool(QUESTION_RE.match(answer["question"]))
+    except (KeyError, TypeError, ValueError):
+        grounded = False
+    if not grounded:
+        return "a user-list names the answer it rests on: question and date"
+    if not isinstance(actions, list) or not actions:
+        return "a user-list needs actions"
+    seen = set()
+    for index, action in enumerate(actions):
+        why = _list_item_problem(mem, action)
+        name = "" if why else action.get("record_id") or " ".join(action["body"].split()).casefold()
+        if why or name in seen:
+            return f"action {index}: {why or 'named twice'}"
+        seen.add(name)
+    return ""
+
+
 def _user_said(input_doc: dict, ref, own: bool = False) -> tuple:
     """``("<harness>:<sid>#<hash>", times)`` when ``ref`` (``{"session", "quote"}``) quotes the user's own
     words in this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or
@@ -525,7 +635,7 @@ class Batch:
             "skipped": [], "rejected": [], "discarded_over_budget": 0,
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
             "classified": [], "candidate_links": 0, "unclassified": [], "conflict_suspected": [],
-            "dropped": [], "split_groups": 0, "common": [], "common_declined": [], "parts": 0,
+            "dropped": [], "split_groups": 0, "common": [], "common_declined": [], "parts": 0, "reached": [],
         }
         self.mode = "conversation"
         self.reapply = False
@@ -1481,6 +1591,67 @@ class Batch:
             self.result["added"].remove(new_id)
         self.result["superseded"].append({"old": old_id, "new": new_id})
 
+    # -- a list the user chose ----------------------------------------------
+
+    def apply_list(self, doc: dict) -> None:
+        """Every entry of a checked list (``_list_problem``); one that no longer holds is skipped with its reason."""
+        answer = doc["answer"]
+        self.journal.doc.update(mode=LIST_MODE, answer=answer)
+        for index, action in enumerate(doc["actions"]):
+            why = (self._list_rule(action, f"question:{answer['question']}@{answer['date']}")
+                   if action["kind"] == "add" else self._list_reach(action))
+            if why:
+                self.result["skipped"].append({"kind": action["kind"], "reason": why, "index": index})
+
+    def _list_rule(self, action: dict, ref: str) -> str:
+        mem, body, origin = self.mem, action["body"], action["origin"]
+        labels = mem.canonical_repo_topics(action.get("topics") or [])
+        source = mem.preference_source(GLOBAL, GLOBAL, labels, body)
+        con = mem.get_con()
+        try:
+            if mem.find_by_source("durable", GLOBAL, "preference", source, GLOBAL, con):
+                return "source-exists"
+        finally:
+            con.close()
+        tags = [SEARCH_ONLY_TAG + action["search_only"]] if action.get("search_only") else []
+        made, why = self._write_preference({"body": body}, {
+            "tags": tags + ["preference-origin:" + origin], "topics": labels, "subject": body, "scope": GLOBAL,
+            "links": [("evidence:" if origin == "direct" else "approval:") + ref], "said": action.get("said"),
+            "source": source}, "add")
+        if made:
+            self.result["added"].append(made[0])
+        return why
+
+    def _list_reach(self, action: dict) -> str:
+        mem, rid = self.mem, action["record_id"]
+        labels = mem.canonical_repo_topics(action.get("topics") or [])
+        mark = [SEARCH_ONLY_TAG + action["search_only"]] if action.get("search_only") else []
+        gained: dict = {}
+        op = None
+
+        def guard(con):
+            row = _row(con, rid)
+            return ("inactive" if row[5] != "active" else "pending-protected" if row[6] == "pending" else
+                    "type-protected" if row[3] in FORBIDDEN_TYPES else "conflict" if _in_v2_conflict(con, rid) else
+                    "" if structure.record_basis(con, rid) == action["basis"] else "target-changed")
+
+        def change(tags, topics, rtype):
+            held = {t.casefold() for t in topics}
+            gained.update(tags=[t for t in mark if t not in tags],
+                          topics=[t for t in labels if t.casefold() not in held],
+                          type=[rtype, action.get("type") or rtype])
+            return tags + gained["tags"], topics + gained["topics"], gained["type"][1]
+
+        def journal_write(operation_id):
+            nonlocal op
+            op = self.journal.intent(op="reach", id=rid, write_op=operation_id, **gained)
+
+        why = _set_reach(mem, rid, change, "tidy-reach", guard, journal_write)
+        if not why:
+            self.journal.done(op)
+            self.result["reached"].append(rid)
+        return why
+
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
         op = None
@@ -1527,7 +1698,7 @@ def summary_line(result: dict) -> str:
         parts.append(t("tidy.apply.over_budget", count=result["discarded_over_budget"]))
     if result["choice_over_cap"]:
         parts.append(t("tidy.apply.choice_over_cap", limit=MAX_NEW, count=result["choice_over_cap"]))
-    for key, value in (("common", len(result.get("common") or ())),
+    for key, value in (("common", len(result.get("common") or ())), ("reached", len(result.get("reached") or ())),
                        ("classified", len(result.get("classified") or ())), ("parts", result.get("parts") or 0),
                        ("candidates", result.get("candidate_links") or 0),
                        ("unclassified", len(result.get("unclassified") or ())),
@@ -1545,8 +1716,14 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         batch_id = "b-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S") + "-" + os.urandom(3).hex()
     if not BATCH_RE.match(batch_id):
         raise ApplyError(f"invalid batch_id: {batch_id!r}")
+    listed = doc.get("mode") == LIST_MODE
+    problem = _list_problem(mem, doc, input_doc) if listed else ""
+    if problem:
+        raise ApplyError(problem)
     directory = st.ensure_dir(run_dir(batch_id))
     prior_journal = Journal.load(directory)
+    if listed and prior_journal is not None and prior_journal.doc.get("mode") != LIST_MODE:
+        raise ApplyError(f"batch {batch_id} is another tidy's; give this list its own batch_id")
     was_undone = prior_journal is not None and bool(prior_journal.doc.get("undone"))
     prior = st.read_json(directory / "result.json")
     reapplying = isinstance(prior, dict) and prior.get("batch_id") == batch_id and prior.get("status") == "applying"
@@ -1554,14 +1731,18 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     # its records are out of use, so the fresh run is a real apply and its
     # journal replaces the old one, so a second undo undoes this run. A batch
     # that stopped halfway is still never replayed (a reinforce must not run
-    # twice); every other prior result keeps the already-applied return.
-    reapply = was_undone and not (isinstance(prior, dict) and prior.get("batch_id") == batch_id
-                                  and prior.get("status") not in (None, "applied", "applying"))
-    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply and not reapplying:
+    # twice); every other prior result keeps the already-applied return. A list the
+    # user chose holds no such step, so one that stopped halfway goes on where it was:
+    # what it already wrote is skipped, and its journal keeps both runs for one undo.
+    halfway = isinstance(prior, dict) and prior.get("batch_id") == batch_id and prior.get("status") not in (
+        None, "applied", "applying")
+    reapply = was_undone and (listed or not halfway)
+    if (isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply and not reapplying
+            and not (listed and halfway)):
         prior["already_applied"] = True
         return prior
     interrupted = None if reapply else prior_journal
-    if interrupted is not None and interrupted.doc.get("ops"):
+    if interrupted is not None and interrupted.doc.get("ops") and not listed:
         result = {"schema_version": SCHEMA, "batch_id": batch_id, "status": "partial",
                   "failure": st._ui_translator()("tidy.apply.interrupted"), "added": [], "choice_added": [],
                   "superseded": [], "reinforced": [], "skipped": [], "rejected": [], "preference_updated": [],
@@ -1581,6 +1762,8 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     batch.input_doc = input_doc if isinstance(input_doc, dict) else {}
     batch.reapply = reapply
     batch.load_structure_input()
+    if listed:
+        batch.mode, batch.journal = LIST_MODE, interrupted or batch.journal
     batch.result["before"] = _counts(mem)
     block_reason = None
     declared = doc.get("input_digest")
@@ -1597,11 +1780,11 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         st.atomic_write_json(directory / "result.json", {**batch.result, "status": "applying"})
     try:
         # 1. the user's own choices first: from the input, then the waiting folder. A structure
-        # batch classifies only and leaves the waiting answers to the conversation tidy (D-91).
-        pending = [] if batch.mode == "structure" else [
+        # batch and a user's list leave the waiting answers to the conversation tidy (D-91).
+        pending = [] if batch.mode != "conversation" else [
             (path, payload) for path, payload in td.list_pending()
             if td.project_origin(mem, payload.get("cwd") or cwd) == pkey]
-        queue = ([] if batch.mode == "structure" else
+        queue = ([] if batch.mode != "conversation" else
                  [(None, payload) for payload in _choice_payloads(input_doc, cwd)]) + pending
         seen = set()
         for path, payload in queue:
@@ -1613,8 +1796,11 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
             batch.write_choice(payload, path)
         written = len(batch.result["choice_added"])
         batch.result["choice_over_cap"] = max(0, written - MAX_NEW)
-        # 2. the model's actions, with what is left of the ten new records.
-        batch.apply_actions(actions, max(0, MAX_NEW - written), block_reason)
+        # 2. the model's actions, with what is left of the ten new records; or the user's list, whole.
+        if listed:
+            batch.apply_list(doc)
+        else:
+            batch.apply_actions(actions, max(0, MAX_NEW - written), block_reason)
         # 3. what changes nothing: unclassified, suspected conflicts, and the local review rows.
         if not block_reason:
             batch.finish_structure(doc)
@@ -1818,6 +2004,8 @@ def _preflight(mem, journal: Journal, markers: set, pkey: str) -> Optional[str]:
             if unsettled:  # the journal stays open for a later undo
                 return t("tidy.undo.conflict" if unsettled == "conflict" else "tidy.undo.unknown_state",
                          record=op.get("id") or op.get("source"))
+        if journal.doc.get("mode") == LIST_MODE:
+            return None  # each step is checked as it is undone: what changed since stays, the rest goes back
         done = [op for op in journal.doc["ops"] if op.get("state") == "done"]
         for op in done:
             if op["op"] in ("add", "update") and _in_v2_conflict(con, op.get("id")):
@@ -2210,6 +2398,24 @@ def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
     return _quiet(mem.supersede, rid, marker, guard=guard, allow_origin_downgrade=True)
 
 
+def _undo_reach(mem, op: dict) -> bool:
+    """Take off what this step put on the record, whatever was written on it since; safe to run again."""
+    labels = {t.casefold() for t in op["topics"]}
+    before, after = op["type"]
+    return _set_reach(mem, op["id"], lambda tags, topics, rtype: (
+        [t for t in tags if t not in op["tags"]], [t for t in topics if t.casefold() not in labels],
+        before if rtype == after else rtype), "tidy-undo-reach",
+        lambda con: "conflict" if _in_v2_conflict(con, op["id"]) else "") != "conflict"
+
+
+def _in_conflict(mem, rid: str) -> bool:
+    con = mem.get_con()
+    try:
+        return _in_v2_conflict(con, rid)
+    finally:
+        con.close()
+
+
 def _classification_rows(mem, batch_id: str, pkey: str) -> tuple:
     """``(projects holding the batch's rows, modes of this project's rows)``, read only (no store: none)."""
     if not mem.DB.exists():
@@ -2278,9 +2484,13 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
     if not all(marker.values()):
         return 1, _tidy_line(t, batch_id, t("tidy.undo.no_marker"))
     restored, deferred, found_back = 0, [], []
+    listed, kept, unsettled = journal.doc.get("mode") == LIST_MODE, 0, None
     # Every record this batch added, its add already undone on an earlier run included.
     added_here = {op["id"] for op in journal.doc["ops"] if op["op"] == "add" and op.get("state") in ("done", "undone")}
     for op in reversed(ops):
+        if listed and _in_conflict(mem, op["id"]):
+            unsettled = op["id"]  # writing now would pick one of the variants; the rest still goes back
+            continue
         if op["op"] in ("reinforce", "update", "supersede") and _settled(mem, op):
             found_back.append(op.get("old_id") or op["id"])  # finished by an earlier run: nothing written now
             op["state"] = "undone"
@@ -2317,11 +2527,18 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
             if ok:
                 ok, text = _reactivate(mem, journal, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
+        elif op["op"] == "reach":
+            ok, fail = _undo_reach(mem, op), ""
         elif _retired_into(mem, op["id"], added_here):
             ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
         else:
             ok, text = _takedown(mem, op["id"], marker[_op_scope(op)], op, journal.doc["ops"])
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
+        if not ok and listed:  # written again since the batch: that later word stays
+            op["state"] = "kept"
+            kept += 1
+            journal.flush()
+            continue
         if not ok:
             journal.flush()
             return 1, _tidy_line(t, batch_id, t("tidy.undo.stopped", count=restored, failure=fail, batch=batch_id))
@@ -2345,11 +2562,16 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
         op["state"] = "undone"
         restored += 1
         journal.flush()
+    if unsettled:
+        return 1, _tidy_line(t, batch_id, t("tidy.undo.stopped", count=restored, batch=batch_id,
+                                            failure=t("tidy.undo.conflict", record=unsettled)))
     journal.doc["undone"] = _now_iso()
     journal.flush()
     # The batch's classification goes with it (the local rows; the records are already back).
     gone = mem.structure_delete_batch(batch_id, pkey)
     note = (" · " + t("tidy.undo.already_back", records=", ".join(dict.fromkeys(found_back)))) if found_back else ""
+    if kept:
+        note += " · " + t("tidy.undo.kept", count=kept)
     if gone["topics"] or gone["candidates"]:
         note += " · " + t("tidy.apply.classified", count=gone["topics"] + gone["candidates"])
     if gone["parts"]:
