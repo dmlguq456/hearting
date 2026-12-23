@@ -6600,9 +6600,10 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closed=()):
                     if sender.get("server"):
                         # Its session is on another registered server: one bounded call takes the
                         # notice there. No duty here could deliver it, and it is not tried again.
+                        if current is None:
+                            return None  # Nowhere to note that it was told: every pass would tell it again.
                         row = dict(row, sender_notice_at=time.time(), sender_notice_receipt="server-notice-started")
-                        if current and current["ref"] == original_ref:
-                            peer_message._save_pending(row)
+                        peer_message._save_pending(row)
                         import peer_servers
                         peer_servers.tell_sender(_this_module(), row, body)
                         return row
@@ -11784,8 +11785,8 @@ def build_parser():
     p_ack.add_argument("--carrier", required=True)
     p_ack.set_defaults(func=cmd_ack)
     p_prompt = sub.add_parser("prompt")
-    p_prompt.add_argument("target", help="a session address; one not on this server is looked up on the "
-                          "registered servers, and <address>@<server> names one of them")
+    p_prompt.add_argument("target", help="a session address; a number, name or session id not on this "
+                          "server is looked up on the registered servers, and <address>@<server> names one of them")
     p_prompt.add_argument("text", nargs="?", default=None)
     p_prompt.add_argument("--body-file", default=None)
     p_prompt.add_argument("--body-stdin", action="store_true")

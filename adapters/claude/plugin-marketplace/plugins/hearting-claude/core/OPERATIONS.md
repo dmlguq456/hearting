@@ -4048,7 +4048,10 @@ server goes to this server exactly as before and no other server is asked. One t
 here holds (a number whose session ended here counts as such) is looked up on every other
 registered server at once: one match is sent, two or more send nothing and print the
 addresses to choose from, and servers that could not be asked are named. `<address>@<server>`
-(`74@mpwav`, `claude:<sid>@mpwav`) names one server and asks only that one.
+(`74@mpwav`, `claude:<sid>@mpwav`) names one server and asks only that one. Only a number, a
+name or a session id is looked up that way. A window address (`w1:p1`, `%0`) without
+`@<server>` means this server's window even while no session is in it: each server numbers its
+own windows, so it is kept here for the runner as before, and `<window>@<server>` crosses.
 The receiving server delivers it as its own: its records resolve the address, seal the
 message, hold the one delivery duty and the exact receipt; the sender keeps a ledger row and
 no pending copy. The window shows the sender's server after its number (`— [74] @moving4`),
@@ -4059,10 +4062,13 @@ a command line and no path has to exist on both servers. Only ssh that is alread
 used (`BatchMode`, strict host keys, no known-hosts write); no key or login is copied.
 Each call has a fixed limit (8 seconds to look up, 15 to send). A server that is off, closed
 to ssh, without Hearting, on a release that predates this, or without that session is named
-with its reason, the exit is non-zero, and nothing is recorded as sent; a send that timed out
-is `unverified`, because it may have arrived. When the receiving server cannot open ssh back,
+with its reason, the exit is non-zero, and nothing is recorded as sent. "Not sent" is said only
+when ssh itself reports that the command did not run there; a send that timed out or whose
+connection broke off is `unverified`, because it may have arrived, and the same text sent again
+can go in twice once that session has taken it. When the receiving server cannot open ssh back,
 the send says so. The one-hour and ended-recipient notices go back over one such call, tried
-once, with its outcome in the message row's `sender_notice_receipt`. Not covered: a request
+once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
+read, none is sent. Not covered: a request
 or report (`request <address>@<server>` is refused by name), `watch`, and a first input to a
 window with no session yet.
 

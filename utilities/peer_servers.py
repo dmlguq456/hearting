@@ -2,9 +2,10 @@
 """Peer messages between the user's registered servers: one bounded ssh call each way.
 
 ``peer-steward prompt`` looks an address up on this server first and, when no session here
-answers to it, asks the other servers in the compute-host inventory
-(``compute-hosts.yaml``, read through ``compute-hosts.py``). ``<address>@<server>`` names one
-server and asks only that one.
+answers to that number, name or session id, asks the other servers in the compute-host
+inventory (``compute-hosts.yaml``, read through ``compute-hosts.py``). ``<address>@<server>``
+names one server and asks only that one. A window address (``w1:p1``, ``%0``) crosses only that
+way: every server numbers its own windows, so the same one elsewhere is another window.
 
 The receiving server does everything it does for a message sent there: ``peer-steward
 __arrive`` resolves the address in its own records, seals the message with the sender's
@@ -61,6 +62,7 @@ _NEVER_A_NAME = re.compile(r"(?:\[[0-9a-fA-F]{2}\]|(?:claude|codex|opencode):[^\
 _WORDS = {
     "server-unreachable": "that server is off or cannot be reached",
     "server-no-answer": "no answer in time",
+    "connection-lost": "the connection broke off",
     "ssh-not-open": "ssh to it is not open",
     "ssh-host-key-unknown": "its ssh host key is not known",
     "no-hearting-there": "Hearting is not installed there",
@@ -70,6 +72,16 @@ _WORDS = {
     "no-such-session": "no session has that address there",
     "target-session-ended": "that session has ended there",
 }
+# What ssh, or the proxy command it connects through, says last when it never ran the command
+# there. Any other failed call leaves open whether the text arrived.
+_NEVER_RAN = (
+    ("ssh-not-open", re.compile(r": Permission denied \(|Too many authentication failures")),
+    ("ssh-host-key-unknown", re.compile(r"^Host key verification failed", re.M)),
+    ("server-unreachable", re.compile(r"^(?:[\w.-]+: (?:connect to host |Could not resolve hostname )|"
+                                      r"kex_exchange_identification: |banner exchange: |"
+                                      r"Connection timed out during banner exchange)", re.M)),
+)
+_MAYBE_ARRIVED = frozenset(("server-no-answer", "server-answer-unreadable", "connection-lost"))
 _HOSTS = []
 
 
@@ -119,11 +131,8 @@ def _why(done):
     if done.returncode == 255:
         if error.splitlines()[-1:] == ["timed out"]:
             return "server-no-answer"
-        if "Permission denied" in error:
-            return "ssh-not-open"
-        if "Host key verification failed" in error or "host key is known" in error:
-            return "ssh-host-key-unknown"
-        return "server-unreachable"
+        said = "\n".join(error.splitlines()[-2:])
+        return next((reason for reason, line in _NEVER_RAN if line.search(said)), "connection-lost")
     if done.returncode in (126, 127) or "no utility named" in error:
         return "no-hearting-there"
     return "hearting-too-old" if "invalid choice" in error else "server-answer-unreadable"
@@ -191,7 +200,7 @@ def prompt(steward, args, body, identity, reason, *, from_identity, from_name):
     """Send ``body`` to a session on another registered server, or None to go on here.
 
     None keeps every local result: the session is here, the address is ambiguous or unreadable
-    here, no other server is registered, or no other server knows the address."""
+    here or names a window of this server, no other server is registered, or none knows it."""
     session = None
     if identity is not None and not reason:
         if not identity.get("session_id") or not _SESSION_ADDRESS.fullmatch(args.target):
@@ -213,8 +222,8 @@ def prompt(steward, args, body, identity, reason, *, from_identity, from_name):
     head, sep, named = args.target.rpartition("@")
     if session is None and sep and _NEVER_A_NAME.fullmatch(head) and _SERVER.fullmatch(named):
         return _not_sent(steward, args, body, "server-not-registered", named, from_identity, from_name)
-    if not others:
-        return None
+    if not others or peer_address.is_pane_address(args.target):
+        return None  # a window number means this server's window, with a session in it yet or not
     found, without = _search(others, args.target, session)
     crowded = [name for name, why in without.items() if why.endswith("-ambiguous")]
     moved = [row for row in found if session == [row[1].get("harness"), row[1].get("session_id")]]
@@ -250,8 +259,8 @@ def _not_sent(steward, args, body, reason, server, from_identity, from_name, *, 
     if outcome == "false":
         _say("notice.servers.not_sent", "not sent: {server} - {why}", server=server, why=words(reason))
     else:
-        _say("notice.servers.unknown", "not confirmed: {server} - {why}; it may or may not have arrived", server=server,
-             why=words(reason))
+        _say("notice.servers.unknown", "not confirmed: {server} - {why}; it may or may not have arrived. Sent again, the "
+             "same text can go in twice if that session has already taken it", server=server, why=words(reason))
     return 5
 
 
@@ -270,7 +279,7 @@ def _send(steward, args, body, server, host, address, expect, own, *, from_ident
     outcome, to = answer.get("prompted"), answer.get("to")
     if outcome not in ("true", "queued", "unverified") or not isinstance(to, dict) or not answer.get("ref"):
         reason = str(answer.get("unanswered") or answer.get("reason") or "server-answer-unreadable")
-        unknown = reason in ("server-no-answer", "server-answer-unreadable") or outcome == "unverified"
+        unknown = reason in _MAYBE_ARRIVED or outcome == "unverified"
         return _not_sent(steward, args, body, reason, server, from_identity, from_name,
                          outcome="unverified" if unknown else "false")
     typed, reason, harness = "%s@%s" % (address, server), str(answer.get("reason") or ""), str(to.get("harness"))

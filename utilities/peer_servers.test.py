@@ -27,6 +27,15 @@ name = argv[-2].split("@")[-1].split(".")[0]
 way = json.load(open(root + "/ways.json")).get(os.environ["FAKE_SERVER"] + ">" + name, "open")
 if way == "off":
     sys.stderr.write("ssh: connect to host %s port 22: Connection timed out\n" % name); sys.exit(255)
+if way == "refused":
+    sys.stderr.write("ssh: connect to host %s port 22: Connection refused\r\n" % name); sys.exit(255)
+if way == "proxied":     # a system ssh_config that connects through a proxy command
+    sys.stderr.write("sss_ssh_knownhostsproxy: connect to host %s port 22: Connection refused\n"
+                     "Connection closed by UNKNOWN port 65535\r\n" % name); sys.exit(255)
+if way == "silent":
+    sys.stderr.write("Connection timed out during banner exchange\nConnection to UNKNOWN port 65535 timed out\n"); sys.exit(255)
+if way == "nowhere":
+    sys.stderr.write("ssh: Could not resolve hostname %s: Name or service not known\r\n" % name); sys.exit(255)
 if way == "closed":
     sys.stderr.write("u@%s: Permission denied (publickey).\n" % name); sys.exit(255)
 if way == "key":
@@ -36,7 +45,10 @@ if way == "hang":
 home = root + "/" + name
 env = {"HOME": home, "PATH": os.environ["PATH"], "FAKE_ROOT": root, "FAKE_SERVER": name,
        "PYTHONPYCACHEPREFIX": os.environ["PYTHONPYCACHEPREFIX"], "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"}
-sys.exit(subprocess.run(["sh", "-c", argv[-1]], env=env).returncode)
+done = subprocess.run(["sh", "-c", argv[-1]], env=env, stdout=subprocess.DEVNULL if way == "cut" else None)
+if way == "cut":         # the command ran there; its answer never came back
+    sys.stderr.write("client_loop: send disconnect: Broken pipe\r\n"); sys.exit(255)
+sys.exit(done.returncode)
 '''
 
 # One server's `hearting run peer-steward …`: the real command over that server's session table.
@@ -49,7 +61,9 @@ if os.path.exists(home + "/old"):
     sys.stderr.write("peer-steward: error: argument cmd: invalid choice: '__arrive'\n"); sys.exit(2)
 live = json.load(open(home + "/live.json"))
 peer_address.native_sessions = lambda: peer_address.NativeSessions(
-    {"harness": h, "sid": s, "pid": 0, "env": {"HERDR_PANE_ID": p}, "binding": None} for h, s, p, _n in live)
+    {"harness": h, "sid": s, "pid": 0, "binding": None,
+     "env": {"TMUX_PANE": p, "TMUX": peer_address._tmux_default_socket() + ",1,0"} if p[0] == "%" else {"HERDR_PANE_ID": p}}
+    for h, s, p, _n in live)
 peer_address.presence = lambda h, s, **kw: "present" if any(r[:2] == [h, s] for r in live) else "absent"
 peer_address._service_hosted = lambda pid: False
 peer_address._registry_name = lambda h, s: next((r[3] for r in live if r[:2] == [h, s]), None)
@@ -76,6 +90,14 @@ elif argv[0] == "overdue":   # one runner look at a message nobody took for an h
     steward.peer_message._save_pending(dict(row, created=time.time() - 3700))
     for _ in range(2):
         steward._ensure_sender_delay_notice_if_due(steward.peer_message._read_pending(argv[1]))
+elif argv[0] == "passes":    # the runner's own look at one message, four times over
+    import peer_servers
+    told, store = [], steward.peer_obligations.ObligationStore()
+    peer_servers.tell_sender = lambda *a: told.append(a)
+    steward._FLUSH_STUCK_HOURS, steward._pass_lifetime = 0, lambda *a: "live"
+    for _ in range(4):
+        steward._resume_message_obligation(store.get(steward._message_obligation_id(argv[1])), store)
+    print(json.dumps({"told": len(told), "reason": store.get(steward._message_obligation_id(argv[1]))["observation"]["reason"]}))
 elif argv[0] == "row":
     print(json.dumps(steward.peer_message._read_pending(argv[1])))
 elif argv[0] == "ready":
@@ -192,13 +214,33 @@ class PeerServersTest(unittest.TestCase):
                     self.assertEqual(row["state"], "received")
 
     def test_every_address_form_with_and_without_its_server(self):
-        for target in ("2b", "[2b]", "clearnote", "claude:" + BOB, "wB:pB3", "2b@mpwav", "[2b] @mpwav",
+        for target in ("2b", "[2b]", "clearnote", "claude:" + BOB, "2b@mpwav", "[2b] @mpwav",
                        "clearnote@MPWAV", "claude:%s@mpwav" % BOB, "wB:pB3@mpwav"):
             with self.subTest(target=target):
                 sent = self.prompt(target, "to " + target)
                 self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
                 self.assertIn("server=mpwav", sent.stdout)
-        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 10)
+        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 9)
+
+    def test_a_window_address_means_this_server_until_a_server_is_named(self):
+        for pane in ("%0", "wZ:p9"):
+            with self.subTest(pane=pane):
+                self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"]], {"74": ("claude", ALICE)})
+                self.server("mpwav", [["claude", BOB, pane, "clearnote"]], {"2b": ("claude", BOB)})
+                before = len(self.calls())
+                sent = self.prompt(pane, "for the window here " + pane)
+                ref = re.search(r"^prompted=unverified reason=target-pane-unresolved ref=([0-9a-f]{32})\n$", sent.stdout)[1]
+                self.assertEqual(len(self.calls()), before)       # nobody else was even asked
+                self.assertEqual(self.take("mpwav", "claude:" + BOB), [])
+                # A session opens in that window here: the runner binds the kept message to it, as before.
+                self.server("moving4", [["claude", ALICE, "wA:pA1", "lead"], ["claude", CAROL, pane, "new"]],
+                            {"74": ("claude", ALICE)})
+                self.run_on("moving4", None, "passes", ref)
+                got, = self.take("moving4", "claude:" + CAROL)
+                self.assertTrue(got["text"].startswith("for the window here " + pane + "\n\n"))
+                self.assertIn("server=mpwav", self.prompt(pane + "@mpwav", "for the window there").stdout)
+                self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+                self.server("moving4", [], {})
 
     def test_a_session_here_is_never_looked_up_elsewhere(self):
         self.server("mpwav", [["claude", BOB, "wB:pB3", "lead"]], {"74": ("claude", BOB)})
@@ -246,7 +288,9 @@ class PeerServersTest(unittest.TestCase):
         self.assertEqual(self.kept("moving4") + self.calls(), [])
 
     def test_a_server_that_does_not_answer_says_why_and_nothing_counts_as_sent(self):
-        for way, reason in (("off", "server-unreachable"), ("closed", "ssh-not-open"), ("key", "ssh-host-key-unknown")):
+        for way, reason in (("off", "server-unreachable"), ("refused", "server-unreachable"),
+                            ("proxied", "server-unreachable"), ("silent", "server-unreachable"),
+                            ("nowhere", "server-unreachable"), ("closed", "ssh-not-open"), ("key", "ssh-host-key-unknown")):
             with self.subTest(way=way):
                 self.ways({"moving4>mpwav": way})
                 sent = self.prompt("2b@mpwav")
@@ -260,6 +304,16 @@ class PeerServersTest(unittest.TestCase):
         ledger = [json.loads(line) for path in (self.root / "moving4").glob(".local/state/**/peer-messages/20*/*.jsonl")
                   for line in path.read_text().splitlines()]
         self.assertEqual({row["delivery"]["status"] for row in ledger}, {"unknown"})
+
+    def test_a_connection_that_breaks_off_is_not_called_unsent(self):
+        self.ways({"moving4>mpwav": "cut"})
+        sent = self.prompt("2b@mpwav")
+        self.assertEqual((sent.returncode, sent.stdout), (
+            5, "prompted=unverified reason=connection-lost target=2b@mpwav server=mpwav\n"))
+        self.assertEqual(len(self.kept("mpwav")), 1)     # it did arrive
+        self.assertIn("not confirmed: mpwav - the connection broke off; it may or may not have arrived. "
+                      "Sent again, the same text can go in twice if that session has already taken it", sent.stderr)
+        self.assertNotIn("not sent", sent.stderr)
 
     def test_a_server_that_hangs_ends_within_its_limit(self):
         self.ways({"moving4>cnn": "hang"})
@@ -287,6 +341,17 @@ class PeerServersTest(unittest.TestCase):
         self.assertIn("Your peer message ref %s is still pending" % ref, notice["text"])
         self.assertEqual(notice["refs"], ["delay-notice:" + ref, ref])
         self.assertEqual(notice["from"]["server"], "mpwav")
+
+    def test_repeated_runner_passes_tell_the_other_server_once_at_most(self):
+        passes = lambda ref: json.loads(self.run_on("mpwav", None, "passes", ref).stdout)  # noqa: E731
+        ref = re.search(r"ref=([0-9a-f]{32})", self.prompt("2b", "damaged").stdout)[1]
+        path, = self.kept("mpwav")
+        sealed = path.read_text()
+        path.write_text(sealed[:40])                     # its record cannot be read: nowhere to note the notice
+        self.assertEqual(passes(ref), {"told": 0, "reason": "pending-row-unreadable"})
+        path.write_text(sealed)
+        self.assertEqual(passes(ref)["told"], 1)
+        self.assertEqual(passes(ref)["told"], 0)
 
 
 if __name__ == "__main__":

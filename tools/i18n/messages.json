@@ -5782,6 +5782,10 @@
    "en": "next: nothing to resend - {server} delivers ref={ref} once that session can take input",
    "ko": "다음: 다시 보낼 것 없음 - 그 세션이 입력을 받을 수 있게 되면 {server}이(가) ref={ref}을(를) 전달합니다"
   },
+  "notice.servers.connection_lost": {
+   "en": "the connection broke off",
+   "ko": "연결이 중간에 끊김"
+  },
   "notice.servers.hearting_too_old": {
    "en": "its Hearting does not take messages from other servers yet",
    "ko": "그 서버의 하팅이 아직 다른 서버의 글을 받지 못하는 판"
@@ -5843,8 +5847,8 @@
    "ko": "그 세션은 그 서버에서 끝남"
   },
   "notice.servers.unknown": {
-   "en": "not confirmed: {server} - {why}; it may or may not have arrived",
-   "ko": "확인 안 됨: {server} - {why}. 도착했는지 알 수 없습니다"
+   "en": "not confirmed: {server} - {why}; it may or may not have arrived. Sent again, the same text can go in twice if that session has already taken it",
+   "ko": "확인 안 됨: {server} - {why}. 도착했는지 알 수 없습니다. 받는 세션이 이미 가져갔다면 같은 글을 다시 보낼 때 두 번 들어갈 수 있습니다"
   },
   "open.ambiguous": {
    "en": "Several artifacts match; add more words to narrow it.",
