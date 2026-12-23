@@ -36,6 +36,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools" / "memory" / "tests"))
 import fixture_env  # noqa: E402
 import herdr_recovery as rec  # noqa: E402
+from tidy_isolation import bytecode_env  # noqa: E402
 
 HARNESS = ROOT / "tools" / "install" / "harness.sh"
 MEM = ROOT / "tools" / "memory" / "mem.py"
@@ -77,6 +78,14 @@ case "$1 $2" in
 esac
 echo "DESCRIPTION"; exit 0
 """
+
+
+def keep_runner_bytecode(env: dict) -> None:
+    """fixture_env turns bytecode off; the test runner's own folder is private to this suite."""
+    chosen = bytecode_env()
+    if "PYTHONPYCACHEPREFIX" in chosen:
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.update(chosen)
 
 
 def tree_state(root: Path) -> list:
@@ -164,7 +173,8 @@ class Fixture(unittest.TestCase):
                     "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex"),
                     "HEARTING_RECOVERY_IDENTITY": identity or f"host-{name}", "HEARTING_SENTINEL": str(self.sentinel),
                     "HEARTING_FAKE_OC_DIR": str(base / "oc"), "TMPDIR": str(base / "tmp"), "AGENT_HOME": str(ROOT),
-                    "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"})
+                    "LANG": "C.UTF-8"})
+        keep_runner_bytecode(env)
         return {"base": base, "env": env}
 
     @staticmethod
@@ -1259,6 +1269,7 @@ class ExchangeFixture(Fixture):
                     "XDG_STATE_HOME": str(self.root / f"state-{name}"), "TMPDIR": str(self.root / "tmp-mem")})
         (self.root / "memhome").mkdir(exist_ok=True)
         (self.root / "tmp-mem").mkdir(exist_ok=True)
+        keep_runner_bytecode(env)
         if remote:
             env.update({"MEM_SYNC_DIR": str(self.root / f"exchange-{name}.git"), "MEM_SYNC_REF": "refs/heads/memory-v2",
                         "MEM_SYNC_REMOTE": "1", "MEM_SYNC_REMOTE_URL": str(self.remote)})

@@ -4247,9 +4247,9 @@ The exact session obligation remains stored when a bounded observer times out or
 the existing startup/reconnect path replaces only that observer under its existing claim.
 The obligation runner reads native session status once per existing pass, and when it is woken
 between passes, and wakes matching observers. After a pass it rests as long as that pass took,
-at most 30 seconds (5 while an armed watch's result waits on bound work); a new duty wakes it,
-and a wake inside that rest runs the new duty, notices and the messages of running sessions
-without a whole pass. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
+at most 30 seconds (5 from when an armed watch's result waits on bound work); a new duty or
+completion record wakes it, and a wake inside that rest runs the new duty, the completions
+recorded since the pass, notices and the messages of running sessions without a whole pass. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
 writes one receipt; working, unreadable, and unknown states write none. `join`/`status`/`ack`
 report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
 location hint, not identity. Shared readiness remains target-bound and cannot settle a watch
