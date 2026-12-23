@@ -124,8 +124,9 @@ class MessageQuestionFixture:
         store.update(duty["id"], observation={"transfer_ref": ref, "transfer_bindings": {ref: producer}})
         return text, ref, recipient
 
-    def courier(self, signal):
-        """Run the real retained courier with only native census/RPC/I/O replaced."""
+    def courier(self, signal, to=None):
+        """Run the real retained courier with only native census/RPC/I/O replaced. ``to``: the
+        ``(harness, sid)`` whose window this pass can reach (the asking session's own otherwise)."""
         from split_module_fixture import patch_split
         import codex_queue_delivery as queue
         import codex_queue_dispatch
@@ -142,7 +143,7 @@ class MessageQuestionFixture:
             self.bodies.append(Path(args.body_file).read_text(encoding="utf-8").rstrip("\n"))
             return real_prompt(args, **kwargs)
         runner.cmd_prompt = prompt
-        harness, sid = signal["harness"], signal["session_id"]
+        harness, sid = to or (signal["harness"], signal["session_id"])
         pane = "fixture:p1"
         resolved = {"pane": pane, "harness": harness, "session_id": sid,
                     "name": "fixture", "state": "idle"}
@@ -196,7 +197,8 @@ class MessageQuestionFixture:
                 mock.patch.object(runner.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(inventory))),
                 mock.patch.object(session_shell, "exact_binding", side_effect=exact_binding),
                 mock.patch.object(session_shell, "control", side_effect=control),
-                mock.patch.object(peer_address, "presence", return_value="present"),
+                mock.patch.object(peer_address, "presence", side_effect=lambda want_harness, want_sid, **_kwargs:
+                    "present" if to is None or (want_harness, want_sid) == to else "absent"),
                 mock.patch.object(queue, "_rpc", side_effect=rpc),
                 mock.patch.object(queue, "_known_consumed", return_value=None),
                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=self.root / "fixture.sock"),

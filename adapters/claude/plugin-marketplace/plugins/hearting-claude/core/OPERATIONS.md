@@ -3563,18 +3563,26 @@ user's response directly owns the release record. `hearting run questions` lists
 waits Fleet's QUESTIONS view shows, with each question, choices and recommended answer;
 the steward obtains the person's decision through the appropriate question surface,
 then sends the chosen answer with `hearting run questions answer <id>`, the same
-release path Fleet uses. `hearting run questions close <id>` withdraws the asking session's
-own question; one whose asker is proved ended with no live successor (ownerless) can also be
+release path Fleet uses. A registered question belongs to the session that asked it until that
+session is proved ended, and then to the first session its seat went on to that has not ended
+(12-23), across harnesses too; with all of them ended, to the last. A conversation a confirmed
+`/clear` (Codex `/new`) replaced counts as ended. A handover on record moves no
+question by itself: one not accepted, refused or taken back, and an old window that goes on
+working, leave it where it was asked. The session that holds it is listed as its owner, gets the
+answer once and closes the question as its own; an answer an earlier session already received
+stays there. While an end cannot be told, the answer waits. A session that did not ask receives
+the question's words with the answer, on one line cut at a fixed length. `hearting run questions close <id>` withdraws a question of the session that holds
+it; one whose holder is proved ended (ownerless) can also be
 closed by another session or a person at a shell, which stays on its record. An answer still
 on its way to an ownerless question is withdrawn with it and its delivery ended; a received
-one stays. While the asker's end cannot be verified, the close is refused as exactly that.
+one stays. While the holder's end cannot be verified, the close is refused as exactly that.
 Nothing closes by itself.
 Ordinary message questions are registered by `hearting run questions ask`; their
-private S4 source belongs to the exact harness and session, even when several
+private S4 source is stored under the exact harness and session that asked, even when several
 sessions share one project or pane seat. Replacing a question affects only that
 session. A registered question takes words beside its choices (11-22): the person may pick a
 choice and add text, or send text alone, in the answer forms that already exist (`[value, text]`,
-text only), and the delivery to the asking session shows both; `questions answer --choice N` is
+text only), and the delivery to the session that holds the question shows both; `questions answer --choice N` is
 unchanged. What is to be chosen is registered with `--choice`, not listed in the question's
 text; what a choice means may go under its name with `--choice-description N=WORDS` (11-27,
 optional, 1-based). A single native question call registers its options' descriptions the same
@@ -3585,7 +3593,7 @@ ordinary peer notice closes neither kind of wait. Direct input closes a message
 question with choices only as one in-range choice number or a choice's own
 wording; other input stays an ordinary prompt with the question open, and a
 claimed Fleet answer awaiting delivery stays the answer over later direct input.
-When the asking session itself records the answer with `questions answer`, the question
+When the session that holds the question itself records the answer with `questions answer`, the question
 closes and nothing is delivered back to that session; an answer picked in Fleet or the
 panel, or recorded by another session or an unidentified caller, is delivered.
 

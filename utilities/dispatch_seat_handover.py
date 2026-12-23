@@ -2188,6 +2188,25 @@ def _observe_recipient(question, *, metadata, jobs, session, harness, read_conte
                                    "handover-unreadable:" + str(exc))
 
 
+def seat_way(session, harness, *, read_context=None):
+    """``((harness, sid), ...)``: this session, then each that took its seat on by a confirmed handover, the last
+    being ``resolve_recipient("provenance")``'s answer; None while the lineage cannot be read."""
+    end = resolve_recipient("provenance", session=session, harness=harness, read_context=read_context)
+    if end.state == "unreadable":
+        return None
+    way = [(harness, session)]
+    if end.state == "confirmed":
+        try:
+            onward = dict(_pass_lineage_graph(read_context).seat_edges)
+        except (OSError, ValueError, TypeError):
+            return None
+        vertex = way[0] if way[0] in onward else ("", session)     # a legacy row names no harness
+        while vertex in onward and len(way) <= len(onward):
+            vertex = onward[vertex]
+            way.append(vertex)
+    return tuple(way)
+
+
 # Who holds each owner row's job now is a pure function of the row and one lineage graph. A graph
 # is one object for as long as the ledgers keep their incarnation, so the answers are kept on it
 # (this one slot) and a row that did not change, under a lineage that did not change, is not
@@ -2452,15 +2471,16 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
             source_harness = next((name for name in HARNESSES
                 if parent_completion(name).get("carrier") == record.get("recipient_kind")), None)
             jobs, lineage = session_notice.pending_lineage(record, source_harness, storage_key, jobs)
-            # A message question is addressed to its original native consumer.
-            # Ordinary notices retain their existing proven successor semantics.
+            # A question's answer stays stored under the session that asked and goes to the one
+            # that holds its seat now.
             if "answer_binding" in receipt:
                 answer = receipt["answer_binding"]
                 if (answer["harness"] != source_harness or answer["session_id"] != storage_key
                         or lineage != {"kind": "provenance", "harness": source_harness,
                                        "session_id": storage_key}):
                     return None
-                return source_harness, storage_key
+                import human_wait_state
+                return human_wait_state.message_holder(answer, read_context=read_context)
             return _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
             return None

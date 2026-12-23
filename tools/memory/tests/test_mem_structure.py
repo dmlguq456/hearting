@@ -743,6 +743,83 @@ class ReadTest(StructureCase):
         return page, json.loads(raw.replace("<\\/", "</"))
 
 
+class VocabularyTest(StructureCase):
+    """The topic list a tidy worker names records from: inferred names shown as such, near ones first."""
+
+    def vocabulary(self, ids=()):
+        code = ("import json, sqlite3, sys; sys.path.insert(0, sys.argv[1]); import mem, structure; "
+                "con = sqlite3.connect(mem.DB); print(json.dumps(structure.topic_vocabulary("
+                "mem, con, mem.project_key(), ids=json.loads(sys.argv[2])), ensure_ascii=False))")
+        result = self.iso.run([sys.executable, "-c", code, str(MEM.parent), json.dumps(list(ids))], cwd=self.proj)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def infer(self, rid, topics):
+        con = self.db()
+        try:
+            for n in range(0, len(topics), structure.MAX_INFERRED_TOPICS):
+                done = structure.add_inferred(con, rid, "b-seed", project_key=self.pkey(), mode="structure",
+                                              basis=structure.record_basis(con, rid), topics=topics[n:])
+                self.assertEqual(done["error"], "")
+            con.commit()
+        finally:
+            con.close()
+
+    def test_inferred_names_are_listed_and_marked(self):
+        a = self.seed("Ledger totals are rounded at the end.", "--topic", "ledger-rounding")
+        b = self.seed("Printer trays are refilled on Mondays.")
+        self.infer(a, ["month-close"])
+        self.infer(b, ["printer-trays", "ledger-rounding"])
+        listed = {entry["topic"]: entry for entry in self.vocabulary()}
+        self.assertEqual(listed, {
+            "ledger-rounding": {"topic": "ledger-rounding", "count": 1, "types": {"decision": 1},
+                                "samples": ["Ledger totals are rounded at the end."]},
+            "month-close": {"topic": "month-close", "count": 1, "inferred": True,
+                            "samples": ["Ledger totals are rounded at the end."]},
+            "printer-trays": {"topic": "printer-trays", "count": 1, "inferred": True,
+                              "samples": ["Printer trays are refilled on Mondays."]}})
+
+    def test_a_small_near_topic_comes_before_a_large_unrelated_one(self):
+        for n in range(4):
+            self.seed(f"Harbour cranes note number {n}.", "--topic", "harbour-cranes")
+        self.infer(self.seed("Printer trays jam when the paper is damp."), ["printer-trays"])
+        self.infer(self.seed("Invoices leave on the first working day."), ["invoice-dispatch"])
+        jam = self.seed("The second printer needs new trays.")
+        bill = self.seed("Two invoices were posted late.")
+        self.assertEqual(self.vocabulary()[0]["topic"], "harbour-cranes")
+        near = [entry["topic"] for entry in self.vocabulary([jam, bill])]
+        self.assertEqual(set(near[:2]), {"printer-trays", "invoice-dispatch"})
+        self.assertEqual(near[2], "harbour-cranes")
+
+    def test_the_entry_and_byte_limits_hold(self):
+        names = ("harbour", "printer", "invoice", "archive", "garden", "ledger", "kitchen", "window")
+        short = [self.seed(f"Notes about the {name} in spring.") for name in names]
+        for name, rid in zip(names, short):
+            self.infer(rid, [f"{name}-{m}" for m in range(12)])
+        listed = self.vocabulary(short[-1:])
+        self.assertEqual(len(listed), 80)
+        self.assertEqual({entry["topic"] for entry in listed[:12]}, {f"window-{m}" for m in range(12)})
+        long = [self.seed(f"{n}번 창고의 " + "아주 긴 제목을 가진 기록 " * 8) for n in range(6)]
+        for n, rid in enumerate(long):
+            self.infer(rid, [f"창고-{n}-{m}-" + "가" * 40 for m in range(12)])
+        listed = self.vocabulary(long)
+        self.assertLess(len(listed), 80)
+        self.assertLessEqual(len(json.dumps(listed, ensure_ascii=False).encode("utf-8")), structure.VOCABULARY_BYTES)
+
+    def test_a_project_without_inferred_names_keeps_its_list(self):
+        big = [self.seed(f"Harbour cranes note number {n}.", "--topic", "harbour-cranes") for n in range(3)]
+        small = self.seed("Printer trays jam when the paper is damp.", "--topic", "printer-trays")
+        # The date, not the store's insert order, picks the newest two sample titles.
+        for n, rid in enumerate([*big, small]):
+            self.sql("UPDATE records SET updated=? WHERE id=?", (f"2026-01-0{n + 1}", rid))
+        expected = [{"topic": "harbour-cranes", "count": 3, "types": {"decision": 3},
+                     "samples": ["Harbour cranes note number 2.", "Harbour cranes note number 1."]},
+                    {"topic": "printer-trays", "count": 1, "types": {"decision": 1},
+                     "samples": ["Printer trays jam when the paper is damp."]}]
+        self.assertEqual(self.vocabulary(), expected)
+        self.assertEqual(self.vocabulary([self.seed("The second printer needs new trays.")]), expected)
+
+
 class PreserveTest(StructureCase):
     """T8: rewrites keep stated links; fingerprints hide stale classification; retries do not revive."""
 

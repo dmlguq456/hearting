@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Refreshing a closed cycle whose raw tree was deleted in place after approval (§47 D-137).
+"""Refreshing a closed cycle whose raw tree was deleted in place after approval, or moved (§47 D-137).
 
 The history is read back from the recorder's own files: one line for each retired tree, whether the
 cycle was sealed with a bundle descriptor or with one row per file."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import unittest
 from unittest import mock
 
 import artifact_directory_bundle as B
+import artifact_history as H
 import artifact_lifecycle as L
 import artifact_producer as P
 import artifact_raw_audit as A
@@ -28,6 +30,7 @@ spec.loader.exec_module(F)
 RAW = "artifacts/raw-results"
 MARKER = B.DESCRIPTOR_DIRECTORY + "/raw-results" + B.RETIRED_SUFFIX
 LISTING = B.DESCRIPTOR_DIRECTORY + "/raw-results.retired.files.tsv"
+PLACE = {"kind": "raw-data-root", "path": "ProjA/campaigns/camp/cycle/raw-results"}
 
 
 class RetiredTreeRefreshTests(F.ProducerTestBase):
@@ -131,6 +134,97 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
                     self.assertEqual(self.refresh()["status"], "unchanged")
                     self.assertFalse(P.finalize(self.root, cycle_id=self.cycle_id)["refreshed"])
                     self.assertEqual(self.lines(), [("delete", RAW)])
+
+    def new_lines(self):
+        return [event for key, event in self.history().items() if key not in self.before]
+
+    def test_a_moved_tree_is_one_move_line_with_its_new_place(self):
+        for bundled in (True, False):
+            for publish in ("refresh", "finalize"):
+                with self.subTest(bundled=bundled, publish=publish):
+                    self.doCleanups()
+                    self.setUp()
+                    self.closed(bundled=bundled)
+                    self.mark(moved_to=PLACE)
+                    self.assertEqual(self.refresh()["retiring"], [RAW])       # the marker first, nothing moved yet
+                    self.assertEqual(self.lines(), [])
+                    away = Path(self.root).parent / "_agent_raw" / PLACE["path"]
+                    away.parent.mkdir(parents=True)
+                    shutil.move(str(self.cycle / RAW), str(away))
+                    if publish == "refresh":
+                        self.assertEqual(self.refresh()["changes"]["retired"][0]["moved_to"], PLACE)
+                    else:
+                        self.assertTrue(P.finalize(self.root, cycle_id=self.cycle_id)["refreshed"])
+                    self.assertEqual(self.lines(), [("move", RAW)])
+                    (line,) = self.new_lines()
+                    self.assertEqual(line["before"], {"digest": self.tree.body["tree_digest"],
+                                                      "bytes": self.tree.body["total_bytes"]})
+                    self.assertEqual(line["after"], {"value": {"retired": MARKER, "files": 7, "kept": 0, "moved_to": PLACE}})
+                    self.assertIn(line, list(H.iter_events(self.root)))       # what reads the lines back takes it
+                    self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), ())
+                    self.assertEqual(self.audited(), [RAW])
+                    self.assertEqual(self.refresh()["status"], "unchanged")
+                    self.assertFalse(P.finalize(self.root, cycle_id=self.cycle_id)["refreshed"])
+                    self.assertEqual(self.lines(), [("move", RAW)])
+
+    def test_a_whole_checkpoint_folder_moves_in_one_line_and_says_what_stayed(self):
+        folder = "artifacts/experiments/e1/checkpoints-r3"
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result, "reports/final_report.md", b"report\n")
+        names = ("best.pt", "resume/a/model.pt", "resume/a/state.json")
+        for name in names:
+            self.write_output(result, f"experiments/e1/checkpoints-r3/{name}", name.encode())
+        self.close(route, route_file)
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.cycle_id, self.cycle = result["cycle_id"], Path(result["cycle_dir"])
+        self.before = set(self.history())
+        leaves = tuple(B.Leaf(name, "sha256:" + hashlib.sha256(name.encode()).hexdigest(), len(name), ()) for name in names)
+        self.tree = B.Tree(folder, leaves, (), {
+            "directory": {"kind": "cycle-relative", "path": folder}, "file_count": 3, "total_bytes": sum(map(len, names)),
+            "tree_digest": B._tree_digest((leaf.path, leaf.digest, leaf.size) for leaf in leaves),
+            "digest_algorithm": B.ALGORITHM}, b"", "")
+        self.mark(kept=["best.pt"], moved_to=PLACE)
+        shutil.rmtree(self.cycle / folder / "resume")
+        self.assertEqual(self.refresh()["status"], "emitted")
+        self.assertEqual(self.lines(), [("move", folder)])
+        self.assertEqual(self.new_lines()[0]["after"]["value"], {"retired": MARKER, "files": 2, "kept": 1, "moved_to": PLACE})
+        self.assertEqual([path for path in self.rows() if path.startswith(folder)], [folder + "/best.pt"])
+
+    def test_a_place_too_long_for_the_line_is_kept_before_the_rest_and_never_loses_the_line(self):
+        """The recorder drops a line whose value is over its limit; the marker has whatever the line cannot hold."""
+        for length, whole in ((420, True), (900, False)):
+            with self.subTest(length=length):
+                self.doCleanups()
+                self.setUp()
+                self.closed(bundled=True)
+                place = {**PLACE, "path": "ProjA/" + "가" * ((length - 6) // 3)}
+                self.mark(moved_to=place)
+                self.delete()
+                self.refresh()
+                self.assertEqual(self.lines(), [("move", RAW)])
+                after = self.new_lines()[0]["after"]
+                self.assertEqual(after if whole else set(after), {"value": {"moved_to": place}} if whole else {"digest", "bytes"})
+                self.assertEqual(self.new_lines()[0]["target"]["id"], self.rows()[MARKER]["artifact_id"])
+
+    def test_a_release_that_does_not_know_moves_says_deleted_once_and_the_marker_keeps_the_place(self):
+        """Servers update at different times: such a release reads the marker as a deletion (it skips the unknown key)."""
+        read = B.read_retired
+        for bundled in (True, False):
+            with self.subTest(bundled=bundled):
+                self.doCleanups()
+                self.setUp()
+                self.closed(bundled=bundled)
+                self.mark(moved_to=PLACE)
+                self.delete()
+                with mock.patch.object(B, "read_retired", side_effect=lambda *a: dataclasses.replace(read(*a), moved_to=None)):
+                    self.assertEqual(self.refresh()["status"], "emitted")
+                self.assertEqual(self.refresh()["status"], "unchanged")
+                self.assertEqual(self.lines(), [("delete", RAW)])
+                self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), ())
+                parts = self.cycle.relative_to(self.root).parts
+                (line,) = [row for row in A._described_bundles(str(self.root), parts) if row.get("retired")]
+                self.assertEqual(line["retirement"]["moved_to"], PLACE)
 
     def test_the_row_of_its_own_a_bundled_file_has_leaves_in_the_same_line(self):
         self.FILES = {**self.FILES, "evidence.md": b"evidence"}
@@ -263,7 +357,9 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
     def test_without_a_marker_or_with_a_wrong_one_every_file_is_a_line_as_before(self):
         deleted = sorted(("delete", f"{RAW}/{name}") for name in self.FILES)
         for name, wrong, extra in (("none", None, []),
-                                   ("wrong", {"file_count": 6}, [("add", LISTING), ("add", MARKER)])):
+                                   ("wrong", {"file_count": 6}, [("add", LISTING), ("add", MARKER)]),
+                                   ("place", {"moved_to": {**PLACE, "path": "/" + PLACE["path"]}},
+                                    [("add", LISTING), ("add", MARKER)])):
             with self.subTest(name):
                 self.doCleanups()
                 self.setUp()

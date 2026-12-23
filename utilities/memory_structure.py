@@ -59,7 +59,7 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
         cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible) for rid in ids]
         groups = structure.mechanical_groups(mem, con, ids, project, visible=visible)
         linked = structure.linked_context(mem, con, ids, project, visible=visible, hist_visible=hist_visible)
-        vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible)
+        vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible, ids=ids)
         offered = [*ids, *(rid for g in groups for rid in g["ids"]), *(c["id"] for c in linked)]
         return ids, cards, groups, linked, vocabulary, structure.bases_of(con, offered)
 

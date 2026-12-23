@@ -1081,8 +1081,9 @@ class GitExchange:
                 if previous is not None and previous != raw:
                     raise ExchangeError(f"remote immutable path collision: {path}")
                 union[path] = raw
+            held = {operation.path: operation for operation in snapshot.operations.values()}   # validated as read
             union_ops = [
-                validate_operation(raw, path=path)
+                validate_operation(held.get(path, raw), path=path)
                 for path, raw in sorted(union.items())
             ]
             classification = classify_operations(union_ops)

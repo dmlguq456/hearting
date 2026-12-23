@@ -27,6 +27,7 @@ import datetime
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,7 @@ MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
 SHARED_MIN, SHARED_MAX = 2, 8
 VOCABULARY_BYTES = 12 * 1024
+INFERRED_SAMPLE = 60
 REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed")
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
 NOT_CLASSIFIED_TYPES = ("preference", "profile", "tidy-undo", "handoff", "herdr-recovery-record")
@@ -663,23 +665,70 @@ def record_card(mem, con, rid, *, visible, hist_visible) -> dict:
     return card
 
 
-def topic_vocabulary(mem, con, project, limit=80, *, visible=None) -> list:
+_NEAR_TEXT = "COALESCE(headline,'') || ' ' || SUBSTR(COALESCE(body,''), 1, 400)"
+
+
+def _topic_places(mem, con, by_topic, ids) -> dict:
+    """``{topic key: (place, -score)}``: how near a topic comes to one of ``ids``.
+
+    ``place`` is the topic's best rank among the topics of any single record, so every record's nearest
+    topic comes before any record's second.  The score is the words the record's title and excerpt share
+    with the topic's name and its records' titles and excerpts, rare words counting more.  It only
+    orders the list; the worker judges."""
+    words = {key: set(mem._tokenize_query(" ".join([members[0][0], *(m[3] for m in members)]).casefold()))
+             for key, members in by_topic.items()}
+    held = Counter(word for found in words.values() for word in found)
+    places: dict = {}
+    for rid in dict.fromkeys(ids):
+        row = con.execute(f"SELECT {_NEAR_TEXT} FROM records WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            continue
+        wanted = set(mem._tokenize_query(row[0].casefold()))
+        scores = {key: sum(math.log(len(words) / held[word]) for word in wanted & found) / math.sqrt(len(found) or 1)
+                  for key, found in words.items()}
+        near = sorted((key for key, score in scores.items() if score > 0), key=lambda key: (-scores[key], key))
+        for place, key in enumerate(near):
+            places[key] = min(places.get(key, (place, 0)), (place, -scores[key]))
+    return places
+
+
+def topic_vocabulary(mem, con, project, limit=80, *, visible=None, ids=()) -> list:
+    """The project's topic names for the tidy worker, at most ``limit`` entries and ``VOCABULARY_BYTES``.
+
+    A name no record states, only an earlier tidy inferred, is a candidate name: its entry says
+    ``inferred`` and shows one short title.  Once there are such names the list no longer holds every
+    topic, so the topics nearest to ``ids`` (the records of the batch) come first, then the largest;
+    a project without them keeps the plain order by count."""
     visible = fence_ids(mem, con, project) if visible is None else visible
     by_topic = defaultdict(list)
-    for rid, rtype, updated, headline, topics in con.execute(
-            "SELECT id, type, updated, headline, topics FROM records WHERE scope='project' AND cwd_origin=? "
+    rows = {}
+    for rid, rtype, headline, topics, text in con.execute(
+            f"SELECT id, type, headline, topics, {_NEAR_TEXT} FROM records WHERE scope='project' AND cwd_origin=? "
             "ORDER BY updated DESC, id", (project,)):
         if rid not in visible:
             continue
+        rows[rid] = (rtype, headline, text)
         for topic in subject_topics(topics):
-            by_topic[_value_key(KIND_TOPIC, topic)].append((topic, rtype, headline))
-    ranked = sorted(by_topic.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:limit]
+            by_topic[_value_key(KIND_TOPIC, topic)].append((topic, *rows[rid]))
+    inferred = {}
+    for topic, members in inferred_members(mem, con, project, visible=visible).items():
+        key = _value_key(KIND_TOPIC, topic)
+        if key not in by_topic:
+            inside = set(members)
+            inferred[key] = [(topic, *row) for rid, row in rows.items() if rid in inside]
+    by_topic.update(inferred)
+    places = _topic_places(mem, con, by_topic, ids) if inferred else {}
+    last = (len(by_topic), 0)
+    ranked = sorted(by_topic.items(), key=lambda kv: (places.get(kv[0], last), -len(kv[1]), kv[0]))[:limit]
     out, size = [], 2
-    for _key, members in ranked:
-        entry = {"topic": members[0][0], "count": len(members),
-                 "types": dict(Counter(m[1] for m in members)),
-                 "samples": [str(m[2] or "")[:120] for m in members[:2]]}
-        size += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 1
+    for key, members in ranked:
+        entry = {"topic": members[0][0], "count": len(members)}
+        if key in inferred:
+            entry.update(inferred=True, samples=[str(members[0][2] or "")[:INFERRED_SAMPLE]])
+        else:
+            entry.update(types=dict(Counter(m[1] for m in members)), samples=[str(m[2] or "")[:120] for m in members[:2]])
+        # Two bytes for the ", " between entries; a list without inferred names keeps its earlier count of one.
+        size += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + (2 if inferred else 1)
         if size > VOCABULARY_BYTES:
             break
         out.append(entry)

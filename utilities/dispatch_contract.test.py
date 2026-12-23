@@ -13,6 +13,7 @@ ROOT=P.parent.parent
 sys.path.insert(0,str(P.parent))
 sys.path.insert(0,str(ROOT/"tools"))
 from fixture_processes import reap, unique_attempt_id  # noqa: E402
+from fixtures.host_scan import scan_only  # noqa: E402
 import dispatch_contract as D
 import dispatch_contract_process as PROC
 from replica_batch_contract import build_manifest
@@ -5628,14 +5629,6 @@ def denied_chain(test, levels, *, env, hide=False, zombie=False, extra=()):
                     os.kill(pid, 9)
             root.wait(timeout=5)
         root.stdout.close()
-
-
-def scan_only(test,own):
- """A scan of the host's processes finds only the PIDs in ``own``: a shared host runs other tasks' denied ones."""
- listed=Path.iterdir
- patcher=mock.patch.object(Path,"iterdir",lambda path:(
-  entry for entry in listed(path) if str(path)!="/proc" or not entry.name.isdigit() or int(entry.name) in own))
- patcher.start();test.addCleanup(patcher.stop)
 
 
 class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):

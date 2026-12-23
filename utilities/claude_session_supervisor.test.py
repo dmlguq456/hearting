@@ -1649,7 +1649,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
             text=True,
             capture_output=True,
             env=self.child_env(FAKE_TRACE=str(self.trace), LONG_JOBS=str(self.jobs)),
-            timeout=20,
+            timeout=90,  # fourteen turns, each its own processes: 9 s on free CPUs, 27 s on a busy one
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         rows = [json.loads(line) for line in result.stdout.splitlines()]
