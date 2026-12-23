@@ -26,7 +26,7 @@ function make(){
   const s={Buffer,performance,epoch:0,nativeEpoch:0,lastEnter:-1,stoppedAt:0,submitted:-1,typed:0,edited:0,retireKeys:new Set(),moused:0,empty:true,keyTail:'',paste:false,
     harness:'claude',KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},composer:require(require('node:path').join(process.argv[1],'../composer-keys.cjs'))(),composerCaret:()=>({}),typedRevision:-1,LONE_ESC_MS:100,
     relay:false,currentDelivery:null,sid:'owned-sid',sequence:0,selection:0,screenRevision:0,state:'idle',
-    screenSnapshot:()=>[],queueProjection:()=>{},source:async()=>({ok:true,ready:true})};
+    screenSnapshot:()=>[],queueDisplay:()=>{},queueProjection:()=>{},source:async()=>({ok:true,ready:true})};
   vm.createContext(s);vm.runInContext(observation,s);return s;
 }
 (async()=>{

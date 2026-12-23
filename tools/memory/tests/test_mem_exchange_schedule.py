@@ -25,6 +25,7 @@ import time
 import unittest
 
 from helpers import MEMORY_DIR, git, init_bare, load_module
+from tidy_isolation import bytecode_env
 
 
 MEM = MEMORY_DIR / "mem.py"
@@ -90,7 +91,7 @@ class ExchangeScheduleTest(unittest.TestCase):
             "MEM_RECALL_EVENTS": str(self.root / f"events-{name}.jsonl"),
             "MEM_RECALL_RECEIPTS": str(self.root / f"receipts-{name}"),
             "MEM_STORE": str(self.stores[name]),
-            "PYTHONDONTWRITEBYTECODE": "1",
+            **bytecode_env(),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_STATE_HOME": str(self.root / f"state-{name}"),
         })

@@ -3963,7 +3963,7 @@ def release_unstarted_pending_write(row, *, receipt="herdr-not-started"):
         return True
 
 
-_HELD_DETAIL = {"step": str, "state": str, "empty": bool, "refused": str}
+_HELD_DETAIL = {"step": str, "state": str, "empty": bool, "refused": str, "saw": str}
 
 
 def note_pending_hold(ref, hold, detail=None):
@@ -3971,9 +3971,11 @@ def note_pending_hold(ref, hold, detail=None):
 
     ``hold`` is the receiving host's word (``session_shell._hold``) or ``no-shell``; ``""``
     clears it. ``detail`` is what that refusal read (``session_shell._held_detail``: the step
-    that refused, the host's ``state`` and ``empty``, an inject's own refusal), so a later
-    reader can tell the causes apart; only its known short fields are kept. Written only when
-    it changes, so an unchanged pass rewrites nothing."""
+    that refused, the host's ``state`` and ``empty``, what it saw beside the text, an inject's own
+    refusal), so a later reader can tell the causes apart; only its known short fields are kept.
+    ``first`` keeps the first reason and its time once another one follows it (12-23: a message kept
+    out for an hour by its input box read `busy`, for a turn began just before it went in). Written
+    only when it changes, so an unchanged pass rewrites nothing."""
     if not isinstance(hold, str) or len(hold) > 32:
         return False
     extra = {key: value for key, value in (detail or {}).items()
@@ -3988,7 +3990,9 @@ def note_pending_hold(ref, hold, detail=None):
             return True
         row = dict(current)
         if hold:
-            row["held"] = {"reason": hold, "at": time.time(), **extra}
+            first = held.get("first") or (
+                {"reason": held["reason"], "at": held.get("at")} if held.get("reason") not in (None, hold) else None)
+            row["held"] = {"reason": hold, "at": time.time(), **extra, **({"first": first} if first else {})}
         else:
             row.pop("held", None)
         _save_pending(row)

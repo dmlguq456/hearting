@@ -10,7 +10,17 @@ TMP=$(mktemp -d)
 # destructive-ok: reason=clean one mktemp release fixture; boundary=TMP returned by the immediately preceding mktemp call
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
+# fixture_env drops the caller's bytecode folder. The test runner's own folder is
+# private to this suite and removed with it, so children keep bytecode there
+# instead of compiling every module again.
+RUNNER_BYTECODE=${PYTHONPYCACHEPREFIX:-}
+keep_runner_bytecode() {
+  [ -n "$RUNNER_BYTECODE" ] || return 0
+  export PYTHONPYCACHEPREFIX="$RUNNER_BYTECODE"
+  unset PYTHONDONTWRITEBYTECODE
+}
 eval "$(python3 "$ROOT/tools/install/fixture_env.py" shell "$TMP" "$ROOT")"
+keep_runner_bytecode
 HARNESS_BIN_DIR="$HOME/.local/bin"
 HARNESS_ALLOW_FILE_RELEASES=1
 HARNESS_SCHEDULER_NO_ACTIVATE=1
@@ -793,6 +803,7 @@ PY
 
 OUTER_TMP=$TMP
 eval "$(python3 "$ROOT/tools/install/fixture_env.py" shell "$INTEGRATION" "$ROOT")"
+keep_runner_bytecode
 # The lifecycle's outer mktemp root owns the EXIT trap; keep its shell variable
 # stable while TEMP/TMPDIR and every runtime selector remain in INTEGRATION.
 TMP=$OUTER_TMP

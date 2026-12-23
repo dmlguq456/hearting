@@ -3,7 +3,8 @@
 [ -n "${HEARTING_TEST_ISOLATED:-}" ] || exec python3 "$(dirname -- "$0")/run-tests.py" --direct-run bash "$0" "$@"
 # Canonical-only change, stale edit rejection, and second-run determinism.
 set -eu
-export PYTHONDONTWRITEBYTECODE=1
+# Children keep bytecode in the test runner's private folder, else nowhere.
+[ -n "${PYTHONPYCACHEPREFIX:-}" ] || export PYTHONDONTWRITEBYTECODE=1
 
 # D-42 hermeticity: the orientation case below asserts what
 # `utilities/artifact-root.sh` discovers for a fixture directory, and an

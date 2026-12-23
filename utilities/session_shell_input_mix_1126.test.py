@@ -118,8 +118,9 @@ for(const reads of [['\x1ba\x1d'],['\x1ba','\x1d'],['\x1b','a','\x1d'],['x','\x1
 {const m=make();m.s.input(Buffer.from('\x1b[200~a\x1d'));a.deepEqual(m.opened,[]);a.equal(m.written.join(''),'\x1b[200~a\x1d');}
 {const m=make();m.s.input(Buffer.from('\x1b[A\x1d'));a.deepEqual(m.opened,['FLEET']);}
 {const m=make();m.s.input(Buffer.from('\x1b\x1d'));a.deepEqual(m.opened,['FLEET']);}
-// A typed Alt+letter is typing for readiness (not a quiet key).
-{const m=alt('\x1ba');a.equal(m.s.typed,m.s.nativeEpoch);}
+// Alt+letter is no quiet key: it may have opened something over the composer. It puts no text in either
+// (12-23), so the native owes no paint after it.
+{const m=alt('\x1ba');a.equal(m.s.edited,m.s.nativeEpoch);a.equal(m.s.typed,0);}
 // Feed the actual packet decoder and native input path. The local-command
 // PTY test exercises the same path with real VT cells and the painted hint.
 const left='\x1b[D',ss3='\x1bOD',repeat='\x1b[1;1:2D',hint='  ← for agents',id='  00000000-0000-4000-8000-000000000001';
