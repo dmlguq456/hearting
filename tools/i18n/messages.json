@@ -6983,12 +6983,12 @@
    "ko": "케언 등록 거절{which} — {detail} {note} ({reason})"
   },
   "show.cairn.skipped": {
-   "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",
-   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개(위 주소에서는 그대로 열림)"
+   "en": "Not sent to Cairn: {count} files the entry page does not reach",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개"
   },
   "show.cairn.skipped_one": {
-   "en": "Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)",
-   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개(위 주소에서는 그대로 열림)"
+   "en": "Not sent to Cairn: 1 file the entry page does not reach",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개"
   },
   "show.cairn.stale": {
    "en": "The page's last hand-over is not noted here, so the line above is from the hand-over before it; hand the page over again to see the current one",
@@ -7298,10 +7298,6 @@
    "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
    "ko": "노트북: 복사 불완전 (파일 {matched}/{total}개 일치) — 같은 명령을 다시 실행하세요"
   },
-  "show.laptop.missing": {
-   "en": "Laptop: not delivered ({reason})",
-   "ko": "노트북: 미도착 ({reason})"
-  },
   "show.laptop.resumed": {
    "en": "Laptop: {sent} of {total} files sent; the rest were already there and verified",
    "ko": "노트북: 파일 {total}개 중 {sent}개만 보냄 — 나머지는 이미 있어 확인함"
@@ -7314,13 +7310,21 @@
    "en": "Link (laptop file): {url}",
    "ko": "링크(노트북 파일): {url}"
   },
+  "show.link.none": {
+   "en": "No link to open on the laptop — {reason}",
+   "ko": "노트북에서 열 링크 없음 — {reason}"
+  },
+  "show.link.none_new": {
+   "en": "No link to open this version on the laptop — {reason}",
+   "ko": "이번 판을 노트북에서 열 링크 없음 — {reason}"
+  },
   "show.link.server": {
-   "en": "Link (office PC through VS Code, server screen): {url}",
-   "ko": "링크(사무실 PC · 서버 화면): {url}"
+   "en": "Opens on the server screen only (not on the laptop): {url}",
+   "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
   },
   "show.next": {
-   "en": "Give the person the links above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
-   "ko": "위 링크를 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
+   "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
+   "ko": "위 줄을 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
   },
   "show.none": {
    "en": "No page has been handed over yet.",
@@ -7362,6 +7366,10 @@
    "en": "the copy stopped",
    "ko": "복사가 중간에 멈춤"
   },
+  "show.reason.edited": {
+   "en": "files there differ from what was sent",
+   "ko": "노트북의 파일이 보낸 것과 다름"
+  },
   "show.reason.entry-name": {
    "en": "the entry page's name holds a backslash, which cannot be opened here; rename it",
    "ko": "진입 파일 이름에 역슬래시가 있어 여기서 열 수 없음 — 이름을 바꾸세요"
@@ -7370,9 +7378,17 @@
    "en": "the copy could not be started on this computer",
    "ko": "이 컴퓨터에서 복사를 시작하지 못함"
   },
+  "show.reason.mismatch": {
+   "en": "the copy is incomplete",
+   "ko": "복사 불완전"
+  },
   "show.reason.name-taken": {
    "en": "the laptop folder name is used by other files; pass another --name",
    "ko": "노트북에 같은 이름의 다른 폴더가 있음 — 다른 --name을 주세요"
+  },
+  "show.reason.no-route": {
+   "en": "there was no way to send it to the laptop from this server",
+   "ko": "이 서버에서 노트북으로 보내는 길이 없음"
   },
   "show.reason.pending": {
    "en": "this hand-over's copy has not been compared yet",
@@ -7481,6 +7497,10 @@
   "tidy.apply.classified": {
    "en": "classified {count}",
    "ko": "분류 {count}"
+  },
+  "tidy.apply.common": {
+   "en": "for all projects {count}",
+   "ko": "모든 프로젝트 공통 {count}"
   },
   "tidy.apply.conflicts": {
    "en": "suspected conflicts {count}",
