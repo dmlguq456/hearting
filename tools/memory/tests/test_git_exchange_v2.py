@@ -172,6 +172,24 @@ class BareGitExchangeTest(unittest.TestCase):
         self.assertEqual(set(published.confirmed), {op["op_id"] for op in operations})
         self.assertEqual(len(calls), 2)
 
+    def test_a_push_writes_only_what_the_remote_does_not_have(self):
+        # The union is the whole history: one git per operation cost a slow device every push race.
+        held = [make_operation(replica_id=f"{number + 1:032x}", counter=1, record_id=f"record-held-{number}",
+                               body=f"held {number}") for number in range(40)]
+        tip = commit_bare_tree(self.remote, {operation_path(op["op_id"]): ("100644", canonical_bytes(op)) for op in held},
+                               message="held")
+        git(self.remote, "update-ref", REF, tip)
+        exchange = new_exchange(self.root / "new-only.git", self.remote, REF)
+        calls, original_run = [], exchange._run
+        exchange._run = lambda *args, **how: calls.append(args[0]) or original_run(*args, **how)
+        new = self._op(REPLICA_A, "record-new", "new")
+        self.assertEqual(exchange.publish_operations([new]).confirmed, (new["op_id"],))
+        self.assertEqual(calls.count("hash-object"), 1)
+        self.assertLessEqual(calls.count("mktree"), 10)   # five depths, for the rendered commit and the union
+        self.assertEqual(set(git(self.remote, "ls-tree", "-r", "--name-only", REF).split()),
+                         {operation_path(op["op_id"]) for op in [*held, new]})
+        git(self.remote, "fsck", "--strict")
+
     def test_retry_integration_tip_preserves_prior_committed_ancestry(self):
         import git_exchange_v2
 

@@ -181,6 +181,7 @@ class GitExchange:
         self.guard_tip = guard_tip
         self._forbidden_roots = [Path(item).expanduser() for item in forbidden_roots]
         self._prepared = False
+        self._stored: dict[bytes, str] = {}   # blobs read from or written to this repository, and their ids
         self._login: list[tuple[str, str]] | None = None
         self._hooks_dir = self.root / "disabled-hooks"
         if (
@@ -812,6 +813,7 @@ class GitExchange:
                 ) from exc
             operations[op_id] = operation
             raw_objects[path] = raw
+            self._stored[raw] = oid
         classification = classify_operations(operations.values())
         if classification.hard_failures:
             codes = ",".join(item.code for item in classification.hard_failures[:8])
@@ -832,37 +834,43 @@ class GitExchange:
     fetch = fetch_validate
 
     def _write_tree(self, raw_objects: Mapping[str, bytes]) -> str:
-        nested: dict[str, object] = {}
+        """Write these files as one tree; only bytes this repository did not hand out are written.
+
+        A union is the whole history of operations. One git for each of them took a slow device eleven
+        minutes (12-23, 16,762 operations), so a faster one always pushed first and it began again.
+        """
+        folders: dict[tuple[str, ...], dict[str, str]] = {(): {}}
         for path, raw in raw_objects.items():
-            node = nested
-            parts = path.split("/")
-            for part in parts[:-1]:
-                child = node.setdefault(part, {})
-                if not isinstance(child, dict):
+            *parents, name = path.split("/")
+            folder = tuple(parents)
+            for depth in range(len(folder), 0, -1):
+                if folder[:depth] in folders:
+                    break
+                folders[folder[:depth]] = {}
+            if raw not in self._stored:
+                self._stored[raw] = self._run(
+                    "hash-object", "-w", "--stdin", input_bytes=raw
+                ).stdout.decode("ascii").strip()
+            folders[folder][name] = f"100644 blob {self._stored[raw]}"
+
+        def lines(folder: tuple[str, ...]) -> bytes:
+            return b"".join(
+                f"{entry}\t{name}".encode() + b"\0" for name, entry in folders[folder].items()
+            )
+
+        for depth in range(max(map(len, folders)), 0, -1):   # one git for all folders of a depth
+            level = [folder for folder in folders if len(folder) == depth]
+            made = self._run(
+                "mktree", "-z", "--batch", input_bytes=b"\0".join(map(lines, level))
+            ).stdout.decode("ascii").split()
+            if len(made) != len(level):
+                raise ExchangeError("Git wrote a different number of trees")
+            for folder, oid in zip(level, made):
+                parent = folders[folder[:-1]]
+                if folder[-1] in parent:
                     raise ExchangeError("Git tree prefix collision")
-                node = child
-            if parts[-1] in node:
-                raise ExchangeError("duplicate Git tree leaf")
-            node[parts[-1]] = raw
-
-        def write(node: Mapping[str, object]) -> str:
-            entries: list[bytes] = []
-            for name in sorted(node, key=lambda item: item.encode("utf-8")):
-                value = node[name]
-                if isinstance(value, dict):
-                    oid = write(value)
-                    entries.append(f"040000 tree {oid}\t{name}".encode() + b"\0")
-                else:
-                    assert isinstance(value, bytes)
-                    oid = self._run(
-                        "hash-object", "-w", "--stdin", input_bytes=value
-                    ).stdout.decode("ascii").strip()
-                    entries.append(f"100644 blob {oid}\t{name}".encode() + b"\0")
-            return self._run(
-                "mktree", "-z", input_bytes=b"".join(entries)
-            ).stdout.decode("ascii").strip()
-
-        return write(nested)
+                parent[folder[-1]] = f"040000 tree {oid}"
+        return self._run("mktree", "-z", input_bytes=lines(())).stdout.decode("ascii").strip()
 
     def _commit_union(self, parent: str | None, objects: Mapping[str, bytes]) -> str:
         tree = self._write_tree(objects)
