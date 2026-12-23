@@ -442,6 +442,10 @@ def install(scope="global", plugin=False, dry_run=False):
             our_instructions = None if auto_loaded else _instructions_path()
             our_skills_path = _skills_path()
 
+            retired = herdr_integration.retire_opencode_skill_paths(home, dry_run=dry_run)
+            if retired["status"] != "unchanged":
+                actions.append(retired)
+
             if dry_run:
                 planned = (
                     "would add skills.paths if missing and drop a duplicate "

@@ -29,12 +29,8 @@ from pathlib import Path
 BEGIN = b"<!-- hearting:user-rules begin"
 END = b"<!-- hearting:user-rules end -->"
 # The header names no path, so the bytes do not depend on which config dir ran.
-HEADER = (BEGIN + b" (Hearting writes this whole file: the user's own rules from Claude's"
-          b" user rule folder, $CLAUDE_CONFIG_DIR/rules or ~/.claude/rules, then the"
-          b" Hearting bootstrap. Edit the rules there; install and update rewrite this"
-          b" file and uninstall removes it. To stop carrying them, put a `user_rules:`"
-          b" line with `  opencode: off` under it in ~/.config/hearting/dispatch-defaults.yaml.)"
-          b" -->\n")
+# Every session reads it, so it says only where to edit; docs/INSTALL_LAYOUT.md has the rest.
+HEADER = BEGIN + b" (the user's own rules, copied from Claude's user rule folder; edit them there) -->\n"
 _SCOPED = re.compile(rb"\A(?:\xef\xbb\xbf)?---\r?\n(?:(?!---\r?\n).*\r?\n)*?paths\s*:", re.M)
 
 

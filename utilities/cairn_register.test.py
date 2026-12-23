@@ -2694,6 +2694,27 @@ class InboxTests(CairnRegisterTests):
                   "    if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':\n        wait_for('go', 60)\n"
                   "    fsync(fd)\nos.fsync = stalled")
 
+    # The folder answers every write, a little late each time, and there is much to place; the last file waits for `go`.
+    SLOW_PUT = ("C.INBOX_SECONDS, C.HOLD_SECONDS = 2.0, 0.2\nput = C._put\n"
+                "def slow(parent, name, chunks):\n    time.sleep(0.1)\n"
+                "    if name == C.ENVELOPE:\n        wait_for('go', 60)\n"
+                "    return put(parent, name, chunks)\nC._put = slow")
+    PLACING = ('being placed in the Cairn inbox: it goes on in the background and is recorded when done; '
+               'see `hearting show --status`')
+    PLACING_KO = ('케언 접수함에 놓는 중 — 뒤에서 이어 놓고 있고, 끝나면 기록에 남음. `hearting show --status`에서 확인')
+
+    def many_files(self):
+        names = [f'figures/n{i}.png' for i in range(40)]
+        for name in names:
+            (self.page_dir / name).write_bytes(b'\x89PNG-' + name.encode())
+        with (self.page_dir / 'index.html').open('a', encoding='utf-8') as page:
+            page.write(''.join(f'<img src="{name}">' for name in names))
+
+    def wait_placed(self):
+        deadline = time.monotonic() + 30
+        while 'sent_at' not in self.rec()['placed'] and time.monotonic() < deadline:
+            time.sleep(0.05)
+
     def timed(self, *args, stall=None, **how):
         started = time.monotonic()
         done = self.run_show(*args, disk='py:' + (stall or self.STALL), timeout=50, **how)
@@ -2720,6 +2741,41 @@ class InboxTests(CairnRegisterTests):
         self.assertIn('it was placed in the Cairn inbox, and the shared folder does not answer', self.timed('--status'))
         self.look_again()
         self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_a_placement_that_runs_past_the_limit_in_an_answering_folder_is_said_to_be_going_on(self):
+        self.many_files()
+        out = self.timed(str(self.page_dir / 'index.html'), stall=self.SLOW_PUT)
+        self.assertIn('  Cairn registration waiting (v1) — ' + self.PLACING, out.splitlines())
+        self.assertNotIn('does not answer', out)
+        self.assertNotIn('Tried again', out)
+        record = self.rec()
+        self.assertEqual((record['state'], record['reason'], 'sent_at' in record['placed']),
+                         ('pending', 'inbox-placing', False))
+        self.assertIn('  케언 등록 대기(v1) — ' + self.PLACING_KO,
+                      self.timed('--status', extra={'FLEET_NOW_LANG': 'ko'}).splitlines())
+        (self.base / 'flags' / 'go').touch()
+        self.wait_placed()
+        self.cairn.check(self.cairn.bundles()[0])
+        self.assertIn('it is in the Cairn inbox, with no answer yet', self.lines())
+
+    def test_an_earlier_registration_still_being_placed_is_said_to_be_going_on(self):
+        self.many_files()
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        put, go = C._put, self.base / 'go'
+
+        def slow(parent, name, chunks):
+            time.sleep(0.1)
+            while name == C.ENVELOPE and not go.exists():
+                time.sleep(0.02)
+            return put(parent, name, chunks)
+        with mock.patch.object(C, 'INBOX_SECONDS', 2.0), mock.patch.object(C, '_put', slow):
+            turn = self.look_again()
+        self.assertEqual([r['reason'] for r in turn.retried], ['inbox-placing'])
+        self.assertTrue(turn.tail_lines()[1].endswith(' — still waiting: ' + self.PLACING), turn.tail_lines())
+        go.touch()
+        self.wait_placed()
 
     def test_all_steps_of_a_command_share_one_limit(self):
         for name in ('one', 'two', 'three'):

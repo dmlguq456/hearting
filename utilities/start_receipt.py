@@ -136,6 +136,7 @@ def acknowledge_read(receipt, jobs):
 
 
 _ANSWER_ACTIONS = {"answer-blocked-owner", "answer-failed-owner"}
+_QUESTION_ACTIONS = {"ask-registered-question", "wait-for-user-answer"}
 _STEP_COMMANDS = ("recovery_command", "correction_command", "resume_command", "parent_next_command", "close_command")
 
 
@@ -183,6 +184,11 @@ def next_line(receipt, parented=None):
                        if receipt.get("reason") == "replacement-process-unverifiable" else ""))
         held = (f" · this session now parents {parented} open route{'' if parented == 1 else 's'}"
                 if isinstance(parented, int) and parented > 0 else "")
+        if action in _QUESTION_ACTIONS:
+            # The turn ends here too, but not before the question reached the person.
+            unless = "" if action == "ask-registered-question" else " unless they have already seen it"
+            return (f"next: first show the person the registered question (human_wait.question_block) in your "
+                    f"reply{unless}, then end this turn; the runtime brings the answer back to this session") + held
         return "next: end this turn; the runtime brings the result back to this session" + held
     if state == "inline" or action == "execute-inline":
         if receipt.get("cwd"):
