@@ -281,6 +281,11 @@ def request(args, steward):
         if reason == "target-name-not-found" and (pane := _started_pane(steward, me, args.target)):
             return _refuse("request=-", reason, 5, pane=pane,
                            hint="use-pane-address-instead-of-name")
+        import peer_servers
+        if server := peer_servers.names_server(args.target):
+            # The request record lives on one server; only a plain message crosses for now.
+            return _refuse("request=-", "request-to-another-server-unsupported", 5, server=server,
+                           hint="send-a-message-with-prompt")
         return _refuse("request=-", reason, 5)
     window = identity if identity["session_id"] is None else None
     sid = identity["session_id"] or pr.UNBOUND

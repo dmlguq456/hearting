@@ -189,6 +189,27 @@ class FenceTest(ReachCase):
         found = self.ok("recall", "aside", "--no-touch").stdout
         self.assertIn("OUT put aside", found)            # asking for it still finds it
 
+    def test_a_near_duplicate_signal_shows_no_record_the_fence_keeps_out(self):
+        """The signal carries a record's words and ids, so it reads behind the same fence."""
+        def pair(mark, **kw):
+            head = f"{mark} opening words that two records share well past the eighty characters the signal compares "
+            return [self.put(head + end, rtype="lesson", **kw) for end in ("first", "second")]
+
+        self.open_items(1)
+        pair("OUT aside", tags=["reach:search-only:finished"])
+        pair("OUT flagged", injection_flag=1)
+        pair("OUT expired", expires=day(1))
+        pair("OUT their repository", topics=[mem_base.repo_topic(ELSEWHERE)])
+        for torn in pair("OUT conflicted"):
+            self.sql("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id) VALUES(?,?,?,'d')",
+                     (self.project, torn, "op-" + torn))
+        mine = pair("KEPT")
+        text = self.text(extra={"MEM_INJECT_CLEANUP_LINES": "9"})
+        self.assertNotIn("OUT", text)
+        signals = [line for line in text.splitlines() if line.startswith("- near-dup")]
+        self.assertEqual(len(signals), 1, text)
+        self.assertTrue(all(rid in signals[0] for rid in mine), signals)
+
 
 class OpenWorkTest(ReachCase):
     LONG = "a long line " * 12
@@ -231,6 +252,43 @@ class OpenWorkTest(ReachCase):
         lines = self.sections()[WORK]
         self.assertEqual(len(lines), 4)
         self.assertIn("STALE", lines[-1])
+
+    def promise(self, body, **kw):
+        return self.put(body, rtype="unresolved-obligation", **kw)
+
+    def test_a_promise_made_durable_still_waits_in_open_work(self):
+        self.open_items(12, strength=3)
+        for n in range(3):
+            self.put(f"shared {n}", scope="global")
+            self.put(f"local {n}", rtype="user-correction", strength=9)
+        self.promise("KEPT promise", back=4)
+        self.promise("NEWER promise", tier="working", back=2)
+        shown = self.sections()
+        self.assertEqual([line.split(" …_")[0] for line in shown[WORK][:2]], ["NEWER promise", "KEPT promise"])
+        self.assertEqual((len(shown[WORK]), len(shown[RULES])), (8, 4))
+        self.assertEqual(self.text().count("KEPT promise"), 1)
+        self.assertIn("working 6, durable 1;", self.text())
+
+    def test_old_durable_promises_take_only_the_lines_nothing_newer_needs(self):
+        for n in range(9):
+            self.promise(f"OLD promise {n}", back=40 + n, strength=5)
+        self.open_items(6)
+        lines = [line.split(" …_")[0] for line in self.sections()[WORK]]
+        self.assertEqual(lines, [*(f"open item {n} still being worked on" for n in range(6)),
+                                 "OLD promise 0", "OLD promise 1"])
+        self.open_items(2, "one more item {}")
+        self.assertNotIn("OLD", self.text())
+
+    def test_a_received_promise_does_not_go_first(self):
+        self.open_items(2)
+        self.promise("RECEIVED while open", tier="working", delivery_state="consumed", back=1)
+        self.promise("RECEIVED and kept", delivery_state="consumed")
+        self.promise("STILL waiting", tier="working", back=3)
+        shown = self.sections()
+        self.assertEqual([line.split(" …_")[0] for line in shown[WORK]],
+                         ["STILL waiting", "open item 0 still being worked on", "open item 1 still being worked on",
+                          "RECEIVED while open"])
+        self.assertIn("RECEIVED and kept", shown[OTHER][0])      # an ordinary durable record by then
 
     def test_open_work_that_waits_for_nothing_keeps_its_order(self):
         self.open_items(6)
@@ -299,7 +357,7 @@ class SeenTest(ReachCase):
         hook = (ROOT / "adapters/codex/hooks/sessionstart-lifecycle.py").read_text(encoding="utf-8")
         plugin = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
         self.assertIn('run_preflight("memory", current_cwd, sid)', hook)
-        self.assertIn('collectPreflight("memory", [cwd, sid])', plugin)
+        self.assertIn('collectPreflight("memory", [cwd, sid], memoryBySession.get(sid))', plugin)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_opencode_builds_the_summary_again_after_a_compaction(self):
@@ -312,24 +370,30 @@ const plugin = await mod.AgentHarnessGuards({{ directory: {proj}, worktree: {pro
   get: async (request) => ({{ data: {{ id: request.path.id, parentID: null }} }}),
   messages: async () => ({{ data: [] }}),
 }} }} }})
-const summary = async () => {{
+const summary = async (sessionID = "oc-1") => {{
   const output = {{ system: [] }}
-  await plugin["experimental.chat.system.transform"]({{ sessionID: "oc-1" }}, output)
+  await plugin["experimental.chat.system.transform"]({{ sessionID }}, output)
   return output.system.join("\\n")
 }}
 const first = await summary()
 spawnSync({json.dumps(sys.executable)}, [{mem}, "add", "durable", "user-correction", "said between the two summaries"], {{ cwd: {proj} }})
 const again = await summary()
 await plugin.event({{ event: {{ type: "session.compacted", properties: {{ sessionID: "oc-1" }} }} }})
-console.log("RESULT" + JSON.stringify([first, again, await summary()]))
+const after = await summary()
+const other = await summary("oc-2")
+process.env.HEARTING_PYTHON = "/bin/false"
+await plugin.event({{ event: {{ type: "session.compacted", properties: {{ sessionID: "oc-2" }} }} }})
+console.log("RESULT" + JSON.stringify([first, again, after, other, await summary("oc-2")]))
 """
         out = self.iso.run([shutil.which("node"), "--input-type=module", "-e", script], cwd=self.proj)
         self.assertEqual(out.returncode, 0, out.stderr)
-        first, again, after = json.loads(out.stdout.split("RESULT", 1)[1])
+        first, again, after, other, failed = json.loads(out.stdout.split("RESULT", 1)[1])
         self.assertIn(self.rule[-6:], first)
         self.assertEqual(again, first)                              # one build, shown on every model call
         self.assertIn("said between the two summaries", after)
         self.assertFalse(self.offered("oc-1"))                      # the lines shown after it count as shown
+        self.assertIn("said between the two summaries", other)
+        self.assertEqual(failed, other)                             # a build that fails leaves the last summary
 
 
 class ParityTest(ReachCase):

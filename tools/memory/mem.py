@@ -252,22 +252,63 @@ def _artifact_reader():
     return _ARTIFACT_READER or None
 
 
-def _session_id_from_env():
-    """This session's native id (`utilities/session_identity`), or "" when unknown.
+_SESSION_IDENTITY = None
 
-    Resolved like `_artifact_reader`; a missing resolver degrades to "", never raises.
-    """
+
+def _session_identity():
+    """`utilities/session_identity`, resolved like `_artifact_reader`; None when it is missing."""
+    global _SESSION_IDENTITY
+    if _SESSION_IDENTITY is not None:  # asked once per entity: resolve the file once
+        return _SESSION_IDENTITY or None
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
         if not (base / "session_identity.py").is_file():
             continue
         if str(base) not in sys.path:
             sys.path.insert(0, str(base))
         try:
-            from session_identity import session_label
-            return session_label(default="")
+            import session_identity
+            _SESSION_IDENTITY = session_identity
         except Exception:
-            return ""
-    return ""
+            _SESSION_IDENTITY = False
+        return _SESSION_IDENTITY or None
+    _SESSION_IDENTITY = False
+    return None
+
+
+def _session_id_from_env():
+    """This session's native id, or "" when unknown; never raises."""
+    try:
+        return _session_identity().session_label(default="")
+    except Exception:
+        return ""
+
+
+# Records that are one session's promise: the writing session is kept among their entities.
+_OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
+
+
+def _current_maker():
+    """The entity naming this command's session, or "" when unknown; never raises."""
+    try:
+        return _session_identity().current_maker_entity()
+    except Exception:
+        return ""
+
+
+def is_maker_entity(item):
+    identity = _session_identity()
+    return bool(identity) and identity.is_maker_entity(item)
+
+
+def _with_maker(entities, held, writer=""):
+    """``entities`` naming the record's writer: the one it already names (``held``), else ``writer``.
+    A list already at its limit stays as it is: naming the writer would drop its last item."""
+    if any(map(is_maker_entity, entities)):
+        return entities
+    maker = [item for item in held if is_maker_entity(item)][:1] or ([writer] if writer else [])
+    if not maker or len(_normalize_capsule_list(entities + maker)) <= len(entities):
+        return entities
+    return _normalize_capsule_list(maker + entities)
 
 def _work_labels(tier, rtype, links=()):
     """The field/unit labels of the session's one current route, for a work-style record (D-82).
@@ -616,6 +657,19 @@ def project_key(cwd=None, seed=False):
     return "id:" + val if val else enc_cwd(cwd)
 
 
+def _folder_project(value):
+    """The project a caller named with ``value``: a folder's path stands for that folder's project.
+
+    Stored as written, a path would be a name that no session looks under.
+    """
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        if not value.startswith("."):
+            return value
+        path = Path(os.path.abspath(path))
+    return project_key(path, seed=True) if path.is_dir() else enc_cwd(path)
+
+
 def _name_new_folder(folder, cwd):
     """Label ``folder`` as its first memory is written, or '' to keep its path name.
 
@@ -720,7 +774,8 @@ def _sync_capsule_row(con, rid):
         con.execute(
             "INSERT INTO records_capsule_fts(id,headline,aliases,entities,topics,artifact_refs,canonical_id) "
             "VALUES(?,?,?,?,?,?,?)",
-            (rid, headline or "", " ".join(aliases_v), " ".join(entities_v),
+            (rid, headline or "", " ".join(aliases_v),
+             " ".join(e for e in entities_v if not is_maker_entity(e)),  # who wrote it is not what it is about
              " ".join(topics_v), " ".join(artifact_refs_v), canonical_id or rid))
 
 
@@ -1675,7 +1730,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None):
+                 retry_guard=True, report=None, maker=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1693,9 +1748,13 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     earlier state, or an older body of the active record of the same ``source``, writes nothing and prints
     one line; ``report["status"]`` then says ``historical-retry``/``stale-retry``. Explicit restores
     (``history --restore``, tidy undo and re-apply) pass ``retry_guard=False``.
+    ``maker`` names the writing session of an obligation record (``session_identity.maker_entity``):
+    a new record, or a replaced body naming none, keeps it among its entities; a record that
+    already names a writer keeps that one.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
+    maker = maker if rtype in _OBLIGATION_TYPES else None
     ok, why = quality_ok(body)
     if not ok:
         if not quiet:
@@ -1707,7 +1766,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     # reserved namespace before validation so quoted/overlong extracted text
     # cannot consume capacity or reject an otherwise valid write.
     _extracted = [item for item in _extracted
-                  if not (isinstance(item, str) and item.startswith("apid:"))]
+                  if not (isinstance(item, str) and item.startswith("apid:")) and not is_maker_entity(item)]
     _validate_apid_state(list(entities or []) + list(_extracted), artifact_refs)
     if not quiet and not any((headline, aliases, entities, topics, artifact_refs)) and not _extracted:
         sys.stderr.write("[capsule] no capsule fields; add --headline/--alias/--entity/--topic "
@@ -1722,7 +1781,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         if guard is not None and guard(con):
             con.rollback()
             return None
-        def refresh_capsule(rid, *, body_replaced=False):
+        def refresh_capsule(rid, *, body_replaced=False, writer=None):
             current = con.execute(
                 "SELECT headline,aliases,entities,topics,artifact_refs FROM records WHERE id=?",
                 (rid,)).fetchone()
@@ -1741,7 +1800,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     lacking = _merge_auto_topics(had, auto_topics)[len(had):]
                     normalized = _normalize_capsule_list(_merge_auto_topics(normalized, lacking))
                 if idx == 1:  # entities slot: merge in deterministic extraction
-                    normalized = _merge_entities(normalized, _extracted)
+                    normalized = _with_maker(_merge_entities(normalized, _extracted),
+                                             _normalize_capsule_list(old), writer)
                 values.append(json.dumps(normalized, ensure_ascii=False))
             _validate_apid_state(json.loads(values[1]), json.loads(values[3]))
             if headline is not None or body_replaced:
@@ -1824,7 +1884,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                             (existing, _cjk_shadow_text(body)))
             if upsert is None or replaced:  # a kept body keeps its capsule as well
-                refresh_capsule(existing, body_replaced=True)
+                refresh_capsule(existing, body_replaced=True, writer=maker if replaced else None)
             operation = _capture_v2_operation(
                 con, "put", post_ids=[existing],
                 reason="tidy-undo-update" if journal_action == "tidy-undo" else "source-upsert"
@@ -1930,7 +1990,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             "injection_flag": 1 if "injection-pattern" in flags else 0,
             "delivery_state": requested_delivery,
             "headline": _normalize_headline(headline, body),
-            "aliases": aliases or [], "entities": _merge_entities(entities, _extracted), "topics": _merge_auto_topics(topics, auto_topics),
+            "aliases": aliases or [], "entities": _with_maker(_merge_entities(entities, _extracted), (), maker),
+            "topics": _merge_auto_topics(topics, auto_topics),
             "artifact_refs": artifact_refs or [], "status": "active",
             "canonical_id": sid, "superseded_by": None, "capsule_version": 1,
         }
@@ -6238,12 +6299,11 @@ def _folder_move_sources(con, current, label, asked):
     counts = dict(con.execute(
         "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
         "GROUP BY cwd_origin").fetchall())
-    if current.startswith("git:"):
-        old = "id:" + label
-        return ({old: counts[old]} if old in counts else {},
-                {name: "folder-has-a-git-address" for name in asked}, [])
     moves, refused, overlaps = {}, {}, []
     for name in sorted({*counts, *asked}):
+        if name == "id:" + label != current and name in counts:
+            moves[name] = counts[name]
+            continue
         if name.startswith(("git:", "id:")) or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
@@ -6267,13 +6327,17 @@ def _folder_move_sources(con, current, label, asked):
 def move_folder_memories(asked=(), *, apply=False, json_output=False):
     """Show, or with ``apply`` move, the records this folder's label should hold.
 
-    Old names are its path names (and those of its subfolders), or the label
-    itself once the folder has a git address.
+    Old names are its path names (and those of its subfolders), and the label
+    once the folder has a git address. Every release accepts a move that names
+    a label, so path names reach an address in two moves, through the label or,
+    in a repository without one, a name made from the address.
     """
     cwd = Path.cwd()
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    if not label and current.startswith("git:"):
+        label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
     result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
     if not _rekey_evidence_holds("id:" + label, "", evidence):
@@ -6288,14 +6352,17 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         result.update(reason="names-not-movable", refused=refused)
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
-    backup = None
-    for old, count in moves.items():
-        item = {"state": "planned", "from": old, "record_count": count}
+    backup, stop = None, "id:" + label
+    steps = [(old, stop) for old in moves if old != stop]
+    if stop != current and (stop in moves or (steps and apply)):
+        steps.append((stop, current))
+    for old, target in steps:
+        item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
         if apply:
-            item = _rekey_project(old, current, evidence, return_result=True, backup=backup)
+            item = _rekey_project(old, target, evidence, return_result=True, backup=backup)
             backup = item.get("backup") or backup
         result["migrations"].append(
-            {key: item[key] for key in ("state", "reason", "from", "record_count", "migration_id", "backup")
+            {key: item[key] for key in ("state", "reason", "from", "to", "record_count", "migration_id", "backup")
              if key in item})
     states = {item["state"] for item in result["migrations"]}
     result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
@@ -7453,7 +7520,7 @@ def _browse_cooc(con, db_rows):
     with_topic = with_entity = 0
     for rid, record in by_id.items():
         topics = topics_of.get(rid, ())
-        entities = _normalize_capsule_list(record.get("entities"))
+        entities = [e for e in _normalize_capsule_list(record.get("entities")) if not is_maker_entity(e)]
         if topics:
             with_topic += 1
         if entities:
@@ -7657,6 +7724,8 @@ def browse(out=None):
         for column in _BROWSE_LIST_COLUMNS:
             if isinstance(row.get(column), str):
                 row[column] = _browse_meta(row[column])
+        if isinstance(row.get("entities"), list):
+            row["entities"] = [item for item in row["entities"] if not is_maker_entity(item)]
         if isinstance(row.get("links"), list):
             # A related: link shows only while its target passes the current-read fence (D-92).
             row["links"] = [item for item in row["links"] if not (
@@ -7987,6 +8056,8 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
         for name, value in (("aliases", aliases), ("entities", entities),
                             ("topics", topics), ("artifact_refs", artifact_refs)):
             if value is not None:
+                if name == "entities":
+                    value = _with_maker(list(value), state.get(name) or ())
                 state[name] = sorted(set(value))
         _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
         _materialize_fold_state(con, rid, state)
@@ -8522,13 +8593,12 @@ def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
     """
     lines = []
 
-    # 1. Project-scoped durable near-duplicate groups in one pass.
-    dup_where = ("status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')}")
-    dup_params = (encc,)
+    # 1. Project-scoped durable near-duplicate groups in one pass. The line carries a record's words, so
+    # it reads behind the fence of every other line a session start shows.
+    import reach
     seen = {}
     excerpts = {}  # ID to first-line excerpt; no re-query.
-    for meta, body in db_iter_records(con, dup_where, dup_params):
+    for meta, body in reach._rows(_this_module(), con, encc, "tier='durable' AND scope='project'"):
         mid = meta["id"]
         key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
         seen.setdefault(key, []).append(mid)
@@ -11974,7 +12044,7 @@ def _cli_main():
     a.add_argument("--scope", choices=SCOPES, default="project")
     a.add_argument("--tags", default="")
     a.add_argument("--links", default="")
-    a.add_argument("--cwd-origin")
+    a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
     a.add_argument("--alias", action="append", default=None)
@@ -12295,6 +12365,8 @@ def _cli_main():
             # evidence:/approval: link is not ground from here (the origin tag then
             # drops in write_preference and the write stays unkeyed).
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
+        if args.cwd_origin:
+            args.cwd_origin = _folder_project(args.cwd_origin)
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
                       auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",
@@ -12306,10 +12378,11 @@ def _cli_main():
                              session_evidence=main_evidence,
                              **common)
         else:
-            write_record(args.tier, args.scope, args.type, args.body, source=args.source, **common)
+            write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                         maker=_current_maker(), **common)
     elif args.cmd == "note":
         write_record("working", "project", args.type, args.body,
-                     requires_consume=args.requires_consume, journal_action="note")
+                     requires_consume=args.requires_consume, journal_action="note", maker=_current_maker())
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic:
             ap.error("recall needs a query, or --topic without one")

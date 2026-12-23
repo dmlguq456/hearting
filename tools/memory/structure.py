@@ -37,6 +37,8 @@ import sqlite3
 import duplicate_candidates
 
 ROUTING_KINDS = ("field", "unit", "repo", "audience")
+# Entities no two records share as evidence: labels, and the session that wrote one (session_identity.MAKER_PREFIX).
+UNSHARED_KINDS = ROUTING_KINDS + ("maker-session",)
 INFERRED_TABLE = "structure_inferred"
 REVIEW_TABLE = "structure_review"
 KIND_TOPIC = "topic"
@@ -52,6 +54,8 @@ MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
 SHARED_MIN, SHARED_MAX = 2, 8
 VOCABULARY_BYTES = 12 * 1024
+COMMON_TYPES = ("preference", "user-correction")
+COMMON_MAX = 10
 INFERRED_SAMPLE = 60
 REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed")
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
@@ -486,7 +490,7 @@ def shared_items(mem, con, project, visible) -> dict:
         if rid not in visible:
             continue
         for item in dict.fromkeys([*mem._normalize_capsule_list(entities), *mem._normalize_capsule_list(refs)]):
-            if not item.startswith("apid:") and _kind(item) not in ROUTING_KINDS:
+            if not item.startswith("apid:") and _kind(item) not in UNSHARED_KINDS:
                 holders[item].append(rid)
     return holders
 
@@ -511,7 +515,7 @@ def mechanical_candidates(mem, con, rid, project, *, visible=None, index=None) -
     items = []
     for column, raw in (("entities", row[0]), ("artifact_refs", row[1])):
         for item in mem._normalize_capsule_list(raw):
-            if item.startswith("apid:") or _kind(item) in ROUTING_KINDS:
+            if item.startswith("apid:") or _kind(item) in UNSHARED_KINDS:
                 continue
             holders = [other for (other,) in con.execute(
                 f"SELECT r.id FROM records r, json_each(r.{column}) j WHERE j.value=? AND r.scope='project' "
@@ -651,7 +655,8 @@ def record_card(mem, con, rid, *, visible, hist_visible) -> dict:
     inferred = inferred_of(con, rid)
     card = {"id": rid, "tier": tier, "type": rtype, "created": created, "headline": headline or "",
             "excerpt": " ".join(str(body or "").split())[:400],
-            "tags": mem._normalize_capsule_list(tags)[:8], "entities": mem._normalize_capsule_list(entities)[:8],
+            "tags": mem._normalize_capsule_list(tags)[:8],
+            "entities": [e for e in mem._normalize_capsule_list(entities) if _kind(e) != "maker-session"][:8],
             "artifact_refs": mem._normalize_capsule_list(refs)[:MAX_ARTIFACT_REFS],
             "source": str(source or "")[:120], "topics": subject_topics(topics),
             "basis": record_basis(con, rid),
@@ -735,6 +740,50 @@ def topic_vocabulary(mem, con, project, limit=80, *, visible=None, ids=()) -> li
     return out
 
 
+def _common_rows(mem, con) -> dict:
+    """The user's rules of every project a current read may serve: ``{id: (type, created, topics, text)}``."""
+    case = duplicate_candidates.exclusion_case(mem, con)
+    marks = ",".join("?" for _ in COMMON_TYPES)
+    return {row[0]: row[1:] for row in con.execute(
+        f"SELECT r.id, r.type, r.created, r.topics, r.tags, r.headline, r.body FROM records r WHERE "
+        f"r.scope='global' AND r.tier='durable' AND r.type IN ({marks}) AND ({case})='' ORDER BY r.updated DESC, r.id",
+        (*COMMON_TYPES, mem.today()))}
+
+
+def common_exclusion(mem, con, rid) -> str:
+    """Why ``rid`` is not a current rule of every project, else ''."""
+    return "" if rid in _common_rows(mem, con) else "not-current-common-rule"
+
+
+def common_rules(mem, con, lines, limit=COMMON_MAX) -> list:
+    """Cards of the rules kept for every project that come nearest to what the user said (``lines``),
+    so the tidy worker does not write one again and changes the one that no longer holds.
+
+    Every line's nearest rule comes before any line's second. Nearness is the words both share, rare ones
+    counting more, over the size of both; Hangul compares by pairs of syllables, since a particle changes
+    a whole word."""
+    def words(text):
+        return set(re.findall(r"\w{2,}", mem._cjk_shadow_text(str(text).casefold())))
+
+    rows = _common_rows(mem, con)
+    held = {rid: words(f"{row[4] or ''} {str(row[5] or '')[:400]}") for rid, row in rows.items()}
+    seen = Counter(word for found in held.values() for word in found)
+    weight = {word: math.log(1 + len(held) / count) for word, count in seen.items()}
+    places: dict = {}
+    for line in dict.fromkeys(" ".join(str(text).split()) for text in lines):
+        wanted = words(line)
+        near = {rid: sum(weight[word] for word in wanted & found) / math.sqrt(len(wanted) * len(found))
+                for rid, found in held.items() if wanted & found}
+        for place, rid in enumerate(sorted(near, key=lambda rid: -near[rid])[:limit]):
+            places[rid] = min(places.get(rid, (place, 0)), (place, -near[rid]))
+    out = []
+    for rid in sorted(places, key=places.get)[:limit]:
+        rtype, created, topics, tags, _headline, body = rows[rid]
+        out.append({"id": rid, "type": rtype, "created": (mem._said_of(_list(tags)) or created or "")[:10],
+                    "excerpt": " ".join(str(body or "").split())[:400], "topics": routing_labels(topics)})
+    return out
+
+
 def mechanical_groups(mem, con, ids, project, *, visible=None) -> list:
     visible = fence_ids(mem, con, project) if visible is None else visible
     index = shared_items(mem, con, project, visible)
@@ -796,7 +845,7 @@ def _legacy(mem, con, project, split, recent):
             topics[rid].add(t)
     for k, r in rows.items():
         r['links'] = json.loads(r['links'] or '[]')
-        r['entity'] = bool(mem._normalize_capsule_list(r['entities']))
+        r['entity'] = any(_kind(e) != "maker-session" for e in mem._normalize_capsule_list(r['entities']))
         r['artifact'] = bool(mem._normalize_capsule_list(r['artifact_refs']))
         r['classes'] = {t for t in topics[k] if not t.startswith(('unit:', 'field:', 'repo:'))}
     active = {k for k, r in rows.items() if r['status'] == 'active'}

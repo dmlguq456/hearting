@@ -733,9 +733,9 @@ def _known_sessions() -> set:
 def _obligation_maker(row: dict):
     """``(harness, session_id)`` the obligation record names in its entities, or None.
 
-    A session writing an obligation record puts its own id among the record's
-    entities (the 12-08 records name e.g. `e675a253`). An entity matching no
-    known session, or several, names nobody reliably."""
+    Older records carry only a session id a writer typed among the entities (the 12-08
+    records name e.g. `e675a253`). An entity matching no known session, or several,
+    names nobody reliably."""
     entities = [text.strip() for text in row.get("entities") or ()
                 if isinstance(text, str) and len(text.strip()) >= 6]
     if not entities:
@@ -745,19 +745,32 @@ def _obligation_maker(row: dict):
     return makers.pop() if len(makers) == 1 else None
 
 
-def _others_obligation(row: dict, harness: str, session_id: str) -> bool:
-    """Whether this obligation record names another session as its maker.
+def _others_obligation(row: dict, harness: str, session_id: str, observation=None) -> bool:
+    """Whether this obligation record is another session's to carry out.
 
-    Another session's promise is not this steward's remaining work, whether that
-    session still runs or has ended. The maker is followed to its confirmed
-    successor, so a promise made before this session's own /clear or handover
-    stays its own. A record naming no maker is never filtered here."""
-    maker = _obligation_maker(row)
+    The writer is followed to its confirmed successor, so a promise made before this
+    session's own /clear or handover stays its own. The memory write names the writer
+    (``session_identity.MAKER_PREFIX``): that record is another's while its writer (or
+    successor) lives, or is a window this machine knows and cannot prove ended; once it
+    is proven ended with no successor, nobody owns the record and it is offered. A
+    record carrying only a typed id is another's whether that session runs or ended. A
+    record naming no writer is never filtered here."""
+    import session_identity
+    written = session_identity.maker_of(row.get("entities"))
+    maker = written or _obligation_maker(row)
     if maker is None or maker[1] == session_id:
         return False
     import peer_request
     current = peer_request.follow({"harness": maker[0], "session_id": maker[1]})
-    return (current["harness"], current["session_id"]) != (harness, session_id)
+    current = (current["harness"], current["session_id"])
+    if current == (harness, session_id):
+        return False
+    if written is None:
+        return True
+    liveness = _session_liveness(*current, observation=observation)
+    if liveness != "unknown":
+        return liveness == "live"
+    return current in _known_sessions()
 
 
 def _requests_answered(row: dict) -> bool:
@@ -816,7 +829,7 @@ def _open_work(harness: str, session_id: str, observation=None,
             continue
         # Another session's promise is not this check's to assign.
         if str(row.get("type") or "").casefold() in _OBLIGATION_TYPES \
-                and _others_obligation(row, harness, session_id):
+                and _others_obligation(row, harness, session_id, observation):
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:

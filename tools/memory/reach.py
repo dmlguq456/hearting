@@ -102,19 +102,35 @@ def _by_strength(rows):
     return sorted(rows, key=lambda row: (row[0].get("strength") or 1, row[0].get("updated") or ""), reverse=True)
 
 
+def _latest_updated(rows):
+    return [row for _at, row in sorted(enumerate(rows), reverse=True,
+                                       key=lambda item: (item[1][0].get("updated") or "", item[0]))]
+
+
 def open_work(mem, con, project):
     """This project's open work: what waits for an answer, latest first, then the rest by strength and
-    update. A delivery nobody took within the working lifetime no longer goes first."""
-    rows = _rows(mem, con, project, "cwd_origin=? AND (tier='working' OR (scope='project' "
-                                    "AND delivery_state='pending'))", (project,))
+    update, then the promises kept for longer than a working record lives, latest first.
+
+    A promise waits at whichever tier it is kept until it is received (``consumed``). One made durable long
+    ago takes only a line nothing newer needs, so old promises never fill the summary of a busy project; a
+    delivery nobody took for as long no longer goes first either."""
+    rows = _rows(mem, con, project,
+                 "cwd_origin=? AND (tier='working' OR (scope='project' AND (delivery_state='pending' "
+                 "OR (type=? AND COALESCE(delivery_state,'')<>'consumed'))))", (project, PROMISE_TYPE))
     fresh = (datetime.date.fromisoformat(mem.today())
              - datetime.timedelta(days=mem.WORKING_TTL_DAYS)).isoformat()
-    waiting = [row for row in rows if row[0].get("type") == PROMISE_TYPE
-               or (row[0].get("delivery_state") == "pending" and (row[0].get("updated") or "") >= fresh)]
-    first = {row[0]["id"] for row in waiting}
-    waiting = [row for _at, row in sorted(enumerate(waiting), reverse=True,
-                                          key=lambda item: (item[1][0].get("updated") or "", item[0]))]
-    return waiting + _by_strength(row for row in rows if row[0]["id"] not in first)
+    waiting, rest, kept = [], [], []
+    for row in rows:
+        meta = row[0]
+        recent = (meta.get("updated") or "") >= fresh
+        promise = meta.get("type") == PROMISE_TYPE and meta.get("delivery_state") != "consumed"
+        if promise and meta.get("tier") == "durable" and not recent:
+            kept.append(row)
+        elif promise or (meta.get("delivery_state") == "pending" and recent):
+            waiting.append(row)
+        else:
+            rest.append(row)
+    return _latest_updated(waiting) + _by_strength(rest) + _latest_updated(kept)
 
 
 def start(mem, con, project, *, lines, work, durable):
@@ -133,11 +149,11 @@ def start(mem, con, project, *, lines, work, durable):
         rows = [row for row in rows if row[0]["id"] not in shown]
         chosen[part] = rows[:max(0, min(limit, lines - len(shown)))]
         shown.update(meta["id"] for meta, _body in chosen[part])
-        return len(rows) - len(chosen[part])
 
     labelled = always(mem, con, project, (AUDIENCE_EVERYONE, AUDIENCE_MAIN))
     take("always", labelled, START_ALWAYS)
-    work_left = take("work", open_work(mem, con, project), work)
+    unfinished = open_work(mem, con, project)
+    take("work", unfinished, work)
     take("shared", rules(mem, con, project, "global"), min(START_RULES, durable))
     durable -= len(chosen["shared"])
     take("local", rules(mem, con, project, "project"), min(START_RULES, durable))
@@ -145,8 +161,9 @@ def start(mem, con, project, *, lines, work, durable):
     durables = _rows(mem, con, project, "tier='durable' AND scope='project'")
     take("other", _by_strength(durables), durable if len(chosen["work"]) < work else 0)
     chosen["always_more"] = sum(meta["id"] not in shown for meta, _body in labelled)
-    chosen["left_out"] = {"working": work_left,
-                          "durable": sum(meta["id"] not in shown for meta, _body in durables)}
+    chosen["left_out"] = {
+        "working": sum(meta["tier"] == "working" and meta["id"] not in shown for meta, _body in unfinished),
+        "durable": sum(meta["id"] not in shown for meta, _body in durables)}
     return chosen
 
 

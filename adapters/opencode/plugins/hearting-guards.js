@@ -169,6 +169,7 @@ const runtimeStatusBySession = new Map()
 //     and the per-turn signals: recomputed when a new user turn arrives, then
 //     re-emitted on every model call of that turn.
 const memoryBySession = new Map()
+const compactedSinceMemory = new Set()
 const turnContextBySession = new Map()
 //   * cardBySession — { turn, text } for the session card / tidy notice. The
 //     card is consumed once per user turn in chat.message (independent of the
@@ -2054,10 +2055,11 @@ function scheduleInitialPaneProjection(ctx, binding, sid) {
   binding.startupTimer = timer
 }
 
-function collectPreflight(command, args) {
+function collectPreflight(command, args, kept = "") {
   // This runs inside the shared `opencode serve` service: a stuck preflight
   // must time out into "no preflight text", never freeze every window. The
-  // 3000 ms bound matches the neighbouring mem.py call below.
+  // 3000 ms bound matches the neighbouring mem.py call below. `kept` is an
+  // earlier text of the same command, returned when this run fails or times out.
   const result = spawnSync(preflight, [command, ...args], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
@@ -2065,7 +2067,7 @@ function collectPreflight(command, args) {
     timeout: 3000,
     killSignal: "SIGKILL",
   })
-  if (result.error || result.signal) return ""
+  if (result.error || result.signal || (kept && result.status !== 0)) return kept
 
   return [result.stdout, result.stderr].filter(Boolean).join("\n").trim()
 }
@@ -4243,8 +4245,9 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       const sid = event.properties?.sessionID || ""
       await afterCompact(ctx, event)
       // The compacted session no longer holds this turn's card or candidates, and its
-      // summary is built again, as Claude and Codex do at a compact start.
-      memoryBySession.delete(sid)
+      // summary is built again, as Claude and Codex do at a compact start. The old one
+      // stays until the new one is there.
+      compactedSinceMemory.add(sid)
       turnContextBySession.delete(sid)
       cardBySession.delete(sid)
       forgetShownCandidates(sid)
@@ -4345,6 +4348,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
         promptBySession.delete(sid)
         turnBySession.delete(sid)
         memoryBySession.delete(sid)
+        compactedSinceMemory.delete(sid)
         turnContextBySession.delete(sid)
         cardBySession.delete(sid)
         historyNoticeSettledBySession.delete(sid)
@@ -4447,8 +4451,8 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // (candidates, prompt-signal, briefing) — only the emission repeats, so the
     // caps in core/MEMORY.md are unchanged and no extra process is spawned per
     // tool-loop continuation.
-    if (!memoryBySession.has(sid)) {
-      memoryBySession.set(sid, collectPreflight("memory", [cwd, sid]))
+    if (compactedSinceMemory.delete(sid) || !memoryBySession.has(sid)) {
+      memoryBySession.set(sid, collectPreflight("memory", [cwd, sid], memoryBySession.get(sid)))
     }
     appendContext(output, memoryBySession.get(sid))
 

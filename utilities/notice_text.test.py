@@ -22,6 +22,7 @@ import dispatch_recipient_receipt as recipient_receipt  # noqa: E402
 import dispatch_session_sweep as sweep  # noqa: E402
 import dispatch_supervision  # noqa: E402
 import notice_text  # noqa: E402
+import peer_servers  # noqa: E402
 import session_notice  # noqa: E402
 
 
@@ -56,8 +57,10 @@ class Catalog(unittest.TestCase):
             "notice.followup.finished_summary": join.RUNTIME_V1_FOLLOWUP_PREFIXES[True],
             "notice.followup.finished": join.RUNTIME_V1_FOLLOWUP_PREFIXES[False],
             "notice.peer.secret_answer": peer._SECRET_ANSWER_NOTE,
+            **{"notice.servers." + reason.replace("-", "_"): english for reason, english in peer_servers._WORDS.items()},
         }
-        sources = [HERE / name for name in ("dispatch_session_sweep.py", "peer-message.py", "peer-steward.py")]
+        sources = [HERE / name for name in ("dispatch_session_sweep.py", "peer-message.py", "peer-steward.py",
+                                         "peer_servers.py")]
         sources.append(ROOT / "hooks/dispatch-owner-rewake.py")
         for path in sources:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):

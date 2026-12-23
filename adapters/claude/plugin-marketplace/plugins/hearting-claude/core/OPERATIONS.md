@@ -3145,7 +3145,10 @@ remaining work from existing sources only — the holder repository's open recor
 shown as one to raise with the user, not one to assign; a record handed off — every route
 it names is one the holder launched that still runs, or it names a peer request the holder
 or its confirmed predecessor sent that is still open and whose recipient has not ended — is
-neither offered nor counted as remaining work), peer requests still queued for
+neither offered nor counted as remaining work; an obligation record another session wrote —
+the memory write names its writer — is that session's, not the holder's, unless the holder
+took over from it through a confirmed `/clear` or handover, or the writer is proven ended
+with no successor), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
 out) — and prints each as a `next=` action (for example
 `next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
@@ -4041,6 +4044,36 @@ a refusal, unresolved address or identity mismatch exits non-zero.
 the send path; reply text addressed to another session reaches nobody.
 The person reads that message in the receiving window: write a few lines, keep
 the detail in a file and give its path.
+
+**Between registered servers.** The same `prompt` reaches a session on another server of the
+compute-host inventory (§5.13), through `utilities/peer_servers.py`. An address found on this
+server goes to this server exactly as before and no other server is asked. One that no session
+here holds (a number whose session ended here counts as such) is looked up on every other
+registered server at once: one match is sent, two or more send nothing and print the
+addresses to choose from, and servers that could not be asked are named. `<address>@<server>`
+(`74@mpwav`, `claude:<sid>@mpwav`) names one server and asks only that one. Only a number, a
+name or a session id is looked up that way. A window address (`w1:p1`, `%0`) without
+`@<server>` means this server's window even while no session is in it: each server numbers its
+own windows, so it is kept here for the runner as before, and `<window>@<server>` crosses.
+The receiving server delivers it as its own: its records resolve the address, seal the
+message, hold the one delivery duty and the exact receipt; the sender keeps a ledger row and
+no pending copy. The window shows the sender's server after its number (`— [74] @moving4`),
+and the agent's reply address carries it, so an answer returns the same way. `prompted=true`
+still means only the exact receipt; `queued` means the other server holds the message.
+The body, the address and the sender travel as JSON on standard input, so nothing of them is on
+a command line and no path has to exist on both servers. Only ssh that is already open is
+used (`BatchMode`, strict host keys, no known-hosts write); no key or login is copied.
+Each call has a fixed limit (8 seconds to look up, 15 to send). A server that is off, closed
+to ssh, without Hearting, on a release that predates this, or without that session is named
+with its reason, the exit is non-zero, and nothing is recorded as sent. "Not sent" is said only
+when ssh itself reports that the command did not run there; a send that timed out or whose
+connection broke off is `unverified`, because it may have arrived, and the same text sent again
+can go in twice once that session has taken it. When the receiving server cannot open ssh back,
+the send says so. The one-hour and ended-recipient notices go back over one such call, tried
+once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
+read, none is sent. Not covered: a request
+or report (`request <address>@<server>` is refused by name), `watch`, and a first input to a
+window with no session yet.
 
 **Peer requests.** A request for work is `peer-steward.py request <address> --body-file
 <file>` (a new `--rev` label supersedes the revision; `request <rq-id> --cancel` withdraws

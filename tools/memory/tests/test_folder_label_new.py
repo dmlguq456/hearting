@@ -189,6 +189,21 @@ class NewFolderLabelTest(moves.LabelledFolders, unittest.TestCase):
                 self.assertEqual(self._names()[rid], name)
                 self.assertEqual(undone[0], 0, undone)
 
+    def test_a_rule_tidy_keeps_for_every_project_names_no_folder(self):
+        folder = self._work(self.root / "x" / "common")
+        done, undone = self._json(
+            "import tidy_apply\ncwd=sys.argv[1]\nos.chdir(cwd)\n"
+            "said='always put the date in the second column'\n"
+            "actions=[{'kind':'add','type':'preference','tier':'durable','scope':'global',"
+            "'body':'orchid tables keep the date in the second column','origin':'direct',"
+            "'evidence':{'session':'s1','quote':said}}]\n"
+            "source={'sessions':[{'harness':'codex','sid':'s1','text':'[user] '+said,'said':[[0,'']],'own':[0]}]}\n"
+            "done=tidy_apply.apply_batch(mem,{'batch_id':'b-common','actions':actions},source,cwd)\n"
+            "print(json.dumps([done,tidy_apply.undo_batch(mem,'b-common')]))", folder)
+        (rid,) = done["common"]
+        self.assertEqual((done["status"], self._names()[rid], undone[0]), ("applied", "global", 0), (done, undone))
+        self.assertFalse((folder / MARK).exists())
+
     def test_a_record_of_a_gone_folder_moved_here_names_the_folder(self):
         folder = self.folders["a"]
         moved = self._json(

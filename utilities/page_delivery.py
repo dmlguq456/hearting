@@ -18,7 +18,11 @@ removed. Each delivery's state is in `<dir>/.hearting-delivery/<id>/
 delivery.json` (format `hearting-delivery/v1`, read by other programs on the
 laptop).
 
-The command prints the links and, per environment, what is known: a browser
+On a server the command prints the link that opens on the laptop (or that there
+is none, and why; the server's loopback address only under ``--status``, since
+it opens on the server's own screen). On the person's own computer (macOS or
+Windows) that loopback address is the link and nothing is copied over ssh. It
+also prints, per environment, what is known: a browser
 request recorded by the server (the command's own checks are marked and never
 count), files verified on the laptop, or handed over and not yet confirmed.
 ``hearting show --status`` answers the same later. This is output only: no
@@ -2067,8 +2071,15 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
 
 
 def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None,
-             registered: bool = True) -> dict:
+             registered: bool = True, server_url: bool = False) -> dict:
     """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
+
+    On the person's own computer (`viewer.own_computer`) the preview server's
+    loopback address is their link and no laptop line applies. On a server the
+    only link offered for this page is one that opens on the person's laptop;
+    with none, a line says so and why, and the loopback address, which opens on
+    the server's own screen only, is printed by `--status` alone (`server_url`),
+    named as that. `report['url']` keeps it for programs.
 
     With Cairn set up (`cairn`, this command's `cairn_register.Turn`), Cairn
     alone brings files to the laptop: no laptop line or link is given, and the
@@ -2098,9 +2109,17 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'source_present': os.path.isdir(bundle['source']),
     }
     lines = [t('show.bundle', name=bundle['name'], id=bundle['id'], files=bundle['files'], size=_size(bundle['bytes']))]
-    lines.append('  ' + t('show.link.server', url=report['url']))
-    if laptop and laptop.get('url'):
-        lines.append('  ' + t('show.link.laptop', url=laptop['url']))
+    here = viewer.own_computer() and not on     # with Cairn set up, the lines are the same everywhere
+    if here:
+        lines.append('  ' + t('show.link.own', url=report['url']))
+    else:
+        if laptop and laptop.get('url'):
+            lines.append('  ' + t('show.link.laptop', url=laptop['url']))
+        elif not on:    # with Cairn set up, its own line says how the page reaches the laptop
+            none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
+            lines.append('  ' + t(none, reason=_no_link_reason(laptop, t)))
+        if server_url:
+            lines.append('  ' + t('show.link.server', url=report['url']))
     if index and index.get('state') == 'written':
         lines.append('  ' + t('show.link.index', url=index['url']))
     elif index:
@@ -2115,7 +2134,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         lines.append('  ' + t('show.browser.seen', when=when, platform=_platform(browser.get('ua', ''))))
     else:
         lines.append('  ' + t('show.browser.none'))
-    if laptop:
+    if laptop and not here:     # an older record's copy says nothing on the person's own computer
         if laptop.get('state') == 'arrived':
             lines.append('  ' + t('show.laptop.arrived', files=laptop['matched'], size=_size(laptop['bytes'])))
             if isinstance(laptop.get('sent'), int) and laptop['sent'] < laptop['matched']:
@@ -2127,12 +2146,6 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             lines.append('  ' + t('show.laptop.mismatch', matched=laptop['matched'], total=laptop['expected']))
             if laptop.get('extra'):
                 lines.append('  ' + t('show.laptop.extra', count=laptop['extra']))
-        else:
-            try:
-                because = t('show.reason.' + laptop.get('reason', 'unreachable'))
-            except KeyError:    # a reason this version no longer gives (a record left by another one)
-                because = t('show.reason.copy-failed')
-            lines.append('  ' + t('show.laptop.missing', reason=because))
         if laptop.get('left_out'):
             names = ', '.join(laptop['left_out'][:5]) + (', …' if len(laptop['left_out']) > 5 else '')
             lines.append('  ' + t('show.laptop.left_out', count=len(laptop['left_out']), names=names))
@@ -2146,11 +2159,24 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     return report
 
 
+def _no_link_reason(laptop: dict | None, t) -> str:
+    """Why this hand-over has no link that opens on the laptop."""
+    if not laptop:
+        return t('show.reason.no-route')
+    if laptop.get('state') == 'mismatch':
+        return t('show.reason.edited' if laptop.get('device_changes') else 'show.reason.mismatch')
+    try:
+        return t('show.reason.' + laptop.get('reason', 'unreachable'))
+    except KeyError:    # a reason this version no longer gives (a record left by another one)
+        return t('show.reason.copy-failed')
+
+
 _size = index_page.size_text
 
 
-def _server_line(server: dict, t) -> list[str]:
-    lines = [t('show.server', port=server['port'], pid=server.get('pid') or '?')]
+def _server_line(server: dict, t, *, address: bool = False) -> list[str]:
+    """What happened to the preview server; its loopback address only for `--status` (`address`)."""
+    lines = [t('show.server', port=server['port'], pid=server.get('pid') or '?')] if address else []
     if server.get('moved_from'):
         lines.append(t('show.port_moved', old=server['moved_from'], new=server['port'], config=config_path()))
     elif server.get('revived'):
@@ -2174,12 +2200,12 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             print('  ' + line, file=sys.stderr)
         return 3
     state = state_dir()
+    # On the person's own computer there is nothing to copy to: the preview address opens for them.
+    laptop = None if cairn.on or viewer.own_computer() else config.get('laptop')
     with _locked(state):
-        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')) and not cairn.on,
-                          asked=asked)
+        bundle = register(state, root, entry, name, files, from_page, laptop=bool(laptop), asked=asked)
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
-    laptop = None if cairn.on else config.get('laptop')
     index = None
     if laptop:
         def page(folders, laptop_dir, outcome):
@@ -2191,7 +2217,7 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
                                     lang=_language())
         try:
             result = copy_to_laptop(laptop, bundle, root, files, index=page)
-        except OSError:     # the copy could not even start: one line, and the links above still stand
+        except OSError:     # the copy could not even start: one line, and the hand-over still stands
             result = {'state': 'missing', 'reason': 'launch'}
         index = result.pop('index', None)
         result.setdefault('t', time.time())
@@ -2218,7 +2244,7 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
-    # Cairn's inbox is a shared folder that can stall: the links are said before it is touched.
+    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched.
     links_first = cairn.inbox is not None and not as_json
     if links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, cairn=cairn, registered=False)
@@ -2265,12 +2291,12 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
             raise ShowError(f'{ref}: no page handed over under that id, name or path')
     bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
     rows = read_log(state)
-    reports = [describe(b, server['port'], rows, t, cairn=cairn) for b in bundles]
+    reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True) for b in bundles]
     if as_json:
         print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
                           **cairn.json()}, ensure_ascii=False, indent=1))
         return 0
-    lines = _server_line(server, t) + cairn.head_lines()
+    lines = _server_line(server, t, address=True) + cairn.head_lines()
     for report in reports:
         lines += report['text']
     if not reports:

@@ -1599,7 +1599,8 @@ def _emit_folder_move(result, json_output):
         print(f"[reattribute] {result['folder']} → {result['to']}")
         for item in moves:
             note = f" ({item['reason']})" if item.get("reason") else ""
-            print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}")
+            way = f" by way of {item['to']}" if item["to"] != result["to"] else ""
+            print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}{way}")
         for item in result.get("overlaps", ()):
             print(f"  overlap, not moved: {item['record_count']} records from {item['from']}")
             print("    this name fits folders of different projects: " + ", ".join(item["folders"]))
@@ -1612,7 +1613,8 @@ def _emit_folder_move(result, json_output):
             print("  nothing was changed; move them with --apply")
         elif state == "deferred":
             print("  run `mem sync`, then the same command again for the names not moved")
-        undo = [item["migration_id"] for item in moves if item["state"] == "applied"]
+        undo = [item["migration_id"] for item in moves
+                if item["state"] == "applied" and item["to"] == result["to"]]
         if undo:
             print("  undo: mem reattribute --undo " + " ".join(undo))
     return state not in ("refused", "deferred")
