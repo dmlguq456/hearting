@@ -3212,8 +3212,16 @@ def _request_send_held(row, recipient, *, first_input=False):
 
 
 def _closed_undeliverable(row):
-    from peer_obligations import ObligationStore
-    return ObligationStore().closed_undeliverable(row)
+    """Whether the runner closed this message because nobody was left to take it.
+
+    Its sender was told it is not sent again, so no session takes it, whatever its harness.
+    Every listing asks this of every waiting row. A duty is never older than its message, so
+    one too young to have closed costs a comparison, and an older one a single small read."""
+    from peer_obligations import closed_undeliverable, undeliverable_due
+    created = row.get("created")
+    if type(created) in (int, float) and not undeliverable_due(created):
+        return False
+    return closed_undeliverable(row["ref"], peer_state_root())
 
 
 def _delivery_over(row):

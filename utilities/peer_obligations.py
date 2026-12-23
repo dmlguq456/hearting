@@ -976,6 +976,15 @@ def obligations_root(root: str | Path | None = None) -> Path:
     return directory
 
 
+def closed_undeliverable(ref: str, state_root: str | Path) -> bool:
+    """Whether the runner closed this message because nobody was left to take it: one read of its duty."""
+    try:
+        record = _read_record(obligations_root(state_root) / (_safe_id("message-" + ref) + ".json")) or {}
+    except (OSError, ValueError):
+        return False
+    return (record.get("observation") or {}).get("reason") in UNDELIVERABLE_REASONS
+
+
 RUNNER_DUTY_DIRECTORY = "runner-duties"
 
 
@@ -2616,20 +2625,6 @@ class ObligationStore:
                 and record.get("state") in {"complete", "cancelled"}
                 and record["intent"].get("kind") == "message"
                 and _message_intent_matches_transfer(record, message))
-
-    def closed_undeliverable(self, message: dict) -> bool:
-        """Whether the runner closed this message because nobody was left to take it.
-
-        Its sender was told it is not sent again, so no session takes it, whatever its harness.
-        A duty is never older than its message: one too young to have closed is not looked up."""
-        created = message.get("created")
-        if type(created) in (int, float) and not undeliverable_due(created):
-            return False
-        try:
-            record = self.get("message-" + message["ref"]) or {}
-        except (OSError, ValueError):
-            return False
-        return (record.get("observation") or {}).get("reason") in UNDELIVERABLE_REASONS
 
     @staticmethod
     def _list_signature(path: Path):

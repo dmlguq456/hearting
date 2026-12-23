@@ -666,6 +666,32 @@ class UndeliverableMessageTest(fixture._TmpRootMixin, unittest.TestCase):
         self.assertEqual(self.peer._read_pending(unread)["bound_to"]["session_id"], "sid-nobody")
         self.assertEqual([duty for duty in self.notices() if duty["intent"].get("closing")], [])
 
+    def test_listing_a_sessions_messages_opens_no_duty_store_for_the_check(self):
+        import peer_obligations
+
+        ended = {"harness": "codex", "session_id": "sid-ended", "name": None}
+        self.lifetimes["sid-ended"], self.successors["sid-ended"] = "ended", "sid-next"
+        closed = [self.send("closed %d" % number, ended) for number in range(3)]
+        self.run_pass()
+        self.lifetimes["sid-ended"] = "live"
+        young = [self.send("young %d" % number, ended, days=29) for number in range(5)]
+        read, looked_up = peer_obligations._read_record, []
+
+        def read_record(path):
+            looked_up.append(path.stem)
+            return read(path)
+
+        with mock.patch.object(peer_obligations, "ObligationStore", side_effect=AssertionError("a store")), \
+             mock.patch.object(peer_obligations, "_read_record", side_effect=read_record):
+            for _reading in ("every row, which publishes this session's index", "that index"):
+                self.assertEqual({row["ref"] for row in self.peer.pending_messages(ended)}, set(young))
+            # Only a message old enough to have closed is looked up, by one read of its duty.
+            self.assertEqual(sorted(looked_up), sorted(["message-" + ref for ref in closed] * 2))
+            looked_up.clear()
+            self.assertFalse(self.peer._delivery_over(self.peer._read_pending(young[0])))
+            self.assertEqual(looked_up, [])
+            self.assertTrue(self.peer._delivery_over(self.peer._read_pending(closed[0])))
+
     def test_a_name_somebody_takes_before_the_closing_is_delivered(self):
         late = {"harness": "claude", "sid": "sid-nobody", "pid": 0, "env": {}, "binding": None}
         taken, free = self.send("work", "nobody"), self.send("other work", "no-one")
