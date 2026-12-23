@@ -20,6 +20,9 @@ import stat
 import subprocess
 import sys
 from typing import Any, Mapping
+
+from dispatch_registry_cache import registry_file_lines
+
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test
 except ImportError:  # a partial tree without it (e.g. a fixture release): no record
@@ -277,7 +280,7 @@ def registered_parent_delivery(jobs: Path, attempt_id: str) -> str:
     """Read the immutable parent delivery stamped on one exact attempt."""
 
     try:
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
     except OSError as exc:
         raise ManagedDispatchError("managed-registry-unreadable") from exc
     observed = ""
