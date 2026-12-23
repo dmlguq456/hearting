@@ -44,9 +44,6 @@ FM_ORDER = ["id", "tier", "scope", "type", "cwd_origin", "created", "updated",
             "delivery_state", "headline", "aliases", "entities", "topics", "artifact_refs",
             "status", "canonical_id", "superseded_by", "capsule_version"]
 INJECT_DEFAULT_MAX_CHARS = 2000
-INJECT_DEFAULT_MAX_BULLETS = 15
-INJECT_DEFAULT_MAX_WORKING = 8
-INJECT_DEFAULT_MAX_DURABLE = 4
 INJECT_DEFAULT_CLEANUP_LINES = 2
 INJECT_DEFAULT_SNIPPET_CHARS = 100
 
