@@ -626,7 +626,7 @@ class UnverifiedEndNoticeTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.jobs = self.root / "jobs.log"
         self.attempt = "att-unverified-end"
-        self.reason = "procfs-environ:4242:same-uid-unobservable"
+        self.reason, self.seen = "procfs-environ:4242:same-uid-unobservable", ()
         metadata = {
             "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
             "execution_surface": "registered-headless", "registered_worker": "1",
@@ -650,7 +650,7 @@ class UnverifiedEndNoticeTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "xdg-state"),
                                              "AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state")}),
                 mock.patch.object(dispatch_contract, "attempt_execution_observation", side_effect=lambda _meta: (
-                    dispatch_contract.AttemptExecutionObservation("unknown", self.reason))),
+                    dispatch_contract.AttemptExecutionObservation("unknown", self.reason, self.seen))),
                 mock.patch.object(supervision, "_attempt_human_wait", return_value=False),
                 mock.patch("peer_obligations.ensure_normal_runner")):
             patcher.start()
@@ -701,10 +701,34 @@ class UnverifiedEndNoticeTest(unittest.TestCase):
         self.assertNotIn("do not infer that it ended", text)
         self.assertIn(f"--attempt {self.attempt}.", text)
 
-    def test_a_result_that_names_no_artifact_names_none(self):
-        text = self.notice(self.result("artifact: -", "verdict: BLOCKED", "blocker: needs the person"))
-        self.assertIn("handed over its result (verdict BLOCKED)", text)
-        self.assertNotIn("Read that result", text)
+    def test_a_result_that_is_no_pass_is_to_be_read_and_nothing_more(self):
+        written = time.strftime("%Y-%m-%d %H:%M", time.localtime(self.report.stat().st_mtime))
+        head = f"rt-unverified-end/unit attempt {self.attempt}: the worker already handed over its result "
+        blocked = f". Blocker reported: which port to use? (the last lines of {self.log})"
+        for verdict, blocker, artifact, rest in (
+                ("FAIL", "the check failed", self.report, f". Read that result: {self.report} (last written {written})"),
+                ("BLOCKED", "which port to use?", self.report,
+                 f". Read that result: {self.report} (last written {written}){blocked}"),
+                ("BLOCKED", "which port to use?", "-", blocked),
+                ("BLOCKED", "none", self.report, f". Read that result: {self.report} (last written {written})")):
+            with self.subTest(verdict=verdict, blocker=blocker, artifact=artifact):
+                text = self.notice(self.result(f"artifact: {artifact}", f"verdict: {verdict}", f"blocker: {blocker}"))
+                self.assertIn(f"{head}(verdict {verdict}); only the check that its processes ended remains"
+                              f"{rest}. This notice did not start", text)
+                (self.root / "watchdog" / f"{self.attempt}.json").unlink()
+
+    def test_a_process_it_left_running_keeps_the_end_unverified(self):
+        events = self.result(f"artifact: {self.report}", "verdict: PASS", "blocker: none")
+        left = (4242, "777", "unclassified:python3")
+        for reason, seen in (("attempt-process-role-unclassified", (left,)),
+                             ("attempt-command-unreadable:13", ()),
+                             ("procfs-environ:4300:same-uid-unobservable", (left,))):
+            with self.subTest(reason=reason, seen=seen):
+                self.reason, self.seen = reason, seen
+                text = self.notice(events)
+                self.assertIn("execution or progress is unverified; do not infer that it ended", text)
+                self.assertNotIn("handed over its result", text)
+                (self.root / "watchdog" / f"{self.attempt}.json").unlink()
 
     def test_without_a_valid_result_the_end_stays_unverified(self):
         turn = {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "working"}]}}

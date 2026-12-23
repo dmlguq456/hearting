@@ -361,8 +361,9 @@ existing route settlement or completion marker remains pending, once nobody live
 it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
 within the same two windows. An unverified wait that moves from one unreadable process to
 another is the same wait, not a new notice. When the unverified attempt's log already ends with a
-valid result, the advisory says so, names its artifact with the time it was last written, and says
-only the check that its processes ended remains. Normal long
+valid result and only the process census could not be read, the advisory says so, names its verdict
+and its artifact with the time it was last written (a BLOCKED one's blocker too), and says only the
+check that its processes ended remains; a process seen running keeps the ordinary text. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
@@ -2989,6 +2990,11 @@ without a transport keeps its legacy default
 tmux lookup; an unknown or malformed new transport is left untouched rather
 than falling back to another server. This does not stop or rewrite an existing
 general tmux server or its sessions.
+A launcher inside a user namespace of its own (a terminal server under `bwrap`) starts a separate
+server when the one of that name lives outside the namespace: a session is a child of its server,
+and out there the attempt's own watcher could not see the run. A sandbox with a pid namespace of its
+own keeps the shared server, because one started there would end with it. Everywhere else the name is
+the same, and a run already started stays with the server its metadata records.
 Before the payload starts, the launcher removes the four allowlisted runtime
 session variables and restores only one unique, validated launcher identity.
 The payload's exact `HEARTING_COMPUTE_RUN_ID` is then an attribution boundary:
