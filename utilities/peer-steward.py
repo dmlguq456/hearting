@@ -6480,16 +6480,10 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
         return None
 
 
-def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
-    """Persist and enqueue one normal peer message for an overdue original ref.
-
-    ``store`` is the runner's own store, inside its read pass. Only the branch that
-    writes nothing (the notice already exists) uses it, so its runner check reads the
-    pass's shared active list; every branch that creates a duty keeps a fresh store
-    and reads the records its own write produced."""
-    original_ref = row.get("ref")
+def _sender_notice_target(row):
+    """The sender a "not delivered" notice about ``row`` can address, else None."""
     refs = row.get("refs") or []
-    if (not isinstance(original_ref, str) or
+    if (not isinstance(row.get("ref"), str) or
             any(isinstance(value, str) and value.startswith("delay-notice:")
                 for value in refs)):
         return None
@@ -6497,11 +6491,44 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
         # The steward's own watch receipt: a sender notice to itself would be a
         # second message about the same event. Its delivery duty is untouched.
         return None
-    sender, recipient = row.get("from") or {}, row.get("to") or {}
+    sender = row.get("from") or {}
     if not (peer_message._valid_transfer_endpoint(sender)
             or peer_message._valid_pane_bound_endpoint(sender)):
         # A sender with no address (runtime, unknown) cannot receive a notice.
         # The original duty stays with the runner; its settlement is the result.
+        return None
+    return sender
+
+
+def _undelivered_notice_body(rows):
+    import notice_text
+    lines = []
+    for row in rows:
+        to = row.get("to") or {}
+        sent_at = datetime.datetime.fromtimestamp(
+            float(row.get("created") or time.time()), tz=datetime.timezone.utc)
+        lines.append("- ref %s → %s (%s)" % (
+            row["ref"], to.get("name") or to.get("session_id") or row.get("original_target") or "?",
+            sent_at.strftime("%Y-%m-%d %H:%M UTC")))
+    return notice_text.text(
+        "notice.peer.undelivered",
+        "[notice] These peer messages you sent found no one to take them for 30 days. They are "
+        "closed as not delivered and will not be sent again:\n{messages}",
+        messages="\n".join(lines))
+
+
+def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closing=()):
+    """Persist and enqueue one normal peer message for an overdue original ref.
+
+    ``closing`` (``row`` first) are the messages of this one sender that are about to
+    close as not delivered: the one notice, kept under ``row``'s ref, names them all.
+    ``store`` is the runner's own store, inside its read pass. Only the branch that
+    writes nothing (the notice already exists) uses it, so its runner check reads the
+    pass's shared active list; every branch that creates a duty keeps a fresh store
+    and reads the records its own write produced."""
+    original_ref, recipient = row.get("ref"), row.get("to") or {}
+    sender = _sender_notice_target(row)
+    if sender is None:
         return None
     notice_id = "delay-" + original_ref
     identity = {"server": _HERDR_SESSION or "default",
@@ -6540,9 +6567,10 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                     created = float(row.get("created") or time.time())
                     sent_at = datetime.datetime.fromtimestamp(
                         created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                    body = (f"[notice] Your peer message ref {original_ref} is still pending "
-                            f"delivery; it was sent at {sent_at}.")
-                    held = peer_request.hold_words(row)
+                    body = _undelivered_notice_body(closing) if closing else (
+                        f"[notice] Your peer message ref {original_ref} is still pending "
+                        f"delivery; it was sent at {sent_at}.")
+                    held = "" if closing else peer_request.hold_words(row)
                     if held:
                         body += f" {held}."
                     duty = default_store.create(
@@ -6550,13 +6578,15 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                         {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
                          "body_digest": hashlib.sha256(body.encode("utf-8")).hexdigest(),
                          "body": body, "from": recipient, "to": sender,
-                         # Without ``due_only`` the caller has just cancelled the delivery.
+                         # Without ``due_only`` the caller has just cancelled the delivery, or is closing it.
                          **({} if due_only else {"delivery_ended": True})})
                     # Remember the courier's claim even after its terminal duty is pruned.
                     if current and current["ref"] == original_ref:
                         peer_message._save_pending(dict(current, sender_notice_at=time.time(),
                                                         sender_notice_receipt="delay-enqueued"))
         if existing:
+            if closing:
+                return None  # Another writer just made it, for this one message only.
             shared = (store if store is not None
                       and store.state_root == default_store.state_root else None)
             if shared is None:
@@ -6564,6 +6594,12 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
             else:
                 peer_obligations.ensure_normal_runner(_store=shared)
             return existing
+        for other in closing[1:]:
+            with contextlib.suppress(OSError, ValueError), peer_message.pending_lock(other["ref"]):
+                named = peer_message._read_pending(other["ref"])
+                if named and not named.get("sender_notice_at"):
+                    peer_message._save_pending(dict(named, sender_notice_at=time.time(),
+                                                    sender_notice_receipt="delay-enqueued"))
         _text, notice_ref = peer_message.prepare_peer_message(
             body, recipient, sender, defer=True,
             refs=["delay-notice:" + original_ref, original_ref],
@@ -6596,8 +6632,9 @@ def _ensure_sender_delay_notice_if_due(row, store=None):
     return None
 
 
-def _resume_message_obligation(duty, store, *, read_context=None):
-    """Observe and deliver on the duty's endpoint, including unresolved addresses."""
+@contextlib.contextmanager
+def _duty_endpoint(duty):
+    """Address windows on the server and namespace this message duty was first made on."""
     global _HERDR_SESSION, _PEER_NAMESPACE
     old_server, old_namespace = _HERDR_SESSION, _PEER_NAMESPACE
     identity = (duty.get("intent") or {}).get("identity") or {}
@@ -6605,9 +6642,60 @@ def _resume_message_obligation(duty, store, *, read_context=None):
     _HERDR_SESSION = None if server == "default" else server
     _PEER_NAMESPACE = identity.get("namespace") or None
     try:
-        return _resume_message_obligation_scoped(duty, store, read_context=read_context)
+        yield
     finally:
         _HERDR_SESSION, _PEER_NAMESPACE = old_server, old_namespace
+
+
+def _resume_message_obligation(duty, store, *, read_context=None):
+    """Observe and deliver on the duty's endpoint, including unresolved addresses.
+
+    Returns ``(duty, row, evidence)`` for a message nobody is left to take after thirty
+    days, which the pass closes with its others (``_close_undeliverable``), else None."""
+    with _duty_endpoint(duty):
+        return _resume_message_obligation_scoped(duty, store, read_context=read_context)
+
+
+def _pass_lifetime(harness, sid, read_context):
+    """``native_lifetime`` from this pass's one reading of the live sessions."""
+    from peer_steward_native import end_observation, native_lifetime
+    return native_lifetime(harness, sid, observation=(
+        read_context.end_observation(end_observation) if read_context is not None else None))
+
+
+def _close_undeliverable(items, store, *, read_context=None):
+    """Close as not delivered the messages of one pass that nobody is left to take.
+
+    ``items`` are what ``_resume_message_obligation`` returned. A sender with no word of
+    its message yet, whose session has not ended, is told before the message closes: one
+    notice names all of that sender's messages, and they wait for the next pass if it
+    cannot be made. The cancellation reads the row, the duty's age and the evidence again."""
+    from peer_request import suppress_sender_delay_notice
+    untold = {}
+    for item in items:
+        _duty, row, _evidence = item
+        sender = _sender_notice_target(row)
+        if (sender is None or row.get("sender_notice_at") or store.get("delay-" + row["ref"])
+                or suppress_sender_delay_notice(row)):
+            continue
+        address = (sender.get("harness"), sender.get("session_id"), sender.get("pane_id"))
+        untold.setdefault(address, []).append(item)
+    waiting = set()
+    for (harness, sid, _pane), group in untold.items():
+        if _pass_lifetime(harness, sid, read_context) == "ended":
+            continue
+        with _duty_endpoint(group[0][0]):
+            told = _ensure_sender_delay_notice(
+                group[0][1], closing=[row for _duty, row, _evidence in group])
+        if told is None:
+            waiting.update(duty["id"] for duty, _row, _evidence in group)
+    for duty, row, evidence in items:
+        if duty["id"] not in waiting:
+            identity = duty["intent"].get("identity") or {}
+            peer_message.cancel_message_obligation(
+                row["ref"], duty_id=duty["id"], expected_revision=duty.get("revision"),
+                identity=identity, message=row,
+                evidence={"server": identity.get("server") or "default", **evidence})
 
 
 def _resume_message_obligation_scoped(duty, store, *, read_context=None):
@@ -6636,9 +6724,12 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # A delay notice follows its original duty: once that duty is settled
         # (complete or cancelled) nothing more is owed. An open, unreadable, or
         # missing original settles nothing. The notice of a cancelled delivery
-        # reports that settlement, so it stays owed.
+        # reports that settlement, so it stays owed; so does the one whose original
+        # closed as undeliverable before its sender received it.
         original = store.get(_message_obligation_id(delay_for))
-        if original and original.get("state") in {"complete", "cancelled"}:
+        if (original and original.get("state") in {"complete", "cancelled"}
+                and (original.get("observation") or {}).get("reason")
+                not in peer_obligations.UNDELIVERABLE_REASONS):
             checkpoint(state="complete", delivery="not-required", cleanup="complete",
                        observation={"ref": ref or "", "reason": "delay-original-settled",
                                     "original_state": original["state"]})
@@ -6702,21 +6793,29 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             checkpoint(state="cancelled", delivery="failed", cleanup="complete",
                        observation={"ref": ref, "reason": "request-withdrawn"})
             return
+
+    expired = peer_obligations.undeliverable_due(duty) and not intent.get("handoff_acceptance")
+
+    def no_session(reason):
+        """This address is no session: the sender's one-hour notice is owed, and after
+        thirty days the duty closes."""
+        if expired:
+            return duty, row, {"kind": "recipient-never-found"}
+        _ensure_sender_delay_notice_if_due(row, store)
+        checkpoint(state="unknown", observation={"ref": ref, "reason": reason})
+        return None
+
     if peer_message._unresolved_target(row.get("to")) and not row.get("bound_to"):
         if row.get("receipt") == "target-identity-changed" or "ambiguous" in row.get("receipt", ""):
             # Delivery stays refused; the sender's one-hour notice is still owed.
-            _ensure_sender_delay_notice_if_due(row, store)
-            checkpoint(state="unknown", observation={"ref": ref, "reason": row["receipt"]})
-            return
+            return no_session(row["receipt"])
         import peer_address
         name = (row.get("to") or {}).get("name")
         namespace = globals()["_PEER_NAMESPACE"] or row.get("namespace")
         if peer_address.is_herdr_pane_address(name) and not namespace:
             # An older window request never recorded where it was made; the
             # runner's own Herdr namespace is no evidence of it. It stays refused.
-            _ensure_sender_delay_notice_if_due(row, store)
-            checkpoint(state="unknown", observation={"ref": ref, "reason": "target-namespace-unrecorded"})
-            return
+            return no_session("target-namespace-unrecorded")
         # This pass's one table answers a name nobody holds; a found one is read again now.
         shared = _pass_native_sessions(read_context)
         current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
@@ -6724,7 +6823,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         if current and shared is not None:
             current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
                                                   namespace=namespace)
+        if not current and error and not error.endswith(("-unavailable", "-session-unresolved")):
+            return no_session(error)
         if not current or not peer_message.usable_session_id(current.get("session_id")):
+            # Someone is at this address but not named yet, or the sessions could not be read.
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": error or "target-identity-unverified"})
             return
@@ -6855,6 +6957,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     if not native_recipient:
         # A window-bound row without a session id (first input to a fresh window)
         # has no Hearting record to deliver through. It is never typed.
+        if first_input is None or _first_input_native_dead(row):
+            return no_session("target-session-unresolved")
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": "target-session-unresolved"})
         return
@@ -6874,12 +6978,15 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         checkpoint(state="unknown", observation={"ref": ref, "reason": attachment_reason})
         return
     if attachment is None:
-        from peer_steward_native import end_observation, native_lifetime
-        lifetime = native_lifetime(
-            harness, sid, observation=(read_context.end_observation(end_observation)
-                                       if read_context is not None else None))
+        lifetime = _pass_lifetime(harness, sid, read_context)
         if lifetime == "ended":
+            import dispatch_seat_handover
             binding = peer_message.pending_delivery_binding(row, include_acked=True)
+            if expired and dispatch_seat_handover.chain_end(
+                    harness, sid, read_context=read_context)[1] == "successor":
+                return duty, row, {
+                    "kind": "recipient-ended-with-successor", "harness": harness, "session_id": sid,
+                    "lifetime": "ended", "recipient_binding": binding}
             evidence = {
                 "kind": "recipient-session-ended", "server": intent.get("identity", {}).get("server") or "default",
                 "harness": harness, "session_id": sid, "lifetime": "ended",
@@ -7199,7 +7306,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if record.get("state") == "acked" and _resume_native_receiving_turn(
                     duty, store, row, record, recipient_sid, storage_recipient):
                 return
-            store.update(duty["id"], state="complete", delivery=record["state"], cleanup="complete")
+            # Every session that held the job may have left a duty for this one record.
+            successor_ended = (record.get("expiry_reason") == "recipient-session-gone"
+                               and recipient_sid not in {"", storage_recipient})
+            store.update(duty["id"], state="complete", delivery=record["state"], cleanup="complete",
+                         observation=({**observation, "reason": "successor-session-ended",
+                                       "session_id": recipient_sid} if successor_ended else None))
             return
     if transferred_is_current and transferred and transferred.get("state") in {"queued", "unverified"}:
         return  # The existing message courier owns this accepted/ambiguous send.
@@ -7278,6 +7390,19 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                             "recipient_pid_start": row.metadata.get("parent_runtime_pid_start", "")},
                             skip_unchanged=True)
                         return
+            # The rule above is about the launch-time parent. A job that was handed over waits
+            # for its last confirmed holder; with that session ended too, thirty days are enough.
+            if (presence == "absent" and recipient_sid != original_sid and row.status == "done"
+                    and not notice_id and peer_obligations.undeliverable_due(duty)
+                    and _pass_lifetime(recipient_harness, recipient_sid, read_context) == "ended"):
+                from dispatch_completion_join import expire_pending_for_ended_successor
+                if expire_pending_for_ended_successor(
+                        jobs, row.metadata, record, attempt_id=row.attempt_id,
+                        successor=(recipient_harness, recipient_sid)) == "expired":
+                    store.update(duty["id"], state="complete", delivery="expired", cleanup="complete",
+                                 observation={**observation, "reason": "successor-session-ended",
+                                              "session_id": recipient_sid})
+                    return
             store.update(duty["id"], observation={"reason": "recipient-unavailable",
                                                   "session_id": recipient_sid},
                          skip_unchanged=True)
@@ -8099,6 +8224,7 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
     holds ``runner.lock``) is not among them.
     """
     ran_retires = set()
+    undeliverable = []
     if duties is None:
         duties = _runner_duties(store, store.list())
     retry_state = {} if retry_state is None else retry_state
@@ -8148,7 +8274,9 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
             retry_state.pop(duty_id, None)
         try:
             if kind == "message" or duty.get("id", "").startswith(("message-", "delay-")):
-                _resume_message_obligation(duty, store, read_context=read_context)
+                closing = _resume_message_obligation(duty, store, read_context=read_context)
+                if closing is not None:
+                    undeliverable.append(closing)
             elif kind == "retire":
                 with peer_obligations.legacy_runner_lock(store) as acquired:
                     if acquired:
@@ -8192,6 +8320,11 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     attempts + 1)
             else:
                 retry_state.pop(duty_id, None)
+    if undeliverable:
+        try:
+            _close_undeliverable(undeliverable, store, read_context=read_context)
+        except Exception:  # noqa: BLE001 - what stays open is seen again by the next pass
+            pass
     return ran_retires
 
 
@@ -9330,12 +9463,28 @@ RUNNER_REST_LIMIT_S = 30.0
 RUNNER_WATCH_REST_LIMIT_S = 5.0
 
 
-def _woken_duties(store, passed, read_context):
-    """The duties a wake between passes can be about; ``passed`` ran in the last pass.
+def _completion_since(duty, since, read_context):
+    """Whether this registered duty's attempt has ended and its completion record was written
+    after ``since`` (``time.time()``): one lookup in the shared registry view and one stat."""
+    import dispatch_pending_delivery as pending
+    identity = (duty.get("intent") or {}).get("identity") or {}
+    try:
+        jobs = Path(identity["jobs"])
+        row = read_context.current_attempt_row(jobs, identity["attempt_id"])
+        return bool(row is not None and row.status == "done" and pending.record_path(
+            jobs.parent, row.metadata["parent_sid"], row.metadata["delivery_id"]).stat().st_mtime >= since)
+    except Exception:  # noqa: BLE001 - no record, or one that cannot be read, waits for the next pass
+        return False
 
-    A wake names no duty. It comes from the producer of a new duty, or for a message
-    whose recipient may take it now; notices are cheap and always asked. Any other
-    duty the last pass ran waits for the next one."""
+
+def _woken_duties(store, passed, since, read_context):
+    """The duties a wake between passes can be about; ``passed`` ran in the last pass,
+    which began at ``since``.
+
+    A wake names no duty. It comes from the producer of a new duty, from the close that
+    made an attempt's completion record, or for a message whose recipient may take it now;
+    notices are cheap and always asked. Any other duty the last pass ran waits for the
+    next one."""
     duties = _runner_duties(store, store.list(fast_active_only=True))
     sessions = _pass_native_sessions(read_context)
     running = None if sessions is None else {
@@ -9358,6 +9507,8 @@ def _woken_duties(store, passed, read_context):
         return [duty for duty in duties
                 if duty["id"] not in passed
                 or (duty.get("intent") or {}).get("kind") in {"session-notice", "run-notice"}
+                or (duty.get("intent") or {}).get("kind") == "registered-batch"
+                and _completion_since(duty, since, read_context)
                 or may_go_now(duty)]
 
 
@@ -9456,12 +9607,14 @@ def cmd_obligation_runner(args):
         except Exception:
             pass
 
-    def answer_wake(passed):
-        """Run what a wake can be about, so that the rest it interrupted can go on."""
+    def answer_wake(passed, since):
+        """Run what a wake can be about, so that the rest it interrupted can go on.
+
+        True when an armed watch's result now waits on bound work."""
         store.begin_read_pass()
         try:
             read_context = PeerReadContext(registry_append_only=True)
-            woken = _woken_duties(store, passed, read_context)
+            woken = _woken_duties(store, passed, since, read_context)
             if woken:
                 _reconcile_obligations(
                     store, woken, read_context=read_context, retry_state=duty_retry_state,
@@ -9472,14 +9625,17 @@ def cmd_obligation_runner(args):
             store.end_read_pass()
         with contextlib.suppress(Exception):
             root = _watch_root()
-            publish_watches({"watch_root": root, "watches": tuple(_watch_entries(root))})
+            snapshot = {"watch_root": root, "watches": tuple(_watch_entries(root))}
+            publish_watches(snapshot)
+            return _watch_readiness_pending(snapshot)
+        return False
 
     terminal_handoff_scan = True
     terminal_handoff_duties = []
     recover_steward_roles = True
     from peer_read_context import PeerReadContext
     while True:
-        pass_started = time.monotonic()
+        pass_started, pass_began = time.monotonic(), time.time()
         start_readiness_worker()
         if not _runner_lock_current(store, args.lock_fd):
             # Its state root was removed or replaced (e.g. a finished test's
@@ -9681,7 +9837,8 @@ def cmd_obligation_runner(args):
                         pass
                 if time.monotonic() >= rest_until:
                     break
-                answer_wake(passed)
+                if answer_wake(passed, pass_began):
+                    rest_until = min(rest_until, time.monotonic() + RUNNER_WATCH_REST_LIMIT_S)
                 ready_fds, _, _ = select.select(
                     wait_fds, [], [], max(0.0, rest_until - time.monotonic()))
         elif wait_fds:
@@ -10181,14 +10338,13 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         "queued" if current.get("state") in {"pending", "queued"} else "unverified")
     reason = result.get("reason") or "awaiting-exact-receiver-ref"
     if outcome != "true" and (producer_binding is None or (
-            producer_binding.get("schema") == peer_message._SESSION_NOTICE_PRODUCER_SCHEMA
-            and binding is not None and result.get("hold") and current.get("state") == "pending")):
-        # A session notice (a Fleet answer, a run notice) whose shell window turned it away for
-        # a reason of its own (a popup, a draft, a turn) keeps its message duty from this first
-        # refusal, as an ordinary send does: every runner pass then retries it, and the host's
-        # wake when the window frees reaches it at once. Before, the duty waited for the notice
-        # courier's next turn over this recipient (12-11: two minutes). Any other outcome keeps
-        # the notice checkpoint's own recovery.
+            binding is not None and result.get("hold") and current.get("state") == "pending")):
+        # A runtime row (a Fleet answer, a run notice, a completion) whose shell window turned it
+        # away for a reason of its own (a popup, a draft, a turn) keeps its message duty from this
+        # first refusal, as an ordinary send does: every runner pass then retries it, and the host's
+        # wake when the window frees reaches it at once. Before, the duty waited for the next turn
+        # over its source duty (12-11: two minutes). Any other outcome keeps the source duty's own
+        # recovery.
         _schedule_message_obligation(current, duty_target, pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     # The receipt/via names name the path actually taken, not the attachment

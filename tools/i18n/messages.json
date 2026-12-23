@@ -5718,6 +5718,10 @@
    "en": "Answer first in part with `{partial}` (a final answer comes after the opener's follow-up) or `{reject}`.",
    "ko": "먼저 `{partial}`로 부분 답을 하거나(최종 답은 논의를 연 쪽의 후속 질문 뒤에 합니다) `{reject}`를 쓰세요."
   },
+  "notice.peer.undelivered": {
+   "en": "[notice] These peer messages you sent found no one to take them for 30 days. They are closed as not delivered and will not be sent again:\n{messages}",
+   "ko": "[알림] 보내신 아래 글은 30일 동안 받을 세션이 없어 못 전한 것으로 닫았습니다. 다시 보내지 않습니다:\n{messages}"
+  },
   "notice.peer.update": {
    "en": "Peer request {request_id} update (read only; nothing to answer). Details: `{show}`",
    "ko": "Peer request {request_id} 소식입니다(읽기만 하면 되고 답할 것은 없습니다). 자세히: `{show}`"

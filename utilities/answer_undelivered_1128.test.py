@@ -446,6 +446,214 @@ class AnswerUndeliveredTest(unittest.TestCase):
                                  ("submitted", "action-two"))
 
 
+    # -- E: the asker ended with its answer still on the way (12-23) -------------------------------
+
+    def end_session(self, harness, sid):
+        path = self.f.peer.steward_marker_path(harness, sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"harness": harness, "session_id": sid,
+                                    "session_end": {"reason": "exit", "at": time.time()}}), encoding="utf-8")
+
+    def close(self, signal):
+        """`hearting run questions close <id>` from a person at a shell."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("dispatch_parent_completion.interactive_parent_identity", return_value=("", "")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = questions.main(["close", signal["id"]])
+        return code, out.getvalue().strip(), err.getvalue().strip()
+
+    def state(self, signal):
+        record = self.f.record(signal)
+        return (self.source(signal)["lifecycle"], self.entry(signal).get("state"), record["state"])
+
+    def test_an_ownerless_question_closes_with_its_answer_still_on_the_way_and_it_never_arrives(self):
+        import codex_queue_delivery as queue
+        import codex_queue_dispatch
+        for harness in HARNESSES:
+            # Where the answer is: no transfer yet; sealed and waiting for the session's own callback
+            # (no shell host); handed to the native input or queue.
+            for where in ("recorded", "waiting", "handed-over"):
+                if (harness, where) == ("codex", "waiting"):
+                    continue    # its one carrier is the native queue
+                with self.fresh(harness=harness, where=where):
+                    sid = "gone-%s-%s" % (harness, where)
+                    signal, _ = self.ask(harness, sid)
+                    self.assertEqual(self.answer(signal, ["original-value"], "action-one")["state"], "submitted")
+                    self.f.shell = where != "waiting"
+                    wire = self.carry(signal) if where != "recorded" else None
+                    record = self.f.record(signal)
+                    ref = next((path.stem for path in self.f.peer._pending_dir().glob("*.json")), None)
+                    row = self.f.peer._read_pending(ref) if ref else None
+                    self.assertEqual(None if row is None else row["state"],
+                                     {"recorded": None, "waiting": "pending", "handed-over": "queued"}[where])
+                    queued = [{"id": "queued-fixture", "clientUserMessageId": "delivery-peer-%s" % ref,
+                               "input": [{"type": "text", "text": wire}]}] if where == "handed-over" else []
+                    deleted = []
+
+                    def rpc(endpoint, method, params, **kwargs):
+                        if method == "thread/queue/list":
+                            return {"data": [item for item in queued if item["id"] not in deleted]}
+                        if method == "thread/queue/delete":
+                            deleted.append(params["queuedSubmissionId"])
+                            return {"deleted": True}
+                        raise AssertionError("unexpected native RPC " + method)
+
+                    self.end_session(harness, sid)
+                    with mock.patch.object(queue, "_rpc", side_effect=rpc), mock.patch.object(
+                            codex_queue_dispatch, "resolve_queue_socket", return_value=self.f.root / "q.sock"):
+                        self.assertEqual(self.close(signal),
+                                         (0, "questions: %s cancelled" % signal["id"], ""))
+                    self.assertEqual(self.state(signal), ("cancelled", "cancelled", "expired"))
+                    self.assertEqual(self.source(signal)["closed"]["actor"], "person")
+                    self.assertEqual(deleted, ["queued-fixture"] if (harness, where) == ("codex", "handed-over") else [])
+                    # The same session opened again: the courier, its own callbacks and the native
+                    # send all leave the answer where it is.
+                    sends = len(self.sends)
+                    self.f.shell = True
+                    self.assertIn(self.carry(signal), (None, ""))
+                    self.assertEqual(len(self.sends), sends)
+                    recipient = {"harness": harness, "session_id": sid}
+                    if harness == "claude":
+                        self.assertNotIn("original-value", self.f.claude_boundary(sid))
+                        self.assertNotIn("original-value", self.f.claude_boundary(sid, mode="prompt"))
+                    if row is not None and where == "waiting":
+                        self.assertIsNone(self.f.peer.reserve_pending_herdr(ref, recipient))
+                        if harness == "opencode":
+                            self.assertNotIn(ref, [item["ref"] for item in self.f.peer.pending_messages(recipient)])
+                        self.assertEqual(self.f.peer._read_pending(ref)["state"], "pending")
+                    if row is not None and harness == "codex":
+                        with mock.patch.object(queue, "_rpc", side_effect=AssertionError("native I/O")):
+                            self.assertEqual(self.f.peer.deliver_pending_codex(ref)["status"], "not-required")
+                    self.assertEqual(self.seen(signal)["counted"], False)
+
+    def test_a_withdrawn_answer_a_courier_still_holds_is_refused_at_its_first_write(self):
+        import codex_queue_delivery as queue
+        import codex_queue_dispatch
+        for harness in HARNESSES:
+            with self.fresh(harness=harness):
+                sid = "held-" + harness
+                signal, _ = self.ask(harness, sid)
+                self.answer(signal, ["original-value"], "action-one")
+                _wire, ref, recipient = self.f.prepare(signal)   # claimed, sealed, not yet written
+                self.end_session(harness, sid)
+                self.assertEqual(self.close(signal)[0], 0)
+                self.assertEqual(self.state(signal), ("cancelled", "cancelled", "claimed"))
+                if harness == "codex":
+                    added = []
+
+                    def rpc(endpoint, method, params, **kwargs):
+                        if method == "thread/queue/add":
+                            added.append(params)
+                        return ({"data": []} if method == "thread/queue/list" else
+                                {"data": [{"id": "turn-fixture", "status": "completed"}]})
+
+                    with mock.patch.object(queue, "_rpc", side_effect=rpc), mock.patch.object(
+                            queue, "_known_consumed", return_value=None), mock.patch.object(
+                            codex_queue_dispatch, "resolve_queue_socket", return_value=self.f.root / "q.sock"):
+                        self.f.peer.deliver_pending_codex(ref)
+                    self.assertEqual(added, [])
+                else:
+                    reserved = self.f.peer.reserve_pending_herdr(ref, recipient)
+                    self.assertIsNone(reserved and self.f.peer.begin_pending_write(reserved, recipient=recipient))
+                self.assertEqual(self.f.peer._read_pending(ref)["state"], "pending")
+
+    def test_an_answer_queued_in_codex_as_a_file_pointer_is_taken_back_too(self):
+        # A long body goes into the queue as a pointer to its file, with no receipt line in the text.
+        import codex_queue_delivery as queue
+        import codex_queue_dispatch
+        with self.fresh(harness="codex"):
+            signal, _ = self.ask("codex", "gone-long")
+            self.answer(signal, ["original-value"], "action-one")
+            wire = self.carry(signal)
+            (path,) = self.f.peer._pending_dir().glob("*.json")
+            sender = {"harness": "runtime", "session_id": None, "name": "Hearting runtime"}
+            trailer = self.f.peer.peer_trailer("runtime", None, "Hearting runtime", transfer_ref=path.stem)
+            pointer = self.f.peer._body_reference_envelope(
+                wire, self.f.root / "payload", len(wire), sender, path.stem, prepared_trailer=trailer)
+            self.assertNotIn("HEARTING_RECEIPT_V1", pointer)
+            deleted = []
+
+            def rpc(endpoint, method, params, **kwargs):
+                if method == "thread/queue/list":
+                    return {"data": [{"id": "queued-fixture", "clientUserMessageId": "delivery-peer-" + path.stem,
+                                      "input": [{"type": "text", "text": pointer + "\n\n" + trailer}]}]}
+                deleted.append(params["queuedSubmissionId"])
+                return {"deleted": True}
+
+            self.end_session("codex", "gone-long")
+            with mock.patch.object(queue, "_rpc", side_effect=rpc), mock.patch.object(
+                    codex_queue_dispatch, "resolve_queue_socket", return_value=self.f.root / "q.sock"):
+                self.assertEqual(self.close(signal)[0], 0)
+            self.assertEqual(deleted, ["queued-fixture"])
+
+    def test_a_queued_codex_item_that_also_carries_another_delivery_stays_in_the_queue(self):
+        import codex_queue_delivery as queue
+        import codex_queue_dispatch
+        with self.fresh(harness="codex"):
+            signal, _ = self.ask("codex", "gone-bundled")
+            self.answer(signal, ["original-value"], "action-one")
+            wire = self.carry(signal)
+            bundled = wire + "\nHEARTING_RECEIPT_V1 delivery-" + "a" * 64 + " " + "b" * 64
+
+            def rpc(endpoint, method, params, **kwargs):
+                self.assertEqual(method, "thread/queue/list")
+                return {"data": [{"id": "queued-fixture", "clientUserMessageId": "delivery-peer-" + "c" * 32,
+                                  "input": [{"type": "text", "text": bundled}]}]}
+
+            self.end_session("codex", "gone-bundled")
+            with mock.patch.object(queue, "_rpc", side_effect=rpc), mock.patch.object(
+                    codex_queue_dispatch, "resolve_queue_socket", return_value=self.f.root / "q.sock"):
+                self.assertEqual(self.close(signal)[0], 0)
+
+    def test_an_owner_that_is_live_or_cannot_be_verified_keeps_its_question_and_the_reason_is_named(self):
+        unverified = ("questions: question-owner-unverified (cannot tell whether the asking session "
+                      "has ended; try again shortly)")
+        from dispatch_seat_handover import RecipientResolution
+        for harness in HARNESSES:
+            with self.fresh(harness=harness):
+                sid = "kept-" + harness
+                signal, _ = self.ask(harness, sid)
+                self.answer(signal, ["original-value"], "action-one")
+                before = self.state(signal)
+
+                def probe(answer):
+                    return mock.patch.object(observation, "_session_liveness_probe",
+                                             return_value=lambda *owner: answer)
+
+                with probe("live"):
+                    self.assertEqual(self.close(signal), (2, "", "questions: question-caller-unknown"))
+                with probe("unknown"):
+                    self.assertEqual(self.close(signal), (2, "", unverified))
+                self.end_session(harness, sid)
+                with mock.patch("dispatch_seat_handover.resolve_recipient", return_value=RecipientResolution(
+                        sid, harness, "unreadable", sid, harness)):
+                    self.assertEqual(self.close(signal), (2, "", unverified))
+                self.assertEqual(self.state(signal), before)
+                self.assertEqual(before, ("open", "submitted", "pending"))
+
+    def test_a_received_answer_stays_as_it_is_when_its_asker_has_ended(self):
+        for harness in HARNESSES:
+            for how in ("applied", "received", "acked"):
+                with self.fresh(harness=harness, how=how):
+                    sid = "got-%s-%s" % (harness, how)
+                    signal, envelope = self.ask(harness, sid)
+                    self.answer(signal, ["original-value"], "action-one")
+                    wire = self.carry(signal)
+                    if how == "applied":
+                        self.f.consume(signal, wire)
+                    elif how == "received":    # recorded as consumed, its application still to come
+                        self.assertTrue(waits._store_selected_entry(
+                            {**envelope, "turn_id": None}, dict(self.entry(signal), state="received")))
+                    else:                      # acknowledged, the answer record not yet caught up
+                        pending.ack(self.f.root, sid, self.f.record(signal)["delivery_id"], acked_by="fixture")
+                    before = self.state(signal)
+                    self.end_session(harness, sid)
+                    code, out, err = self.close(signal)
+                    self.assertEqual((code, err), (1, ""))
+                    self.assertIn("answered" if how == "applied" else "submitted", out)
+                    self.assertEqual(self.state(signal), before)
+
+
 class BlockedWorkerCorrectionLineTest(unittest.TestCase):
     """Review 1633, follow-up 6: a correction sent to a blocked worker (S3) is its parent agent's, not a person's
     answer; the parent's panel shows no sent line for it. A person's sent answer and a gate's still show theirs;

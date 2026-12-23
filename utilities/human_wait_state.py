@@ -1135,8 +1135,9 @@ def close_ownerless_message(item_id, closed_by):
 
     Ownerless as the board reads it (the asking session is proved ended, ``_session_liveness_probe``)
     and no live successor: a confirmed handover moves the answer to another session, which must have
-    ended too. An unread lineage or an unobserved session is not ownerless. ``closed_by`` is kept on
-    the question's record."""
+    ended too. An unread lineage or an unobserved session is not ownerless; with nobody proved live
+    that is its own refusal (``question-owner-unverified``), not an answer about whose question it
+    is. ``closed_by`` is kept on the question's record."""
     row = _find_message(item_id) if isinstance(item_id, str) else None
     if not row or row.get("mode") != "message":
         return None
@@ -1144,17 +1145,25 @@ def close_ownerless_message(item_id, closed_by):
     from human_gate_observation import _session_liveness_probe
     asker = (row.get("harness"), row.get("session_id"))
     resolved = resolve_recipient("provenance", session=asker[1], harness=asker[0])
-    if resolved.state == "unreadable":
-        return None
+    unread = resolved.state == "unreadable"
     liveness = _session_liveness_probe()
-    if any(liveness(*owner) != "ended" for owner in {asker, (resolved.harness, resolved.session_id)}):
+    seen = {liveness(*owner) for owner in
+            ({asker} if unread else {asker, (resolved.harness, resolved.session_id)})}
+    if "live" in seen:
         return None
-    return _withdraw_message(item_id, row, closed_by)
+    if unread or seen != {"ended"}:
+        raise ValueError("question-owner-unverified (cannot tell whether the asking session has ended; "
+                         "try again shortly)")
+    return _withdraw_message(item_id, row, closed_by, ownerless=True)
 
 
-def _withdraw_message(item_id, row, closed_by):
-    """Cancel one open question under its seat lock, unless its answer is already on the way."""
+def _withdraw_message(item_id, row, closed_by, *, ownerless=False):
+    """Cancel one open question under its seat lock, unless its answer is already on the way.
+
+    ``ownerless``: nobody is left to take that answer, so one not yet received goes with its
+    question and its delivery is ended. A received one stays for its own receipt."""
     import session_tidy as tidy
+    deliveries = []
     with tidy.seat_lock(row["seat_key"]):
         signal = _read(_signal_path(row))
         if not signal:
@@ -1163,8 +1172,14 @@ def _withdraw_message(item_id, row, closed_by):
             return {"id": item_id, "state": signal.get("lifecycle")}
         envelope = _message_envelope(signal)
         entry, known = _selected_lookup(envelope)
-        if not known or (entry or {}).get("action_id"):
+        if not known:
             return {"id": item_id, "state": "submitted"}
+        if (entry or {}).get("action_id"):
+            if not ownerless or entry.get("state") not in {"submitted", "unknown"}:
+                return {"id": item_id, "state": "submitted"}
+            deliveries = _answer_deliveries(entry.get("message_binding"))
+            if any(record.get("state") == "acked" for _root, record in deliveries):
+                return {"id": item_id, "state": "submitted"}
         signal.update(lifecycle="cancelled", closed=dict(closed_by, at=time.time()))
         _write_message(signal)
         _settle_published_wait(item_id)
@@ -1172,8 +1187,72 @@ def _withdraw_message(item_id, row, closed_by):
             _store_selected_entry(envelope, dict(entry, state="cancelled", draft="", source_terminal=True,
                                                  transport_settled=True, result={"status": "cancelled"}))
     record_closed_question(item_id, "cancelled")
+    _end_answer_deliveries(deliveries)
     _request_producer()
     return {"id": item_id, "state": "cancelled"}
+
+
+def _answer_deliveries(binding):
+    """``[(state root, record)]`` of the queued deliveries that carry exactly this answer."""
+    if not message_binding_valid(binding):
+        return []
+    import dispatch_pending_delivery as pending
+    import session_notice
+    found = []
+    root = session_notice._registry().expanduser().resolve().parent
+    for path in sorted(pending.record_directory(root, binding["session_id"]).glob("delivery-*.json")):
+        try:
+            record = pending.read(root, binding["session_id"], path.stem)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if ((record or {}).get("receipt") or {}).get("answer_binding") == binding:
+            found.append((root, record))
+    return found
+
+
+def _take_back_queued_answer(root, session, delivery_id):
+    """Take the answer out of its Codex thread's queue while it is still unread there. The item is
+    found by its transfer ref, which both the whole body and the file pointer of a long one carry.
+    A transfer that also carries another delivery stays: taking it would lose that one."""
+    import codex_queue_delivery as queue
+    from codex_queue_dispatch import resolve_queue_socket
+    from dispatch_recipient_receipt import MARKER_RE
+    from peer_obligations import ObligationStore, _delivery_peer_module
+    peer = _delivery_peer_module()
+    for duty in ObligationStore(root).list(kinds={"run-notice"}):
+        ref = (duty.get("observation") or {}).get("transfer_ref")
+        if duty["intent"].get("delivery_id") != delivery_id or not ref:
+            continue
+        row = peer._read_pending(ref, roots=[root], state_root=root)
+        if not row:
+            continue
+        body = peer.read_peer_payload(ref)["body"] if row.get("body_ref") else row.get("text") or ""
+        if not any(named != delivery_id for named, _ in MARKER_RE.findall(body)):
+            queue.take_back(resolve_queue_socket(), session, "ref=" + ref, keeps=lambda _text: False)
+
+
+def _end_answer_deliveries(deliveries):
+    """Finish a withdrawn answer on the queue's own terms: take it out of a Codex thread's queue
+    while it is still unread there, then expire its delivery (``expire_recovery``, the one end that
+    also covers a delivery a queue may already hold). Best effort: every first write already refuses
+    a question that is no longer open, and a delivery a courier holds right now is refused by it."""
+    import dispatch_pending_delivery as pending
+    for root, record in deliveries:
+        binding = record["receipt"]["answer_binding"]
+        session, delivery_id = binding["session_id"], record["delivery_id"]
+        if binding["harness"] == "codex":
+            try:
+                _take_back_queued_answer(root, session, delivery_id)
+            except Exception:  # noqa: BLE001 - a queue that cannot be reached keeps its item
+                pass
+        try:
+            if record.get("state") == "claimed" and not pending.claim_is_live(record):
+                pending.reclaim(root, session, delivery_id, now_ns=time.monotonic_ns())
+            pending.expire_recovery(root, session, delivery_id,
+                expected={"receipt_digest": record["receipt_digest"]},
+                actor="questions-close", reason="question closed after its asking session ended")
+        except (OSError, ValueError, RuntimeError):
+            pass
 
 
 def _message_source(envelope, *, display_reads=None):

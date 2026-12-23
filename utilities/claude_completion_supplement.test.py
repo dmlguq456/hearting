@@ -66,6 +66,14 @@ DEAD_TURNS = {
     "a running turn that took the shell's copy": ([("arm", "A"), ("done", "A"), ("at", 5), ("queued", True),
                                                    ("limit", True), ("rest",)], ("in",), 1),
 }
+# The window read as free and then turned the runner's completion away (a popup, a key): its host
+# wakes the runner once it is free again, and that wake alone (no whole pass) brings the completion.
+REFUSED = {
+    "free again": [("arm", "A"), ("done", "A"), ("at", 2), ("refuse",), ("runner", 1), ("free",), ("woken",)],
+    # A turn took the window instead, and its Stop carried the completion first.
+    "taken by a turn": [("arm", "A"), ("done", "A"), ("at", 2), ("refuse",), ("runner", 1), ("at", 45),
+                        ("stop",), ("free",), ("woken",)],
+}
 # Orders no Stop reaches and no resting shell exists for: the next input carries the completion.
 NEEDS_A_PERSON = {("hook died, API error", "out")}
 
@@ -84,6 +92,7 @@ def run_sequence(shell, steps):
     import peer_obligations
     import peer_address
     import session_shell
+    from peer_read_context import PeerReadContext
     with tempfile.TemporaryDirectory(prefix="ccs-") as tmp, fx._own_obligation_runners():
         sc = fx.Scenario(ROOT, Path(tmp), "claude", completions=(("normal", "a"), ("normal", "b")))
         sc.build()
@@ -95,7 +104,7 @@ def run_sequence(shell, steps):
         items = {"A": sc.items[0], "B": sc.items[1]}
         sc.transcript_path().write_text("", encoding="utf-8")
         log, injected, looks = [], [], {}
-        shell_state = {"idle": False}
+        shell_state, passed = {"idle": False, "refuse": False}, set()
         limit, replies, queued = {"on": False}, [], {"on": False}
         claims = {}
         binding = {"harness": "claude", "sid": sid, "incarnation": "i1", "host_pid": 4242,
@@ -108,6 +117,8 @@ def run_sequence(shell, steps):
                 return {"ok": True, "state": "idle" if shell_state["idle"] else "busy",
                         "empty": True, "epoch": 1}
             if operation == "inject":
+                if shell_state["refuse"]:
+                    return {"ok": False, "reason": "not-idle-empty", "not_started": True}
                 injected.append(fields.get("ref"))
                 return {"ok": True}
             return {"ok": False, "reason": "unsupported", "not_started": True}
@@ -200,13 +211,16 @@ def run_sequence(shell, steps):
             reached(label, text_in, person=person)
             reached("prompt-hook", context, person=person)
 
-        def runner():
+        def runner(rounds=2, *, woken=False):
             stores = [peer_obligations.ObligationStore(sc.jobs.parent), peer_obligations.ObligationStore()]
-            for _round in range(2):
+            for _round in range(rounds):
                 for store in stores:
-                    for duty in store.list():
+                    duties = store.list() if not woken else steward._woken_duties(
+                        store, passed, float("inf"), PeerReadContext(registry_append_only=True))
+                    for duty in duties:
                         if duty.get("state") in {"complete", "cancelled"}:
                             continue
+                        passed.add(duty["id"])
                         kind = (duty.get("intent") or {}).get("kind")
                         if kind == "registered-batch":
                             steward._resume_registered_obligation(duty, store)
@@ -257,6 +271,8 @@ def run_sequence(shell, steps):
                 mock.patch.object(session_shell, "control", side_effect=control),
                 mock.patch.object(steward, "_current_shell_binding", return_value=shell_binding),
                 mock.patch.object(steward, "_record", return_value=None),
+                mock.patch.object(steward, "_pass_native_sessions",
+                                  return_value=[{"harness": "claude", "sid": sid}]),
                 mock.patch.object(rewake, "_holder_alive", return_value=False),
                 mock.patch("time.monotonic_ns", side_effect=lambda: sc.clock[0]),
             ):
@@ -281,7 +297,13 @@ def run_sequence(shell, steps):
                 elif op == "at":
                     sc.clock[0] = t0 + step[1] * S
                 elif op == "runner":
-                    runner()
+                    runner(*step[1:])
+                elif op == "refuse":
+                    shell_state.update(idle=True, refuse=True)
+                elif op == "free":
+                    shell_state.update(idle=True, refuse=False)
+                elif op == "woken":
+                    runner(1, woken=True)
                 elif op == "tool":
                     tool()
                 elif op == "stop":
@@ -333,6 +355,12 @@ class RunnerHeldCompletionTest(unittest.TestCase):
                         self.assertEqual(got["final"], "acked")
                         if (name, shell) not in NEEDS_A_PERSON:
                             self.assertEqual(got["person"], 0, (key, got))
+
+    def test_a_completion_the_window_turned_away_goes_when_the_window_is_free(self):
+        for name, road in (("free again", "shell-inject"), ("taken by a turn", "stop")):
+            with self.subTest(sequence=name):
+                got = run_sequence("in", REFUSED[name])["A"]
+                self.assertEqual((got["roads"], got["person"], got["final"]), ([road], 0, "acked"))
 
     def test_a_turn_that_ends_while_the_runner_watched_is_supplemented_by_its_stop(self):
         # Before this fix the runner's 30 s claim kept the Stop from carrying the completion:

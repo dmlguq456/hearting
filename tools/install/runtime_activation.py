@@ -1742,12 +1742,15 @@ def _claude_managed_values(source: dict) -> dict:
             if not isinstance(value, str):
                 raise ActivationError(f"Claude settings source has no valid env.{key}")
             managed_env[key] = value
-    return {
+    values = {
         "statusLine": statusline,
         "autoMemoryEnabled": auto_memory_enabled,
         "idleCompaction": False,
         "env": managed_env,
     }
+    if isinstance(source.get("attribution"), dict):
+        values["attribution"] = source["attribution"]
+    return values
 
 
 def _normalize_claude_hook_command(command):
@@ -2128,6 +2131,20 @@ def _merge_claude_settings_once(
     else:
         conflicts.append("autoMemoryEnabled")
 
+    # No signature line on commits and pull requests, as a default only: any
+    # value the user wrote stays (no conflict), and only what Hearting wrote is
+    # owned, so uninstall keeps a user's own identical setting.
+    if "attribution" in desired_values:
+        current_attribution = data.get("attribution", missing_value)
+        if current_attribution is missing_value or (
+            "attribution" in previous_values
+            and current_attribution == previous_values["attribution"]
+        ):
+            if current_attribution != desired_values["attribution"]:
+                data["attribution"] = desired_values["attribution"]
+                changed = True
+            managed_values["attribution"] = desired_values["attribution"]
+
     previous_env = previous_values.get("env", {})
     if not isinstance(previous_env, dict):
         previous_env = {}
@@ -2306,6 +2323,8 @@ def _claude_settings_health(
     elif config["statusLine"] != desired_values["statusLine"]:
         conflicts.append("statusLine")
     if "idleCompaction" in source and config.get("idleCompaction") is not False:
+        missing = True
+    if "attribution" in desired_values and "attribution" not in config:
         missing = True
     if "autoMemoryEnabled" not in config:
         missing = True
@@ -5258,6 +5277,9 @@ def _unmerge_claude_settings_file_once(
     managed_statusline = managed_values.get("statusLine")
     if managed_statusline is not None and data.get("statusLine") == managed_statusline:
         data.pop("statusLine")
+        changed = True
+    if "attribution" in managed_values and data.get("attribution") == managed_values["attribution"]:
+        data.pop("attribution", None)
         changed = True
     managed_env = managed_values.get("env", {})
     current_env = data.get("env")

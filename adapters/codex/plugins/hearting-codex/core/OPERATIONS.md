@@ -3565,8 +3565,10 @@ the steward obtains the person's decision through the appropriate question surfa
 then sends the chosen answer with `hearting run questions answer <id>`, the same
 release path Fleet uses. `hearting run questions close <id>` withdraws the asking session's
 own question; one whose asker is proved ended with no live successor (ownerless) can also be
-closed by another session or a person at a shell, which stays on its record. Nothing closes
-by itself.
+closed by another session or a person at a shell, which stays on its record. An answer still
+on its way to an ownerless question is withdrawn with it and its delivery ended; a received
+one stays. While the asker's end cannot be verified, the close is refused as exactly that.
+Nothing closes by itself.
 Ordinary message questions are registered by `hearting run questions ask`; their
 private S4 source belongs to the exact harness and session, even when several
 sessions share one project or pane seat. Replacing a question affects only that
@@ -3791,7 +3793,18 @@ observes the disposition of its own duty.
 The message courier no longer cancels delivery from a terminal-window census;
 until a Hearting-record replacement lands (the watch/check step of the same
 change) an undeliverable row stays pending under its one carrier with the
-existing one-hour sender notice. Where cancellation applies, it follows an exact
+existing one-hour sender notice, for at most thirty days from its duty's
+acceptance. The runner then closes as not delivered a message whose address has been
+no session so far (`recipient-never-found`) and one whose recipient session ended
+with a confirmed successor (`recipient-ended-with-successor`; the successor is not
+sent it). A finished job's completion that old closes the same way once the last
+confirmed holder the job was handed to has ended too (`successor-session-ended`:
+its delivery record expires; the job's result and registry row stay). A sender with
+no word of its message yet is told first, by one notice naming all of its closing
+messages; one already told, already ended or without an address gets no notice.
+Age alone closes nothing: a recipient that lives or whose end is unconfirmed, and
+running work, keep their duty. The same text sent again later is a new message.
+Where cancellation applies, it follows an exact
 observation that the original recipient is gone. The cancellation closes that
 delivery attempt; it does not claim receipt or success, and it preserves the
 transfer and its evidence. Missing or unreadable rows, incomplete observations,
@@ -4229,9 +4242,9 @@ The exact session obligation remains stored when a bounded observer times out or
 the existing startup/reconnect path replaces only that observer under its existing claim.
 The obligation runner reads native session status once per existing pass, and when it is woken
 between passes, and wakes matching observers. After a pass it rests as long as that pass took,
-at most 30 seconds (5 while an armed watch's result waits on bound work); a new duty wakes it,
-and a wake inside that rest runs the new duty, notices and the messages of running sessions
-without a whole pass. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
+at most 30 seconds (5 from when an armed watch's result waits on bound work); a new duty or
+completion record wakes it, and a wake inside that rest runs the new duty, the completions
+recorded since the pass, notices and the messages of running sessions without a whole pass. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
 writes one receipt; working, unreadable, and unknown states write none. `join`/`status`/`ack`
 report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
 location hint, not identity. Shared readiness remains target-bound and cannot settle a watch
