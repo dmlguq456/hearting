@@ -344,7 +344,7 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
         config = self.seed_skill_paths(self.SKILL_PATHS)
         config.chmod(0o640)
         report = runtime_activation.activate("opencode", "packaged", str(self.source))
-        self.assertTrue(any("removed 2 skill path(s)" in line for line in report["report_lines"]), report["report_lines"])
+        self.assertIn(f"OpenCode config: removed 2 skill path(s): {self.old}, {self.gone}", report["report_lines"])
         after = config.read_text(encoding="utf-8")
         self.assertEqual(json.loads(after)["skills"]["paths"],
                          ["/home/me/team-skills", "/x/opencode_setting/opencode-skills"])
@@ -373,6 +373,20 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
             with self.assertRaises(runtime_activation.ActivationError):
                 runtime_activation.activate("opencode", "packaged", str(self.source))
         self.assertEqual((seen, config.read_bytes()), (["updated"], before))
+
+    def test_undoing_the_whole_command_puts_the_config_back_too(self):
+        # `runtime activate` captures first and restores when a later step of the same command fails.
+        import runtime_activation
+        config = self.seed_skill_paths(self.SKILL_PATHS)
+        before = config.read_bytes()
+        snapshot = runtime_activation.capture_runtime_state("opencode", str(self.source))
+        runtime_activation.activate("opencode", "packaged", str(self.source), transaction_snapshot=snapshot)
+        self.assertNotEqual(config.read_bytes(), before)
+        runtime_activation.seal_runtime_state(snapshot)
+        runtime_activation.restore_runtime_state(snapshot)
+        runtime_activation.discard_runtime_state(snapshot)
+        self.assertEqual(config.read_bytes(), before)
+        self.assertFalse((self.home / "AGENTS.md").exists())
 
     def test_a_config_without_the_old_skill_paths_is_not_touched(self):
         import herdr_integration

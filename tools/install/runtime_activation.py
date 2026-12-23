@@ -3246,7 +3246,7 @@ def _activation_protected_paths(runtime: str, scope: str = "global") -> List[Pat
 
 def _prepare_runtime_config(
     runtime: str, active_root: Path, previous: Optional[dict], scope: str = "global", *,
-    native_locked: bool = False,
+    native_locked: bool = False, opencode_config_locked: bool = False,
 ) -> List[dict]:
     from native_context import NativeContextError, project_context_window
     if runtime == "claude":
@@ -3354,7 +3354,8 @@ def _prepare_runtime_config(
                 "seeded": seeded["managed_config"]["seeded"],
             })
         return [seeded, registration,
-                herdr_integration.retire_opencode_skill_paths(paths.runtime_home("opencode", scope))]
+                herdr_integration.retire_opencode_skill_paths(
+                    paths.runtime_home("opencode", scope), already_locked=opencode_config_locked)]
     return []
 
 
@@ -4236,6 +4237,7 @@ def _activation_owned_paths(
         destinations.extend(_activation_protected_paths(runtime, scope)[1:])
     elif runtime == "opencode":
         destinations.append(manifest._manifest_path(runtime, scope))
+        destinations.append(paths.runtime_home(runtime, scope) / "opencode.json")
 
     discovery: set[Path] = set()
     for root in roots:
@@ -4704,7 +4706,9 @@ def activate(
     def commit_state(owned):
         local_hook_trust_record = None
         config_changes = _prepare_runtime_config(runtime, active_root, previous, scope,
-                                                 native_locked=True)
+                                                 native_locked=True,
+                                                 # the whole command's snapshot keeps its files locked
+                                                 opencode_config_locked=bool((transaction_snapshot or {}).get("_locks")))
         for change in config_changes:
             context_report_lines.extend(change.get("report_lines", []))
         previous_managed = (previous or {}).get("managed_config", {})

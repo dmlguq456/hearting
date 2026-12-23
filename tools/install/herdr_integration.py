@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -851,10 +852,11 @@ def migrate_hook_data(data: dict, runtime: str, *, register: bool = True,
     return changed
 
 
-def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bool) -> dict:
+def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bool,
+                  already_locked: bool = False) -> dict:
     if dry_run:
         return {"status": "planned", "changed": before != after}
-    with safe_fs.TargetLock(path):
+    with nullcontext() if already_locked else safe_fs.TargetLock(path):
         expected = safe_fs.capture_state(path, include_payload=True)
         if before is not None and (expected.kind != "file" or expected.payload != before):
             return {"status": "changed-during-migration", "changed": False}
@@ -1126,12 +1128,13 @@ def _legacy_opencode_skill_path(value: Any) -> bool:
     return (root / "harness-manifest.json").is_file() or root.parent == distribution.data_root() / "releases"
 
 
-def retire_opencode_skill_paths(home: Path, *, dry_run: bool = False) -> dict:
+def retire_opencode_skill_paths(home: Path, *, dry_run: bool = False, already_locked: bool = False) -> dict:
     """Drop the installer's own former ``skills.paths`` entries from ``opencode.json``.
 
     They list every Hearting skill, the withheld ones included, in each OpenCode session; the skills meant
     to be listed are projected under ``<home>/skills``, which OpenCode reads by itself. Only those entries go:
     every other byte of the user's file stays, and a file that cannot be edited that way is left as it is.
+    ``already_locked``: the caller holds this file's target lock, and taking it again would wait forever.
     """
     target = Path(home) / "opencode.json"
     result = {"kind": "opencode-skill-paths-retired", "action": "retire-skill-paths", "dest": str(target),
@@ -1156,12 +1159,12 @@ def retire_opencode_skill_paths(home: Path, *, dry_run: bool = False) -> dict:
         if not edited[opened + 1:closed - 1].strip():
             edited = edited[:opened] + "[]" + edited[closed:]   # no blank lines where the only entries stood
         after = text[:start] + edited + text[end:]
-        outcome = _write_config(target, before, after.encode("utf-8"), dry_run=dry_run)
+        outcome = _write_config(target, before, after.encode("utf-8"), dry_run=dry_run, already_locked=already_locked)
     except (OSError, UnicodeError, ValueError, TypeError, AttributeError, StopIteration, safe_fs.SafetyError) as exc:
         return {**result, "status": "preserved", "detail": str(exc)}
     if outcome["status"] in {"updated", "planned"}:
-        result.update(removed=removed, report_lines=[
-            f"OpenCode config: removed {len(removed)} skill path(s) an older Hearting install had added"])
+        line = f"OpenCode config: removed {len(removed)} skill path(s): {', '.join(removed)}"
+        result.update(removed=removed, detail=line, report_lines=[line])
     return {**result, "status": outcome["status"]}
 
 
