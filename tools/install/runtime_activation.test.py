@@ -4077,6 +4077,12 @@ def setUpModule():
     both direct execution and unittest discovery.
     """
     global _TEST_HOME, _TEST_ENVIRONMENT, _PREVIOUS_TEMP_DIR
+    # Every file here is in a folder removed at the end and no test reads what a power loss
+    # leaves, so the 59,000 flushes to disk (56-78 s of 304-377 s) are skipped. The descriptor
+    # is still checked.
+    flush = mock.patch.object(os, "fsync", lambda descriptor: os.fstat(descriptor) and None)
+    flush.start()
+    unittest.addModuleCleanup(flush.stop)
     _TEST_HOME = tempfile.TemporaryDirectory(prefix="ra-")
     _TEST_ENVIRONMENT = fixture_env.patched_environment(
         Path(_TEST_HOME.name) / "f", REPO_ROOT

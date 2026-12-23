@@ -59,6 +59,17 @@ class IsolationHelperTest(unittest.TestCase):
             self.assertTrue(Path(env[key]).resolve().is_relative_to(self.iso.root), key)
         self.assertNotIn(str(tidy_isolation.REAL_HOME), "".join(v for k, v in env.items() if k != "PATH"))
 
+    def test_a_child_uses_the_runners_bytecode_folder_and_none_without_it(self):
+        folder = os.environ["PYTHONPYCACHEPREFIX"]
+        result = self.iso.run([sys.executable, "-c",
+                               "import sys;print(sys.pycache_prefix, sys.dont_write_bytecode)"])
+        self.assertEqual(result.stdout.split(), [folder, "False"], result.stderr)
+        self.assertFalse(Path(folder).resolve().is_relative_to(tidy_isolation.REAL_HOME))
+        with mock.patch.object(tidy_isolation, "RUNNER_BYTECODE", ""):
+            env = self.iso.env()
+        self.assertNotIn("PYTHONPYCACHEPREFIX", env)
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+
     def test_remote_exchange_is_disabled_in_the_isolated_config(self):
         setting = Path(self.iso.env()["XDG_CONFIG_HOME"]) / "hearting" / "memory-sync.json"
         self.assertEqual(json.loads(setting.read_text(encoding="utf-8")), {"enabled": False})

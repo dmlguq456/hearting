@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -744,6 +745,50 @@ class ScanReadsTest(F.ProducerTestBase, IndexEquivalenceMixin):
         import artifact_request
         with mock.patch.object(artifact_request, "has_execution_folder", return_value=True):
             self.assertEqual(P._scan_layout(self.root), scan)
+
+    def test_the_layout_scan_answers_the_same_however_many_folders_are_read_at_once(self):
+        import artifact_producer_store as ST
+        cycles = [self._sealed_cycle(f"wide-{i}", f"wide-{i % 3}") for i in range(6)]
+        folders = [Path(row["cycle_dir"]) for row in cycles]
+        shutil.copytree(folders[0], folders[1].with_name("copy-of-another"))      # an ID seen twice
+        (folders[2].parent / "2026-01-01_by-hand" / "artifacts").mkdir(parents=True)
+        (folders[2].parent / "2026-01-01_by-hand" / "note.md").write_text("kept\n", encoding="utf-8")
+        (folders[3].parent / "a-link").symlink_to(folders[3].name)
+        (folders[4].parent / "cycles").mkdir()
+        (folders[5].parent / "a-file").write_text("", encoding="utf-8")
+        (self.root / "campaigns/2026-01-01_no-campaign").mkdir()
+        (self.root / "campaigns/zz-link").symlink_to(folders[0].parent.name)
+        wide = P._scan_layout(self.root)
+        with mock.patch.object(ST, "_READERS", 1):
+            one = P._scan_layout(self.root)
+        self.assertEqual(wide, one)
+        for part in ("campaigns", "cycles", "folder_campaign"):   # the order is an answer too
+            self.assertEqual(list(getattr(wide, part).items()), list(getattr(one, part).items()))
+        self.assertEqual({reason.split(" ")[0] for _where, reason in wide.blockers},
+                         {"id-seen-twice", "not-a-cycle", "symbolic-link", "old-cycles-layout", "no-campaign-id"})
+        self.assertEqual([where for where, _reason in wide.blockers], sorted(where for where, _reason in wide.blockers))
+
+    def test_a_reconcile_waits_for_several_folders_at_once(self):
+        # On a network share each of these reads is a round trip; one after another they were most of a begin.
+        import artifact_producer_cycle_ops as OPS
+        import artifact_producer_history as HIST
+        for i in range(2):
+            self._sealed_cycle(f"together-{i}", "together")
+        for module, name in ((OPS, "_look_at_folder"), (HIST, "_control_keys")):
+            with self.subTest(read=name):
+                real, under_way, together = getattr(module, name), [], threading.Event()
+
+                def read(*args):
+                    under_way.append(args)
+                    if len(under_way) > 1:
+                        together.set()
+                    self.assertTrue(together.wait(timeout=20), "read one after another")
+                    return real(*args)
+
+                with mock.patch.object(module, name, read):
+                    out = P.reconcile_root(self.root)
+                self.assertEqual(out["status"], "unchanged", out)
+                self.assertTrue(together.is_set())
 
     def test_a_damaged_marker_stops_a_reconcile_before_anything_is_recorded(self):
         # The campaign's index refuses a damaged marker. A hand-made change beside one, once recorded, would
@@ -2056,6 +2101,50 @@ class BeginBesideARequestTest(Q.S.SourceRepoStartBase):
                         undo()
                         self._locked(lambda: loc.rebuild_indexes(self.root))
                     self.assertEqual((outcome(True), outcome(False)), (("members", [folder.name]),) * 2)
+
+    def test_a_request_folder_carried_before_its_executions_are_read_loses_none(self):
+        # Every folder of the root is looked at before the first request is asked for its executions. A request
+        # renamed in between has none under its old name, which is not a word about where they are.
+        import artifact_producer_cycle_ops as OPS
+        _frame, execution, folder = self._request()
+        cycle_id, first = execution["cycle_id"], folder.parents[2]
+        state = {"at": first, "renames": 0, "left": 0}
+        real_read, real_scan, scans = OPS._read_many, OPS._scan_layout, []
+
+        def read_many(read, items):
+            out = real_read(read, items)
+            if read is OPS._look_at_folder and state["left"]:
+                state["left"] -= 1
+                state["renames"] += 1
+                target = first.with_name(f"{first.name}-r{state['renames']}")
+                state["at"].rename(target)
+                state["at"] = target
+            return out
+
+        def scan(root):
+            out = real_scan(root)
+            scans.append((cycle_id in out.cycles, out.complete))
+            return out
+
+        for renames in (0, 1, 2):   # two: one in the scan, one in the look again before anything is taken for gone
+            with self.subTest(renames=renames):
+                scans.clear()
+                state["left"] = renames
+                index = self._index_bytes()
+                with mock.patch.object(OPS, "_read_many", read_many), mock.patch.object(OPS, "_scan_layout", scan):
+                    out = P.reconcile_root(self.root)
+                self.assertEqual(out["status"], "unchanged", out)
+                self.assertNotIn("deleted_at", P.read_cycle_record(self.root, cycle_id))
+                self.assertEqual(self._index_bytes(), index)
+                if not renames:
+                    self.assertEqual(scans, [(True, True)])
+                # The next look finds the request where it was carried to, its execution in it.
+                state["left"] = 0
+                self.assertEqual(P.reconcile_root(self.root)["status"], "reconciled" if renames else "unchanged")
+                self.assertEqual(self._rows()[cycle_id]["path"], (state["at"] / folder.relative_to(first))
+                                 .relative_to(self.root).as_posix())
+                self.assert_index_matches_full_rebuild(f"after {renames} renames")
+                self.assertNotIn((False, True), scans)   # a scan that missed the execution says it is not complete
 
 
 _WRITER_FUNCTIONS = ("_write_cycle_record", "_write_campaign", "_write_cycle_binding", "_publish_event")
