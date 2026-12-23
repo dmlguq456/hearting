@@ -908,13 +908,21 @@ the real path of any file to send is under a blocked folder, or of any metadata
 file the request has words or IDs from (a campaign's `meta.json`, a cycle's
 `.cycle.json` and manifest, `root-identity.json`), nothing is placed and the
 line says so; a request that never left is made anew once those files are
-elsewhere, and with folders to block a producer's ID goes only when the
-manifest there now gives it. What was placed before its folder was blocked is
+elsewhere. A page's artifact ID never changes for this: with folders to block,
+one the producer's manifest gave goes only when the file it was read from is
+known, now or from an earlier registration's record, and is not under a blocked
+folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
 not taken back and not placed again: its answer is still read, and its line
 says the folder was blocked afterwards. A copy or a hard link of a blocked file
 is not recognised. `hearting show` prints the links before it touches the
-inbox, so a stalled shared folder holds back only what follows (`--json` is one
-answer and comes at the end). Both files are another program's: read up to a limit, no
+inbox. One command waits ten seconds in all for the shared folder, whatever it
+does there (`--json`, `--status`, the refresh worker and `harness config
+status` too); then the registration waits, the line says the shared folder does
+not answer, and the next command tries again. The calls run in a child process,
+since one on a network folder that does not answer cannot be interrupted. A
+placement cut off so goes on by itself when the folder answers again; until it
+ends it keeps the registration's lock, so no command places the same one beside
+it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
 link followed, absolute paths left out of what is shown. Only Cairn clears the
 inbox; Hearting removes only a dot folder it could not finish. Since several
 hosts share one Cairn, through an inbox only, the host's name is part of the
