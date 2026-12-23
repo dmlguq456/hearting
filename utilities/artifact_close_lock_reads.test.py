@@ -172,16 +172,16 @@ class CloseLockReadsTest(CloseFixture):
             return close_it
         self._measure(between)
 
-    def test_a_close_that_never_waits_finds_the_lock_held_before_those_reads(self):
-        """The background sweep closes with ``lock_timeout=0``: held, it leaves without them."""
+    def test_a_close_with_a_wait_limit_finds_the_lock_held_before_those_reads(self):
+        """The background sweep never waits and a cancel waits briefly: held, both leave without them."""
         result, _binding = self.ready()
 
-        def close():
+        def close(limit):
             with mock.patch.object(inline_finish, "settled_slots", wraps=inline_finish.settled_slots) as slots, \
                     mock.patch.object(loc, "scan_before_lock", wraps=loc.scan_before_lock) as scan:
                 try:
                     status = P.finalize(self.root, cycle_id=result["cycle_id"], state="completed",
-                                        lock_timeout=0)["status"]
+                                        lock_timeout=limit)["status"]
                 except adm.AdmissionBusy:
                     status = "busy"
             return status, slots.call_count, scan.call_count
@@ -190,8 +190,9 @@ class CloseLockReadsTest(CloseFixture):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a+b") as held:   # another process's lock: its own open file
             fcntl.flock(held, fcntl.LOCK_EX)
-            self.assertEqual(close(), ("busy", 0, 0))
-        self.assertEqual(close(), ("sealed", 1, 1))
+            for limit in (0, 0.2):
+                self.assertEqual(close(limit), ("busy", 0, 0), limit)
+        self.assertEqual(close(0), ("sealed", 1, 1))
         self.assertFalse(adm.holds_lock(self.root))
 
 
