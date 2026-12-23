@@ -80,6 +80,11 @@ def xdg_data_home():
     return _absolute_env_path("XDG_DATA_HOME", Path.home() / ".local" / "share")
 
 
+def xdg_cache_home():
+    """Freedesktop cache root, honoring an explicit test/runtime override."""
+    return _absolute_env_path("XDG_CACHE_HOME", Path.home() / ".cache")
+
+
 def extension_state_dir():
     """Harness-owned state for optional external extensions."""
     return xdg_state_home() / "hearting" / "extensions"

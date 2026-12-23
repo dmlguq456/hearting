@@ -222,6 +222,7 @@ class WorkerBootstrapTest(unittest.TestCase):
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit),
                                                "AGENT_RAW_DATA_DIR": "/raw/proj"})
+            # Outside any artifact root there is no cycle folder to name.
             self.assertIn("- Put environments, caches, external checkouts under runtime_dir; "
                           "checkpoints and raw results under raw_data_dir (/raw/proj); "
                           "reports and summaries in artifacts.\n", prompt)

@@ -103,7 +103,8 @@ def exited_native_capacity(jobs, attempt_id):
     The early-death watch asks first: its short-line scan skips a Claude stream-json 429 result line."""
     try:
         import dispatch_replacement as DR
-        fields, meta = DR._rows(Path(jobs).read_text(encoding="utf-8").splitlines())[attempt_id]
+        from dispatch_registry_cache import registry_file_lines
+        fields, meta = DR._rows(registry_file_lines(jobs, errors="strict"))[attempt_id]
         terminal = DR.terminal_observation(fields, meta)
         return str(terminal.get("quota_reset_epoch") or "") if native_capacity_terminal(terminal, meta) else None
     except Exception:

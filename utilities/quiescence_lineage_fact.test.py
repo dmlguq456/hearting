@@ -25,12 +25,15 @@ A worker that leaves a helper behind has no such fact. When its terminal server 
 `bwrap`, every process of the account outside that user namespace is unreadable, and one of
 them alone used to hold the end back for good (2026-12-23). Scenes U1-U3 run this file again
 inside a real `bwrap` beside such a process: the end follows, while an attempt launched outside
-and an unreadable child of the attempt itself still wait.
+and an unreadable child of the attempt itself still wait. Scene U4 starts an experiment inside
+beside a Hearting tmux server that a login outside started: it must stay where it can be seen.
+Scene U5 starts one in a sandbox with a pid namespace of its own, where a server would end with it.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import fcntl
+import importlib.util
 import json
 import shutil
 import signal
@@ -51,6 +54,7 @@ import dispatch_contract_process as PROCESS  # noqa: E402
 import dispatch_contract_registry as REGISTRY  # noqa: E402
 import dispatch_replacement as REPLACEMENT  # noqa: E402
 import foreground_activity as ACTIVITY  # noqa: E402
+import gpu_leases as GPU  # noqa: E402
 import route_authority as AUTHORITY  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -201,6 +205,9 @@ P._tag_access_observation = lambda entry, start="": real(entry, start) if entry.
 sys.argv = sys.argv[3:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
+# A launcher that ends at once; it prints the server its run went to (U5).
+LAUNCH = ("import json, sys; sys.path.insert(0, sys.argv[1]); import gpu_leases as G;"
+          " print(json.dumps(G.launch_compute(json.loads(sys.argv[2]), G.serialized_payload_source())['tmux_transport']))")
 
 
 def row_text(metadata, status="done"):
@@ -662,15 +669,20 @@ class LineageFactTest(unittest.TestCase):
         self.assertEqual(self.fact(meta), self.leader(meta))
 
     # -- U1-U3: judged from a user namespace of its own, beside a process outside it -------------
-    def sandboxed(self, scene, meta=None):
-        """Run one `inside_*` scene of this file in a new user namespace; a process of this account
-        that stays outside it is born when the scene asks for one (`outside_process`)."""
-        sandbox = ["bwrap", "--unshare-user", "--dev-bind", "/", "/", "--die-with-parent", "--"]
+    def sandbox(self, *options):
+        """The command prefix of a sandbox in a new user namespace, once this host proved to run it."""
+        sandbox = ["bwrap", "--unshare-user", "--dev-bind", "/", "/", *options, "--die-with-parent", "--"]
         probe = shutil.which("bwrap") and subprocess.run([*sandbox, "true"], capture_output=True, timeout=20)
         if not probe or probe.returncode != 0:
             if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":   # the CI job that installs bwrap runs it
                 self.fail(f"bwrap is required for this scene: {probe and probe.stderr!r}")
             self.skipTest("bwrap is absent or refused here (unprivileged user namespaces)")
+        return sandbox
+
+    def sandboxed(self, scene, meta=None):
+        """Run one `inside_*` scene of this file in a new user namespace; a process of this account
+        that stays outside it is born when the scene asks for one (`outside_process`)."""
+        sandbox = self.sandbox()
         shared = self.base / "outside"
         shared.mkdir()
         (shared / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -689,6 +701,12 @@ class LineageFactTest(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertNotIn("skipped", text)
         print("".join(line for line in text.splitlines(True) if line.startswith("U")), end="", flush=True)
+
+    def required(self, command):
+        if not shutil.which(command):
+            if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":
+                self.fail(f"{command} is required for this scene")
+            self.skipTest(f"{command} is absent here")
 
     def outside_process(self):
         shared = Path(os.environ["QLF_OUTSIDE"])
@@ -759,6 +777,82 @@ class LineageFactTest(unittest.TestCase):
         while alive(leak, leak_start) and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(self.verdicts(meta)["verdict"][0], "quiescent")
+
+    def server_outside(self):
+        """Hearting's shared tmux server as a login outside started it, with an experiment of its own:
+        (its recorded transport, the launch options for its state root, a tmux client, `compute-hosts`' liveness)."""
+        self.required("tmux")
+        sockets = Path(tempfile.mkdtemp(prefix="qlf-tmux-", dir="/tmp"))   # a socket path is short
+        self.addCleanup(shutil.rmtree, sockets, True)
+        env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
+        env["TMUX_TMPDIR"] = str(sockets)
+        patched = mock.patch.dict(os.environ, env, clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+        state = self.base / "gpu" / "gpu-leases.json"
+        state.parent.mkdir()
+        shared = GPU.tmux_server_name(state)
+
+        def tmux(server, *args):
+            return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, timeout=10)
+
+        def stop_servers():
+            for socket in sockets.glob("tmux-*/*"):
+                tmux(socket.name, "kill-server")
+        self.addCleanup(stop_servers)
+        self.assertEqual(tmux(shared, "-f", "/dev/null", "new-session", "-d", "-s", "earlier", "sleep 120").returncode, 0)
+        spec = importlib.util.spec_from_file_location("compute_hosts", HERE / "compute-hosts.py")
+        hosts = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosts)
+        launch = {"state_path": str(state), "observation": {"gpus": []}, "requested": "", "task": "fixture",
+                  "run_id": "fixture-experiment", "run_dir": str(self.base / "run-dir"), "cwd": str(self.base),
+                  "inner": "__HEARTING_GPU_SETUP__ && sleep 120"}
+        return ({"kind": "hearting-tmux-v1", "server": shared}, launch, tmux,
+                lambda run_id, transport: hosts._tmux_session_alive({"ssh_host": "local"}, run_id, transport=transport))
+
+    def test_a_user_namespace_u4_an_experiment_started_inside_stays_where_its_watcher_sees_it(self):
+        earlier, launch, tmux, alive_on = self.server_outside()
+        self.sandboxed("inside_an_experiment", launch)
+        shown = json.loads((self.base / "outside" / "experiment.json").read_text(encoding="utf-8"))
+        # Outside, the commands that follow a run find both by the server each one recorded.
+        run_id = launch["run_id"]
+        self.assertNotEqual(shown["transport"], earlier)
+        self.assertTrue(alive_on(run_id, shown["transport"]))
+        self.assertTrue(alive_on("earlier", earlier))
+        self.assertEqual(self.verdicts(shown["meta"])["verdict"][:2], ("live", "attempt-descendant-live"))
+        self.assertEqual(tmux(shown["transport"]["server"], "kill-session", "-t", run_id).returncode, 0)
+        self.assertFalse(alive_on(run_id, shown["transport"]))
+        self.assertTrue(alive_on("earlier", earlier))
+
+    def test_a_user_namespace_u5_an_experiment_outlives_a_sandbox_a_server_would_end_with(self):
+        earlier, launch, _tmux, alive_on = self.server_outside()
+        for number, (name, options) in enumerate((("the /proc of outside", ()), ("a /proc of its own", ("--proc", "/proc")))):
+            with self.subTest(name):
+                launch.update(run_id=f"fixture-{number}", run_dir=str(self.base / f"run-dir-{number}"))
+                ended = subprocess.run([*self.sandbox("--unshare-pid", *options), sys.executable, "-c", LAUNCH, str(HERE),
+                                        json.dumps(launch)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(ended.returncode, 0, ended.stderr)
+                went, runs = json.loads(ended.stdout), alive_on(launch["run_id"], json.loads(ended.stdout))
+                print(f"U5 own pid namespace, {name}: shared server {went == earlier}, "
+                      f"runs after the sandbox ended {runs}", flush=True)
+                self.assertEqual((went, runs), (earlier, True))
+
+    def inside_an_experiment(self):
+        shared = Path(os.environ["QLF_OUTSIDE"])
+        launch = json.loads((shared / "meta.json").read_text(encoding="utf-8"))
+        governor, directory, attempt = self.start("untagged")
+        self.outside_process()
+        started = GPU.launch_compute(
+            {**launch, "tmux_environment": {"AGENT_DISPATCH_ATTEMPT_ID": attempt}}, GPU.serialized_payload_source())
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        self.own_pid(directory, "leak.pid")
+        _fields, meta = self.row(attempt)
+        read = self.verdicts(meta)
+        print(f"U4 its experiment runs: {read['verdict'][:2]} on {started['tmux_transport']['server']}", flush=True)
+        self.assertEqual(read["verdict"][:2], ("live", "attempt-descendant-live"))
+        self.assertEqual(read["batch"][:2], read["verdict"][:2])
+        (shared / "experiment.json").write_text(
+            json.dumps({"meta": meta, "transport": started["tmux_transport"]}), encoding="utf-8")
 
     # -- W1, W2: the registry lock is only tried briefly; a free one still takes the fact ----------
     def test_w1_w2_a_busy_registry_lock_leaves_no_fact_and_the_end_as_today(self):

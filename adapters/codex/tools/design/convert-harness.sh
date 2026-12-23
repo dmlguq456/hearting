@@ -38,4 +38,9 @@ fi
 
 printf 'adapter=codex\n'
 printf 'runtime_surface=adapter-owned-design-convert\n'
-exec node "$AGENT_HOME/tools/design-mcp/convert.mjs" "$@"
+. "$SCRIPT_DIR/../../../../utilities/select-python.sh"
+NODE=$("$HEARTING_PYTHON" -B "$SCRIPT_DIR/../../../../tools/install/design_tools_install.py" node) || {
+  printf 'status=tool-contract\nreason=node-unavailable\n'
+  exit 69
+}
+exec "$NODE" "$AGENT_HOME/tools/design-mcp/convert.mjs" "$@"

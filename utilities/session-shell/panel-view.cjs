@@ -2294,8 +2294,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const word=faint?text('BACKLOG','dim'):{...text('BACKLOG','plain'),bold:true};
       const c=doc.counts||{},more=doc.more===true?'+':'',pair=!inset&&!faint&&[c.topics,c.items].every(n=>Number.isInteger(n)&&n>=0);
       const tries=[...(pair?[' '+c.topics+more+' · '+c.items+more]:[]),...(badge?[' '+badge]:[]),''];
+      // (12-23: beside the pair, dim and only where it fits, the jobs installed and not seen working yet; they are not in the pair's numbers)
+      const late=pair&&c.installed>0?[text(' '+c.installed+' installed','dim')]:[];
       return within(()=>{
-        if(side||!inset)for(const label of tries){const btn=[buttonPart('BACKLOG'+label,faint?'dim':'loc_repo')];if(size(btn)<=inner)return btn;}
+        if(side||!inset)for(const label of tries){const btn=[buttonPart('BACKLOG'+label,faint?'dim':'loc_repo')];if(size(btn)<=inner)return size([...btn,...late])<=inner?[...btn,...late]:btn;}
         for(const label of tries){const head=[word,...(label?[text(label,'plain')]:[])],rest=inner-size(head);if(rest>=0)return head;}
         return cut([word],inner);});
     };

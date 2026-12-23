@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 from typing import Callable, Mapping
+from dispatch_registry_cache import registry_file_lines
 from dispatch_attempt_policy import (
     decide_attempt, OPEN_STATES, REVIEW_BLOCKING_NOTE, SUCCESS_NOTES, committed_outcome,
     terminal_conflict_identity, terminal_conflicts, terminal_conflict_pending,
@@ -540,7 +541,7 @@ def _close_attempt_row(
     lock_path = Path(f"{jobs}.lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
             fields = line.split("\t")
             if len(fields) != 6 or fields[1] not in {"open", "running"}:
@@ -1050,7 +1051,7 @@ def launch_reap_watch(
         # locked seal API.  Detached launches retain their historical None
         # fence and therefore need no registry read here.
         try:
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
         except OSError:
             lines = []
         matches = _foreground_row(lines, attempt_id)
@@ -1358,7 +1359,7 @@ def annotate_attempt_row(jobs: Path, attempt_id: str, values: dict[str, str]) ->
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
             fields = line.split("\t")
             if len(fields) != 6:

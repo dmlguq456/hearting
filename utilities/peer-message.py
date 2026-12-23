@@ -1006,8 +1006,11 @@ def _reference_access_evidence_valid(evidence, recipient):
 
 def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
                           reference_evidence=None, refs=(), producer_binding=None, handoff=None,
-                          request=None, display=None, private_body=False):
+                          request=None, display=None, private_body=False, transfer_ref=None):
     """Seal a transmission intent before delivery (the receiver may run immediately).
+
+    ``transfer_ref``: the ref another server fixed for its message before sending it
+    (``peer_servers``); a second seal under one ref fails, so the message exists once.
 
     ``private_body``: a runtime body the person's window must not show (it holds the answer to a
     secret question). When no one-line display form is sealed for it, the body is published as
@@ -1031,7 +1034,7 @@ def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
         raise ValueError("peer-runtime-producer-binding-required")
     if producer_binding is not None and not include_trailer:
         raise ValueError("peer-runtime-producer-requires-receipt-envelope")
-    ref = secrets.token_hex(16)
+    ref = transfer_ref or secrets.token_hex(16)
     if request is not None and request.get("ref") is not None:
         # A peer request fixed this message's ref (with its number) in the request
         # record before sealing, so the seal can be found from the record.
@@ -3453,7 +3456,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                          with_trailer=True, reference_evidence=None, first_input_process=None,
                          producer_binding=None, handoff=None, original_target=None, server=None,
                          prepared=None, namespace=None, request=None, display_line=None,
-                         private_body=False):
+                         private_body=False, transfer_ref=None):
     """A retry reuses a pending intent; ordinary sends need no preparation lock.
 
     A display form (see the block above ``_transfer_path``) is sealed only for a recipient
@@ -3694,7 +3697,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                                           reference_evidence=reference_evidence, refs=refs,
                                           producer_binding=producer_binding, handoff=handoff,
                                           request=request, display=display,
-                                          private_body=private_body)
+                                          private_body=private_body, transfer_ref=transfer_ref)
         if len(text.encode("utf-8")) > _PENDING_BYTES:
             raise ValueError("peer-pending-body-oversized")
         pending = {"schema_version": 2 if _unresolved_target(recipient) else 1,

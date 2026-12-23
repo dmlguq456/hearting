@@ -24,6 +24,7 @@ from typing import Mapping, NamedTuple
 from hearting_gates import note_same_work_drift
 from session_identity import session_label
 from route_identity import registered_node_identity
+from dispatch_registry_cache import registry_file_lines
 from dispatch_attempt_policy import committed_outcome, verdict_pass, terminal_conflict_pending
 from route_authority import depth1_supported_harnesses
 from route_form import one_shot_review_route, one_shot_test_node
@@ -821,7 +822,7 @@ def _sibling_attempt_gate(
 
     if registry_lines is None:
         try:
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
         except OSError:
             return
     else:

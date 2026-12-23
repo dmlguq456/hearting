@@ -21,7 +21,8 @@ const KIND_WORDS = { fix: 'FIX', task: 'TASK', note: 'NOTE', tbd: 'TBD' };
 const KIND_STYLES = { fix: 'lvl_y', task: 'lvl_g', note: 'dim', tbd: 'dim' };
 const FILTERS = ['', 'discuss', 'ready', 'waiting', 'none'];
 const FILTER_WORDS = { '': 'All', discuss: 'Discuss', ready: 'Ready', waiting: 'Waiting', none: 'No state' };
-const STATES = { discuss: 'Discuss', ready: 'Ready', waiting: 'Waiting' };
+const STATES = { discuss: 'Discuss', ready: 'Ready', waiting: 'Waiting', installed: 'Installed' };
+const left = rows => rows.filter(r => r.state !== 'installed');     // (12-23: an installed item stands apart from what is left, in its own last group)
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const AREA_CELLS = 12;          // the area column is at most this wide (a longer name is cut with `…`)
 const DETAIL_INDENT = 10;       // an opened item's lines stand under the date column: the slot, the group's two cells, the kind and two blanks
@@ -63,8 +64,8 @@ function fromAnswer(result) {
   }
   const count = v => Number.isInteger(v) && v >= 0 ? v : 0, c = b.counts && typeof b.counts === 'object' ? b.counts : {};
   return { title: String(b.title || ''), updated: String(b.updated || ''), old: b.old === true, cut: b.cut === true, topics,
-    total: Math.max(count(b.total), items.length), items, styles: named,
-    counts: Object.fromEntries(['fix', 'task', 'note', 'tbd', 'discuss', 'ready', 'waiting', 'topics'].map(k => [k, count(c[k])])) };
+    total: Math.max(count(b.total), left(items).length), items, styles: named,
+    counts: Object.fromEntries(['fix', 'task', 'note', 'tbd', 'discuss', 'ready', 'waiting', 'topics', 'installed'].map(k => [k, count(c[k])])) };
 }
 
 // The board's state: grouped by topic where the document has one (11-29), else by kind; every state shown, nothing found, nothing being typed.
@@ -85,8 +86,12 @@ function visible(board, bs) {
 }
 
 // The groups of `rows` by `axis`: kinds in the order FIX, TASK, TBD, NOTE; areas by name, `No area` last; dates newest first, `No date` last;
-// topics in the document's order (the answer's `topics`), `No topic` last.
+// topics in the document's order (the answer's `topics`), `No topic` last. The installed items are one group after them all, by any axis.
 function groups(rows, axis) {
+  const late = rows.filter(r => r.state === 'installed');
+  return [...groupsLeft(left(rows), axis), ...(late.length ? [{ id: 'installed', word: 'Installed · not seen working yet', style: 'dim', items: late }] : [])];
+}
+function groupsLeft(rows, axis) {
   const by = new Map(), value = r => axis === 'kind' ? r.kind : axis === 'area' ? r.area : axis === 'date' ? r.date : r.topic;
   for (const r of rows) { const v = value(r); if (!by.has(v)) by.set(v, []); by.get(v).push(r); }
   if (axis === 'topic') {
@@ -160,17 +165,17 @@ function entries(board, bs, { width = 96, measure = defaultMeasure } = {}) {
     return rows.map(row => cutParts([S(row, style)], inner, measure));
   };
   const E = (rows, extra = {}) => ({ rows, ...extra });
-  const c = board.counts, shown = visible(board, bs), narrow = narrowed(bs);
+  const c = board.counts, shown = visible(board, bs), narrow = narrowed(bs), open = left(shown).length, sent = left(board.items).length;
   if (board.title) out.push(E(one([S(board.title, 'sect')])));
   out.push(E(one([...(board.old ? [S('! ', 'lvl_y')] : []), S(board.updated, 'dim')])));
   const partial = board.cut ? '+' : '';
-  const counts = `${number(c.topics)}${partial} topics · ${number(board.total)}${partial} items · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`;
+  const counts = `${number(c.topics)}${partial} topics · ${number(board.total)}${partial} items${c.installed ? ` · ${number(c.installed)} installed` : ''} · FIX ${number(c.fix)} · TASK ${number(c.task)} · TBD ${number(c.tbd)} · NOTE ${number(c.note)}`;
   out.push(E(pieces(counts, 'dim')));
   // (the read limits: the file is longer than is read, or the answer holds the newest of them only)
   if (board.cut) out.push(E(pieces(`read ${number(board.total)} · more in backlog.md (the file is longer than is read)`, 'dim')));
-  if (board.items.length < board.total) out.push(E(pieces(`showing the newest ${number(board.items.length)} of ${number(board.total)} · ${number(board.total - board.items.length)} more in backlog.md`, 'dim')));
+  if (sent < board.total) out.push(E(pieces(`showing the newest ${number(sent)} of ${number(board.total)} · ${number(board.total - sent)} more in backlog.md`, 'dim')));
   const axis = Object.entries(AXIS_WORDS).map(([k, w]) => k === bs.axis ? '[' + w + ']' : w).join(' ');
-  const bits = ['group ' + axis, 'showing ' + number(shown.length) + (shown.length !== board.items.length ? ' of ' + number(board.items.length) : ''), 'Discuss ' + number(c.discuss)];
+  const bits = ['group ' + axis, 'showing ' + number(open) + (open !== sent ? ' of ' + number(sent) : ''), 'Discuss ' + number(c.discuss)];
   if (bs.filter) bits.push('state ' + FILTER_WORDS[bs.filter]);
   if (bs.find && bs.find.text) bits.push('find ' + (bs.find.field === 'area' ? 'Area' : bs.find.field === 'topic' ? 'Topic' : 'Title') + ' "' + bs.find.text + '"');
   out.push(E(pieces(bits.join(' · '), 'dim')));

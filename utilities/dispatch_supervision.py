@@ -2276,25 +2276,36 @@ def _settling_text(receipt: dict, settled: list[tuple[str, str]]) -> str:
             + commands + residue)
 
 
-def _handed_over_text(metadata: dict) -> str:
+def _handed_over_text(metadata: dict, observation: dict | None) -> str:
     """What an unverified attempt's own log already settles: the verdict it handed over, and its
-    artifact with the time it was last written. "" while the log ends without a valid result."""
+    artifact with the time it was last written. "" while the log ends without a valid result, or
+    unless the census alone is what could not be read: a process it left may still run."""
+    observation = observation or {}
+    if (observation.get("execution_state") != "unknown"
+            or str(observation.get("execution_reason") or "attempt-").startswith("attempt-")
+            or any(str(item[2]).startswith("unclassified:")
+                   for item in observation.get("execution_identities") or () if len(item) > 2)):
+        return ""
     try:
         from codex_dispatch_terminal import inspect_terminal_attempt
         terminal = inspect_terminal_attempt(
             metadata.get("log_file"), worktree=metadata.get("_stall_worktree"),
             artifact_root_metadata=metadata.get("artifact_root"), worker_type=metadata.get("worker_type"),
-            artifact_binding=metadata)
+            artifact_binding=metadata, include_failure_detail=True)
         if terminal.get("state") != "valid":
             return ""
-        text = (f"the worker already handed over its result (verdict "
-                f"{terminal.get('assessment_verdict') or terminal['verdict']}); only the check that its "
+        verdict = terminal.get("assessment_verdict") or terminal["verdict"]
+        text = (f"the worker already handed over its result (verdict {verdict}); only the check that its "
                 "processes ended remains")
         encoded = str(terminal.get("artifact_path_b64") or "")
         if encoded:
             path = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
             written = time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))
-            text += f". Read that result instead of starting the work again: {path} (last written {written})"
+            instead = " instead of starting the work again" if verdict == "PASS" else ""
+            text += f". Read that result{instead}: {path} (last written {written})"
+        if verdict == "BLOCKED" and terminal.get("blocker_detail_excerpt"):
+            text += (f". Blocker reported: {terminal['blocker_detail_excerpt']} "
+                     f"(the last lines of {metadata['log_file']})")
         return text
     except Exception:  # noqa: BLE001 -- an unreadable result keeps the ordinary unverified text
         return ""
@@ -2338,7 +2349,7 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
                 continue
             if not observation or observation.get("state") == "unknown":
                 messages.append(f"{route_id}/{route_node} attempt {aid}: "
-                                + (_handed_over_text(metadata)
+                                + (_handed_over_text(metadata, observation)
                                    or "execution or progress is unverified; do not infer that it ended"))
             elif observation.get("reason") == "execution-absent":
                 messages.append(f"{route_id}/{route_node} attempt {aid}: no exact runtime/command process "
