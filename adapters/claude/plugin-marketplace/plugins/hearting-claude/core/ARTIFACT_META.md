@@ -514,7 +514,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
     person's words and what to do once it is seen; `close … --seen '<what was seen, and where>'` closes it at once. After
     eight days the next write moves the ones not said again to `backlog-closed.md`.
   - Said again, that job opens again with what was done then as its note: by `note '<title prefix>' '<their words>'
-    --correction`, or by `add` with its exact title. `add` shows up to three installed jobs a new one may be.
+    --correction`, or by `add` with its exact title. `add` shows up to three installed jobs a new one may be. New work
+    that takes the job on (`link`) opens it the same way.
   - `correction: <words> · at <UTC time>` is the person's words alone (`--correction`, or an `add` whose `--source` names
     them); a session's own remark is a `note:`.
   - A job may carry `verify: <what counts as done>` and `route: <route id> · linked <UTC time>`, newest last (`add

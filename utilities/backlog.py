@@ -10,7 +10,7 @@ swaps the file whole, starting over from the file's new bytes when they changed 
 A job the person's words started (artifact-path-contract U11a) is done when it is seen working where they met it, not when it is
 installed: ``close`` keeps it in the file with an ``installed:`` line and shows those words, ``close --seen`` closes it at once, and the
 next write after ``B.INSTALLED_DAYS`` moves the ones no one spoke of again.  ``add`` shows the installed jobs a new one may be, with what
-was done; ``note --correction``, or ``add`` under the same title, opens that job again with it.
+was done; ``note --correction``, ``add`` under the same title and ``link`` to new work open that job again with it.
 """
 import argparse
 import datetime
@@ -179,7 +179,7 @@ def _read(path):
 
 def _write(change, closing=False):
     """Write what ``change(text, closed text, path, now)`` makes of the two files, and say it with the numbers left.  It gives ``(text or None for
-    nothing to write, closed text, what to say, the installed titles it showed)``; the installed jobs whose days are over move with it.
+    nothing to write, closed text, what to say, the titles it showed or touched)``; the other installed jobs whose days are over move with it.
 
     One lock, one ``.bak`` copy of each file and a whole-file swap; the closed file is read only when a job goes there and is replaced first,
     so a failed closed write leaves backlog.md untouched."""
@@ -242,11 +242,11 @@ def _write(change, closing=False):
 
 def _job(block):
     """What the reader makes of one job's lines."""
-    return B.jobs(B.parse(["##", *"".join(block).splitlines()]))[0][1]
+    return B.jobs(B.parse(["##", *"".join(block).splitlines()], memo=True))[0][1]
 
 
 def _overdue(text, now, shown=()):
-    """``(start, end)`` of the installed jobs whose days are over, but the ones just ``shown``."""
+    """``(start, end)`` of the installed jobs whose days are over, but the ones just ``shown`` or touched."""
     lines = text.splitlines(keepends=True) if "installed:" in text else []
     for start, end in _job_blocks(lines):
         since = _job(lines[start:end])["installed"]
@@ -292,7 +292,7 @@ def _same_job(text, args):
         return None
     kept = [job["source"]] * (not job["installed"]) + [memo.group(1).strip() for raw in same[0][1:] if (memo := B._MEMO.match(raw.strip()))]
     source, note = (value if value and value.splitlines()[0].strip() not in kept else None for value in (args.source, args.note))
-    return argparse.Namespace(command="link", title=args.title, exact=True, verify=args.verify, route=args.route, reopen=True,
+    return argparse.Namespace(command="link", title=args.title, exact=True, verify=args.verify, route=args.route,
                               correction=source if source and B.PERSON.search(source) else None, note=note and " ".join(note.split()))
 
 
@@ -306,7 +306,7 @@ def _installed_like(text, args, topic):
     """At most three installed jobs this one may be again: those of its topic, then, where the person said it, the nearest titles.  Which one it
     is, if any, is the session's to judge: words alone do not tell (12-23: of eight known repeats the first job was among the three for five)."""
     mine, rows = _pairs(f"{args.title} {topic or ''}"), []
-    for _heading, job in B.jobs(B.parse(text.splitlines())):
+    for _heading, job in B.jobs(B.parse(text.splitlines(), memo=True)):
         theirs = _pairs(f"{job['title']} {job['topic'] or ''}")
         same = bool(topic) and B.area_key(job["topic"] or "") == B.area_key(topic)
         if job["installed"] and (same or B.PERSON.search(args.source or "") and mine & theirs):
@@ -315,7 +315,7 @@ def _installed_like(text, args, topic):
 
 
 def _done_then(job):
-    return f"installed {job['installed'][0]}: {job['installed'][1] or job['note'] or '(nothing written)'}"
+    return f"installed {job['installed'][0]}: {job['installed'][1] or job['memo'] or '(nothing written)'}"
 
 
 def _again(near, args):
@@ -411,10 +411,10 @@ def _reopened(block):
 
 
 def _link_lines(block, args):
-    """``block`` with what ``args`` adds: a criterion where there is none, the person's words again, the work; the job is open again with the words.
+    """``block`` open again with what ``args`` adds: a criterion where there is none, the person's words again, the work that takes it on.
 
     Words said before keep one line with the new time (it has not held since), and so does a route linked again after another."""
-    out, new = _reopened(block) if args.correction or args.reopen else list(block), []
+    out, new = _reopened(block), []
     if args.verify and not _found(_VERIFY_LINE, block):
         new.append(f"  verify: {args.verify}")
     if args.note:
@@ -487,7 +487,7 @@ def _change_block(text, closed, args, path, now):
         moves, said = True, f'Closed "{title}" from {path} into {path.parent / CLOSED_NAME}.'
     elif args.command == "close":
         ask = _ask(block, job, title)
-        if job["installed"] and job["installed"][1] == (args.text or ""):
+        if job["installed"] and (args.text or job["installed"][1]) == job["installed"][1]:
             return None, closed, f'"{title}" already stands as installed {job["installed"][0]} in {path}; nothing written.{ask}', ()
         block = _reopened(block)
         block[0:1] = _put(block[:1], [f"  installed: {now.date()}" + (f" {args.text}" if args.text else "")])
@@ -507,8 +507,7 @@ def _change_block(text, closed, args, path, now):
         new = _link_lines(block, args)
         if new == block:
             return None, closed, f'"{title}" already holds this; nothing written.', ()
-        opened = job["installed"] and not _job(new)["installed"]
-        said = (f'Opened "{title}" again in {path}. Done before: {_done_then(job)}.' if opened else f'Updated "{title}" in {path}.') + _unregistered(path.parent, args.route)
+        said = (f'Opened "{title}" again in {path}. Done before: {_done_then(job)}.' if job["installed"] else f'Updated "{title}" in {path}.') + _unregistered(path.parent, args.route)
         block = new
     else:  # note
         block, said = _put(block, [_note_line(block, args.note)]), f'Added a note to "{title}" in {path}.'
@@ -523,7 +522,7 @@ def _change_block(text, closed, args, path, now):
     if after != before - moves or _titled(result, title) != 1 - moves:
         raise SystemExit("backlog: the job would not be read where it was kept; nothing written" if not moves
                          else "backlog: the job would not leave the open file cleanly; nothing written")
-    return result, closed, said, ()
+    return result, closed, said, [title]
 
 
 def _ask(block, job, title):
@@ -663,9 +662,9 @@ def main(argv=None):
             if value is not None and (len(value.splitlines()) != 1 or not value.strip()):
                 parser.error(f"the {name} takes one non-empty line")
         if args.command == "link":
-            args.correction = args.note = args.reopen = None
+            args.correction = args.note = None
         elif args.command == "note" and args.again:
-            args.command, args.correction, args.verify, args.route, args.note, args.reopen = "link", args.note, None, None, None, True
+            args.command, args.correction, args.verify, args.route, args.note = "link", args.note, None, None, None
         try:
             print(_write(lambda text, closed, path, now: _change_block(text, closed, args, path, now), closing=args.command == "close"))
         except OSError as exc:

@@ -157,6 +157,51 @@ class SeenTest(Case):
         self.assertEqual((self.job()["state"], self.text().count("correction:")), ("ready", 1))
         self.assertIn(": installed " + str(datetime.date.today()) + " 다시 고침\n", self.text())
 
+    def test_5_the_command_a_notice_offers_loses_nothing_of_what_was_done(self):
+        for text in ("수 세는 곳을 고쳐 v5 설치", None):       # (closed with its text first, or only ever as the notice says it)
+            with self.subTest(text):
+                self.backlog("add", TITLE, "--campaign", "c1", "--source", SAID, "--note", "처음 본 증상")
+                self.backlog("note", TITLE, "PR #12 병합 대기")
+                with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+                    line, = backlog.close_notices({"#12": "PR #12"}, root=self.root)
+                offered = shlex.split(line.split("close: ", 1)[1])[3:]
+                if text:
+                    self.backlog("close", TITLE, "--text", text)
+                self.backlog(*offered)
+                self.installed_days_ago(3)
+                before = self.text()
+                out = self.backlog(*offered)
+                self.assertIn("nothing written", out)
+                self.assertIn(f"\nThe person said: {SAID}\n", out)
+                self.assertEqual(self.text(), before, "neither the text nor the day it was installed")
+                done = f"installed {datetime.date.today() - datetime.timedelta(days=3)}: {text or 'PR #12 병합 대기'}"
+                self.assertIn(f'\n  - "{TITLE}": {done}\n', self.backlog("add", SECOND_TITLE, "--source", AGAIN))
+                self.assertIn(f"Done before: {done}.", self.backlog("note", TITLE, AGAIN, "--correction"))
+                self.backlog("close", SECOND_TITLE, "--seen", "the same")
+                self.backlog("close", TITLE, "--seen", "그 창에서 봄")
+
+    def test_5_new_work_opens_the_job_it_takes_on(self):
+        self.backlog("add", TITLE, "--source", SAID, "--route", FIRST)
+        self.backlog("close", TITLE, "--text", DONE)
+        self.installed_days_ago(30)
+        self.assertIn(f": {DONE}.", self.backlog("link", TITLE, SECOND))
+        self.assertEqual((self.counts()["total"], self.counts()["installed"], self.job()["installed"]), (1, 0, None))
+        self.assertRegex(self.text(), rf"\n  note: installed \S+ {re.escape(DONE)}\n  route: {SECOND} · linked \S+Z\n")
+        self.backlog("add", "Another", "--source", "a review")
+        self.assertFalse(self.closed.exists(), "the days of the earlier install do not close it while the work runs")
+
+    def test_5_a_write_does_not_move_the_job_it_touches(self):
+        for title in (TITLE, SECOND_TITLE):
+            self.backlog("add", title, "--source", SAID)
+            self.backlog("close", title, "--text", DONE)
+        self.installed_days_ago(8)
+        self.assertIn("Added a note to", self.backlog("note", TITLE, "아직 못 봄"))
+        self.assertEqual(self.job()["state"], "installed")
+        self.assertIn("  note: 아직 못 봄\n", self.text())
+        self.assertNotIn(SECOND_TITLE, self.text())                              # (the other late one goes, as before)
+        self.backlog("add", "Another", "--source", "a review")
+        self.assertIn("  note: 아직 못 봄\n", self.text(self.closed))
+
     def test_6_a_memo_is_never_the_persons_words(self):
         self.backlog("add", TITLE, "--source", SAID, "--note", "처음 본 일", "--verify", "새 이름이 보임")
         written = self.text()
