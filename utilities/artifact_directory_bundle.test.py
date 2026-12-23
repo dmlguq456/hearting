@@ -40,7 +40,8 @@ class DirectoryBundleTests(unittest.TestCase):
             expected.replace(b'"file_count":1', b'"file_count":NaN'),
             expected.replace(b'"file_count":1', b'"file_count":true'),
             expected[:-1] + b',"unknown":0}',
-            expected.replace(b'raw-results', b'outside'),
+            expected.replace(b'artifacts/raw-results', b'raw-results'),
+            expected.replace(b'raw-results', b'../outside'),
         )
         for raw in invalid:
             with self.subTest(raw=raw), self.assertRaises(B.DirectoryBundleError):
@@ -138,6 +139,34 @@ class DirectoryBundleTests(unittest.TestCase):
                 B.verify_coverage(root, "artifacts/bundle.json", row)
             self.assertEqual(caught.exception.code, "tree-symlink-forbidden")
             self.assertEqual(descriptor.read_bytes(), tree.descriptor)
+
+    def test_a_descriptor_may_name_any_real_folder_of_the_cycle_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = root / "artifacts" / "dev_logs" / "runs"
+            runs.mkdir(parents=True)
+            (runs / ".lock").write_bytes(b"")
+            (runs / "one.json").write_bytes(b"{}")
+            tree = B.scan_tree(root, "artifacts/dev_logs/runs")
+            descriptor = root / "artifacts" / "bundle.json"
+            descriptor.write_bytes(tree.descriptor)
+            row = {"media_type": B.MEDIA_TYPE, "byte_size": len(tree.descriptor),
+                   "content_digest": tree.descriptor_digest}
+
+            def refused():
+                with self.assertRaises(B.DirectoryBundleError) as caught:
+                    B.verify_coverage(root, "artifacts/bundle.json", row)
+                return caught.exception.code
+
+            self.assertEqual(B.verify_coverage(root, "artifacts/bundle.json", row),
+                             ("artifacts/dev_logs/runs/.lock", "artifacts/dev_logs/runs/one.json"))
+            runs.rename(root / "elsewhere")
+            self.assertEqual(refused(), "tree-ancestor-unsafe")                  # gone
+            runs.symlink_to(root / "elsewhere", target_is_directory=True)
+            self.assertEqual(refused(), "tree-ancestor-unsafe")                  # a link to the same files
+            runs.unlink()
+            runs.write_bytes(b"{}")
+            self.assertEqual(refused(), "tree-ancestor-unsafe")                  # a file
 
     def test_tree_digest_unicode_order_same_size_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -314,7 +343,7 @@ class RetiredBundleTests(unittest.TestCase):
         self.delete("chunks/b.npz", "releases/v1.bin", "é.csv")
         self.assertEqual(self.refused(), "tree-empty")
         shutil.rmtree(self.raw)
-        self.assertEqual(self.refused(), "descriptor-directory-not-selected")
+        self.assertEqual(self.refused(), "tree-ancestor-unsafe")
 
     def test_a_marker_that_is_not_this_bundles_fails(self):
         self.delete()

@@ -162,7 +162,6 @@ def validate_body(body: Any) -> None:
         raise DirectoryBundleError("descriptor-directory-invalid")
     path = directory["path"]
     if (not isinstance(path, str) or not path.startswith("artifacts/")
-            or path.rsplit("/", 1)[-1] != "raw-results"
             or not artifact_manifest.validate_locator_path(path).ok):
         raise DirectoryBundleError("descriptor-directory-invalid", str(path))
     _validate_totals(body)
@@ -183,8 +182,7 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
 
     Candidate collection excludes links without following them. A tree containing
     one stays in ordinary file collection, which records the excluded link.
-    Without a candidate policy, sealed descriptor coverage keeps its strict
-    historical selection behavior.
+    Without a candidate policy links stop the selection.
     """
     root = Path(artifacts)
     try:
@@ -549,6 +547,8 @@ def _read_payload(cycle_root: Path, rel: str, limit: int, name: str) -> bytes:
 def verify_coverage(cycle_root: Path, descriptor_path: str, row: Mapping[str, Any]) -> Tuple[str, ...]:
     """The files on disk a sealed bundle covers; raises when tree and descriptor disagree.
 
+    What was bundled is the descriptor's to say: a folder a close would not select today is read all the same,
+    as long as it is a real folder (no link on the way to it) with exactly those files.
     A tree deleted after approval passes on its marker instead, and covers the files that were kept."""
     if row.get("media_type") != MEDIA_TYPE:
         raise DirectoryBundleError("bundle-media-type-invalid", descriptor_path)
@@ -559,8 +559,6 @@ def verify_coverage(cycle_root: Path, descriptor_path: str, row: Mapping[str, An
     body = parse_descriptor(data)
     directory = body["directory"]["path"]
     try:
-        if directory not in select_outermost(Path(cycle_root) / "artifacts"):
-            raise DirectoryBundleError("descriptor-directory-not-selected", directory)
         tree = scan_tree(cycle_root, directory)
         if tree.body != body:
             raise DirectoryBundleError("bundle-tree-mismatch", directory)
