@@ -1590,7 +1590,8 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
             predecessor_sid=context["predecessor"]["session_id"],
             predecessor_harness=context["predecessor"]["harness"],
             successor_sid=successor["session_id"], successor_harness=successor["harness"],
-            env=os.environ, successor_seat=successor_seat, after=context.get("after"))
+            env=os.environ, successor_seat=successor_seat, after=context.get("after"),
+            again=bool(context.get("same_seat")) and "supervision_moved" not in acceptance)
     except handover.RegistryUnreadable as exc:
         # The acceptance itself is already durable. Its binding handover is
         # unknown, not empty, so leave the continuation unsettled: the existing
@@ -1600,7 +1601,11 @@ def _settle_accepted_handoff(ref, row, context, successor, *, steward):
     if relation is None:
         raise ValueError("handoff-source-not-holder")
     if context.get("same_seat") and not acceptance.get("supervision_moved"):
-        # Once per acceptance: what a predecessor that goes on working takes up later is its own.
+        # Once per acceptance: what a predecessor that goes on working takes up later is its own. The work
+        # has moved now (False), the role below has not (True): a replay for the role moves no work again.
+        acceptance["supervision_moved"] = False
+        row["acceptance"] = acceptance
+        peer._save_pending(row)
         sources = [(context["predecessor"]["harness"], context["predecessor"]["session_id"]),
                    st._handover_origin(relation)]  # a successor that ended held the seat until this one
         try:
@@ -1746,16 +1751,33 @@ def handoff(seat: "st.Seat", target: str, *, caller=None) -> tuple[str, int]:
     return line, code
 
 
+def _handoff_refusal(source, target, after):
+    """Why ``source`` cannot hand its seat to ``target`` now (both ``(harness, sid)``), else "". Read only: the
+    acceptance is what hands the seat on, and a card that is refused or never arrives has moved nothing."""
+    import dispatch_seat_handover as handover
+    held, heir = (handover.resolve_recipient("seat-successor", harness=harness, session=sid)
+                  for harness, sid in (source, target))
+    try:
+        handover.current_bindings(*source)  # the registry the acceptance will read
+    except (OSError, ValueError):
+        return "prompted=unverified reason=handoff-registry-unreadable"
+    if "unreadable" in (held.state, heir.state):
+        return "prompted=unverified reason=handoff-registry-unreadable"
+    if heir.session_id == source[1] or (held.harness, held.session_id) not in (source, target, tuple(after or ())):
+        return "prompted=false reason=handoff-source-not-holder"
+    return ""
+
+
 def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                   relayed_by=None, steward=None, successor_candidate=None,
                   same_seat=False, after=None) -> tuple[str, int, str]:
-    """Deliver one typed handoff and report whether the ledger row exists yet.
+    """Deliver one typed handoff; the seat and its work move when the successor accepts it.
 
     ``sender`` is the observed predecessor identity for a supervisor-issued
     handoff; it must agree with ``caller`` when both are given. ``steward`` lets
     the caller reuse one peer-steward module instance (and its endpoint state)
-    for resolution, start, and this send. The third value is ``recorded``,
-    ``at-accept`` (sid-less successor) or ``none``.
+    for resolution, start, and this send. The third value says when the ledger
+    row is made: ``at-accept``, or ``none`` when no card was made for it.
     """
     injected = injected_executable("HEARTING_TIDY_PEER_STEWARD")
     if injected and sender is not None:
@@ -1784,20 +1806,10 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
     if not injected:
         lineage = "at-accept"
         if successor_candidate.get("session_id"):
-            import dispatch_seat_handover as handover
-            try:
-                relation = handover.record_retire_handover(
-                    sender_sid, sender_harness, successor_candidate["session_id"],
-                    successor_candidate["harness"], env=os.environ, after=after, again=same_seat,
-                    successor_seat=st._pane_seat_of(successor_candidate["pane"],
-                        endpoint=st._endpoint_scope(os.environ)) if successor_candidate.get("pane") else
-                        st.session_seat(st.seat_for_project(successor_candidate["harness"], ""),
-                            successor_candidate["harness"], successor_candidate["session_id"]))
-            except handover.RegistryUnreadable:
-                return "prompted=unverified reason=handoff-registry-unreadable", 5, "none"
-            if relation is None:
-                return "prompted=false reason=handoff-source-not-holder", 5, "none"
-            lineage = "recorded"
+            refusal = _handoff_refusal((sender_harness, sender_sid),
+                                       (successor_candidate["harness"], successor_candidate["session_id"]), after)
+            if refusal:
+                return refusal, 5, "none"
     path = st.state_root() / "handoff" / f"{new_id()}.md"
     st.atomic_write(path, (card["body"].rstrip() + "\n").encode("utf-8"))
     prepared_refs = []

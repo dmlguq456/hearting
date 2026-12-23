@@ -3246,7 +3246,8 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
     goes on from it, so what it had taken over is not left with it. What the
     predecessor itself took up since goes the same way first, one recorded hop at a
     time. ``again`` does that for a successor that is still there: the person hands
-    the seat on once more. A replay of either moves nothing more.
+    the seat on once more, and the caller asks for it once per accepted card. A
+    replay without it moves nothing more.
     """
     if not predecessor_sid or not successor_sid or predecessor_sid == successor_sid:
         return None
