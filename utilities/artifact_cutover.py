@@ -2042,6 +2042,12 @@ def _prd_candidates_in(base: Path) -> List[str]:
     return out
 
 
+def _is_prd_entry(name: str) -> bool:
+    """A root or one-level component `prd.md` of a shared spec inventory."""
+    return name == 'prd.md' or (name.count('/') == 1 and name.endswith('/prd.md')
+                                and not name.startswith('_internal/'))
+
+
 def prd_candidates(root: Path) -> List[str]:
     """Canonical prd.md candidates in `artifact_reader.spec_dir` order: the
     latest immutable shared/spec revision first, the legacy `spec/` bucket only
@@ -2051,6 +2057,10 @@ def prd_candidates(root: Path) -> List[str]:
     reader was shared-first, so the spec gate grounded agents on a PRD two
     versions behind the one every other consumer resolved, and operators kept
     the legacy file alive to satisfy it. One order, one definition.
+
+    Only the returned files' bytes are read and verified: every start and every
+    spec read asks this, and a full revision is hundreds of MB. The complete
+    metadata and physical roster are still checked.
     """
     root = Path(root).resolve()
     revision = latest_shared_revision(root, "spec")
@@ -2058,10 +2068,8 @@ def prd_candidates(root: Path) -> List[str]:
         from artifact_spec_storage import revision_address, read_files
         address = revision_address(root, revision)
         if address is not None:
-            files, _ = read_files(root, address[0], address[1])
-            return [str(files[name].path) for name in sorted(files, key=lambda name: (name.count('/'), name))
-                    if name == 'prd.md' or (name.count('/') == 1 and name.endswith('/prd.md')
-                                            and not name.startswith('_internal/'))]
+            files, _ = read_files(root, address[0], address[1], paths=_is_prd_entry)
+            return [str(files[name].path) for name in sorted(files, key=lambda name: (name.count('/'), name))]
         shared = _prd_candidates_in(revision)
         if shared:
             return shared
