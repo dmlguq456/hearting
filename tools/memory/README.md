@@ -174,8 +174,14 @@ command was cut off, the `[rekey]` line of each finished move has its number (`m
 label was there were not moved, so they stay under the label's name and are not visible after it is deleted; put the same
 label back to see them.
 
-A folder that gains a Git remote after it was labelled is named by the remote; keep the label file and run the same
-`--folder` command there to bring its memories along.
+**A folder that gains a Git remote** is named by the remote from then on. Run the same `--folder` command there to bring
+its memories along, from its label and from its path names. They do not follow by themselves: a copy of the folder has the
+same label, and the memories would leave the folder that has no remote. Path names move in two steps, through the label
+(or a name made from the address), because every release accepts that; the printed `--undo` takes them back to that name
+in the middle, and the same command brings them to the address again.
+
+`mem add --cwd-origin <folder>` stores the memory for that folder's project. A folder that is not on this device gives its
+path name.
 
 ## Herdr recovery record
 
