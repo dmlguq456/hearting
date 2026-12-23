@@ -702,10 +702,13 @@ location itself, so checkpoint paths stay unchanged. Below it, checkpoints use
 `experiments/<slug>/runs/<run>/ckpt/` and cycle data `campaigns/<campaign>/<cycle>/<path below artifacts>`; launches create
 and grant only the project folder. A route node's declared output stays at its
 declared path. Keep reports, tables, figures, summary numbers, configs and
-provenance in artifacts; records point to raw files with path, SHA256 and byte
-size. Use job-scoped cache variables when isolation is needed. Dataset
-bulk copies should generally be referenced by path and hash, without automatic
-classification or copying.
+provenance in artifacts; records point to raw files with their path below
+`raw_data_root`, SHA256 and byte size: the hash is the identity, the path only
+says where they are now. For the cycle's own folder there the first close writes
+this by itself (`raw-data.location.json` and `raw-data.files.tsv` in
+`artifacts/_internal/directory-bundles/`). Use job-scoped cache variables when
+isolation is needed. Dataset bulk copies should generally be referenced by path
+and hash, without automatic classification or copying.
 `utilities/artifact_reader.py audit` (`scan`, `hash`, `move-list`, `remote-measure`,
 `remote-compare`, `inventory`) reads artifact folders without changing them and lists what could move
 to `raw_data_dir`; checkpoint and seal results carry `raw_data` or `raw_data_warning`
