@@ -3369,6 +3369,39 @@ class SubmitSettlementTest(unittest.TestCase):
 
 
 
+class ModelAnswerMarkerTest(unittest.TestCase):
+    """The launcher's early watch ends on the line a supervised owner leaves when its model answers."""
+
+    def test_an_owner_turn_says_once_that_the_model_answered(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        program = root / "turn.py"
+        answer = {"type": "assistant", "message": {"role": "assistant", "model": "claude-x-1", "content": []}}
+        records = [{"type": "system", "subtype": "init"}, answer, answer,
+                   {"type": "result", "subtype": "success", "result": "done"}]
+        program.write_text("import sys\nsys.stdin.read()\n"
+                           f"print({''.join(json.dumps(r) + chr(10) for r in records)!r}, end='')\n")
+        args = SimpleNamespace(jobs=str(root / "jobs.log"), parent_attempt_id="att-marker",
+                               worktree=str(root), state_file=None, turn_timeout=5,
+                               claude_command=shlex.join([sys.executable, str(program)]),
+                               add_dir=[], model=None, effort=None, disallowed_tool=[],
+                               permission_mode=None, allowed_tool=[])
+        emitted = []
+        with mock.patch.object(supervisor, "emit", emitted.append), \
+             mock.patch("foreground_activity.owner_turn_activity", return_value=supervisor.DECISIONS.OwnerTurnActivity(
+                 lambda: None, window_seconds=30, sample_seconds=0.05)):
+            result, _rc = supervisor.run_turn(args, "sess", "go", resume=False, ordinary_owner_turn=True)
+        self.assertEqual(result["result"], "done")
+        self.assertEqual([row for row in emitted if row.get("type") == "dispatch.supervisor.model-response"],
+                         [{"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-marker"}])
+
+    def test_the_marker_adds_no_line_to_the_log_view(self):
+        import attempt_view
+        self.assertEqual(attempt_view.format_record(
+            "claude", {"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-marker"}), [])
+
+
 class DurableHandoffTransportTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

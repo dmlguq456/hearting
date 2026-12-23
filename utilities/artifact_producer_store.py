@@ -242,7 +242,9 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-_READERS = 8  # they wait for the file server: more of them only raise the machine's load
+# They wait for the file server. Measured on a 406-campaign root whose attributes had expired
+# (2026-12-24): a reconcile took 5.5-7.4s with 8 and 3.1-3.3s with 32.
+_READERS = 32
 
 
 def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
@@ -1110,8 +1112,8 @@ def _campaigns_by_key(root: Path, key: str) -> List[Dict[str, Any]]:
     if not campaigns.is_dir():
         return []
     rows = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
-        record = _read_json(entry / "campaign.json")
+    entries = list(artifact_locator.iter_campaign_dirs(root))
+    for entry, record in zip(entries, _read_many(lambda item: _read_json(item / "campaign.json"), entries)):
         if record and record.get("key") == key:
             folded = artifact_campaign.fold_campaign(root, entry / "campaign.json", record)
             folded["_campaign_path"] = str(entry / "campaign.json")

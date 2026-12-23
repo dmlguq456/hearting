@@ -827,18 +827,25 @@ def _sibling_attempt_gate(
             return
     else:
         lines = registry_lines
+    # An id is written literally into its row, so only rows carrying the text are parsed: a
+    # registry holds tens of thousands of rows of other routes, and a launch asks several times.
+    route_id = route.get("route_id")
+    if isinstance(route_id, str) and route_id:
+        route_lines = [line for line in lines if route_id in line]
+    else:
+        route_lines = lines
     sibling: tuple[list[str], dict[str, str]] | None = None
     # Parallel slices of one chain run side by side; only another chain's
     # (or a non-slice) attempt of this node can be a leaked prior execution.
     own_chain = ""
     if attempt_id:
-        for line in lines:
+        for line in (line for line in lines if attempt_id in line):
             fields = line.split("\t")
             if len(fields) == 6:
                 own = parse_registry_metadata(fields[5])
                 if own.get("attempt_id") == attempt_id and own.get("subsession_mode") == "parallel":
                     own_chain = own.get("session_chain_id", "")
-    for line in lines:
+    for line in route_lines:
         fields = line.split("\t")
         if len(fields) != 6:
             continue

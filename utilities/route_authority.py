@@ -3621,6 +3621,50 @@ def _assistant_json_line(line: str) -> bool:
     return isinstance(message, dict) and message.get("role") == "assistant"
 
 
+# The line a supervisor writes when its worker's model first answers: its own log does not carry
+# the model's lines while the turn runs.
+ANSWER_MARKER_TYPE = "dispatch.supervisor.model-response"
+# What Claude puts on a message it wrote itself about a limit, auth or API error.
+_CLAUDE_ERROR_KEYS = ("error", "is_api_error_message", "isApiErrorMessage", "api_error", "api_error_status")
+# Codex items only a model turn produces (`userMessage` echoes the prompt, `error` is a warning).
+_CODEX_ANSWER_ITEMS = frozenset({
+    "agent_message", "reasoning", "command_execution", "file_change", "mcp_tool_call", "web_search",
+    "agentMessage", "commandExecution", "fileChange", "mcpToolCall", "webSearch",
+})
+# OpenCode parts only a model writes (`step_start` comes before the request is answered).
+_OPENCODE_ANSWER_TYPES = frozenset({"text", "reasoning", "tool_use"})
+
+
+def answers_launch(event: object) -> bool:
+    """Whether one parsed log or stream event shows that the worker's model answered."""
+    if not isinstance(event, dict):
+        return False
+    kind = event.get("type")
+    if kind == ANSWER_MARKER_TYPE:
+        return True
+    if kind == "assistant":
+        message = event.get("message")
+        return (isinstance(message, dict) and message.get("model") not in (None, "", "<synthetic>")
+                and not any(event.get(key) for key in _CLAUDE_ERROR_KEYS))
+    if kind in ("item.started", "item.updated", "item.completed"):
+        item = event.get("item")
+        return isinstance(item, dict) and item.get("type") in _CODEX_ANSWER_ITEMS
+    return kind in _OPENCODE_ANSWER_TYPES and isinstance(event.get("part"), dict)
+
+
+def model_answered(log_text: str) -> bool:
+    """Whether an attempt log holds a line that shows the worker's model answered."""
+    for line in log_text.splitlines():
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if answers_launch(event):
+                return True
+    return False
+
+
 def scan_anchored_death(text: str) -> tuple[str, str] | None:
     """Inspect only terse terminal CLI lines, never completion-report prose: the last
     three non-empty lines, each at most 200 characters once colors are removed."""

@@ -991,6 +991,54 @@ class ActivateAndBeginTest(ProducerTestBase):
         self.assertEqual(ctx.exception.code, "campaign-not-active")
 
 
+class ConcurrentReadTest(ProducerTestBase):
+    """A start waits for the file server once per campaign or cycle folder: several wait at once."""
+
+    def two_campaigns(self):
+        self.activate()
+        for key in ("alpha", "beta"):
+            route = compile_for("direct", self.root, slug=key, campaign_key=key)
+            route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+            P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct")
+
+    def meeting(self, real, parties, matches):
+        """`real`, but the first `parties` matching calls return only once all of them have started."""
+        import threading
+        barrier, seen, lock = threading.Barrier(parties, timeout=5), [], threading.Lock()
+
+        def call(*args, **kwargs):
+            if matches(*args):
+                with lock:
+                    seen.append(args)
+                    first = len(seen) <= parties
+                if first:
+                    barrier.wait()
+            return real(*args, **kwargs)
+        return call
+
+    def test_the_campaign_listing_reads_campaigns_at_once(self):
+        self.two_campaigns()
+        before = P.list_campaign_summaries(self.root, active_only=False, include_dispositions=False)
+        with mock.patch.object(campaign_reader, "campaign_state",
+                               self.meeting(campaign_reader.campaign_state, 2, lambda *a: True)):
+            rows = P.list_campaign_summaries(self.root, active_only=False, include_dispositions=False)
+        self.assertEqual(rows, before)
+        self.assertEqual(sorted(row["key"] for row in rows), ["alpha", "beta"])
+
+    def test_a_campaign_key_lookup_reads_campaigns_at_once(self):
+        import artifact_producer_store as store
+        self.two_campaigns()
+        with mock.patch.object(store, "_read_json", self.meeting(
+                store._read_json, 2, lambda path, *a: Path(path).name == "campaign.json")):
+            rows = store._campaigns_by_key(self.root, "beta")
+        self.assertEqual([row["key"] for row in rows], ["beta"])
+
+    def test_a_scan_has_32_reads_waiting_at_once(self):
+        import artifact_producer_store as store
+        read = self.meeting(lambda item: item, 32, lambda item: True)
+        self.assertEqual(store._read_many(read, range(64)), list(range(64)))
+
+
 class BootstrapTest(ProducerTestBase):
     def test_begin_against_empty_root_bootstraps(self):
         route, route_file, result = self.begin()

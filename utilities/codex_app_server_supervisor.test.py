@@ -3606,6 +3606,40 @@ class ActiveTurnDeadlineParityTest(unittest.TestCase):
             self.assertEqual(trace.read_text().split().count("turn/start"), 1)
             self.assertNotIn("turn/interrupt", trace.read_text())
 
+    def test_the_first_model_item_is_announced_once_for_the_launchers_early_watch(self):
+        module = load_supervisor_module()
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / "answer_app.py"
+            script.write_text(textwrap.dedent("""\
+                import json, sys
+                def send(value): print(json.dumps(value), flush=True)
+                def item(method, kind, ident):
+                    send({'jsonrpc':'2.0','method':method,'params':{
+                        'threadId':'thread-1','turnId':'turn-1','item':{'type':kind,'id':ident,'text':'done'}}})
+                for line in sys.stdin:
+                    value = json.loads(line)
+                    if value.get('method') == 'turn/start':
+                        send({'jsonrpc':'2.0','id':value['id'],'result':{'turn':{'id':'turn-1'}}})
+                        item('item/completed', 'userMessage', 'u1')
+                        item('item/started', 'reasoning', 'r1')
+                        item('item/completed', 'agentMessage', 'm1')
+                        send({'jsonrpc':'2.0','method':'turn/completed','params':{
+                            'threadId':'thread-1','turn':{'id':'turn-1','status':'completed'}}})
+            """))
+            server = module.AppServer([sys.executable, str(script)], temp, dict(os.environ))
+            self.addCleanup(server.close)
+            args = SimpleNamespace(worktree=temp, writable_root=[], sandbox="danger-full-access",
+                                   network_access=False, approval="inherit", model=None,
+                                   reasoning=None, owner_input=None, parent_attempt_id="att-marker")
+            emitted = []
+            with mock.patch.object(module, "emit", emitted.append):
+                module.run_turn(server, thread_id="thread-1", prompt="go", args=args)
+            types = [row.get("type") for row in emitted]
+            self.assertEqual(types.count("dispatch.supervisor.model-response"), 1)
+            # after the prompt's echo, before the first model item the log carries
+            self.assertEqual(types[:4], ["dispatch.supervisor.turn.started", "item.completed",
+                                         "dispatch.supervisor.model-response", "item.completed"])
+
     def test_silent_owner_turn_survives_when_exact_payload_activity_is_observed(self):
         from foreground_activity import ActivityObservation
         from session_supervisor_decisions import OwnerTurnActivity

@@ -3810,6 +3810,19 @@ class DispatchContractTest(unittest.TestCase):
    D.completion_marker_gate(str(path),"execute","start",Path(td),jobs,
                             registry_lines=lines,attempt_id=attempt)
 
+ # A launch asks this gate several times and the registry holds other routes' rows by the ten
+ # thousand: only rows carrying the route's id are parsed.
+ def test_sibling_gate_parses_only_the_routes_own_rows(self):
+  import dispatch_contract_gates as gates
+  lines=["2026-08-07T00:00:00Z\tdone\t/repo\t/wt\texecute\t"
+         f"route_id=rt-other-{n},route_node=execute,attempt_id=att-other-{n}" for n in range(500)]
+  lines.append("2026-08-07T00:00:00Z\topen\t/repo\t/wt\texecute\t"
+               "route_id=rt-sibling-gate,route_node=plan,attempt_id=att-own-plan")
+  with mock.patch.object(gates,"parse_registry_metadata",wraps=gates.parse_registry_metadata) as parse:
+   gates._sibling_attempt_gate({"route_id":"rt-sibling-gate"},"execute",Path("/unused"),
+                               registry_lines=lines,attempt_id="att-own-new")
+  self.assertEqual(parse.call_count,1)
+
  # A-P2. A sibling attempt whose row was closed by a false death verdict, but
  # whose tagged descendant is still running, stops the launch before any spawn.
  def test_live_sibling_attempt_blocks_the_node_before_any_spawn(self):
