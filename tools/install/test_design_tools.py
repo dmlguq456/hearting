@@ -325,6 +325,19 @@ class ShippedFilesTest(unittest.TestCase):
             self.assertTrue(said.stdout.endswith("status=tool-contract\nreason=node-unavailable\n"), said.stdout)
             self.assertIn("Node가 없습니다", said.stderr)
 
+    def test_a_wrapper_passes_over_a_python_that_is_too_old(self):
+        old = self.root / "old"
+        old.mkdir()
+        (old / "python3").write_text("#!/bin/sh\necho 'SyntaxError: invalid syntax' >&2\nexit 1\n")
+        (old / "python3").chmod(0o755)
+        for script, argv, code in (("codex/tools/design/visual-harness.sh", [self.page], 69),
+                                   ("codex/tools/design/convert-harness.sh", ["pdf", self.page], 1),
+                                   ("opencode/tools/design/visual-harness.sh", [self.page], 69)):
+            said = self.run_tool("sh", self.release / "adapters" / script, *argv, path=f"{old}:{os.environ['PATH']}")
+            self.assertEqual(said.returncode, code, said.stderr)
+            self.assertNotIn("node-unavailable", said.stdout)
+            self.assertIn(OFF + "준비가 아직", said.stdout + said.stderr)
+
     def test_a_checkout_is_told_to_install_its_own(self):
         copy = self.root / "checkout"
         shutil.copytree(self.release, copy, ignore=shutil.ignore_patterns(".hearting-release.json"))
