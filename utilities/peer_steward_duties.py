@@ -431,7 +431,8 @@ def _publish_run_states(store, notice_duties):
     import resource_run_registry as registry
     from resource_progress import read_public_run_record
 
-    rows, _diagnostics = registry.scan()
+    # Only the noticed runs: normalizing a run reads its route and records.
+    rows, _diagnostics = registry.scan(keep=lambda run: run.get("run_id") in run_ids)
     runs = {}
     for row in rows:
         run_id = row.get("run_id")

@@ -79,15 +79,19 @@ The round number and prior review path arrive in the assignment's `Round protoco
 block (absent: round 1). Every round returns one closed finding set — converge, do
 not peel one layer per pass.
 
+- **Look first**, in round 1 and in every later change, for a deleted or inverted test
+  assertion that guarded a user decision (it cites a decision number or the decision file).
+  Unless the task text or the decision file has newer words from the user, that is 🔴 (stated
+  requirement violated). This line judges no other removed assertion. Work that kept a
+  decision over the task text and reports it is not Scope unmet.
 - **Round 1.** Block (🔴) only reproducible findings that (1) leave Scope/Done unmet,
   (2) break requested behavior in ordinary use, or (3) violate a stated requirement or
   cause critical harm (data loss) — by cause, with `file:line` + reproduction, follow-on
   gaps named. All else 🟡, most important first, not blocking. The 5–7 cap applies to 🟡 only.
-- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
-  verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
+- **Round ≥ 2 — closure check, not a fresh audit.** This is a new session: read the prior 🔴
+  list from the prior review file first, not from memory. The verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
   requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
   Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
-  This check runs in a new session: read the prior review file; do not rely on remembering it.
 - **Delta check** (the lineage passed earlier content): judge the change, what it
   affects, and whether a closed finding came back.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise

@@ -292,7 +292,38 @@ def _encode(value: Any, depth: int = 0) -> str:
     raise ProtocolError("invalid-json-type", f"unsupported type: {type(value).__name__}")
 
 
+_PLAIN = frozenset({dict, list, str, int, bool, type(None)})
+_encode_plain = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                                 check_circular=False).encode
+
+
+def _plain(value: Any) -> bool:
+    """Whether ``value`` holds nothing but the exact JSON types, within the nesting limit."""
+    level = [value]
+    for _depth in range(MAX_NESTING + 1):
+        if not _PLAIN.issuperset(map(type, level)):
+            return False
+        folders = [item for item in level if type(item) is dict]
+        if any(type(key) is not str for item in folders for key in item):
+            return False
+        level = [child for item in level if type(item) is list for child in item]
+        level += [child for item in folders for child in item.values()]
+        if not level:
+            return True
+    return False
+
+
 def _canonical_unbounded(value: Any) -> bytes:
+    # The whole history is encoded several times in every exchange, so a value that can hold no
+    # surprise goes through Python's own encoder: the same bytes. `_encode` takes the rest and names
+    # what is wrong with it; bytes within the limit of one string hold no string over it.
+    if _plain(value):
+        try:
+            raw = (_encode_plain(value) + "\n").encode("utf-8")
+        except UnicodeEncodeError:
+            raw = b""
+        if 0 < len(raw) <= MAX_STRING_BYTES:
+            return raw
     return (_encode(value) + "\n").encode("utf-8")
 
 
@@ -801,6 +832,16 @@ def build_operation(payload: Mapping[str, Any] | None = None, /, **fields: Any) 
     return envelope
 
 
+def payload_bytes(op_id: str, raw: bytes) -> bytes:
+    """The payload's own canonical bytes, as they stand in the canonical bytes of its envelope."""
+    return raw[len('{"op_id":"","payload":') + len(op_id):-2] + b"\n"
+
+
+def envelope_bytes(op_id: str, payload: bytes) -> bytes:
+    """The canonical envelope around a payload's canonical bytes (`payload_bytes` turned round)."""
+    return b'{"op_id":"%s","payload":%s}\n' % (op_id.encode("utf-8"), payload[:-1])
+
+
 def validate_operation(operation: ValidatedOperation | Mapping[str, Any] | bytes |
                        bytearray | memoryview | str,
                        path: str | None = None) -> ValidatedOperation:
@@ -820,7 +861,7 @@ def validate_operation(operation: ValidatedOperation | Mapping[str, Any] | bytes
     _exact_keys(envelope, frozenset({"op_id", "payload"}), "envelope")
     embedded = _op_id(envelope["op_id"])
     supported, reason = _validate_payload(envelope["payload"])
-    computed = hashlib.sha256(canonical_bytes(envelope["payload"])).hexdigest()
+    computed = hashlib.sha256(payload_bytes(embedded, raw)).hexdigest()
     if embedded != computed:
         raise ProtocolError("hash-mismatch", "op_id differs from payload digest",
                             op_id=embedded, path=path)
@@ -1266,8 +1307,8 @@ def _materialize_projection(
         candidates: set[str] = set()
         visible_tombstones: set[str] = set()
         record_tombstones = {
-            op_id for op_id, record_id in effective_tombstones
-            if record_id == rid and op_id not in blocked
+            op_id for op_id in by_record[rid]
+            if (op_id, rid) in effective_tombstones and op_id not in blocked
         }
         live_ops = {
             op_id

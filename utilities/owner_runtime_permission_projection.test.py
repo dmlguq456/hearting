@@ -422,9 +422,9 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
 
     def test_claude_carried_allow_list_keeps_its_publication_rules_only_for_the_branch_it_names(self):
         # A carried list is never grown, and the network grant that follows the publication
-        # rules is kept only when the list already holds them. A branch changed after a release
-        # move therefore gets neither rules nor network; it is not refused, which a lineage
-        # that never left its release still is (`require_recovery_work` is not changed).
+        # rules is kept only when the list already holds them. A replacement launch computes that
+        # scope for the branch its predecessor was sealed with, not the one checked out now
+        # (`dispatch_replacement.sealed_publish_branch`).
         wrapper, carried = self._carried_claude_rules()
         (self.repo / ".git" / "MERGE_HEAD").unlink()
         projection = commit_policy.runtime_permission_projection(argparse.Namespace(

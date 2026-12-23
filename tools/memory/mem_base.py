@@ -2002,9 +2002,9 @@ def _inject_block(entries, max_chars):
 
 # ---------- sync ----------
 def _sync_envelopes(con):
+    """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once."""
     return [
-        {"op_id": op_id,
-         "payload": protocol_v2.canonical_loads(bytes(payload))}
+        protocol_v2.envelope_bytes(op_id, bytes(payload))
         for op_id, payload in con.execute(
             "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id")
     ]
@@ -2013,7 +2013,7 @@ def _sync_envelopes(con):
 def _ingest_remote_objects(con, snapshot):
     for op_id, item in sorted(snapshot.operations.items()):
         op = protocol_v2.validate_operation(item)
-        payload = protocol_v2.canonical_bytes(op.payload)
+        payload = protocol_v2.payload_bytes(op.op_id, op.raw)
         prior = con.execute(
             "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
         ).fetchone()

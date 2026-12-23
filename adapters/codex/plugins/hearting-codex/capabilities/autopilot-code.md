@@ -264,7 +264,8 @@ Additional code-entry gates:
   integration ref, invoke the guarded worktree cleanup check/apply path; never
   infer cleanup eligibility from a runtime session-end event.
 - when the route seals `entry_execution_scope: complete`, the depth-1 owner has
-  capacity to publish only its current task branch, create or update that
+  capacity to publish only its current task branch (for a replacement owner,
+  the branch its predecessor was sealed with), create or update that
   branch's PR, and observe checks for the final head. This capacity does not
   authorize performing a command outside the actual request; request wording,
   negation, and quoted history are not a second permission test. Use an ordinary

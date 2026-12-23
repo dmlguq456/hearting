@@ -1424,7 +1424,7 @@ class UnitPromptTest(UnitLegBase):
             self.assertNotIn(owner_only, prompt)
         import worker_bootstrap
         self.assertLess(len(worker_bootstrap.unit_safety_prompt("review").encode()), 2048)
-        self.assertLess(len(prompt), 15_000)   # the unit's own text grew on main; the first instruction stays one short block
+        self.assertLess(len(prompt), 15_400)   # the unit's own text grew on main; the first instruction stays one short block
 
     def test_a_lookup_leg_is_not_told_how_to_start_another_worker_and_other_legs_are_unchanged(self):
         # `general/explore` says "no further workers" and `roles/worker-types/support.md` says a support worker

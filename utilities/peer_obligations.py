@@ -1946,7 +1946,7 @@ def _session_notice_delivery_bindings(message, roots=None, *, received_only=Fals
                 try:
                     import human_wait_state as waits
                     answer = record["receipt"]["answer_binding"]
-                    if any(recipient.get(key) != answer[key] for key in ("harness", "session_id")):
+                    if not waits.answer_reached_holder(answer, recipient):
                         continue
                     # Even a copied notice key/marker is not a human answer.
                     expected = session_notice.consumer_text(record["receipt"])

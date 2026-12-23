@@ -583,12 +583,14 @@ class UndeliverableMessageTest(fixture._TmpRootMixin, unittest.TestCase):
         record["accepted_at"] -= days * 86400
         self.store._write_record(self.store._record_path(record["id"]), record)
 
-    def run_pass(self):
+    def run_pass(self, refs=None):
+        """One runner pass; with ``refs``, the part of one that a wake brings: only these messages."""
         from peer_read_context import PeerReadContext
 
         peer_steward._reconcile_obligations(
             self.store, [duty for duty in self.store.list(kinds={"message"})
-                         if duty["state"] not in {"complete", "cancelled"}],
+                         if duty["state"] not in {"complete", "cancelled"}
+                         and (refs is None or duty["intent"].get("ref") in refs)],
             read_context=PeerReadContext(registry_append_only=True))
 
     def outcome(self, ref):
@@ -910,6 +912,95 @@ class UndeliverableMessageTest(fixture._TmpRootMixin, unittest.TestCase):
         self.assertEqual([told.count("- ref " + ref) for ref in refs], [1, 1, 1])
         self.assertNotIn("전달 미확인", told)
         self.assertEqual((self.boundary(self.SENDER), len(self.notices())), ("", 1))
+
+    def test_a_message_its_notice_is_not_kept_under_finds_that_notice(self):
+        refs = [self.send("work %d" % number, "nobody") for number in range(3)]
+        with mock.patch.object(peer_steward, "_mark_senders_told", return_value=False):
+            self.run_pass()  # The notice is made, and a held row keeps its messages from being marked.
+        notice, = self.notices()
+        for ref in refs:
+            if ref != notice["intent"]["delay_notice_for"]:
+                self.run_pass([ref])
+        self.assertEqual([duty["id"] for duty in self.notices()], [notice["id"]])
+        for _pass in range(2):
+            self.run_pass()
+        self.assertEqual([self.outcome(ref) for ref in refs], [self.CLOSED] * 3)
+        told = self.boundary(self.SENDER)
+        self.assertEqual([told.count("- ref " + ref) for ref in refs], [1, 1, 1])
+        self.assertNotIn("전달 미확인", told)
+        self.assertEqual((self.boundary(self.SENDER), len(self.notices())), ("", 1))
+
+    def closed_and_untold(self, *senders):
+        """One message of each sender, closed by a pass that could not make any notice."""
+        refs = [self.send("work of " + sender["session_id"], "nobody", sender=sender) for sender in senders]
+        with mock.patch.object(peer_steward, "_ensure_sender_delay_notice", return_value=None):
+            self.run_pass()
+        self.assertEqual({self.outcome(ref)[0] for ref in refs}, {"cleanup-pending"})
+        return refs
+
+    def test_a_damaged_closed_duty_keeps_no_sender_from_its_notice(self):
+        def session(sid):
+            return {"harness": "claude", "session_id": sid, "name": None}
+
+        def no_ref(duty):
+            del duty["observation"]["ref"]
+
+        def no_ref_at_all(duty):
+            del duty["observation"]["ref"], duty["intent"]["ref"]
+
+        def unreadable(duty):
+            (self.peer._pending_dir() / (duty["intent"]["ref"] + ".json")).unlink()
+            duty["intent"]["refs"] = 5
+
+        # Nobody can be told of the second, so it ends. The third raises, and harms only itself.
+        for damage, told, state in ((no_ref, True, "cancelled"), (no_ref_at_all, False, "cancelled"),
+                                    (unreadable, False, "cleanup-pending")):
+            with self.subTest(damage.__name__):
+                damaged_sender, other_sender = session(damage.__name__ + "-a"), session(damage.__name__ + "-b")
+                damaged, other = self.closed_and_untold(damaged_sender, other_sender)
+                duty = self.store.get("message-" + damaged)
+                damage(duty)
+                self.store._write_record(self.store._record_path(duty["id"]), duty)
+                for _pass in range(2):
+                    self.run_pass()
+                self.assertEqual(self.boundary(other_sender).count("- ref " + other), 1)
+                self.assertEqual(self.boundary(damaged_sender).count("- ref " + damaged), int(told))
+                self.assertEqual([self.outcome(ref)[0] for ref in (damaged, other)], [state, "cancelled"])
+
+    def test_a_closing_that_fails_leaves_the_others_theirs(self):
+        refs = [self.send("work %d" % number, "nobody") for number in range(3)]
+        real, failed = self.peer.cancel_message_obligation, []
+
+        def cancel(ref, **proof):
+            if not failed:
+                failed.append(ref)
+                raise RuntimeError("a record nobody foresaw")
+            return real(ref, **proof)
+
+        with mock.patch.object(self.peer, "cancel_message_obligation", side_effect=cancel):
+            self.run_pass()
+        told = self.boundary(self.SENDER)
+        self.assertEqual([told.count("- ref " + ref) for ref in refs], [int(ref not in failed) for ref in refs])
+        self.assert_open(failed[0])
+
+    def test_one_senders_failing_notice_leaves_the_others_theirs(self):
+        senders = [{"harness": "claude", "session_id": sid, "name": None} for sid in ("s-one", "s-two")]
+        refs = self.closed_and_untold(*senders)
+        real, failed = peer_steward._ensure_sender_delay_notice, []
+
+        def tell(row, *args, **options):
+            if not failed:  # Whichever sender comes first.
+                failed.append(row["ref"])
+                raise RuntimeError("a record nobody foresaw")
+            return real(row, *args, **options)
+
+        with mock.patch.object(peer_steward, "_ensure_sender_delay_notice", side_effect=tell):
+            self.run_pass()
+        self.assertEqual([self.outcome(ref)[0] for ref in refs],
+                         ["cleanup-pending" if ref in failed else "cancelled" for ref in refs])
+        self.run_pass()
+        self.assertEqual([self.boundary(sender).count("- ref " + ref) for sender, ref in zip(senders, refs)], [1, 1])
+        self.assertEqual(len(self.notices()), 2)
 
     def test_a_damaged_duty_does_not_empty_its_sessions_list(self):
         ended = {"harness": "codex", "session_id": "sid-reader", "name": None}
