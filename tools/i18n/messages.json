@@ -7602,6 +7602,10 @@
    "en": "partly applied ({count} done)",
    "ko": "부분 적용 {count}건"
   },
+  "tidy.apply.parts": {
+   "en": "parts {count}",
+   "ko": "부분 {count}"
+  },
   "tidy.apply.reinforced": {
    "en": "reinforced {count}",
    "ko": "강화 {count}"

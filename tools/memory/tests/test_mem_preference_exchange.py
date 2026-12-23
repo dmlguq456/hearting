@@ -267,6 +267,10 @@ class PreferenceExchangeTest(PreferenceExchangeCase):
 class CommonRuleExchangeTest(PreferenceExchangeCase):
     """A rule tidy keeps for every project crosses stores like any other global record."""
 
+    def tidy(self, name, batch, body, said, *args, **more):
+        # Such a rule comes from the words of the line it quotes, so here the person says it themselves.
+        return super().tidy(name, batch, body, "from now on, " + body.lower().rstrip("."), *args, **more)
+
     def rules(self, name, like="put-the-date"):
         return super().rules(name, like)
 
@@ -302,7 +306,7 @@ class CommonRuleExchangeTest(PreferenceExchangeCase):
         self.sync("a", "b", "a")
         for name in ("a", "b"):
             self.assertEqual([c["record_id"] for c in self.conflicts(name)], [left], name)
-        blocked = self.tidy("a", "a2", "The words said while both stand.", "앞으로 날짜는 빼", T3, **change)
+        blocked = self.tidy("a", "a2", "The words said while both stand.", "", T3, **change)
         self.assertEqual([r["reason"] for r in blocked["common_declined"]], ["target-not-current"])
         self.assertEqual((self.scopes("a").get(*blocked["added"]), len(self.conflicts("a"))), ("project", 1))  # not lost
         self.mem("a", "add", "durable", "decision", "The exchange still carries a later record.", "--scope", "global")

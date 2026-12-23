@@ -478,7 +478,7 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
     """The structure part of a tidy input (memory-system D-90), from one read snapshot: each existing
     record's card fields, the project's topic vocabulary, the recent unclassified cards (21 days,
     oldest first), cards of linked records outside the batch, the rules of every project nearest to
-    what the person ``said``, and every offered id's fingerprint."""
+    what the person ``said``, every offered id's fingerprint, and the project's parts where its user listed them."""
     mem = td.load_mem()
     if not mem.DB.exists():
         return {}
@@ -489,15 +489,17 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
         con.execute("BEGIN")
         visible = structure.fence_ids(mem, con, project)
         hist_visible = structure.history_visible_ids(mem, con, project)
+        parts = structure.part_list(mem, con, project)
+        names = structure.part_names(parts)
         cards = {}
         for row in existing:
-            card = structure.record_card(mem, con, row["id"], visible=visible, hist_visible=hist_visible)
+            card = structure.record_card(mem, con, row["id"], visible=visible, hist_visible=hist_visible, parts=names)
             if card:
                 cards[row["id"]] = card
         since = (datetime.date.today() - datetime.timedelta(days=RECENT_UNCLASSIFIED_DAYS)).isoformat()
         recent_ids = structure.select_unclassified(mem, con, project, limit=RECENT_UNCLASSIFIED_MAX,
                                                    order="oldest", created_since=since) if recent else []
-        recent_cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible)
+        recent_cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible, parts=names)
                         for rid in recent_ids]
         batch_ids = [row["id"] for row in existing] + recent_ids
         linked = structure.linked_context(mem, con, batch_ids, project, visible=visible, hist_visible=hist_visible)
@@ -508,7 +510,8 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) 
     finally:
         con.close()
     return {"cards": cards, "recent_unclassified": [c for c in recent_cards if c], "linked_context": linked,
-            "topic_vocabulary": vocabulary, "common_rules": common, "bases": bases}
+            "topic_vocabulary": vocabulary, "common_rules": common, "bases": bases,
+            "project_parts": structure.offered_parts(parts)}
 
 
 def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
@@ -575,6 +578,7 @@ class Bundle:
         self.idle_card_requested = False
         self.idle_card_body: Optional[str] = None
         self.mode = "conversation"
+        self.fill = ""                  # "parts": a structure batch that asks for parts alone
 
 
 def _target_sessions(item: dict, seat) -> list:
@@ -686,6 +690,8 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
         doc.update(mode="conversation", topic_vocabulary=structured["topic_vocabulary"],
                    recent_unclassified=structured["recent_unclassified"], linked_context=structured["linked_context"],
                    common_rules=structured["common_rules"], bases=structured["bases"])
+        if structured["project_parts"]:
+            doc["project_parts"] = structured["project_parts"]
     if item.get("idle_card"):
         import session_tidy_idle_card
         try:
@@ -728,6 +734,7 @@ def write_prompt(run_dir: Path, batch: str, bundle: Bundle) -> Path:
     text = (
         "Session-tidy memory worker. Follow the unit instructions (ops/session-tidy-memory).\n"
         + ("mode: structure — classify only (see \"Structure\" in the unit)\n" if bundle.mode == "structure" else "")
+        + ("fill: parts — give each record its `parts` alone, no topics\n" if bundle.fill == "parts" else "")
         + "\n"
         f"batch_id: {batch}\n"
         f"input (read only): {where / 'input_v1.json' if bundle.exchange else bundle.path}\n"

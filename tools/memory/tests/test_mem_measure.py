@@ -53,13 +53,29 @@ class MemoryMeasureTest(unittest.TestCase):
             # label name whose folder now has a git address.
             con.execute("UPDATE records SET status='superseded', superseded_by='gone_record_000000' "
                         "WHERE id=?", (cls.ids["fact"],))
-            con.execute("CREATE TABLE IF NOT EXISTS structure_part (record_id TEXT, part TEXT)")
-            con.execute("INSERT INTO structure_part VALUES (?, 'part')", (cls.ids["lesson"],))
         (cls.project / ".claude-project-id").write_text("old-label\n")
         cls.mem("add", "durable", "lesson", f"gadget note kept under the old label {SECRET}")
         with sqlite3.connect(cls.db) as con:
             con.execute("UPDATE records SET cwd_origin='id:old-label' WHERE body LIKE '%old label%'")
+        cls.file_under_a_part()
         cls.write_transcripts()
+
+    @classmethod
+    def file_under_a_part(cls):
+        """The lesson under a listed part, and a row whose name the list no longer holds."""
+        cls.mem("add", "durable", "convention", "- Cabinet: where things are kept\n- Workbench: tools",
+                "--source", "project-parts", "--tags", "reach:search-only:parts-list")
+        code = ("import json, sqlite3, sys; sys.path[:0] = [sys.argv[1]]; import mem, structure\n"
+                "con = sqlite3.connect(sys.argv[2]); rid = sys.argv[3]\n"
+                "key = con.execute('SELECT cwd_origin FROM records WHERE id=?', (rid,)).fetchone()[0]\n"
+                "done = structure.add_parts(mem, con, rid, 'b1', project_key=key, mode='structure', "
+                "basis=structure.record_basis(con, rid), parts=['Cabinet', 'Workbench'])\n"
+                "assert len(done['parts']) == 2, done\n"
+                "con.execute(\"UPDATE structure_part SET part='Gone', part_key='gone' WHERE part='Workbench'\")\n"
+                "con.commit()\n")
+        result = subprocess.run([sys.executable, "-c", code, str(MEMORY_DIR), str(cls.db), cls.ids["lesson"]],
+                                cwd=cls.project, env=cls.environment(), text=True, capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
 
     @classmethod
     def tearDownClass(cls):
@@ -201,13 +217,26 @@ class MemoryMeasureTest(unittest.TestCase):
 
         groups = self.run_measure("groups_measure.py", "count", "--db", str(self.db))
         self.assertEqual(groups["with_part"][0], 1)
+        shape = groups["largest_projects"]["gadget"]
+        self.assertEqual((shape["listed_parts"], shape["largest_part"], shape["largest_part_percent"]), (2, 1, 100.0))
+        out = self.root / "groups-sample.json"
+        drawn = self.run_measure("groups_measure.py", "sample", "--db", str(self.db), "--out", str(out))
+        self.assertEqual((drawn, out.stat().st_mode & 0o777), ({"with_part": 1, "projects": 1, "sample": 1}, 0o600))
+        data = json.loads(out.read_text())
+        self.assertEqual([(row["id"], row["parts"]) for row in data["groups"]], [(self.ids["lesson"], ["Cabinet"])])
+        self.assertIn("verdict", data["rubric"])
+        data["groups"] = [dict(data["groups"][0], verdict=v) for v in ("ok", "wrong", "unknown", "ok", "")]
+        out.write_text(json.dumps(data))
+        score = self.run_measure("groups_measure.py", "score", str(out))
+        self.assertEqual((score["wrong"], score["unknown"], score["unjudged"]), ([1, 4, 25.0], 1, 1))
+        self.assertEqual(score["by_project"]["gadget"]["sample"], 4)
 
         chains = self.run_measure("stale_measure.py", "count", "--db", str(self.db))
         self.assertEqual(chains["broken_chains"], 1)
         out = self.root / "stale-sample.json"
         self.run_measure("stale_measure.py", "sample", "--db", str(self.db), "--out", str(out))
         data = json.loads(out.read_text())
-        self.assertFalse(data["stale"])
+        self.assertEqual([row["type"] for row in data["stale"]], ["convention"])   # the list of parts alone
         data["stale_pop"]["N"] = 4
         data["stale"] = [{"verdict": v, "type": "fact", "project": "gadget"}
                          for v in ("ok", "stale", "unknown", "ok")]

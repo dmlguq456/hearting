@@ -112,14 +112,18 @@ The stored card is the complete merged card either way.
 The memory worker of a tidy also links new and changed records to existing
 topics and related records, and classifies up to 20 unclassified records of the
 last 21 days, oldest first (memory-system D-90). Topics and candidate links the
-worker infers stay in this machine's local classification table of memory.db;
+worker infers stay in this machine's local classification tables of memory.db,
+and so do the parts it files records under where the user listed the project's
+parts (`tools/memory/README.md`, "Parts of a project");
 records, exchange and delivery do not change, and `mem tidy-undo <batch>
 --classification-only` removes one batch's classification alone. Older
 unclassified records are classified only on an explicit
 `hearting run session_tidy structure` (memory-system D-91): `--dry-run` shows
 the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
 shows this project's batches with their undo commands, and a worker session is
-refused. Each batch prints one line with `mem tidy-undo <batch>`.
+refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
+parts, the records without a topic come first and get both; the others then get
+their part alone.
 
 ### Card Format
 
