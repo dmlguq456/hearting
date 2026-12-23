@@ -913,7 +913,7 @@ def compose_spec_read(cwd, artifact_root, explicit):
     root = Path(artifact_root).resolve()
     candidates = ARTIFACT_CUTOVER.prd_candidates(root)
     present = [str(root / "spec" / "prd.md")] if str(root / "spec" / "prd.md") in candidates else []
-    shared = _compose_shared_spec_prds(root)
+    shared = _compose_shared_spec_prds(root, candidates)
     unread = sorted(set(present) - set(_spec_reads_recorded(present, artifact_root) if present else ()))
     if unread:
         raise ValueError("compose-spec-read-required:" + ",".join(unread))
@@ -989,18 +989,15 @@ def _fold_spec_paths(listed: str) -> str:
         for (head, name), names in groups.items())
 
 
-def _compose_shared_spec_prds(root):
-    """The shared governing PRDs selected by artifact_cutover.prd_candidates.
+def _compose_shared_spec_prds(root, candidates):
+    """The shared governing PRDs among artifact_cutover.prd_candidates' answer.
 
     Older revisions and other shared refs are history, not independent compose
     requirements; the same candidate list controls both the hook and this notice.
     """
-    import artifact_cutover as ARTIFACT_CUTOVER
-
-    root = Path(root).resolve()
-    shared_root = root / "shared" / "spec"
+    shared_root = Path(root).resolve() / "shared" / "spec"
     found = []
-    for candidate in ARTIFACT_CUTOVER.prd_candidates(root):
+    for candidate in candidates:
         try:
             Path(candidate).relative_to(shared_root)
         except ValueError:
