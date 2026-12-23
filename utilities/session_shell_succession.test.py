@@ -59,6 +59,8 @@ def composer():
         return f'\x1b[{row};1H› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  {sid} · Context 19% used · {codex_model}\r\n  ? for shortcuts'
     if harness=='codex':return '› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n'
     if harness=='opencode':return '┃\r\n┃  \r\n┃\r\n'
+    # SUCC_CARET: the caret stands in the box, where the real three leave it.
+    if os.environ.get('SUCC_CARET'):return '❯ \x1b7\r\n'+'─'*18+'\r\n\x1b8'
     return '❯ \r\n'+'─'*18+'\r\n'
 def fill():
     # SUCC_FILL=dense: the rows above filled to the width (rules, Hangul, dim text), as a busy wide window.
@@ -144,6 +146,10 @@ if(process.argv.some(arg=>arg.endsWith('/session-shell/host.cjs'))){
  }
  const rename=fs.renameSync;
  fs.renameSync=function(a,b){const r=rename.call(this,a,b);
+  // A host from before the key trace, that took a key after the last submitted turn.
+  if(/succession-\d+\.json$/.test(String(b))&&mode()==='older-seed'){const seed=JSON.parse(fs.readFileSync(b,'utf8'));
+   for(const key of ['composer','typed','edited','moused'])delete seed[key];
+   seed.nativeEpoch=seed.submitted+1;fs.writeFileSync(b,JSON.stringify(seed),{mode:0o600});}
   if(/succession-\d+\.json$/.test(String(b)))fs.copyFileSync(b,dir+'/seed-'+process.pid+'-'+String(b).match(/succession-(\d+)/)[1]+'.json');return r;};
  Module._load=function(name,...args){const value=load.call(this,name,...args);
   if(name==='@xterm/headless')return {...value,Terminal:new Proxy(value.Terminal,{construct(Base,args){
@@ -1015,6 +1021,38 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window.type(b'\x1b')
         self.wait_empty_then_switch(window, first)
         self.assert_keeps_native(window, native)
+
+    def test_a_window_an_older_host_handed_over_takes_a_message_and_the_next_release(self):
+        # 12-23: what an older host's keys left is not known to the new one, and it held an empty box as
+        # "maybe a draft" until the person's own next prompt: no message went in, no later release either.
+        from unittest import mock
+        import session_shell as shell
+        window = self.window(extra={'SUCC_CARET': '1'})
+        first = window.wait_binding(); self.settle(window)
+        window.fault('older-seed')
+        window.point('rel-b')
+        second = self.switched(window, first['host_pid'])
+        self.assertNotIn('composer', json.loads(window.seeds()[0].read_text()))
+        window.pump(2.5)
+        with mock.patch.dict(os.environ, window.env_for_shell(), clear=True):
+            _text, ref = shell._peer_message().prepare_peer_message(
+                'PEER_AFTER_AN_OLDER_HOST', {'harness': 'codex', 'session_id': 'synthetic-sender'},
+                {'harness': 'claude', 'session_id': window.sid}, defer=True)
+            result = shell.deliver_pending(ref, 'claude', window.sid)
+            self.assertTrue(result.get('ok'), result)
+        self.until_read(window, b'PEER_AFTER_AN_OLDER_HOST')
+        window.point('rel-c')
+        third = self.switched(window, second['host_pid'])
+        self.assertEqual(third['native_pid'], first['native_pid'])
+
+    def test_a_window_with_an_empty_box_and_a_key_of_unknown_effect_moves_to_the_next_release(self):
+        # 12-23: such a window stayed on its old release while it rested, so a fix never reached it.
+        window = self.window(extra={'SUCC_CARET': '1'})
+        first = window.wait_binding(); self.settle(window)
+        window.type('\x1bq'); self.until_read(window, b'\x1bq'); window.pump(2.3)
+        self.assertEqual(window.status().get('hold'), '')
+        window.point('rel-b')
+        self.switched(window, first['host_pid'])
 
     def test_a_delivery_in_flight_defers_the_hand_over_and_is_delivered_once(self):
         from unittest import mock

@@ -31,7 +31,8 @@ _SENT_STATES = frozenset({"submitted", "received", "applied"})
 # window outside the shell at the next prompt typed there, a window whose screen is too large once it is smaller.
 _ANSWER_WAIT_WORDS = {"old-shell": ("session_shell.upgrade_pending", "fleet.session_block.wait_old_shell"),
                       "no-shell": ("fleet.session_block.wait_no_shell",),
-                      # The window's screen is too large to read: the words its waiting messages carry.
+                      # What the window's own reading held: the words its waiting messages carry.
+                      "draft": ("peer.delivery.hold_draft",), "input-unknown": ("peer.delivery.hold_input_unknown",),
                       "screen-large": ("peer.delivery.hold_screen_large",),
                       "old-shell-large": ("peer.delivery.hold_old_shell_large",)}
 

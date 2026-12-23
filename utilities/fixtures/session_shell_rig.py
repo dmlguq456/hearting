@@ -226,11 +226,16 @@ while True:
             # Any other cursor key, a focus or mouse report or a terminal reply changes nothing on
             # screen: taken, never painted.
             buffer=buffer[key.end():];continue
+        # Alt+letter, and below a control byte that means nothing here or a Backspace with nothing left
+        # of it: taken and never painted, as the real three do over an empty composer (measured 12-23).
+        if re.match(r'\x1b[a-zA-NQ-Z]',buffer):buffer=buffer[2:];continue
         char,buffer=buffer[0],buffer[1:]
         home=char=='\x01'
         if home:paint(draft);continue
         if char=='\x13':   # Claude's Ctrl-S puts the draft away, and gives it back to an empty composer
-            stashed,draft=(draft,'') if draft else ('',stashed);paint(draft);continue
+            if draft or stashed:stashed,draft=(draft,'') if draft else ('',stashed);paint(draft)
+            continue
+        if char<' ' and char not in '\r\n' or char=='\x7f' and not draft:continue
         if char=='\x7f':draft=draft[:-1];paint(draft);continue
         if char!='\r':
             if mode=='lag' and warmed:

@@ -2725,7 +2725,7 @@ def _retire_input_arrived(pane, harness, ident, identity, booked, screen_epoch=N
         return "draft-unknown"
     if epoch != screen_epoch:
         return "target-changed"
-    if answer.get("empty") is not True and not _unselected_seat(current, booked):
+    if (answer.get("empty") is not True or answer.get("unseen")) and not _unselected_seat(current, booked):
         return "draft-unknown"
     # The bound host itself must enforce the deadline. A running older host
     # may know retire-keys but send long after our RPC and card lock have ended.

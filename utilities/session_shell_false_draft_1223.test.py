@@ -1,0 +1,133 @@
+"""A window whose person typed nothing takes a message as soon as it rests (12-23).
+
+"it is judged so often when I have not typed": two windows kept 127 late messages of three days out
+while their input boxes stood empty. A key of unknown effect (Ctrl-Q, Alt+letter), a Ctrl-S over an
+empty box or a key an older host saw made the box "maybe a draft" until the person's own next prompt,
+and a key that changed nothing (Backspace, Right) kept the window waiting for a repaint that never came.
+A message loses nothing there that does not show: blanks go in with it and Claude gives a draft its
+Ctrl-S put away back after it (measured on the real Claude 2.1.356), so it trusts the screen. Only
+closing the window still asks what may stand there unseen. Real hosts in private PTYs with a synthetic
+native (``fixtures.session_shell_rig``); no model, account or user pane is used.
+"""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import session_shell  # noqa: E402
+from fixtures.session_shell_rig import ROOT, SID, AnswerReachesIdleShellTest, ShellRig, _peer_module  # noqa: E402
+
+ENTRY = ROOT / "utilities/session-shell/entry.py"
+QUIET = 2.0   # host.cjs KEY_QUIET_MS
+# What leaves the box empty on the screen, each key as a terminal sends it.
+KEYS = {"a key of unknown effect": ["\x11"], "Alt+letter": ["\x1bq"], "a CSI u key": ["\x1b[99;5u"], "Ctrl-S over an empty box": ["\x13"],
+        "Right": ["\x1b[C"], "Backspace past the start": ["ab", "\x7f", "\x7f", "\x7f"]}
+
+
+class EmptyLookingWindowTest(AnswerReachesIdleShellTest):
+    def message(self, body):
+        return _peer_module().prepare_peer_message(body, {"harness": "codex", "session_id": "synthetic-sender"},
+                                                   {"harness": "claude", "session_id": SID}, defer=True)[1]
+
+    def press(self, rig, keys):
+        for key in keys:
+            rig.type(key)
+            time.sleep(0.08)
+        time.sleep(QUIET + 0.2)
+
+    def test_a_message_goes_in_at_the_first_try_after_each_key(self):
+        rig = ShellRig(self, ENTRY, "claude-keys").start()
+        for number, (name, keys) in enumerate(KEYS.items()):
+            with self.subTest(key=name):
+                body = f"PEER-AFTER-KEY-{number}"
+                self.press(rig, keys)
+                result = session_shell.deliver_pending(self.message(body), "claude", SID)
+                self.assertTrue(result.get("ok"), result)
+                rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the message never reached the native")
+                rig.wait(rig.idle_empty, "the window never rested again")
+
+    def test_an_answer_the_person_picked_goes_in_after_such_a_key(self):
+        # An answer is the runtime's own message (`producer_binding`): three of them waited two hours
+        # for such a window while its panel said "answer sent". It takes the screen path in both.
+        for harness, keys in (("claude", ["\x1bq", "\x13", "\x7f"]), ("opencode", ["\x11", "\x1b[C"])):
+            with self.subTest(harness=harness):
+                rig = ShellRig(self, ENTRY, "answer-" + harness, harness).start()
+                signal_ = self.ask(harness)
+                self.press(rig, keys)
+                self.fleet_answer(signal_)
+                self.courier()
+                rig.wait(lambda: rig.prompts(), "the answer never reached the native")
+                self.assertIn("PRIVATE-ANSWER", rig.prompts()[0]["prompt"])
+                rig.wait(rig.idle_empty, "the window never rested again")
+                self.courier(passes=2)
+                states = self.states(signal_)
+                self.assertEqual((states["delivery"]["state"], states["request_state"]), ("acked", "applied"), states)
+                self.assertEqual(len(rig.prompts()), 1)
+                rig.stop()
+
+    def test_a_sent_answer_names_what_keeps_it_out(self):
+        # Fleet's row for an answer still on its way: why, unless an older host said so (its `draft` may
+        # be no text at all).
+        ref = _peer_module().prepare_peer_message("PEER-HELD", {"harness": "codex", "session_id": "synthetic-sender"},
+                                                  {"harness": "claude", "session_id": SID}, defer=True)[1]
+        with mock.patch.object(session_shell, "exact_binding", return_value=({"sid": SID}, "")):
+            for hold in ("draft", "input-unknown", "busy"):
+                _peer_module().note_pending_hold(ref, hold, {"step": "status"})
+                for behind, want in ((False, hold if hold != "busy" else ""), (True, "old-shell")):
+                    with self.subTest(hold=hold, behind=behind), mock.patch.object(session_shell, "release_behind", return_value=behind):
+                        self.assertEqual(session_shell.answer_delivery_wait("claude", SID, "idle"), want)
+
+    def test_the_other_two_harnesses_read_the_same_boxes_empty(self):
+        for harness in ("codex", "opencode"):
+            rig = ShellRig(self, ENTRY, "keys-" + harness, harness).start()
+            for name, keys in KEYS.items():
+                with self.subTest(harness=harness, key=name):
+                    self.press(rig, keys)
+                    status = rig.status()
+                    self.assertEqual((status.get("empty"), status.get("hold")), (True, ""), status)
+            rig.stop()
+
+    def test_a_text_that_shows_still_holds_the_window_after_the_same_keys(self):
+        rig = ShellRig(self, ENTRY, "still-held").start()
+        rig.type("x")
+        rig.wait(lambda: "❯ x" in rig.screen(), "the draft never painted")
+        self.press(rig, ["\x11", "\x1bq", "\x1b[C"])
+        ref = self.message("PEER-NOT-OVER-ONE-LETTER")
+        for _ in range(3):
+            result = session_shell.deliver_pending(ref, "claude", SID)
+            self.assertEqual(result.get("reason"), "not-idle-empty")
+        self.assertEqual(rig.prompts(), [])
+        self.assertIn("❯ x", rig.screen())
+
+
+class HeldRecordTest(AnswerReachesIdleShellTest):
+    def test_the_first_reason_stays_beside_the_last_one(self):
+        # A message kept out by its input box for an hour read `busy`, for a turn began just before it went in.
+        peer = _peer_module()
+        ref = peer.prepare_peer_message("PEER-FIRST-REASON", {"harness": "codex", "session_id": "synthetic-sender"},
+                                        {"harness": "claude", "session_id": SID}, defer=True)[1]
+        held = lambda: (peer._read_pending(ref) or {}).get("held")   # noqa: E731
+        peer.note_pending_hold(ref, "draft", {"step": "status", "saw": "touched - caret-row", "text": "never kept"})
+        first = held()
+        self.assertEqual({key: first[key] for key in first if key != "at"},
+                         {"reason": "draft", "step": "status", "saw": "touched - caret-row"})
+        for reason in ("unsettled", "busy"):
+            peer.note_pending_hold(ref, reason, {"step": "status"})
+            self.assertEqual((held()["reason"], held()["first"]), (reason, {"reason": "draft", "at": first["at"]}))
+
+    def test_an_unread_box_is_not_said_to_hold_a_text(self):
+        import peer_request
+        row = {"state": "pending", "held": {"reason": "input-unknown"}}
+        for language, text, cleared in (("English", "text stands", "cleared"), ("Korean", "글 있음", "지우면")):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                words = peer_request.hold_words(row)
+            self.assertTrue(words)
+            self.assertNotIn(text, words)
+            self.assertNotIn(cleared, words)
+
+
+if __name__ == "__main__":
+    unittest.main()
