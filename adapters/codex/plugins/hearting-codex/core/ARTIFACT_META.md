@@ -646,8 +646,14 @@ configured, and prints:
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
 
-`hearting show --status [<id | name | path>]` prints the same later, and alone
-prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
+When Hearting runs on the person's own computer (macOS or Windows) there is no
+laptop to copy to: the preview server's `http://localhost:<port>/...` address is
+printed as the link, by `show` and `--status`, and `hearting view` and
+`hearting open` print their viewer address the same way. With Cairn set up the
+lines are the same on every platform.
+
+`hearting show --status [<id | name | path>]` prints the same later, and on a
+server alone prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
 address opens on the server's own screen only, not on the person's laptop, and
 is never handed to the person as a link (`--json` keeps it in `url`). A browser
 request appears there once the person opens the page. These lines are output

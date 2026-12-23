@@ -61,6 +61,15 @@ try {
     prev?.address?.[0]
   );
 
+  const { previewAddress } = await import("./server.js");
+  const at = "http://127.0.0.1:1/page.html";
+  check(
+    "on the person's own computer the preview address is the link",
+    ["darwin", "win32"].every((platform) => String(previewAddress(at, platform)) === `Link: ${at}`) &&
+      previewAddress(at, "linux").length === 2,
+    String(previewAddress(at, "darwin"))
+  );
+
   const logs = parse(await client.callTool({ name: "getConsoleLogs", arguments: {} }));
   check(
     "getConsoleLogs catches JS error",

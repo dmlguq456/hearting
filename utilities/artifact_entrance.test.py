@@ -1029,7 +1029,8 @@ class EntranceIntegrationTests(EntranceFixture):
         thread = threading.Thread(target=server.serve_forever); thread.start()
         try:
             real = V.viewer_url
-            with mock.patch.object(V, 'viewer_url', side_effect=lambda root, target: real(root, target, server.server_address[1])):
+            with mock.patch.object(V, 'own_computer', return_value=False), \
+                    mock.patch.object(V, 'viewer_url', side_effect=lambda root, target: real(root, target, server.server_address[1])):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), mock.patch.object(E, '_open_externally') as opener:
                     self.assertEqual(E._command_open(self.root, ['Hello']), 0)
@@ -1045,6 +1046,15 @@ class EntranceIntegrationTests(EntranceFixture):
                 self.assertTrue(lines[0].endswith('campaigns/2026-01-02_one'))
                 self.assertRegex(lines[1], r'http://127\.0\.0\.1:\d+/campaigns/2026-01-02_one/$')
                 self.assertIsNone(real(self.base, self.root/'index.html', server.server_address[1]))
+            # On the person's own computer the address is their link, with no warning under it.
+            out = io.StringIO()
+            with mock.patch.object(V, 'own_computer', return_value=True), mock.patch.object(E, '_open_externally'), \
+                    mock.patch.object(V, 'viewer_url', side_effect=lambda root, target: real(root, target, server.server_address[1])), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(E._command_open(self.root, ['Hello']), 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertTrue(lines[1].startswith('Link: http://127.0.0.1:'), lines)
             with mock.patch.dict(sys.modules, {'artifact_viewer': None}), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(E._command_open(self.root, []), 0)
                 self.assertEqual(out.getvalue().strip(), str(self.root/'index.html'))

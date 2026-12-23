@@ -328,11 +328,19 @@ class ProbeTests(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.object(V.subprocess, 'run', return_value=resolved), \
                 mock.patch.object(V, 'ViewerServer', side_effect=viewer), \
+                mock.patch.object(V, 'own_computer', return_value=False), \
                 contextlib.redirect_stdout(output):
             self.assertEqual(V.main([]), 0)
         self.assertEqual(selected, [('/tmp/private-viewer-root', 8765)])
         self.assertEqual(output.getvalue().splitlines(), ['http://127.0.0.1:8765/', 'show.link.server_note'])
         server.server_close.assert_called_once()
+
+    def test_the_address_is_the_persons_link_only_on_their_own_computer(self):
+        say = lambda key, **kw: key + ' ' + kw.get('url', '')
+        server_lines = ['show.link.server u', 'show.link.server_note ']
+        for platform, lines in (('darwin', ['show.link.own u']), ('win32', ['show.link.own u']), ('linux', server_lines)):
+            with self.subTest(platform), mock.patch.object(V.sys, 'platform', platform):
+                self.assertEqual(V.address_lines('u', say).split('\n'), lines)
 
     def test_invalid_ports_and_help_do_not_resolve_a_root_or_open_a_listener(self):
         with mock.patch.object(V.subprocess, 'run') as resolve, mock.patch.object(V, 'ViewerServer') as listen:
@@ -377,8 +385,11 @@ class ViewerCLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp); root = base/'root'; root.mkdir(); other = base/'other'; other.mkdir()
             env = dict(os.environ, AGENT_ARTIFACT_ROOT=str(root), HOME=tmp, PYTHONDONTWRITEBYTECODE='1', FLEET_NOW_LANG='en')
-            script = str(Path(__file__).resolve().parent/'artifact_viewer.py')
-            process = subprocess.Popen([sys.executable, '-B', script, '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            # The server's wording, whatever computer runs this test.
+            script = ('import sys; sys.path.insert(0, sys.argv.pop(1)); import artifact_viewer; sys.platform = "linux"; '
+                      'sys.exit(artifact_viewer.main(sys.argv[1:]))')
+            run = [sys.executable, '-B', '-c', script, str(Path(__file__).resolve().parent)]
+            process = subprocess.Popen(run + ['--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             try:
                 ready, _, _ = select.select([process.stdout], [], [], 10)
                 self.assertTrue(ready, 'viewer did not report readiness')
@@ -388,17 +399,17 @@ class ViewerCLITests(unittest.TestCase):
                 self.assertIn('to hand them a page, run `hearting show', process.stdout.readline())
                 port = match.group(1)
                 self.assertGreater(int(port), 0)
-                duplicate = subprocess.run([sys.executable, '-B', script, '--port', port], capture_output=True, text=True, env=env, timeout=10)
+                duplicate = subprocess.run(run + ['--port', port], capture_output=True, text=True, env=env, timeout=10)
                 self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
                 first, last = duplicate.stdout.splitlines()
                 self.assertIn('server screen only (not on the laptop): http://127.0.0.1:' + port, first)
                 self.assertTrue(last.startswith('Do not give that address to the person as a link'), last)
                 other_env = dict(env, AGENT_ARTIFACT_ROOT=str(other))
-                collision = subprocess.run([sys.executable, '-B', script, '--port', port], capture_output=True, text=True, env=other_env, timeout=10)
+                collision = subprocess.run(run + ['--port', port], capture_output=True, text=True, env=other_env, timeout=10)
                 self.assertEqual(collision.returncode, 2); self.assertIn(port, collision.stderr)
                 self.assertIn('--port 0', collision.stderr)
                 self.assertIsNone(process.poll(), 'a collision must leave the original viewer running')
-                invalid = subprocess.run([sys.executable, '-B', script, '--host'], capture_output=True, text=True, env=env, timeout=10)
+                invalid = subprocess.run(run + ['--host'], capture_output=True, text=True, env=env, timeout=10)
                 self.assertEqual(invalid.returncode, 2)
             finally:
                 process.send_signal(signal.SIGINT)

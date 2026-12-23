@@ -7314,6 +7314,10 @@
    "en": "No link to open this version on the laptop — {reason}",
    "ko": "이번 판을 노트북에서 열 링크 없음 — {reason}"
   },
+  "show.link.own": {
+   "en": "Link: {url}",
+   "ko": "링크: {url}"
+  },
   "show.link.server": {
    "en": "Opens on the server screen only (not on the laptop): {url}",
    "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
