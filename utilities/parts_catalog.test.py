@@ -654,6 +654,37 @@ class LabEvalPartsTest(CatalogBase):
                         node = self.node(route, name)
                         self.assertEqual((node["inputs"], sorted(node.get("input_sources") or {})), inputs, name)
 
+    def test_a_stage_after_a_borrowed_run_reads_the_record_that_run_made(self):
+        def record(run):    # a borrowed run writes the same names under its own folder
+            return [f"parts/autopilot-lab/{run}/{name}" for name in ("run.json", "logs/**")]
+        for capability, mode, graph, name, own, filled in (
+                ("autopilot-code", "dev", "execute,autopilot-lab:host-run,autopilot-lab:diagnose,test,report",
+                 "autopilot-lab-diagnose", record("host-run"), ["summary-stats.json"]),
+                ("autopilot-lab", "eval", "autopilot-lab:full-run,diagnose", "diagnose",
+                 record("full-run"), ["summary-stats.json"]),
+                ("autopilot-lab", "eval", "autopilot-lab:full-run,media", "media",
+                 record("full-run"), ["summary-stats.json"]),
+                ("autopilot-lab", "eval", "autopilot-lab:full-run,metrics", "metrics",
+                 ["task", *record("full-run")], []),
+                ("autopilot-lab", "eval", "autopilot-lab:full-run,metrics,diagnose,report", "diagnose",
+                 ["summary-stats.json"], [])):
+            key = f"borrowed-{capability}"
+            with self.subTest(graph=graph, stage=name):
+                plain = self.node(self.compose(capability, mode, graph), name)
+                self.assertEqual(plain["inputs"], ["task", *own] if filled else own)
+                self.cycle(("run.json", "summary-stats.json"), key, capability, mode)    # an earlier cycle's files
+                route = self.compose(capability, mode, graph, campaign_key=key)
+                R.verify_route(route, R.ROOT)
+                node = self.node(route, name)
+                self.assertEqual((node["inputs"], sorted(node.get("input_sources") or {})), (filled + own, filled))
+
+    def test_a_stage_a_plan_adds_does_not_stand_in_for_the_earlier_metrics(self):
+        self.cycle(("metrics.jsonl", "summary-stats.json"), "lab-plan", "autopilot-lab", "eval")
+        route = self.compose("autopilot-lab", "eval", "media,report", campaign_key="lab-plan",
+                             extra_stages=[{"id": "x", "unit": "material/data-script", "after": "media"}])
+        R.verify_route(route, R.ROOT)
+        self.assertEqual(sorted(self.node(route, "report")["input_sources"]), ["metrics.jsonl", "summary-stats.json"])
+
     def test_the_check_after_a_resumed_run_reads_the_record_that_run_made(self):
         self.cycle(("run.json", "logs/train.log"), "lab-resume", "autopilot-lab", "setup")      # the run it resumes
         route = self.compose("autopilot-lab", "setup", "resume-run,run-verify,handoff", campaign_key="lab-resume")
