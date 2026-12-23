@@ -302,11 +302,14 @@ def is_maker_entity(item):
 
 
 def _with_maker(entities, held, writer=""):
-    """``entities`` naming the record's writer: the one it already names (``held``), else ``writer``."""
+    """``entities`` naming the record's writer: the one it already names (``held``), else ``writer``.
+    A list already at its limit stays as it is: naming the writer would drop its last item."""
     if any(map(is_maker_entity, entities)):
         return entities
     maker = [item for item in held if is_maker_entity(item)][:1] or ([writer] if writer else [])
-    return _normalize_capsule_list(maker + entities) if maker else entities
+    if not maker or len(_normalize_capsule_list(entities + maker)) <= len(entities):
+        return entities
+    return _normalize_capsule_list(maker + entities)
 
 def _work_labels(tier, rtype, links=()):
     """The field/unit labels of the session's one current route, for a work-style record (D-82).
@@ -737,7 +740,8 @@ def _sync_capsule_row(con, rid):
         con.execute(
             "INSERT INTO records_capsule_fts(id,headline,aliases,entities,topics,artifact_refs,canonical_id) "
             "VALUES(?,?,?,?,?,?,?)",
-            (rid, headline or "", " ".join(aliases_v), " ".join(entities_v),
+            (rid, headline or "", " ".join(aliases_v),
+             " ".join(e for e in entities_v if not is_maker_entity(e)),  # who wrote it is not what it is about
              " ".join(topics_v), " ".join(artifact_refs_v), canonical_id or rid))
 
 

@@ -62,8 +62,8 @@ class ObligationMakerTest(unittest.TestCase):
         env["CODEX_HOME"] = str(self.root / "home" / "codex")
         return env
 
-    def mem(self, harness, session, *args):
-        done = subprocess.run([sys.executable, str(MEM), *args], cwd=self.project,
+    def mem(self, harness, session, *args, command=()):
+        done = subprocess.run([sys.executable, *(command or (str(MEM),)), *args], cwd=self.project,
                               env=self.env(harness, session), text=True, capture_output=True, timeout=120)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done
@@ -186,7 +186,7 @@ class ObligationMakerTest(unittest.TestCase):
                                     .fetchone()[0])
         self.assertIn(f"maker-session:opencode:{OTHER}", stored)
 
-    def tidy(self, batch, actions, seat, sessions, caller=STEWARD):
+    def tidy(self, batch, actions, seat, sessions, caller=STEWARD, command=()):
         """One ``mem tidy-apply`` as the detached runner calls it: no session variable of its own."""
         (self.root / f"{batch}.json").write_text(json.dumps(
             {"schema_version": 1, "batch_id": batch, "actions": actions}))
@@ -194,8 +194,9 @@ class ObligationMakerTest(unittest.TestCase):
             {"schema_version": 1, "seat": {"kind": seat, "key": "k"}, "user_choices": [],
              "caller": {"harness": "codex", "sid": caller},
              "sessions": [{"harness": "codex", "sid": sid, "text": "[user] hello"} for sid in sessions]}))
-        self.mem("codex", "", "tidy-apply", str(self.root / f"{batch}.json"), "--input",
-                 str(self.root / f"{batch}-input.json"), "--cwd", str(self.project))
+        args = ("tidy-apply", str(self.root / f"{batch}.json"), "--input",
+                str(self.root / f"{batch}-input.json"), "--cwd", str(self.project))
+        self.mem("codex", "", *args, command=command)
 
     def writers(self, headline):
         return [item for item in self.entities(headline) if item.startswith("maker-session:")]
@@ -224,6 +225,55 @@ class ObligationMakerTest(unittest.TestCase):
                                  "body": "new wording is still owed to the user."}], "pane", [STEWARD])
         self.assertEqual(self.writers("new wording"), [f"maker-session:claude:{OTHER}"])
         self.assertEqual(self.work("claude"), [])
+
+    def test_a_tidy_replacement_of_an_unnamed_record_names_nobody(self):
+        # An older record names no writer: the window that tidied it is not the one that owes it.
+        self.add("codex", "", "old unnamed")
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            old = con.execute("SELECT id FROM records WHERE headline='old unnamed'").fetchone()[0]
+        self.tidy("b-unnamed", [{"kind": "supersede", "old_id": old, "headline": "rewritten unnamed",
+                                 "body": "rewritten unnamed is still owed to the user."}], "pane", [STEWARD],
+                  caller=OTHER)
+        self.assertEqual(self.writers("rewritten unnamed"), [])
+        self.assertEqual(self.work("codex"), ["rewritten unnamed"])
+
+    def test_a_tidy_still_writes_when_the_identity_module_fails(self):
+        breaks = {"missing": "sys.modules['session_identity'] = None\n",
+                  "raising": "import session_identity\n"
+                             "def boom(*_args): raise RuntimeError('declarations unreadable')\n"
+                             "session_identity.maker_entity = boom\n"}
+        for name, patch in breaks.items():
+            with self.subTest(name):
+                driver = (f"import sys\nsys.path[:0] = [{str(MEM.parent)!r}, {str(ROOT / 'utilities')!r}]\n"
+                          f"{patch}import mem\nsys.argv = ['mem', *sys.argv[1:]]\nmem.main()\n")
+                self.tidy(f"b-{name}", [self.promise(f"written while {name}")], "pane", [STEWARD],
+                          command=("-c", driver))
+                self.assertEqual(self.writers(f"written while {name}"), [])
+
+    def test_the_session_number_is_not_searched_or_put_on_a_card(self):
+        self.add("claude", OTHER, "searchable promise", "--entity", "tools/memory/mem.py")
+        mem, structure = load_module("mem"), load_module("structure")
+        con = sqlite3.connect(self.root / "store" / "memory.db")
+        self.addCleanup(con.close)
+        rid = con.execute("SELECT id FROM records WHERE headline='searchable promise'").fetchone()[0]
+        for word in ("maker", "session", "claude", OTHER):
+            with self.subTest(word=word):
+                self.assertEqual(con.execute("SELECT id FROM records_capsule_fts WHERE records_capsule_fts MATCH ?",
+                                             (f'"{word}"',)).fetchall(), [])
+        card = structure.record_card(mem, con, rid, visible={rid}, hist_visible={rid})
+        self.assertEqual(card["entities"], ["tools/memory/mem.py"])
+        self.assertEqual(self.writers("searchable promise"), [f"maker-session:claude:{OTHER}"])
+
+    def test_a_full_entity_list_takes_no_session_number(self):
+        def flags(items):
+            return [part for item in items for part in ("--entity", item)]
+
+        room = [f"thing-{n}" for n in range(23)]
+        self.add("claude", OTHER, "one place left", *flags(room))
+        self.assertEqual(self.entities("one place left"), [f"maker-session:claude:{OTHER}", *room])
+        full = [*room, "apid:artifact:last-item"]
+        self.add("claude", OTHER, "no place left", *flags(full))
+        self.assertEqual(self.entities("no place left"), full)
 
     def test_the_session_number_links_no_records_to_each_other(self):
         self.add("claude", OTHER, "one promise")

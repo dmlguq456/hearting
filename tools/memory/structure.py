@@ -653,7 +653,8 @@ def record_card(mem, con, rid, *, visible, hist_visible) -> dict:
     inferred = inferred_of(con, rid)
     card = {"id": rid, "tier": tier, "type": rtype, "created": created, "headline": headline or "",
             "excerpt": " ".join(str(body or "").split())[:400],
-            "tags": mem._normalize_capsule_list(tags)[:8], "entities": mem._normalize_capsule_list(entities)[:8],
+            "tags": mem._normalize_capsule_list(tags)[:8],
+            "entities": [e for e in mem._normalize_capsule_list(entities) if _kind(e) != "maker-session"][:8],
             "artifact_refs": mem._normalize_capsule_list(refs)[:MAX_ARTIFACT_REFS],
             "source": str(source or "")[:120], "topics": subject_topics(topics),
             "basis": record_basis(con, rid),
