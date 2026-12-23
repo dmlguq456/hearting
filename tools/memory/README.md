@@ -649,14 +649,15 @@ What a session start shows is chosen in `reach.py` (memory-system D-97), in this
 
 1. up to eight records labelled `audience:all` (everyone) or `audience:main` (a person's own window), this project's own
    first, then the latest said; a line tells how many more there are;
-2. this project's open work, eight lines: open promises and untaken deliveries of the last three weeks first, then by
-   strength and update. A rule never takes one of these lines;
+2. this project's open work, eight lines: promises not yet received, working or durable, and untaken deliveries first,
+   latest first; then the other working records by strength and update; then durable promises older than three weeks, in
+   the lines nothing newer needs. An untaken delivery that old no longer goes first. A rule never takes one of these lines;
 3. the user's latest `preference` and `user-correction` records, by the day they were said: two shared, two of this project;
 4. only when open work leaves lines free, this project's strongest other durable records, up to the durable limit.
 
 Retired, expired, flagged, disputed and conflicted records, another project's records, a record whose `repo:` label names
-another project, and a record tagged `reach:search-only:<reason>` are never shown by themselves; `recall` and `show` still
-find the last kind. To have a record always shown, save the same text again with the label **and the topics it already has**
+another project, and a record tagged `reach:search-only:<reason>` are never shown by themselves, in a cleanup signal
+either; `recall` and `show` still find the last kind. To have a record always shown, save the same text again with the label **and the topics it already has**
 (a repeated save replaces the whole topic list): `mem add durable <type> "<same text>" --topic <each topic it has> --topic
 audience:main`, with `--scope global` for a record all projects share. A line ends with `…_` and the last six characters of its id (`mem recall <six characters>` finds it), and a
 shown record is not offered again to that session as a prompt candidate.

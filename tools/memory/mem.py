@@ -8547,13 +8547,12 @@ def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
     """
     lines = []
 
-    # 1. Project-scoped durable near-duplicate groups in one pass.
-    dup_where = ("status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')}")
-    dup_params = (encc,)
+    # 1. Project-scoped durable near-duplicate groups in one pass. The line carries a record's words, so
+    # it reads behind the fence of every other line a session start shows.
+    import reach
     seen = {}
     excerpts = {}  # ID to first-line excerpt; no re-query.
-    for meta, body in db_iter_records(con, dup_where, dup_params):
+    for meta, body in reach._rows(_this_module(), con, encc, "tier='durable' AND scope='project'"):
         mid = meta["id"]
         key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
         seen.setdefault(key, []).append(mid)
