@@ -3974,7 +3974,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if not inferred_topic_ids and not con.execute(
                         "SELECT 1 FROM record_topics t JOIN records r ON r.id=t.record_id WHERE "
                         f"{topic_clause} AND (r.scope='global' OR r.cwd_origin=?) AND "
-                        f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} LIMIT 1",
+                        f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} "
+                        "AND (r.injection_flag=0 OR r.injection_flag IS NULL) LIMIT 1",
                         [*topic_params, here, today()]).fetchone():
                     inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
@@ -4425,7 +4426,8 @@ def _parts_lines(con, pkey):
     import structure
     members = structure.part_members(_this_module(), con, pkey)
     if not members:
-        return []
+        problem = structure.part_list_problem(_this_module(), con, pkey)
+        return [f"# parts ({problem})"] if problem else []
     held = _record_subjects(con, pkey)
     lines = [f"# parts ({len(members)}, inferred)"]
     for part, ids in members.items():

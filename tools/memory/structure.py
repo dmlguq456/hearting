@@ -60,7 +60,7 @@ MAX_PARTS = 2
 PARTS_TYPE = "convention"
 PARTS_SOURCE = "project-parts"
 PARTS_TAG = "reach:search-only:parts-list"
-_FORMER_RE = re.compile(r"\(\s*(?:이전|was)\s*[:：]((?:[^()]|\([^()]*\))*)\)", re.IGNORECASE)
+_FORMER_RE = re.compile(r"[(（]\s*(?:이전|was)\s*[:：]((?:[^()（）]|\([^()]*\))*)[)）]", re.IGNORECASE)
 _ABOUT_RE = re.compile(r":(?:\s+|$)|：")
 MAX_LINK_CARDS = 5
 MAX_LINKED_CONTEXT = 20
@@ -485,12 +485,21 @@ def part_list(mem, con, project) -> list:
             continue
         former = [old.strip() for found in _FORMER_RE.findall(line) for old in found.split(";") if old.strip()]
         name, about = [*_ABOUT_RE.split(_FORMER_RE.sub(" ", line[2:]), maxsplit=1), ""][:2]
-        name = " ".join(name.replace("*", " ").replace("`", " ").split())
+        name = " ".join(name.strip("*` \t").split())
         if not 0 < len(name) <= TOPIC_DISPLAY_MAX or _CONTROL_RE.search(name) or part_key(name) in seen:
             continue
         seen.add(part_key(name))
         out.append({"part": name, "about": " ".join(about.split()), "former": former})
     return out
+
+
+def part_list_problem(mem, con, project) -> str:
+    """What to say when a record of this project looks like its list and none is read from it, else ``""``."""
+    if part_list(mem, con, project) or not con.execute(
+            "SELECT 1 FROM records WHERE scope='project' AND cwd_origin=? AND type=? AND source=? AND status='active'",
+            (project, PARTS_TYPE, PARTS_SOURCE)).fetchone():
+        return ""
+    return f"no part read from the list ({PARTS_SOURCE}): it needs tier durable, the tag {PARTS_TAG} and lines `- name: …`"
 
 
 def offered_parts(parts) -> list:

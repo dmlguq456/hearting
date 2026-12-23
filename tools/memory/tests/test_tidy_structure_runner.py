@@ -328,7 +328,7 @@ class StructureCommandTest(StructureRunnerCase):
         self.assertEqual({p for _r, p, _b in self.parts()}, {"Archive", "Reading room"})
         self.assertEqual(sorted(self.inferred()), sorted((r, "archive-layout") for r in unfiled))   # no topic for the filed
         self.assertNotIn(shared, json.dumps([both, alone]))
-        self.assertIn("미분류 기록 없음", run.stdout)
+        self.assertIn("미분류 기록 없음 · 부분을 더 붙일 기록 없음", run.stdout)
         self.assertIn("미분류 남음 0 · ", run.stdout)
         self.assertIn(" · 부분 5 (남음 0 · 맞는 부분 없음 0 · 건너뜀 0 · 실패 0 · 가장 큰 부분 3)", run.stdout)
         batch = self.parts()[[r for r, _p, _b in self.parts()].index(filed[0])][2]
@@ -359,6 +359,17 @@ class StructureCommandTest(StructureRunnerCase):
         self.scenario([], default={"mode": "ok", "policy": "file-parts"})
         self.assertEqual(self.structure("--batches", "3", "--batch-size", "2").returncode, 0)
         self.assertEqual(sorted(r for r, _p, _b in self.parts()), sorted(ids))
+
+    def test_looking_again_takes_new_work_first(self):
+        self.set_list("Archive")
+        settled = self.seed("A record no topic fits.")
+        self.scenario([], default={"mode": "bad-json"})
+        self.assertEqual(self.structure("--batches", "1").returncode, 1)
+        filed = self.seed("A filed record without its part.", "--topic", "filed-topic")
+        self.scenario([], default={"mode": "ok", "policy": "static"})
+        self.structure("--batches", "3", "--batch-size", "20", "--include-reviewed")
+        offered = [[c["id"] for c in self.saved_input(n)["records"]] for n in (2, 3)]
+        self.assertEqual((offered, len(self.calls())), ([[filed], [settled]], 3))
 
     def test_a_conversation_tidy_files_new_records_and_an_absent_list_changes_nothing(self):
         self.seed("Shelves are numbered from the door.")

@@ -663,8 +663,10 @@ mem add durable convention "$(cat parts.txt)" --source project-parts --tags reac
 ```
 
 Each line `- <name>: <what belongs there>` that starts at the margin is a part; other lines are prose. `mem topics` shows
-the list as it was read. The first line becomes the record's title, so keep it free of the parts' words. The tag keeps the list itself out of what is shown without being asked for (memory-system
-D-97), and only a durable record that carries it is the list: no tidy of any release can write one.
+the list as it was read, or says why none was. The first line becomes the record's title, so keep it free of the parts'
+words. Give the tag on every edit: only a durable record that carries it is the list, so no tidy of any release can
+write one, and a release that follows memory-system D-97 never shows such a record by itself. An older one may, on
+every device the list travels to, so set the list once they all run such a release.
 
 - **Only listed names.** The name is looked up in this project's stored list when the row is written, and the row
   takes the list's spelling. Any other name is dropped. A project without a list gets topics only and no part
@@ -673,7 +675,7 @@ D-97), and only a durable record that carries it is the list: no tidy of any rel
   former names, so a rename or a merge needs no new run. A name that is gone, or claimed by two parts (a split), hides
   its rows without deleting them; those records count as without a part and are offered again. The write guard
   against late retries refuses an earlier text of the same record: go back to it with `mem history --restore`, and
-  to a list some older release's tidy replaced with `mem activate <id>`.
+  to a list an older release's tidy replaced with `mem tidy-undo <that batch>`.
 - **Older records.** `hearting run session_tidy structure` gives a record without a topic its topic and part in one
   batch; when none is left it gives the others their part alone, whatever topics they have. A batch of parts alone
   writes no topic, candidate or topic review, so `mem tidy-undo <batch>` of it takes back its parts and nothing else.

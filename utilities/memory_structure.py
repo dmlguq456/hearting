@@ -59,12 +59,15 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
         # One committed state, read only: the serving store is not opened for writing (a dry run
         # leaves the database file byte for byte as it was).
         parts = structure.part_list(mem, con, project)
-        ids = structure.select_unclassified(mem, con, project, limit=size, order="oldest",
-                                            include_reviewed=include_reviewed, exclude=exclude)
-        fill = "" if ids else "parts"
-        if fill:
-            ids = structure.select_without_part(mem, con, project, limit=size, include_reviewed=include_reviewed,
-                                                exclude=exclude)
+        ids, fill = [], ""
+        # What no batch looked at comes first, records without a topic before those that lack only a part.
+        for again in (False, True) if include_reviewed else (False,):
+            for fill, select in (("", structure.select_unclassified), ("parts", structure.select_without_part)):
+                ids = ids or select(mem, con, project, limit=size, include_reviewed=again, exclude=exclude)
+                if ids:
+                    break
+            if ids:
+                break
         if not ids:
             return None
         visible = structure.fence_ids(mem, con, project)
@@ -94,6 +97,12 @@ def build_input(mem, structure, cwd: str, batch: str, *, size: int, include_revi
     if fill:
         doc["fill"] = fill
     return doc
+
+
+def _nothing_left(mem, structure, cwd: str) -> str:
+    project = td.project_origin(mem, cwd)
+    parts = mem._one_committed_state(lambda con: structure.part_list(mem, con, project))
+    return "[tidy] 미분류 기록 없음" + (" · 부분을 더 붙일 기록 없음" if parts else "")
 
 
 def list_batches(mem, structure, cwd: str) -> int:
@@ -177,7 +186,7 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
     if dry_run:  # reads one snapshot and writes nothing, so it needs no turn of its own
         doc = build_input(mem, structure, cwd, _batch_id(), size=size, include_reviewed=include_reviewed)
         if doc is None:
-            print("[tidy] 미분류 기록 없음")
+            print(_nothing_left(mem, structure, cwd))
             return 0
         raw = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
         what = ("부분만 · " if doc.get("fill") else "주제와 부분 · ") if "project_parts" in doc else ""
@@ -198,7 +207,7 @@ def run(cwd: str, harness: str, *, batch_size: int = MAX_BATCH, batches: int = 1
             doc = build_input(mem, structure, cwd, batch, size=size, include_reviewed=include_reviewed,
                               exclude=offered if include_reviewed else ())
             if doc is None:
-                print("[tidy] 미분류 기록 없음")
+                print(_nothing_left(mem, structure, cwd))
                 break
             offered.update(card["id"] for card in doc["records"])
             code, line = run_batch(mem, structure, cwd, harness, doc)

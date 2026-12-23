@@ -167,8 +167,8 @@ class ListedNamesOnlyTest(PartsCase):
         self.assertIn("  (no part): 0", self.ok("topics").stdout)
 
     def test_the_lines_of_a_list_as_people_write_them(self):
-        self.set_list("Prose, and a line about - dashes.\n- **Bold name**: x\n- c (Was: old c；d): about c\n"
-                      "- 가마：굽는 일\n- e:\n- f: about f (이전: old f; g (h))\n  - nested: detail\n* star\n"
+        self.set_list("Prose, and a line about - dashes.\n- **Bold name**: x\n- c （Was: old c；d）: about c\n"
+                      "- 가마：굽는 일\n- e:\n- f: about f (이전: old f; g (h))\n  - nested: detail\n* C* star\n"
                       "- c: again\n- " + "long" * 20 + ": x\n")
         con = self.db()
         try:
@@ -177,7 +177,15 @@ class ListedNamesOnlyTest(PartsCase):
             con.close()
         self.assertEqual([(e["part"], e["about"], e["former"]) for e in found], [
             ("Bold name", "x", []), ("c", "about c", ["old c；d"]), ("가마", "굽는 일", []), ("e", "", []),
-            ("f", "about f", ["old f", "g (h)"]), ("star", "", [])])
+            ("f", "about f", ["old f", "g (h)"]), ("C* star", "", [])])
+
+    def test_a_list_that_cannot_be_read_says_so(self):
+        self.set_list()
+        self.ok("add", "durable", "convention", LIST + "- Weather: sun\n", "--source", "project-parts")   # the tag is gone
+        self.assertEqual(self.names(), [])
+        self.assertIn("# parts (no part read from the list (project-parts): it needs", self.ok("topics").stdout)
+        self.set_list(LIST + "- Weather: rain\n")
+        self.assertIn("  Weather: 0\n", self.ok("topics").stdout)
 
 
 class ProjectsApartTest(PartsCase):
