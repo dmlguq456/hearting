@@ -181,7 +181,7 @@ def run_sequence(shell, steps):
             for _round in range(rounds):
                 for store in stores:
                     duties = store.list() if not woken else steward._woken_duties(
-                        store, passed, set(), PeerReadContext(registry_append_only=True))
+                        store, passed, float("inf"), PeerReadContext(registry_append_only=True))
                     for duty in duties:
                         if duty.get("state") in {"complete", "cancelled"}:
                             continue
