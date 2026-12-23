@@ -4623,7 +4623,8 @@ class SupervisionWakeRearmTest(unittest.TestCase):
         evidence = recipient_receipt.claude_feedback_evidence([{
             "type": "user", "sessionId": "session-1", "summary": "Stop hook feedback",
             "message": {"content": text},
-        }], "session-1")
+        }, {"type": "assistant", "sessionId": "session-1", "message": {"id": "msg-1", "content": [
+            {"type": "text", "text": "Read."}]}}], "session-1")
         settled = recipient_receipt.settle_native_receipt(
             self.root, "session-1", "claude", "session-1", record, evidence,
             acked_by="native-receipt:claude:session-1")
@@ -4668,7 +4669,8 @@ class SupervisionWakeRearmTest(unittest.TestCase):
         evidence = recipient_receipt.claude_feedback_evidence([{
             "type": "user", "sessionId": "session-1", "summary": "Stop hook feedback",
             "message": {"content": text},
-        }], "session-1")
+        }, {"type": "assistant", "sessionId": "session-1", "message": {"id": "msg-1", "content": [
+            {"type": "text", "text": "Read."}]}}], "session-1")
         with mock.patch.object(rewake.pending_delivery, "ack_received",
                                side_effect=OSError("simulated receipt write failure")):
             first = recipient_receipt.settle_native_receipt(

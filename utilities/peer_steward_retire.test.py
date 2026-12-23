@@ -6749,7 +6749,9 @@ class NativeDispatchReceiptTest(unittest.TestCase):
             transcript.write_text(json.dumps({
                 "type": "user", "sessionId": sid, "summary": "Stop hook feedback",
                 "message": {"content": receipt_token},
-            }) + "\n", encoding="utf-8")
+            }) + "\n" + json.dumps({
+                "type": "assistant", "sessionId": sid, "message": {"id": "msg-1", "content": [
+                    {"type": "text", "text": "Read."}]}}) + "\n", encoding="utf-8")
             row = SimpleNamespace(metadata={"parent_cwd": str(cwd)})
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(runtime_home)}):
                 received = peer_steward._settle_claude_native_dispatch_receipt(
@@ -6936,8 +6938,11 @@ class RegisteredParentReceiptAfterSuccessorTest(unittest.TestCase):
         return event
 
     def _write(self, sid, *events):
+        """``sid``'s transcript: ``events``, then its model's reply."""
+        reply = {"type": "assistant", "sessionId": sid,
+                 "message": {"id": "msg-last", "content": [{"type": "text", "text": "Read."}]}}
         (self.project / f"{sid}.jsonl").write_text(
-            "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            "".join(json.dumps(e) + "\n" for e in (*events, reply)), encoding="utf-8")
 
     def _settle(self, row=None):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.runtime_home)}):

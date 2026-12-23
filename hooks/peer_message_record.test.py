@@ -566,7 +566,8 @@ class StopFollowThroughTest(_BaseTest):
             row_revisions={self.ATTEMPT: "deadbeef"})
 
     def _rewake_delivered(self):
-        """The transcript Claude Code writes when the rewake's notification reaches the model."""
+        """The transcript Claude Code writes when the rewake's notification reaches the model, and the model's reply:
+        the first tool call of that turn."""
         from claude_project_dir import encode_project_dir
         from dispatch_recipient_receipt import receipt_marker
         owner = "claude-async-rewake:1:1"
@@ -583,7 +584,9 @@ class StopFollowThroughTest(_BaseTest):
         path.write_text(json.dumps({
             "type": "user", "sessionId": self.SID, "origin": {"kind": "task-notification",
             "producer": "session-task"}, "promptSource": "system", "turnOrigin": "task_notification",
-            "message": {"content": note}}) + "\n", encoding="utf-8")
+            "message": {"content": note}}) + "\n" + json.dumps({
+            "type": "assistant", "sessionId": self.SID, "message": {"id": "msg-1", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash"}]}}) + "\n", encoding="utf-8")
         self.transcript = str(path)
 
     transcript = None
@@ -644,6 +647,17 @@ class StopFollowThroughTest(_BaseTest):
                 self.assertEqual(pending_delivery.read(
                     self.tmp_root, self.SID, self.DELIVERY)["attempts"], 1)
                 self.assertEqual(self._stop(cwd=str(moved), prompt_id="prompt-2"), [])
+
+    def test_an_action_in_a_prompt_that_still_waits_is_not_asked_of_the_turn_before_it(self):
+        """The prompt hook put the completion into a prompt typed while this turn ran. The model has not been given
+        that prompt, so neither this turn's tools nor its Stop count the completion as received, or carry it."""
+        import dispatch_recipient_receipt as receipts
+        self._completion()
+        self._rewake_delivered()
+        Path(self.transcript).write_text("", encoding="utf-8")
+        pending_delivery.record_send(self.tmp_root, self.SID, self.DELIVERY, source=receipts.PROMPT_SEND_SOURCE,
+                                     event_id=self.SID + ":fixture")
+        self.assertEqual((self._tool("ls -1 /"), self._stop(), self._state()), ("", [], "sent-ambiguous"))
 
     def test_a_tool_naming_the_attempt_meets_the_action(self):
         self._completion()
