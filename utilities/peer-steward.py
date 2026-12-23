@@ -8722,7 +8722,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 to = message.get("to") or {}
-                if matched and (to.get("harness"), to.get("session_id")) != group_key:
+                if (matched and "answer_binding" not in (item[4].get("receipt") or {})   # taken is taken for an answer
+                        and (to.get("harness"), to.get("session_id")) != group_key):
                     unread.add((item[2], item[4]["delivery_id"]))   # an earlier holder's model never answered it
                     continue
                 if not matched:

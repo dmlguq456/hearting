@@ -59,6 +59,13 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
         if closes:
             self.over.add(old[1])
 
+    def clear(self, old, new):
+        """The row a confirmed ``/clear`` (Codex ``/new``) leaves. The old conversation is not made ended here:
+        Codex's shared service keeps it open, and it reads live, until it unloads."""
+        tidy._append_ledger_entry(self.f.seat(old[0], old[1]), {
+            "event": "succession", "source": "tidy-clear", "harness": old[0],
+            "from": old[1], "sid": new, "ts": time.time()})
+
     def board(self, signal):
         """The published row, whose panel counts it, and the line ``hearting run questions`` prints."""
         self.assertTrue(waits._refresh_cache())
@@ -163,15 +170,44 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
             signal = self.ask()
             waits._write(waits._session_signal_path(signal), signal)
             waits._questions_path("claude", "A").unlink()
-            tidy._append_ledger_entry(self.f.seat("claude", "A"), {
-                "event": "succession", "source": "tidy-clear", "harness": "claude",
-                "from": "A", "sid": "B", "ts": time.time()})
-            self.over = {"A"}                              # a replaced conversation (`RecipientCensus`)
+            self.clear(("claude", "A"), "B")
             row, _counted, line = self.board(signal)
             self.assertEqual(row["owner"], {"harness": "claude", "session_id": "B"})
             self.assertNotIn("owner ended", line)
             self.assertEqual(self.answer(signal)[0], 0)
             self.arrives_once(signal, ("claude", "B"))
+
+    def test_a_replaced_conversation_still_open_leaves_the_answer_to_the_new_one(self):
+        """After Codex's ``/new`` the old thread reads live for a while and has no window: no answer may go there."""
+        for harness in ("codex", "claude", "opencode"):
+            with self.fresh(harness=harness):
+                signal, sent = self.ask(harness), self.ask(harness, text="Answered before the clear?")
+                self.board(sent)
+                self.assertEqual(self.answer(sent)[0], 0)
+                self.clear((harness, "A"), "B")
+                self.assertEqual(self.board(signal)[1], [(harness, "B")])
+                self.assertEqual(self.cli("close", signal["id"], me=(harness, "B"))[0], 0)
+                self.arrives_once(sent, (harness, "B"))
+
+    def test_a_clear_and_a_handover_on_one_way_leave_it_to_the_first_not_ended(self):
+        with self.fresh(way="clear, then handed on"):
+            signal = self.ask("codex")
+            self.clear(("codex", "A"), "B")
+            self.hand_on(("codex", "B"), ("claude", "C"), closes=False)
+            self.assertEqual(self.board(signal)[1], [("codex", "B")])     # a handover alone moves nothing
+            self.over = {"B"}
+            self.assertEqual(self.board(signal)[1], [("claude", "C")])
+            self.assertEqual(self.answer(signal)[0], 0)
+            self.arrives_once(signal, ("claude", "C"))
+        with self.fresh(way="handed on, then cleared"):
+            signal = self.ask("claude")
+            self.hand_on(("claude", "A"), ("codex", "B"), closes=False)
+            self.clear(("codex", "B"), "C")
+            self.assertEqual(self.board(signal)[1], [("claude", "A")])
+            self.over = {"A"}
+            self.assertEqual(self.board(signal)[1], [("codex", "C")])
+            self.assertEqual(self.answer(signal)[0], 0)
+            self.arrives_once(signal, ("codex", "C"))
 
     # 2 ------------------------------------------------------------------------------------------
 
@@ -192,6 +228,24 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
                 self.assertEqual(self.sent_to(), [(old, "A")])
                 self.f.consume(signal, row["text"])
                 self.assertEqual(self.source(signal)["lifecycle"], "answered")
+
+    def test_an_answer_the_old_window_took_goes_nowhere_else_when_its_receipt_is_late(self):
+        """The old window has it; a pass that cannot write that receipt must not give it to the new one too."""
+        import dispatch_pending_delivery as pending
+        with self.fresh():
+            signal = self.ask()
+            self.f.submit(waits.read_selected_request({"id": signal["id"]}), CHOICES[0])
+            _calls, _ref, row = self.f.courier(signal)
+            late = time.monotonic_ns() + 60 * 10 ** 9
+            with mock.patch.object(pending, "ack_received", side_effect=OSError("busy")):
+                self.f.consume(signal, row["text"])
+                self.hand_on(("claude", "A"), ("claude", "B"))
+                with mock.patch("time.monotonic_ns", return_value=late):
+                    self.assertEqual(self.f.courier(signal, to=("claude", "B"))[0], [])
+            self.assertEqual(self.sent_to(), [("claude", "A")])
+            with contextlib.suppress(StopIteration):
+                self.f.courier(signal, to=("claude", "B"))
+            self.assertEqual((self.sent_to(), self.source(signal)["lifecycle"]), ([("claude", "A")], "answered"))
 
     def test_an_answer_the_old_window_was_to_take_at_its_next_prompt_goes_to_the_new_one(self):
         with self.fresh():
@@ -362,6 +416,16 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
                 self.assertEqual(self.board(signal)[0]["owner_state"], "unknown")
             self.assertEqual(self.f.record(signal)["state"], "pending")
             self.arrives_once(signal, ("claude", "B"))
+        with self.fresh(what="a conversation replaced by two"):
+            signal = self.ask("codex")
+            self.board(signal)
+            self.assertEqual(self.answer(signal)[0], 0)
+            self.clear(("codex", "A"), "B")
+            self.clear(("codex", "A"), "C")
+            for reach in ("A", "B", "C"):
+                self.assertEqual(self.f.courier(signal, to=("codex", reach))[0], [])
+            self.assertEqual(self.board(signal)[0]["owner_state"], "unknown")
+            self.assertEqual((self.f.record(signal)["state"], self.sent_to()), ("pending", []))
 
 
 if __name__ == "__main__":

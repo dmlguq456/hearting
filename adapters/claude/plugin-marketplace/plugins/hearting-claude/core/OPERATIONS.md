@@ -3565,7 +3565,8 @@ the steward obtains the person's decision through the appropriate question surfa
 then sends the chosen answer with `hearting run questions answer <id>`, the same
 release path Fleet uses. A registered question belongs to the session that asked it until that
 session is proved ended, and then to the first session its seat went on to that has not ended
-(12-23), across harnesses too; with all of them ended, to the last. A handover on record moves no
+(12-23), across harnesses too; with all of them ended, to the last. A conversation a confirmed
+`/clear` (Codex `/new`) replaced counts as ended. A handover on record moves no
 question by itself: one not accepted, refused or taken back, and an old window that goes on
 working, leave it where it was asked. The session that holds it is listed as its owner, gets the
 answer once and closes the question as its own; an answer an earlier session already received
