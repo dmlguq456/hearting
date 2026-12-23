@@ -342,6 +342,9 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
     to keep eligible terminal review/map groups. An absent group_intensity
     replays the historical assembly. Validation stays with `_validate_recipe` --
     this function never re-implements a rule, it only assembles.
+    `preserve_base_dependencies` (the report scope) keeps the recipe's own edges
+    between its stages instead, and links in the caller's order only the stages
+    no recipe orders.
 
     SD-165: a graph key is a host stage id, an optional catalog part of the host
     recipe, or a registered shareable `capability:stage`. A borrowed part keeps
@@ -501,14 +504,27 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
             used_parts.add(part_id)
         previous = nodes[-1] if nodes else None
         if preserve_base_dependencies:
-            if part:
+            if part and part.get("plan_stage"):
+                declared = []
+            elif part:
                 borrowed_ids = {p["stage"]: other for _, other, _, p in rows
                                 if p and p["recipe"] is part["recipe"]}
                 declared_dependencies = (part["node"].get("depends_on") or [])
-                node["depends_on"] = [borrowed_ids[dep] for dep in declared_dependencies if dep in borrowed_ids]
+                declared = [borrowed_ids[dep] for dep in declared_dependencies if dep in borrowed_ids]
             else:
                 declared_dependencies = order.get(node_id, {}).get("depends_on") or []
-                node["depends_on"] = _kept_dependencies(order, declared_dependencies, set(ids))
+                declared = _kept_dependencies(order, declared_dependencies, set(ids))
+            # The recipe orders its own stages. It says nothing about a borrowed, added or unordered
+            # optional stage (`placed`), so there the caller's order is the edge: that stage waits for
+            # everything named before it, and everything named after it waits for that stage.
+            origin = id(part["recipe"]) if part else None
+            placed_here = bool(part or node_id in optional) and not declared
+            if index == 0 or placed_here or run["placed"] or run["origin"] != origin:
+                waited = {dep for prior in nodes for dep in prior["depends_on"]}
+                run = {"ids": set(), "entry": [prior["id"] for prior in nodes if prior["id"] not in waited]}
+            run.update(origin=origin, placed=placed_here)
+            node["depends_on"] = [dep for dep in declared if dep in run["ids"]] or list(run["entry"])
+            run["ids"].add(node_id)
         else:
             node["depends_on"] = [previous["id"]] if previous else []
         if not preserve_base_dependencies and previous and gate_group(previous["id"]):

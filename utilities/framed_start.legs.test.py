@@ -246,6 +246,77 @@ class FirstLegPreparationFailureRetryTest(SourceRepoStartBase):
         self.assertEqual(json.loads(records[0].read_text(encoding="utf-8"))["path"], first["cwd"])
 
 
+class ReportLegHostRunTest(SourceRepoStartBase):
+    """The command printed for a leg with a detached run in the middle opens under `execution_scope: report`."""
+
+    GRAPH = ["execute", "impl-review", "autopilot-lab:host-run", "test", "report"]
+    NODES = ["execute", "impl-review", "autopilot-lab-host-run", "test", "report"]
+
+    def setUp(self):
+        super().setUp()
+        legs = [DIRECT, {**CODE_STAGED, "graph": self.GRAPH, "why": "measure, then report"}]
+        self.set_briefs(legs, legs)
+        self.set_interview({"legs": legs, "execution_scope": "report"})
+        self.assertEqual(self.settle()["state"], "inline")
+        path, = self.leg_routes()
+        first = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(first["entry_execution_scope"], "report")
+        self.printed = shlex.split(RP.project_next_leg(first, self.finish_leg(first, path))["compose_command"])
+        self.assertEqual(self.printed[self.printed.index("--graph") + 1], ",".join(self.GRAPH))
+        self.assertNotIn("--execution-scope", self.printed)
+
+    def run_command(self, argv):
+        """`(exit code, stderr, sealed route or None)` of one compose command, its owner launch replaced."""
+        started = []
+
+        def start(route, path, jobs):
+            started.append(route)
+            return {"state": "running", "owner_attempt_id": "printed-next-leg", "owner_started": True,
+                    "launches": [{"receipt": "registered=1 started=1 child_spawned=1"}]}
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch_split(R, "_compose_readiness", side_effect=lambda cwd, *a, **kw: self.readiness({"cwd": cwd}, None)), \
+                mock.patch.object(W, "start_work", side_effect=start), \
+                mock.patch.object(sys, "argv", ["capability-route.py", *argv[2:]]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = R.main()
+        return code, err.getvalue(), started[0] if started else None
+
+    def assert_in_order(self, route):
+        self.assertEqual([node["id"] for node in route["nodes"]], self.NODES)
+        self.assertEqual([node["depends_on"] for node in route["nodes"]], [[], *([name] for name in self.NODES[:-1])])
+        self.assertEqual(route["workflow_contract"]["terminal_nodes"], ["report"])
+        self.assertEqual(route["nodes"][2]["continuation"], {"kind": "supervised"})
+        R.verify_route(copy.deepcopy(route), Path(route["cwd"]))
+
+    def test_the_same_graph_opens_without_the_route_plan(self):
+        at = self.printed.index("--route-plan")
+        code, err, route = self.run_command(self.printed[:at] + self.printed[at + 2:])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("route_plan", route)
+        self.assert_in_order(route)
+
+    def test_the_printed_command_opens_as_it_is(self):
+        code, err, route = self.run_command(self.printed)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((route["route_plan"]["index"], route["entry_execution_scope"]), (1, "report"))
+        self.assert_in_order(route)
+
+    def test_the_same_command_opens_for_the_complete_scope(self):
+        code, err, route = self.run_command([*self.printed, "--execution-scope", "complete"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual((route["route_plan"]["index"], route["entry_execution_scope"]), (1, "complete"))
+        self.assert_in_order(route)
+
+    def test_a_graph_that_really_ends_on_the_run_stays_refused(self):
+        argv = list(self.printed)
+        argv[argv.index("--graph") + 1] = "execute,impl-review,autopilot-lab:host-run"
+        for scope in ([], ["--execution-scope", "complete"]):
+            with self.subTest(scope=scope):
+                with self.assertRaisesRegex(ValueError, "a detached resource run can never be the workflow terminal"):
+                    self.run_command([*argv, *scope])
+
+
 class FrameAllocationInheritanceTest(SourceRepoStartBase):
     """The frame's own start allocation is its first source leg's checkout: one fetch, one worktree."""
 
