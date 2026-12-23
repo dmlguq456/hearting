@@ -669,7 +669,11 @@ function panelViewNow(){
 // runs only while the painted panel shows one of them; an idle panel paints
 // nothing between native frames. A spinner turn swaps only its own cells in
 // the cached rows; the blink, a color change, repaints the panel once a second.
-function spinFrame(){return Math.floor(Date.now()/100);}
+// One paint reads the clock once (`paintFrame`, the frame it began at): when a second turned between two of its
+// rows, some blinked a frame after the others, or a whole beat later. The beat is armed from that same frame,
+// so what turned meanwhile is painted next, all of it together.
+let paintFrame=null;
+function spinFrame(){return paintFrame??Math.floor(Date.now()/100);}
 let viewGroups=[],paintedGroups=new Set(),viewSpins=[],paintedSpins=new Set(),viewAnimated=false,panelAnimated=false;
 // Spec rule 47 (d): the moving frame turns on the same beat as the spinner, beside the native area
 // and under it alike. Its line cells (the view's: row, column and glyph) are written as the
@@ -774,18 +778,21 @@ function beating(){return panelAnimated&&activated&&!ended&&!relay&&!succeeding&
 // cells. Nothing changing, nothing wakes.
 function armBeat(){
   if(beatTimer||!beating())return;
-  const now=Date.now();let wait=Infinity;
-  if(panelBlinks)wait=1000-now%1000;
-  if(paintedSpins.size)wait=Math.min(wait,100-now%100);
-  if(paintedMotion)wait=Math.min(wait,Math.max(1,paintedMotion.next(spinFrame())*100-now));
-  if(wait!==Infinity)beatTimer=setTimeout(beatTick,wait);
+  const frame=spinFrame();let next=Infinity;
+  if(panelBlinks)next=(Math.floor(frame/10)+1)*10;
+  if(paintedSpins.size)next=Math.min(next,frame+1);
+  if(paintedMotion)next=Math.min(next,paintedMotion.next(frame));
+  if(next!==Infinity)beatTimer=setTimeout(beatTick,Math.max(1,next*100-Date.now()));
 }
 function beatTick(){
   beatTimer=undefined;if(!beating())return;
-  const phase=Math.floor(Date.now()/1000)%2;
-  if(phase!==beatPhase){beatPhase=phase;if(panelBlinks){rebuildDisplay();armBeat();return;}}
-  spinPaint();
-  armBeat();
+  paintFrame=spinFrame();
+  try{
+    const phase=Math.floor(paintFrame/10)%2;
+    if(phase!==beatPhase){beatPhase=phase;if(panelBlinks){rebuildDisplay();armBeat();return;}}
+    spinPaint();
+    armBeat();
+  }finally{paintFrame=null;}
 }
 // Only the spinner glyphs of a row whose other cells stand as last painted: each written at its
 // own cell with the attributes it stands in (the row as the scratch VT wrote it; Unicode 11 widths).
@@ -2123,6 +2130,7 @@ let paintedCursor='',paintedModes=new Map();
 function repaintWhole(){interruptLatency('transition');last=[];paintedModes.clear();paintedCursor='';}
 function render() {
   frameTimer=undefined;if(ended||!activated||relay||succeeding)return;
+  paintFrame=spinFrame();
   try {
     observeNativeSelection();observeForm();
     const nativeLines=Array.from({length:terminal.rows},(_,i)=>
@@ -2240,7 +2248,7 @@ function render() {
     // Hit-test the panel that was actually painted, not a newer asynchronous layout.
     if(preparedPanelTargets){panelHits=preparedPanelTargets.hits;panelHitsPlacement=preparedPanelTargets.placement;}
     armBeat();checkRelease();
-  } catch { rawRelay(); }
+  } catch { rawRelay(); } finally { paintFrame=null; }
 }
 function lineLength(line){
   if(!line)return 0;
