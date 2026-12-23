@@ -373,7 +373,8 @@ class RetiredBundleTests(unittest.TestCase):
                 self.assertEqual(self.verify(), ())
         good = {"kind": "raw-data-root", "path": "P/x"}
         for wrong in (None, "P/x", [], {}, {"path": "P/x"}, {**good, "kind": "cycle-relative"},
-                      *({**good, "path": path} for path in (None, 3, "", "/", "/P/x", "P/x/", "P//x", "./x", "P/../x", "..", "P/a\nb", "P/\ud800"))):
+                      *({**good, "path": path} for path in (None, 3, "", "/", "/P/x", "P/x/", "P//x", "./x", "P/../x", "..", "P/a\nb", "P/\ud800",
+                                                              "P/a\x85b", "P/a\x9fb", "P/a\u2028b", "P/a\u2029b"))):
             with self.subTest(wrong=wrong):
                 self.mark()
                 body = json.loads((self.root / self.MARKER).read_text(encoding="utf-8"))

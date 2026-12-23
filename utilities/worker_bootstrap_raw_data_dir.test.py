@@ -65,6 +65,20 @@ class RawDataDirCandidateTest(unittest.TestCase):
         runtime = W.runtime_dir_candidate(artifacts, env)
         return W.raw_data_dir_candidate(artifacts, runtime, env)
 
+    def test_a_cycle_keeps_its_raw_data_at_its_own_path_below_the_raw_data_dir(self):
+        frame = self.artifacts / "campaigns/2026-12_camp/2026-12-23_eval"
+        execution = frame / "_internal/executions/cyc_1"
+        execution.mkdir(parents=True)
+        for cycle in (frame, execution):
+            self.assertEqual(W.cycle_raw_data_dir(self.data / "proj", self.artifacts, cycle),
+                             str(self.data / "proj" / cycle.relative_to(self.artifacts)))
+        alias = self.artifacts.with_name(".claude_reports")
+        alias.symlink_to(self.artifacts)            # the same folder by its other name
+        self.assertEqual(W.cycle_raw_data_dir("/r/proj", alias, alias / frame.relative_to(self.artifacts)),
+                         "/r/proj/campaigns/2026-12_camp/2026-12-23_eval")
+        for raw, cycle in (("", frame), (self.data, self.home), (self.data, self.artifacts), (self.data, None)):
+            self.assertEqual(W.cycle_raw_data_dir(raw, self.artifacts, cycle), "")
+
     def test_configured_root_gives_the_project_folder(self):
         _write_hosts(self.home, f"raw_data_root: {self.data}")
         self.assertEqual(self.candidate(), str(self.data / "proj"))

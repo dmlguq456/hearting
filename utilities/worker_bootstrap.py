@@ -540,6 +540,24 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
+def raw_data_project_dir(artifact_root, setting: str) -> Path:
+    """`<raw_data_root>/<project>`, links resolved; whether it is there or usable is not asked."""
+    project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
+    return Path(os.path.realpath(setting)) / project.name
+
+
+def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
+    """Where one cycle's raw data belongs: the cycle's own path below the artifact root, below `raw_data_dir`.
+
+    An execution cycle (`.../_internal/executions/<cycle>`) follows the same rule. Nothing is looked
+    up or created below `raw_data_dir`; "" without one, or for a folder outside the artifact root."""
+    try:
+        inner = Path(os.path.realpath(cycle_dir)).relative_to(os.path.realpath(artifact_root))
+    except (OSError, TypeError, ValueError):
+        return ""
+    return str(Path(raw_data_dir) / inner) if raw_data_dir and inner.parts else ""
+
+
 def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
     """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
 
@@ -564,7 +582,7 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
             return fallback, "project-folder-unusable"
-        candidate = root / project.name
+        candidate = raw_data_project_dir(artifact_root, setting)
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
             return fallback, "project-folder-unusable"
