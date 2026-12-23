@@ -299,8 +299,11 @@ class Parked(unittest.TestCase):
         recipient = {"harness": "claude", "session_id": OLD}
         peer_message._PARKED_MEMO.clear()
         self.assertEqual(peer_message.pending_messages(recipient), [])     # NEW holds it now
-        index = peer_message.recipient_index_path(peer_message._recipient_index_write_root(), "claude", OLD)
-        self.assertFalse(index.is_file())                                  # nothing published while it is held
+        root = peer_message._recipient_index_write_root()
+        # Listed under the window's id too, for when the link ends; never certified while held.
+        self.assertFalse(peer_message.read_recipient_index(root, "claude", OLD).complete)
+        self.assertEqual([entry["ref"] for entry in peer_message.read_recipient_index(
+            root, "claude", OLD, candidates=True)], [ref])
         self.bg.kill()
         self.bg.wait()
         peer_message._PARKED_MEMO.clear()

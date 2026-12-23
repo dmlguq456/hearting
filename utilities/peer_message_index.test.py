@@ -16,7 +16,9 @@ every live agent. These tests pin:
   none, and never refreshes one past a write it did not observe;
 * a message boundary reads its session's list and no other row, however many
   writes the list has not seen; a row whose list write never ran reaches it
-  after the runner's next rebuild;
+  after the runner's next rebuild, also past a row that cannot be read;
+* a recorded move of a session lists for the new one only the rows that follow
+  it (`MovedSessionBoundaryTest` in `peer_request.test.py` holds the arrivals);
 * `retry_receiver_idle` reuses the caller's `may_report` answer and loads the
   steward module once;
 * the real Stop hook reports the header with one `may_report` call, one
@@ -404,7 +406,7 @@ class RecipientIndexTest(IndexTestCase):
         self.assertTrue(peer_message.read_recipient_index(
             self.dispatch_root, "codex", "index-recipient").complete)
 
-    def test_budget_and_unreadable_rows_publish_nothing(self):
+    def test_budget_and_unreadable_rows_certify_nothing(self):
         _text, _ref = self.pending()
         result = peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=0.0)
         self.assertFalse(result["complete"])
@@ -1220,6 +1222,53 @@ class BoundaryReadsOnlyItsListTest(IndexTestCase):
         peer_message.rebuild_recipient_index(self.dispatch_root, resume=first["resume"])
         self.assertFalse(self.certified())
         self.assertEqual(sorted(self.listed()), sorted([missed, later]))
+
+    def test_one_unreadable_row_does_not_hold_back_the_rows_the_rebuild_can_read(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads every file")
+        locked = peer_message._pending_dir() / ("a" * 32 + ".json")
+        for harness, name, boundary in self.boundaries():
+            with self.subTest(harness=harness, boundary=name):
+                recipient = {"harness": harness, "session_id": f"{harness}-{name}-window"}
+                with mock.patch.object(peer_message, "_update_recipient_index"):
+                    _text, ref = self.pending("never listed", recipient=recipient)
+                locked.write_text("{}", encoding="utf-8")
+                locked.chmod(0)
+                try:
+                    walk = peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=120)
+                    self.assertFalse(walk["complete"])
+                    self.assertFalse(self.certified(recipient))
+                    self.assertEqual(self.listed(recipient), [ref])
+                    self.assertEqual(boundary(recipient), [ref])
+                finally:
+                    locked.chmod(0o600)
+                    locked.unlink()
+
+    def test_a_large_list_left_by_the_predecessor_costs_the_new_window_nothing(self):
+        """A recorded move carries only the rows that follow the session; its plain messages stay
+        with the id they name (the largest real list holds 456)."""
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+
+        old, new = ({"harness": "claude", "session_id": sid} for sid in ("big-window", "next-window"))
+        _text, ref = peer_message.prepare_peer_message(
+            "a question", self.sender, old, defer=True, refs=["peer-request:rq-000000:1:request"])
+        _text, plain = self.pending("plain", recipient=old)
+        row = peer_message._read_pending(plain)
+        for number in range(1, 456):  # the same waiting message under further refs
+            peer_message._save_pending(dict(row, ref=f"{(1 << 64) + number:032x}"))
+        self.received_history(self.HISTORY)
+        self.assertEqual(len(self.listed(old)), 457)
+        self.assertIsNotNone(handover.record_retire_handover(
+            old["session_id"], "claude", new["session_id"], "claude",
+            successor_seat=tidy.Seat("pane", "next-seat")))
+        self.assertEqual(self.listed(new), [ref])
+        with _PendingRowOpens() as opens:
+            shown = peer_message.emit_peer_context(new, "PostToolUse", native_delivery=True,
+                                                   stream=io.StringIO())
+        self.assertEqual([row["ref"] for row in shown], [ref])
+        self.assertEqual(set(opens.names), {ref + ".json"})
+        self.assertTrue(peer_message._pending_path(f"{(1 << 64) + 455:032x}").exists())
 
     def test_a_background_session_reads_what_its_window_was_still_addressed(self):
         window = {"harness": "claude", "session_id": "held-window"}

@@ -1387,10 +1387,12 @@ _PENDING_BYTES = 16 * 1024
 # hint only: every row it names is still re-read and re-verified through
 # `_read_pending` before a caller acts on it. A pending write puts its row in
 # its recipient's list (starting one if there is none), so a message boundary
-# reads that list and nothing else, however many other windows wrote since. The
-# runner publishes certified lists with `rebuild_recipient_index`, which also
-# adds a row whose index write never ran; the other readers take a list only
-# while it is certified and otherwise open every row.
+# reads that list and nothing else, however many other windows wrote since. A
+# recorded move of a session carries the rows that follow it into the new
+# session's list (`carry_listed_rows`). The runner publishes certified lists
+# with `rebuild_recipient_index`, which also adds a row whose index write never
+# ran; the other readers take a list only while it is certified and otherwise
+# open every row.
 # 2: the harvest scan also reads peer-request rows (lineage successors), so an
 # index published by schema 1 may be missing rows it claims complete.
 _RECIPIENT_INDEX_SCHEMA = 2
@@ -2566,18 +2568,69 @@ def _add_index_hints(pending, path, harness, session_id, rows, sent):
         _atomic_index_write(path, dict(payload, complete=False, **lists))
 
 
+# The refs of the rows whose recipient follows the session: a request (and its answers) and a
+# steward-watch result (`pending_delivery_binding`). A plain row stays with the id it names.
+_FOLLOWING_MARKERS = (b"peer-watch:", b"peer-request:")
+
+
+def carry_listed_rows(predecessor, successor):
+    """List for ``successor`` the waiting rows ``predecessor``'s list names that are now its own.
+
+    Both arguments are ``(harness, session_id)``. The writer of a recorded move (/clear,
+    hand-over, retire) calls this once: those rows follow the session without a write of their
+    own, so otherwise no list of the new session would name them until the runner's rebuild."""
+    root = _recipient_index_write_root()
+    old, new = (_index_key({"harness": harness, "session_id": sid}) for harness, sid in (predecessor, successor))
+    if root is None or old is None or new is None or old == new:
+        return
+    entries = read_recipient_index(root, *old, candidates=True)
+    if not entries:
+        return
+    from peer_read_context import PeerReadContext
+    context = PeerReadContext(compact_lineage=True)
+    pending, recipient, moved = _pending_dir(), {"harness": new[0], "session_id": new[1]}, []
+    roots = None
+    with context.pinned_lineage():
+        for entry in entries:
+            path = pending / (entry["ref"] + ".json")
+            raw = _raw_pending_row(path)[1]
+            if not any(marker in raw for marker in _FOLLOWING_MARKERS):
+                continue
+            try:
+                mtime_ns = path.lstat().st_mtime_ns
+                roots = roots or steward_marker_roots()[0]
+                row = _read_pending(entry["ref"], roots=roots)
+            except (OSError, ValueError):
+                continue  # The boundary or walk that reads it owns its diagnosis.
+            if (row and row["state"] != "received" and _same_transfer_session(
+                    pending_delivery_recipient(row, read_context=context), recipient)):
+                moved.append(_pending_index_entry(row, mtime_ns))
+    if not moved:
+        return
+    path = recipient_index_path(root, *new)
+    with _recipient_index_lock(path) as lock_fd:
+        _bump_index_generation(lock_fd)
+        _add_index_hints(pending, path, *new, moved, None)
+
+
 def _update_recipient_index(row, *, created, index_seed=None):
     """Keep session indexes current after one pending write.
 
     The row's delivery recipient keeps it in ``rows`` and its sender in
-    ``sent`` (one file when they are the same session). A row for a session
-    without a usable file starts one with an incomplete list.
+    ``sent`` (one file when they are the same session). While a background
+    session holds a window's conversation, the window's own id lists the row
+    as well: nothing is written when the conversation comes back. A row for a
+    session without a usable file starts one with an incomplete list.
     """
     dispatch_root = _recipient_index_write_root()
     if dispatch_root is None:
         return
     lists = {}
-    for endpoint, field in ((pending_delivery_recipient(row), "rows"), (row.get("from"), "sent")):
+    original = row.get("to")
+    endpoints = [(pending_delivery_recipient(row), "rows"), (row.get("from"), "sent")]
+    if _parked_recipient(original, row.get("created")) is not original:
+        endpoints.append((original, "rows"))
+    for endpoint, field in endpoints:
         key = _index_key(endpoint)
         if key is not None:
             lists.setdefault(key, set()).add(field)
@@ -2796,7 +2849,8 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
             continue
         except OSError:
             # A lock or temporary I/O failure: the named row might be a
-            # deliverable one, so this pass publishes nothing.
+            # deliverable one, so this pass certifies nothing (it still adds
+            # the rows it could read to the lists that lack them).
             verified_all = False
             continue
         except ValueError:
@@ -2827,11 +2881,11 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
         current = pending.lstat()
     except OSError:
         return result
-    if not verified_all or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
         return result
     # A finished snapshot can recover Claude's hints during unrelated writes;
     # the ordinary index reader still requires the exact live name set.
-    complete = names == _pending_names(pending)
+    complete = verified_all and names == _pending_names(pending)
     recipients = senders = 0
     for key, lists in groups.items():
         if key in withheld:
@@ -2840,7 +2894,7 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
         if _publish_recipient_index(
                 pending, {"harness": harness, "session_id": session_id}, lists["rows"], names,
                 sent=lists["sent"], dispatch_root=dispatch_root,
-                generation=generations.get(key, 0)) is not None:
+                generation=generations.get(key, 0) if verified_all else _UNKNOWN_INDEX_GENERATION) is not None:
             recipients += bool(lists["rows"])
             senders += bool(lists["sent"])
     result.update(complete=complete, recipients=recipients,
@@ -3099,8 +3153,7 @@ def _scan_markers(recipient, sender):
     if not markers:
         return None
     if recipient is not None:
-        markers.append(b"peer-watch:")
-        markers.append(b"peer-request:")
+        markers.extend(_FOLLOWING_MARKERS)
     return tuple(markers)
 
 
