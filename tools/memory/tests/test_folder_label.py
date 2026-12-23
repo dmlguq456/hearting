@@ -47,7 +47,7 @@ class FolderNameTest(unittest.TestCase):
         git(remote, "remote", "add", "origin", "git@example.invalid:team/kept.git")
         self.assertEqual(self._keys(plain, plain / "2026.12"),
                          [path_name(plain)] * 2 + [path_name(plain / "2026.12")] * 2)
-        self.assertFalse((plain / MARK).exists())
+        self.assertFalse((plain / MARK).exists())   # a temporary folder is never named (test_folder_label_new.py)
         before = self._keys(remote)
         self.assertEqual(before, ["git:example.invalid/team/kept"] * 2)
         unlabelled, seeded = self._keys(local)
@@ -60,7 +60,7 @@ class FolderNameTest(unittest.TestCase):
         (local / MARK).unlink()
         self.assertEqual(self._keys(local)[0], unlabelled)
 
-    def test_the_closest_label_above_names_a_folder_and_nothing_creates_one(self):
+    def test_the_closest_label_above_names_a_folder_and_its_subfolders(self):
         folder = self.folder
         deep = folder / "2026.12" / "talk"
         (self.folder / MARK).write_text(LABEL + "\n")

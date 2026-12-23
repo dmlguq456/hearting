@@ -2,7 +2,7 @@
 
 A window that hands its seat on almost always has a question open to the person. The question stays stored under
 the session that asked it, and is that session's until it is proved ended: a handover is recorded when its card is
-sent, and the old window may go on working after it. Then it belongs to the first session its seat went on to
+accepted, and the old window may go on working after it. Then it belongs to the first session its seat went on to
 (``dispatch_seat_handover.seat_way``) that has not ended: the list says so, the person answers as before, and that
 session gets the answer once, with the question it never saw.
 
@@ -51,7 +51,7 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
         return self.f.ask(harness, sid, text, choices=CHOICES)[0]
 
     def hand_on(self, old, new, *, closes=True, **kwargs):
-        """The row a handoff records when its card is sent: ``old`` and ``new`` are ``(harness, sid)``.
+        """The row a handoff records when its card is accepted: ``old`` and ``new`` are ``(harness, sid)``.
         ``closes``: the old window is closed too, as after an accepted one."""
         row = handover.record_retire_handover(old[1], old[0], new[1], new[0], jobs=self.f.jobs,
             successor_seat=tidy.Seat("pane", "seat-of-" + new[1], "fixture:" + new[1]), **kwargs)

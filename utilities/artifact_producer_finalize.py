@@ -59,8 +59,8 @@ from artifact_producer_interim import (
 
 from artifact_producer_manifest import (
     _bundle_exact_evidence_facts, _cycle_relative_primary, _output_paths, _output_placements,
-    _placed_locator, _publish_bundle_descriptors, _root_report_candidates,
-    _root_report_collisions, _scan_directory_bundles, build_manifest, output_invalid_detail,
+    _placed_locator, _publish_bundle_descriptors, _read_outside_raw_data, _root_report_candidates,
+    _root_report_collisions, _scan_directory_bundles, _with_raw_data_record, build_manifest, output_invalid_detail,
 )
 
 from artifact_producer_lease import (
@@ -131,6 +131,7 @@ def _finalize(
     _prescan: Optional[_Prescan] = None,
     _last_try: bool = False,
     _scan_budget: Optional["RefreshBudget"] = None,
+    _outside: Optional[artifact_directory_bundle.Outside] = None,
 ) -> Dict[str, Any]:
     """`lock_timeout` bounds the lock waits (default: the refresh, admission and
     checkpoint defaults); a background sweep passes 0 so a held lock defers it.
@@ -173,6 +174,13 @@ def _finalize(
     prescan = _prescan if _last_try else _prescan_cycle(
         root, cycle_id, unless_recorded=expected_binding, include_open=True,
         exclude_hidden=exclude_hidden, budget=_scan_budget, leave_outside=leave_outside)
+    if (_outside is None and prescan is not None and prescan.open_cycle and prescan.complete
+            and prescan.error is None
+            and (not prescan.violations or adopt_root_outputs
+                 or state == "completed" and _root_report_candidates(prescan.directory))):
+        # Raw data the cycle keeps outside the artifact root (§47 D-138), read once, here, for a close
+        # that its own files do not already refuse; the second call of a stale scan is handed it.
+        _outside = _read_outside_raw_data(root, prescan.directory, budget=_scan_budget)
     lock_fd = _admission_lock_fd
     interim_guard = contextlib.ExitStack()
     sweep_unresolved: List[Dict[str, Any]] = []
@@ -521,6 +529,9 @@ def _finalize(
                 facts.append((rel, digest_value, size))
         bundle_facts, bundle_metadata = _publish_bundle_descriptors(root, cycle_id, directory, bundle_trees)
         facts.extend(bundle_facts)
+        raw_data_record = None
+        if _outside is not None and (facts or _outside.listing):
+            facts, raw_data_record = _with_raw_data_record(directory, _outside, facts)
         if not facts:
             # D-9: no durable output, no lineage. Unchanged except that an
             # abandoned empty cycle also carries its sealed abandon_reason
@@ -644,6 +655,8 @@ def _finalize(
         }
         if root_report_moves:
             sealed_result["root_report_moves"] = root_report_moves
+        if raw_data_record:
+            sealed_result["raw_data_record"] = raw_data_record
         raw_warning = _raw_data_warning(facts, bundle_trees)
         if raw_warning:
             sealed_result["raw_data_warning"] = raw_warning   # advice only: the seal is never blocked
@@ -686,7 +699,7 @@ def _finalize(
         force_abandon_ignoring_lease=force_abandon_ignoring_lease, support_locators=support_locators,
         expected_binding=expected_binding, jobs=jobs, lock_timeout=lock_timeout,
         exclude_symlinks=exclude_symlinks, leave_outside=leave_outside,
-        _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget,
+        _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget, _outside=_outside,
         _prescan=_prescan_cycle(root, cycle_id, unless_recorded=expected_binding,
                                 include_open=True, exclude_hidden=exclude_hidden,
                                 budget=_scan_budget, leave_outside=leave_outside))
