@@ -123,6 +123,23 @@ class ReadTest(AddressCase):
         self.assertTrue(got["state"].endswith("; still qualifies for this recipient"), got["state"])
         self.assertEqual((got["neighbors"], got["browse"]), ([rule], ["field:docs", "orchid-title"]))
 
+    def test_a_topic_someone_wrote_under_the_label_comes_before_an_inferred_part(self):
+        kept = self.add("orchid cabinet key hangs by the door", "durable", "decision", "--topic", "cabinet")
+        give_address(self.folder)
+        self._ok("a", "add", "durable", "convention", "- Cabinet: where things are kept\n- Workbench: tools",
+                 "--source", "project-parts", "--tags", "reach:search-only:parts-list")
+        filed = self.add("orchid boxes are stacked by size")
+        script = ("import mem, structure, sys\ncon, rid = mem.get_con(), sys.argv[1]\n"
+                  "done = structure.add_parts(mem, con, rid, 'b1', project_key=sys.argv[2], mode='structure', "
+                  "basis=structure.record_basis(con, rid), parts=['Cabinet'])\nassert done['parts'], done\ncon.commit()\n")
+        subprocess.run([sys.executable, "-c", script, filed, ADDRESS], cwd=self.folder, check=True, timeout=60,
+                       env={**self._environment("a"), "PYTHONPATH": str(MEMORY_DIR)})
+        found = self.out("recall", "orchid", "--topic", "cabinet")
+        self.assertIn(kept, found)
+        self.assertNotIn(filed, found)
+        self._ok("a", "delete", kept)
+        self.assertIn(filed, self.out("recall", "orchid", "--topic", "cabinet"))
+
     def test_a_worktree_reads_the_label_of_its_main_repository(self):
         promise = self.add("orchid promise to send the venue list is still open", rtype=PROMISE)
         give_address(self.folder)
