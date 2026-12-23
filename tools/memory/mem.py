@@ -253,8 +253,14 @@ def _artifact_reader():
     return _ARTIFACT_READER or None
 
 
+_SESSION_IDENTITY = None
+
+
 def _session_identity():
     """`utilities/session_identity`, resolved like `_artifact_reader`; None when it is missing."""
+    global _SESSION_IDENTITY
+    if _SESSION_IDENTITY is not None:  # asked once per entity: resolve the file once
+        return _SESSION_IDENTITY or None
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
         if not (base / "session_identity.py").is_file():
             continue
@@ -262,9 +268,11 @@ def _session_identity():
             sys.path.insert(0, str(base))
         try:
             import session_identity
-            return session_identity
+            _SESSION_IDENTITY = session_identity
         except Exception:
-            return None
+            _SESSION_IDENTITY = False
+        return _SESSION_IDENTITY or None
+    _SESSION_IDENTITY = False
     return None
 
 
