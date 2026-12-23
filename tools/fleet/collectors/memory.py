@@ -16,8 +16,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-# mirrors tools/memory/mem.py DOCTOR_DURABLE_SOFT_CEILING (D-39) — duplicated constant is
-# intentional (collector must not import mem.py; different module, same number by contract).
+# This collector's own count; no Fleet screen draws it, and `mem doctor` no longer has such a check.
 DOCTOR_DURABLE_SOFT_CEILING = 80
 DISTILL_STALE_MIN = 24 * 60   # silent-death threshold for no distill activity in an active project
 RECENT_LIMIT = 8

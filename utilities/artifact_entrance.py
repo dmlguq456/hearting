@@ -161,6 +161,7 @@ def _fallback_translator(message: str, /, **fields: Any) -> str:
         "entrance.backlog_count": "{count} total",
         "entrance.backlog_topics": "{topics} topics",
         "entrance.backlog_items": "{count} items",
+        "entrance.backlog_installed": "{count} installed, not seen working yet",
         "entrance.backlog_kinds": "FIX {fix} · TASK {task} · NOTE {note}",
         "entrance.backlog_tbd": "TBD {tbd}",
         "entrance.backlog_discuss": "Discuss {discuss}",
@@ -726,7 +727,7 @@ BACKLOG_KINDS = ("fix", "task", "note")     # the kinds the line counts (`utilit
 
 
 def _backlog(root: Path) -> Optional[Dict[str, Any]]:
-    """The root's `backlog.md` as `{"count", "topics", "items", "updated", "kinds", "states"}`, or None when there is no such regular file.
+    """The root's `backlog.md` as `{"count", "topics", "items", "installed", "updated", "kinds", "states"}`, or None when there is no such regular file.
 
     Read by name from a no-follow fd, never written, never followed (a link is no file).  A file that
     cannot be read or is over MAX_BACKLOG_BYTES keeps the line but has no count (`count`, `topics`, `kinds` and `states` None).
@@ -738,7 +739,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
             return None
     except OSError:
         return None
-    entry: Dict[str, Any] = {"count": None, "topics": None, "items": None, "updated": "", "kinds": None, "states": None}
+    entry: Dict[str, Any] = {"count": None, "topics": None, "items": None, "installed": 0, "updated": "", "kinds": None, "states": None}
     try:
         root_fd = open_root(os.path.realpath(str(root)))
         try:
@@ -763,7 +764,7 @@ def _backlog(root: Path) -> Optional[Dict[str, Any]]:
     import backlog_items
     parsed = backlog_items.parse(raw.decode("utf-8", "replace").splitlines(), detail=False)
     counts = backlog_items.counts(parsed)
-    entry.update({"count": counts["topics"], "topics": counts["topics"], "items": counts["total"], "updated": parsed["updated_text"],
+    entry.update({"count": counts["topics"], "topics": counts["topics"], "items": counts["total"], "installed": counts["installed"], "updated": parsed["updated_text"],
                   "kinds": {name: counts[name] for name in BACKLOG_KINDS + ("tbd",)},
                   "states": {name: counts[name] for name in backlog_items.STATES}})
     return entry
@@ -1241,6 +1242,8 @@ def entrance_sections(snapshot: Dict[str, Any], t) -> List[Dict[str, Any]]:
             shown = {name: (_count(kinds.get(name, 0)) if sorted_any or not kinds.get("tbd") else "?") for name in BACKLOG_KINDS}
             meta.append(t("entrance.backlog_topics", topics=_count(backlog["topics"])))
             meta.append(t("entrance.backlog_items", count=_count(backlog["items"])))
+            if backlog.get("installed"):
+                meta.append(t("entrance.backlog_installed", count=_count(backlog["installed"])))
             meta.append(t("entrance.backlog_kinds", **shown))
             if kinds.get("tbd"):
                 meta.append(t("entrance.backlog_tbd", tbd=_count(kinds["tbd"])))

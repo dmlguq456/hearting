@@ -10331,7 +10331,7 @@ def _handoff_window_candidate(row, proof):
 def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                        expected_recipient=None, on_prepared=None, producer_binding=None, handoff=None,
                        binding=None, pane=None, native_owner=None, sender_row=None, request=None,
-                       display_line=None, private_body=False, first_input=None):
+                       display_line=None, private_body=False, first_input=None, transfer_ref=None):
     """Native-session address using the existing sealed message and carrier.
 
     Delivery never types into a window: a shell attachment takes it through its host
@@ -10367,7 +10367,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             server=_HERDR_SESSION or "default",
             prepared=prepared,
             namespace=_PEER_NAMESPACE, request=request, display_line=display_line,
-            private_body=private_body, first_input_process=first_input)
+            private_body=private_body, first_input_process=first_input, transfer_ref=transfer_ref)
         if on_prepared is not None:
             on_prepared(ref)
     except (OSError, ValueError):
@@ -10405,6 +10405,10 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             result = {"ok": True, "state": "received", "reason": "already-received"}
         elif row.get("state") != "pending" or args.no_trailer:
             result = {"ok": False, "reason": "awaiting-native-receiver"}
+        elif (row.get("from") or {}).get("server"):
+            # The sender's server waits for this answer, however slow the window is: the row is
+            # held, and the runner delivers it from the duty scheduled below.
+            result = {"ok": False, "reason": "held-for-delivery"}
         elif binding is not None and _current_shell_binding(harness, sid)[0] != binding:
             result = {"ok": False, "reason": "target-process-changed"}
         elif first_input is not None:
@@ -10536,7 +10540,7 @@ def _prompt_unresolved(args, body, reason, *, from_identity, from_name, from_har
 
 def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_binding=None,
                handoff=None, resolved_recipient=None, sender=None, request=None, display_line=None,
-               private_body=False):
+               private_body=False, transfer_ref=None):
     """Seal a peer message and route it through the recipient's native carrier.
 
     ``sender`` is the observed predecessor identity for a supervisor-issued
@@ -10680,7 +10684,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         native_owner=native_owner, from_identity=from_identity, from_name=from_name,
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,
-        request=request, display_line=display_line, private_body=private_body)
+        request=request, display_line=display_line, private_body=private_body, transfer_ref=transfer_ref)
 
 
 def _this_module():

@@ -75,8 +75,9 @@ diagnosis** (`autopilot-lab:diagnose`, or `metrics` run with this unit), and a
 When the assignment is why evaluation results look the way they do (a metric gap,
 a field sample that fails, a regression between checkpoints):
 
-- Read the raw results (`raw-results/**` or the `raw_data_dir` paths `run.json`
-  records) and `summary-stats.json`, plus any field samples or
+- Read the raw results (the `raw_data_dir` paths `run.json` records, in this cycle the
+  raw results folder your prompt names; an older cycle keeps them in its
+  `raw-results/`) and `summary-stats.json`, plus any field samples or
   reproduction conditions the assignment names, against the person's primary
   comparison (for example the unprocessed input, not only an internal control).
 - Split the aggregate by condition so offsetting gains and losses show, and open

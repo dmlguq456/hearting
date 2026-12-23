@@ -71,6 +71,11 @@ print(json.dumps([old, [list(p["ids"]) for p in pairs if "prefix80" in p["kinds"
 """
 
 
+def apart(seed):
+    """A body that overlaps no other seed's: these cases are about other evidence than the body."""
+    return " ".join(hashlib.sha256(f"{seed}/{n}".encode()).hexdigest()[:9] for n in range(6))
+
+
 class Store(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="mem-duplicates-", dir="/tmp")
@@ -197,9 +202,63 @@ class CandidateTest(Store):
         self.assertEqual(list(sections), [frozenset({"d1", "d2"})])
         self.assertIn("적용 대상", sections[frozenset({"d1", "d2"})])
 
+    def test_only_bodies_that_overlap_make_a_duplicate_candidate(self):
+        opening = "두 기록이 함께 쓰는 여든 글자가 넘는 긴 머리말이라서 예전 신호는 이것만 보고도 같은 기록이라고 불렀습니다 " * 2
+        long_tail = " ".join(f"{word} 이야기를 따로 길게 적었습니다" for word in
+                             ("봄비", "여름밤", "가을길", "겨울산", "강가", "들판", "바닷가", "골목", "시장", "정류장"))
+        other_tail = " ".join(f"{word} 계획은 전혀 다른 사람이 맡아 정리합니다" for word in
+                              ("서가", "주방", "현관", "마당", "옥상", "창고", "계단", "복도", "거실", "다락"))
+        short = "도서관 반납일은 매달 둘째 주 금요일 저녁 일곱 시까지입니다"
+        self.seed({"id": "head1", "body": opening + long_tail}, {"id": "head2", "body": opening + other_tail * 2},
+                  {"id": "part", "body": short},
+                  {"id": "whole", "body": short + " " + "그 밖의 안내는 게시판을 봅니다 아주 긴 설명이 이어집니다 " * 4})
+        stdout, page = self.review()
+        self.assertIn("duplicate candidates: 1 pairs", stdout)
+        self.assertIn("related records: 1 pairs", stdout)
+        sections = pair_sections(page)
+        self.assertIn("- 구분: 중복 후보", sections[frozenset({"part", "whole"})])
+        self.assertIn("100% of the shorter one", sections[frozenset({"part", "whole"})])
+        self.assertIn("- 구분: 관련 기록", sections[frozenset({"head1", "head2"})])
+        self.assertIn("same opening 80 characters", sections[frozenset({"head1", "head2"})])
+        # The opening alone is no cleanup signal either.
+        groups = json.loads(self.child("-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import mem\n"
+                                       "print(json.dumps(mem.near_dup_groups(mem.get_con())))", str(TOOLS)))
+        self.assertEqual(groups, [])
+
+    def test_a_template_filled_in_many_times_is_one_group(self):
+        self.seed(*[{"id": f"m{i:02d}", "headline": apart(i), "body": "모임 기록 양식에 맞춰 적은 긴 글입니다 " * 3 + str(i)}
+                    for i in range(13)])
+        stdout, page = self.review()
+        self.assertIn("duplicate candidates: 0 pairs", stdout)
+        self.assertIn("not expanded into pairs: 1 (bodies overlap in 1)", stdout)
+        self.assertRegex(page, r"- 13건, body-overlap: `m00` ")
+
+    def test_overlap_pairs_equal_a_plain_comparison_of_every_pair(self):
+        self.assertEqual(json.loads(self.child("-c", """
+import itertools, json, random, sys
+sys.path.insert(0, sys.argv[1])
+import duplicate_candidates as dup
+rng = random.Random(1227)
+words = [''.join(rng.choice('가나다라마바사아자차abcdefg') for _ in range(rng.randint(2, 5))) for _ in range(60)]
+bodies = {}
+for n in range(140):
+    base = rng.choice(list(bodies.values())).split() if n % 2 and bodies else rng.choices(words, k=rng.randint(1, 40))
+    keep = [w if rng.random() > rng.random() * 0.6 else rng.choice(words) for w in base]
+    bodies[f"r{n:03d}"] = ' '.join(keep[rng.randint(0, 3):] + rng.choices(words, k=rng.randint(0, 12)))
+cut = lambda s: {s[i:i + 5] for i in range(max(1, len(s) - 4))}
+plain = {}
+for a, b in itertools.combinations(sorted(k for k, v in bodies.items() if v), 2):
+    x, y = cut(bodies[a]), cut(bodies[b])
+    both = len(x & y)
+    if both / len(x | y) >= 0.5 or both / min(len(x), len(y)) >= 0.7:
+        plain[a, b] = 1
+found = dup.overlaps(bodies)
+print(json.dumps([set(found) == set(plain), len(plain) > 20]))
+""", str(TOOLS))), [True, True])
+
     def test_topic_and_entity_count_only_together_and_large_groups_stay_listed(self):
         def rec(rid, **kw):
-            return {"id": rid, "headline": f"h{rid}", "body": f"{rid} 고유한 가상 본문입니다", **kw}
+            return {"id": rid, "headline": f"h{rid}", "body": apart(rid), **kw}
         # Two records share both keys although each key alone is held by 13.
         rows = [rec(rid, topics=["T"], entities=["Echo"]) for rid in ("o1", "o2")]
         rows += [rec(f"t{i:02d}", topics=["T"], entities=[f"Only{i}"]) for i in range(11)]
@@ -232,7 +291,7 @@ class CandidateTest(Store):
 
     def test_headline_words_pair_only_when_half_are_shared(self):
         def rec(rid, headline):
-            return {"id": rid, "headline": headline, "body": f"{rid} 서로 다른 가상 본문 문장입니다"}
+            return {"id": rid, "headline": headline, "body": apart(rid)}
         self.seed(rec("near1", "회의는 화요일 오전 도서관 열람실"), rec("near2", "회의는 화요일 오후 도서관 열람실"),
                   rec("far1", "회의는 자료를 먼저 읽고 시작한다"), rec("far2", "회의는 끝나면 기록을 남긴다"))
         _, page = self.review()
@@ -242,10 +301,11 @@ class CandidateTest(Store):
 
     def test_a_large_family_of_templated_headlines_is_one_group(self):
         self.seed(*[{"id": f"t{i:02d}", "headline": f"세션 인계 작업 정리 항목 {i}",
-                     "body": f"{i} 번째 서로 다른 가상 본문 문장입니다"} for i in range(13)])
+                     "body": apart(i)} for i in range(13)])
         stdout, page = self.review()
-        self.assertIn("candidate pairs: 0", stdout)
-        self.assertIn("same-body=0 prefix80=0 headline=0 topic+entity=0 source=0 artifact=0 headline-words=0",
+        self.assertIn("duplicate candidates: 0 pairs", stdout)
+        self.assertIn("related records: 0 pairs", stdout)
+        self.assertIn("same-body=0 body-overlap=0 prefix80=0 headline=0 topic+entity=0 source=0 artifact=0 headline-words=0",
                       stdout)
         self.assertIn("groups over 12 records, not expanded into pairs: 1", stdout)
         self.assertRegex(page, r"- 13건, headline-words: `t00` ")
@@ -265,7 +325,7 @@ class CandidateTest(Store):
         result = subprocess.run([sys.executable, str(MEM), "duplicates"], cwd=self.root / "project",
                                 env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertNotIn("candidate pairs", result.stdout)
+        self.assertNotIn("duplicate candidates", result.stdout)
 
     def test_prefix_groups_of_the_older_report_are_all_covered(self):
         rows = []
@@ -287,10 +347,10 @@ class CandidateTest(Store):
         for i in range(12):
             for half in "xy":
                 rows.append({"id": f"rec{i:02d}{half}", "headline": f"SECRETHEAD{i}",
-                             "body": f"SECRETBODY{i} 가상 내용 {half}",
+                             "body": f"SECRETBODY{i} {apart(f'{i}{half}')}",
                              "topics": [f"secrettopic{i}"], "entities": [f"SecretEntity{i}"]})
         rows += [{"id": f"word{i}", "headline": f"shared{i // 2} tail{i // 2} other{i}",
-                  "body": f"서로 다른 가상 낱말 문장 {i} 입니다"}
+                  "body": apart(f"word{i}")}
                  for i in range(4)]
         self.seed(*rows)
         # A shared source updates one row on write, so both halves get it afterwards.
@@ -310,15 +370,19 @@ class CandidateTest(Store):
 
     def test_sample_is_capped_covers_each_kind_and_never_replaces_a_page(self):
         rows = [{"id": f"p{i:02d}", "headline": f"u{i}", "body": "앞머리를 함께 쓰는 긴 문장 " * 8 + str(i)}
-                for i in range(10)]
+                for i in range(6)]
         rows += [{"id": "h1", "headline": "같은 제목", "body": "첫 번째 가상 지시를 담은 본문입니다"},
                  {"id": "h2", "headline": "같은 제목", "body": "전혀 다른 두 번째 내용을 담은 본문"}]
+        rows += [{"id": f"s{i}", "headline": f"출처가 같은 {name}", "body": apart(name),
+                  "topics": ["묶음"], "entities": ["Echo"]} for i, name in enumerate(("가방", "나무", "다리", "라디오"))]
         self.seed(*rows)
         stdout, page = self.review()
-        self.assertIn("candidate pairs: 46", stdout)
+        self.assertIn("duplicate candidates: 15 pairs", stdout)
+        self.assertIn("related records: 7 pairs", stdout)
         self.assertIn("review sample: 20 of 20 pairs (short by 0)", stdout)
         sections = pair_sections(page)
         self.assertEqual(len(sections), 20)
+        self.assertEqual(["중복 후보" in text for text in sections.values()], [True] * 15 + [False] * 5)
         self.assertIn(frozenset({"h1", "h2"}), sections)
         self.assertEqual(pair_sections(self.review("again.md")[1]).keys(), sections.keys())
         out = self.root / "review.md"
@@ -340,7 +404,7 @@ class CandidateTest(Store):
                      if path.is_file() and not path.name.startswith("memory.db")}
             return self.fingerprint(), files
         before = state()
-        self.assertIn("candidate pairs: 1", self.duplicates("--summary"))
+        self.assertIn("duplicate candidates: 1 pairs", self.duplicates("--summary"))
         self.assertFalse((self.state / "agent-memory").exists() and
                          list((self.state / "agent-memory").glob("duplicate-review-*")))
         self.duplicates()

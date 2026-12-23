@@ -347,7 +347,18 @@ server.tool(
 );
 
 // ---------------------------------------------------------------------------
+let stopping;
+/** The one ending, run once: a client that dies sends no signal, it only closes our input. */
+function stop() {
+  stopping ??= (async () => {
+    try { await browser?.close(); } catch {}
+    try { httpServer?.close(); } catch {}
+    process.exit(0);
+  })();
+}
+
 async function main() {
+  process.stdin.on("end", stop).on("close", stop);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   // (stderr only — stdout is the MCP channel)
@@ -365,8 +376,4 @@ if (process.argv.includes("--selftest")) {
   });
 }
 
-process.on("SIGTERM", async () => {
-  try { await browser?.close(); } catch {}
-  try { httpServer?.close(); } catch {}
-  process.exit(0);
-});
+process.on("SIGTERM", stop);

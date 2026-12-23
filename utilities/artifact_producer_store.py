@@ -1032,13 +1032,37 @@ def _artifact_index_observation(root: Path, *, cycle_id: str | None = None,
         routes_valid=observed.routes_valid if route_key is not None else True)
 
 
-def list_cycle_records(root: Path, *, route_ids=None) -> List[Dict[str, Any]]:
+def cycle_records_before_lock(root: Path) -> Dict[str, Tuple[int, Dict[str, Any]]]:
+    """Every cycle record with the inode its name had, for `list_cycle_records(prior=...)`.
+
+    Read before the admission lock is taken: a root holds thousands of these files."""
+    directory = producer_dir(root) / "cycles"
+    held = {}
+    for name, inode in directory_record_index._listing(directory, ()).items():
+        value = _read_json(directory / name)
+        if value is not None:
+            held[name] = (inode, value)
+    return held
+
+
+def list_cycle_records(root: Path, *, route_ids=None, prior=None) -> List[Dict[str, Any]]:
+    """`prior` (`cycle_records_before_lock`) keeps a record whose name still has its inode.
+
+    A record is replaced whole, never rewritten in place, so one listing of the directory
+    tells which names to read again."""
     directory = producer_dir(root) / "cycles"
     rows: List[Dict[str, Any]] = []
     if route_ids is not None:
         route_ids = set(route_ids)
         rows = directory_record_index.select(directory, route_ids, kind="cycle-routes",
                                               classify=directory_record_index.cycle_keys, read_json=_read_json)
+    elif prior is not None:
+        for name, inode in sorted(directory_record_index._listing(directory, ()).items()):
+            seen, value = prior.get(name, (None, None))
+            if seen != inode:
+                value = _read_json(directory / name)
+            if value is not None:
+                rows.append(value)
     else:
         for entry in sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else []:
             if entry.suffix == ".json" and entry.name != ".cycle-routes-index.json":

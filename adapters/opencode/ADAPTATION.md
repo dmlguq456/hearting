@@ -205,9 +205,8 @@ When changing the plugin:
 The plugin covers prompt lifecycle context, spec
 read observations, and design post-write console checks. Memory has no idle
 or session-end step (D-82, D-78: no automatic distiller); `mem.py` exchanges in
-the background after writes and stale reads. `session.compacted` empties the
-session's candidate display history through `mem.py _seen-reset`; a new
-session ID starts empty on its own.
+the background after writes and stale reads. A compaction keeps the session's
+candidate display history; a new session ID starts empty on its own.
 
 ### OpenCode V2 server plugin
 

@@ -2166,12 +2166,10 @@
               "smoke-attestation"
             ],
             "outputs": [
-              "run.json",
-              "raw-results/**"
+              "run.json"
             ],
             "write_scope": [
               "run.json",
-              "raw-results/**",
               "logs/**"
             ],
             "resource_class": "gpu",
@@ -2193,7 +2191,6 @@
             ],
             "role": "deep maker",
             "inputs": [
-              "raw-results/**",
               "run.json"
             ],
             "outputs": [
@@ -2228,7 +2225,7 @@
             ],
             "role": "deep maker",
             "inputs": [
-              "raw-results/**",
+              "run.json",
               "summary-stats.json"
             ],
             "outputs": [
@@ -5264,7 +5261,7 @@
             "depends_on": [],
             "role": "deep reviewer",
             "inputs": [
-              "raw-results/**",
+              "run.json",
               "summary-stats.json"
             ],
             "outputs": [
@@ -5463,8 +5460,7 @@
             ],
             "write_scope": [
               "run.json",
-              "logs/**",
-              "raw-results/**"
+              "logs/**"
             ],
             "resource_class": "long-running",
             "completion_gate": "resource-exit",

@@ -89,8 +89,6 @@ class UnsupportedSchemaError(RuntimeError):
 # A distinct sentinel lets callers intentionally omit event cwd without
 # changing the ambient fallback retained by existing journal callers.
 _WRITE_EVENT_CWD_UNSET = object()
-# Doctor thresholds mirror the cleanup-candidate defaults.
-DOCTOR_DURABLE_SOFT_CEILING = 80
 DOCTOR_WORKING_BLOAT_CEILING = 150
 
 

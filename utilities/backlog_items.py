@@ -10,10 +10,11 @@ the job after the ranked ones, the newest first); the document still opens.
 in the document's order (``line`` the heading line, its blanks cut; ``heading`` the text after ``##``; ``topics`` the topic names that hold at least
 one job, in the order their first job stands), and a job is::
 
-    {"title": <the raw text after "- ">, "kind": "fix"|"task"|"note"|None, "state": "discuss"|"ready"|"waiting"|None,
+    {"title": <the raw text after "- ">, "kind": "fix"|"task"|"note"|None, "state": "discuss"|"ready"|"waiting"|"installed"|None,
      "topic": <its topic's name>|None,
      "area": <the area's name>|None, "area_key": <its folded name>|None, "date": "YYYY-MM-DD"|None,
      "priority": <a positive whole number>|None,
+     "said": <the person's words it came from, '' for none>, "installed": (<YYYY-MM-DD>, <what was done>)|None,
      "source": <first source: value>, "note": <first note: value>, "lines": [(name, value)], "has_detail": bool, "at": <order>}
 
 ``topic`` (11-29) is the nearest topic line above the job in its campaign — ``###`` after at most three spaces, then a blank or the end of the
@@ -23,8 +24,11 @@ topic line closes no job: only a ``##`` heading, a fence or another line at the 
 person gave (1 first); a session writes it only where the person said the order.
 ``lines`` (kept only with ``detail``) are the job's indented lines in order, ``name`` the lower-case line name
 (``kind``, ``area``, ``state``, ``date``, ``source``, ``note``) or ``None`` for a line of other text (a ``priority:`` line is one: it stands as written).
-``counts(parsed)`` is the number of jobs of each kind and state and in all, the number of topics (a topic holding at least one job; the same
-name under another campaign is another topic) and the number of jobs with no topic.
+A job the person's words started is closed when it is seen working where they met it (12-23).  Its words (``said``) are the last ``correction:``,
+else a first ``source:`` that names the person; one ``installed: YYYY-MM-DD <what was done>`` line (the last one counts) keeps it in the open file
+until then, and its state reads ``installed``.
+``counts(parsed)`` is the number of jobs left of each kind and state and in all, the number of topics (a topic holding at least one job left; the
+same name under another campaign is another topic), the number of jobs left with no topic, and apart from them all the ``installed`` ones.
 ``noting(lines, refs)`` is the open jobs whose last memo line (``note:`` or ``noteN:``) names one of ``refs``.
 """
 import datetime
@@ -36,6 +40,12 @@ STATES = ("discuss", "ready", "waiting")
 # better is a task like any other).  Any other value is no kind.
 KIND_VALUES = {"fix": "fix", "task": "task", "note": "note", "improve": "task"}
 DETAIL_LINES = 12          # indented lines kept under one job
+# What becomes of a job installed and not yet seen working is set here alone (12-23, the person is being asked): the days it stays (0: `close`
+# closes it at once, as any other) and whether it is counted apart from what is left (False: with it, by the state it is written with).
+INSTALLED_DAYS, INSTALLED_APART = 8, True
+PERSON = re.compile(r"사용자|\b(?:the person|user)\b", re.IGNORECASE)
+_INSTALLED = re.compile(r"^installed:\s*([0-9-]{10})(?:\s+(.*))?$")
+_AGAIN = re.compile(r"^correction:\s*(.*?)(?:\s*·\s*at\s+\S+)?$")
 _NAMED = re.compile(r"^(kind|area|state|date|priority|source|note):(.*)$", re.IGNORECASE)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _HEADING = re.compile(r"^ {0,3}##(?:[ \t]|$)")
@@ -112,6 +122,9 @@ def parse(lines, detail=True, memo=False):
         if key:
             # (the first name a folded area was written with is the name its group goes by in the whole document)
             job["area"], job["area_key"] = seen.setdefault(key, areas[key]), key
+        job["said"] = job["said"] or (job["source"] if PERSON.search(job["source"]) else "")
+        if job["installed"] and INSTALLED_APART:
+            job["state"] = "installed"
     for raw in lines:
         raw = str(raw)
         opened = _FENCE.match(raw)
@@ -156,6 +169,10 @@ def parse(lines, detail=True, memo=False):
                     job["_values"][name].add(value)
                 elif name in ("source", "note") and not job[name]:
                     job[name] = value
+                elif (found := _INSTALLED.match(stripped)) and _day(found.group(1)):
+                    job["installed"] = (found.group(1), found.group(2) or "")
+                elif found := _AGAIN.match(stripped):
+                    job["said"] = found.group(1)
                 if memo and (noted := _MEMO.match(stripped)):
                     job["memo"] = noted.group(1).strip()
                 if detail and len(job["lines"]) < 4 * DETAIL_LINES:
@@ -171,7 +188,7 @@ def parse(lines, detail=True, memo=False):
             continue
         if raw.startswith("- "):
             job = {"title": raw[2:], "kind": None, "state": None, "topic": topic, "area": None, "area_key": None, "date": None, "priority": None,
-                   "source": "", "note": "", "lines": [], "has_detail": False, "at": count,
+                   "said": "", "installed": None, "source": "", "note": "", "lines": [], "has_detail": False, "at": count,
                    "_values": {"kind": set(), "state": set(), "area": set(), "date": set(), "priority": set()}}
             if memo:
                 job["memo"] = ""
@@ -189,18 +206,27 @@ def jobs(parsed):
 
 
 def counts(parsed):
-    """``{fix, task, note, tbd, discuss, ready, waiting, total, topics, no_topic}``: the jobs of each kind (``tbd``: no kind) and state, all of
-    them, the topics holding at least one job (the same name under another campaign is another topic) and the jobs with no topic."""
-    out = {name: 0 for name in KINDS + ("tbd",) + STATES + ("total", "topics", "no_topic")}
-    out["topics"] = len({(group["heading"], topic) for group in parsed["groups"] for topic in group.get("topics") or []})
-    for _heading, job in jobs(parsed):
+    """``{fix, task, note, tbd, discuss, ready, waiting, total, topics, no_topic, installed}``: the jobs left of each kind (``tbd``: no kind) and
+    state, all of them, the topics holding at least one (the same name under another campaign is another topic), the ones with no topic, and
+    beside them the jobs ``installed`` and not yet seen working.  Every place that shows a number reads it here."""
+    out = {name: 0 for name in KINDS + ("tbd",) + STATES + ("total", "topics", "no_topic", "installed")}
+    left = [(heading, job) for heading, job in jobs(parsed) if job["state"] != "installed"]
+    out["installed"] = len(jobs(parsed)) - len(left)
+    out["topics"] = len({(heading, job["topic"]) for heading, job in left if job["topic"]})
+    for _heading, job in left:
         out[job["kind"] or "tbd"] += 1
         if job["state"]:
             out[job["state"]] += 1
-        if not job.get("topic"):
+        if not job["topic"]:
             out["no_topic"] += 1
         out["total"] += 1
     return out
+
+
+def counted(parsed):
+    """The numbers as the commands say them: ``39 topics · 128 items``, then the installed ones where there are any."""
+    n = counts(parsed)
+    return f"{n['topics']} topics · {n['total']} items" + (f" · {n['installed']} installed, not seen working yet" if n["installed"] else "")
 
 
 def _names(ref):
