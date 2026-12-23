@@ -5606,31 +5606,42 @@ def consume(rid):
 
 
 # A record that only keeps how a promise ended opens by saying so ("[이행 2026-12-22 …]", "해결:",
-# "done (…)"), and says nothing is left. A noun that merely starts with the word ("완료 알림은 …") is no
-# such opening, and words about something left in it, outside a quotation, keep the record shown.
+# "done (…)"; a noun that merely starts with the word, "완료 알림은 …", is no such opening) and closes by
+# saying that nothing is left. Only that statement puts it aside: the promise it replaced is out of sight
+# already, so work left in a record taken for finished would be gone from every reader. One more finished
+# record shown costs a line.
 _ENDED_OPENING = re.compile(
     r"\W*(?:(?:이행|해결|완료)(?:됨|함|했음|했다|됐다)?(?: 확인)?|(?:done|fulfilled|resolved|completed)\b)"
     r"\s*(?:[\]():：]|—|\d{4}-\d|\d{1,2}[-/]\d|\Z)", re.I)
 _QUOTATION = re.compile(r"「[^」]*」|『[^』]*』|\"[^\"\n]*\"|“[^”\n]*”")
-_NOTHING_LEFT = re.compile(r"(?:남은|더 볼|더 할) (?:것|일|약속|문제)(?:은|이|도)? ?없|nothing (?:is )?left|no follow-up", re.I)
+# The whole last sentence: said of one part ("검토 쪽은 남은 것 없음"), or with anything after it, it does
+# not speak for the record.
+_NOTHING_LEFT = re.compile(
+    r"(?:\A\W*\[[^\]\n]*\]|(?<=[.!?。])\s|\n)\s*(?:(?:남은|더 볼|더 할) (?:것|일|약속|문제)(?:은|이|도)? ?없(?:음|다|습니다)"
+    r"|nothing (?:is )?left(?: to do)?|no follow-?up(?: needed)?)[\s.!]*\Z", re.I)
+# With that statement, any of these outside a quotation still keeps the record shown.
 _SOMETHING_LEFT = re.compile(
     r"남은|남아|남음|남긴|남겨|아직|미확인|미완|미결|예정|대기|보류|이어지|이어서|넘김|넘겼|맡김|맡겼"
     r"|(?:진행|정정|확인|검토|작업|수정|학습) ?중"
-    r"|\b(?:left|remain\w*|pending|yet|still|to-?do|wait\w*|until|partly|partial\w*)\b", re.I)
-# Words that may point at something left. The writer's own "nothing is left" settles these, not the ones above.
-_MAYBE_LEFT = re.compile(r"나중|후속|다음|해야|할 일|하지 않|못 |못했|안 됨|안 했|기다|필요"
-                         r"|\b(?:later|next|follow-?up|except|but)\b", re.I)
+    r"|나중|후속|다음|해야|할 일|하지 않|못 |못했|안 됨|안 했|기다|필요"
+    r"|\b(?:left|remain\w*|pending|yet|still|to-?do|wait\w*|until|partly|partial\w*"
+    r"|later|next|follow-?up|except|but)\b", re.I)
 # Rules, choices and open work are never put aside by how they are worded.
 _NEVER_AN_ENDING = ("preference", "user-correction", "convention", "decision", "feedback", "lesson", "profile",
                     "backlog", "task", "todo", *_OBLIGATION_TYPES)
 
 
 def says_it_ended(rtype, headline, body):
-    """True when a record's own words say its matter ended and leave nothing open (memory-system D-97)."""
+    """True when a record's own words say its matter ended and that nothing is left (memory-system D-97)."""
     if rtype in _NEVER_AN_ENDING or not _ENDED_OPENING.match(headline or ""):
         return False
-    text, settled = _NOTHING_LEFT.subn(" ", _QUOTATION.sub(" ", f"{headline}\n{body}"))
-    return not _SOMETHING_LEFT.search(text) and (bool(settled) or not _MAYBE_LEFT.search(text))
+    text = _QUOTATION.sub(" ", body or "")
+    closing = _NOTHING_LEFT.search(text)
+    if not closing:
+        return False
+    # A headline nobody wrote is the body's own beginning.
+    title = "" if _retry_text(body).startswith(_retry_text(headline)) else _QUOTATION.sub(" ", headline)
+    return not _SOMETHING_LEFT.search(f"{title}\n{text[:closing.start()]}")
 
 
 def _put_ending_aside(con, rid, closed_type):
@@ -5785,31 +5796,29 @@ KEEP_REPLACEMENT_DAYS = 3
 
 
 def _kept_replacements(con):
-    """Working records at the end of their life that a longer-lived record was replaced by.
+    """Working records at the end of their life that a record without an end was replaced by.
 
-    Deleting one would leave the older record pointing at nothing, so expiry makes it durable instead.
-    A chain whose records all expire goes as a whole, and a pending record never expires."""
+    Deleting one would leave that record pointing at nothing, so expiry makes it durable instead, and with
+    it every replacement after it. A chain whose records all expire goes as a whole, on whatever days; a
+    pending record never expires."""
     limit = (datetime.date.fromisoformat(today()) + datetime.timedelta(days=KEEP_REPLACEMENT_DAYS)).isoformat()
     ends = "tier='working' AND expires IS NOT NULL AND delivery_state!='pending'"
     ending = {rid: (expires, successor) for rid, expires, successor in con.execute(
-        f"SELECT id,expires,superseded_by FROM records WHERE {ends} AND expires < ?", (limit,))}
-    kept, waiting = set(), [
-        target for target, expires in con.execute(
-            f"SELECT superseded_by,CASE WHEN {ends} THEN expires END FROM records "
-            "WHERE status='superseded' AND superseded_by IS NOT NULL")
-        if target in ending and (expires is None or expires > ending[target][0])]
+        f"SELECT id,expires,superseded_by FROM records WHERE {ends}")}
+    lasting, waiting = set(), [target for (target,) in con.execute(
+        f"SELECT superseded_by FROM records WHERE status='superseded' AND superseded_by IS NOT NULL AND NOT ({ends})")]
     while waiting:
         rid = waiting.pop()
-        if rid in ending and rid not in kept:
-            kept.add(rid)
-            waiting.append(ending[rid][1])  # it lives on now, so its own replacement has to as well
-    return kept
+        if rid in ending and rid not in lasting:
+            lasting.add(rid)
+            waiting.append(ending[rid][1])
+    return {rid for rid in lasting if ending[rid][0] < limit}
 
 
 def lifecycle(apply=False, dup_scan=True):
     """Report or apply working-record expiry; optionally flag durable near-duplicates.
 
-    A working record that a longer-lived record was replaced by becomes durable instead of being
+    A working record that a record without an end was replaced by becomes durable instead of being
     deleted (``_kept_replacements``). Only its tier and expiry change, so two devices that do this on
     different days write the same state.
 

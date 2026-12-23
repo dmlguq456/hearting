@@ -12,10 +12,12 @@ certain: the rule can hold although the file moved.
 An item of the list is ``{id, action, reason, gone, new_place}``: ``replace`` with the new place where
 that is certain, else ``search_only``. Nothing here changes a record. Stdout carries counts only.
 
-A place counts as gone only when this device can tell: a path on the shared mount, one inside a project
-folder found under ``--label-root``, or a device-local path in a record this device wrote. Another
-device's path, an outside service, a folder that does not open and a look that takes too long are
-``not_checkable``, never gone. Each path is looked at by itself; no folder tree is walked.
+A place counts as gone only when this device can tell, which it can for a record it wrote itself: another
+device may keep the project's untracked reports, and the same mount path can be another disk there. In any
+other record a missing path is ``not_checkable``, unless the same report stands here at exactly one new
+place: then the old path was this disk's. A home path (``~``) is some device's own and is never gone. Neither
+is an outside service, a folder that does not open or a look that takes too long. Each path is looked at by
+itself; no folder tree is walked.
 """
 import argparse
 import collections
@@ -37,7 +39,7 @@ POINTING_TYPES = tuple(rtype for rtype in FACT_TYPES if rtype != "convention")
 REPORT_ROOTS = (".agent_reports", ".claude_reports")
 # Folders of a report root that a text also names without the root.
 REPORT_KINDS = ("campaigns", "experiments", "research", "documents", "plans", "analysis_project", "spec", "_scratch")
-SHARED = ("/home/nas/",)
+MOUNTS = ("/home/nas/",)  # seen from several devices, but not the same disk on every one
 LOOKERS = 8
 NAME = r"[\w.@+~%=-]+"
 PATH = re.compile(rf"(?<![\w/.~:@-])(?:([A-Za-z][\w.-]*):)?((?:~|\.{{1,2}})?/(?:{NAME}/)*{NAME}/?|(?:{NAME}/)+(?:{NAME})?)(.?)", re.S)
@@ -52,6 +54,7 @@ RUN_ON = re.compile(r"[A-Za-z0-9_)][가-힣]+\Z")
 # Runs in children, so a mount that hangs costs the time limit and nothing else.
 LOOK = r"""
 import errno, json, os, sys
+mounts = json.loads(sys.argv[1])
 def look(path):
     try:
         os.stat(path)
@@ -70,6 +73,8 @@ def look(path):
             continue
         except OSError:
             return "unknown"
+        if any(path.startswith(mount) and not (at + "/").startswith(mount) for mount in mounts):
+            return "unknown"  # the mount itself is not here
         # A name cut at a space or a sign this reader does not know is not a missing one.
         return "unknown" if any(entry != name and entry.startswith(name) for entry in entries) else "gone"
     return "unknown"
@@ -87,8 +92,8 @@ def look_at(paths, seconds):
     for at in range(LOOKERS):
         share = paths[at::LOOKERS]
         if share:
-            child = subprocess.Popen([sys.executable, "-I", "-c", LOOK], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, text=True)
+            child = subprocess.Popen([sys.executable, "-I", "-c", LOOK, json.dumps(MOUNTS)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             children.append((child, "".join(json.dumps(path) + "\n" for path in share)))
     state = dict.fromkeys(paths, "unknown")
     for child, text in children:
@@ -183,7 +188,7 @@ def places(text, folders, local):
         if host or len(parts) < 2 or ".." in parts or RUN_ON.search(parts[-1]):
             uncheckable += bool(host)
             continue
-        if path.startswith("/") and any(path.startswith(root) for root in SHARED):
+        if path.startswith("/") and path.startswith(MOUNTS):
             checkable[path] = (path,)
         elif path.startswith(("/", "~")):
             if local:
@@ -236,7 +241,7 @@ class Repositories:
         that moved, under the other report root, or its dated folder under exactly one campaign."""
         parts = path.strip("/").split("/")
         at = next((i for i, part in enumerate(parts) if part in REPORT_ROOTS), None)
-        if at is None:
+        if at is None or path.startswith("~"):
             return []
         old = Path("/" + "/".join(parts[:at])) if path.startswith("/") else None
         bases = {old, *self.names.get(old.name, ())} if old else set(folders)
@@ -312,15 +317,19 @@ def build(con, mem, args):
     verdict, gone = {}, {}
     for rid, (own, checkable, uncheckable) in pointing.items():
         found = {path: standing(own, path, choices) for path, choices in checkable.items()}
+        missing = [path for path, kind in found.items() if kind == "gone"]
+        for path in missing:
+            if rid not in here or path.startswith("~"):
+                found[path] = "missing here"
         kinds = collections.Counter(kind for kind in found.values() if kind)
-        if kinds["gone"] and not kinds["there"] and not kinds["unknown"] and not uncheckable:
-            verdict[rid] = "every_place_gone"
-            gone[rid] = [path for path, kind in found.items() if kind == "gone"]
+        if missing and not kinds["there"] and not kinds["unknown"] and not uncheckable:
+            verdict[rid] = "not_checkable" if kinds["missing here"] else "every_place_gone"
+            gone[rid] = missing
         elif kinds["gone"] and kinds["there"]:
             verdict[rid] = "some_places_gone"
         elif kinds["there"]:
             verdict[rid] = "there"
-        elif kinds["gone"] or kinds["unknown"] or uncheckable:
+        elif missing or kinds["unknown"] or uncheckable:
             verdict[rid] = "not_checkable"
         else:
             verdict[rid] = "points_nowhere"
@@ -332,7 +341,11 @@ def build(con, mem, args):
     for rid, paths in choices.items():
         now = {path: [place for place in found if again.get(place) == "there"] for path, found in paths.items()}
         certain = all(len(found) == 1 for found in now.values())
-        if not certain and rid in ruled:
+        if certain:
+            verdict[rid] = "every_place_gone"
+        elif verdict[rid] == "not_checkable":
+            continue
+        elif rid in ruled:
             verdict[rid] = "every_place_gone_but_holds_a_rule"  # left as it is: a person decides
             continue
         items.append({"id": rid, "action": "replace" if certain else "search_only", "reason": "gone",

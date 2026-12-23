@@ -83,7 +83,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `migrate [--apply] [--all-projects]` | Scan only the current logical project by default. `--all-projects` is the explicit cross-project/global recovery path required for runtime-memory cleanup; this command is not a live multi-server seed/cutover executor. |
 | `migration <phase> … --epoch <id> [--json]` | Inspect or orchestrate the sealed existing-store protocol-v2 cutover. Artifact/ref/store mutations are dry-run by default and require both `--apply` and a matching `--expect` state digest. See “Existing-store migration” below. |
 | `migration join [--epoch <id>] [--apply] [--sync] [--json]` | Join a provably fresh store to an existing exchange: seal a fresh epoch, activate its writer fence, and optionally run the first sync. An epoch is derived from the replica and protected ref, so a repeated join is the same join. A store that already holds records or v2 operations is refused — that store needs the sealed-seed cutover instead. |
-| `lifecycle [--apply]` | Apply working expiry and expose durable near-duplicates. Pending delivery records remain protected. A working record that a longer-lived record was replaced by becomes durable in its last three days instead of being deleted, so the older record keeps pointing at something; the days let the change reach a device whose older release would delete it. A chain whose records all expire goes as a whole. |
+| `lifecycle [--apply]` | Apply working expiry and expose durable near-duplicates. Pending delivery records remain protected. A working record that a record without an end was replaced by becomes durable in its last three days instead of being deleted, with every replacement after it, so the older record keeps pointing at something; the days let the change reach a device whose older release would delete it. A chain whose records all expire goes as a whole. |
 | `stats` | Print a grouped store snapshot. |
 | `log [--limit 20] [--action] [--tier] [--actor] [--json]` | Read the bounded write-event timeline (D-38), complementing the `stats` snapshot. |
 | `doctor` | Run bounded read-only local and v2 protocol checks covering integrity, schema/index invariants, pending/capacity/graveyard/dump consistency, and outbox/peer/migration state. Exit 0 is clean, 1 is WARN, and 2 is FAIL. |
@@ -107,7 +107,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
 | `reattribute --folder [--from <name>]… [--apply] [--json]` | List the memories stored under this folder's path names (subfolders included) that its `.claude-project-id` label should hold; `--apply` moves them. `--from` adds an old path name whose folder is not on this device (`orphans` lists them), or one the list shows as an overlap. See "Folder labels". |
 | `reattribute --undo <migration-id>…` | Move back exactly what those moves moved. A move with a record changed since is refused whole; the others are still undone. With `--json`, one object per line. |
-| `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. When the older one is a promise and the newer one opens by saying it ended and leaves nothing open, the newer one gets the tag `reach:search-only:done` (below). |
+| `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. When the older one is a promise and the newer one says that it ended and that nothing is left, the newer one gets the tag `reach:search-only:done` (below). |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
 | `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
 | `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch. `--classification-only` removes only this project's classification rows of the batch. |
@@ -627,9 +627,11 @@ matter: search finds it, and a reader that follows memory-system D-97 does not s
 preference, a correction and an open obligation. A reader that does not know the tag shows the record as before.
 
 A session that closes a promise with `mem supersede <promise> --by <record>` gets the same tag without asking, when
-the record's own words say the promise ended: it opens with 이행, 해결 or 완료 (`done`, `fulfilled`, `resolved`,
-`completed`) as a statement, and nothing in it outside a quotation says something is left (`남은 것: …`, `대기`,
-`예정`, `pending` …). A preference, correction, convention, decision, feedback, lesson or open promise never gets it.
+the record's own words say the promise ended and that nothing is left: it opens with 이행, 해결 or 완료 (`done`,
+`fulfilled`, `resolved`, `completed`) as a statement, and its last sentence is `남은 것 없음` (`더 볼 것 없음`,
+`nothing left`, `no follow-up`) and nothing more. Said of one part, followed by anything, or beside a word for
+something left outside a quotation (`대기`, `예정`, `pending` …), it does not count and the record stays shown: the
+promise is out of sight already, so work left in its closing record has no other reader. A preference, correction, convention, decision, feedback, lesson or open promise never gets it.
 Taking the closing back (delete that record, then `mem activate <promise>`) takes the tag with it.
 
 ## Structure: topics, history, links (memory-system D-89–D-93)
