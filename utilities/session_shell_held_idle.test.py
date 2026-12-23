@@ -12,9 +12,11 @@ submitted turn, while terminal replies still settle. A Claude window whose turn 
 started still run (12-15: its record keeps the ``busy`` written before that turn's stop callback, and
 messages waited hours for those workflows); the person's Enter after that stop keeps a message out
 until its own turn takes it. Nothing the person is doing is typed into: a draft (also
-one Up brought back), an unfinished paste, an open menu and a key that may have typed something the
-native has not painted yet keep the message waiting; so do Up, Down, Right and End, which can bring
-text back (the native must paint once after them: a late repaint of an old prompt is not read as empty). A real host runs in a private PTY with a
+one Up brought back), an unfinished paste, an open menu and a text the native has not painted yet keep
+the message waiting; so does Up, which brings a whole text back (the native must paint once after it: a
+late repaint of an old prompt is not read as empty). Any other key (Down, Right, End, Backspace, one of
+unknown effect) paints nothing over an empty composer and owes no repaint (12-23: a window whose person
+had typed nothing kept messages out until its next prompt). A real host runs in a private PTY with a
 synthetic native (``fixtures.session_shell_rig``); no model, account or user pane is used.
 """
 import os, sys  # noqa: E401
@@ -130,22 +132,12 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         self.press(rig, "\x1b[D", "\x1b[1;5D", "\x1b[H", "\x1b[5~", "\x1b[Z")
         self.takes_it(rig, "PEER-AFTER-ARROWS")
 
-    def keeps_after_keys(self, name, *keys):
+    def test_a_message_goes_in_after_down_right_and_end_that_change_nothing(self):
         # (SS3 forms are read by the vm test below: the synthetic native types `ESC O x` as text.)
-        # Down, Right and End may fill the composer (a history entry, a suggestion). A native that
-        # paints nothing after them has not shown what they did: the message waits, as before 11-16.
-        rig = ShellRig(self, ENTRY, name).start()
-        self.press(rig, *keys)
-        self.keeps_it(rig, "PEER-NOT-AFTER-" + name.upper())
-
-    def test_down_the_native_does_not_paint_after_keeps_the_message_waiting(self):
-        self.keeps_after_keys("down", "\x1b[B", "\x1b[1;2B")
-
-    def test_right_the_native_does_not_paint_after_keeps_the_message_waiting(self):
-        self.keeps_after_keys("right", "\x1b[C", "\x1b[1;5C")
-
-    def test_end_the_native_does_not_paint_after_keeps_the_message_waiting(self):
-        self.keeps_after_keys("end", "\x1b[F", "\x1b[4~", "\x1b[8~", "\x1b[1;5F")
+        # Over an empty composer they paint nothing (measured 12-23): a wait for that paint had no end.
+        rig = ShellRig(self, ENTRY, "down-right-end").start()
+        self.press(rig, "\x1b[B", "\x1b[1;2B", "\x1b[C", "\x1b[1;5C", "\x1b[F", "\x1b[4~", "\x1b[8~", "\x1b[1;5F")
+        self.takes_it(rig, "PEER-AFTER-DOWN-RIGHT-END")
 
     def test_up_that_the_native_paints_late_never_lets_a_message_over_the_prompt_it_brings_back(self):
         # The native brings the last prompt back four seconds after Up and paints nothing before. The
@@ -302,8 +294,8 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         ref = self.keeps_it(rig, "PEER-OPENCODE-AFTER-DIALOG-CLICK", harness="opencode")
         self.assertEqual(rig.prompts(), [])
         self.assertEqual(rig.local_commands(), [])
-        # The dialog has the caret: the composer's empty look proves nothing.
-        self.assertEqual((rig.status().get("empty"), rig.status().get("hold")), (False, "draft"))
+        # The dialog has the caret: the composer's empty look proves nothing, nor is it a draft (12-23).
+        self.assertEqual((rig.status().get("empty"), rig.status().get("hold")), (False, "input-unknown"))
         self.assertIn("Select model", rig.screen())
         self.assertEqual(self.pending_state(ref), "pending")
 
@@ -317,8 +309,7 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         self.assertEqual(rig.prompts(), [])
 
     def test_opencode_keeps_a_message_after_right_and_end(self):
-        # Right and End count as typed (they can bring text into the composer), and this native paints
-        # nothing after them: no proof. The message waits for the plugin either way.
+        # Right and End change nothing in an empty composer; its message waits for the plugin all the same.
         rig = ShellRig(self, ENTRY, "opencode-right-end", "opencode").start()
         self.press(rig, "\x1b[C", "\x1b[F")
         self.keeps_it(rig, "PEER-OPENCODE-AFTER-RIGHT-END", harness="opencode")
@@ -368,6 +359,8 @@ class HeldReasonTest(_Delivery, AnswerReachesIdleShellTest):
         self.assertEqual((row["state"], row["held"]["reason"]), ("pending", "draft"))
         self.assertEqual(peer_request.delivery_word(row),
                          "awaiting delivery · text stands in its input · it goes in once that is sent or cleared")
+        # What the reading had beside the text, never the text.
+        self.assertEqual((row["held"]["saw"], "first" in row["held"]), ("touched - caret-row", False))
         stamp = row["held"]["at"]
         self.courier()   # an unchanged reason is not written again
         self.assertEqual(_peer_module()._read_pending(ref)["held"]["at"], stamp)
@@ -436,19 +429,21 @@ const after=async(keys,{harness,paint=false}={})=>{
 (async()=>{
   for(const keys of [['\x1b'],['\x1b','\x1b'],['\x1b[D','\x1bOD','\x1b[1;2D'],['\x1b[1;5D','\x1b[H','\x1b[3~','\x1b[5~','\x1b[6~','\x1b[2~','\x1bOH','\x1b[15~','\x1bOP','\x1b[Z'],
       ['\x1b[<0;6;3M\x1b[<0;6;3m'],['\x1b[24;80R\x1b[?62;22c\x1b[>0;95;0c\x1b[?2026;2$y'],
-      ['\x1b]11;rgb:0000/0000/0000\x1b\\'],['\x1b]11;rgb:0000/','0000/0000\x07'],['\x1b[O','\x1b','\x1b[I']]){
+      ['\x1b]11;rgb:0000/0000/0000\x1b\\'],['\x1b]11;rgb:0000/','0000/0000\x07'],['\x1b[O','\x1b','\x1b[I'],
+      // 12-23: over an empty composer these change nothing either, so the native paints nothing after them.
+      ['\x1b[B'],['\x1b[C'],['\x1b[F'],['\x1bOB'],['\x1bOC'],['\x1bOF'],['\x1b[4~'],['\x1b[8~'],['\x1b[1;2B'],['\x1b[1;5C'],['\x1b[1;3F'],['\x1b[1;5C','\x1b[D'],
+      ['\t'],['\x7f'],['\x15'],['\x05'],['\x11'],['\x13'],['\r'],['\x1bOM'],['\x1bq'],['\x1b[99;5u']]){
     const r=await after(keys);a.equal(r.early,false,JSON.stringify(keys)+' within the quiet time');
     a.equal(r.late,true,JSON.stringify(keys)+' settles once quiet, with no repaint');
     a.equal(r.s.keyTail,'');a.equal(r.s.submitted,r.s.nativeEpoch);
   }
-  // Up, Down, Right and End may bring text into the composer (history, a suggestion): they owe a repaint.
-  for(const keys of [['\x1b[A'],['\x1b[B'],['\x1b[C'],['\x1b[F'],['\x1bOA'],['\x1bOB'],['\x1bOC'],['\x1bOF'],['\x1b[4~'],['\x1b[8~'],
-      ['\x1b[1;5A'],['\x1b[1;2B'],['\x1b[1;5C'],['\x1b[1;3F'],['\x1b[1;5C','\x1b[D']]){
+  // Up brings a past prompt into the composer, Ctrl-Y a yank: they owe a repaint, whatever follows them.
+  for(const keys of [['\x1b[A'],['\x1bOA'],['\x1b[1;5A'],['\x10'],['\x12'],['\x19'],['\x1b[A','\x1b[B'],['\x1b[A','\x7f']]){
     const r=await after(keys);a.equal(r.late,false,JSON.stringify(keys)+' may have recalled text: no repaint, no proof');
     const p=await after(keys,{paint:true});a.equal(p.late,true,JSON.stringify(keys)+' a repaint after it and the quiet time');
   }
-  for(const keys of [['x'],['\t'],['\x7f'],['\x15'],['\x19'],['\x1b[13;2u'],['\x1b[27;5;13~'],['\x1bOM'],['\x1bb','c'],
-      ['\x1b[200~','x','\x1b[201~'],['\x1b]11;x\r'],['\x1b[D','a','\x1b[C']]){
+  for(const keys of [['x'],['\xed\x95\x9c'],['\n'],['x','\x7f'],['x','\x15'],['x','\r'],['\x1b[13;2u'],['\x1b[27;5;13~'],['\x1bb','c'],
+      ['\x1b[200~','x','\x1b[201~'],['\x1b]11;x\r'],['\x1b[D','a','\x1b[C'],['x','\x1bq','\x1b[C']]){
     const r=await after(keys);a.equal(r.late,false,JSON.stringify(keys)+' may have typed: no repaint, no proof');
     const p=await after(keys,{paint:true});a.equal(p.late,true,JSON.stringify(keys)+' a repaint after it and the quiet time');
   }
@@ -467,7 +462,7 @@ const after=async(keys,{harness,paint=false}={})=>{
   a.equal(ocReplies.early,false,'OpenCode terminal replies within the quiet time');
   a.equal(ocReplies.late,true,'OpenCode terminal replies only settle once quiet');
   a.equal(ocReplies.s.submitted,ocReplies.s.nativeEpoch);
-  for(const keys of [['\x1b[C'],['\x1b[F'],['x']]){
+  for(const keys of [['\x1b[A'],['x','\x1b[F'],['x']]){
     const r=await after(keys,{harness:'opencode'});a.equal(r.late,false,JSON.stringify(keys)+' OpenCode unpainted');a.equal(r.s.lastHold,'unsettled');
     const p=await after(keys,{harness:'opencode',paint:true});a.equal(p.late,true,JSON.stringify(keys)+' OpenCode painted');
   }

@@ -5586,6 +5586,14 @@
    "en": "Results land in each project's `.agent_reports/`; open its `README.md` or run `hearting reports`.",
    "ko": "결과는 각 프로젝트의 `.agent_reports/`에 쌓입니다. 그 안의 `README.md`를 열거나 `hearting reports`를 실행하세요."
   },
+  "memory_join.unfinished": {
+   "en": "the shared memory did not arrive whole ({reason}). Run the same command again; `mem doctor` says more.",
+   "ko": "공유 기억을 다 받지 못했습니다({reason}). 같은 명령을 다시 실행하세요. 자세한 것은 `mem doctor`가 말합니다."
+  },
+  "memory_join.unreached": {
+   "en": "could not reach the shared memory from this device: {remote}. Make `git ls-remote {remote}` work here (https: `gh auth login`, then `gh auth setup-git`; ssh: this device's key on GitHub), then run the same command again.",
+   "ko": "이 기기에서 공유 기억({remote})에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`과 `gh auth setup-git`, ssh면 GitHub에 이 기기의 키 등록) 같은 명령을 다시 실행하세요."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
@@ -5853,6 +5861,10 @@
   "peer.delivery.hold_form": {
    "en": "a menu or question is open · it goes in once that closes",
    "ko": "메뉴·질문 창 열림 · 닫으면 받음"
+  },
+  "peer.delivery.hold_input_unknown": {
+   "en": "its input box does not show whole, or its keys go elsewhere · it goes in once the menu or view open in that window is closed",
+   "ko": "입력창이 다 보이지 않거나 키가 다른 곳으로 감 · 그 창에 열린 메뉴나 화면을 닫으면 받음"
   },
   "peer.delivery.hold_old_shell_large": {
    "en": "this window's older shell cannot read so large a screen · it goes in once the window is made smaller once or reopened",
