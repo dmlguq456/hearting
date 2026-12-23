@@ -404,16 +404,21 @@ for bootstrap in \
   done <<'BOOTSTRAP_PARITY_EOF'
 §5.11|OPERATIONS §5.11 same-turn commit/push policy
 a short check or lookup adds `--ephemeral`|unit-route delegation clause
-genuinely non-obvious|genuinely-non-obvious ask clause
-if structured input is unavailable|structured-input fallback clause
-linked worktrees use the primary checkout's canonical artifact root.|primary artifact root in linked worktrees
+genuinely non-obvious, destructive or external-facing choices|what-to-ask clause (non-obvious, destructive, external)
+plain text is the fallback|question fallback clause
+`utilities/artifact-root.sh` resolves the artifact root|artifact root resolver (it prints the primary checkout's root in a linked worktree)
 depth, tests, safety, and validation on fallback|fallback preservation guarantee
 before committing|expose-change-before-committing clause
-large scope, destructive work, or an external-system outcome|destructive-work structured-input clause
 using `--shape team --capability <kind> --graph <stage,…>` for person-named stages|person-named stage shape clause
+`required_action` and `next_step` come first|a registered question comes before ending the turn
 are handles, not orders|resume/correction handle clause
+`bounded-wait`: run `parent_next_command` once|parent_next values where no next line is printed
 BOOTSTRAP_PARITY_EOF
 done
+grep -Fq 'CronCreate, ScheduleWakeup, Monitor, and backgrounded waits' "$ROOT/adapters/claude/CLAUDE.md" || {
+  echo "not ok - the waiting rule no longer names Claude's own scheduling tools" >&2
+  exit 1
+}
 if grep -Fq '## Projected Portable Details' "$ROOT/adapters/codex/skills/autopilot-code/SKILL.md"; then
   echo "not ok - entry-router Codex Skill preloads projected details" >&2
   exit 1

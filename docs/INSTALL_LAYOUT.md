@@ -538,7 +538,7 @@ harness install opencode
 | OpenCode-native skills/agents/commands | symlink fan-out (`skills/*`, `agents/*.md`, `commands/*.md`; an agent is an activation-owned regular file when the selected `models.conf` differs) | Uses the current official plural discovery paths |
 | guard plugin | V1: `plugins/hearting-guards.js` link; V2: regular `plugins/hearting-guards/index.ts` | One active discovery carrier per generation; the V2 entry directly imports the active bundle's JS module by absolute path |
 | Herdr backend/TUI assets | regular copies at `plugins/herdr-agent-state.js`, `herdr-tui-session.js`, and `herdr-opencode/tui.js` | Herdr reinstall can replace its own files in the runtime home; Hearting update restores current pinned bytes |
-| `opencode.json`/`opencode.jsonc` `skills.paths` | non-destructive merge | Preserves user config; reports conflicts and stops instead of guessing an automatic merge |
+| `opencode.json`/`opencode.jsonc` `skills.paths` | non-destructive merge | Preserves user config; reports conflicts and stops instead of guessing an automatic merge. Install, update and refresh take out only the `<harness root>/opencode_setting/opencode-skills` entries an install before 2026-11-04 wrote into `opencode.json`: they listed every withheld Skill in each session |
 | `opencode.json`/`opencode.jsonc` `instructions[]` | conditional merge | Bootstrap carrier of last resort: added only when the config-home `AGENTS.md` auto-load is missing, and a previously installed entry is dropped once that link exists. User entries are never touched |
 
 The existing bounded version resolver distinguishes V1, V2, and unknown.

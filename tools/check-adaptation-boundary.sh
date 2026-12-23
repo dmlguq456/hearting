@@ -3691,9 +3691,9 @@ check_sibling_adapter_contract() {
   fi
 
   for bootstrap in adapters/claude/CLAUDE.md adapters/codex/AGENTS.md adapters/opencode/AGENTS.md; do
-    if ! grep -Fq 'siblings' "$bootstrap" \
-      || ! grep -Fq 'core/capabilities/roles' "$bootstrap"; then
-      fail_msg "$bootstrap must realize the portable sibling-adapter hierarchy"
+    if ! grep -Fq 'edit the portable sources (`core/`, `capabilities/`,' "$bootstrap" \
+      || ! grep -Fq 'infer support from another adapter' "$bootstrap"; then
+      fail_msg "$bootstrap must say portable sources come first and no adapter speaks for another"
     fi
   done
 

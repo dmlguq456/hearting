@@ -922,7 +922,10 @@ is not recognised. `hearting show` prints the page's lines before it touches the
 inbox. One command waits ten seconds in all for the shared folder, whatever it
 does there (`--json`, `--status`, the refresh worker and `harness config
 status` too); then the registration waits, the line says the shared folder does
-not answer, and the next command tries again. The calls run in a child process,
+not answer, and the next command tries again. When the time runs out while a
+bundle is being written and the folder answered within the last quarter of that
+wait, the line says instead that it is being placed in the background, is
+recorded when done and shows in `hearting show --status`. The calls run in a child process,
 since one on a network folder that does not answer cannot be interrupted. A
 placement cut off so goes on by itself when the folder answers again; until it
 ends it keeps the registration's lock, so no command places the same one beside

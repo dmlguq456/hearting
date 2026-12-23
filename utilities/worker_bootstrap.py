@@ -3378,7 +3378,12 @@ def _contract_read_prompt(args, harness: str) -> str:
         line = (f"- Read only the exposed {args.assigned_contract} Skill, named artifacts, and selected specialization. "
                 "General Claude custom subagents may still inherit project CLAUDE.md; do not manually load a full harness bootstrap.\n")
     else:
-        line = (f"- Read only the assigned {args.assigned_contract} Skill/mode and named artifact inputs. "
+        # By absolute path: OpenCode's native skill list withholds the stage and entry skills, and its
+        # file reader expands no variable.
+        skill = _REPO_ROOT / "adapters" / "opencode" / "skills" / args.assigned_contract / "SKILL.md"
+        assigned = (f"`{skill}` (open the file; the skill tool does not list it)" if skill.is_file()
+                    else f"the assigned {args.assigned_contract} Skill/mode")
+        line = (f"- Read only {assigned} and named artifact inputs. "
                 "Project instruction auto-load is not treated as physically masked; do not manually load a full harness bootstrap.\n")
     return line + _report_reference_line(args)
 
@@ -3961,10 +3966,14 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
             told += reversed(judged["changes"])
             previous = memory_predecessor(meta)
     # Oldest notice first: a title told again, or a record in its place, is what the session knows now. Told
-    # in full it is a body from then on, and its digest is in that footer.
+    # in full it is a body from then on, whatever was known of it, and its digest is in that footer.
     for change in reversed(told):
         target = change["to"] or change["id"]
-        if titles.pop(change["id"], None) is not None and change["title_only"] and target not in bodies:
+        by_title = titles.pop(change["id"], None) is not None or target in titles
+        if not change["title_only"]:
+            bodies.add(target)
+            titles.pop(target, None)
+        elif by_title and target not in bodies:
             titles[target] = change["text"]
     return ({rid: digest for rid, digest in baselines.items() if digest is not None and rid not in titles}, titles)
 

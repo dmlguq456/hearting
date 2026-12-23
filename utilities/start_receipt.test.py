@@ -225,6 +225,15 @@ class NextLineTest(unittest.TestCase):
              'next: end this turn; the runtime brings the result back to this session'),
             ({'state': 'running', 'parent_next': 'bounded-wait', 'parent_next_command': wait},
              'next: run this bounded wait, then read its result: ' + wait),
+            # A registered question ends the turn too, but only after the person has it in the reply.
+            ({'state': 'needs-question', 'required_action': 'ask-registered-question', 'parent_next': 'end-turn',
+              'next_step': 'Present the registered question once.'},
+             'next: first show the person the registered question (human_wait.question_block) in your reply, then '
+             'end this turn; the runtime brings the answer back to this session'),
+            ({'state': 'needs-question', 'required_action': 'wait-for-user-answer', 'parent_next': 'end-turn',
+              'next_step': 'Keep waiting for the actual answer.'},
+             'next: first show the person the registered question (human_wait.question_block) in your reply unless '
+             'they have already seen it, then end this turn; the runtime brings the answer back to this session'),
             ({'state': 'needs-attention', 'reason': 'owner-launch-not-admitted', 'parent_next': 'end-turn',
               'required_action': 'wait-for-auto-resume', 'auto_resume': {'resume_at': '2026-11-02T00:53:37Z'}},
              'next: end this turn; nothing to run - the runtime starts this route again at '

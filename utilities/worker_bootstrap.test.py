@@ -1844,6 +1844,22 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
             self.assertNotIn("Route steps", stage)
         self.assertEqual(len(set(owners)), 1)
 
+    def test_an_opencode_stage_reads_its_skill_as_a_file_the_skill_list_withholds(self):
+        gates = json.loads((ROOT / "capabilities/topologies.json").read_text())["completion_gate_contracts"].values()
+        contracts = {Path(row["contract"]).stem for row in gates
+                     if isinstance(row, dict) and row.get("kind") == "capability-doc" and row.get("contract")}
+        contracts |= {"code-plan", "code-execute", "code-test", "code-report", "autopilot-spec", "autopilot-lab"}
+        for contract in sorted(contracts):
+            args = SimpleNamespace(worker_type="stage", assigned_contract=contract, completion_gate=None)
+            line = W.contract_read_prompt(args, "opencode")
+            path = Path(line.split("`")[1])
+            self.assertTrue(path.is_absolute() and path.is_file(), line)
+            self.assertEqual(path, ROOT / "adapters/opencode/skills" / contract / "SKILL.md")
+            self.assertIn("named artifact inputs", line)
+        # A contract with no Skill file keeps the general wording instead of naming a file that is not there.
+        args = SimpleNamespace(worker_type="stage", assigned_contract="no-such-contract", completion_gate=None)
+        self.assertIn("Read only the assigned no-such-contract Skill/mode", W.contract_read_prompt(args, "opencode"))
+
     def test_a_space_in_the_route_path_is_quoted(self):
         command = W.route_start_command("/a b/route.json", "plan")
         self.assertIn("'/a b/route.json'", command)

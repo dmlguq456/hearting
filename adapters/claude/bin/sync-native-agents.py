@@ -63,14 +63,14 @@ _BUILTIN_GP_DESCRIPTION = (
 )
 
 # A call of a catalog agent from a person's session or a supervised owner starts a unit route
-# (core/OPERATIONS.md §5.10c); the worker home builder renders the same definition, so the line names both.
-_UNIT_ROUTE = (" In a person's session or a supervised owner the call starts a read-only Hearting unit route "
-               "(general/explore, {depth}) when that is certain, and otherwise runs natively.")
+# (core/OPERATIONS.md §5.10c), and the hook's own line says so when it does. What that line does not say
+# is that the route is read-only, so the two agents whose text promises execution say it here.
+_READ_ONLY = " In a person's session or a supervised owner it normally runs read-only."
 
 CATALOG_AGENTS = {
     "balanced": {
         "description": ("Execute an approved decision across multiple steps on the balanced budget."
-                        + _UNIT_ROUTE.format(depth="balanced")),
+                        + _READ_ONLY),
         "body": """Carry out the approved execution scope and cite its decision handoff.
 Stop and return new important choices or uncertainty to the judgment owner.
 Do not make architecture or policy decisions, widen scope, or spawn further agents.
@@ -78,7 +78,7 @@ Report completed steps, verification and remaining gaps.
 """,
     },
     "general-purpose": {
-        "description": _BUILTIN_GP_DESCRIPTION + _UNIT_ROUTE.format(depth="balanced"),
+        "description": _BUILTIN_GP_DESCRIPTION + _READ_ONLY,
         "body": _BUILTIN_GP_PROMPT,
     },
     "light": {
@@ -86,7 +86,7 @@ Report completed steps, verification and remaining gaps.
             "Breadth fan-out subagent on the portable light budget. Default for "
             "parallel sweeps, audits, comparisons, and routine searches where "
             "several legs run at once. Prefer deep for a single hardest-leg "
-            "investigation." + _UNIT_ROUTE.format(depth="light")
+            "investigation."
         ),
         "body": _BUILTIN_GP_PROMPT + """
 
@@ -101,7 +101,7 @@ You run as one leg of a breadth fan-out on a light execution budget:
         "description": (
             "Deep investigation subagent on the portable deep budget. Single "
             "hardest-leg analysis: root cause, architecture, subtle correctness. "
-            "Prefer light for breadth fan-outs." + _UNIT_ROUTE.format(depth="deep")
+            "Prefer light for breadth fan-outs."
         ),
         "body": _BUILTIN_GP_PROMPT + """
 

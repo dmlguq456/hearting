@@ -358,6 +358,35 @@ class SameIdAcrossWorkersTest(Fixture):
         self.sql("UPDATE records SET body=body || ' 표에서도 같다.' WHERE id=?", everyone)
         self.assertIn(f"- {everyone} [이후 갱신] ", self.changes("att-lead-2", "att-lead-3"))
 
+    def test_a_title_told_in_full_as_a_replacement_is_followed_as_a_body_from_then_on(self):
+        everyone = self.share("모두에게: 재지 않은 것은 재지 않았다고 적는다.", "audience:all", headline="재지 않은 것")
+        title = self.share("표의 단위는 머리글에만 적는다.", headline="표의 단위")
+        self.lead()
+        self.mem_run("supersede", everyone, "--by", title)
+        said = self.changes()
+        self.assertIn(f"- {everyone} → {title} [이후 대체] 표의 단위는 머리글에만 적는다.", said)   # the whole body
+        self.resumed("att-lead-2", "att-lead", said)
+        self.assertEqual(self.changes("att-lead-2", "att-lead-3"), "")
+        self.sql("UPDATE records SET body='표의 단위는 칸마다 적는다.' WHERE id=?", title)       # the same title
+        said = self.changes("att-lead-2", "att-lead-3")
+        self.assertIn(f"- {title} [이후 갱신] 표의 단위는 칸마다 적는다.", said)
+        self.resumed("att-lead-3", "att-lead-2", said)
+        self.assertEqual(self.changes("att-lead-3", "att-lead-4"), "")
+
+    def test_a_replacement_told_by_title_is_that_records_title_from_then_on(self):
+        long = "단위가 서로 다른 칸이 섞이면 표를 둘로 나누고, 그 까닭을 표 아래에 적고, 나눈 두 표에는 이어지는 번호를 붙인다."
+        everyone = self.share("모두에게: 재지 않은 것은 재지 않았다고 적는다.", "audience:all", headline="재지 않은 것")
+        title = self.share(long, headline="표의 단위")
+        self.lead()
+        self.mem_run("supersede", everyone, "--by", title)
+        self.sql("UPDATE records SET headline='표를 나누는 때' WHERE id=?", title)
+        said = self.changes()
+        self.assertIn(f"- {everyone} → {title} [이후 대체] 표를 나누는 때 (mem show {title} --no-touch)", said)
+        # Only the replacement line reaches the worker, as when the record's own line is over the budget.
+        said = "\n".join(line for line in said.splitlines() if not line.startswith(f"- {title} "))
+        self.resumed("att-lead-2", "att-lead", said)
+        self.assertEqual(self.changes("att-lead-2", "att-lead-3"), "")
+
     def test_a_long_title_in_a_notice_says_that_it_was_cut(self):
         rid = self.share("Say which commands ran and what they cannot show, " + "in full, " * 20 + "every time.",
                          headline="When a review finds nothing")
