@@ -303,7 +303,7 @@ const exit=new Promise(resolve=>ended=resolve);
 function waitFor(pattern){return new Promise((resolve,reject)=>{
  if(pattern.test(raw))return resolve();
  const item={pattern,resolve:()=>{clearTimeout(timer);resolve();}};
- const timer=setTimeout(()=>{const at=listeners.indexOf(item);if(at>=0)listeners.splice(at,1);reject(Error('native output unavailable '+pattern));},12000);
+ const timer=setTimeout(()=>{const at=listeners.indexOf(item);if(at>=0)listeners.splice(at,1);reject(Error('native output unavailable '+pattern+', last output '+JSON.stringify(raw.slice(-1500))));},12000);
  listeners.push(item);
 });}
 function rpc(endpoint,data){return new Promise((resolve,reject)=>{
