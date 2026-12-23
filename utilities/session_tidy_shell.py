@@ -42,11 +42,23 @@ def attachment(harness, sid):
     return binding, ""
 
 
+def _recorded_busy(binding, sid):
+    """``working`` | ``blocked`` when the runtime's own record says so, else ``""``. As for a pane,
+    the record comes first (Codex's counts a queued item) and the shell's reading fills in for one
+    that is unknown."""
+    from terminal_surface import native_turn
+    state = native_turn(binding["harness"], binding["native_pid"], sid)
+    return state if state in ("working", "blocked") else ""
+
+
 def look(harness, sid):
     """``(reason, binding, status)``: ``""`` while the window takes typed input now."""
     binding, reason = attachment(harness, sid)
     if binding is None:
         return reason, None, {}
+    busy = _recorded_busy(binding, sid)
+    if busy:
+        return f"not-idle-{busy}", binding, {}
     status = session_shell.control(binding, "status")
     state = status.get("state")
     if not status.get("ok"):
@@ -67,7 +79,8 @@ def look(harness, sid):
 
 
 def wait_idle(harness, sid, timeout_ms, *, sleep=time.sleep) -> str:
-    """``idle`` once the shell reads the booked session's turn as ended, else why it never did."""
+    """``idle`` once the runtime's record and the shell both read the booked session's turn as
+    ended, else why it never was."""
     deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
     attached = time.monotonic()
     while True:
@@ -76,7 +89,7 @@ def wait_idle(harness, sid, timeout_ms, *, sleep=time.sleep) -> str:
         if binding is not None:
             attached = now
             status = session_shell.control(binding, "status")
-            if status.get("ok") and status.get("state") == "idle":
+            if status.get("ok") and status.get("state") == "idle" and not _recorded_busy(binding, sid):
                 return "idle"
         elif now - attached >= GONE_AFTER_SEC:
             return reason
@@ -206,6 +219,9 @@ def command(req, request_path, nonce, *, continuing) -> dict:
         claim, why = clear.claim_clear(request_path, nonce, ready=ready)
         if claim is None:
             return result("queued" if why.startswith("not-idle-") else "skipped", why)
+        if "first_offset" in claim["clear_claim"] and clear.compact_confirmed(claim):
+            # Typing again after a dropped /compact: the session compacted after all.
+            return result("true", new_session=sid)
         outcome, why = _type(seen["binding"], seen["status"], claim, "compact", claim["clear_claim"])
         if outcome == "refused":
             clear.release_refused_compact(claim["seat"]["key"], nonce, claim["clear_claim"])

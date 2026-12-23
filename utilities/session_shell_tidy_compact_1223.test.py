@@ -22,6 +22,7 @@ import session_shell  # noqa: E402
 import session_tidy as st  # noqa: E402
 import session_tidy_clear as clear  # noqa: E402
 import session_tidy_shell  # noqa: E402
+import tidy_transcripts  # noqa: E402
 from fixtures.session_shell_rig import ROOT, SID, AnswerReachesIdleShellTest, ShellRig  # noqa: E402
 
 ENTRY = ROOT / "utilities/session-shell/entry.py"
@@ -222,6 +223,71 @@ class BookedCompactInShellTest(AnswerReachesIdleShellTest):
                 self.assertEqual(again["cleared"], "skipped")
                 clear.cancel(self.seat(harness))
                 rig.stop()
+
+    def test_codex_types_a_dropped_compact_again_only_while_nothing_compacted(self):
+        """A queued notice takes the window as /compact goes in, and Codex drops the command. Typed
+        again after that turn, unless the turn compacted the session itself."""
+        row = lambda payload, kind="response_item": json.dumps({"type": kind, "payload": payload}) + "\n"
+        for compacts_itself, typed in ((True, 1), (False, 2)):
+            with self.subTest(compacts_itself=compacts_itself):
+                rig = self.rig(f"dropped-{typed}", "codex", hooks="")
+                rollout = self.root / f"rollout-{typed}.jsonl"
+                rollout.write_text(row({}, "session_meta"))
+                with mock.patch.object(clear, "_ensure_helper", return_value=(True, "")):
+                    self.assertEqual(self.book("codex"), "clear=scheduled")
+                booked = self.booking("codex")
+                verdicts = []
+
+                def record(line):
+                    with rollout.open("a") as stream:
+                        stream.write(line)
+
+                def count():
+                    return sum("/compact" in json.dumps(note) for note in rig.notes())
+
+                def steward(path, nonce, _pane):
+                    verdict = session_tidy_shell.command(st.read_json(path), path, nonce, continuing=False)
+                    verdicts.append(verdict["cleared"])
+                    if len(verdicts) == 1:
+                        rig.wait(count, "the command never reached the native")
+                        record(row({"type": "message", "role": "user", "content": [{"text": "queued notice"}]}))
+                    elif verdict["cleared"] == "unverified":
+                        record(row({}, "compacted"))
+                    return {key: value for key, value in verdict.items() if value}
+
+                def wait_idle(*_args):
+                    if len(verdicts) == 1:
+                        rig.type("queued notice\r")
+                        rig.wait(lambda: rig.prompts(), "the queued turn never ran")
+                        rig.wait(rig.idle_empty, "the window never rested again")
+                        if compacts_itself:
+                            record(row({}, "compacted"))
+                    return "idle"
+
+                with mock.patch.object(tidy_transcripts, "locate_transcript", return_value=rollout), \
+                        mock.patch.object(session_shell, "_codex_current_root", return_value=True), \
+                        mock.patch.object(session_tidy_shell, "wait_idle", side_effect=wait_idle):
+                    clear.run_helper(booked["seat"]["key"], booked["nonce"], steward=steward,
+                                     continuer=lambda *_args: {"continued": "skipped", "reason": "test"})
+                time.sleep(1)
+                self.assertEqual((count(), len(verdicts)), (typed, 2), verdicts)
+                clear.cancel(self.seat("codex"))
+                rig.stop()
+
+    def test_a_turn_only_the_runtime_records_keeps_the_compact_out(self):
+        """The shell reads the window as resting while the runtime's own record holds a turn."""
+        rig = self.rig("recorded")
+        with mock.patch.object(clear, "_ensure_helper", return_value=(True, "")):
+            self.assertEqual(self.book(), "clear=scheduled")
+        booked = self.booking()
+        path = clear.reservation_path(booked["seat"]["key"])
+        with mock.patch("terminal_surface.native_turn", return_value="working"):
+            verdict = session_tidy_shell.command(booked, path, booked["nonce"], continuing=False)
+            self.assertEqual((verdict["cleared"], verdict["reason"]), ("queued", "not-idle-working"))
+            self.assertEqual(session_tidy_shell.wait_idle("claude", SID, 1500), "timeout")
+        self.assertNotIn("clear_claim", self.booking())
+        self.assertEqual(self.compacts(rig), 0)
+        self.assertEqual(session_tidy_shell.wait_idle("claude", SID, 5000), "idle")
 
     def test_without_a_shell_the_person_types_it(self):
         self.assertEqual(self.book(), "clear=manual hint=/compact")
