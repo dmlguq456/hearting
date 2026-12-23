@@ -8,10 +8,16 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import contextlib
+import fcntl
+import io
 import json
+import pty
 import shutil
+import signal
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -31,9 +37,13 @@ case "$*" in
 --version) echo v24.19.0; exit 0 ;;
 "-p process.execPath") echo "$0"; exit 0 ;;
 *Promise.all*) echo load >> "$FAKE_LOG"; exit 0 ;;
+*cli.js*--dry-run*) echo "  Install location:    $FAKE_BROWSER.d" ;;
 *cli.js*install*)
+  mkdir -p "$TMPDIR/playwright-download-x" "$FAKE_BROWSER.d"
+  [ "$FAKE" != stuck ] || { echo "$TMPDIR" > "$FAKE_LOG.tmp"; sleep 300; }
   echo "browser gc=$PLAYWRIGHT_SKIP_BROWSER_GC path=$PLAYWRIGHT_BROWSERS_PATH" >> "$FAKE_LOG"
-  [ "$FAKE" != browser ] || { echo "Error: getaddrinfo ENOTFOUND cdn.playwright.dev"; exit 1; } ;;
+  [ "$FAKE" != browser ] || { echo "Error: getaddrinfo ENOTFOUND cdn.playwright.dev"; exit 1; }
+  : > "$FAKE_BROWSER.d/INSTALLATION_COMPLETE" ;;
 *launchServer*)
   echo show >> "$FAKE_LOG"
   [ "$FAKE" != libraries ] || {
@@ -46,8 +56,24 @@ esac
 FAKE_NPM = """#!/bin/sh
 echo npm >> "$FAKE_LOG"
 [ "$FAKE" != packages ] || { echo "npm error code ENOTFOUND"; echo "npm error network"; exit 1; }
-[ "$FAKE" != slow ] || { sleep 300 & echo $! > "$FAKE_LOG.child"; wait; }
+[ "$FAKE" != slow ] || { trap '' TERM; sleep 300 & echo $! > "$FAKE_LOG.child"; wait; }
+[ "$FAKE" != late ] || sleep 1
 mkdir -p node_modules/playwright
+: > node_modules/playwright/cli.js
+"""
+# An update: the outer program keeps what the activation prints and kills it a moment after a Ctrl-C.
+PREPARE = """
+import signal, subprocess, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+if sys.argv[1] == "outer":
+    said = subprocess.run([sys.executable, "-B", "-c", sys.argv[2], "inner", *sys.argv[2:]], capture_output=True, text=True)
+    sys.exit(said.returncode)
+from pathlib import Path
+sys.path.insert(0, sys.argv[3])
+import design_tools_install as design
+design.ROOT = Path(sys.argv[4])
+design.ensure()
 """
 
 
@@ -58,7 +84,7 @@ class PreparationTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.tools = self.root / "tools"
         self.tools.mkdir()
-        for name in ("sh", "bash", "env", "git", "python3", "uname", "dirname", "readlink", "mkdir", "sleep"):
+        for name in ("sh", "bash", "env", "git", "python3", "uname", "dirname", "readlink", "mkdir", "sleep", "rm"):
             (self.tools / name).symlink_to(shutil.which(name))
         self.write("node", FAKE_NODE)
         self.write("npm", FAKE_NPM)
@@ -102,6 +128,35 @@ class PreparationTest(unittest.TestCase):
             gap = design.ensure(**kw)
         self.assertEqual((design.gap() or gap) and design.line(design.gap()), gap and design.line(gap))
         return gap and gap.reason
+
+    def said(self, fake="", **kw):
+        """How many lines a preparation gives the person who waits (no terminal here, so on stderr)."""
+        with contextlib.redirect_stderr(io.StringIO()) as shown:
+            self.left(fake, **kw)
+        self.assertEqual(shown.getvalue().count("\n"), shown.getvalue().count("에 필요한 파일을 받는 중입니다."))
+        return shown.getvalue().count("\n")
+
+    def update(self, **kw):
+        """The preparation as an update runs it, in a process group of its own."""
+        return subprocess.Popen([sys.executable, "-B", "-c", PREPARE, "outer", PREPARE, str(SOURCE / "tools/install"),
+                                 str(design.ROOT)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True, **kw)
+
+    def soon(self, what, message):
+        for _ in range(200):
+            if what():
+                return
+            time.sleep(0.1)
+        self.fail(message)
+
+    def child_ended(self):
+        child = int((self.root / "log.child").read_text())
+        try:
+            os.kill(child, 0)  # signal 0 only asks whether this test's own child is there
+        except ProcessLookupError:
+            return True
+        state = Path(f"/proc/{child}/stat")
+        return state.exists() and state.read_text().rsplit(")", 1)[1].split()[0] == "Z"
 
     @property
     def link(self):
@@ -150,21 +205,94 @@ class PreparationTest(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(self.left("slow", deadline=started + 1), "unfinished")
         self.assertLess(time.monotonic() - started, 20)
-        child = int((self.root / "log.child").read_text())
-        for _ in range(50):
-            try:
-                os.kill(child, 0)  # signal 0 only asks whether this test's own child is there
-                state = Path(f"/proc/{child}/stat")
-                if state.exists() and state.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                    break
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        else:
-            self.fail("the download outlived its deadline")
+        self.soon(self.child_ended, "the download outlived its deadline")
         self.assertEqual([p.name for p in design._assets().parent.iterdir()], ["gap.json"])
         self.assertEqual(self.left(deadline=time.monotonic() - 1), "unfinished")
         self.assertIsNone(self.left())
+
+    def test_an_interrupted_update_leaves_no_download_and_no_folder(self):
+        for sign in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(sign.name), mock.patch.dict(os.environ, FAKE="slow"):
+                (self.root / "log.child").write_text("")
+                with self.update() as update:
+                    self.soon(lambda: (self.root / "log.child").read_text().strip(), "npm never started")
+                    os.killpg(update.pid, sign)  # the group this test started: the update and its activation
+                self.soon(self.child_ended, "the download outlived its update")
+                self.soon(lambda: not list(design._assets().parent.iterdir()), "a half-built folder stayed")
+
+    def test_a_browser_download_past_the_deadline_leaves_no_file(self):
+        self.assertEqual(self.left("stuck", deadline=time.monotonic() + 4), "unfinished")
+        folder = Path((self.root / "log.tmp").read_text().strip())
+        self.assertNotEqual(folder, Path(tempfile.gettempdir()))
+        self.assertFalse(folder.exists())
+
+    def test_every_step_of_a_build_shares_one_deadline(self):
+        given, wait = {}, subprocess.Popen.wait
+
+        def recorded(step, timeout=None):
+            given[" ".join(step.args)] = timeout
+            return wait(step, timeout=timeout)
+
+        with mock.patch.object(subprocess.Popen, "wait", recorded):
+            self.left("late", deadline=time.monotonic() + 60)  # npm takes a second of it
+        npm, load = (next(left for name, left in given.items() if part in name) for part in ("npm ci", "Promise.all"))
+        self.assertLessEqual(npm, 60)
+        self.assertLessEqual(load, npm - 1)
+
+    def test_a_download_is_announced_once_and_only_when_there_is_one(self):
+        self.assertEqual(self.said(deadline=time.monotonic() - 1), 0)
+        self.assertEqual(self.said("libraries"), 1)
+        self.assertEqual(self.said("libraries"), 0)  # the packages and the browser are here
+        self.assertEqual(self.said(), 0)
+        self.assertEqual(self.said(), 0)
+        # destructive-ok: reason=reproduce a cleared browser cache; boundary=two files this test's stand-in wrote under its temporary folder
+        (self.root / "headless-shell").unlink()
+        (self.root / "headless-shell.d" / "INSTALLATION_COMPLETE").unlink()  # destructive-ok: reason=as above; boundary=as above
+        self.assertEqual(self.said(), 1)
+
+    def test_the_announcement_reaches_the_terminal_past_an_updater_that_keeps_all_output(self):
+        master, terminal = pty.openpty()
+        self.addCleanup(os.close, master)
+        with self.update(pass_fds=(terminal,),
+                         preexec_fn=lambda: fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)) as update:
+            os.close(terminal)
+            self.assertEqual((update.communicate(timeout=60), update.returncode), (("", ""), 0))
+        self.assertIn("받는 중입니다", os.read(master, 4096).decode())
+
+    def test_two_preparations_at_once_share_what_the_first_one_published(self):
+        for owner, name in ((design.shell.os, "rename"), (design.safe_fs, "atomic_write_symlink")):
+            with self.subTest(name):
+                self.use(self.release("v-" + name, lock=json.dumps(name)))
+                step, theirs = getattr(owner, name), []
+
+                def overtaken(*args, **kw):
+                    first.stop()
+                    self.assertIsNone(design.ensure())  # the other one, from start to end
+                    theirs.append(design._assets().stat().st_ino)
+                    return step(*args, **kw)
+
+                first = mock.patch.object(owner, name, side_effect=overtaken)
+                first.start()
+                self.assertIsNone(self.left())
+                self.assertEqual([design._assets().stat().st_ino], theirs)
+                self.assertFalse([p for p in design._assets().parent.iterdir() if p.name.startswith(".")])
+
+    def test_an_emptied_asset_folder_is_made_again(self):
+        self.assertIsNone(self.left())
+        target = design._assets()
+        for gone in (["node_modules"], ["node_modules", "ready.json"], ["ready.json"],
+                     ["node_modules/playwright/cli.js", "ready.json"]):
+            with self.subTest(gone):
+                for name in gone:
+                    # destructive-ok: reason=reproduce a partly cleared cache; boundary=stand-in packages under this test's temporary folder
+                    shutil.rmtree(target / name) if (target / name).is_dir() else (target / name).unlink()
+                self.assertEqual(design.gap().reason, "unfinished")
+                self.assertIsNone(self.left())
+                self.assertIsNone(design.gap())
+                self.assertEqual([p.name for p in target.parent.iterdir()], [target.name])
+        panel = design.shell.prepare_assets()  # the session panel publishes through the same step
+        (panel / "ready.json").unlink()  # destructive-ok: reason=as above; boundary=as above
+        self.assertTrue(design.shell._ready(design.shell.prepare_assets()))
 
     def test_a_shell_and_a_timer_with_other_browser_folders_do_not_download_twice(self):
         self.assertIsNone(self.left())
@@ -234,6 +362,9 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(result["exit"], installer.EXIT_OK, result["lines"])
         # The updater ends an activation at 300 seconds, so the preparation ends before that.
         self.assertLess(asked[0]["deadline"] - started, 300)
+        with mock.patch.object(design, "ensure", side_effect=lambda **kw: asked.append(kw)):
+            refresh = self.run_command("runtime", "refresh", "--runtime", "codex")
+        self.assertEqual((refresh["exit"], len(asked)), (installer.EXIT_OK, 1))  # an update may refresh each runtime
         _preserved, updater = distribution._activation_report_lines(result)
         verify = self.run_command("verify", "--runtime", "codex")
         for shown in (result["lines"], updater, verify["lines"]):
@@ -313,6 +444,11 @@ class ShippedFilesTest(unittest.TestCase):
         pdf = self.run_tool("sh", self.release / "adapters/codex/tools/design/convert-harness.sh", "pdf", self.page)
         self.assertEqual((pdf.returncode, pdf.stderr.count("\n")), (1, 1))
         self.assertTrue(pdf.stderr.startswith(OFF), pdf.stderr)
+
+    def test_a_skipped_preparation_names_its_variable(self):
+        said = self.run_tool("node", self.release / "tools/design-mcp/server.js", HARNESS_NO_NODE_INSTALL="1")
+        self.assertEqual((said.returncode, said.stderr.count("\n")), (69, 1), said.stderr)
+        self.assertIn(OFF + "HARNESS_NO_NODE_INSTALL=1이 있어", said.stderr)
 
     def test_the_hook_says_one_line_and_never_stops_the_edit(self):
         payload = json.dumps({"tool_input": {"file_path": str(self.page)}})

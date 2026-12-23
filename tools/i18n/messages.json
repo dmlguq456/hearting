@@ -1402,6 +1402,10 @@
    "en": "↳ Work done: {name} — {result}",
    "ko": "↳ 작업 끝: {name} — {result}"
   },
+  "design_tools.fetching": {
+   "en": "design tools (page preview and screenshots): downloading what they need. This can take a few minutes on a slow network.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기)에 필요한 파일을 받는 중입니다. 느린 망에서는 몇 분 걸릴 수 있습니다."
+  },
   "design_tools.gap_browser_download": {
    "en": "design tools (page preview and screenshots) off — the headless browser could not be downloaded{detail}. Run `hearting update` to try again.",
    "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — headless 브라우저를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
@@ -1425,6 +1429,10 @@
   "design_tools.gap_npm": {
    "en": "design tools (page preview and screenshots) off — npm is missing{detail}. Install it, then run `hearting update`.",
    "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — npm이 없습니다{detail}. npm을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_opted_out": {
+   "en": "design tools (page preview and screenshots) off — HARNESS_NO_NODE_INSTALL=1 is set, so their preparation is skipped{detail}. Remove it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — HARNESS_NO_NODE_INSTALL=1이 있어 준비를 건너뜁니다{detail}. 이 변수를 지운 뒤 `hearting update`를 실행하세요."
   },
   "design_tools.gap_packages": {
    "en": "design tools (page preview and screenshots) off — their packages could not be installed{detail}. Run `hearting update` to try again.",
