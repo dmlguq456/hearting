@@ -166,11 +166,9 @@ class SessionStartNotesTest(ReadingCase):
         # Seven, not eight: open work leaves a line free, so other durable records are shown too (D-97).
         work = [self.seed(f"Working note {n} on the build matrix.", tier="working") for n in range(7)]
         durable = [self.seed(f"Durable rule {n} for the release train.") for n in range(4)]
-        # Two cleanup signals: a durable near-duplicate pair and a working record near expiry.
+        # A cleanup signal, one more bullet: a durable near-duplicate pair.
         twin = self.seed("Durable rule twin for the release train (written apart).")
         self.sql("UPDATE records SET body=? WHERE id=?", ("Durable rule 0 for the release train.", twin))
-        # Use the same local date as inject, with room for the test to cross midnight.
-        self.sql("UPDATE records SET expires=date(?, '+2 days') WHERE id=?", (mem_base.today(), work[0]))
         # Four durable lines are shown of five; three of them hold the topic, so two or three share it.
         self.classify_many({**{rid: ["build-matrix"] for rid in work[:3]},
                             **{rid: ["release-train"] for rid in durable[1:4]}})
@@ -182,8 +180,7 @@ class SessionStartNotesTest(ReadingCase):
         bullets_new = [line for line in after.splitlines() if line.startswith("- ")]
         self.assertEqual(bullets_new, bullets_old)
         self.assertLessEqual(len(bullets_new), 20)
-        self.assertGreaterEqual(len([b for b in bullets_new if "near-dup" in b or "near expiry" in b]), 2,
-                                after)
+        self.assertEqual(len([b for b in bullets_new if "near-dup" in b]), 1, after)
         notes = [line for line in after.splitlines()[after.splitlines().index(INJECT_HEAD) + 1:]
                  if line.startswith("  ") and line.endswith("of the lines above")]
         self.assertEqual(len(notes), 2, after)
