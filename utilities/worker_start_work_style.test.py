@@ -108,6 +108,17 @@ class WorkStylePromptTest(unittest.TestCase):
             cmd += ["--topic", topic]
         subprocess.run(cmd, cwd=self.repo, check=True, capture_output=True, env=dict(os.environ))
 
+    @classmethod
+    def records(cls, prompt):
+        """``[(body or title, its title)]`` of the records a prompt carries; a body's title is its id."""
+        out = []
+        for line in cls.section(prompt).splitlines():
+            if line.startswith("## ["):
+                out.append(("body", line.split()[2]))
+            elif line.startswith("- ["):
+                out.append(("title", " ".join(line.split(" · matched: ")[0].split()[3:])))
+        return out
+
     @staticmethod
     def section(prompt):
         start = prompt.index(SECTION)
@@ -164,7 +175,7 @@ class WorkStylePromptTest(unittest.TestCase):
                                   route=sibling)
             self.assertIn("WS-FIELD-CODE", solo, harness)
             lead, _ = self.prompt(harness, unit=None, worker_type="owner", depth=1, node="", route=conductor)
-            self.assertNotIn(SECTION, lead, harness)
+            self.assertEqual([kind for kind, _ in self.records(lead)], ["title", "title"], harness)
             frame, _ = self.prompt(harness, unit=None, worker_type="frame", depth=1, node="frame", route=hinted)
             self.assertIn("WS-FIELD-DOCS", frame, harness)        # the caller's field hint
             self.assertNotIn("WS-FIELD-CODE", frame)
@@ -230,7 +241,7 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertNotIn("WS-FIELD-CODE", frame)
             self.assertEqual(frame.count(SECTION), 1)
 
-    def test_a_one_shot_owner_gets_the_field_records_and_a_conductor_none(self):
+    def test_a_one_shot_owner_gets_the_field_records_and_a_conductor_only_the_shared_rules(self):
         one_shot = self.route(nodes=[{"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
         conductor = self.route(nodes=[{"id": "plan", "dispatch_depth": 2}])
         for harness in HARNESSES:
@@ -240,8 +251,9 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertNotIn("WS-UNIT", solo)
             self.assertLess(solo.index(SECTION), solo.index("Assignment:"))
             lead, _ = self.prompt(harness, unit=None, worker_type="owner", depth=1, node="", route=conductor)
-            self.assertNotIn(SECTION, lead, harness)
-            self.assertNotIn("WS-FIELD-CODE", lead)
+            self.assertEqual(self.records(lead), [("title", "report format html"), ("title", "untagged habit")],
+                             harness)
+            self.assertNotIn("field:", self.section(lead))
 
     def test_a_declared_unit_gets_old_and_new_records_once(self):
         route = self.route()
@@ -253,14 +265,36 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertLess(prompt.index("WS-REPORT-UNIT"), prompt.index("WS-REPORT-QUERY"))
             self.assertIn("format follows these conventions", prompt)
 
+    def test_a_worker_no_label_matches_gets_the_users_shared_rules_the_same_in_every_harness(self):
+        self.add("WS-EVERYONE say what was not checked.", "audience:all")
+        self.add("WS-MAIN-ONLY ask in the panel.", "audience:main")
+        lab = self.route(field="lab")              # no record carries unit general/explore or field lab
+        conductor = self.route(nodes=[{"id": "plan", "dispatch_depth": 2}])
+        for kwargs in (dict(unit="general/explore", worker_type="support", route=lab, node="unit"),
+                       dict(unit=None, worker_type="owner", depth=1, node="", route=conductor)):
+            sections = set()
+            for harness in HARNESSES:
+                prompt, _ = self.prompt(harness, **kwargs)
+                section = self.section(prompt)
+                sections.add(section)
+                self.assertIn("matched: audience:all", section)
+                self.assertIn("  WS-EVERYONE say what was not checked.", section)
+                self.assertNotIn("WS-MAIN-ONLY", prompt)
+                self.assertEqual([title for kind, title in self.records(prompt) if kind == "title"],
+                                 ["report format html", "untagged habit"])
+                # the reader sees reference material before the task, never a task
+                self.assertLess(prompt.index(SECTION), prompt.index("Assignment:"))
+                self.assertIn("reference only; apply only what fits your assignment", section)
+                self.assertIn("not overriding the assignment", section)
+            self.assertEqual(len(sections), 1)
+
     def test_no_record_or_a_failing_mem_leaves_the_prompt_byte_for_byte_as_it_was(self):
-        route = self.route(field="lab")            # no record carries unit qa/test or field lab
+        route = self.route(field="lab")
         broken = self.tmp / "broken-store"
         broken.write_text("not a directory")
         for harness in HARNESSES:
-            for store in (None, broken, self.tmp / "missing"):
-                env = {"MEM_STORE": str(store)} if store else {}
-                with mock.patch.dict(os.environ, env):
+            for store in (broken, self.tmp / "missing"):
+                with mock.patch.dict(os.environ, {"MEM_STORE": str(store)}):
                     now, _ = self.prompt(harness, unit="qa/test", worker_type="review", route=route, node="test")
                     before, _ = self.prompt(harness, unit="qa/test", worker_type="review", route=route, node="test",
                                             before=True)

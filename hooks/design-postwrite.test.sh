@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A direct run re-enters under tools/run-tests.py isolation (no real HOME, state, herdr or tmux).
 [ -n "${HEARTING_TEST_ISOLATED:-}" ] || exec python3 "$(dirname -- "$0")/../tools/run-tests.py" --direct-run bash "$0" "$@"
-# Regression: design-postwrite.sh in hook mode must stay silent for non-design edits and
-# for an unusable node, and surface only the checker's exit 2.
+# Regression: design-postwrite.sh in hook mode must stay silent for non-design edits, say one
+# line without stopping the edit when Node, a package or the browser is missing, and stop only
+# for the checker's exit 2.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -18,17 +19,18 @@ bad() { FAIL=$((FAIL+1)); printf '  BAD %s\n' "$1"; }
 # A PATH holding only what the hook itself needs, with no node.
 BASE="$TMP/base"
 mkdir -p "$BASE"
-for tool in bash dirname cat; do ln -s "$(command -v "$tool")" "$BASE/$tool"; done
+for tool in bash dirname cat python3; do ln -s "$(command -v "$tool")" "$BASE/$tool"; done
 
 # A stub node that exits with a chosen status and prints a marker on stderr.
 stub_node() { # <dir> <exit-code>
   mkdir -p "$1"
-  printf '#!/bin/sh\ncat >/dev/null\necho "stub-node ran" >&2\nexit %s\n' "$2" > "$1/node"
+  printf '#!/bin/sh\n[ "$1" != --version ] || { echo v24.0.0; exit 0; }\ncat >/dev/null\necho "stub-node ran" >&2\nexit %s\n' "$2" > "$1/node"
   chmod +x "$1/node"
 }
 stub_node "$TMP/node2" 2
 stub_node "$TMP/node1" 1
 stub_node "$TMP/node0" 0
+stub_node "$TMP/node69" 69
 
 DESIGN='{"tool_name":"Write","tool_input":{"file_path":"/p/designs/home/preview.html","content":"x"}}'
 PLAIN='{"tool_name":"Write","tool_input":{"file_path":"/p/src/notes.md","content":"x"}}'
@@ -58,8 +60,8 @@ else
 fi
 
 run - "$DESIGN"
-if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ]; then
-  ok "design payload with node missing exits 0 silently"
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ "$(grep -c 'Node 20.9.0' "$TMP/err")" = 1 ] && [ "$(wc -l <"$TMP/err")" = 1 ]; then
+  ok "design payload with node missing exits 0 with one line"
 else
   bad "design payload with node missing: rc=$rc err=$(cat "$TMP/err")"
 fi
@@ -83,6 +85,13 @@ if [ "$rc" = 0 ] && [ ! -s "$TMP/err" ]; then
   ok "node exit 1 (cannot run checker) exits 0 silently"
 else
   bad "node exit 1: rc=$rc err=$(cat "$TMP/err")"
+fi
+
+run "$TMP/node69" "$DESIGN"
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/err")" = 'stub-node ran' ]; then
+  ok "node exit 69 (packages or browser missing) passes its line on and exits 0"
+else
+  bad "node exit 69: rc=$rc err=$(cat "$TMP/err")"
 fi
 
 run "$TMP/node0" "$DESIGN"

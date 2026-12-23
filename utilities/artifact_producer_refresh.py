@@ -1106,6 +1106,9 @@ def _keep_prescan_digests(root: Path, cycle_id: str, prescan: _Prescan) -> None:
     try:
         state = _read_refresh_state(root, cycle_id)
         files = dict(state.get("files", {}))
+        if prescan.directory is not None and _path_entry_present(prescan.directory / "manifest.json"):
+            # Closed: its raw data outside (`/...`, `_read_outside_raw_data`) is not read again.
+            files = {rel: row for rel, row in files.items() if not rel.startswith("/")}
         for rel, digest, _size in prescan.facts:
             if rel in prescan.fingerprints:
                 files[rel] = [*prescan.fingerprints[rel], digest]

@@ -1036,6 +1036,60 @@ class WritePathTest(MetaBase):
         self.assertEqual(ctx.exception.code, "admission-busy")
         self.assertEqual(files_of(self.root), before)
 
+    def cycle_reads(self, write, before_lock=lambda: None):
+        """`(read before the lock, read while it is held)`: the cycle record names, for one write."""
+        import artifact_admission as adm
+        read, acquire, release = P._read_json, adm._acquire_lock, adm._release_lock
+        seen, held = ([], []), []
+
+        def counted(path):
+            if Path(path).parent.name == "cycles":
+                seen[len(held)].append(Path(path).stem)
+            return read(path)
+
+        def acquired(*args, **kwargs):
+            before_lock()
+            lock = acquire(*args, **kwargs)
+            held.append(1)
+            return lock
+
+        def released(*args, **kwargs):
+            held.clear()
+            return release(*args, **kwargs)
+
+        with patch_split(P, "_read_json", side_effect=counted), \
+                mock.patch.object(adm, "_acquire_lock", acquired), mock.patch.object(adm, "_release_lock", released):
+            write()
+        return seen
+
+    def test_a_write_reads_the_cycle_records_before_it_takes_the_admission_lock(self):
+        self.vocab("CMD")
+        everything = sorted(c for campaign in (self.A, self.B, self.G) for c in campaign["cycles"])
+        outside, inside = self.cycle_reads(lambda: self.judge(self.A))
+        self.assertEqual((sorted(outside), inside), (everything, []))
+        self.assertEqual(self.meta(self.A)["cycles"][self.A["cycles"][0]]["title"], "모델 제목 0")
+
+    def test_a_cycle_record_replaced_or_added_before_the_lock_is_read_again_under_it(self):
+        self.vocab("CMD")
+        cycle = self.A["cycles"][0]
+        self.set(self.A, cycle, title="옮길 것")
+        records = P.cycle_record_path(self.root, cycle).parent
+        added = cycle[:-4] + ("0000" if cycle[-4:] != "0000" else "1111")
+
+        def another_process():
+            for name in (cycle, added):
+                record = json.loads((records / f"{cycle}.json").read_text(encoding="utf-8"))
+                record.update(cycle_id=name, campaign_id=self.B["campaign_id"])
+                P._write_atomic(records / f"{name}.json", json.dumps(record).encode(), 0o600)
+
+        def write():
+            self.set(self.B, added, title="새로 생긴 것")
+        _outside, inside = self.cycle_reads(write, another_process)
+        self.assertEqual(sorted(inside), sorted([cycle, added]))
+        self.assertNotIn(cycle, self.meta(self.A)["cycles"])
+        entries = self.meta(self.B)["cycles"]
+        self.assertEqual((entries[cycle]["title"], entries[added]["title"]), ("옮길 것", "새로 생긴 것"))
+
     def locked(self):
         import artifact_admission as adm
         outer = self
@@ -1148,6 +1202,29 @@ class ReadOnlyTest(MetaBase):
 
 
 class CommandTest(MetaBase):
+    def test_the_archive_mark_comes_off_with_the_command_that_put_it_on(self):
+        def mark(value, *argv):
+            code, result = self.cli("set", "--artifact-root", str(self.root), "--campaign", self.A["campaign_id"],
+                                    "--presentation-kind", value, *argv)
+            self.assertEqual(code, 0, result)
+            return self.meta(self.A)["campaign"]
+
+        self.set(self.A, title="기록 묶음")
+        before = mark("none")  # nothing to take off
+        self.assertEqual(mark("archive_bundle")["presentation_kind"], "archive_bundle")
+        self.assertEqual(mark("none", "--reason", "다시 보통 캠페인으로"), before)
+        raw = self.raw_meta_path(self.A).read_bytes()
+        mark("none")
+        self.assertEqual(self.raw_meta_path(self.A).read_bytes(), raw)
+        # Lines of one second carry no order of their own.
+        changes = {e["operation"]: e for e in self.events() if e["field"] == "campaign.presentation_kind"}
+        self.assertEqual(sorted(changes), ["add", "delete"])
+        off = changes["delete"]
+        self.assertEqual((off["before"], off["after"], off["reason"]),
+                         ({"value": "archive_bundle"}, {"value": None}, "다시 보통 캠페인으로"))
+        with self.assertRaisesRegex(M.MetaError, "presentation-model-forbidden"):
+            self.set(self.A, by="model", presentation_kind=None)
+
     def test_show_set_release_and_branches_through_the_command(self):
         code, out = self.cli("branches", "add", "--artifact-root", str(self.root), "--code", "CMD", "--label", "명령어")
         self.assertEqual((code, out["status"]), (0, "applied"))

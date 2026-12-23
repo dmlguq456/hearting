@@ -155,7 +155,8 @@ from dispatch_contract_process import (  # noqa: F401
     _declared_supervisor_lease_metadata, _denied_process_cgroup,
     _denied_process_outside_attempt, _detached_group_drain_receipt, _foreground_reap_receipt,
     _forked_across_uid_boundary, _in_user_manager_scope, _namespace_extinct_quiescence,
-    _open_supervisor_lease, _parent_leader_pids, _PID_NAMESPACE_LINK,
+    _open_supervisor_lease, _outside_launch_user_namespace, _outside_observer_user_namespace,
+    _parent_leader_pids, _PID_NAMESPACE_LINK,
     _portable_cleanup_receipt, _portable_teardown_receipt_digest, _post_exit_receipt_reason,
     _proc_observation, _process_group_from_scan, _PROCESS_TABLE_SCAN,
     _procfs_root_namespace_member, _recorded_launch_cgroup, _recorded_pid_namespace_state,
@@ -178,7 +179,7 @@ from dispatch_contract_process import (  # noqa: F401
     orphan_unobservable, process_environ,
     process_observation, process_start_ticks, process_state, process_table_scan_outside,
     process_table_scan_scope,
-    process_unified_cgroup, ProcessTableScan, prove_attempt_quiescence,
+    process_unified_cgroup, process_user_namespace_identity, ProcessTableScan, prove_attempt_quiescence,
     quiescence_record_scope,
     recorded_pid_namespace_state, remove_supervisor_lease, residue_live_pids,
     resolve_parent_extinction, runtime_ancestry_binding, scan_process_table,
@@ -191,6 +192,7 @@ from dispatch_contract_review import (  # noqa: F401
     review_holder_disposition, review_lease_record_digest, review_output_binding_digest,
     review_output_write_authorized, validate_review_output_binding,
 )
+from dispatch_registry_cache import registry_file_lines
 from dispatch_contract_governor import (  # noqa: F401
     _governor_json, _GOVERNOR_WITNESS_HANDLES, _governor_witness_key, _return_governor_witness,
     _validate_replica_reservation, cancel_governor_reservation, governor_refusal_fields,
@@ -365,7 +367,7 @@ def ensure_terminal_claim_absent(jobs: str | Path, route_id: str,
     # fence belongs to its registered owner. Resolve that identity under the
     # caller's jobs lock instead of probing a child-named fence that cannot exist.
     identities = {owner_attempt_id}
-    for line in Path(jobs).read_text(encoding="utf-8").splitlines():
+    for line in registry_file_lines(jobs, errors="strict"):
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -592,6 +594,8 @@ def spawn_claimed_attempt(
                 if previous not in lineage:
                     lineage.append(previous)
                 identity["owner_identity_lineage"] = "+".join(lineage)
+                if initial[3].get("launch_user_ns") != identity.get("launch_user_ns"):
+                    identity["launch_user_ns"] = ""  # no one namespace holds both leaders' descendants
             prepared = _prepare_attempt_launch(
                 jobs, attempt_id, parent_binding=parent_binding, respawn_of=respawn_of,
                 preclaim=preclaim, expected_fields=initial[2])
@@ -792,7 +796,7 @@ def claim_attempt_row(
         raise DispatchContractError("attempt-row-identity-mismatch", attempt_id)
     ensure_global_registry_writable(jobs)
     with _launch_serialization_lock(jobs, attempt_id), _launch_completion_reads() as reads:
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         parsed = _RegistryParse()
         from dispatch_replacement import replacement_row
         row, replacement = replacement_row(jobs, lines, row)
@@ -859,7 +863,7 @@ def _commit_attempt_row(
     lock_path = Path(f"{jobs}.lock")
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         rows = parsed.rows(lines)
         # Arbitrary external callbacks have already run. Pin their input and
         # the prepared lineage, then run only fresh local census/fence checks.

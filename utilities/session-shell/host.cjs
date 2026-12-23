@@ -898,7 +898,7 @@ function listItems(v,most=3){return (Array.isArray(v?.items)?v.items:[]).filter(
 function listCounts(v){const c=v?.counts;if(!c||typeof c!=='object')return null;const out={};
   for(const name of BACKLOG_KINDS){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=c[name];}
   for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
-  for(const name of ['topics','items'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
+  for(const name of ['topics','items','installed'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];   // (12-23 `installed`: not in the others)
   return out;}
 function listTotal(v,items){return Math.max(items.length,Number.isInteger(v?.total)&&v.total>=0?v.total:0);}
 function statusDoc(){
@@ -3395,11 +3395,13 @@ async function request(req) {
     return {ok:true,sent:bytes.length};
   }
   const codexFirst=()=>firstInput()&&req.claim?.first_input===true;
-  if(req.op!=='inject'||harness==='codex'&&!codexFirst())return {ok:false,reason:'unsupported-operation',not_started:true};
+  // A booked tidy (`session_tidy_shell`) types a command every harness takes, Codex's too.
+  const tidy=req.claim?.tidy;
+  if(req.op!=='inject'||harness==='codex'&&!codexFirst()&&!tidy)return {ok:false,reason:'unsupported-operation',not_started:true};
   if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
   if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
   if(deliveries.has(req.ref))return {ok:true,duplicate:true,state:deliveries.get(req.ref)};
-  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode&&(harness!=='codex'||codexFirst());
+  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode&&(harness!=='codex'||codexFirst()||!!tidy);
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
   const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state,...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},firstInput());
@@ -3408,7 +3410,9 @@ async function request(req) {
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;composer.sent();queueDisplay();queueProjection();
+  // A booked /compact is a local command: it starts no turn and sends no turn event, so the window
+  // is not `submitting` for it (as with the person's own Enter).
+  currentDelivery=req.ref;if(tidy!=='compact')state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;composer.sent();queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter

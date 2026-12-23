@@ -123,8 +123,8 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
     unreadable/racing parent, a missing temp fd, or a broken sidecar simply
     leaves no entry and the next reader does the full read it always did.
     """
-    from dispatch_registry_cache import (common_prefix_line_aligned, record_lineage,
-                                         registry_key)
+    from dispatch_registry_cache import (common_prefix_line_aligned, hold_registry_write,
+                                         record_lineage, registry_key)
     data = ("\n".join(lines) + "\n").encode("utf-8")
     parent_key = child_key = anchor = None
     prefix = 0
@@ -158,6 +158,7 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
         # would never match the path key a later reader observes.
         try:
             child_key = registry_key(fd)
+            hold_registry_write(jobs, parent_key, child_key, data, fd, appended=False)
         finally:
             os.close(fd)
             fd = -1
@@ -182,7 +183,7 @@ def _atomic_registry_replace(jobs: Path, lines: list[str]) -> None:
 
 def _append_registry_rows(jobs: Path, rows: list[str]) -> None:
     """Append complete rows under the existing writer protocol and record lineage."""
-    from dispatch_registry_cache import record_lineage, registry_key
+    from dispatch_registry_cache import hold_registry_write, record_lineage, registry_key
     if not rows:
         return
     parent_key = child_key = anchor = None
@@ -213,6 +214,9 @@ def _append_registry_rows(jobs: Path, rows: list[str]) -> None:
         os.fsync(registry.fileno())
         try:
             child_key = registry_key(os.fstat(registry.fileno()))
+            hold_registry_write(jobs, parent_key, child_key,
+                                "".join(row + "\n" for row in rows).encode("utf-8"),
+                                registry.fileno(), appended=True)
         except OSError:
             child_key = None
     if parent_key is not None and child_key is not None and anchor is not None:

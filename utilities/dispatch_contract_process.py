@@ -355,7 +355,7 @@ def pidfd_open(pid: int, flags: int = 0) -> int:
     return fd
 
 
-LAUNCH_CGROUP_METADATA_KEYS = ("launch_cgroup_b64", "launch_cgroup_ns")
+LAUNCH_CGROUP_METADATA_KEYS = ("launch_cgroup_b64", "launch_cgroup_ns", "launch_user_ns")
 # macOS: a launchd coalition stands where a cgroup does (`process_row.coalition`).
 _COALITION_NAMESPACE = "coalition"
 
@@ -398,9 +398,35 @@ def launch_cgroup_values(path: str, namespace: str) -> dict[str, str]:
 
 
 def process_launch_cgroup(pid: int) -> dict[str, str]:
-    """Where a fenced, not-yet-released leader runs: its unified cgroup and the observer's cgroup namespace."""
+    """Where a fenced, not-yet-released leader runs: its unified cgroup, the observer's cgroup
+    namespace, and its own user namespace."""
 
-    return launch_cgroup_values(process_unified_cgroup(pid), process_cgroup_namespace_identity() or "")
+    values = launch_cgroup_values(process_unified_cgroup(pid), process_cgroup_namespace_identity() or "")
+    user_namespace = process_user_namespace_identity(pid)
+    return {**values, "launch_user_ns": user_namespace} if user_namespace else values
+
+
+def process_user_namespace_identity(pid: int | str = "self") -> str:
+    """The user namespace inode, or "" (macOS, or a process outside this observer's namespace)."""
+
+    try:
+        return os.readlink(f"/proc/{pid}/ns/user")
+    except OSError:
+        return ""
+
+
+def _outside_observer_user_namespace(entry: Path) -> bool:
+    """Whether this process's user namespace is neither this observer's nor one below it.
+
+    `uid_map` stays readable where `environ` is refused, and names the ids a namespace stands on
+    as this observer sees them. A namespace below this one can stand only on ids mapped here, so
+    one that stands on an id unmapped here (it reads 4294967295) encloses this one or is beside it."""
+
+    try:
+        lines = (entry / "uid_map").read_text(encoding="utf-8").splitlines()
+        return any(line.split()[1] == "4294967295" for line in lines)
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def _recorded_launch_cgroup(metadata) -> tuple[str, str]:
@@ -1300,6 +1326,7 @@ class ProcessTableScan:
     tag_access_errors: tuple[tuple[int, str, str], ...] = ()
     tag_access_cgroups: tuple[tuple[tuple[int, str], str], ...] = ()
     tag_access_ancestors: tuple[tuple[tuple[int, str], _TaggedAncestor], ...] = ()
+    tag_access_outside: frozenset[int] = frozenset()   # denied pids `_outside_observer_user_namespace`
     taken: int | None = None      # `process_start_ticks` of a process born as the walk began
 
 
@@ -1340,6 +1367,7 @@ def scan_process_table() -> ProcessTableScan:
     tag_access_errors: list[tuple[int, str, str]] = []
     tag_access_cgroups: list[tuple[tuple[int, str], str]] = []
     tag_access_ancestors: list[tuple[tuple[int, str], _TaggedAncestor]] = []
+    tag_access_outside: set[int] = set()
     taken = _start_token_now()
     try:
         entries = tuple(Path("/proc").iterdir())
@@ -1410,6 +1438,8 @@ def scan_process_table() -> ProcessTableScan:
                     ancestor = _readable_tagged_ancestor(entry, stable_start)
                     if ancestor is not None:
                         tag_access_ancestors.append(((pid, stable_start), ancestor))
+                    if _outside_observer_user_namespace(entry):
+                        tag_access_outside.add(pid)
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1428,6 +1458,7 @@ def scan_process_table() -> ProcessTableScan:
         tag_access_errors=tuple(tag_access_errors),
         tag_access_cgroups=tuple(tag_access_cgroups),
         tag_access_ancestors=tuple(tag_access_ancestors),
+        tag_access_outside=frozenset(tag_access_outside),
         taken=taken,
     )
 
@@ -1600,7 +1631,8 @@ def _tagged_descendants_from_scan(
     blocking = [(pid, reason) for pid, start, reason in scan.tag_access_errors
                 if pid not in excluded_pids and (pid, start) not in told and not _denied_process_outside_attempt(
                     start, metadata, host_complete=host_complete,
-                    cgroup=cgroups.get((pid, start), ""), ancestor=ancestors.get((pid, start)))]
+                    cgroup=cgroups.get((pid, start), ""), ancestor=ancestors.get((pid, start)),
+                    outside=pid in scan.tag_access_outside)]
     if blocking:
         return ProcessGroupObservation("unverifiable", (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
@@ -1843,6 +1875,16 @@ def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
     return not inside(launch, cgroup) and not inside(cgroup, launch)
 
 
+def _outside_launch_user_namespace(outside: bool, metadata) -> bool:
+    """A process outside this observer's user namespace is no descendant of an attempt launched in that same one.
+
+    A process enters only namespaces below its own and never comes back up (user_namespaces(7)).
+    An attempt launched outside and judged from inside records another namespace, so it still waits."""
+
+    return bool(outside and metadata.get("launch_user_ns")
+                and metadata["launch_user_ns"] == process_user_namespace_identity())
+
+
 def _lineage_empty_fact(metadata: dict[str, str]) -> bool:
     """The exact gone leader, a subreaper governor, saw no child left (ECHILD) and was never respawned."""
     pid, start = metadata.get("pid", ""), metadata.get("pid_start", "")
@@ -1853,10 +1895,11 @@ def _lineage_empty_fact(metadata: dict[str, str]) -> bool:
 
 def _denied_process_outside_attempt(
     start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = "",
-    ancestor: _TaggedAncestor | None = None,
+    ancestor: _TaggedAncestor | None = None, outside: bool = False,
 ) -> bool:
     """A denied process born before this exact local child, running in a systemd service
-    unit disjoint from the cgroup recorded at launch, or hanging under another attempt's
+    unit disjoint from the cgroup recorded at launch, living outside the user namespace recorded
+    at launch (`_outside_launch_user_namespace`), or hanging under another attempt's
     process born after that child (`_younger_other_attempt_ancestor`), is not its descendant."""
     if not metadata.get('pid') and metadata.get('launch_outcome') in {'never-launched', 'reaped-before-publish'}:
         return True  # atomic fenced outcome: no payload could create a descendant
@@ -1875,6 +1918,8 @@ def _denied_process_outside_attempt(
     if _lineage_empty_fact(metadata):
         return True
     if _service_cgroup_outside_launch(cgroup, metadata):
+        return True
+    if _outside_launch_user_namespace(outside, metadata):
         return True
     if _younger_other_attempt_ancestor(ancestor, metadata):
         return True
@@ -1903,7 +1948,8 @@ def attempt_tagged_descendants(
     UID, a fork by a live parent under another real UID (`_forked_across_uid_boundary`),
     an adjacent stable birth earlier than this exact local child, a systemd
     `.service` unit disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
-    same cgroup namespace), or a nearest readable ancestor, reached over denied same-UID
+    same cgroup namespace), a user namespace outside the one recorded at launch when this observer
+    is in that same one (`launch_user_ns`), or a nearest readable ancestor, reached over denied same-UID
     parents, that carries another attempt's tag, names this attempt nowhere and was born after
     this exact local child, when no process on that walk, the ancestor included, is a zombie,
     is exiting or could have adopted it (`_readable_tagged_ancestor`), excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
@@ -1970,7 +2016,8 @@ def attempt_tagged_descendants(
                 if reason:
                     access_errors.append((int(entry.name), stable_start, reason,
                                           _denied_process_cgroup(entry, stable_start),
-                                          _readable_tagged_ancestor(entry, stable_start)))
+                                          _readable_tagged_ancestor(entry, stable_start),
+                                          _outside_observer_user_namespace(entry)))
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1990,9 +2037,9 @@ def attempt_tagged_descendants(
         return ProcessGroupObservation(
             "unverifiable", (), "observer-namespace-mismatch"
         )
-    blocking = [(pid, reason) for pid, start, reason, cgroup, ancestor in access_errors
+    blocking = [(pid, reason) for pid, start, reason, cgroup, ancestor, outside in access_errors
                 if not _denied_process_outside_attempt(
-                    start, metadata, host_complete=host_complete, cgroup=cgroup, ancestor=ancestor)]
+                    start, metadata, host_complete=host_complete, cgroup=cgroup, ancestor=ancestor, outside=outside)]
     if blocking:
         return ProcessGroupObservation('unverifiable', (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")

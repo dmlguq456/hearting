@@ -78,7 +78,7 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "d06d03e9406c69a6d152d7c828ae6f271f5a3bf6588790d6d7b9d8509b7df964",
     ),
     ("autopilot-lab", ('eval',)): (
-        "57a8d1b68a185d2c68aa2a67fd1a11ea0e928017b7cd30018c9ebb5edc544eb8",
+        "dc28c8be4c16108fece1ad81c0cdbcb9d2a3a922505075be1c7f02e74c85f6e9",
         "0a81c46ba217f0b843cf8f2b2386c8fe1412c0029f59b3c112f13b1f7e19edda",
     ),
     # The base recipe retains the legacy preview gate; scoped new compiles

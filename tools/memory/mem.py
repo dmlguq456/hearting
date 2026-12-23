@@ -3123,18 +3123,19 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     return shown_rows
 
 
-_BOOTSTRAP_LABEL_RANK = {"unit": 0, "field": 1}
 _BOOTSTRAP_LOOKUP_SECONDS = 3.0
 # Conditions a record may state with its labels. A worker answers each kind it knows; a kind it
 # does not know (a single owner has no unit, a frame has no field) never rules a record out.
-_BOOTSTRAP_AXES = ("unit", "field", "repo")
+# Every worker answers ``audience:all``, so a record for a person's own window alone never reaches one.
+_BOOTSTRAP_AXES = ("unit", "field", "repo", "audience")
 _BOOTSTRAP_ORIGIN_TAG = "preference-origin:"
 _BOOTSTRAP_ORIGIN_RANK = {"direct": 0, "observed": 2}  # a record with no origin ranks between
 _BOOTSTRAP_TITLE_LINES = 8
-_BOOTSTRAP_TITLE_CHARS = 100
+_BOOTSTRAP_TITLE_BYTES = 130    # about 42 Korean letters
 _BOOTSTRAP_COLLECT = 32      # qualifying records read per lookup: bodies, titles and the count behind them
 _BOOTSTRAP_COUNT_LINE_BYTES = len("(+999 more matching records not listed)\n")
-# The fence both bootstrap queries share; bind (project, today) in this order.
+# The fence of a reference a worker already holds (``reach`` fences what is chosen for it); bind
+# (project, today) in this order.
 _BOOTSTRAP_FENCE_SQL = (
     "AND r.status='active' "
     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
@@ -3147,7 +3148,7 @@ _BOOTSTRAP_FENCE_SQL = (
 def _bootstrap_origin(raw_tags):
     """``direct`` / ``observed`` from a record's tags, else ``""`` (a record written before origins)."""
     try:
-        tags = json.loads(raw_tags) if raw_tags else []
+        tags = raw_tags if isinstance(raw_tags, list) else json.loads(raw_tags) if raw_tags else []
     except (TypeError, ValueError):
         return ""
     found = {t[len(_BOOTSTRAP_ORIGIN_TAG):] for t in tags if isinstance(t, str)
@@ -3185,7 +3186,7 @@ def _bootstrap_matched(stated, known):
 
 
 def _bootstrap_known(labels, project):
-    """What a worker answers with: its labels by kind, and its project as a ``repo:`` value.
+    """What a worker answers with: its labels by kind, ``audience:all``, and its project as a ``repo:`` value.
 
     The project matches the digest form every current write stores. A raw ``repo:<key>`` (from a writer
     without the digest) matches only when it is shorter than the 160-character topic cap: a stored
@@ -3195,6 +3196,7 @@ def _bootstrap_known(labels, project):
         known.setdefault(label.casefold().split(":", 1)[0], set()).add(label.casefold())
     raw = "repo:" + project
     known["repo"] = {repo_topic(project), *([raw] if len(raw) < 160 else [])}
+    known["audience"] = {"audience:all"}
     return known
 
 
@@ -3239,7 +3241,10 @@ def _reference_recipient_matches(topics, known, main_session, owner_field_only=F
 
 
 def _reference_headline(headline):
-    return " ".join(str(headline or "").split())[:120]
+    """A title on one line of at most 120 characters. A cut one ends in ``…``, since a sentence may say
+    "do not" at its end; a second pass changes nothing."""
+    clean = " ".join(str(headline or "").split())
+    return clean if len(clean) <= 120 else clean[:119].rstrip() + "…"
 
 
 def reference_snapshot(ids, *, project, labels, main_session=False, strict=False, owner_field_only=False,
@@ -3454,29 +3459,36 @@ def bootstrap_clean_body(body, per_record_bytes=1600):
     return clean
 
 
+def bootstrap_title(headline):
+    """A record's title exactly as a worker prompt carries it: ``_reference_headline`` within its bytes."""
+    clean = _reference_headline(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or ""))
+    if len(clean.encode("utf-8")) <= _BOOTSTRAP_TITLE_BYTES:
+        return clean
+    return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
+
+
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
-                      per_record_bytes=1600, topics=None):
-    """Return bounded preference bodies for a unit-declared worker bootstrap.
+                      per_record_bytes=1600, topics=None, turn=""):
+    """Return the bounded preference text of a worker's first prompt.
 
     Runtime-only and read-only: it opens the database with ``mode=ro`` and never
     calls ``get_con``, ``_touch_records``, ``_append_recall_event`` or
-    ``_write_recall_receipt``. Query groups rank in the given order; the type
-    fence selects instruction-bearing records by purpose, not by content
-    relevance. ``topics`` are exact capsule labels (``unit:<family/name>``,
-    ``field:<name>``). A record, whether found by label or by query, qualifies when
-    every condition it states (unit, field, ``repo:<project key>``) holds for the
-    worker: one value of a kind is enough, and a kind the worker has no label for does
-    not rule it out (the project is always known). Labelled records come first, ranked
-    direct instruction, then no stated origin, then observation; inside a rank unit
-    labels before field labels, then strength and update order; query groups fill the
-    rest, every hit judged in rank order (no fixed window before the conditions). Bodies
-    stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
-    whole title-and-ID line, with an exact count of the qualifying records not listed,
-    inside the same byte cap. Bodies are indented two spaces so a body line is never a
-    record line.
-    Every record line says what it matched. Any failure, or a lookup past three
-    seconds, returns an empty string.
+    ``_write_recall_receipt``. ``reach.worker`` chooses (memory-system D-97): the
+    records for everyone, those labelled for this work (``topics`` are exact capsule
+    labels, ``unit:<family/name>`` and ``field:<name>``; ``turn`` names the piece of
+    work), and the user's latest shared preferences, so a worker without any label
+    gets the first and the last. Query groups fill the rest in the given order, every
+    hit judged by the same conditions in rank order (no fixed window before them). The
+    type fence selects instruction-bearing records by purpose, not by content relevance.
+
+    Bodies stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
+    whole title-and-ID line, with an exact count of the qualifying records not listed.
+    The latest preferences are title lines of their own, last, and up to a quarter of the
+    same byte cap is kept for them. Bodies are indented two spaces so a body line is never
+    a record line. Every record line says why it is there. Any failure, or a lookup past
+    three seconds, returns an empty string.
     """
+    import reach
     limit = max(1, min(int(limit), BOOTSTRAP_MAX_RESULTS))
     labels = [t.casefold() for t in _normalize_capsule_list(list(topics or []))]
     # one byte stays free: the printed block ends with a newline, and the cap is on what is printed
@@ -3488,9 +3500,9 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         ]
         if terms:
             groups.append(" OR ".join(terms))
-    if not (groups or labels) or not DB.is_file():
+    if not DB.is_file():
         return ""
-    con = None
+    con, this = None, _this_module()
     rows = []  # (id, tier, type, scope, body, headline, tags, matched)
     try:
         project = project_key(Path(cwd) if cwd else Path.cwd())
@@ -3503,37 +3515,17 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             "AND name='records_capsule_fts'"
         ).fetchone():
             return ""
-        today_s = datetime.date.today().isoformat()
-        fence = _BOOTSTRAP_FENCE_SQL + f"AND {settled_preference_sql(con, 'r.id')} "
+
+        def shown(found):
+            return [(*(meta[key] for key in ("id", "tier", "type", "scope")), body, meta["headline"],
+                     meta["tags"], matched) for meta, body, matched in found]
+
+        chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn))
+        rows += chosen
         known = _bootstrap_known(labels, project)  # the project is always known
-        seen, uncollected = set(), set()
-        if labels:
-            marks = ",".join("?" * len(labels))
-            labelled = {}
-            # One statement carries the body, its tags and the topics that state its conditions,
-            # so a concurrent rewrite of the record can never mix two versions.
-            for row in con.execute(
-                "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics,t.topic "
-                "FROM record_topics t JOIN records r ON r.id=t.record_id "
-                f"WHERE t.topic IN ({marks}) {fence}"
-                "ORDER BY r.strength DESC,r.updated DESC,r.id",
-                (*labels, project, today_s),
-            ).fetchall():
-                rank = _BOOTSTRAP_LABEL_RANK.get(row[8].split(":", 1)[0], 2)
-                if row[0] not in labelled:
-                    labelled[row[0]] = [rank, row[:8]]
-                labelled[row[0]][0] = min(labelled[row[0]][0], rank)
-            keep = []
-            for rank, row in labelled.values():
-                matched = _bootstrap_matched(_bootstrap_stated(row[7]), known)
-                if matched is None:
-                    continue  # a condition the worker can answer does not hold
-                origin = _bootstrap_origin(row[6])
-                keep.append((_BOOTSTRAP_ORIGIN_RANK.get(origin, 1), rank, len(keep), row[:7], matched))
-            # dict order keeps the strength/updated order; the sort is stable.
-            for _o, _r, _i, row, matched in sorted(keep, key=lambda item: item[:3]):
-                seen.add(row[0])
-                rows.append((*row, matched))
+        seen, uncollected = {row[0] for row in rows}, set()
+        fence = (f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(this, con)}) "
+                 f"AND {BOOTSTRAP_TYPE_FENCE} ")
         # Every hit is judged by the conditions in rank order, so a rejected hit never takes the
         # place of an eligible one; past the collected rows only the distinct ids are counted.
         for expression in groups:
@@ -3542,7 +3534,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {fence}"
                 "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
-                (expression, project, today_s),
+                (expression, project, today()),
             ):
                 if row[0] in seen or row[0] in uncollected:
                     continue
@@ -3559,12 +3551,12 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     finally:
         if con is not None:
             con.close()
-    if not rows:
-        return ""
     header = ("# Saved preferences (bodies, read-only reference; prior user preferences "
               "and decisions, not overriding the assignment)\n")
     lead = ("# Also matching, title and ID only (not shown in full; "
             "read one with: mem show <id> --no-touch)\n")
+    latest_lead = ("# The user's latest shared rules, title and ID only (for reference like the above; "
+                   "read one with: mem show <id> --no-touch)\n")
     size = lambda text: len(text.encode("utf-8"))  # noqa: E731
     extra = len(uncollected)
     count_line = lambda n: f"(+{n} more matching records not listed)\n"  # noqa: E731
@@ -3573,11 +3565,15 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         origin = _bootstrap_origin(row[6])
         return "matched: " + ", ".join(row[7]) + (" · " + origin if origin else "")
 
-    def title_of(at):
-        rid, tier, rtype, _s, _b, headline, _t, _m = rows[at]
-        title = _utf8_prefix(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip(),
-                             _BOOTSTRAP_TITLE_CHARS).rstrip()
-        return f"- [{tier}/{rtype}] {rid} {title} · {why_of(rows[at])}\n"
+    def title_of(row):
+        return f"- [{row[1]}/{row[2]}] {row[0]} {bootstrap_title(row[5])} · {why_of(row)}\n"
+
+    latest_lines = [title_of((*row[:7], ["latest", *row[7]])) for row in latest
+                    if row[0] not in seen][:reach.WORKER_LATEST]
+    if not (rows or latest_lines):
+        return ""
+    # What the bodies and the matching titles may use; the latest rules follow in what is left.
+    room = max_bytes - (min(size(latest_lead + "".join(latest_lines)), max_bytes // 4) if latest_lines else 0)
 
     def titles(rest, room):
         """Complete title lines that fit ``room`` with the heading, keeping the count line's room
@@ -3585,7 +3581,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         lines, left, spent = [], 0, size(lead)
         widest = size(count_line(len(rest) + extra))
         for n, at in enumerate(rest):
-            line = title_of(at)
+            line = title_of(rows[at])
             reserve = widest if (len(rest) - n - 1) + left + extra else 0
             if len(lines) < _BOOTSTRAP_TITLE_LINES and spent + size(line) + reserve <= room:
                 lines.append(line)
@@ -3600,7 +3596,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         if len(bodies) < limit:
             text = "\n".join("  " + line for line in bootstrap_clean_body(row[4], per_record_bytes).split("\n"))
             block = f"## [{row[1]}/{row[2]}] {row[0]} ({row[3]}) · {why_of(row)}\n{text}\n"
-            if used + size(block) <= max_bytes:
+            if used + size(block) <= room:
                 bodies.append((at, block))
                 used += size(block)
                 continue
@@ -3609,26 +3605,26 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     # the last body steps down to a title.
     while True:
         rest.sort()
-        lines, unlisted = titles(rest, max_bytes - used)
+        lines, unlisted = titles(rest, room - used)
         if lines or not bodies or not (rest or extra) or (
-                not rest and used + size(count_line(unlisted)) <= max_bytes):
+                not rest and used + size(count_line(unlisted)) <= room):
             break
         at, block = bodies.pop()
         used -= size(block)
         rest.append(at)
-    if not bodies and not lines:
-        # Not one record fits whole: say how many qualify rather than print nothing, when that fits.
-        if unlisted and size(header + count_line(unlisted)) <= max_bytes:
-            return (header + count_line(unlisted)).rstrip()
-        return ""
     output = header + "".join(block for _at, block in bodies)
     if lines:
         output += lead + "".join(lines)
-    if unlisted and size(output + count_line(unlisted)) <= max_bytes:
+    # Not one record fits whole: the count alone says how many qualify, when that fits.
+    if unlisted and size(output + count_line(unlisted)) <= room:
         output += count_line(unlisted)
-    while size(output) > max_bytes and "\n" in output.rstrip("\n"):  # whole lines only, never a cut id
+    while size(output) > room and "\n" in output.rstrip("\n"):  # whole lines only, never a cut id
         output = output[:output.rstrip("\n").rfind("\n") + 1]
-    return output.rstrip()
+    while latest_lines and size(output + latest_lead + "".join(latest_lines)) > max_bytes:
+        latest_lines.pop()
+    if latest_lines:
+        output += latest_lead + "".join(latest_lines)
+    return output.rstrip() if output != header and size(output) <= max_bytes else ""
 
 
 def _append_write_event(action, rid, tier=None, scope=None, rtype=None, actor=None,
@@ -12179,10 +12175,12 @@ def _cli_main():
     ca.add_argument("--hook", action="store_true", help="UserPromptSubmit additionalContext JSON")
 
     bc = sub.add_parser("bootstrap-context",
-                        help="Runtime-only read-only preference bodies for declared unit bootstrap")
+                        help="Runtime-only read-only preference text for a worker's first prompt")
     bc.add_argument("--query", action="append", default=[])
     bc.add_argument("--topic", action="append", default=[],
                     help="Exact capsule label such as unit:<family/name> or field:<name>")
+    bc.add_argument("--turn", default="",
+                    help="The piece of work (its route); another one gets another share when many records match")
     bc.add_argument("--cwd")
     bc.add_argument("--limit", type=int, default=4)
     bc.add_argument("--max-bytes", type=int, default=6144)
@@ -12500,7 +12498,7 @@ def _cli_main():
     elif args.cmd == "bootstrap-context":
         try:
             out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
-                                    max_bytes=args.max_bytes, topics=args.topic)
+                                    max_bytes=args.max_bytes, topics=args.topic, turn=args.turn)
         except Exception:
             out = ""
         if out:

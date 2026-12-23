@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
+import dispatch_registry_cache
 from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
@@ -170,6 +171,7 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
     qa, intensity = ("-", "-") if getattr(args, "capability", None) == "unit" else (args.qa, args.intensity)
     artifact_env = {
         **os.environ,
+        "AGENT_ARTIFACT_ROOT": args.artifact_root,
         "AGENT_RUNTIME_DIR": getattr(args, "runtime_dir", ""),
         "AGENT_RAW_DATA_DIR": getattr(args, "raw_data_dir", ""),
         "AGENT_RAW_DATA_SOURCE": getattr(args, "raw_data_source", ""),
@@ -401,6 +403,8 @@ def bind_live_parent(h, args, action: str, *, jobs: Path,
 
 def bind_entry(h, args, argv: list[str]) -> int | None:
     """Reconcile the launch lifecycle and validate the retry evidence and worktree path."""
+    # A launch asks the registry many times; it keeps the generation it read.
+    dispatch_registry_cache.hold_registry()
     args.replacement_input_argv = h.frame_repository.durable_argv(argv[1:])
     # parent_sandbox is used here only to tighten the override gate, never to
     # loosen it, so consuming it before the tuple-validity check is safe even

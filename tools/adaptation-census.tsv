@@ -416,6 +416,7 @@ utility-deferred	session_tidy.py
 utility-deferred	session_tidy_clear.py
 utility-deferred	session_tidy_idle_card.py
 utility-deferred	session_tidy_native.py
+utility-deferred	session_tidy_shell.py
 utility-deferred	session_tidy_runner.py
 utility-deferred	spec-transaction.py
 utility-deferred	spec_transaction.test.py

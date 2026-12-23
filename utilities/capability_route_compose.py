@@ -102,7 +102,7 @@ def parse_graph_spec(text, capabilities=None):
     return rows
 
 
-def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=None):
+def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=None, made=()):
     """Keep the base node's declared inputs wherever they can still exist.
 
     An input stays when it is not produced by any recipe node (an external
@@ -119,6 +119,8 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
     outputs to look for -- the relocated name of a borrowed part, or the part
     output the catalog maps an external input to. The input's own name is
     always tried first, so a sealed source replays through `sealed.get`.
+    `made` are files earlier nodes of this graph write: such a name never means a prior
+    cycle's file, and reaches the node by the hand-on of the stage before it.
     """
     producers = {}
     for candidate in base_nodes.values():
@@ -131,6 +133,8 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
             if item not in inputs:
                 inputs.append(item)
             names = alternates(item, None) if alternates is not None and owners is None else ()
+        elif item in made:
+            continue
         else:
             names = (item, *(alternates(item, owners) if alternates is not None else ()))
         if find_input is None:
@@ -561,7 +565,9 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
             node["inputs"], sources = [out for out in (previous or {}).get("outputs") or []
                                        if not TOPO._is_semantic_output(out)], {}
         else:
-            node["inputs"], sources = _compose_inputs(origin_nodes, source_of[node_id], kept, find_input, alternates)
+            node["inputs"], sources = _compose_inputs(
+                origin_nodes, source_of[node_id], kept, find_input, alternates,
+                made={out for prior in nodes for out in prior["outputs"]})
         if sources:
             node["input_sources"] = sources
             if set(sources) & set(input_names):

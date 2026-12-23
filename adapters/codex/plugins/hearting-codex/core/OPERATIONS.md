@@ -359,7 +359,11 @@ command may (the 50-minute headless command ceiling); a command that outlives it
 and the advisory names its program; the same advisory may identify an exact terminal result whose
 existing route settlement or completion marker remains pending, once nobody live is left to take
 it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
-within the same two windows. Normal long
+within the same two windows. An unverified wait that moves from one unreadable process to
+another is the same wait, not a new notice. When the unverified attempt's log already ends with a
+valid result and only the process census could not be read, the advisory says so, names its verdict
+and its artifact with the time it was last written (a BLOCKED one's blocker too), and says only the
+check that its processes ended remains; a process seen running keeps the ordinary text. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
@@ -1757,6 +1761,11 @@ denied same-UID parents only, carries another attempt's tag, names this attempt 
 born after this attempt's leader (another task's sandbox). It still waits when any process on
 that walk, the ancestor included, is a zombie, is exiting or may have adopted it (a PID-namespace
 init or a Hearting subreaper), and when the ancestor's task is older than this attempt.
+A denied process that lives outside the user namespace recorded at launch (`launch_user_ns`) is
+outside the attempt when this observer is in that same one (a terminal server under `bwrap` beside
+ordinary logins), because a process enters only namespaces below its own; its
+`/proc/<pid>/uid_map` stays readable and shows it. An attempt launched outside and judged from
+inside, a row without the record, and a process whose namespace maps the same ids still wait.
 A worker's governor adopts its orphans (child subreaper) without waiting for them; ending with
 no child left, it writes `lineage_empty=<pid>:<pid_start>` on its row (skipped after a brief
 try while the registry lock stays busy), and a denied environment
@@ -2981,6 +2990,11 @@ without a transport keeps its legacy default
 tmux lookup; an unknown or malformed new transport is left untouched rather
 than falling back to another server. This does not stop or rewrite an existing
 general tmux server or its sessions.
+A launcher inside a user namespace of its own (a terminal server under `bwrap`) starts a separate
+server when the one of that name lives outside the namespace: a session is a child of its server,
+and out there the attempt's own watcher could not see the run. A sandbox with a pid namespace of its
+own keeps the shared server, because one started there would end with it. Everywhere else the name is
+the same, and a run already started stays with the server its metadata records.
 Before the payload starts, the launcher removes the four allowlisted runtime
 session variables and restores only one unique, validated launcher identity.
 The payload's exact `HEARTING_COMPUTE_RUN_ID` is then an attribution boundary:
@@ -4059,16 +4073,20 @@ The receiving server delivers it as its own: its records resolve the address, se
 message, hold the one delivery duty and the exact receipt; the sender keeps a ledger row and
 no pending copy. The window shows the sender's server after its number (`— [74] @moving4`),
 and the agent's reply address carries it, so an answer returns the same way. `prompted=true`
-still means only the exact receipt; `queued` means the other server holds the message.
+still means only the exact receipt; `queued` means the other server holds the message. That
+server answers as soon as it has sealed the message and its duty, before any window is tried,
+and its runner delivers, so a slow window does not leave the sender without an answer.
 The body, the address and the sender travel as JSON on standard input, so nothing of them is on
 a command line and no path has to exist on both servers. Only ssh that is already open is
 used (`BatchMode`, strict host keys, no known-hosts write); no key or login is copied.
 Each call has a fixed limit (8 seconds to look up, 15 to send). A server that is off, closed
 to ssh, without Hearting, on a release that predates this, or without that session is named
 with its reason, the exit is non-zero, and nothing is recorded as sent. "Not sent" is said only
-when ssh itself reports that the command did not run there; a send that timed out or whose
-connection broke off is `unverified`, because it may have arrived, and the same text sent again
-can go in twice once that session has taken it. When the receiving server cannot open ssh back,
+when ssh itself reports that the command did not run there. A send with no answer at all (timed
+out, or the connection broke off before one) is `unverified`: run the same command again. The
+sender fixes each message's ref and its ledger row keeps it while unconfirmed, so for a day the
+same text to the same address is that same message: the server that holds it says what became of
+it and takes nothing in twice. When the receiving server cannot open ssh back,
 the send says so. The one-hour and ended-recipient notices go back over one such call, tried
 once, with its outcome in the message row's `sender_notice_receipt`; while that row cannot be
 read, none is sent. Not covered: a request
@@ -4298,8 +4316,10 @@ location hint, not identity. Shared readiness remains target-bound and cannot se
 by itself. Unknown observations remain pending and reconnect through the same watch id.
 A target with no session id cannot arm a new watch (`target-session-unresolved`). The
 location is the window value the target's own native process carries (`HERDR_PANE_ID` or
-`TMUX_PANE`), however its window was opened; a target with none cannot arm a watch
-(`watch-target-window-unknown`). A
+`TMUX_PANE`), however its window was opened. A target with none that runs inside the
+Hearting session shell, when that shell reads its turn, is located by that shell window
+(`shell:<owner>`, which no Herdr or tmux call reads; the watch stays on the session it was armed for);
+otherwise it cannot arm a watch (`watch-target-window-unknown`). A
 protocol-2 arm without native PID birth remains unknown; the observer does not adopt the
 first session later reported in that pane. `prompt` and `retire` keep their existing
 native-turn and screen guards for a pane that has no session yet. A message cancelled

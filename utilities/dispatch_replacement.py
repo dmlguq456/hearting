@@ -24,7 +24,8 @@ from typing import Callable
 import dispatch_contract as DC
 from artifact_receipt import _write_once
 from dispatch_attempt_policy import SAME_PROVIDER_REFUSAL, content_refusal
-from dispatch_registry_cache import demand_replacement_rows, registry_lines, registry_view
+from dispatch_registry_cache import (demand_replacement_rows, registry_file_lines, registry_lines,
+                                     registry_view)
 import route_authority
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1183,7 +1184,7 @@ def owner_parked_gate(jobs, aid, *, lines=None):
     Never raises; every unproven condition answers None.
     """
     try:
-        rows = _rows(lines if lines is not None else Path(jobs).read_text().splitlines())
+        rows = _rows(lines if lines is not None else registry_file_lines(jobs, errors="strict"))
         fields, meta = rows[aid]
         blocked = meta.get('note') == 'dead-worker-blocked'
         proposal = (not blocked and DC.verdict_pass(meta) and meta.get('workflow_completion') == 'runtime-v1')
