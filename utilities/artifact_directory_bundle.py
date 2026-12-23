@@ -4,6 +4,10 @@ A raw tree a person approved for deletion in place leaves a marker beside the de
 `<name>.retired.json` (§47 D-137): the tree's sealed numbers, the list of the files it had, and
 the files that were kept.  With `moved_to` the tree was not deleted but moved, to that path below the
 raw data root.  This module only reads it; nothing here deletes or moves raw data or writes one.
+
+Raw data a cycle keeps outside the artifact root leaves two ordinary files there when the cycle first
+closes (§47 D-138): `raw-data.location.json` says where, below the raw data root, and
+`raw-data.files.tsv` lists path, bytes and SHA-256 of each file.  `read_outside` makes them.
 """
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ DESCRIPTOR_DIRECTORY = "artifacts/_internal/directory-bundles"
 RETIRED_SCHEMA = "hearting-retired-bundle/v1"
 RETIRED_SUFFIX = ".retired.json"
 RAW_DATA_ROOT = "raw-data-root"
+LOCATION_SCHEMA = "hearting-raw-data-location/v1"
 MAX_RETIRED_BYTES = 8 * 1024 * 1024
 MAX_FILE_LIST_BYTES = 256 * 1024 * 1024
 
@@ -275,8 +280,27 @@ def _hash_fd(fd: int, rel: str) -> Tuple[str, int, Tuple[int, int, int, int, int
 
 
 def scan_tree(cycle_root: Path, directory: str) -> Tree:
-    root = Path(os.path.abspath(cycle_root))
-    if not artifact_manifest.validate_locator_path(directory).ok:
+    leaves, dirs = read_tree(cycle_root, directory, named=lambda path: artifact_manifest.validate_locator_path(path).ok)
+    body = {"schema": SCHEMA, "directory": {"kind": "cycle-relative", "path": directory}, **_totals(leaves)}
+    descriptor = canonical_descriptor_bytes(body)
+    return Tree(directory, leaves, dirs, body, descriptor,
+                "sha256:" + hashlib.sha256(descriptor).hexdigest())
+
+
+def _totals(leaves: Sequence[Leaf]) -> Dict[str, Any]:
+    return {"file_count": len(leaves), "total_bytes": sum(x.size for x in leaves),
+            "tree_digest": _tree_digest((x.path, x.digest, x.size) for x in leaves), "digest_algorithm": ALGORITHM}
+
+
+def read_tree(root: Path, directory: str, *, named: Callable[[str], bool], skip: Sequence[str] = (),
+              links: List[str] | None = None, stop: Callable[[int], bool] | None = None):
+    """The files (hashed, in path order) and folders of `directory` below `root`, following no link.
+
+    `named` judges each path below `root`.  A link refuses the tree, or with `links` is left out and
+    named there.  `skip` are folders below `directory` that are not its own.  `stop` is asked before
+    each file, with its size."""
+    root = Path(os.path.abspath(root))
+    if not named(directory):
         raise DirectoryBundleError("tree-locator-invalid", directory)
     root_fd = None
     try:
@@ -314,9 +338,14 @@ def scan_tree(cycle_root: Path, directory: str) -> Tree:
             except OSError as exc:
                 raise DirectoryBundleError("tree-read-failed", rel, str(exc)) from exc
             if stat.S_ISLNK(pre.st_mode):
-                raise DirectoryBundleError("tree-symlink-forbidden", rel)
+                if links is None:
+                    raise DirectoryBundleError("tree-symlink-forbidden", rel)
+                links.append(rel_inner)
+                continue
             if stat.S_ISDIR(pre.st_mode):
-                if not artifact_manifest.validate_locator_path(rel).ok:
+                if rel_inner in skip:
+                    continue
+                if not named(rel):
                     raise DirectoryBundleError("tree-locator-invalid", rel)
                 listing.append((rel_inner, "directory", _identity(pre)))
                 try:
@@ -332,8 +361,10 @@ def scan_tree(cycle_root: Path, directory: str) -> Tree:
                 continue
             if not stat.S_ISREG(pre.st_mode):
                 raise DirectoryBundleError("tree-non-regular", rel)
-            if not artifact_manifest.validate_locator_path(rel).ok:
+            if not named(rel):
                 raise DirectoryBundleError("tree-locator-invalid", rel)
+            if stop is not None and stop(pre.st_size):
+                raise DirectoryBundleError("tree-read-stopped", rel, "too much for a background close to read")
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             try:
                 fd = os.open(entry.name, flags, dir_fd=current_fd)
@@ -364,20 +395,54 @@ def scan_tree(cycle_root: Path, directory: str) -> Tree:
     if not leaves:
         raise DirectoryBundleError("tree-empty", directory)
     leaves.sort(key=lambda leaf: leaf.path.encode("utf-8"))
-    tree_digest = _tree_digest((x.path, x.digest, x.size) for x in leaves)
-    body = {"schema": SCHEMA, "directory": {"kind": "cycle-relative", "path": directory},
-            "file_count": len(leaves), "total_bytes": sum(x.size for x in leaves),
-            "tree_digest": tree_digest, "digest_algorithm": ALGORITHM}
-    descriptor = canonical_descriptor_bytes(body)
     # Final inventory detects additions, removals, replacements, and directory races.
-    check = scan_inventory(root, directory)
+    check = scan_inventory(root, directory, skip=skip, links_left_out=links is not None)
     if check != tuple(sorted(listing, key=lambda x: x[0].encode("utf-8"))):
         raise DirectoryBundleError("output-changed-while-reading", directory, "tree inventory changed")
-    return Tree(directory, tuple(leaves), tuple(dirs), body, descriptor,
-                "sha256:" + hashlib.sha256(descriptor).hexdigest())
+    return tuple(leaves), tuple(dirs)
 
 
-def scan_inventory(cycle_root: Path, directory: str):
+@dataclass(frozen=True)
+class Outside:
+    """What a cycle keeps below the raw data root, as it was read once: the record's body without its
+    `file_list`, and that list (None when it could not be made; `problem` says why)."""
+    body: Mapping[str, Any]
+    listing: bytes | None
+
+
+def read_outside(raw_root: Path, directory: str, *, skip: Sequence[str] = (),
+                 stop: Callable[[int], bool] | None = None) -> Outside | None:
+    """Read the folder `directory` (a path below the raw data root) for the record of a close.
+
+    None when nothing is kept there.  Every other failure is a `problem`, never an error: a close does
+    not wait for raw data.  Links are left out and named in `problem`; the rest is listed."""
+    links: List[str] = []
+    leaves: Tuple[Leaf, ...] = ()
+    problem = None
+    try:
+        os.lstat(raw_root)
+        try:
+            os.lstat(Path(raw_root) / directory)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        leaves, _dirs = read_tree(raw_root, directory, named=_below_a_root, skip=skip, links=links, stop=stop)
+    except DirectoryBundleError as exc:
+        if exc.code == "tree-empty" and not links:
+            return None
+        problem = str(exc)
+    except (OSError, UnicodeError) as exc:      # a name that is not UTF-8 is met while sorting
+        problem = f"raw-data-unreadable: {exc}"
+    if links:
+        left_out = f"symbolic links left out: {len(links)}, first {links[0]}"
+        problem = f"{problem}; {left_out}" if problem else left_out
+    totals = _totals(leaves) if leaves else dict.fromkeys(("file_count", "total_bytes", "tree_digest", "digest_algorithm"))
+    body = {"schema": LOCATION_SCHEMA, "location": {"kind": RAW_DATA_ROOT, "path": directory}, **totals,
+            "read_from": {"path": str(Path(raw_root) / directory), "host": os.uname().nodename}, "problem": problem}
+    listing = "".join(f"{leaf.path}\t{leaf.size}\t{leaf.digest[7:]}\n" for leaf in leaves).encode("utf-8")
+    return Outside(body, listing if leaves else None)
+
+
+def scan_inventory(cycle_root: Path, directory: str, *, skip: Sequence[str] = (), links_left_out: bool = False):
     rows = []
     root_fd = _open_directory_chain(cycle_root)
     base_fd = _open_relative_directory(root_fd, directory)
@@ -397,6 +462,8 @@ def scan_inventory(cycle_root: Path, directory: str):
                 except OSError as exc:
                     raise DirectoryBundleError("tree-read-failed", rel, str(exc)) from exc
                 if stat.S_ISDIR(st.st_mode):
+                    if rel in skip:
+                        continue
                     rows.append((rel, "directory", _identity(st)))
                     child = os.open(entry.name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                                     getattr(os, "O_NOFOLLOW", 0), dir_fd=current_fd)
@@ -407,7 +474,7 @@ def scan_inventory(cycle_root: Path, directory: str):
                     stack.append((child, rel))
                 elif stat.S_ISREG(st.st_mode):
                     rows.append((rel, "file", _identity(st)))
-                else:
+                elif not (links_left_out and stat.S_ISLNK(st.st_mode)):
                     raise DirectoryBundleError("tree-unsafe-entry", f"{directory}/{rel}")
         return tuple(sorted(rows, key=lambda x: x[0].encode("utf-8")))
     finally:
@@ -566,9 +633,12 @@ def _in_payload(path: str) -> bool:
 
 
 def _below_a_root(path: Any) -> bool:
-    """A plain path below some root.  Wider than a cycle locator: raw data keeps names like `.claude_reports` and 음원."""
+    """A plain path below some root.  Wider than a cycle locator: raw data keeps names like `.claude_reports` and 음원.
+
+    A control character or a line separator is refused: the file list and the history hold one path in one line."""
     return (isinstance(path, str) and not {"", ".", ".."} & set(path.split("/"))
-            and not any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in path))
+            and not any(ord(char) < 32 or 127 <= ord(char) < 160 or ord(char) in (0x2028, 0x2029)
+                        or 0xD800 <= ord(char) <= 0xDFFF for char in path))
 
 
 def _below(directory: str, path: str) -> str:
