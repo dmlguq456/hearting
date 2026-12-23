@@ -2897,6 +2897,9 @@ class FrameInterviewStepTest(WF.WorkflowFixture):
         question, real_answers = self.routed(approve=1)
         asked = self.step(interview=self.question_file)
         self.assertEqual(asked["required_action"], "ask-registered-question")
+        # The last printed line alone puts the question before the end of the turn.
+        from start_receipt import next_line
+        self.assertTrue(next_line(asked).startswith("next: first show the person the registered question"), asked)
         expected = ("Run the two commands and preserve their actual results.\n\n"
                     "이 순서로 진행할까요?\n"
                     "- 예, 이 순서로\n  예, 이 순서로\n"
