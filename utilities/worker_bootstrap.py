@@ -3516,6 +3516,8 @@ _MEMORY_HEAD = ("# Saved preferences (bodies, read-only reference; prior user pr
                 "and decisions, not overriding the assignment)")
 _MEMORY_TITLE_LEADS = ("# Also matching, title and ID only", "# The user's latest shared rules, title and ID only")
 _LATEST_WHY = "matched: latest"
+# This unit writes down what one conversation said: a saved rule beside it could be written again as just said.
+_MEMORY_WRITING_UNIT = "ops/session-tidy-memory"
 _TITLE_BASELINE = "0" * 64   # no text has this digest: a title says nothing about the body behind it
 _MEMORY_COUNT = re.compile(r"^\(\+\d+ more matching records not listed\)$")
 _BOOTSTRAP_TAIL = "- If format guidance and your inputs disagree:"
@@ -4158,8 +4160,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
     Two sources, both runtime-supplied and read-only: the user's saved rules (for everyone, tagged with
     this node's unit label or the route's field label, and the latest shared ones; every worker, no
     declaration), and what a unit declared in its ``bootstrap:`` frontmatter. Neither is automatic memory
-    injection and a worker never writes memory. Nothing found, or any failure, drops the material, never
-    the launch.
+    injection and a worker never writes memory; the unit whose output becomes memory gets none. Nothing
+    found, or any failure, drops the material, never the launch.
     """
     try:
         root = Path(root or _REPO_ROOT)
@@ -4170,7 +4172,7 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
             gate = getattr(args, "completion_gate", None)
             if decl.get("gates") and gate not in decl["gates"]:
                 decl = {}
-        if worker_type not in WORKER_TYPES:
+        if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
             return ""
         labels = _work_style_labels(args)
         gate = getattr(args, "completion_gate", None)

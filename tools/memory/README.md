@@ -387,7 +387,9 @@ limits (four records, 1.6 KB each, 6 KB total, a three-second lookup), and
 prints nothing when the lookup fails.
 
 Every worker gets two parts whatever its labels, so a unit nobody labelled anything
-for and an owner that conducts other workers start with the user's shared rules too:
+for and an owner that conducts other workers start with the user's shared rules too.
+Only the session-tidy worker gets none: beside the conversation it writes down, a
+saved rule could be written again as if just said. The two parts are:
 
 - up to three `audience:all` records in full, this project's own first (they count
   toward the four bodies);

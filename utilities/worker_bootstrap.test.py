@@ -2527,7 +2527,8 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             self.assertEqual(section, "")
         with mock.patch("subprocess.run") as run:
             root = _fake_unit_root(self.tmp, "")
-            for args in (self._args(worker_type=None), self._args(worktree=None)):
+            for args in (self._args(worker_type=None), self._args(worktree=None),
+                         self._args(unit="ops/session-tidy-memory", worker_type="support")):
                 self.assertEqual(W.unit_bootstrap_prompt(args, "t", {}, root=root), "")
         run.assert_not_called()
 
@@ -2556,7 +2557,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
     def test_every_unit_asks_for_its_unit_and_field_labels(self):
         body = "## [durable/preference] id1 (global)\nshort review comments\n"
         for worker_type, unit in (("stage", "editorial/report"), ("review", "qa/code-review"),
-                                  ("support", "ops/session-tidy-memory"), ("frame", None)):
+                                  ("support", "general/explore"), ("frame", None)):
             args = self._args(unit=unit, worker_type=worker_type, route_file=self._route())
             cmds, section = self._cmds(args, body)
             want = ["unit:" + (unit or "plan/frame"), "field:code"]
