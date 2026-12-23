@@ -1738,8 +1738,12 @@ def _begin_cycle_record(root: Path, **kwargs: Any) -> Dict[str, Any]:
             if needed.reopen_event:
                 reopen_event = (needed.campaign["campaign_id"], needed.reopen_event)
             try:
+                # Asked again because another start joined this campaign during the scan: that scan
+                # is kept and only what changed since is read (a full scan when it cannot be shown).
+                same = prepared is not None and prepared[0]["campaign_id"] == needed.campaign["campaign_id"]
                 update = artifact_locator.prepare_index_update(
-                    root, [needed.campaign["campaign_id"]], hand_over=True)
+                    root, [needed.campaign["campaign_id"]], hand_over=True,
+                    prior=prepared[2].scans if same else None)
             except (OSError, artifact_locator.LocatorError):
                 # A concurrent writer may have been between its record and
                 # publication while the unlocked scan was reading. Wait for
