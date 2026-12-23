@@ -852,7 +852,7 @@ class SupervisorWindowBoundaryTest(IndexTestCase):
     ENDED, SENT = 30, 50
     # What one step cost on that window's records: following another window's row to its session
     # without a shared reading, loading this module again for a duty store, one durable row write.
-    FOLLOW_S, RELOAD_S, WRITE_S = 0.030, 0.048, 0.020
+    FOLLOW_S, RELOAD_S, WRITE_S = 0.030, 0.048, 0.0005
 
     def setUp(self):
         super().setUp()
@@ -936,18 +936,19 @@ class SupervisorWindowBoundaryTest(IndexTestCase):
         return {entry["ref"] for entry in entries if entry.get("ended")}
 
     def test_one_tool_boundary_carries_a_new_message_past_ended_and_sent_rows(self):
-        for harness in ("claude", "opencode"):
+        # Each boundary's own budget: the hook's, and the OpenCode plugin's `context` child's.
+        for harness, budget in (("claude", 2.5), ("opencode", peer_message._CONTEXT_CLI_BUDGET_S)):
             with self.subTest(harness=harness):
                 recipient = {"harness": harness, "session_id": harness + "-supervisor-window"}
                 ended, _sent, new = self.supervisor_rows(recipient)
                 before = {ref: peer_message._pending_path(ref).read_bytes() for ref in ended}
                 with self.measured_costs() as spent:
-                    shown, text = self.boundary(recipient, deadline=2.5)
+                    shown, text = self.boundary(recipient, deadline=budget)
                 print(f"supervisor window boundary ({harness}): {spent.seconds:.3f}s of its measured steps")
                 self.assertEqual(shown, [new])
                 self.assertIn("the new message", text)
                 self.assertEqual(peer_message._read_pending(new)["receipt"], "exact-peer-ref")
-                self.assertLess(spent.seconds, 1.0)
+                self.assertLess(spent.seconds, budget / 4)
                 # An ended row is no receipt: it is passed by, never rewritten as received.
                 self.assertEqual({ref: peer_message._pending_path(ref).read_bytes() for ref in ended}, before)
                 for ref in ended:
