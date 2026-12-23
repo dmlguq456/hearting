@@ -1676,6 +1676,111 @@ def _pinned_lines(entry: list) -> tuple[str, ...]:
     return entry[1]
 
 
+# ---------------------------------------------------------------------------
+# held generation
+#
+# A launch command asks the registry many times within seconds. Once it calls
+# ``hold_registry`` it keeps the generation it read: an unchanged file is not
+# read again, a change recorded in the lineage sidecar costs its suffix, its own
+# writes come from memory, and anything else is read whole as before. A process
+# that never calls it reads exactly as it did.
+# ---------------------------------------------------------------------------
+
+_HELD = False
+_HELD_LINES: tuple | None = None      # ``(view, its text lines)``
+
+
+def hold_registry() -> None:
+    """Keep the registry this process reads, for a short-lived launch command."""
+    global _HELD
+    _HELD = True
+
+
+def _held_view(path: Path) -> "RegistryView | None":
+    """The held generation while the file is unchanged, without reading it; never scoped."""
+    os.close(os.open(path, os.O_RDONLY))    # a network file system refreshes what stat reports on open
+    return _current_cached(path, str(path.absolute()))
+
+
+def _held_generation(path: Path) -> list:
+    """``[view, lines]`` as ``_observe_generation`` gives it, without reading an unchanged file again."""
+    current = _held_view(path)
+    if current is not None and current._prefix_reuse_eligible and not current.has_invalid_utf8:
+        return [current, None]
+    return _observe_generation(path)
+
+
+def registry_file_lines(jobs, *, errors: str = "replace") -> list[str]:
+    """``jobs.read_text(encoding="utf-8", errors=errors).splitlines()``, as a new list.
+
+    The answer is always the file as it is now, so a check made under the jobs
+    lock sees every row written before it.
+    """
+    global _HELD_LINES
+    path = Path(jobs)
+    if _HELD:
+        try:
+            with _LOCK:
+                view, text_lines = _held_generation(path)
+                if text_lines is None:
+                    if _HELD_LINES is None or _HELD_LINES[0] is not view:
+                        _HELD_LINES = (view, view.lines)
+                    return list(_HELD_LINES[1])
+                if errors == "replace" or not view.has_invalid_utf8:
+                    return list(text_lines)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            pass    # no stable generation to hold: the plain read below answers
+    return path.read_text(encoding="utf-8", errors=errors).splitlines()
+
+
+def hold_registry_write(jobs, parent_key, child_key, data: bytes, fd: int, *, appended: bool) -> None:
+    """A holding process takes its own write from memory instead of reading it back.
+
+    ``data`` is the appended rows (``appended``) or the whole new content;
+    ``child_key`` is the ``registry_key`` of the writing descriptor ``fd`` after
+    the write. Anything that does not add up is dropped and read from the file.
+    """
+    if not _HELD or child_key is None:
+        return
+    path = Path(jobs)
+    identity = str(path.absolute())
+    with _LOCK:
+        cached = _CACHE.get(identity)
+        if cached is None or cached._fd < 0:
+            return
+        try:
+            signature = (*child_key[:4], child_key[5])
+            resolved = str(path.resolve(strict=True))
+            if resolved != cached.resolved_path or not _path_matches_fd(path, resolved, signature, fd):
+                return
+            if appended:
+                # Only an extension of exactly the generation held here.
+                if (parent_key is None or cached._asserted_suffix or cached.has_partial_tail
+                        or (*parent_key[:4], parent_key[5]) != cached.signature
+                        or signature[:2] != cached.signature[:2]
+                        or signature[2] != cached.signature[2] + len(data)):
+                    return
+                owned, cached._fd = cached._fd, -1    # the same inode, opened for reading
+                _drop(identity, keep_parse=True)
+                view = RegistryView(identity, resolved, signature, data, previous=cached,
+                                    fd=owned, settled=True)
+                _METRICS["append_reuses"] += 1
+                _METRICS["metadata_rows_parsed"] += view.record_count - cached.record_count
+            else:
+                if signature[2] != len(data):
+                    return
+                reuse = _reusable_prefix(cached, data, resolved)
+                _drop(identity, keep_parse=bool(reuse and reuse[0]))
+                view = RegistryView(identity, resolved, signature, data, fd=os.dup(fd),
+                                    settled=True, reuse=reuse)
+                _count_generation(view, reuse)
+            _remember(identity, view)
+        except Exception:  # noqa: BLE001 - a shortcut never changes the write result
+            _drop(identity)
+
+
 def current_registry_view(jobs: Path, *, append_only: bool = False) -> RegistryView:
     """Return the Fleet-pinned view when a registry scope is active."""
     scope = _READ_SCOPE.get()
@@ -1727,6 +1832,10 @@ def registry_view(jobs: Path, *, append_only: bool = False) -> RegistryView:
     scope = _READ_SCOPE.get()
     if scope is not None:
         return current_registry_view(jobs, append_only=append_only)
+    if _HELD:
+        with _LOCK:
+            path = Path(jobs)
+            return _held_view(path) or _observe_generation(path)[0]
     return _registry_view_fresh(jobs, append_only=append_only)
 
 
@@ -1902,8 +2011,9 @@ def reset_metrics() -> None:
 
 def clear_cache() -> None:
     """Discard process-local views; the next read rebuilds what it needs."""
-    global _CACHE_BYTES
+    global _CACHE_BYTES, _HELD_LINES
     with _LOCK:
+        _HELD_LINES = None
         for view in _CACHE.values():
             _close_view_fd(view)
         _CACHE.clear()

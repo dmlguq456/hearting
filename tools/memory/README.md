@@ -65,7 +65,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `add <tier> <type> "<body>" [--headline] [--alias] [--entity] [--topic] [--artifact-ref] …` | Add a record and bounded retrieval capsule after mechanical validation. Repeat capsule-list options as needed. |
 | `note "<body>" [--type] [--requires-consume]` | Shorthand for a working record. Use `--requires-consume` for delivery-bearing threads. |
 | `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. A shown line may carry D-94 notes (`confirmed: replaces …`, `inferred topic (not evidence): …`) in the same budget; selection is unchanged. |
-| `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first (every condition a record states must hold; see Work-style records), direct instruction before unmarked before observed, then `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
+| `bootstrap-context [--query <q>...] [--topic <label>...] [--turn <route>] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles any worker's prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). `reach.py` chooses: up to three records labelled `audience:all`, then the records matching an exact `--topic` label (every condition a record states must hold; see Work-style records), then the query groups, and last the titles of the user's four latest shared preferences. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
 | `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
 | `topics [topic or part] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). A project with a list of parts shows them first, each with its largest topics; a part's name lists that part's topics and records. See "Parts of a project". |
@@ -390,8 +390,25 @@ Topic normalization only strips control characters, trims, and casefolds, so
 casefolded label). `bootstrap-context --topic` matches labels exactly, keeps the
 existing fences (active, global or current project, not flagged, type fence) and
 limits (four records, 1.6 KB each, 6 KB total, a three-second lookup), and
-prints nothing when no label matches or the lookup fails. Without `--topic` its
-output differs only by the matched-condition tail on each record line.
+prints nothing when the lookup fails.
+
+Every worker gets two parts whatever its labels, so a unit nobody labelled anything
+for and an owner that conducts other workers start with the user's shared rules too.
+Only the session-tidy worker gets none: beside the conversation it writes down, a
+saved rule could be written again as if just said. The two parts are:
+
+- up to three `audience:all` records in full, this project's own first (they count
+  toward the four bodies);
+- `# The user's latest shared rules, title and ID only`: the four `preference` records
+  of all projects said last that are not shown above (`matched: latest`). They keep
+  their room, up to a quarter of the byte cap. A correction is not among them: it often
+  held only where it was said.
+
+A record in either part is left out when it states a `unit:`, `field:` or `repo:` the
+worker does not have. `audience:main` never reaches a worker. A title longer than 120
+characters or 130 bytes is cut and ends in `…`. A resumed worker is told when one of these
+titles changed or another record took its place, as it is for the bodies; a new body behind
+an unchanged title is not told.
 
 A labelled record may state three kinds of condition: `unit:`, `field:`, and
 `repo:<project key>` (the key `mem` gives a project record's origin, for a rule that
@@ -421,7 +438,11 @@ kind the worker cannot answer never drops the record, so a record that names bot
 a unit and a field still reaches a worker that knows only one of them. Ranking is
 direct instruction (`preference-origin:direct` in the record's tags), then a record
 with no stated origin, then an observation (`preference-origin:observed`); inside a
-rank, `unit:` before `field:`, then strength and update order. A record that does
+rank, `unit:` before `field:`, then strength and update order. When more records match
+than fit, that order would hand every worker the same ones, so with `--turn` (the
+runtime passes the route) equal ranks are shuffled by it, and the title lines are
+shared out whatever their origin: workers of one route get the same share, another
+route another one, and no delivery is recorded. A record that does
 not fit the four bodies or 6 KB is kept as one `- [tier/type] <id> <title> · <why>`
 line (at most eight, then an exact count of the qualifying records not listed) that
 always keeps its room inside the byte cap and is never cut mid-line; when the cap is
@@ -743,7 +764,7 @@ takes precedence over the same inferred topic, ignoring case and repeated whites
 classification intact and removes that topic from the record's inferred notes and recall seeds. A topic name is shown whole with
 control characters blanked (a name over 60 characters is not shown) and is never put into a command. A missing or
 unreadable classification table leaves every output as it was. There is no switch; worker sessions still get no
-candidates or SessionStart summary, and `bootstrap-context` is unchanged. Authored-topic members of a related
+candidates or SessionStart summary, and `bootstrap-context` never uses the classification. Authored-topic members of a related
 topic are found by exact index match on the topic key and the result's own spelling, so a spacing variant held by
 neither can be missing from the related section.
 

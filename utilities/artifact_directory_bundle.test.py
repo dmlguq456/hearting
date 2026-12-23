@@ -232,6 +232,30 @@ class DirectoryBundleTests(unittest.TestCase):
         self.assertEqual([x[:3] for x in results], [(1, 1, 1)] * 3)
 
 
+class ManyFoldersTests(unittest.TestCase):
+    def test_the_number_of_folders_has_no_open_file_limit(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        with tempfile.TemporaryDirectory(prefix="many-folders-") as tmp:
+            root = Path(tmp).resolve()
+            base = root / "artifacts/raw-results"
+            for number in range(3000):                           # one folder per utterance, some below others
+                folder = base / (f"spk{number % 50}/utt{number}" if number % 2 else f"utt{number}")
+                folder.mkdir(parents=True)
+                (folder / "out.bin").write_bytes(str(number).encode())
+            open_now = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 64
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, open_now + 32) if soft > 0 else open_now + 32, hard))
+            try:
+                tree = B.scan_tree(root, "artifacts/raw-results")
+                outside = B.read_outside(root, "artifacts/raw-results")
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            self.assertEqual(tree.body["file_count"], 3000)
+            self.assertIsNone(outside.body["problem"])
+            self.assertEqual(outside.body["tree_digest"], tree.body["tree_digest"])
+            self.assertEqual(outside.listing.count(b"\n"), 3000)
+
+
 class RetiredBundleTests(unittest.TestCase):
     """A sealed tree deleted in place after approval (§47 D-137)."""
 

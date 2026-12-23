@@ -8,6 +8,7 @@ import os
 import json
 import re
 from pathlib import Path
+from dispatch_registry_cache import registry_file_lines
 from codex_managed_dispatch import (
     ManagedDispatchError, probe_managed_codex_parent,
     registered_parent_delivery,
@@ -118,7 +119,7 @@ def parent_supervisor_is_live(args) -> bool:
         return False
     try:
         matches = []
-        for line in Path(jobs).read_text(encoding="utf-8").splitlines():
+        for line in registry_file_lines(jobs, errors="strict"):
             fields = line.split("\t")
             if len(fields) != 6:
                 continue

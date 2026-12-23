@@ -229,8 +229,8 @@ def _parse(raw: bytes) -> Dict[str, Any]:
         raise MetaError("json-invalid", exc.code) from exc
 
 
-def _membership(root: Path) -> Dict[str, Dict[str, Any]]:
-    return {row["cycle_id"]: row for row in producer.list_cycle_records(root)
+def _membership(root: Path, prior: Optional[Mapping[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    return {row["cycle_id"]: row for row in producer.list_cycle_records(root, prior=prior)
             if isinstance(row.get("cycle_id"), str)}
 
 
@@ -491,7 +491,7 @@ class MetaDoc:
 
 class Workspace:
     def __init__(self, root: Path, *, now: Optional[float], actor_by: str, session: Optional[str],
-                 reason: str, locked: bool) -> None:
+                 reason: str, locked: bool, prior: Optional[Mapping[str, Any]] = None) -> None:
         self.root = Path(root).resolve()
         self.now = now
         self.actor_by = actor_by
@@ -501,7 +501,7 @@ class Workspace:
         self.root_id, self.repo_id = _root_ids(self.root)
         self.txn = H.new_transaction_id()
         self.stamp = producer._rfc3339(now)
-        self.members = _membership(self.root)
+        self.members = _membership(self.root, prior)
         self.events: List[Dict[str, Any]] = []
         self.warnings: List[str] = []
         self.metas: Dict[str, MetaDoc] = {}
@@ -638,6 +638,22 @@ class Workspace:
                    operation="add" if before is None else "update", field_path=path,
                    before=H.value_ref(before), after=H.value_ref(value), reason=reason, actor_by=event_by)
         return True
+
+    def drop(self, meta: MetaDoc, name: str) -> None:
+        """Take one campaign field and its source away; nothing happens when it is not there."""
+        entry = self.entry(meta, None, create=True)
+        assert entry is not None
+        if name not in entry:
+            return
+        before = entry.pop(name)
+        source = entry.get("source") or {}
+        source.pop(name, None)
+        if not source:
+            entry.pop("source", None)
+        meta.changed = True
+        self.event(kind="meta", target_type="campaign", target_id=meta.campaign_id, target_path=meta.rel,
+                   operation="delete", field_path="campaign." + name,
+                   before=H.value_ref(before), after=H.value_ref(None))
 
     def put_source_only(self, meta: MetaDoc, cycle_id: Optional[str], name: str, by: str,
                         reason: Optional[str] = None) -> bool:
@@ -968,6 +984,7 @@ def run_write(root: Path, mutate: Callable[[Workspace], Any], *, dry_run: bool =
         result = mutate(ws)
         return {"status": "dry-run", "files": [row[0] for row in _targets(ws)], "changes": ws.diff(),
                 "pending_recovery": len(pending_intents(root)), "warnings": ws.warnings, "result": result}
+    prior = producer.cycle_records_before_lock(root)
     try:
         lock = admission._acquire_lock(
             root, admission.LOCK_TIMEOUT_DEFAULT if lock_timeout is None else lock_timeout)
@@ -975,7 +992,8 @@ def run_write(root: Path, mutate: Callable[[Workspace], Any], *, dry_run: bool =
         raise MetaError("admission-busy") from exc
     try:
         recovered = recover_locked(root)
-        ws = Workspace(root, now=now, actor_by=actor_by, session=session, reason=reason, locked=True)
+        ws = Workspace(root, now=now, actor_by=actor_by, session=session, reason=reason, locked=True,
+                       prior=prior)
         result = mutate(ws)
         outcome = commit(ws)
     finally:
@@ -1016,14 +1034,16 @@ def op_set(ws: Workspace, campaign: str, cycle: Optional[str], values: Mapping[s
     if "presentation_kind" in values and cycle_id is not None:
         raise MetaError("presentation-cycle-not-allowed")
     if "presentation_kind" in values and ws.actor_by not in PROTECTING:
-        # The background model judgement never creates the archive mark; only
+        # The background model judgement never touches the archive mark; only
         # an explicit human/agent `set --presentation-kind` with evidence may.
         raise MetaError("presentation-model-forbidden")
-    if "presentation_kind" in values and values["presentation_kind"] not in PRESENTATION_KINDS:
+    if "presentation_kind" in values and values["presentation_kind"] not in (None, *PRESENTATION_KINDS):
         raise MetaError("presentation-kind-invalid", str(values["presentation_kind"])[:40])
     meta = ws.require_meta(campaign_id, create=True)
     by = ws.actor_by if ws.actor_by in PROTECTING else "human"
-    if "presentation_kind" in values:
+    if "presentation_kind" in values and values["presentation_kind"] is None:
+        ws.drop(meta, "presentation_kind")
+    elif "presentation_kind" in values:
         # Exact binding: the mark always carries this root/repository/campaign.
         existing_repo = meta.doc.get("repository_id")
         if existing_repo is None:
@@ -1358,7 +1378,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--branches")
     p.add_argument("--kinds")
     p.add_argument("--short-id")
-    p.add_argument("--presentation-kind", choices=("archive_bundle",))
+    p.add_argument("--presentation-kind", choices=(*PRESENTATION_KINDS, "none"))
     p = sub.add_parser("release", allow_abbrev=False)
     common(p, write=True)
     p.add_argument("--campaign", required=True)
@@ -1438,7 +1458,7 @@ def _dispatch(root: Path, args: argparse.Namespace) -> Dict[str, Any]:
         if args.kinds is not None:
             values["kinds"] = _csv(args.kinds)
         if getattr(args, "presentation_kind", None) is not None:
-            values["presentation_kind"] = args.presentation_kind
+            values["presentation_kind"] = None if args.presentation_kind == "none" else args.presentation_kind
         return run_write(root, lambda ws: op_set(ws, args.campaign, args.cycle, values), **options)
     if args.action == "add":
         return run_write(root, lambda ws: op_branch_add(ws, args.code, args.label, args.note), **options)

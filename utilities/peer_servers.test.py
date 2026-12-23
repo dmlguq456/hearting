@@ -6,6 +6,7 @@ on PATH that runs the given command in the named server's HOME, or fails the way
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import concurrent.futures
 import json
 import re
 import subprocess
@@ -45,6 +46,10 @@ if way == "hang":
 home = root + "/" + name
 env = {"HOME": home, "PATH": os.environ["PATH"], "FAKE_ROOT": root, "FAKE_SERVER": name,
        "PYTHONPYCACHEPREFIX": os.environ["PYTHONPYCACHEPREFIX"], "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"}
+if way == "half":        # the connection breaks off right after the first line of the answer
+    call = subprocess.Popen(["sh", "-c", argv[-1]], env=env, stdout=subprocess.PIPE, text=True)
+    sys.stdout.write(call.stdout.readline()); sys.stdout.flush()
+    sys.stderr.write("client_loop: send disconnect: Broken pipe\r\n"); sys.exit(255)
 done = subprocess.run(["sh", "-c", argv[-1]], env=env, stdout=subprocess.DEVNULL if way == "cut" else None)
 if way == "cut":         # the command ran there; its answer never came back
     sys.stderr.write("client_loop: send disconnect: Broken pipe\r\n"); sys.exit(255)
@@ -71,6 +76,14 @@ peer_obligations.ensure_normal_runner = lambda *a, **k: False
 spec = importlib.util.spec_from_file_location("steward", "@UTIL@/peer-steward.py")
 steward = importlib.util.module_from_spec(spec); sys.modules["steward"] = steward; spec.loader.exec_module(steward)
 steward._from_name = peer_address._registry_name
+if os.path.exists(home + "/slow"):     # every window here takes half a minute to accept a message
+    import session_shell
+    def slow(*a, **k):
+        time.sleep(30)
+        return {"ok": False, "reason": "awaiting-exact-receiver-ref"}
+    if open(home + "/slow").read() != "codex":
+        steward._current_shell_binding = lambda h, s: ({"native_pid": 1, "native_start": "1", "sid": s, "harness": h}, None)
+    session_shell.deliver_pending = steward.peer_message.deliver_pending_codex = slow
 me = os.environ.get("FAKE_SESSION", ":").split(":")
 steward._current_session_identity = lambda: (me[1], me[0] or "unknown")
 argv = sys.argv[3:]
@@ -98,6 +111,11 @@ elif argv[0] == "passes":    # the runner's own look at one message, four times 
     for _ in range(4):
         steward._resume_message_obligation(store.get(steward._message_obligation_id(argv[1])), store)
     print(json.dumps({"told": len(told), "reason": store.get(steward._message_obligation_id(argv[1]))["observation"]["reason"]}))
+elif argv[0] == "give-up":   # the state the runner leaves when it cancels a delivery
+    store = steward.peer_obligations.ObligationStore()
+    steward._end_closed_duty(store.get(steward._message_obligation_id(argv[1])), store)
+elif argv[0] == "duty":
+    print(json.dumps(steward.peer_obligations.ObligationStore().get(steward._message_obligation_id(argv[1]))))
 elif argv[0] == "row":
     print(json.dumps(steward.peer_message._read_pending(argv[1])))
 elif argv[0] == "ready":
@@ -174,7 +192,8 @@ class PeerServersTest(unittest.TestCase):
         sent = self.prompt("2b", body)
         self.assertEqual(sent.returncode, 0, sent.stderr)
         self.assertRegex(sent.stdout, r"^prompted=queued target=2b@mpwav to_harness=claude to_alias=\[2b\] kind=notice "
-                                      r"ref=[0-9a-f]{32} .*server=mpwav\n$")
+                                      r"ref=[0-9a-f]{32} .*reason=held-for-delivery server=mpwav\n$")
+        self.assertIn("sent: mpwav holds the message and delivers it once that session can take input", sent.stderr)
         self.assertNotIn("no way back", sent.stderr)
         self.assertEqual(self.kept("moving4"), [])      # the receiving server alone carries it
         got, = self.take("mpwav", "claude:" + BOB)
@@ -308,12 +327,111 @@ class PeerServersTest(unittest.TestCase):
     def test_a_connection_that_breaks_off_is_not_called_unsent(self):
         self.ways({"moving4>mpwav": "cut"})
         sent = self.prompt("2b@mpwav")
-        self.assertEqual((sent.returncode, sent.stdout), (
-            5, "prompted=unverified reason=connection-lost target=2b@mpwav server=mpwav\n"))
+        self.assertEqual(sent.returncode, 5)
+        self.assertRegex(sent.stdout, r"^prompted=unverified reason=connection-lost target=2b@mpwav server=mpwav ref=[0-9a-f]{32}\n$")
         self.assertEqual(len(self.kept("mpwav")), 1)     # it did arrive
-        self.assertIn("not confirmed: mpwav - the connection broke off; it may or may not have arrived. "
-                      "Sent again, the same text can go in twice if that session has already taken it", sent.stderr)
+        self.assertIn("not confirmed: mpwav - the connection broke off. Run the same command again: "
+                      "if the message did arrive, it does not go in twice", sent.stderr)
         self.assertNotIn("not sent", sent.stderr)
+
+    def ref(self, sent):
+        return re.search(r" ref=([0-9a-f]{32})", sent.stdout)[1]
+
+    def test_a_slow_window_does_not_delay_the_answer(self):
+        """Delivery that takes 30 s, twice the send limit, on each harness."""
+        for harness, sid in (("claude", BOB), ("codex", "01000000-0000-7000-8000-000000000001"), ("opencode", "ses_slow")):
+            with self.subTest(harness=harness):
+                self.server("mpwav", [[harness, sid, "wB:pB3", "busy"]], {"2b": (harness, sid)})
+                (self.root / "mpwav/slow").write_text(harness)
+                sent = self.prompt("2b@mpwav", "to a slow " + harness)
+                self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
+                self.assertRegex(sent.stdout, "^prompted=queued target=2b@mpwav to_harness=%s .* reason=held-for-delivery " % harness)
+                self.assertLess(self.seconds, 12)
+                duty = json.loads(self.run_on("mpwav", None, "duty", self.ref(sent)).stdout)
+                self.assertEqual((duty["state"], duty["intent"]["target"]), ("pending", "%s:%s" % (harness, sid)))
+                (self.root / "mpwav/slow").unlink()
+                self.assertEqual(len(self.take("mpwav", "%s:%s" % (harness, sid))), 1)
+
+    def test_the_same_command_again_goes_in_once(self):
+        text = "line one\r\nline \"two\""
+        self.ways({"moving4>mpwav": "cut"})              # it arrives, and nobody hears so
+        lost = self.prompt("2b@mpwav", text)
+        self.assertIn("prompted=unverified reason=connection-lost", lost.stdout)
+        self.ways({})
+        again = self.prompt("2b", text)                  # found by searching: the same address and text
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertRegex(again.stdout, "^prompted=queued .* reason=already-held ")
+        self.assertEqual(self.ref(again), self.ref(lost))
+        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+
+        # Cut off again, and taken by the session before the command is run again.
+        self.ways({"moving4>mpwav": "cut"})
+        lost = self.prompt("2b@mpwav", text)
+        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+        self.ways({"moving4>mpwav": "off"})              # a run that surely sent nothing changes nothing
+        self.assertIn("prompted=false reason=server-unreachable", self.prompt("2b@mpwav", text).stdout)
+        self.ways({})
+        again = self.prompt("2b@mpwav", text)
+        self.assertRegex(again.stdout, "^prompted=true .* reason=already-received ")
+        self.assertEqual(self.ref(again), self.ref(lost))
+        self.assertIn("arrived: that session on mpwav has taken", again.stderr)
+        self.assertEqual(self.take("mpwav", "claude:" + BOB), [])
+
+        # That answer settled it: the same words sent once more are meant, so they are a new message.
+        meant = self.prompt("2b@mpwav", text)
+        self.assertRegex(meant.stdout, "^prompted=queued .* reason=held-for-delivery ")
+        self.assertNotEqual(self.ref(meant), self.ref(lost))
+        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+
+    def test_an_unconfirmed_text_to_one_session_is_not_taken_for_another(self):
+        self.server("mpwav", [["claude", BOB, "wB:pB3", "clearnote"], ["claude", CAROL, "wB:pB4", "other"]],
+                    {"2b": ("claude", BOB), "3c": ("claude", CAROL)})
+        self.ways({"moving4>mpwav": "cut"})
+        self.prompt("2b@mpwav", "to both")
+        self.ways({})
+        self.assertRegex(self.prompt("3c@mpwav", "to both").stdout, "^prompted=queued .* reason=held-for-delivery ")
+        for sid in (BOB, CAROL):
+            self.assertEqual(len(self.take("mpwav", "claude:" + sid)), 1)
+
+    def test_a_command_that_never_got_to_hold_the_message_is_sent_by_the_next_run(self):
+        self.ways({"moving4>mpwav": "hang"})
+        self.assertIn("prompted=unverified reason=server-no-answer", self.prompt("2b@mpwav").stdout)
+        self.assertLess(self.seconds, 25)
+        self.assertEqual(self.kept("mpwav"), [])
+        self.ways({})
+        with concurrent.futures.ThreadPoolExecutor() as pool:   # run again twice at once: still one message
+            sent = [one.stdout for one in pool.map(self.prompt, ["2b@mpwav"] * 3)]
+        self.assertTrue(any(one.startswith("prompted=queued ") for one in sent), sent)
+        self.assertFalse(any(one.startswith("prompted=false ") for one in sent), sent)
+        self.assertEqual(len(self.kept("mpwav")), 1)
+        self.assertEqual(len(self.take("mpwav", "claude:" + BOB)), 1)
+
+    def test_an_answer_that_came_before_the_connection_broke_off_counts(self):
+        self.ways({"moving4>mpwav": "half", "mpwav>moving4": "hang"})
+        sent = self.prompt("2b@mpwav")
+        self.assertRegex(sent.stdout, "^prompted=queued .* reason=held-for-delivery ")
+        self.assertNotIn("no way back", sent.stderr)     # not known yet, so not said
+
+    def test_a_message_that_waits_for_nobody_is_not_reported_as_held(self):
+        self.ways({"moving4>mpwav": "cut"})
+        self.prompt("2b@mpwav")
+        self.ways({})
+        self.server("mpwav", [], {"2b": ("claude", BOB)})                 # its session ended before taking it
+        self.assertEqual(self.prompt("2b@mpwav").stdout,
+                         "prompted=false reason=target-session-ended target=2b@mpwav server=mpwav\n")
+        self.server("mpwav", [["claude", CAROL, "wB:pB3", "next"]], {"2b": ("claude", CAROL)})
+        self.assertRegex(self.prompt("2b@mpwav").stdout, "^prompted=queued .* reason=held-for-delivery ")
+        self.assertEqual(len(self.take("mpwav", "claude:" + CAROL)), 1)   # the session that has the number now
+
+        self.ways({"moving4>mpwav": "cut"})
+        lost = self.prompt("2b@mpwav", "given up")
+        self.run_on("mpwav", None, "give-up", self.ref(lost))
+        self.ways({})
+        for _ in range(2):
+            again = self.prompt("2b@mpwav", "given up")
+            self.assertEqual(again.stdout, "prompted=false reason=delivery-given-up target=2b@mpwav server=mpwav\n")
+            self.assertIn("change the text to send a new one", again.stderr)
+        self.assertRegex(self.prompt("2b@mpwav", "given up, reworded").stdout, "^prompted=queued .* reason=held-for-delivery ")
 
     def test_a_server_that_hangs_ends_within_its_limit(self):
         self.ways({"moving4>cnn": "hang"})
@@ -336,7 +454,7 @@ class PeerServersTest(unittest.TestCase):
             row = json.loads(self.run_on("mpwav", None, "row", ref).stdout)
             if row["sender_notice_receipt"] != "server-notice-started":
                 break
-        self.assertEqual(row["sender_notice_receipt"], "server-notice:queued:awaiting-native-callback")
+        self.assertEqual(row["sender_notice_receipt"], "server-notice:queued:held-for-delivery")
         notice, = self.take("moving4", "claude:" + ALICE)
         self.assertIn("Your peer message ref %s is still pending" % ref, notice["text"])
         self.assertEqual(notice["refs"], ["delay-notice:" + ref, ref])

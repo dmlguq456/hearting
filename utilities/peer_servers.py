@@ -9,9 +9,14 @@ way: every server numbers its own windows, so the same one elsewhere is another 
 
 The receiving server does everything it does for a message sent there: ``peer-steward
 __arrive`` resolves the address in its own records, seals the message with the sender's
-server beside its name, and keeps the delivery duty and the exact receipt. Nothing is kept
+server beside its name, and keeps the delivery duty and the exact receipt. It answers once it
+holds the message; its runner delivers it, however long the window takes. Nothing is kept
 for a message that did not get there. The address, the body and the sender travel as JSON on
 standard input, never on a command line, and no file path, key or login crosses.
+
+The sender fixes each message's ref. When no answer says whether a message arrived, its ledger
+row keeps that ref, and the same command run again sends the same ref (``_open_ref``): a server
+that holds it already says what became of it and takes nothing in twice (``_taken``).
 
 An arrival is delivered on its server or refused; it is never sent on to a third one.
 """
@@ -20,13 +25,16 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import re
+import secrets
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -54,6 +62,11 @@ _ANSWER = "hearting-peer-answer: "
 _ASKED_BYTES = 256 * 1024
 _SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TAG = re.compile(r"[0-9a-f]{2}")
+_REF = re.compile(r"[0-9a-f]{32}")
+# How a ledger row says that nobody knows whether its message arrived, and how long the same
+# text sent again is that message rather than a new one.
+_UNCONFIRMED = "server-unconfirmed:"
+AGAIN_SECONDS = 86400
 # Local answers that say "no session here has this address"; every other reason stays local.
 _NOT_HERE = frozenset(("target-name-not-found", "fleet-tag-not-found", "target-pane-unresolved",
                        "target-not-found"))
@@ -71,6 +84,8 @@ _WORDS = {
     "server-not-registered": "that server is not registered",
     "no-such-session": "no session has that address there",
     "target-session-ended": "that session has ended there",
+    "delivery-given-up": "that session ended before it took this message, so its delivery was given up; "
+                         "change the text to send a new one",
 }
 # What ssh, or the proxy command it connects through, says last when it never ran the command
 # there. Any other failed call leaves open whether the text arrived.
@@ -252,16 +267,36 @@ def prompt(steward, args, body, identity, reason, *, from_identity, from_name):
     return None
 
 
-def _not_sent(steward, args, body, reason, server, from_identity, from_name, *, outcome="false"):
+def _not_sent(steward, args, body, reason, server, from_identity, from_name):
     steward._prompt_failure_ledger(args.target, reason, [], ref=args.ref, kind=steward._prompt_message_kind(body),
                                    from_identity=from_identity, from_name=from_name)
-    print("prompted=%s reason=%s target=%s server=%s" % (outcome, reason, args.target, server))
-    if outcome == "false":
-        _say("notice.servers.not_sent", "not sent: {server} - {why}", server=server, why=words(reason))
-    else:
-        _say("notice.servers.unknown", "not confirmed: {server} - {why}; it may or may not have arrived. Sent again, the "
-             "same text can go in twice if that session has already taken it", server=server, why=words(reason))
+    print("prompted=false reason=%s target=%s server=%s" % (reason, args.target, server))
+    _say("notice.servers.not_sent", "not sent: {server} - {why}", server=server, why=words(reason))
     return 5
+
+
+def _open_ref(steward, sid, typed, body):
+    """The ref of this session's last send of this text to this address when no answer said whether
+    it arrived, else None. Read from the session's own ledger; a confirmed send ends it, so the
+    same words sent on purpose later are a new message."""
+    digest = hashlib.sha256(body.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8", "replace")).hexdigest()
+    since = time.time() - AGAIN_SECONDS
+    paths = [steward.peer_message._ledger_path(sid, time.gmtime(when)) for when in (time.time(), since)]
+    for path in dict.fromkeys(paths):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if digest not in line:
+                continue
+            with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):
+                row = json.loads(line)
+                if row["body_sha256"] == digest and row["to"].get("name") == typed:
+                    still_open = (str(row["delivery"].get("receipt")).startswith(_UNCONFIRMED)
+                                  and row["ts"] >= time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)))
+                    return row.get("transfer_ref") if still_open else None
+    return None
 
 
 def _envelope(steward, harness, sid, name, project, own):
@@ -273,27 +308,36 @@ def _envelope(steward, harness, sid, name, project, own):
 
 def _send(steward, args, body, server, host, address, expect, own, *, from_identity, from_name):
     sid, harness, project = from_identity
+    typed, kind = "%s@%s" % (address, server), steward._prompt_message_kind(body)
+    ref = _open_ref(steward, sid, typed, body) or secrets.token_hex(16)
     answer = ask(host, {"schema": 1, "op": "send", "address": address, "expect": expect, "body": body,
-                        "refs": list(args.ref or ()),
+                        "ref": ref, "refs": list(args.ref or ()),
                         "from": _envelope(steward, harness, sid, from_name, project, own)}, SEND_SECONDS)
     outcome, to = answer.get("prompted"), answer.get("to")
-    if outcome not in ("true", "queued", "unverified") or not isinstance(to, dict) or not answer.get("ref"):
+    if outcome not in ("true", "queued") or not isinstance(to, dict) or not answer.get("ref"):
         reason = str(answer.get("unanswered") or answer.get("reason") or "server-answer-unreadable")
-        unknown = reason in _MAYBE_ARRIVED or outcome == "unverified"
-        return _not_sent(steward, args, body, reason, server, from_identity, from_name,
-                         outcome="unverified" if unknown else "false")
-    typed, reason, harness = "%s@%s" % (address, server), str(answer.get("reason") or ""), str(to.get("harness"))
-    kind = steward._prompt_message_kind(body)
+        if reason not in _MAYBE_ARRIVED and outcome != "unverified":
+            return _not_sent(steward, args, body, reason, server, from_identity, from_name)
+        steward._record(to_harness="unknown", to_name=typed, kind=kind, summary_text=body, ref=args.ref, status="unknown",
+                        receipt="%s%s:%s" % (_UNCONFIRMED, server, reason), from_identity=from_identity,
+                        from_name=from_name, transfer_ref=ref, surface="unresolved")
+        print("prompted=unverified reason=%s target=%s server=%s ref=%s" % (reason, args.target, server, ref))
+        _say("notice.servers.unknown", "not confirmed: {server} - {why}. Run the same command again: if the message "
+             "did arrive, it does not go in twice", server=server, why=words(reason))
+        return 5
+    reason, harness = str(answer.get("reason") or ""), str(to.get("harness"))
     steward._record(to_harness=harness, to_name=typed, to_session_id=to.get("session_id"), kind=kind,
                     summary_text=body, ref=args.ref, status=steward._PROMPT_LEDGER_STATUS[outcome],
                     receipt="server:%s:%s" % (server, reason), from_identity=from_identity, from_name=from_name,
                     transfer_ref=answer["ref"], surface="codex-queue" if harness == "codex" else harness + "-native")
     print("prompted=%s target=%s to_harness=%s to_alias=[%s] kind=%s ref=%s via=%s reason=%s server=%s"
           % (outcome, typed, harness, to.get("tag") or "?", kind, answer["ref"], answer.get("via") or "-", reason, server))
-    if outcome != "true":
-        _say("notice.servers.carried", "next: nothing to resend - {server} delivers ref={ref} once that session can take input",
-             server=server, ref=answer["ref"])
-    if answer.get("back") != "open":
+    if outcome == "true":
+        _say("notice.servers.taken", "arrived: that session on {server} has taken ref={ref}", server=server, ref=answer["ref"])
+    else:
+        _say("notice.servers.carried", "sent: {server} holds the message and delivers it once that session can take input. "
+             "Nothing to resend (ref={ref})", server=server, ref=answer["ref"])
+    if answer.get("back") not in (None, "open"):
         _say("notice.servers.no_way_back", "note: no way back - {server} cannot reach this server ({why}); a reply or a "
              "non-delivery notice from there will not arrive", server=server, why=words(str(answer.get("back"))))
     return steward._PROMPT_EXIT[outcome]
@@ -353,11 +397,57 @@ def _sender(steward, value):
             "name": clean(value.get("name"))[:120] or None, "project": clean(value.get("project"))[:200]}
 
 
-def _deliver(steward, asked):
-    sender, body, refs = _sender(steward, asked["from"]), asked["body"], asked.get("refs") or []
+def _duty(steward, row):
+    """The duty that delivers ``row`` here, made now when a stopped arrival left none."""
+    return (steward.peer_obligations.ObligationStore().get(steward._message_obligation_id(row["ref"]))
+            or steward._schedule_message_obligation(row, "%s:%s" % (row["to"]["harness"], row["to"]["session_id"])))
+
+
+def _taken(steward, ref, body):
+    """``(row, ref)``: the message this server already holds under ``ref``, else None and the ref a
+    new one may use. One its session ended without taking and one cut off before it was held wait
+    for nobody: the address is asked again."""
+    message = steward.peer_message
+    row = message._read_pending(ref) if ref else None
+    if row is None:
+        return None, ref if ref and not message._transfer_path(ref).exists() else None
+    if row.get("source_sha256") != hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest():
+        raise ValueError("ref")
+    to = _recipient(steward, row)
+    if row["state"] != "received" and peer_address.presence(to["harness"], to["session_id"]) == "absent":
+        return None, None
+    return row, ref
+
+
+def _recipient(steward, row):
+    return steward.peer_message.pending_delivery_recipient(row) or row["to"]
+
+
+def _held(steward, row, reason, via, to):
+    """The answer for a message this server holds: taken by its session, or its duty's to deliver."""
+    if row["state"] == "received":
+        return {"prompted": "true", "reason": "already-received", "ref": row["ref"], "via": via, "to": to}
+    duty = _duty(steward, row)
+    if duty is None:
+        return {"prompted": "unverified", "reason": "delivery-duty-unavailable"}
+    if duty["state"] == "cancelled":
+        # The session was opened again. It can still find this one at its next prompt, so a second
+        # copy could reach it twice; nobody else delivers it.
+        return {"prompted": "false", "reason": "delivery-given-up"}
+    return {"prompted": "queued", "reason": reason, "ref": row["ref"], "via": via, "to": to}
+
+
+def _deliver(steward, asked, say):
+    """Hold one message and answer. ``say`` sends the answer as soon as the message is held; the one
+    returned adds the way back, whose look can take its whole limit."""
+    sender, body, refs, ref = _sender(steward, asked["from"]), asked["body"], asked.get("refs") or [], asked.get("ref")
     if (not isinstance(body, str) or not isinstance(refs, list) or len(refs) > 64
-            or any(not isinstance(ref, str) or len(ref) > 512 for ref in refs)):
+            or any(not isinstance(ref, str) or len(ref) > 512 for ref in refs)
+            or ref is not None and not (isinstance(ref, str) and _REF.fullmatch(ref))):
         raise ValueError("message")
+    row, ref = _taken(steward, ref, body)
+    if row is not None:
+        return _held(steward, row, "already-held", "-", _shown(steward, _recipient(steward, row)))
     identity, reason = _here(steward, asked["address"], _session_pair(asked.get("expect")))
     if identity is not None and asked.get("expect") not in (None, [identity["harness"], identity["session_id"]]):
         identity, reason = None, "target-identity-changed"
@@ -367,23 +457,33 @@ def _deliver(steward, asked):
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         back = pool.submit(_way_back, sender["server"])
         with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
-            steward.cmd_prompt(argparse.Namespace(target=asked["address"], text=body, body_file=None, body_stdin=False,
+            # Sealed for the session itself: a number that has moved on is no claim to the old one's message.
+            exact = "%s:%s" % (identity["harness"], identity["session_id"])
+            steward.cmd_prompt(argparse.Namespace(target=exact, text=body, body_file=None, body_stdin=False,
                                                   no_trailer=False, ref=refs),
-                               resolved_recipient=identity, sender=sender)
-        line = next((row for row in reversed(printed.getvalue().splitlines()) if row.startswith("prompted=")), "")
+                               resolved_recipient=identity, sender=sender, transfer_ref=ref)
+        line = next((one for one in reversed(printed.getvalue().splitlines()) if one.startswith("prompted=")), "")
         fields = dict(item.split("=", 1) for item in line.split() if "=" in item)
-        return {**{key: fields.get(key, "") for key in ("prompted", "reason", "ref", "via")},
-                "to": _shown(steward, identity), "back": back.result()}
+        row = steward.peer_message._read_pending(fields["ref"]) if fields.get("ref") else None
+        if row is None or not steward.peer_message._same_transfer_session(_recipient(steward, row), identity):
+            return {"prompted": "unverified", "reason": fields.get("reason") or "peer-pending-unavailable"}
+        answer = _held(steward, row, fields["reason"], fields.get("via", "-"), _shown(steward, identity))
+        say(answer)
+        return {**answer, "back": back.result()}
 
 
 def arrive(steward):
-    """``peer-steward __arrive``: answer one call from another server with one line."""
+    """``peer-steward __arrive``: answer one call from another server; its last line is the answer."""
+    def say(answer):
+        with contextlib.suppress(OSError, ValueError):  # the caller may be gone; what is held stays held
+            print(_ANSWER + json.dumps(answer), flush=True)
+
     try:
         asked = json.loads(sys.stdin.buffer.read(_ASKED_BYTES))
         if not isinstance(asked, dict) or not isinstance(asked.get("address"), str) or not asked["address"]:
             raise ValueError("address")
         if asked.get("op") == "send":
-            answer = _deliver(steward, asked)
+            answer = _deliver(steward, asked, say)
         elif asked.get("op") == "find":
             identity, reason = _here(steward, asked["address"], _session_pair(asked.get("session")))
             answer = {"found": _shown(steward, identity)} if identity else {"reason": reason}
@@ -391,7 +491,7 @@ def arrive(steward):
             raise ValueError("op")
     except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         answer = {"prompted": "false", "reason": "arrival-refused:" + type(exc).__name__}
-    print(_ANSWER + json.dumps(answer))
+    say(answer)
     return 0
 
 

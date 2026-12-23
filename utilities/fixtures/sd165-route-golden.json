@@ -7,7 +7,7 @@
   "autopilot-code": "sha256:f4849d62940f74ae592cd33d55c27569a6449fcf9955429fd8f654d91ea93d6b",
   "autopilot-design": "sha256:8404f85374113a4ce58cc379711c48c5d9aebcb6777d0fb3a4af2242ef9626ad",
   "autopilot-draft": "sha256:58acd4f751a209ab8a05dc06beff7f817675e67c8cd8c534e9fd82e101ce9d1f",
-  "autopilot-lab": "sha256:dfd0c5d6fdf4be58139e779a98480ba31ed20210f2524435910acd75fcc87caa",
+  "autopilot-lab": "sha256:8fe434ab6a347435fdf4f056591fa494d2ee063c7f7c8ae18de613650d209933",
   "autopilot-refine": "sha256:518ac2d39cdb317b244afab5d39f3b478d915808a88ab221dd7a6043c8b0fd68",
   "autopilot-research": "sha256:9a9d6f5c47a6e9ca82d2aa0229f4686f8f284ee8a9b1275918dc2f41034fbc26",
   "autopilot-ship": "sha256:8ac0fef484525f662f52ba9cd53f5b423a10eb919e5c8b56345f8905941a5aa6",
@@ -270,17 +270,17 @@
   },
   "full:autopilot-lab:eval": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
+    "eval-run": "83aed90487aed1432d1c",
     "independent-verify": "a8bdf7b4b0c6596593fc",
-    "media": "d7a1ec30fe44d938b33f",
-    "metrics": "580cc90f22c9f175ef61",
+    "media": "7cfa5cc925ece70d3344",
+    "metrics": "bf54ad3c34aa8107b027",
     "publish": "52c851d5192cf4025716",
     "report": "f83bf68f0ae4fd5d7907",
     "sync": "0b5c4791b8a64412c1ee"
    },
    "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "fe8d1120c6efbc775cbc",
-   "composed_recipe": "2e161cb0085b2eb7e78e",
+   "composed_recipe": "d1196b002ed4030a0e44",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -295,10 +295,10 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "1e8ece653945873d0352",
-    "media": "76d12982784a2a2b16a2",
-    "metrics": "b646e9c8ffef5599d29d",
+    "media": "e071bfc1edeb30cd5fcc",
+    "metrics": "31d340c43ff0f2df80c4",
     "publish": "9ce87d1c081d1cf44cd9",
     "report": "c5338d03cfaa2c36f993",
     "sync": "17fadd8b3141167375be"
@@ -570,13 +570,13 @@
   },
   "partial:autopilot-lab:eval:eval-run,metrics,report:standard": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
-    "metrics": "580cc90f22c9f175ef61",
+    "eval-run": "83aed90487aed1432d1c",
+    "metrics": "bf54ad3c34aa8107b027",
     "report": "8d0f0d4933f88c463e71"
    },
    "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "d3b2b79bceb4ebfca5b8",
-   "composed_recipe": "c2806e96ebc22cd3a0cb",
+   "composed_recipe": "313cbcb94074b6ada945",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -587,8 +587,8 @@
     "report"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
-    "metrics": "b646e9c8ffef5599d29d",
+    "eval-run": "7b8e6c427c2c67d13b6a",
+    "metrics": "31d340c43ff0f2df80c4",
     "report": "f0bb4cf31c2a6203ace2"
    },
    "parallel_groups": "4f53cda18c2baa0c0354",
@@ -1419,10 +1419,10 @@
   },
   "preset:autopilot-lab:eval:standard": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
+    "eval-run": "83aed90487aed1432d1c",
     "independent-verify": "a8bdf7b4b0c6596593fc",
-    "media": "d7a1ec30fe44d938b33f",
-    "metrics": "580cc90f22c9f175ef61",
+    "media": "7cfa5cc925ece70d3344",
+    "metrics": "bf54ad3c34aa8107b027",
     "publish": "52c851d5192cf4025716",
     "report": "f83bf68f0ae4fd5d7907",
     "sync": "0b5c4791b8a64412c1ee"
@@ -1443,10 +1443,10 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "b6586f161117d77a3145",
-    "media": "4e8ec6a5d9e60bff5e6c",
-    "metrics": "f1821a60593f3b754814",
+    "media": "7e3ba1ac7f133f18d6cc",
+    "metrics": "09037ec6e7a3f70ce02e",
     "publish": "9ce87d1c081d1cf44cd9",
     "report": "cb1ba81f3560d810bf28",
     "sync": "17fadd8b3141167375be"
@@ -1457,11 +1457,11 @@
   },
   "preset:autopilot-lab:eval:strong": {
    "briefs": {
-    "eval-run": "ed9cba32be9f2ff938a7",
+    "eval-run": "d877534f0c20db37e589",
     "independent-verify": "c07640c5aa6953e39c64",
     "independent-verify-alternative": "e75b4ecd2e3d00985fdc",
-    "media": "a4c3f7d72284855e9820",
-    "metrics": "ae45436a96fc527a091b",
+    "media": "426b3be671e19517bd71",
+    "metrics": "6ddd487be054f63ad797",
     "publish": "69b568cfc2124e7febe8",
     "report": "6fdecc1ce9a68121b5b2",
     "sync": "6475c28da93e3d36d00c"
@@ -1483,11 +1483,11 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "4c18ca05dcd9da64c234",
     "independent-verify-alternative": "0de611dcdea4b63fd77f",
-    "media": "4e8ec6a5d9e60bff5e6c",
-    "metrics": "f1821a60593f3b754814",
+    "media": "7e3ba1ac7f133f18d6cc",
+    "metrics": "09037ec6e7a3f70ce02e",
     "publish": "d571845b3fa6c6c295ff",
     "report": "cb1ba81f3560d810bf28",
     "sync": "17fadd8b3141167375be"
@@ -1498,11 +1498,11 @@
   },
   "preset:autopilot-lab:eval:thorough": {
    "briefs": {
-    "eval-run": "2242ca3ce7dbb0e6da2b",
+    "eval-run": "9693eb73010ef8fa287f",
     "independent-verify": "4e084edde5e0686455e3",
     "independent-verify-alternative": "dde7db6aca8a670c4940",
-    "media": "182f6cb5af9a8d6a48e4",
-    "metrics": "74033a923450897e0a6c",
+    "media": "3e0cf3da2c1ddb9190cf",
+    "metrics": "22d4f8032f6cabed3f1b",
     "publish": "ab15dcfdba03eb8608ca",
     "report": "c4bf31cf3ebc5b5cb029",
     "sync": "110ae796bb18c0cfc3b9"
@@ -1524,11 +1524,11 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "4c18ca05dcd9da64c234",
     "independent-verify-alternative": "0de611dcdea4b63fd77f",
-    "media": "4e8ec6a5d9e60bff5e6c",
-    "metrics": "f1821a60593f3b754814",
+    "media": "7e3ba1ac7f133f18d6cc",
+    "metrics": "09037ec6e7a3f70ce02e",
     "publish": "d571845b3fa6c6c295ff",
     "report": "cb1ba81f3560d810bf28",
     "sync": "17fadd8b3141167375be"
@@ -2188,17 +2188,17 @@
   },
   "prior:lab-eval:full": {
    "briefs": {
-    "eval-run": "34bc1de5fdd29af87ff1",
+    "eval-run": "83aed90487aed1432d1c",
     "independent-verify": "a8bdf7b4b0c6596593fc",
-    "media": "d7a1ec30fe44d938b33f",
-    "metrics": "580cc90f22c9f175ef61",
+    "media": "7cfa5cc925ece70d3344",
+    "metrics": "bf54ad3c34aa8107b027",
     "publish": "52c851d5192cf4025716",
     "report": "f83bf68f0ae4fd5d7907",
     "sync": "0b5c4791b8a64412c1ee"
    },
    "card": "[경로] autopilot-lab · team(standard) eval-run→metrics→media→report→independent-verify→publish→sync · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field lab (preset)\n  캠페인 sd165-lab (기존 합류) · 활성 캠페인 2개: sd165-lab, sd165-code\n  하네스: owner claude(예정) · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 모름 · codex 모름",
    "completion_gates": "fe8d1120c6efbc775cbc",
-   "composed_recipe": "2e161cb0085b2eb7e78e",
+   "composed_recipe": "d1196b002ed4030a0e44",
    "conditional_extensions": "a72ac988a99a64e7987a",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -2213,10 +2213,10 @@
     "sync"
    ],
    "nodes": {
-    "eval-run": "d8eb148526235c878d06",
+    "eval-run": "7b8e6c427c2c67d13b6a",
     "independent-verify": "1e8ece653945873d0352",
-    "media": "76d12982784a2a2b16a2",
-    "metrics": "b646e9c8ffef5599d29d",
+    "media": "e071bfc1edeb30cd5fcc",
+    "metrics": "31d340c43ff0f2df80c4",
     "publish": "9ce87d1c081d1cf44cd9",
     "report": "c5338d03cfaa2c36f993",
     "sync": "17fadd8b3141167375be"

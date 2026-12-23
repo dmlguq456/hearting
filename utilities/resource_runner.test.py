@@ -1006,6 +1006,98 @@ class RouteDirectComputeAdoptionTest(unittest.TestCase):
         detail = self.refused("resource-compute-binding-conflict")
         self.assertEqual(detail["differences"][0]["field"], "compute-run.command")
 
+    def train_then_evaluate(self, *command, scope=("run.json", "logs/**"), trained_at="1970-01-01T00:01:20Z"):
+        """A finished training stage, then the evaluation's own run, launched directly, to adopt."""
+        train = self.route["nodes"][1]
+        train["write_scope"] = ["parts/full-run/run.json", "parts/full-run/logs/**", "parts/full-run/checkpoints/**"]
+        self.route["nodes"][2] = {
+            "id": "eval-run", "kind": "resource-runner", "depends_on": ["full-run"],
+            "completion_gate": "hash-bound-eval", "outputs": ["run.json"], "write_scope": list(scope),
+            "continuation": {"kind": "supervised"}}
+        self.route_file.write_text(json.dumps(self.route))
+        self.trained = self.out / "parts/full-run"
+        (self.trained / "checkpoints").mkdir()
+        (self.trained / "checkpoints/best.pt").write_bytes(b"weights")
+        for path in self.trained.rglob("*"):
+            if path.is_file():
+                os.utime(path, (70, 70))                 # training ended before the evaluation started (100)
+        (self.markers / "full-run.json").write_text(json.dumps({
+            "node_id": "full-run", **({"completed_at": trained_at} if trained_at else {})}))
+        (self.out / "run.json").write_text('{"evaluated": 1}\n')
+        self.meta["command"] = ["python", "eval.py", *command]
+        self.meta["gpu_lease"] = None
+
+    def adopted_scope(self):
+        rows = self.adopt()
+        self.assertEqual([row["node"] for row in rows.values()], ["eval-run"])
+        return next(iter(rows.values()))["execution"]["contract"]["record"]["command_write_scope"]
+
+    def test_an_evaluation_that_reads_the_training_results_is_adopted(self):
+        cases = (
+            ("only the training's checkpoint", ("--ckpt={trained}/checkpoints/best.pt", "--out={raw}"), {}, "unverified"),
+            ("the checkpoint folder and run.json",
+             ("--ckpt={trained}/checkpoints", "--run={trained}/run.json", "--out={raw}"), {}, "unverified"),
+            ("the old declaration", ("--ckpt={trained}/checkpoints/best.pt", "--out={out}/raw-results"),
+             {"scope": ("run.json", "raw-results/**", "logs/**")}, "matched"),
+            ("its own log as well",
+             ("--ckpt={trained}/checkpoints/best.pt", "--out={raw}", "--log={out}/logs/eval.log"), {}, "matched"),
+            ("checkpoint and output outside", ("--ckpt=/raw/ckpt/best.pt", "--out={raw}"), {}, "unverified"))
+        for name, command, given, verdict in cases:
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.train_then_evaluate(*(part.format(
+                    out=self.out, trained=self.out / "parts/full-run", raw=self.root / "raw/cycle")
+                    for part in command), **given)
+                self.assertEqual(self.adopted_scope(), verdict)
+
+    def test_a_training_run_is_not_adopted_as_the_evaluation(self):
+        def again():                                             # trained once more after the stage was done
+            os.utime(self.trained / "logs/train.log", (150, 150))
+
+        def replaced():
+            (self.trained / "checkpoints/best.pt").unlink()
+            (self.trained / "checkpoints/last.pt").write_bytes(b"new")
+            os.utime(self.trained / "checkpoints/last.pt", (200, 200))
+
+        def again_through_a_linked_folder():
+            elsewhere = self.root / "disk/run-2"
+            elsewhere.mkdir(parents=True)
+            (elsewhere / "train.log").write_text("epoch 1\n")
+            os.utime(elsewhere / "train.log", (150, 150))
+            (self.trained / "logs/run-2").symlink_to(elsewhere)
+
+        def again_with_no_end_recorded():
+            self.receipt["ended_at"] = None
+            os.utime(self.trained / "logs/train.log", (900, 900))
+
+        for name, change, given in (("it logged there", again, {}), ("it saved there", replaced, {}),
+                                    ("it logged in a linked folder", again_through_a_linked_folder, {}),
+                                    ("its end is not recorded", again_with_no_end_recorded, {}),
+                                    ("when training ended is not known", lambda: None, {"trained_at": None})):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.train_then_evaluate("--resume", str(self.out / "parts/full-run/checkpoints"),
+                                         "--out", str(self.root / "raw/cycle"), **given)
+                change()
+                detail = self.refused("resource-compute-binding-conflict")
+                self.assertEqual(detail["differences"][0]["actual"], {"writes_into": ["full-run"]})
+
+    def test_links_that_loop_in_the_training_folder_do_not_stop_the_adoption(self):
+        self.train_then_evaluate("--ckpt", str(self.out / "parts/full-run/checkpoints/best.pt"),
+                                 "--out", str(self.root / "raw/cycle"))
+        (self.trained / "logs/again").symlink_to(self.trained / "logs")
+        (self.trained / "checkpoints/up").symlink_to(self.trained)
+        self.assertEqual(self.adopted_scope(), "unverified")
+
+    def test_a_single_evaluation_with_its_output_outside_is_adopted(self):
+        self.train_then_evaluate("--ckpt", "/raw/ckpt/best.pt", "--out", str(self.root / "raw/cycle"))
+        del self.route["nodes"][1]
+        self.route["nodes"][1]["depends_on"] = ["smoke"]
+        self.route_file.write_text(json.dumps(self.route))
+        self.assertEqual(self.adopted_scope(), "unverified")
+
     def test_same_route_smoke_run_started_before_the_first_smoke_completion_is_refused(self):
         # BC_ResNet, 2026-11-10 review G1: the route's own smoke run
         # `...-v5-smoke2` (exit 0) started before the smoke stage first

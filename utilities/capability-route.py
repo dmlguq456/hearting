@@ -42,6 +42,7 @@ sys.path.insert(0, str(ROOT/"utilities"))
 from hearting_gates import note_same_work_drift
 from dispatch_allocation import with_light_history
 import artifact_locator as ARTIFACT_LOCATOR
+import dispatch_registry_cache
 import harness_state_roots as HARNESS_STATE_ROOTS
 import git_index_lock
 import route_format
@@ -2180,6 +2181,7 @@ def main():
     sg.add_argument("--capability",default=None,help="default: every capability")
     sg.add_argument("--json",action="store_true")
     a=p.parse_args()
+    if a.command in {"compose","start"}: dispatch_registry_cache.hold_registry()
     if a.command not in {"verify", "node", "status", "close", "finish", "stages"} and not (a.command == "complete" and a.check):
         dispatch_terminal_commit.require_current_cleanup("route-" + a.command)
     if a.command=="stages":

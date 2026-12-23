@@ -23,6 +23,7 @@ from typing import NamedTuple
 from route_identity import registered_node_identity
 from route_authority import linked_worktree_slice as is_linked_worktree_slice
 
+from dispatch_registry_cache import registry_file_lines
 from dispatch_contract_base import (
     AuthoritativeProcessIdentity, canonical_repository_identity, DispatchContractError,
     owner_closure_shape, PARENT_LIVENESS_METADATA_KEYS, ParentAttemptBinding,
@@ -420,7 +421,7 @@ def _launch_registry_transaction(jobs: Path):
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            yield jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            yield registry_file_lines(jobs)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
@@ -684,7 +685,7 @@ def _launch_parent_observation(jobs, lines, child_fields, child_meta, binding):
 def _prepare_attempt_launch(jobs, attempt_id, *, parent_binding, respawn_of, preclaim,
                             expected_fields=None, published=False, phase="pre-release"):
     with _launch_completion_reads() as reads:
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         index, fields, metadata = _launch_row(lines, attempt_id)
         validate_attempt_metadata(metadata)
         import route_parent_close
@@ -808,7 +809,7 @@ def resolve_live_parent_attempt(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         candidates: list[tuple[list[str], dict[str, str]]] = []
         for line in lines:
             fields = line.split("\t")
