@@ -181,7 +181,7 @@ class SessionStartNotesTest(ReadingCase):
         bullets_old = [line for line in before.splitlines() if line.startswith("- ")]
         bullets_new = [line for line in after.splitlines() if line.startswith("- ")]
         self.assertEqual(bullets_new, bullets_old)
-        self.assertLessEqual(len(bullets_new), 15)
+        self.assertLessEqual(len(bullets_new), 20)
         self.assertGreaterEqual(len([b for b in bullets_new if "near-dup" in b or "near expiry" in b]), 2,
                                 after)
         notes = [line for line in after.splitlines()[after.splitlines().index(INJECT_HEAD) + 1:]

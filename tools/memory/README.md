@@ -87,7 +87,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `stats` | Print a grouped store snapshot. |
 | `log [--limit 20] [--action] [--tier] [--actor] [--json]` | Read the bounded write-event timeline (D-38), complementing the `stats` snapshot. |
 | `doctor` | Run bounded read-only local and v2 protocol checks covering integrity, schema/index invariants, pending/capacity/graveyard/dump consistency, and outbox/peer/migration state. Exit 0 is clean, 1 is WARN, and 2 is FAIL. |
-| `inject [--hook]` | Build bounded SessionStart context from working and durable records. Defaults to 2,000 characters and 15 bullets; `--hook` emits `additionalContext` JSON and reads the SessionStart hook JSON on stdin without waiting for it: `source` `compact` or `clear` empties that session's candidate history. May name inferred topics shared by two or more shown lines (D-94). |
+| `inject [--hook] [--session-id ID]` | Build bounded SessionStart context from working and durable records, chosen in `reach.py`. Defaults to 2,000 characters and 20 bullets; `--hook` emits `additionalContext` JSON and reads the SessionStart hook JSON on stdin without waiting for it: `source` `compact` or `clear` empties that session's candidate history. May name inferred topics shared by two or more shown lines (D-94). |
 | `sync [--json]` | Explicit full maintenance (nothing runs it at session end): lifecycle maintenance, index rebuild, and the compatibility projection. Does not absorb built-in file memory (D-79). With remote sync explicitly enabled, finalize/render/fetch/validate/integrate/fold/export/push/fresh-confirm immutable operations. `--json` emits the versioned status and phase outcomes described below. |
 | `conflicts` | List bounded unresolved conflict identities without adopting a provisional body. |
 | `show-conflict <id>` | Show every full concurrent variant with explicit labels. |
@@ -618,7 +618,8 @@ offers), `inferredBatches` and topic-group counts.
 
 What a session start shows is chosen in `reach.py` (memory-system D-97), in this order:
 
-1. up to three records labelled `audience:all` (everyone) or `audience:main` (a person's own window);
+1. up to eight records labelled `audience:all` (everyone) or `audience:main` (a person's own window), this project's own
+   first, then the latest said; a line tells how many more there are;
 2. this project's open work, eight lines: open promises and untaken deliveries of the last three weeks first, then by
    strength and update. A rule never takes one of these lines;
 3. the user's latest `preference` and `user-correction` records, by the day they were said: two shared, two of this project;
@@ -789,10 +790,11 @@ uses the key that ssh finds by itself.
 - `MEM_INJECT_MAX_CHARS`, `MEM_INJECT_MAX_BULLETS`,
   `MEM_INJECT_MAX_WORKING`, `MEM_INJECT_MAX_DURABLE`,
   `MEM_INJECT_CLEANUP_LINES`, and `MEM_INJECT_SNIPPET_CHARS` tune bounded
-  injection budgets. Defaults are 2,000 characters, 15 bullets, 8 working,
-  4 durable (after the always-shown lines), 2 cleanup lines, and 100 characters
-  per snippet. When the lines do not fit, the cleanup lines go first and every
-  snippet is shortened, down to 40 characters, before a record line is dropped.
+  injection budgets. Defaults are 2,000 characters, 20 bullets, 8 working,
+  4 durable (after the always-shown lines; these three are set in `reach.py`), 2 cleanup lines, and 100 characters
+  per snippet. When the lines do not fit, the cleanup lines go first and the
+  snippets are shortened, down to 40 characters and the always-shown ones last,
+  before a record line is dropped.
 - `MEM_DISTILL=1` is only an actor label in `mem.py` and a Fleet/peer
   classification now; no hook tests it (there is no distiller, D-78).
 - `MEM_EXCHANGE_AUTO=0` turns the automatic background exchange off (an emergency

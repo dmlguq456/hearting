@@ -101,19 +101,30 @@ class ChoiceTest(ReachCase):
         self.assertTrue(self.sections()[RULES][1].startswith("[all projects · observed] habit"), self.text())
 
     def test_always_shows_the_labelled_records_and_only_once(self):
-        for n in range(4):
-            self.put(f"standing words {n}", rtype="decision", back=n, topics=["purpose", "audience:main"])
-        self.put("a shared rule for everyone", scope="global", topics=["audience:all"], back=30)
+        self.put("this project's purpose", rtype="decision", topics=["purpose", "audience:main"], back=50)
+        for n in range(2):
+            self.put(f"shared rule for everyone {n}", scope="global", topics=["audience:all"], back=n)
         self.put("words for some other reader", rtype="decision", topics=["audience:reviewer"])
         self.open_items(9)
         shown = self.sections()
         self.assertEqual([line.split(" …_")[0] for line in shown[ALWAYS]],
-                         ["[decision] standing words 0", "[decision] standing words 1", "[decision] standing words 2"])
-        self.sql("DELETE FROM record_topics WHERE topic='audience:main'")
-        shown = self.sections()
-        self.assertEqual([line.split(" …_")[0] for line in shown[ALWAYS]], ["[preference] a shared rule for everyone"])
+                         ["this project's purpose", "shared rule for everyone 0", "shared rule for everyone 1"])
         self.assertNotIn(RULES, shown)
         self.assertNotIn("some other reader", self.text())
+        self.assertNotIn("not listed", self.text())
+
+    def test_labelled_records_past_the_limit_are_told_not_dropped_in_silence(self):
+        self.put("this project's purpose", rtype="decision", topics=["audience:main"], back=50)
+        for n in range(9):
+            self.put(f"shared standing rule {n}", scope="global", topics=["audience:main"], back=n)
+        for n in range(2):
+            self.put(f"newest shared rule {n}", scope="global", rtype="user-correction")
+        text = self.text()
+        lines = self.sections(text)[ALWAYS]
+        self.assertEqual(len(lines), 8)
+        self.assertTrue(lines[0].startswith("this project's purpose"), lines)   # its own never gives way to a shared one
+        self.assertIn("(+2 more always-shown records not listed)", text)
+        self.assertNotIn("standing rule 7", text)
 
     def test_saving_the_same_text_with_the_label_keeps_it_shown(self):
         """The documented way to label a record: the same text, its topics and the label."""
@@ -124,7 +135,7 @@ class ChoiceTest(ReachCase):
         self.ok("add", "durable", "decision", body, "--topic", "purpose", "--topic", "audience:main")
         self.assertEqual(self.sql("SELECT id, topics FROM records WHERE body=?", (body,)),
                          [(rid, '["purpose", "audience:main"]')])
-        self.assertEqual(self.sections()[ALWAYS], [f"[decision] {body} …_{rid[-6:]}"])
+        self.assertEqual(self.sections()[ALWAYS], [f"{body} …_{rid[-6:]}"])
 
     def test_every_line_ends_with_the_six_characters_that_find_it(self):
         rid = self.put("release notes name the changed command first", scope="global")
@@ -187,19 +198,32 @@ class OpenWorkTest(ReachCase):
         waiting = self.put("WAITING " + self.LONG, tier="working", rtype="handoff", back=5,
                            delivery_state="pending", expires=None)
         self.open_items(12, "newer item {} " + self.LONG, strength=3)
-        for n in range(5):
+        for n in range(9):
             self.put(f"standing {n} " + self.LONG, rtype="decision", topics=["audience:main"])
+        for n in range(5):
             self.put(f"shared {n} " + self.LONG, scope="global")
             self.put(f"local {n} " + self.LONG, rtype="user-correction")
         text = self.text()
         shown = self.sections(text)
-        self.assertEqual([len(shown[part]) for part in (ALWAYS, WORK, RULES)], [3, 8, 4], text)
+        self.assertEqual([len(shown[part]) for part in (ALWAYS, WORK, RULES)], [8, 8, 4], text)
         self.assertLessEqual(len(text), 2000)
-        self.assertLessEqual(sum(line.startswith("- ") for line in text.splitlines()), 15)
+        self.assertLessEqual(sum(line.startswith("- ") for line in text.splitlines()), 20)
         self.assertTrue(shown[WORK][0].startswith(f"[pending:{waiting}] WAITING"), shown[WORK])
         self.assertTrue(shown[WORK][1].startswith("PROMISE"), shown[WORK])
         self.assertTrue(shown[WORK][1].endswith(promise[-6:]))
-        self.assertIn("working 6, durable 5;", text)     # what is left out is still counted
+        self.assertIn("working 6, durable 4;", text)     # what is left out is still counted
+        self.assertIn("(+1 more always-shown records not listed)", text)
+
+    def test_a_long_summary_shortens_other_lines_before_the_always_shown_ones(self):
+        self.put("standing " + self.LONG, rtype="decision", topics=["audience:main"])
+        self.open_items(20, "item {} " + self.LONG)
+        for n in range(4):
+            self.put(f"rule {n} " + self.LONG, scope="global" if n % 2 else "project")
+        extra = {"MEM_INJECT_MAX_CHARS": "1400"}
+        shown = self.sections(self.text(extra=extra))
+        self.assertEqual([len(shown[part]) for part in (ALWAYS, WORK, RULES)], [1, 8, 4])
+        self.assertGreaterEqual(len(shown[ALWAYS][0]), 100)
+        self.assertLess(max(len(line) for line in shown[WORK]), 80)
 
     def test_a_delivery_nobody_took_for_weeks_no_longer_goes_first(self):
         self.put("STALE delivery", tier="working", rtype="handoff", back=60, delivery_state="pending", expires=None)

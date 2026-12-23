@@ -4,7 +4,7 @@ One order for the three places that show memory by themselves; a place differs o
 takes, and this file is the one home of the order and of the fence every place shares:
 
   order                                      session start      prompt candidates  worker's first text
-  1 always: ``audience:`` labels             3 lines            -                  ``all`` only, 2 bodies
+  1 always: ``audience:`` labels             8 lines            -                  ``all`` only, 3 bodies
   2 labels of this work (unit, field, repo)  -                  -                  bodies, 4 with 1
   3 the user's latest rules                  2 shared, 2 here   -                  shared preferences, 4 titles
   4 words that match                         -                  3 lines            -
@@ -29,8 +29,13 @@ AUDIENCE_MAIN = "audience:main"          # a person's own window, never a worker
 RULE_TYPES = ("preference", "user-correction")
 PROMISE_TYPE = "unresolved-obligation"   # something a session promised or left open
 
-START_ALWAYS = 3
+# How much a session start takes. MEM_INJECT_MAX_BULLETS, _WORKING and _DURABLE override the last three.
+START_ALWAYS = 8
 START_RULES = 2                          # from each of the two scopes
+START_LINES = 20                         # every line together
+START_WORK = 8
+START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
+START_PARTS = ("always", "work", "shared", "local", "other")
 
 
 def fence_sql(mem, con):
@@ -72,10 +77,12 @@ def _latest_said(mem, rows):
 
 
 def always(mem, con, project, audiences):
-    """The records labelled to be shown every time to one of ``audiences``, latest said first."""
+    """The records labelled to be shown every time to one of ``audiences``: this project's own, then the
+    shared ones, each latest said first."""
     marks = ",".join("?" for _ in audiences)
-    return _latest_said(mem, _rows(
+    rows = _latest_said(mem, _rows(
         mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))", audiences))
+    return sorted(rows, key=lambda row: row[0].get("scope") == "global")
 
 
 def rules(mem, con, project, scope, types=RULE_TYPES):
@@ -106,7 +113,8 @@ def open_work(mem, con, project):
 
 def start(mem, con, project, *, lines, work, durable):
     """What a session start shows: ``always``, ``work``, ``shared`` and ``local`` rules, and ``other``
-    durable records, each a list of rows, with the counts of this project's records left out.
+    durable records (``START_PARTS``), each a list of rows, with the counts of this project's records left
+    out and ``always_more``, the labelled records past the limit, which the reader is told about.
 
     ``lines`` bounds them all; ``work`` and ``durable`` bound open work and the durable lines after
     ``always``. Open work takes its lines before any rule does, and a record is shown once. ``other`` keeps
@@ -121,7 +129,8 @@ def start(mem, con, project, *, lines, work, durable):
         shown.update(meta["id"] for meta, _body in chosen[part])
         return len(rows) - len(chosen[part])
 
-    take("always", always(mem, con, project, (AUDIENCE_EVERYONE, AUDIENCE_MAIN)), START_ALWAYS)
+    labelled = always(mem, con, project, (AUDIENCE_EVERYONE, AUDIENCE_MAIN))
+    take("always", labelled, START_ALWAYS)
     work_left = take("work", open_work(mem, con, project), work)
     take("shared", rules(mem, con, project, "global"), min(START_RULES, durable))
     durable -= len(chosen["shared"])
@@ -129,6 +138,7 @@ def start(mem, con, project, *, lines, work, durable):
     durable -= len(chosen["local"])
     durables = _rows(mem, con, project, "tier='durable' AND scope='project'")
     take("other", _by_strength(durables), durable if len(chosen["work"]) < work else 0)
+    chosen["always_more"] = sum(meta["id"] not in shown for meta, _body in labelled)
     chosen["left_out"] = {"working": work_left,
                           "durable": sum(meta["id"] not in shown for meta, _body in durables)}
     return chosen

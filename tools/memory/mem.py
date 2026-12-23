@@ -129,8 +129,7 @@ from mem_base import (  # noqa: F401
     EXCHANGE_STALE_DAYS,
     EXCHANGE_STATE_FILE,
     EXCHANGE_WINDOW_SECONDS, find_by_source, FM_ORDER, INJECT_DEFAULT_CLEANUP_LINES,
-    INJECT_DEFAULT_MAX_BULLETS, INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_MAX_DURABLE,
-    INJECT_DEFAULT_MAX_WORKING, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
+    INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
     norm_body, parse_record, quality_ok, RECALL_RECEIPT_MAX_AGE_SECONDS,
     RECALL_RECEIPT_SCHEMA, RECORD_COLS, RECORD_STATUSES, sanitize, SCHEMA_VERSION, SCOPES,
     SECRET_PAT, serialize_record, slugify, SOURCE_HISTORY_LOCK_WAIT_SECONDS,
@@ -8667,13 +8666,13 @@ def _inject_seen(session_id, project, ids):
         pass
 
 
-def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, snippet_chars):
+def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, always_chars, snippet_chars):
     """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules."""
     import structure
     entries = []
 
-    def section(title, rows, label=lambda meta: ""):
-        if not rows:
+    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0):
+        if not rows and not more:
             return
         _append_inject_line(entries, title)
         for meta, body in rows:
@@ -8681,8 +8680,10 @@ def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, snippet_chars
             # A waiting delivery already names its whole id; other lines end with its last six characters.
             pending = f"[pending:{rid}] " if meta.get("delivery_state") == "pending" else ""
             handle = "" if pending else structure.short_handle(rid)
-            text = f"- {pending}{label(meta)}{_first_line(body)[:snippet_chars]}"
+            text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
             _append_inject_line(entries, f"{text} {handle}".rstrip(), rid)
+        if more:
+            _append_inject_line(entries, f"(+{more} more always-shown records not listed)")
         _append_inject_line(entries, "")
 
     def rule_label(meta):
@@ -8690,15 +8691,12 @@ def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, snippet_chars
                                           ("observed", _origin_of(meta.get("tags")) == "observed")) if holds]
         return f"[{' · '.join(marks)}] " if marks else ""
 
-    def type_label(meta):
-        return f"[{meta.get('type')}] "
-
     _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
     _append_inject_line(entries, "")
-    section("## Always shown", chosen["always"], type_label)
+    section("## Always shown", chosen["always"], chars=always_chars, more=chosen["always_more"])
     section("## Working memory (this project; expires automatically)", chosen["work"])
     section("## The user's latest rules", chosen["shared"] + chosen["local"], rule_label)
-    section("## Durable memory — this project", chosen["other"], type_label)
+    section("## Durable memory — this project", chosen["other"], lambda meta: f"[{meta.get('type')}] ")
     notes_at = len(entries)
     # Informational cleanup signals; housekeeping is a manual pass (D-80).
     if signals:
@@ -8738,16 +8736,16 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     if not DB.exists():
         return
 
+    import reach
     max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
-    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", INJECT_DEFAULT_MAX_BULLETS, 1)
+    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", reach.START_LINES, 1)
     if max_working is None:
-        max_working = _env_int("MEM_INJECT_MAX_WORKING", INJECT_DEFAULT_MAX_WORKING, 0)
+        max_working = _env_int("MEM_INJECT_MAX_WORKING", reach.START_WORK, 0)
     if max_durable is None:
-        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", INJECT_DEFAULT_MAX_DURABLE, 0)
+        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", reach.START_DURABLE, 0)
     cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
     snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
 
-    import reach
     con = get_con()
     try:
         encc = project_key(Path.cwd())
@@ -8768,21 +8766,23 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None, session
     finally:
         con.close()
 
-    if not any(chosen[part] for part in ("always", "work", "shared", "local", "other")) \
-            and not any(chosen["left_out"].values()):
+    if not any(chosen[part] for part in reach.START_PARTS) and not any(chosen["left_out"].values()):
         return
 
-    # The housekeeping signals give way first, then every line gets shorter: a record line is dropped
-    # only when even the shortest lines do not fit.
-    free = max_bullets - sum(len(rows) for part, rows in chosen.items() if part != "left_out")
+    # The housekeeping signals give way first, then the lines get shorter, the always-shown ones last: a
+    # record line is dropped only when even the shortest lines do not fit.
+    free = max_bullets - sum(len(chosen[part]) for part in reach.START_PARTS)
     signals = []
     for line in cleanup_lines[:cleanup_limit]:
         if line.startswith("- ") and free <= sum(kept.startswith("- ") for kept in signals):
             break
         signals.append(line)
     alerts = [line for line in signals if not line.startswith("- ")]
-    for kept, width in [(signals, snippet_chars), *((alerts, n) for n in range(snippet_chars, 39, -10))]:
-        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), flagged_cnt, snippet_chars=width)
+    widths = range(snippet_chars, 39, -5)
+    for kept, full, width in [(signals, snippet_chars, snippet_chars),
+                              *((alerts, snippet_chars, n) for n in widths), *((alerts, n, widths[-1]) for n in widths)]:
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), flagged_cnt,
+                                            always_chars=full, snippet_chars=width)
         if max_chars <= 0 or len("\n".join(line for line, _ in entries)) <= max_chars:
             break
 
