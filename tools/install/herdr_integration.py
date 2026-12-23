@@ -1106,6 +1106,65 @@ def migrate_opencode_configs(home: Path, source_root: Path, *, dry_run: bool = F
             "managed_config": {"files": receipts}}
 
 
+_OPENCODE_SKILLS_SOURCE = ("opencode_setting", "opencode-skills")
+
+
+def _legacy_opencode_skill_path(value: Any) -> bool:
+    """A ``skills.paths`` entry the installer itself wrote until 2026-11-04.
+
+    It wrote one spelling, ``<harness root>/opencode_setting/opencode-skills``. The root is Hearting's when it
+    still holds the harness manifest, or when it is a managed release folder (which an update may have
+    removed). Anything else, a removed checkout included, is not known to be ours and stays.
+    """
+    import distribution
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    path = Path(value)
+    if path.parts[-2:] != _OPENCODE_SKILLS_SOURCE:
+        return False
+    root = path.parent.parent
+    return (root / "harness-manifest.json").is_file() or root.parent == distribution.data_root() / "releases"
+
+
+def retire_opencode_skill_paths(home: Path, *, dry_run: bool = False) -> dict:
+    """Drop the installer's own former ``skills.paths`` entries from ``opencode.json``.
+
+    They list every Hearting skill, the withheld ones included, in each OpenCode session; the skills meant
+    to be listed are projected under ``<home>/skills``, which OpenCode reads by itself. Only those entries go:
+    every other byte of the user's file stays, and a file that cannot be edited that way is left as it is.
+    """
+    target = Path(home) / "opencode.json"
+    result = {"kind": "opencode-skill-paths-retired", "action": "retire-skill-paths", "dest": str(target),
+              "status": "unchanged", "removed": []}
+    if target.is_symlink() or not target.is_file():
+        return result
+    try:
+        before = target.read_bytes()
+        text = before.decode("utf-8")
+        skills = parse_jsonc(text).get("skills")
+        # V1 keeps the list under `skills.paths`; V2 writes `skills` itself as the list.
+        values = skills.get("paths") if isinstance(skills, dict) else skills
+        removed = [value for value in values if _legacy_opencode_skill_path(value)] if isinstance(values, list) else []
+        if not removed:
+            return result
+        start, end, key = 0, len(text), "skills"
+        if isinstance(skills, dict):
+            start, end = next((start, end) for name, start, end in _root_properties(text)[2] if name == "skills")
+            key = "paths"
+        edited = edit_plugin_list(text[start:end], key=key, remove=tuple(removed))
+        opened, closed = next((opened, closed) for name, opened, closed in _root_properties(edited)[2] if name == key)
+        if not edited[opened + 1:closed - 1].strip():
+            edited = edited[:opened] + "[]" + edited[closed:]   # no blank lines where the only entries stood
+        after = text[:start] + edited + text[end:]
+        outcome = _write_config(target, before, after.encode("utf-8"), dry_run=dry_run)
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, StopIteration, safe_fs.SafetyError) as exc:
+        return {**result, "status": "preserved", "detail": str(exc)}
+    if outcome["status"] in {"updated", "planned"}:
+        result.update(removed=removed, report_lines=[
+            f"OpenCode config: removed {len(removed)} skill path(s) an older Hearting install had added"])
+    return {**result, "status": outcome["status"]}
+
+
 def remove_opencode_configs(home: Path, record: dict, *, dry_run: bool = False) -> list[str]:
     """Undo only registrations recorded by activation; keep user edits and siblings."""
     removed = []

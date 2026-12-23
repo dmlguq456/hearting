@@ -3239,7 +3239,7 @@ def _activation_protected_paths(runtime: str, scope: str = "global") -> List[Pat
         home = paths.runtime_home(runtime, scope)
         paths_owned.append(manifest._manifest_path(runtime, scope))
         paths_owned.extend(home / name for name in (
-            "tui.json", "tui.jsonc", "cli.json", "cli.jsonc",
+            "tui.json", "tui.jsonc", "cli.json", "cli.jsonc", "opencode.json",
         ))
     return paths_owned
 
@@ -3353,7 +3353,8 @@ def _prepare_runtime_config(
                 "created": True,
                 "seeded": seeded["managed_config"]["seeded"],
             })
-        return [seeded, registration]
+        return [seeded, registration,
+                herdr_integration.retire_opencode_skill_paths(paths.runtime_home("opencode", scope))]
     return []
 
 
