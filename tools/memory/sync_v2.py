@@ -1521,12 +1521,24 @@ def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> 
     if set(columns) != required_fields:
         return not _nonempty_table(connection, "records")
     try:
-        operations = [
-            {"op_id": str(op_id), "payload": protocol.canonical_loads(bytes(payload))}
-            for op_id, payload in connection.execute(
+        # Folding takes seconds. Both sides are read first and as one moment, so a
+        # record another process writes meanwhile is on both sides or on neither.
+        own_snapshot = not connection.in_transaction
+        if own_snapshot:
+            connection.execute("BEGIN")
+        try:
+            applied = connection.execute(
                 "SELECT o.op_id,o.payload_bytes FROM sync_objects o "
                 "JOIN sync_applied a ON a.op_id=o.op_id ORDER BY o.op_id"
-            )
+            ).fetchall()
+            select_columns = ",".join(f'"{column}"' for column in columns)
+            records = connection.execute(f"SELECT {select_columns} FROM records").fetchall()
+        finally:
+            if own_snapshot and connection.in_transaction:
+                connection.rollback()
+        operations = [
+            {"op_id": str(op_id), "payload": protocol.canonical_loads(bytes(payload))}
+            for op_id, payload in applied
         ]
         folded = protocol.fold_operations(operations)
         if folded.classification.hard_failures:
@@ -1537,8 +1549,7 @@ def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> 
             if record_id not in folded.conflicts
         }
         actual: dict[str, dict[str, Any]] = {}
-        select_columns = ",".join(f'"{column}"' for column in columns)
-        for row in connection.execute(f"SELECT {select_columns} FROM records"):
+        for row in records:
             state = dict(zip(columns, row))
             for key in protocol.RECORD_LIST_FIELDS:
                 value = state[key]
