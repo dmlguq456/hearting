@@ -359,7 +359,10 @@ command may (the 50-minute headless command ceiling); a command that outlives it
 and the advisory names its program; the same advisory may identify an exact terminal result whose
 existing route settlement or completion marker remains pending, once nobody live is left to take
 it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
-within the same two windows. Normal long
+within the same two windows. An unverified wait that moves from one unreadable process to
+another is the same wait, not a new notice. When the unverified attempt's log already ends with a
+valid result, the advisory says so, names its artifact with the time it was last written, and says
+only the check that its processes ended remains. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
@@ -1757,6 +1760,11 @@ denied same-UID parents only, carries another attempt's tag, names this attempt 
 born after this attempt's leader (another task's sandbox). It still waits when any process on
 that walk, the ancestor included, is a zombie, is exiting or may have adopted it (a PID-namespace
 init or a Hearting subreaper), and when the ancestor's task is older than this attempt.
+A denied process that lives outside the user namespace recorded at launch (`launch_user_ns`) is
+outside the attempt when this observer is in that same one (a terminal server under `bwrap` beside
+ordinary logins), because a process enters only namespaces below its own; its
+`/proc/<pid>/uid_map` stays readable and shows it. An attempt launched outside and judged from
+inside, a row without the record, and a process whose namespace maps the same ids still wait.
 A worker's governor adopts its orphans (child subreaper) without waiting for them; ending with
 no child left, it writes `lineage_empty=<pid>:<pid_start>` on its row (skipped after a brief
 try while the registry lock stays busy), and a denied environment
