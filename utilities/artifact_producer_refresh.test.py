@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Refreshing a closed cycle whose raw tree was deleted in place after approval, or moved (§47 D-137),
 and the record a first close leaves of raw data kept outside the artifact root (§47 D-138).
+A first close that was stopped goes on from the files it had read, outside and in the cycle's own bundles.
 
 The history is read back from the recorder's own files: one line for each retired tree, whether the
 cycle was sealed with a bundle descriptor or with one row per file."""
@@ -749,6 +750,116 @@ class OutsideRawDataTests(F.ProducerTestBase):
         (member / "big.bin").write_bytes(b"the execution's")
         self.seal()
         self.assertEqual(sorted(self.listed()), sorted(self.KEPT))
+
+
+class ResumedBundleReadTests(F.ProducerTestBase):
+    """The first close reads a tree of the cycle itself (`raw-results`) from where an earlier one stopped (§47 D-125)."""
+    # Descriptor bytes of the 2,000 files below, as closed before a close could go on from an earlier one.
+    DESCRIPTOR = "9bb9f0bf590af886f525c7257948809383af8aa2d39c7691bdf2ed31463d19d2"
+
+    def opened(self, count):
+        """An open cycle with a report and `count` raw files; `self.seen` gets each raw file as it is hashed."""
+        self.activate()
+        route, route_file, result = self.begin()
+        self.cycle_id, self.cycle = result["cycle_id"], Path(result["cycle_dir"])
+        for number in range(count):
+            self.write_output(result, f"raw-results/d{number % 20:02d}/f{number:05d}.bin", b"payload %d\n" % number)
+        self.write_output(result, "reports/final_report.md", b"report\n")
+        self.close(route, route_file)
+        self.seen, self.wrong = [], lambda number: None
+        real = B._hash_fd
+
+        def hashed(fd, rel):
+            self.wrong(len(self.seen) + 1)
+            self.seen.append(rel)
+            return real(fd, rel)
+
+        patched = mock.patch.object(B, "_hash_fd", side_effect=hashed)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def background(self, max_bytes=float("inf"), max_seconds=float("inf")):
+        return P.finalize(self.root, cycle_id=self.cycle_id,
+                          _scan_budget=P.RefreshBudget(float("inf"), max_bytes, max_seconds))
+
+    def descriptor(self):
+        return hashlib.sha256((self.cycle / B.DESCRIPTOR_DIRECTORY / "raw-results.json").read_bytes()).hexdigest()
+
+    def kept(self):
+        return sorted(path for path in P._read_refresh_state(self.root, self.cycle_id).get("files", {})
+                      if path.startswith(RAW + "/"))
+
+    def assert_sealed(self, answer):
+        self.assertEqual(answer["status"], "sealed")
+        document = json.loads((self.cycle / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(L.verify_artifact_revisions(document, self.cycle), ())
+        self.assertEqual(self.kept(), [], "a sealed cycle's bundle is not read again")
+
+    def test_a_background_close_stops_at_its_limit_and_the_next_ones_finish_the_tree(self):
+        self.opened(2000)
+        answers = []
+        while not answers or answers[-1]["status"] == "deferred" and len(answers) < 20:
+            answers.append(self.background(max_bytes=4000))
+            if len(answers) == 1:
+                self.assertEqual((answers[0]["status"], answers[0].get("reason")), ("deferred", "scan-budget"))
+                self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "open")
+                self.assertFalse((self.cycle / B.DESCRIPTOR_DIRECTORY).exists())
+                self.assertEqual(self.kept(), sorted(self.seen))
+        self.assertEqual((len(self.seen), len(set(self.seen))), (2000, 2000), "each file is hashed once in all")
+        self.assertEqual(self.descriptor(), self.DESCRIPTOR)
+        self.assert_sealed(answers[-1])
+
+    def test_a_close_without_a_limit_reads_the_tree_at_once_into_the_same_descriptor(self):
+        self.opened(2000)
+        answer = P.finalize(self.root, cycle_id=self.cycle_id)
+        self.assertEqual((len(self.seen), self.descriptor()), (2000, self.DESCRIPTOR))
+        self.assert_sealed(answer)
+
+    def test_a_background_close_with_no_time_left_still_reads_one_more_file(self):
+        self.opened(4)
+        for close in range(1, 5):
+            answer = self.background(max_seconds=0.0)
+            self.assertEqual((len(self.seen), answer["status"]), (close, "deferred"))
+        answer = self.background(max_bytes=0)                    # the report was the one file left
+        self.assertEqual(len(self.seen), 4)
+        self.assert_sealed(answer)
+
+    def test_a_stopped_close_goes_on_from_the_files_it_had_read(self):
+        def interrupted(number):
+            if number == 9:
+                raise KeyboardInterrupt
+
+        self.opened(12)
+        self.wrong = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            P.finalize(self.root, cycle_id=self.cycle_id)
+        first = list(self.seen)
+        self.assertEqual((len(first), self.kept()), (8, sorted(first)))
+        (self.cycle / first[0]).write_bytes(b"written again since")
+        (self.cycle / first[1]).unlink()
+        self.wrong = lambda number: None
+        self.seen.clear()
+        answer = P.finalize(self.root, cycle_id=self.cycle_id)
+        self.assertEqual((len(self.seen), set(self.seen) & set(first)), (5, {first[0]}), "only what is left or changed")
+        self.assert_sealed(answer)
+
+    def test_a_killed_close_leaves_what_it_kept_on_the_way(self):
+        self.opened(12)
+        self.wrong = lambda number: os._exit(9) if number == 9 else None
+        with mock.patch.object(M, "RAW_DATA_KEEP_SECONDS", 0):
+            child = os.fork()
+            if not child:
+                try:
+                    P.finalize(self.root, cycle_id=self.cycle_id)
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 9)
+        kept = self.kept()
+        self.assertEqual(len(kept), 8)
+        self.wrong = lambda number: None
+        answer = P.finalize(self.root, cycle_id=self.cycle_id)
+        self.assertEqual((len(self.seen), set(self.seen) & set(kept)), (4, set()))
+        self.assert_sealed(answer)
 
 
 if __name__ == "__main__":
