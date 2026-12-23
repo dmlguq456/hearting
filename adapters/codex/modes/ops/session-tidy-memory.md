@@ -108,9 +108,10 @@ only — no Markdown fence, no prose:
   budget (the runner caps new records at 10 per batch; the user's own answers count
   first, so propose fewer).
 - Write only what a later session cannot recover from the repository or its artifacts,
-  and declare exactly one purpose per new record through `type`: `decision` (a choice
-  with its reason, including lessons that changed what to do), `preference` (below),
-  `user-correction` (the user corrected the agent's understanding or behavior once),
+  and declare exactly one purpose per new record through `type`: `preference` (how the user
+  wants work done beyond this one task, also when it came as a correction or a complaint; below),
+  `decision` (a choice with its reason, including lessons that changed what to do),
+  `user-correction` (the user corrected one case or a fact of this project),
   `unresolved-obligation` (something promised or left open), or `artifact-pointer`
   (where the real content lives and why to look). Never copy a summary of a document,
   plan or report that already exists — point to it.
@@ -149,9 +150,10 @@ only — no Markdown fence, no prose:
 - **This project or every project.** Give such a rule `"scope": "global"` when it still holds with
   this project's name, screens, data and models taken out and it is one of four: how to work, how
   to speak and report, how far to verify, when to ask. When in doubt leave `scope` out; it stays in
-  this project. It must be the user's own instruction in a line they typed, never words they paste,
-  quote or pass on, an answer label, or an agent's words. What the apply cannot confirm it writes
-  for this project.
+  this project. Its body is the rule alone, in one or two sentences: no incident, date, session,
+  project or product name. It must be the user's own instruction in a line they typed, never words
+  they paste, quote or pass on for someone else, an answer label, or an agent's words. What the
+  apply cannot confirm it writes for this project.
 - **`common_rules`.** When one already says it, write nothing. When the user's new words change one,
   `supersede` its id with a body, `"type": "preference"`, `"tier": "durable"` and the same ground,
   without `topics` or `source_key`.
