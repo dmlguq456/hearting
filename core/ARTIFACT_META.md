@@ -885,6 +885,33 @@ after one; records stay, and what still waits is never tidied. Received on
 the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
+**On a host without a Cairn server** the same file names a shared folder
+instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
+folder>", "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
+["<absolute folder>", ...]}` (`blocked_folders` is empty when left out; both
+ways in one file is a setting error). No path is built in: moving the inbox is
+a new `inbox_path`, and what waits follows. Everything above holds except the
+call: the waiting copy is placed as `incoming/<host>/<registration ID>/` with
+an envelope (`hearting-inbox.json`: inbox, host, attempt, time, the sha256 of
+the request and manifest), written whole in a dot folder beside it, synced and
+renamed, and the command returns at once with the registration waiting. The
+next `hearting show`, `--status` or refresh worker reads
+`results/<host>/<registration ID>.json`, whose exit code and answer mean what
+the command's do; one for another attempt or request is never used. A bundle
+still there is never written over, and one gone without a usable answer is
+placed again (not within two minutes of placing it, since a shared folder shows
+files late). Nothing is placed when `inbox.json` is missing or of another
+schema, does not accept `plain`, or says `paused` (its reason is shown). When
+the real path of any file to send is under a blocked folder, nothing is placed
+and the line says so. Both files are another program's: read up to a limit, no
+link followed, absolute paths left out of what is shown. Only Cairn clears the
+inbox; Hearting removes only a dot folder it could not finish. Since several
+hosts share one Cairn, through an inbox only, the host's name is part of the
+registration ID, of the version label in the request (`v2 · <host>`; the
+record and the output keep `v2`), and of an artifact ID made from a path alone
+(a page outside every artifact root, or below one without an identity); a page
+below a root with an identity, or listed by the producer, is one artifact on
+every host.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.

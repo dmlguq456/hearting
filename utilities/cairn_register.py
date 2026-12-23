@@ -15,6 +15,18 @@ not made: Cairn alone brings files to the laptop. A file that cannot be used
 (a `cli_path` that is not a file included) is one setting-error line: no path
 is guessed, nothing is registered, and what waits is left as it is.
 
+On a host without a Cairn server the same file names a shared folder instead,
+Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute folder>",
+"host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
+["<absolute folder>", ...]}` (`blocked_folders` may be left out: none). Both
+ways in one file is a setting error. Everything below stays the same but the
+call itself (`Inbox`): the waiting copy is placed in the inbox, the command
+returns at once with the registration waiting, and the next `hearting show`,
+`--status` or refresh worker reads the answer Cairn wrote there, judged like
+the command's. Through an inbox only, the host's name is part of the
+registration ID, of an artifact ID made from a path alone, and of the version
+label in the request (`v2 · <host>`), since several hosts share one Cairn.
+
 What goes: the files the entry page reaches through its references (the set a
 single page hands over, also when a folder was handed; the files left out are
 counted in the output; when it reaches nothing, the page alone; a file a hint
@@ -92,6 +104,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -131,14 +144,24 @@ REFUSED_COPY_SECONDS = 7 * 86400            # a refused (or no longer matching) 
 HALF_MADE_SECONDS = 86400                   # a copy a killed command left half made
 PASSED_ENV = ('PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR')
 SYNTHETIC_ENV = 'CAIRN_WORK_HOME_ALLOW_SYNTHETIC'
+# Cairn's inbox on a shared folder (`Inbox`): the names and forms of its contract.
+INBOX_SCHEMA, BUNDLE_SCHEMA, RESULT_SCHEMA = 'cairn.nas-inbox/v1', 'cairn.nas-inbox-bundle/v1', 'cairn.nas-inbox-result/v1'
+INBOX_KEYS = ('inbox_path', 'host', 'blocked_folders')
+HOST_RE = re.compile(r'[a-z0-9-]{1,40}')
+ENVELOPE, ENCODING = 'hearting-inbox.json', 'plain'
+MAX_INBOX_FILE = 256 << 10                  # inbox.json or a result, written by another program; more is not read
+MAX_LABEL = 60                              # Cairn's limit for a version label
+RESULT_LATE_SECONDS = 120.0                 # a shared folder may show a result this much later than it was written
 # Reasons a registration waits, is refused or is not made; each has a line in the catalog.
 WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unreadable', 'mismatch', 'held',
-                          'deferred-record', 'deferred-copy', 'deferred-lock', 'deferred-error'})
+                          'deferred-record', 'deferred-copy', 'deferred-lock', 'deferred-error',
+                          'inbox-waiting', 'inbox-missing', 'inbox-other', 'inbox-unreadable', 'inbox-paused',
+                          'inbox-no-plain', 'inbox-write'})
 # A refusal keeps Cairn's own code in `reason`; these two words name exit 2 and 4 when it gives none
 # (and were the `reason` of a refusal recorded before).
 FIX_REASONS = frozenset({'usage', 'rejected'})
 UNSENT_REASONS = frozenset({'scratch', 'too-large', 'unreadable-source', 'source-changed', 'copy-changed',
-                            'no-record', 'no-copy'})
+                            'no-record', 'no-copy', 'blocked-folder'})
 KEPT_FIELDS = ('reason', 'kind', 'title')   # a value given again that the kept request does not carry
 
 
@@ -212,19 +235,34 @@ def load(path: Path | None = None) -> dict:
     version = data.get('schema_version') if isinstance(data, dict) else None
     if not isinstance(data, dict) or version != 1 or isinstance(version, bool):
         return bad('schema')
-    for key in ('cli_path', 'server_root'):
+    inbox = any(key in data for key in INBOX_KEYS)
+    if inbox and ('cli_path' in data or 'server_root' in data):
+        return bad('both')
+    for key in ('inbox_path',) if inbox else ('cli_path', 'server_root'):
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             return bad('missing', key)
-        if not os.path.isabs(value) or any(c in value for c in '\0\n\r'):
+        if not _absolute(value):
             return bad('relative', key)
-    if not os.path.isfile(data['cli_path']):
-        return bad('cli-missing', 'cli_path')
     synthetic = data.get('synthetic', False)
+    if inbox:
+        host, blocked = data.get('host'), data.get('blocked_folders', [])
+        if not isinstance(host, str) or not HOST_RE.fullmatch(host):
+            return bad('host', 'host')
+        if not isinstance(blocked, list) or not all(isinstance(f, str) and _absolute(f) for f in blocked):
+            return bad('blocked', 'blocked_folders')
+        way = {'inbox_path': data['inbox_path'], 'host': host, 'blocked_folders': blocked}
+    elif not os.path.isfile(data['cli_path']):
+        return bad('cli-missing', 'cli_path')
+    else:
+        way = {'cli_path': data['cli_path'], 'server_root': data['server_root']}
     if not isinstance(synthetic, bool):
         return bad('synthetic', 'synthetic')
-    return {**out, 'state': 'valid', 'cli_path': data['cli_path'], 'server_root': data['server_root'],
-            'synthetic': synthetic}
+    return {**out, 'state': 'valid', **way, 'synthetic': synthetic}
+
+
+def _absolute(value: str) -> bool:
+    return os.path.isabs(value) and not any(c in value for c in '\0\n\r')
 
 
 PROBLEMS_EN = {
@@ -232,6 +270,9 @@ PROBLEMS_EN = {
     'schema': 'needs a JSON object with "schema_version": 1', 'missing': '"{key}" is missing',
     'relative': '"{key}" must be an absolute path', 'cli-missing': '"cli_path" is not a file',
     'synthetic': '"synthetic" must be true or false',
+    'both': 'names both a Cairn server on this host ("cli_path", "server_root") and an inbox ("inbox_path", "host", '
+            '"blocked_folders"); keep one',
+    'host': '"host" must be 1 to 40 of a-z, 0-9 and "-"', 'blocked': '"blocked_folders" must be a list of absolute paths',
 }
 
 
@@ -244,7 +285,13 @@ def validate_user_config() -> dict:
     if setting['state'] == 'invalid':
         return {'status': 'invalid', 'ok': False, 'path': setting['path'],
                 'detail': PROBLEMS_EN[setting['problem']].format(key=setting['key']) + '; fix or remove it'}
-    detail = f"registers through {setting['cli_path']} into {setting['server_root']}; no laptop copy over ssh"
+    if 'inbox_path' in setting:
+        problem = Inbox(setting).look().get('problem')
+        detail = (f"hands pages to the inbox {setting['inbox_path']} as {setting['host']}"
+                  f" ({'not usable now: ' + problem if problem else 'an inbox now'}); blocked folders: "
+                  f"{', '.join(setting['blocked_folders']) or 'none'}; no laptop copy over ssh")
+    else:
+        detail = f"registers through {setting['cli_path']} into {setting['server_root']}; no laptop copy over ssh"
     return {'status': 'valid', 'ok': True, 'path': setting['path'],
             'detail': detail + ('; synthetic requests' if setting['synthetic'] else '')}
 
@@ -265,13 +312,35 @@ def root_key(server_root: str) -> str:
     return 'root_' + _h('server-root\n' + os.path.normpath(server_root), 16)
 
 
+def inbox_key(host: str) -> str:
+    """The same for an inbox: by this host's name, not the folder, so what waits follows the setting to a new folder."""
+    return 'inbox_' + _h('inbox\n' + host, 16)
+
+
 def artifact_key(artifact_id: str) -> str:
     return 'art_' + _h('artifact\n' + artifact_id, 24)
 
 
-def registration_id(artifact_id: str, version_id: str, attention: str) -> str:
-    """One per (artifact, version, attention): never per attempt."""
-    return 'hreg_' + _h(f'{artifact_id}\n{version_id}\n{attention}')
+def registration_id(artifact_id: str, version_id: str, attention: str, host: str = '') -> str:
+    """One per (artifact, version, attention), and per host through an inbox: never per attempt.
+
+    Two hosts' requests for the same page differ in words (label, first-seen
+    time), so under one ID Cairn would refuse the second as a conflict.
+    """
+    return 'hreg_' + _h(f'{artifact_id}\n{version_id}\n{attention}' + (f'\nhost:{host}' if host else ''))
+
+
+def sent_label(label: str, host: str = '') -> str:
+    """The version label in the request: each host counts its own, so through an inbox it names the host.
+
+    The record and everything shown here keep the bare label.
+    """
+    return f'{label} · {host}'[:MAX_LABEL] if host else label
+
+
+def bare_label(label):
+    """The record's label back from a request's."""
+    return label.partition(' · ')[0] if isinstance(label, str) else label
 
 
 def _now_ms() -> int:
@@ -450,9 +519,10 @@ class Store:
     never counts for another, and only this root's waiting copies are sent.
     """
 
-    def __init__(self, state: Path, server_root: str):
+    def __init__(self, state: Path, server_root: str = '', host: str = ''):
         self.base = Path(state) / 'cairn'
-        self.key = root_key(server_root)
+        self.host = host                                # through an inbox: this host's name, else empty
+        self.key = inbox_key(host) if host else root_key(server_root)
         self.records = self.base / 'records'
         self.pending = self.base / 'pending' / self.key
         self.pages = self.base / 'pages'
@@ -547,13 +617,14 @@ class Store:
             request = json.loads(text)
             artifact_id, version_id = request['artifact']['id'], request['revision']['id']
             attention = request['attention']['id']
-            if request['registration_id'] != rid or registration_id(artifact_id, version_id, attention) != rid:
+            host = self.host if key in (None, self.key) else ''
+            if request['registration_id'] != rid or registration_id(artifact_id, version_id, attention, host) != rid:
                 return None
             record = {
                 'schema': RECORD_SCHEMA, 'registration_id': rid, 'root': key or self.key,
                 'artifact_id': artifact_id, 'version_id': version_id,
                 'attention_id': attention, 'attention': request['attention']['kind'],
-                'label': request['revision']['label'], 'created_at': request['revision']['created_at'],
+                'label': bare_label(request['revision']['label']), 'created_at': request['revision']['created_at'],
                 'title': request['artifact']['title'], 'request': text,
                 'bundle_sha256': _listing_hash(manifest['files']),
                 'sent': {'title': request['artifact']['title'], 'kind': request['artifact']['kind'],
@@ -853,6 +924,269 @@ def call(setting: dict, request: Path, rid: str, timeout: float) -> dict:
         time.sleep(pauses.pop(0))
 
 
+# ---------------------------------------------------------------- Cairn's inbox on a shared folder
+
+FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# An absolute path in another program's words, also after `:` or in a `file:` address; not in a web address.
+PATH_RE = re.compile(r'(?:file:/+|(?<![\w.~/:\-])/+|(?<=:)/(?!/))[^\s\'"‘’“”<>|()\[\]{},;]+')
+
+
+def _without_paths(text: str) -> str:
+    """Another program's words for a person: an absolute path keeps only its last name."""
+    return PATH_RE.sub(lambda match: '…/' + match.group().rstrip('/').rsplit('/', 1)[-1], text)
+
+
+def _open_mode(fd: int, mode: int) -> None:
+    """Readable by the other host's user whatever this command's umask is."""
+    now = stat.S_IMODE(os.fstat(fd).st_mode)
+    if now & 0o777 != mode:
+        os.fchmod(fd, now & ~0o777 | mode)
+
+
+def _sync_folder(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):      # a file system that cannot sync a folder
+            raise
+
+
+def _make_folder(name: str, parent: int) -> None:
+    os.mkdir(name, 0o755, dir_fd=parent)
+    fd = os.open(name, FOLDER_FLAGS, dir_fd=parent)
+    try:
+        _open_mode(fd, 0o755)
+    finally:
+        os.close(fd)
+
+
+def _put(parent: int, name: str, chunks) -> tuple[str, int]:
+    """One new file, on disk when this returns: (sha256, size) of the bytes written."""
+    digest, size = hashlib.sha256(), 0
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
+    with os.fdopen(fd, 'wb') as handle:
+        for chunk in chunks:
+            digest.update(chunk)
+            size += len(chunk)
+            handle.write(chunk)
+        handle.flush()
+        _open_mode(fd, 0o644)
+        os.fsync(fd)
+    return digest.hexdigest(), size
+
+
+def _copy_chunks(path: Path):
+    """The waiting copy's bytes; a copy that cannot be read is deferred, not the inbox's fault."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as handle:
+            yield from iter(lambda: handle.read(1 << 20), b'')
+    except OSError:
+        raise Deferred('copy', path) from None
+
+
+class Inbox:
+    """The shared folder where a host without a Cairn server hands its waiting copies to one that has it.
+
+    <inbox>/inbox.json                              Cairn's: that this is an inbox, whether it takes bundles now
+    <inbox>/incoming/<host>/<registration ID>/      the waiting copy with an envelope; only Cairn removes it
+    <inbox>/results/<host>/<registration ID>.json   Cairn's answer: the command's exit code and its one line
+
+    `send` places a copy and never waits for the answer; `result` reads it at a
+    later command. The record's `placed` names the attempt waited for: an
+    answer to another attempt or request is never used. While the bundle is
+    there, or was placed only just now, nothing is placed again; a bundle gone
+    without a usable answer is placed anew (Cairn answers `duplicate`). What
+    stands in the inbox is another program's: read up to a limit, no link
+    followed, and its words shown without absolute paths.
+    """
+
+    def __init__(self, setting: dict):
+        self.path, self.host = setting['inbox_path'], setting['host']
+        self.blocked_folders = setting['blocked_folders']
+        self._look: dict | None = None
+
+    @contextlib.contextmanager
+    def _folder(self, *parts: str, make: bool = False):
+        """A folder below the inbox (made when missing, with `make`); below the set path no link is followed."""
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in parts:
+                try:
+                    new = os.open(part, FOLDER_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    if not make:
+                        raise
+                    with contextlib.suppress(FileExistsError):
+                        _make_folder(part, fd)
+                    new = os.open(part, FOLDER_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = new
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _json(self, *parts: str) -> dict | None:
+        """A JSON object another program wrote below the inbox; None when it is no such file. Raises OSError."""
+        try:
+            with self._folder() as top:
+                fd = nofollow.open_relative(top, parts)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        return None
+                    raw = b''
+                    while len(raw) <= MAX_INBOX_FILE and (chunk := os.read(fd, MAX_INBOX_FILE + 1 - len(raw))):
+                        raw += chunk
+                finally:
+                    os.close(fd)
+            data = json.loads(raw.decode('utf-8')) if len(raw) <= MAX_INBOX_FILE else None
+        except (UnicodeError, ValueError, RecursionError):
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):       # a link, or a file where a folder belongs
+                return None
+            raise
+        return data if isinstance(data, dict) else None
+
+    def look(self) -> dict:
+        """inbox.json, once per command: `inbox_id`, or `problem` (why nothing is placed now) and its `detail`."""
+        if self._look is None:
+            self._look = self._read_inbox()
+        return self._look
+
+    def _read_inbox(self) -> dict:
+        try:
+            data = self._json('inbox.json')
+        except FileNotFoundError:
+            return {'problem': 'inbox-missing'}
+        except OSError:
+            return {'problem': 'inbox-unreadable'}
+        inbox_id = (data or {}).get('inbox_id')
+        if data is None or data.get('schema') != INBOX_SCHEMA or not isinstance(inbox_id, str) \
+                or not 0 < len(inbox_id) <= 200:
+            return {'problem': 'inbox-other'}
+        if data.get('paused'):
+            paused = data['paused']
+            return {'problem': 'inbox-paused',
+                    'detail': _clip(_without_paths(paused), 300) if isinstance(paused, str) else None}
+        accepts = data.get('accepts')
+        if not isinstance(accepts, list) or ENCODING not in accepts:
+            return {'problem': 'inbox-no-plain'}
+        return {'inbox_id': inbox_id}
+
+    def result(self, record: dict) -> dict | None:
+        """Cairn's final answer to the attempt the record waits for, judged like the command's; None without one."""
+        placed, rid = record.get('placed'), record['registration_id']
+        if not isinstance(placed, dict):
+            return None
+        want = {'schema': RESULT_SCHEMA, 'host': self.host, 'registration_id': rid,
+                **{key: placed.get(key) for key in ('inbox_id', 'attempt', 'request_sha256')}}
+        try:
+            data = self._json('results', self.host, rid + '.json')
+        except OSError:         # not there, or not to be read now
+            return None
+        if data is None or None in want.values() or any(data.get(key) != value for key, value in want.items()):
+            return None
+        code, reply = data.get('exit'), data.get('reply')
+        if not isinstance(code, int) or isinstance(code, bool) or code not in (0, 2, 4) or not isinstance(reply, dict):
+            return None
+        said = {key: _without_paths(value) if isinstance(value, str) else value for key, value in reply.items()
+                if key in ('ok', 'status', 'registration_id', 'sequence', 'reason', 'detail')
+                and isinstance(value, (str, int))}
+        answer = judge(code, json.dumps(said).encode('ascii'), rid)
+        return answer if answer['state'] != 'pending' else None
+
+    def blocked(self, record: dict) -> str | None:
+        """Why the version may not leave this host: a file's real path is under a folder the setting blocks.
+
+        A record made again from its waiting copy does not say where its files
+        are from: with folders to block it goes only once handed over again.
+        """
+        if not self.blocked_folders:
+            return None
+        if not record.get('source'):
+            return 'no-record'
+        walls = [os.path.realpath(folder) for folder in self.blocked_folders]
+        reading = json.loads(record['request'])['reading']
+        for rel in (reading['entry'], *reading['include']):
+            real = os.path.realpath(os.path.join(record['source'], rel))
+            if any(os.path.commonpath((real, wall)) == wall for wall in walls):
+                return 'blocked-folder'
+        return None
+
+    def send(self, record: dict, copy: Path, write) -> dict:
+        """Place the waiting copy unless it is there already; the answer comes later (`result`)."""
+        look = self.look()
+        if 'problem' in look:
+            return {'state': 'pending', 'reason': look['problem'],
+                    **({'detail': look['detail']} if look.get('detail') else {})}
+        waiting = {'state': 'pending', 'reason': 'inbox-waiting'}
+        rid, before = record['registration_id'], record.get('placed') or {}
+        if before.get('inbox_id') == look['inbox_id'] \
+                and 0 <= _now_ms() - (_ms(before.get('sent_at')) or 0) < RESULT_LATE_SECONDS * 1000:
+            return waiting
+        try:
+            with self._folder('incoming', self.host, make=True) as lane:
+                with contextlib.suppress(FileNotFoundError):
+                    os.lstat(rid, dir_fd=lane)
+                    return waiting              # never written over: Cairn takes it, then removes it
+                tmp = f'.tmp-{rid}-{secrets.token_hex(4)}'
+                _make_folder(tmp, lane)
+                try:
+                    placed = self._fill(lane, tmp, record, copy, look['inbox_id'])
+                    write({**record, 'placed': placed})     # known here before Cairn can see it
+                    os.rename(tmp, rid, src_dir_fd=lane, dst_dir_fd=lane)
+                except BaseException:
+                    shutil.rmtree(tmp, ignore_errors=True, dir_fd=lane)
+                    raise
+                with contextlib.suppress(OSError):
+                    os.fsync(lane)
+        except OSError:
+            return {'state': 'pending', 'reason': 'inbox-write'}
+        return {**waiting, 'placed': placed}
+
+    def _fill(self, lane: int, tmp: str, record: dict, copy: Path, inbox_id: str) -> dict:
+        """The whole bundle in the unseen folder, real files only, each on disk; what the record keeps of it."""
+        rid, sent_at = record['registration_id'], _utc()
+        manifest = b''.join(_copy_chunks(copy / MANIFEST))
+        rows = json.loads(manifest)['files']
+        top = os.open(tmp, FOLDER_FLAGS, dir_fd=lane)
+        try:
+            folders: dict[tuple, None] = {}
+            for row in rows:
+                parts = (READING, *row['path'].split('/'))
+                for depth in range(1, len(parts)):
+                    if parts[:depth] not in folders:
+                        with _below(top, parts[:depth - 1]) as parent:
+                            _make_folder(parts[depth - 1], parent)
+                        folders[parts[:depth]] = None
+                with _below(top, parts[:-1]) as parent:
+                    if _put(parent, parts[-1], _copy_chunks(copy.joinpath(*parts))) != (row['sha256'], row['bytes']):
+                        raise Deferred('copy', copy)
+            placed = {'inbox_id': inbox_id, 'attempt': secrets.token_hex(16), 'sent_at': sent_at,
+                      'request_sha256': _put(top, REQUEST, [record['request'].encode('utf-8')])[0]}
+            _put(top, ENVELOPE, [_dump({
+                'schema': BUNDLE_SCHEMA, 'inbox_id': inbox_id, 'host': self.host, 'registration_id': rid,
+                'attempt': placed['attempt'], 'sent_at': sent_at, 'encoding': ENCODING,
+                'request_sha256': placed['request_sha256'],
+                'manifest_sha256': _put(top, MANIFEST, [manifest])[0]}).encode('utf-8')])
+            for parts in reversed(folders):
+                with _below(top, parts) as folder:
+                    _sync_folder(folder)
+            _sync_folder(top)
+        finally:
+            os.close(top)
+        return placed
+
+
+@contextlib.contextmanager
+def _below(top: int, parts: tuple):
+    fd = nofollow.open_relative(top, parts)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 # ---------------------------------------------------------------- one command's part
 
 ANSWER_KEYS = ('reason', 'detail', 'note', 'code', 'status', 'sequence')
@@ -898,7 +1232,9 @@ class Turn:
             self.setting = {'path': str(config_path()), 'state': 'invalid', 'problem': 'unreadable', 'key': '',
                             'error': type(exc).__name__}
         self.on = self.setting['state'] != 'absent'      # set up, even when unusable: no laptop copy over ssh
-        self.store = Store(state, self.setting['server_root']) if self.setting['state'] == 'valid' else None
+        self.inbox = Inbox(self.setting) if 'inbox_path' in self.setting else None
+        self.store = Store(state, self.setting.get('server_root', ''), self.setting.get('host', '')) \
+            if self.setting['state'] == 'valid' else None
 
     # -- this hand-over ------------------------------------------------
 
@@ -957,7 +1293,7 @@ class Turn:
         sums = {row['path']: row['sha256'] for row in content['files']}
         # The page's ID fixed at its first hand-over (one place decides it for every way a page goes), and the
         # producer's ID once it is known: carried by a new request only, never mixed into any ID.
-        artifact = show.page_artifact(bundle, sums.get(entry))
+        artifact = show.page_artifact(bundle, sums.get(entry), store.host)
         artifact_id, producer = artifact['artifact_id'], _clip(artifact.get('producer_artifact_id'), 200)
         page = {k: v for k, v in (('name', _clip(bundle.get('name'), 120)), ('id', _clip(bundle.get('id'), 32))) if v}
         about = bundle.get('about') if isinstance(bundle.get('about'), dict) else {}
@@ -968,7 +1304,7 @@ class Turn:
         kind = asked.get('ask') if asked.get('ask') in ASKS else 'new_result'
         project, work = placement(about, origin, t)
         attention = attention_id(project['id'], work['id'], artifact_id, kind)
-        rid = registration_id(artifact_id, version_id, attention)
+        rid = registration_id(artifact_id, version_id, attention, store.host)
         facts.update(rid=rid, artifact_id=artifact_id, version_id=version_id, attention_id=attention)
         title = _clip(about.get('title'), 300) or bundle.get('name') or artifact_id
         sent = {'title': title, 'kind': asked.get('kind') if asked.get('kind') in KINDS else 'document',
@@ -988,7 +1324,7 @@ class Turn:
                     self.setting, rid=rid, project=project, work=work,
                     artifact={'id': artifact_id, 'title': title, 'kind': sent['kind'],
                               **({'producer_artifact_id': producer} if producer else {})},
-                    revision={'id': version_id, 'label': label, 'created_at': created_at},
+                    revision={'id': version_id, 'label': sent_label(label, store.host), 'created_at': created_at},
                     attention={'id': attention, 'kind': kind, 'reason': sent['reason']},
                     entry=entry, include=[row['path'] for row in content['files'] if row['path'] != entry]))
                 record = store.write({
@@ -1031,6 +1367,15 @@ class Turn:
                 return outcome(record, again=True)
             if source is None and record['state'] not in ('pending', 'fixing'):
                 return None         # refused or no longer sendable: only handing it over again moves it
+            if self.inbox is not None:
+                answer = self.inbox.result(record)
+                if answer is not None:
+                    return self._settle(record, answer)
+                if source is not None:
+                    record = {**record, 'source': str(source[0])}       # where its files are from, for `blocked`
+                reason = self.inbox.blocked(record)
+                if reason:
+                    return outcome(store.write({**record, 'state': 'unsent', 'reason': reason}))
             status = store.check_copy(record)
             if status != 'ok' and source is not None:
                 made = store.make_copy(record, *source)
@@ -1046,16 +1391,22 @@ class Turn:
                 record = store.write({**record, 'state': 'pending', 'reason': 'waiting'})
                 if record['state'] != 'pending':
                     return outcome(record, again=True)
-            result = call(self.setting, store.copy(rid) / REQUEST, rid, timeout)
-            now = _utc()
-            update = {k: v for k, v in record.items() if k not in ANSWER_KEYS}
-            update.update(result, tries=int(record.get('tries') or 0) + 1, last_try_at=now)
-            if result['state'] == 'accepted':
-                update['accepted_at'] = now
-            standing = store.write(update)
-            if standing['state'] == 'accepted':     # the copy has done its work; the record and request stay
-                store.drop_copy(standing)
-            return outcome(standing, **({'again': True} if standing is not update else {}))
+            return self._settle(record, self.inbox.send(record, store.copy(rid), store.write) if self.inbox is not None
+                                else call(self.setting, store.copy(rid) / REQUEST, rid, timeout))
+
+    def _settle(self, record: dict, result: dict) -> dict:
+        """Write what one try came to and show the record that stands (its registration is held)."""
+        now = _utc()
+        update = {k: v for k, v in record.items() if k not in ANSWER_KEYS}
+        update.update(result, tries=int(record.get('tries') or 0) + 1, last_try_at=now)
+        if result['state'] == 'accepted':
+            update['accepted_at'] = now
+        if result['state'] != 'pending':
+            update.pop('placed', None)          # answered: handing it over again is another placement
+        standing = self.store.write(update)
+        if standing['state'] == 'accepted':     # the copy has done its work; the record and request stay
+            self.store.drop_copy(standing)
+        return outcome(standing, **({'again': True} if standing is not update else {}))
 
     # -- what still waits ------------------------------------------------
 
@@ -1255,6 +1606,8 @@ class Turn:
         # In the queue only when its copy is there and its record does not say refused or unsent.
         queued = self.store.queued(facts.get('rid')) and not (mine and record['state'] in ('fix', 'unsent'))
         info.update(state='pending' if queued or reason == 'held' else 'deferred', reason=reason, **cause)
+        if reason == 'inbox-paused' and mine and record.get('detail'):      # Cairn's words on why it takes nothing now
+            info['detail'] = record['detail']
         return info
 
     def _status(self, bundle: dict) -> dict | None:
@@ -1351,6 +1704,8 @@ class Turn:
                 out['key'] = self.setting['key']
         if self.store is not None:
             out['server_root_key'] = self.store.key
+            if self.store.host:
+                out['host'] = self.store.host
         try:
             retried = [self._noted({**{k: v for k, v in item.items() if k != 'page_name'}, 'page': item['page_name']},
                                    earlier=True) for item in self.earlier()]
@@ -1362,6 +1717,14 @@ class Turn:
 
 
 # ---------------------------------------------------------------- lines
+
+def _why(info: dict, t) -> str:
+    """Why a registration waits."""
+    reason = info.get('reason')
+    if reason == 'inbox-paused':
+        return t('show.cairn.why.inbox-paused', detail=info.get('detail') or '?')
+    return t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting'))
+
 
 def line(info: dict, t) -> str | None:
     """The one line a person reads about a registration, with its label and what this call could not change."""
@@ -1385,7 +1748,7 @@ def line(info: dict, t) -> str | None:
         # Another command holds it: what that command meets (maybe a refusal) decides, so no "tried again".
         text = t('show.cairn.held', which=which)
     elif state in ('pending', 'fixing', 'deferred'):
-        why = t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting'))
+        why = _why(info, t)
         text = t('show.cairn.pending' if state != 'deferred' else 'show.cairn.hand_again', which=which, reason=why)
     else:
         return None
@@ -1419,8 +1782,7 @@ def earlier_line(info: dict, page: str, t) -> str | None:
         what = t('show.cairn.earlier.unsent', reason=t('show.cairn.why.' + (
             reason if reason in UNSENT_REASONS else 'unreadable-source')))
     elif state in ('pending', 'fixing', 'deferred'):
-        what = t('show.cairn.earlier.pending', reason=t('show.cairn.why.' + (
-            reason if reason in WAIT_REASONS else 'waiting')))
+        what = t('show.cairn.earlier.pending', reason=_why(info, t))
     else:
         return None
     return t('show.cairn.earlier.item', page=page, label=info.get('label') or '?', what=what)

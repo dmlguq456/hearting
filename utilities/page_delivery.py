@@ -29,8 +29,9 @@ Each laptop copy also rewrites the laptop folder's one-page list
 another hand-over wrote it meanwhile); a list that cannot be written is one
 output line and never fails the hand-over. With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
-on this host's Cairn server instead of copying it to the laptop
-(``cairn_register.py``); without that file nothing here changes.
+on this host's Cairn server, or hands it to Cairn's shared inbox on a host
+without one, instead of copying it to the laptop (``cairn_register.py``);
+without that file nothing here changes.
 """
 from __future__ import annotations
 
@@ -572,7 +573,7 @@ def _fix_artifact(record: dict, bundles: dict, source: str, entry: str) -> None:
     record['first_artifacts'] = {**_obj(record.get('first_artifacts')), path: first}
 
 
-def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
+def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '') -> dict:
     """The page's artifact for this hand-over, under the ID fixed when the page was first handed over.
 
     `register` fixes the ID for the page's entry path the first time (`show_…`
@@ -584,6 +585,11 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
     (the ID itself when that is already the producer's) with the producer's
     other facts; it never changes the ID. A record without the fixed ID (lost
     with this command's state folder) gives `artifact_ref` as it reads now.
+
+    `host` is given only for a hand-over through an inbox several hosts share:
+    an ID made from the path alone (`_path_only_id`) then carries the host's
+    name, so the same path on two hosts is two artifacts. An ID from the root's
+    identity or the producer names the same page on every host and stays.
     """
     ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256)
     first = _obj(_obj(bundle.get('first_artifacts')).get(posixpath.join(bundle['source'], bundle['entry'])))
@@ -593,6 +599,8 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
     producer = ref['artifact_id'] if ref.get('kind') == 'producer' else first.get('producer_artifact_id')
     if isinstance(producer, str) and producer:
         out['producer_artifact_id'] = producer
+    if host and out['artifact_id'] == _path_only_id(posixpath.join(bundle['source'], bundle['entry'])):
+        out['artifact_id'] = _id_hash(f"host:{host}\n{out['artifact_id']}")
     return {k: v for k, v in out.items() if v}
 
 
@@ -1084,6 +1092,15 @@ def _producer_manifest(root: Path, below: list[str]) -> dict | None:
     return None
 
 
+def _path_only_id(path: str) -> str:
+    """The ID a page gets from its path alone: below an artifact root without an identity, or outside every root."""
+    found = _below_root(path)
+    if found is None:
+        return _id_hash('host-path\n' + path)
+    _, below, project = found
+    return _id_hash('project:' + project + '\n' + '/'.join(below))
+
+
 def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> dict:
     """What was handed over, named the same on every device (never a laptop path or a local address).
 
@@ -1096,8 +1113,8 @@ def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> di
     path = posixpath.join(source, entry)
     found = _below_root(path)
     if found is None:
-        return {'artifact_id': _id_hash('host-path\n' + path), 'kind': 'host-path', 'locator': path}
-    root, below, project = found
+        return {'artifact_id': _path_only_id(path), 'kind': 'host-path', 'locator': path}
+    root, below, _ = found
     locator = '/'.join(below[3:])
     with contextlib.suppress(Exception):     # an unreadable manifest falls back to the path below the root
         manifest = _producer_manifest(root, below)
@@ -1114,8 +1131,8 @@ def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> di
     identity = None
     with contextlib.suppress(Exception):
         identity = artifact_identity.read_root_identity(root)
-    key = identity.artifact_root_id if identity else 'project:' + project
-    return {'artifact_id': _id_hash(key + '\n' + '/'.join(below)), 'kind': 'root-path', 'locator': '/'.join(below)}
+    artifact_id = _id_hash(identity.artifact_root_id + '\n' + '/'.join(below)) if identity else _path_only_id(path)
+    return {'artifact_id': artifact_id, 'kind': 'root-path', 'locator': '/'.join(below)}
 
 
 def provenance(source: str, entry: str, entry_sha256: str | None, about: dict) -> dict:
