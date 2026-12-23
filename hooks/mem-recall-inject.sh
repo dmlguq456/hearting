@@ -136,21 +136,17 @@ fi
 # that answers this session's own registered question searches with that question
 # and the answer, sealed by Hearting or typed by the person; a runtime notice that is
 # no answer, and an answer to a secret question, search nothing; any other prompt is
-# searched without its wrapping. The helper only reads; when it fails the prompt is
-# searched as it is (a notice in the full form is not searched).
-QUERY=$PROMPT
+# searched without its wrapping. The helper only reads; when it fails nothing is
+# searched, since the prompt may be the answer to a secret question.
 DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
   "$AGENT_HOME/utilities/prompt_recall_query.py" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
-  || DECISION=
+  || exit 0
 NL='
 '
 case "$DECISION" in
-  skip) exit 0 ;;
   "search$NL"*) QUERY=${DECISION#"search$NL"} ;;
-  prompt) ;;
-  *)
-    case "$PROMPT" in *"(runtime-from:"*) exit 0 ;; esac
-    ;;
+  prompt) QUERY=$PROMPT ;;
+  *) exit 0 ;;
 esac
 [ -n "$QUERY" ] || exit 0
 

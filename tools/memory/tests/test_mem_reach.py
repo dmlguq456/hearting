@@ -439,6 +439,7 @@ class CandidateTest(ReachCase):
         self.note("gadget two", project=ELSEWHERE)
         self.note("gadget three", injection_flag=1)
         self.note("gadget four", tier="working", expires=day(1))
+        self.note("gadget five", scope="global", topics=["repo:git:example.com/another/project"])
         here = self.note("gadget six")
         shared = self.note("gadget seven", scope="global")
         self.assertEqual(sorted(self.offered("gadget")), sorted([here, shared]))

@@ -2986,7 +2986,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 con.execute("BEGIN")  # Keep the optional full body on the same snapshot as its capsule.
                 found = con.execute(
                     "SELECT r.id,r.tier,r.type,COALESCE(r.headline,''),"
-                    "bm25(records_capsule_fts) "
+                    "bm25(records_capsule_fts),r.topics "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                     "WHERE records_capsule_fts MATCH ? "
                     f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
@@ -2994,6 +2994,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     "LIMIT ?",
                     (expression, project, today(), limit),
                 ).fetchall()
+                # A shared record labelled for another repository (``repo:``) is not for this one.
+                found = [row for row in found if bootstrap_qualifies(row[5], (), project)]
                 share = reach.prompt_overlap(_this_module(), con, project, terms,
                                              [row[0] for row in found]) if found else {}
                 rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]

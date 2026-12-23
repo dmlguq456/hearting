@@ -1967,6 +1967,7 @@ RECALL_DIRECT_SECONDS = 120.0
 _RECALL_QUESTION_CHARS = 1200
 _RECALL_ANSWER_CHARS = 4000
 _RECALL_SHORT_ANSWER = 200
+RECALL_NOTICE_CHARS = 16000     # a longer text is no runtime notice (a real one is far shorter)
 
 
 def question_line(question):
@@ -2084,7 +2085,8 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
     ``peer-message.prompt_origin`` of the prompt when it carried a sealed transfer, else None.
 
     Read-only: no lock is taken and nothing is written, so delivery, ACK, question completion
-    and permission stay with their own paths; any read failure is ``(None, "")``."""
+    and permission stay with their own paths. A failed read searches nothing: the prompt may be
+    the answer to a secret question."""
     if (harness not in {"claude", "codex", "opencode"} or not isinstance(prompt, str)
             or not prompt.strip() or not isinstance(session_id, str)
             or _safe_native_ref(session_id) != session_id):
@@ -2110,7 +2112,7 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
         if found is None:
             return None, ""
         import session_tidy     # only here: most prompts answer no question
-        if session_tidy.runtime_turn_source(prompt):
+        if len(prompt) <= RECALL_NOTICE_CHARS and session_tidy.runtime_turn_source(prompt):
             return None, ""     # runtime blocks alone are no answer from the person (as close_signal reads it)
         if found == "secret":
             return "skip", ""
@@ -2118,7 +2120,7 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
         question = _first_question(row)
         return "search", _recall_text(question.get("question") or row.get("question"), _joined_answer(answer))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return None, ""
+        return "skip", ""
 
 
 def _read(path: Path, *, display_reads=None):

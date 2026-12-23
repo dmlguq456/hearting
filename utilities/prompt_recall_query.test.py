@@ -133,6 +133,31 @@ class AnswerRecallQueryTest(unittest.TestCase):
         origin = {"kind": "human-answer", "question_answers": [binding]}
         self.assertEqual(waits.answer_recall_query("codex", sealed, "answer notice", origin=origin), ("skip", ""))
 
+    def test_no_shape_or_failure_brings_a_secret_answer_into_the_search(self):
+        """Whatever a typed secret answer looks like, and whatever breaks on the way, nothing is searched."""
+        sid = "secret-shapes"
+        signal, _envelope = self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
+        ref = "0" * 32
+        shapes = ("tok-SECRET-123", "↳ tok-SECRET-123", '<pasted_content id="ab12">\n↳ tok-SECRET-123\n</pasted_content id="ab12">',
+                  "tok-SECRET-123 (runtime-from: runtime [ab] Hearting runtime ; ref=" + ref + ")",
+                  "tok-SECRET-123\n— [ab] 창", "tok-SECRET-123 https://example.com/x", "tok-SECRET-123 " + "x" * 20000,
+                  "↳ tok-SECRET-123 " + "x" * 20000, "(runtime-from: tok-SECRET-123 " * 2000)
+        for said in shapes:
+            self.assertEqual(recall.query("codex", sid, said), ("skip", ""), said[:60])
+        for broken in ("_direct_answer_recall", "message_questions"):
+            for error in (OSError("disk"), KeyError("row"), RuntimeError("other")):
+                with mock.patch.object(waits, broken, side_effect=error):
+                    self.assertEqual(recall.query("codex", sid, "tok-SECRET-123"), ("skip", ""), (broken, error))
+        with mock.patch.object(recall, "_peer", side_effect=ImportError("gone")):
+            self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
+        path = waits._questions_path("codex", sid)
+        kept = path.read_text()
+        path.write_text("{broken")
+        self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
+        path.write_text(kept)
+        self.f.direct(signal, "↳ tok-SECRET-123")       # just answered by it: the question is closed
+        self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
+
     def test_a_secret_question_beside_another_keeps_the_input_unsearched(self):
         import session_tidy as tidy
         sid = "secret-two-seats"
@@ -220,10 +245,46 @@ class SearchTextTest(unittest.TestCase):
                      "[알림] 이거 뭐야", "rt-ba93bade3e28bb77 어떻게 됐어?", "c785fd5c 확인해줘", "21:30까지 끝내"):
             self.assertEqual(recall.search_text(said), said)
         self.assertEqual(recall.search_text("~/proj/myapp/ 빌드 깨짐").split(), ["myapp", "빌드", "깨짐"])
-        self.assertEqual(recall.search_text("이 링크https://example.com/x,그리고결제오류").split(), ["이", "링크", "그리고결제오류"])
+
+    def words(self, said):
+        return [word for word in recall.search_text(said).split() if any(c.isalnum() for c in word)]
+
+    def test_a_folder_keeps_its_name_when_the_sentence_goes_on_after_its_slash(self):
+        for said, words in (("/srv/data/SR_CorrNet/를 확인해", ["SR_CorrNet", "를", "확인해"]),
+                            ("~/.config/hearting/에는 쓰지 마", ["hearting", "에는", "쓰지", "마"]),
+                            ("~/프로젝트/회의록 봐줘", ["프로젝트", "회의록", "봐줘"]),
+                            ("/srv/data/runs/log.txt를 확인해", ["log.txt를", "확인해"])):
+            self.assertEqual(self.words(said), words)
+
+    def test_an_address_keeps_its_last_name_and_number(self):
+        for said, words in (("https://github.com/o/repo/pull/2788 이거 병합해", ["repo", "#2788", "이거", "병합해"]),
+                            ("https://github.com/o/repo/pull/2788/files#diff-1 봐줘", ["repo", "#2788", "봐줘"]),
+                            ("https://github.com/o/repo?tab=readme 봐줘", ["repo", "봐줘"]),
+                            ("이 링크https://example.com/x,그리고결제오류", ["이", "링크", "x", "그리고결제오류"]),
+                            ("https://notes.example.app 안 열려", ["notes.example.app", "안", "열려"]),
+                            ("http://localhost:3110 열어줘", ["열어줘"]), ("http://127.0.0.1:3110/ 열어줘", ["열어줘"])):
+            self.assertEqual(self.words(said), words)
+        long = "패널 테두리 색을 고쳤습니다. " * 20 + "https://github.com/o/repo/pull/2788"
+        self.assertEqual(self.words(long)[-2:], ["repo", "#2788"], "a long message keeps the number too")
+
+    def test_only_the_tag_of_a_sign_is_taken_off(self):
+        self.assertEqual(self.words("설치해\n— [de] 창은 끄지마"), ["설치해", "창은", "끄지마"])
+        self.assertEqual(self.words("설치해\n\n— [de]"), ["설치해"])
+
+    def test_a_long_text_that_only_opens_blocks_is_not_read_as_a_notice(self):
+        import human_wait_state as waits
+        import session_tidy
+        slow = AssertionError("a reader that slows down on such a text was given all of it")
+        size = recall.MAX_SEARCH_CHARS
+        for text in ("<system-reminder>" * size + "</x>", "↳ " + "(peer-from: a " * size, "(runtime-from: a " * size):
+            with mock.patch.object(session_tidy, "runtime_turn_source", side_effect=slow), \
+                    mock.patch.object(recall, "_peer", side_effect=slow):
+                self.assertEqual(recall.query("claude", "s", text)[0], "search")
+        self.assertLessEqual(size, 20000)
+        self.assertEqual(waits.RECALL_NOTICE_CHARS, size)
 
     def test_a_prompt_that_is_only_a_path_address_or_id_is_searched_as_typed(self):
-        for said in ("https://example.com/a/b", "rt-ba93bade3e28bb77", "c785fd5c", "docs/plans/", "1", "21:30",
+        for said in ("http://localhost:3110/", "rt-ba93bade3e28bb77", "c785fd5c", "docs/plans/", "1", "21:30",
                      "NativeSheet.kt"):
             self.assertEqual(recall.search_text(said), said)
         self.assertEqual(recall.search_text("tools/memory/mem.py"), "mem.py")
@@ -232,11 +293,11 @@ class SearchTextTest(unittest.TestCase):
 
     def test_wrapping_goes_and_the_message_inside_stays(self):
         for wrapped in ('\n\n<pasted_content id="5b5a">\n패널 테두리 색을 고쳤습니다\n</pasted_content id="5b5a">\n',
-                        "[74 → 5f] 패널 테두리 색을 고쳤습니다\n\n— [74] 창 이름\n\n— [74]",
+                        "[74 → 5f] 패널 테두리 색을 고쳤습니다\n\n— [74]\n\n— [74]",
                         "[지연 전달 — 원래 보낸 시각 2026-01-02 03:04, 약 16분 지연] (ref 2494b41e)\n패널 테두리 색을 고쳤습니다",
                         "[요청 rq-635495] 패널 테두리 색을 고쳤습니다",
                         "패널 테두리 색을 고쳤습니다 (peer-from: claude [ab] 이름 ; ref=" + "0" * 32 + ")",
-                        "패널 테두리 색을 고쳤습니다 (https://example.com/x)"):
+                        "패널 테두리 색을 고쳤습니다 (http://localhost:3110)"):
             words = [word for word in recall.search_text(wrapped).split() if any(c.isalnum() for c in word)]
             self.assertEqual(words, ["패널", "테두리", "색을", "고쳤습니다"], wrapped)
 
@@ -311,6 +372,12 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         sid = "bridge-secret"
         self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
         before = len(self.events())
+        for said in ("tok-SECRET-789", "↳ tok-SECRET-789"):
+            self.assertEqual(self.hook(said, sid), "")
+        # The deciding helper itself cannot run.
+        home = self.f.root / "no-helper"
+        (home / "utilities").mkdir(parents=True)
+        self.env["AGENT_HOME"] = str(home)
         self.assertEqual(self.hook("tok-SECRET-789", sid), "")
         self.assertEqual(len(self.events()), before, "nothing searched, so no digest of the secret")
 

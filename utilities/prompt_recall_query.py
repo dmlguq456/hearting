@@ -33,8 +33,9 @@ NOTICE_MARK = "(runtime-from:"
 NOTICE_LINE = re.compile(r"\A\s*(?:<pasted_content[^>]*>\s*)?↳ ")
 # Blocks a harness writes for its own background work (``session_tidy.runtime_turn_source``).
 NOTICE_BLOCK = re.compile(r"<(?:task-notification|subagent_notification|subagent|shell|system-reminder)\b")
-MAX_PROMPT_BYTES = 256 * 1024
-MAX_SEARCH_CHARS = 16000            # what ``mem.py candidates`` reads of a query
+# What ``mem.py candidates`` reads of a query, and the longest text read as a runtime notice: a
+# real one is far shorter, and its readers slow down on a long text that only opens blocks.
+MAX_SEARCH_CHARS = 16000
 
 # What wraps a message without saying what it is about. The words inside a paste or a peer
 # message stay. Only forms Hearting or a harness writes are taken for framing.
@@ -43,12 +44,11 @@ _FRAMING = tuple(map(re.compile, (
     r"\A\s*\[지연 전달 [^\]\n]*\] \(ref [0-9a-f]{8}\)\n",
     r"\((?:peer|runtime)-from:[^)\n]*\)",
     r"HEARTING_RECEIPT_V1 \S+ [0-9a-f]+",
-    r"(?<![\w)\]])(?<!— )\[(?:[0-9a-f]{2}|\?)(?:\s*[→·]\s*(?:[0-9a-f]{2}|\?))*\]",
+    r"(?<![\w)\]])\[(?:[0-9a-f]{2}|\?)(?:\s*[→·]\s*(?:[0-9a-f]{2}|\?))*\]",
     r"\[요청(?: 답)? rq-[0-9a-f]+\]",
     r"(?:본문|열기): hearting run peer-steward show \S+(?: --report \d+)?",
-    r"https?://[^\s)>\]\u0080-\uffff]+",
 )))
-_SIGN = re.compile(r"\s*— \[(?:[0-9a-f]{2}|\?)\]")      # a peer message's last line
+_ADDRESS = re.compile(r"https?://([^\s)>\]\u0080-\uffff]+)")
 _NAME = r"[\w.@+~%=-]+"
 _PATHS = tuple(map(re.compile, (
     rf"(?<![\w/])(?:~|\.{{1,2}})?/(?:{_NAME}/)+(?:{_NAME})?",
@@ -80,20 +80,37 @@ def _peer():
     return module
 
 
+def _path_name(path) -> str:
+    """A path's last name. What follows a closing slash without a Latin letter or digit may be the
+    sentence going on (``runs/에서``), so the name before it stays too."""
+    names = path.group().rstrip("/").split("/")
+    return f" {' '.join(names[-1 if re.search('[0-9A-Za-z]', names[-1]) else -2:])} "
+
+
+def _address_name(address) -> str:
+    """An address's last name; for a numbered page (a pull request) its number and what holds it, and
+    for a bare site its host, unless that is this machine."""
+    host, _, path = address.group(1).partition("/")
+    names = [name for name in re.split("[?#]", path)[0].rstrip(".,;:!'\"").split("/") if name]
+    numbers = [at for at, name in enumerate(names) if name.isdigit()]
+    if numbers:
+        kept = names[max(0, numbers[-1] - 2):numbers[-1]][:1] + ["#" + names[numbers[-1]]]
+    else:
+        kept = names[-1:] or re.findall(r"\A(?!localhost\b)[^:?#]*[a-z][^:?#]*", host)
+    return f" {' '.join(kept)} "
+
+
 def search_text(prompt: str) -> str:
     """``prompt`` without its wrapping, or ``prompt`` itself when nothing but wrapping is in it.
 
-    A path keeps its last name, the part people and records call it by. A prompt that is only an
-    address or an id is searched as it was typed."""
+    A path or an address keeps its last name, the part people and records call it by. A prompt that
+    is only an address or an id is searched as it was typed."""
     text = prompt = prompt[:MAX_SEARCH_CHARS]
     for pattern in _FRAMING:
         text = pattern.sub(" ", text)
-    lines = text.splitlines()
-    while lines and (not lines[-1].strip() or _SIGN.match(lines[-1])):
-        lines.pop()
-    text = "\n".join(lines)
+    text = _ADDRESS.sub(_address_name, text)
     for pattern in _PATHS:
-        text = pattern.sub(lambda path: f" {path.group().rstrip('/').rsplit('/', 1)[-1]} ", text)
+        text = pattern.sub(_path_name, text)
     if len(text) > SHORT_PROMPT_CHARS:
         for pattern in _IDS:
             text = pattern.sub(" ", text)
@@ -112,16 +129,18 @@ def _runtime_blocks_only(prompt: str) -> bool:
 
 def decide(harness: str, session_id: str, prompt: str):
     """``(action, text)`` as ``answer_recall_query`` defines it, ``action`` ``None`` for the prompt."""
-    if _runtime_blocks_only(prompt):
+    readable = len(prompt) <= MAX_SEARCH_CHARS
+    if readable and _runtime_blocks_only(prompt):
         return "skip", ""
-    notice = NOTICE_MARK in prompt or bool(NOTICE_LINE.match(prompt))
+    trailer = NOTICE_MARK in prompt
+    notice = trailer or bool(NOTICE_LINE.match(prompt))
     if not notice and not questions_file(harness, session_id).exists():
         return None, ""
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
     import human_wait_state as waits
     origin = None
-    if notice:
+    if notice and readable:
         peer = _peer()
         origin = peer.prompt_origin(prompt, harness, session_id)
         if origin is None:
@@ -129,22 +148,23 @@ def decide(harness: str, session_id: str, prompt: str):
                                              include_ref=True)
             if isinstance(parsed, dict) and parsed.get("source") == "runtime-completion":
                 return "skip", ""
-            # A trailer that does not verify is not the person's direct answer either.
-            return None, ""
-    return waits.answer_recall_query(harness, session_id, prompt, origin=origin)
+    # A notice no seal proves is what the person typed: a secret question may take it.
+    action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin)
+    if trailer and origin is None and action != "skip":
+        return None, ""     # a trailer that does not verify gets no question context
+    return action, text
 
 
 def query(harness: str, session_id: str, prompt: str):
     """What the hook is told: ``("skip", "")``, ``("search", text)`` or ``("prompt", "")``."""
     try:
         action, text = decide(harness, session_id, prompt)
+        if action != "skip":
+            text = text if action == "search" and text.strip() else search_text(prompt)
     except Exception:
-        # Fail open exactly as before: a sealed notice is still not searched.
-        action, text = ("skip", "") if NOTICE_MARK in prompt else (None, "")
-    if action == "skip" or (action == "search" and text.strip()):
-        return action, text
-    text = search_text(prompt)
-    return ("search", text) if text != prompt else ("prompt", "")
+        # Undecided: the prompt may be a sealed notice, or the answer to a secret question.
+        return "skip", ""
+    return ("skip", "") if action == "skip" else ("search", text) if text != prompt else ("prompt", "")
 
 
 def main(argv=None) -> int:
@@ -152,11 +172,8 @@ def main(argv=None) -> int:
     parser.add_argument("--harness", required=True)
     parser.add_argument("--session-id", default="")
     args = parser.parse_args(argv)
-    raw = sys.stdin.buffer.read(MAX_PROMPT_BYTES + 1)
-    if len(raw) > MAX_PROMPT_BYTES:
-        print("prompt")
-        return 0
-    action, text = query(args.harness, args.session_id, raw.decode("utf-8", "replace"))
+    prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
+    action, text = query(args.harness, args.session_id, prompt)
     sys.stdout.write(action + "\n" + (text + "\n" if action == "search" else ""))
     return 0
 
