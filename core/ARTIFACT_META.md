@@ -904,8 +904,17 @@ files late). Nothing is placed when `inbox.json` is missing or of another
 schema, or does not accept `plain`. Its `paused` is Cairn's reason why answers
 are late, maybe for one bundle only: pages are placed all the same, and the
 waiting line shows it until it is lifted. When
-the real path of any file to send is under a blocked folder, nothing is placed
-and the line says so. Both files are another program's: read up to a limit, no
+the real path of any file to send is under a blocked folder, or of any metadata
+file the request has words or IDs from (a campaign's `meta.json`, a cycle's
+`.cycle.json` and manifest, `root-identity.json`), nothing is placed and the
+line says so; a request that never left is made anew once those files are
+elsewhere, and with folders to block a producer's ID goes only when the
+manifest there now gives it. What was placed before its folder was blocked is
+not taken back and not placed again: its answer is still read, and its line
+says the folder was blocked afterwards. A copy or a hard link of a blocked file
+is not recognised. `hearting show` prints the links before it touches the
+inbox, so a stalled shared folder holds back only what follows (`--json` is one
+answer and comes at the end). Both files are another program's: read up to a limit, no
 link followed, absolute paths left out of what is shown. Only Cairn clears the
 inbox; Hearting removes only a dot folder it could not finish. Since several
 hosts share one Cairn, through an inbox only, the host's name is part of the

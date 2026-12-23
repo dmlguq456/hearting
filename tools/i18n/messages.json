@@ -6830,6 +6830,10 @@
    "en": "Please choose one of the options.",
    "ko": "시안 가운데 하나를 골라 주세요."
   },
+  "show.cairn.blocked_since": {
+   "en": "a folder of it was blocked after it was placed (`blocked_folders`); what was placed is not taken back",
+   "ko": "놓은 뒤에 막을 폴더가 됨(`blocked_folders`). 놓은 것은 거둬들이지 않음"
+  },
   "show.cairn.config": {
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"

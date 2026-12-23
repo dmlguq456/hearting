@@ -2479,6 +2479,170 @@ class InboxTests(CairnRegisterTests):
         self.show_page()
         self.cairn.take()
 
+    def link_into(self, wall: Path, path: Path, change=None) -> str:
+        """Move a metadata file under `wall` and link it back; its text as sent before."""
+        data = json.loads(path.read_text()) if path.exists() else {}
+        real = wall / f'{len(list(wall.iterdir()))}-{path.name}'
+        real.write_text(json.dumps({**data, **(change or {})}, ensure_ascii=False))
+        path.unlink(missing_ok=True)
+        path.symlink_to(real)
+
+    def test_a_metadata_file_under_a_blocked_folder_keeps_the_page_here(self):
+        """Every file the request has words or IDs from is checked like the page's own files."""
+        wall = self.work / 'company'
+        wall.mkdir()
+        self.set_inbox(blocked_folders=[str(wall)])
+        campaign = self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent'
+        cycle = campaign / '2026-12-16_draft'
+        by_hand = self.reports / 'campaigns' / '2026-12-16_patent'
+        listed = {'artifact_revisions': [{'artifact_id': 'COMPANY-ID', 'locator': {'path': 'artifacts/spec/index.html'}}]}
+        opened = self.reports / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests' / f"cyc_{'d' * 32}.json"
+        opened.parent.mkdir(parents=True)
+        by_hand.mkdir()
+        cases = (('meta.json', campaign / 'meta.json', {'campaign': {'title': 'COMPANY-TITLE'}}),
+                 ('a sibling meta.json', by_hand / 'meta.json', {'campaign': {'title': 'COMPANY-TITLE'}}),
+                 ('root-identity.json', self.reports / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json',
+                  {'repository_id': 'repo_' + 'c' * 32}),
+                 ('manifest.json', cycle / 'manifest.json', listed), ('an open manifest', opened, listed),
+                 ('.cycle.json', cycle / '.cycle.json', None))
+        for name, path, change in cases:
+            with self.subTest(name):
+                kept = path.read_text() if path.exists() else None
+                own = (campaign / 'meta.json').read_text()
+                if path.parent == by_hand:              # the title comes from the folder with the same key
+                    (campaign / 'meta.json').write_text('{}')
+                self.link_into(wall, path, change)
+                done = self.show_page()
+                self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does '
+                              'not send from (`blocked_folders`)', done.stdout)
+                self.assertFalse((self.cairn.root / 'incoming').exists())
+                path.unlink()
+                if kept is not None:
+                    path.write_text(kept)
+                (campaign / 'meta.json').write_text(own)
+        # With the files back in their place the same page goes, and nothing of the blocked ones is in its request.
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        request = self.cairn.check(folder)
+        self.assertNotIn('COMPANY', json.dumps(request))
+        self.assertIn('실용신안 등록 준비', request['work']['title'])
+        self.assertEqual((request['project']['id'], request['revision']['label']), (self.repo_id, 'v1 · cnn'))
+
+    def test_a_request_waiting_with_a_blocked_title_is_made_anew(self):
+        wall = self.work / 'company'
+        wall.mkdir()
+        meta = self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent' / 'meta.json'
+        kept = meta.read_text()
+        self.link_into(wall, meta, {'campaign': {'title': 'COMPANY-TITLE'}})
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.assertIn('COMPANY-TITLE', self.rec()['request'])
+        self.cairn.open()
+        self.set_inbox(blocked_folders=[str(wall)])
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('unsent', 'blocked-folder'))
+        meta.unlink()
+        meta.write_text(kept)
+        self.show_page()
+        self.assertNotIn('COMPANY', json.dumps(self.cairn.check(self.cairn.bundles()[0])))
+        # The same when Cairn refused it before the folder was blocked: one hand-over is enough.
+        self.cairn.take()
+        self.set_inbox()
+        self.link_into(wall, meta, {'campaign': {'title': 'COMPANY-TITLE'}})
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'second')
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        self.assertIn('COMPANY-TITLE', json.dumps(self.cairn.check(folder)))
+        self.cairn.write(folder, 4, {'ok': False, 'status': 'rejected', 'reason': 'inbox-manifest'})
+        self.look_again()
+        self.set_inbox(blocked_folders=[str(wall)])
+        meta.unlink()
+        meta.write_text(kept)
+        self.show_page()
+        self.assertNotIn('COMPANY', json.dumps(self.cairn.check(folder)))
+
+    def test_a_producers_id_recorded_from_a_blocked_manifest_never_goes_later(self):
+        wall = self.work / 'company'
+        wall.mkdir()
+        self.set_inbox(blocked_folders=[str(wall)])
+        manifest = self.page_dir.parents[1] / 'manifest.json'
+        self.link_into(wall, manifest, {'artifact_revisions': [
+            {'artifact_id': 'COMPANY-ID', 'locator': {'path': 'artifacts/spec/index.html'}}]})
+        self.assertIn('`blocked_folders`', self.show_page().stdout)
+        self.assertIn('COMPANY-ID', json.dumps(self.bundle()['first_artifacts']))    # the page's first ID, here only
+        manifest.unlink()
+        self.show_page()
+        request = self.cairn.check(self.cairn.bundles()[0])
+        self.assertNotIn('COMPANY', json.dumps(request))
+        self.assertEqual(request['artifact']['id'], D.artifact_ref(str(self.page_dir), 'index.html')['artifact_id'])
+
+    # -- blocked only after it was placed -----------------------------------
+    def test_a_folder_blocked_after_placing_leaves_the_state_true_and_says_so(self):
+        since = 'a folder of it was blocked after it was placed (`blocked_folders`); what was placed is not taken back'
+        refused = {'ok': False, 'status': 'rejected', 'reason': 'inbox-manifest', 'detail': 'the list differs'}
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        self.set_inbox(blocked_folders=[str(self.reports)])
+        # Waiting: still waiting, by any command, and never placed again when the bundle is gone.
+        turn = self.look_again()
+        self.assertEqual([(r['state'], r['reason'], r['blocked_since']) for r in turn.retried],
+                         [('pending', 'inbox-waiting', True)])
+        self.assertTrue(turn.tail_lines()[1].endswith('Tried again at the next `hearting show` · ' + since))
+        out = self.show_page().stdout
+        self.assertIn('Cairn registration waiting (v1) — it is in the Cairn inbox, with no answer yet. '
+                      'Tried again at the next `hearting show` · ' + since, out)
+        kept = self.base / 'kept'
+        shutil.copytree(folder, kept)
+        shutil.rmtree(folder)
+        self.look_again()
+        self.assertEqual((self.cairn.bundles(), self.info()['state']), ([], 'pending'))
+        # Refused: Cairn's reason. Handed over again it is not placed, and that is what the line says.
+        shutil.copytree(kept, folder)
+        self.cairn.write(folder, 4, refused)
+        self.look_again()
+        self.assertIn('refused (v1) — the list differs', self.lines())
+        self.assertIn(since, self.lines())
+        out = self.show_page().stdout
+        self.assertIn('Not registered on Cairn (v1)', out)
+        self.assertNotIn(since, out)
+        self.assertEqual(self.cairn.bundles(), [])
+        # Received, whether the folder was blocked before the answer was read or after.
+        self.set_inbox()
+        self.show_page()
+        self.set_inbox(blocked_folders=[str(self.reports)])
+        self.cairn.take()
+        self.look_again()
+        self.assertIn('eceived by the Cairn server', self.lines())
+        self.assertIn(since, self.lines())
+        self.assertTrue(self.info()['blocked_since'])
+        self.set_inbox()
+        self.assertNotIn(since, self.lines())
+
+    # -- the links first ------------------------------------------------------
+    def test_the_links_come_before_a_stalled_inbox(self):
+        stall = ("import contextlib\nopen_folder = C.Inbox._folder\n@contextlib.contextmanager\n"
+                 "def stalled(self, *a, **k):\n    touch('reached')\n    wait_for('go', 12)\n"
+                 "    with open_folder(self, *a, **k) as fd:\n        yield fd\nC.Inbox._folder = stalled")
+        done = self.start_show(str(self.page_dir / 'index.html'), disk='py:' + stall)
+        first = []
+        while not any(text.startswith('  Link (') for text in first):
+            text = done.stdout.readline()
+            self.assertTrue(text, first)
+            first.append(text)
+        go = self.base / 'flags' / 'go'
+        self.assertFalse((self.cairn.root / 'incoming').exists())
+        self.assertNotIn('Cairn', ''.join(first))
+        waited = time.monotonic()
+        go.parent.mkdir(exist_ok=True)
+        go.touch()
+        rest, err = done.communicate(timeout=60)
+        self.assertEqual(done.returncode, 0, err)
+        self.assertLess(time.monotonic() - waited, 12)
+        self.assertEqual(rest.count('Cairn registration waiting (v1)'), 1)
+        self.assertEqual((''.join(first) + rest).count('  Link ('), 1)
+        self.assertNotIn('\n\n', ''.join(first) + rest)
+        self.assertEqual(len(self.cairn.bundles()), 1)
+
     # -- several hosts, one Cairn -------------------------------------------
     def hand_over_from(self, host: str, page=None) -> dict:
         """The request one host places for a page, with Cairn's answer read back."""

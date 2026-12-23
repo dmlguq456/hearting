@@ -25,7 +25,11 @@ returns at once with the registration waiting, and the next `hearting show`,
 `--status` or refresh worker reads the answer Cairn wrote there, judged like
 the command's. Through an inbox only, the host's name is part of the
 registration ID, of an artifact ID made from a path alone, and of the version
-label in the request (`v2 · <host>`), since several hosts share one Cairn.
+label in the request (`v2 · <host>`), since several hosts share one Cairn. A
+version with a file under a blocked folder is not placed, nor one whose request
+has words from a metadata file there; what was placed before its folder was
+blocked keeps its answer and says so. `hearting show` prints the links before
+it touches the inbox.
 
 What goes: the files the entry page reaches through its references (the set a
 single page hands over, also when a folder was handed; the files left out are
@@ -1103,28 +1107,35 @@ class Inbox:
     def blocked(self, record: dict) -> str | None:
         """Why the version may not leave this host: a file's real path is under a folder the setting blocks.
 
-        A record made again from its waiting copy does not say where its files
-        are from: with folders to block it goes only once handed over again.
+        A file is one of the version's, or a metadata file its request has words
+        from (`metas`: the real paths as they were read). A record made again
+        from its waiting copy does not say where its files are from: with
+        folders to block it goes only once handed over again.
         """
         if not self.blocked_folders:
             return None
-        if not record.get('source'):
+        if not record.get('source') or not isinstance(record.get('metas'), list):
             return 'no-record'
         walls = [os.path.realpath(folder) for folder in self.blocked_folders]
         reading = json.loads(record['request'])['reading']
-        for rel in (reading['entry'], *reading['include']):
-            real = os.path.realpath(os.path.join(record['source'], rel))
+        for real in (*record['metas'], *(os.path.realpath(os.path.join(record['source'], rel))
+                                         for rel in (reading['entry'], *reading['include']))):
             if any(os.path.commonpath((real, wall)) == wall for wall in walls):
                 return 'blocked-folder'
         return None
 
+    def waiting(self) -> dict:
+        """Why a registration waits now: what is wrong with the inbox, or that Cairn has not answered."""
+        look = self.look()
+        if 'paused' in look:
+            return {'state': 'pending', 'reason': 'inbox-paused', 'detail': look['paused']}
+        return {'state': 'pending', 'reason': look.get('problem', 'inbox-waiting')}
+
     def send(self, record: dict, copy: Path, write) -> dict:
         """Place the waiting copy unless it is there already; the answer comes later (`result`)."""
-        look = self.look()
+        look, waiting = self.look(), self.waiting()
         if 'problem' in look:
-            return {'state': 'pending', 'reason': look['problem']}
-        waiting = {'state': 'pending', **({'reason': 'inbox-paused', 'detail': look['paused']} if 'paused' in look
-                                          else {'reason': 'inbox-waiting'})}
+            return waiting
         rid, before = record['registration_id'], record.get('placed') or {}
         if before.get('inbox_id') == look['inbox_id'] \
                 and 0 <= _now_ms() - (_ms(before.get('sent_at')) or 0) < RESULT_LATE_SECONDS * 1000:
@@ -1213,6 +1224,11 @@ def outcome(record: dict, **extra) -> dict:
     return out
 
 
+def _left(record: dict) -> bool:
+    """Whether the version went to Cairn: answered, or placed in an inbox and waiting for its answer."""
+    return record['state'] in ('accepted', 'fix') or bool(record.get('placed'))
+
+
 class Turn:
     """The Cairn part of one `hearting show` or `--status`; nothing in it ever fails the command.
 
@@ -1296,13 +1312,18 @@ class Turn:
         if content['bytes'] > MAX_BYTES:
             return unsent('too-large')
         sums = {row['path']: row['sha256'] for row in content['files']}
+        about, read = bundle.get('about') if isinstance(bundle.get('about'), dict) else {}, None
+        if self.inbox is not None:      # read again, noting each file that gives the request its words (`Inbox.blocked`)
+            about, read = {}, []
+            with contextlib.suppress(Exception):
+                about = index_page.about(source, entry, read)
         # The page's ID fixed at its first hand-over (one place decides it for every way a page goes), and the
         # producer's ID once it is known: carried by a new request only, never mixed into any ID.
-        artifact = show.page_artifact(bundle, sums.get(entry), store.host)
+        artifact = show.page_artifact(bundle, sums.get(entry), store.host, read,
+                                      recorded=not (self.inbox and self.inbox.blocked_folders))
         artifact_id, producer = artifact['artifact_id'], _clip(artifact.get('producer_artifact_id'), 200)
         page = {k: v for k, v in (('name', _clip(bundle.get('name'), 120)), ('id', _clip(bundle.get('id'), 32))) if v}
-        about = bundle.get('about') if isinstance(bundle.get('about'), dict) else {}
-        where = show.provenance(source, entry, sums.get(entry), about)
+        where = show.provenance(source, entry, sums.get(entry), about, read)
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
                   **{k: v for k, v in (where.get('work') or {}).items() if k == 'campaign_id'}}
         version_id = content['version_id']
@@ -1323,7 +1344,10 @@ class Turn:
             if not held:
                 raise Deferred('lock', store.records / artifact_key(artifact_id) / '.lock')
             record = store.read(artifact_id, rid)
-            if record is None:
+            # A request Cairn does not hold and that has words from a blocked folder is made anew, from the files there now.
+            anew = record is not None and self.inbox is not None and record['state'] != 'accepted' \
+                and not record.get('placed') and self.inbox.blocked(record) is not None
+            if record is None or anew:
                 label, created_at = store.label_for(artifact_id, version_id)
                 request = _dump(build_request(
                     self.setting, rid=rid, project=project, work=work,
@@ -1337,7 +1361,9 @@ class Turn:
                     'version_id': version_id, 'attention_id': attention, 'attention': kind, 'label': label,
                     'created_at': created_at, 'title': title, 'request': request,
                     'bundle_sha256': content['bundle_sha256'], 'sent': sent, 'state': 'fixing', 'first_at': _utc(),
-                    'tries': 0, **({'page': page} if page else {})}, fresh=True, wait=HOLD_SECONDS)
+                    'tries': 0, **({'page': page} if page else {}),
+                    **({'source': source, 'metas': sorted(set(read))} if read is not None else {})},
+                    fresh=not anew, wait=HOLD_SECONDS)
         kept = not_taken(record.get('sent') or {}, given)
         if kept:
             facts['not_taken'] = kept
@@ -1369,16 +1395,18 @@ class Turn:
                 return None
             if record['state'] == 'accepted':       # received through another command meanwhile
                 store.drop_copy(record)
-                return outcome(record, again=True)
+                return self._outcome(record, again=True)
             if source is None and record['state'] not in ('pending', 'fixing'):
                 return None         # refused or no longer sendable: only handing it over again moves it
             if self.inbox is not None:
                 answer = self.inbox.result(record)
                 if answer is not None:
                     return self._settle(record, answer)
-                if source is not None:
-                    record = {**record, 'source': str(source[0])}       # where its files are from, for `blocked`
-                reason = self.inbox.blocked(record)
+                now = record if source is None else {**record, 'source': str(source[0])}    # where its files are from
+                reason = self.inbox.blocked(now)
+                if reason and record.get('placed'):     # there already: its answer is still read, and it never goes again
+                    return self._settle(record, self.inbox.waiting())
+                record = now
                 if reason:
                     return outcome(store.write({**record, 'state': 'unsent', 'reason': reason}))
             status = store.check_copy(record)
@@ -1411,7 +1439,14 @@ class Turn:
         standing = self.store.write(update)
         if standing['state'] == 'accepted':     # the copy has done its work; the record and request stay
             self.store.drop_copy(standing)
-        return outcome(standing, **({'again': True} if standing is not update else {}))
+        return self._outcome(standing, **({'again': True} if standing is not update else {}))
+
+    def _outcome(self, record: dict, **extra) -> dict:
+        """`outcome`, saying of what went through an inbox that a folder of it was blocked only afterwards."""
+        with contextlib.suppress(Exception):        # a word beside the state, never a reason not to show it
+            if self.inbox is not None and _left(record) and self.inbox.blocked(record) == 'blocked-folder':
+                extra['blocked_since'] = True
+        return outcome(record, **extra)
 
     # -- what still waits ------------------------------------------------
 
@@ -1595,15 +1630,15 @@ class Turn:
         mine = record is not None and None not in want and \
             (record.get('registration_id'), record.get('version_id'), record.get('attention_id')) == want
         if mine and record['state'] == 'accepted':      # received stays true whatever stopped this hand-over
-            info = outcome(record, **extra)
+            info = self._outcome(record, **extra)
             if not facts.get('took'):
                 info['again'] = True
             return info
         if mine and record['state'] in ('fix', 'unsent') and not own:
-            return outcome(record, **extra)
+            return self._outcome(record, **extra)
         # Not received (yet), or this hand-over could not do its work (an earlier refusal is not its answer):
         # its own version and request, and why.
-        info = {k: v for k, v in outcome(record, **extra).items() if k not in ANSWER_KEYS} if mine else {
+        info = {k: v for k, v in self._outcome(record, **extra).items() if k not in ANSWER_KEYS} if mine else {
             **{key: facts[name] for key, name in (('registration_id', 'rid'), ('artifact_id', 'artifact_id'),
                                                   ('version_id', 'version_id'), ('attention_id', 'attention_id'))
                if facts.get(name)}, **extra}
@@ -1640,7 +1675,7 @@ class Turn:
         else:
             if record is None:
                 return {'state': 'unsent', 'reason': 'no-record', 'registration_id': rid, **info}
-            info = outcome(record, **info)
+            info = self._outcome(record, **info)
             if record['state'] in ('pending', 'fixing'):
                 if store.queued(rid):
                     info.update(state='pending', reason=record.get('reason') or 'waiting')
@@ -1731,6 +1766,10 @@ def _why(info: dict, t) -> str:
     return t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting'))
 
 
+def _since(info: dict, t) -> str:
+    return ' · ' + t('show.cairn.blocked_since') if info.get('blocked_since') else ''
+
+
 def line(info: dict, t) -> str | None:
     """The one line a person reads about a registration, with its label and what this call could not change."""
     state = info.get('state')
@@ -1760,7 +1799,7 @@ def line(info: dict, t) -> str | None:
     fields = [f for f in info.get('not_taken') or () if f in KEPT_FIELDS]
     if fields:
         text += ' · ' + t('show.cairn.not_taken', fields=', '.join(t('show.cairn.field.' + f) for f in fields))
-    return text
+    return text + _since(info, t)
 
 
 def page_name(info: dict) -> str:
@@ -1790,7 +1829,7 @@ def earlier_line(info: dict, page: str, t) -> str | None:
         what = t('show.cairn.earlier.pending', reason=_why(info, t))
     else:
         return None
-    return t('show.cairn.earlier.item', page=page, label=info.get('label') or '?', what=what)
+    return t('show.cairn.earlier.item', page=page, label=info.get('label') or '?', what=what + _since(info, t))
 
 
 def setting_line(setting: dict, t) -> str | None:

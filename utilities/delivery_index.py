@@ -208,7 +208,14 @@ def campaign_key(folder: str) -> str:
     return f'{match.group(1)}-{match.group(2)}' if match else folder
 
 
-def _read_json(path: Path) -> dict:
+def note_read(read: list | None, path) -> None:
+    """Add a file's real path to `read`, when the caller keeps one: which files gave a hand-over its words."""
+    if read is not None and os.path.exists(path):
+        read.append(os.path.realpath(path))
+
+
+def _read_json(path: Path, read: list | None = None) -> dict:
+    note_read(read, path)
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
@@ -225,9 +232,9 @@ def _obj(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _campaign_titles(campaigns: Path, folder: str) -> tuple[dict, dict]:
+def _campaign_titles(campaigns: Path, folder: str, read: list | None = None) -> tuple[dict, dict]:
     """(this folder's meta, the titled meta of a folder with the same campaign key)."""
-    own = _read_json(campaigns / folder / 'meta.json')
+    own = _read_json(campaigns / folder / 'meta.json', read)
     if _text(_obj(own.get('campaign')).get('title')):
         return own, own
     key = campaign_key(folder)
@@ -237,7 +244,7 @@ def _campaign_titles(campaigns: Path, folder: str) -> tuple[dict, dict]:
         return own, {}
     for name in names:
         if name != folder and campaign_key(name) == key:
-            other = _read_json(campaigns / name / 'meta.json')
+            other = _read_json(campaigns / name / 'meta.json', read)
             if _text(_obj(other.get('campaign')).get('title')):
                 return own, other
     return own, {}
@@ -253,11 +260,12 @@ def _git_project(source: str) -> str | None:
     return None
 
 
-def about(source: str, entry: str) -> dict:
+def about(source: str, entry: str, read: list | None = None) -> dict:
     """Page title, project, campaign (key, short id, title), cycle and item, from the path and `meta.json`.
 
     A field that cannot be inferred stays empty. Recorded at registration from
     now on; older records are inferred the same way when the list is written.
+    `read` collects the real path of every metadata file read for it.
     """
     info = {'title': page_title(os.path.join(source, entry)), 'project': None, 'campaign_key': None,
             'campaign_dir': None, 'campaign_short': None, 'campaign_title': None,
@@ -272,13 +280,13 @@ def about(source: str, entry: str) -> dict:
         return info
     folder = parts[idx + 2]
     campaigns = Path('/'.join(parts[:idx + 2]))
-    own, titled = _campaign_titles(campaigns, folder)
+    own, titled = _campaign_titles(campaigns, folder, read)
     camp = _obj(titled.get('campaign'))
     info.update(campaign_key=campaign_key(folder), campaign_dir=folder,
                 campaign_short=_text(camp.get('short_id')), campaign_title=_text(camp.get('title')))
     rest = parts[idx + 3:]
     if rest:
-        cycle_id = _read_json(campaigns / folder / rest[0] / '.cycle.json').get('cycle_id')
+        cycle_id = _read_json(campaigns / folder / rest[0] / '.cycle.json', read).get('cycle_id')
         if isinstance(cycle_id, str) and cycle_id:
             cycle = _obj(_obj(own.get('cycles')).get(cycle_id))
             info.update(cycle_short=_text(cycle.get('short_id')), cycle_title=_text(cycle.get('title')))

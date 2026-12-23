@@ -573,7 +573,8 @@ def _fix_artifact(record: dict, bundles: dict, source: str, entry: str) -> None:
     record['first_artifacts'] = {**_obj(record.get('first_artifacts')), path: first}
 
 
-def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '') -> dict:
+def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '', read: list | None = None,
+                  recorded: bool = True) -> dict:
     """The page's artifact for this hand-over, under the ID fixed when the page was first handed over.
 
     `register` fixes the ID for the page's entry path the first time (`show_…`
@@ -590,9 +591,15 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '')
     an ID made from the path alone (`_path_only_id`) then carries the host's
     name, so the same path on two hosts is two artifacts. An ID from the root's
     identity or the producer names the same page on every host and stays.
+    `read` collects the files the ID is read from. Without `recorded`, a
+    producer's ID counts only when the manifest there now gives it: which file
+    gave one recorded at an earlier hand-over is not known any more.
     """
-    ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256)
+    ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256, read)
     first = _obj(_obj(bundle.get('first_artifacts')).get(posixpath.join(bundle['source'], bundle['entry'])))
+    if not recorded:
+        first = first if re.fullmatch(r'show_[0-9a-f]{32}', str(first.get('artifact_id'))) else {}
+        first = {k: v for k, v in first.items() if k != 'producer_artifact_id'}
     out = dict(ref)
     if first.get('artifact_id'):
         out.update({k: first.get(k) for k in ('artifact_id', 'kind', 'locator')})
@@ -1077,17 +1084,20 @@ def _below_root(path: str) -> tuple[Path, list[str], str] | None:
     return Path('/'.join(parts[:idx + 1])), parts[idx + 1:], parts[idx - 1]
 
 
-def _producer_manifest(root: Path, below: list[str]) -> dict | None:
+def _producer_manifest(root: Path, below: list[str], read: list | None = None) -> dict | None:
     """The cycle's sealed manifest, or the producer's open one while the cycle runs."""
     if len(below) < 5 or below[0] != 'campaigns' or below[3] != 'artifacts':
         return None
     cycle = root / below[0] / below[1] / below[2]
     if (cycle / 'manifest.json').is_file():
+        index_page.note_read(read, cycle / 'manifest.json')
         return json.loads((cycle / 'manifest.json').read_text(encoding='utf-8'))
+    index_page.note_read(read, cycle / '.cycle.json')
     cycle_id = _obj(json.loads((cycle / '.cycle.json').read_text(encoding='utf-8'))).get('cycle_id')
     if isinstance(cycle_id, str) and re.fullmatch(r'cyc_[0-9a-f]+', cycle_id):
         open_manifest = root / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests' / f'{cycle_id}.json'
         if open_manifest.is_file():
+            index_page.note_read(read, open_manifest)
             return json.loads(open_manifest.read_text(encoding='utf-8'))
     return None
 
@@ -1101,7 +1111,12 @@ def _path_only_id(path: str) -> str:
     return _id_hash('project:' + project + '\n' + '/'.join(below))
 
 
-def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> dict:
+def _root_identity(root: Path, read: list | None = None):
+    index_page.note_read(read, root / artifact_identity.ADMISSION_REL / 'root-identity.json')
+    return artifact_identity.read_root_identity(root)
+
+
+def artifact_ref(source: str, entry: str, entry_sha256: str | None = None, read: list | None = None) -> dict:
     """What was handed over, named the same on every device (never a laptop path or a local address).
 
     A page the producer's cycle manifest lists (sealed, or open while the cycle
@@ -1117,7 +1132,7 @@ def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> di
     root, below, _ = found
     locator = '/'.join(below[3:])
     with contextlib.suppress(Exception):     # an unreadable manifest falls back to the path below the root
-        manifest = _producer_manifest(root, below)
+        manifest = _producer_manifest(root, below, read)
         revisions = [r for r in _obj(manifest).get('artifact_revisions') or []
                      if isinstance(r, dict) and _obj(r.get('locator')).get('path') == locator and r.get('artifact_id')]
         if revisions:
@@ -1130,17 +1145,17 @@ def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> di
             return {k: v for k, v in ref.items() if v}
     identity = None
     with contextlib.suppress(Exception):
-        identity = artifact_identity.read_root_identity(root)
+        identity = _root_identity(root, read)
     artifact_id = _id_hash(identity.artifact_root_id + '\n' + '/'.join(below)) if identity else _path_only_id(path)
     return {'artifact_id': artifact_id, 'kind': 'root-path', 'locator': '/'.join(below)}
 
 
-def provenance(source: str, entry: str, entry_sha256: str | None, about: dict) -> dict:
+def provenance(source: str, entry: str, entry_sha256: str | None, about: dict, read: list | None = None) -> dict:
     """Optional fields: the original's root, path and hash, a display name, and the work it belongs to.
 
     `hearting show` sends the files as they are, so the original's hash is
     the entry file's hash in the sent copy; a field that cannot be known is
-    left out.
+    left out. `read` collects the files the fields are read from.
     """
     out: dict = {}
     path = posixpath.join(source, entry)
@@ -1151,11 +1166,12 @@ def provenance(source: str, entry: str, entry_sha256: str | None, about: dict) -
         root, below, _ = found
         original['path'] = '/'.join(below)
         with contextlib.suppress(Exception):
-            identity = artifact_identity.read_root_identity(root)
+            identity = _root_identity(root, read)
             if identity:
                 original.update(root_id=identity.artifact_root_id, repository_id=identity.repository_id)
         if len(below) >= 3 and below[0] == 'campaigns':
             with contextlib.suppress(Exception):
+                index_page.note_read(read, root / below[0] / below[1] / below[2] / '.cycle.json')
                 binding = _obj(json.loads((root / below[0] / below[1] / below[2] / '.cycle.json').read_text(encoding='utf-8')))
                 work.update(campaign_id=binding.get('campaign_id'), cycle_id=binding.get('cycle_id'))
     else:
@@ -2053,12 +2069,13 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
-def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None) -> dict:
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None,
+             registered: bool = True) -> dict:
     """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
 
     With Cairn set up (`cairn`, this command's `cairn_register.Turn`), Cairn
     alone brings files to the laptop: no laptop line or link is given, and the
-    registration's state is read from its record.
+    registration's state is read from its record (left out while not `registered` yet).
     """
     browser = browser_seen(rows, bundle)
     on = bool(cairn and cairn.on)
@@ -2079,7 +2096,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
         # absent: the laptop never said; null: it said nothing whole opens there
         **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not on else {}),
-        **({'cairn': cairn.info(bundle)} if on else {}),
+        **({'cairn': cairn.info(bundle)} if on and registered else {}),
         'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
         'source_present': os.path.isdir(bundle['source']),
     }
@@ -2125,7 +2142,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         # The new copy has not been checked there: only the copy checked before opens.
         if laptop.get('state') != 'arrived' and current and current.get('url'):
             lines.append('  ' + t('show.laptop.kept', url=current['url']))
-    if on:
+    if on and registered:
         lines += ['  ' + text for text in cairn.page_lines(bundle)]
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
     report['text'] = lines
@@ -2204,8 +2221,14 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
+    # Cairn's inbox is a shared folder that can stall: the links are said before it is touched.
+    links_first = cairn.inbox is not None and not as_json
+    if links_first:
+        report = describe(bundle, server['port'], read_log(state), t, check=check, cairn=cairn, registered=False)
+        print('\n'.join(_server_line(server, t) + report['text']), flush=True)
     cairn.hand_over(bundle, root, files, asked, sys.modules[__name__])
-    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
+    if not links_first:
+        report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
     if as_json:
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
@@ -2213,7 +2236,11 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
                           **cairn.json()},
                          ensure_ascii=False, indent=1))
     else:
-        print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
+        if links_first:
+            for text in cairn.page_lines(bundle):
+                print('  ' + text)
+        else:
+            print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
         # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
