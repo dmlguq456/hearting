@@ -39,10 +39,11 @@ function escapeKind(key, quiet) {
   return key === '\x1b\x7f' ? 'erase' : quiet ? '' : 'unknown';
 }
 // The keys that bring a whole text into the composer: a past prompt (Up, Ctrl-P, Ctrl-R), a yank, a
-// pasted picture. With a typed character and a new line they are what the native has to have painted
+// pasted picture, an undo; and the Ctrl-S that gives back a draft put away (`byte`), the person's own
+// text (12-23). With a typed character and a new line they are what the native has to have painted
 // after. Any other key only changes what already shows, and on an empty box paints nothing, so a wait
 // for that paint had no end (12-23: Backspace, Enter, Right or Ctrl-U in an empty Claude window).
-const BRINGS = /^(?:[\x10\x12\x16\x19]|\x1b(?:\[[\d;]*|O)A)$/;
+const BRINGS = /^(?:[\x10\x12\x16\x19\x1f]|\x1b(?:\[[\d;]*|O)A)$/;
 
 module.exports = function composerKeys(seed) {
   let state = {behind:0, blanks:false, visible:false, kept:false}, wide = [];
@@ -84,14 +85,23 @@ module.exports = function composerKeys(seed) {
   }
   return {
     // Whether the native has to paint after this key (`BRINGS`), here and in `byte`.
-    escape(key, quiet) { const kind = escapeKind(key, quiet); change(kind); return kind === 'newline' || BRINGS.test(key); },
+    escape(key, quiet) {
+      // Ctrl and a key as the CSI u protocol sends them: the same key as its one byte.
+      const ctrl = /^\x1b\[(\d+)(?::\d*)*;5(?::1)?u$/.exec(key);
+      if (ctrl && ctrl[1] >= 0x40 && ctrl[1] < 0x80) return this.byte(ctrl[1] & 0x1f, false);
+      const kind = escapeKind(key, quiet); change(kind); return kind === 'newline' || BRINGS.test(key);
+    },
     unknown() { change('unknown'); },
     // One byte read as itself, not as part of an escape key; a pasted one is always text.
     byte(byte, pasted) {
       const char = String.fromCharCode(byte);
       if (byte < 0x80) {
         wide = [];
-        if (!pasted && char !== '\n' && (char < ' ' || char === '\x7f')) { change(CONTROL[char] ?? 'unknown'); return BRINGS.test(char); }
+        if (!pasted && char !== '\n' && (char < ' ' || char === '\x7f')) {
+          const back = char === '\x13' && state.kept && !state.visible && !state.blanks;
+          change(CONTROL[char] ?? 'unknown');
+          return back || BRINGS.test(char);
+        }
         text(char, pasted);
         return true;
       }
@@ -106,8 +116,9 @@ module.exports = function composerKeys(seed) {
       if (state.visible) this.sent(); else this.emptied();
       return true;
     },
-    // An Enter sent a text, the person's or a message's: Claude gives back the draft it put away.
-    sent() { state.kept = false; this.emptied(); },
+    // An Enter sent a text, the person's or a message's: Claude gives back the draft it put away,
+    // so one stands there again.
+    sent() { const back = state.kept; state.kept = false; this.emptied(); state.visible = back; },
     emptied() { run = []; state = {...state, behind:0, blanks:false, visible:false}; },
     // Why the caret alone does not prove an empty-looking box empty: '' (it does), `moved` (over text
     // that would show), `blanks` (that may stand right of it) or `kept` (a draft put away).

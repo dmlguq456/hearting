@@ -414,8 +414,8 @@ function injectRefusal(req){
 }
 function refused(req,word){
   const now=status();
-  // A window only a close has to wait for (`unseen`) takes a message now: no wake is owed for one.
-  if(!now.unseen)owe();
+  // A window only a close has to wait for (`unseen`) takes a message now: its refusal owes no wake.
+  if(!(now.unseen&&req.op==='retire-keys'))owe();
   return {ok:false,reason:'not-idle-empty',not_started:true,refused:word||injectRefusal(req)||'input-changed',
     hold:now.hold||'unobserved',state:now.state,empty:now.empty};
 }

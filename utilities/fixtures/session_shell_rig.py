@@ -233,7 +233,9 @@ while True:
         home=char=='\x01'
         if home:paint(draft);continue
         if char=='\x13':   # Claude's Ctrl-S puts the draft away, and gives it back to an empty composer
-            if draft or stashed:stashed,draft=(draft,'') if draft else ('',stashed);paint(draft)
+            if draft or stashed:
+                if not draft:time.sleep(float(os.environ.get('ARI_NATIVE_BACK_LAG','0')))   # a native that paints it late
+                stashed,draft=(draft,'') if draft else ('',stashed);paint(draft)
             continue
         if char<' ' and char not in '\r\n' or char=='\x7f' and not draft:continue
         if char=='\x7f':draft=draft[:-1];paint(draft);continue

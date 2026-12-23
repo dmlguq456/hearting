@@ -105,7 +105,7 @@ they change nothing on screen, so after their two quiet seconds the reading alon
 them (11-16: a window kept messages for hours after an Esc). So with any key that only changes what
 already shows, or whose effect is not known (Backspace, Enter, Right, Down, Ctrl-Q, Alt+letter):
 over an empty composer the native paints nothing after it (12-23). A typed character, a paste, a new
-line, or a key that brings a whole text back (Up, Ctrl-P, Ctrl-R, Ctrl-Y, Ctrl-V) waits for the
+line, or a key that brings a whole text back (Up, Ctrl-P, Ctrl-R, Ctrl-Y, Ctrl-V, an undo, the Ctrl-S that gives a draft back) waits for the
 native's next paint or submitted turn; a focus report is no key and restarts no quiet time.
 
 What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`

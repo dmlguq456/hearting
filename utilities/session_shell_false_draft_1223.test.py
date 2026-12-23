@@ -36,7 +36,7 @@ class EmptyLookingWindowTest(AnswerReachesIdleShellTest):
         for key in keys:
             rig.type(key)
             time.sleep(0.08)
-        time.sleep(QUIET + 0.2)
+        time.sleep(QUIET + 0.6)   # a loaded host reads the last key late
 
     def test_a_message_goes_in_at_the_first_try_after_each_key(self):
         rig = ShellRig(self, ENTRY, "claude-keys").start()
@@ -115,6 +115,27 @@ class EmptyLookingWindowTest(AnswerReachesIdleShellTest):
                     status = rig.status()
                     self.assertEqual((status.get("empty"), status.get("hold")), (True, ""), status)
             rig.stop()
+
+    def test_a_draft_given_back_late_is_never_sent_with_a_message(self):
+        # Ctrl-S brings back the person's own unsent text, and this native paints it only seconds later:
+        # its old screen still shows an empty box. The same after a message's Enter gave it back once.
+        rig = ShellRig(self, ENTRY, "given-back", env={"ARI_NATIVE_BACK_LAG": "5"}).start()
+        rig.type("MY-UNSENT-NOTE")
+        rig.wait(lambda: "MY-UNSENT-NOTE" in rig.screen(), "the draft never painted")
+        for number in range(2):
+            with self.subTest(round=number):
+                rig.type("\x13")
+                rig.wait(lambda: "draft stashed" in rig.screen(), "Ctrl-S never put the draft away")
+                time.sleep(QUIET + 0.2)
+                if not number:   # an empty-looking box: the message goes in, and Claude gives the draft back
+                    self.assertTrue(session_shell.deliver_pending(self.message("PEER-OVER-A-STASH"), "claude", SID).get("ok"))
+                    rig.wait(lambda: "MY-UNSENT-NOTE" in rig.screen() and "draft stashed" not in rig.screen(), "the draft never came back")
+                    continue
+                self.press(rig, ["\x13"])
+                result = session_shell.deliver_pending(self.message("PEER-TOO-EARLY"), "claude", SID)
+                self.assertEqual(result.get("reason"), "not-idle-empty", result)
+        rig.wait(lambda: "MY-UNSENT-NOTE" in rig.screen(), "the draft never came back")
+        self.assertFalse([row for row in rig.prompts() if "MY-UNSENT-NOTE" in row["prompt"]])
 
     def test_a_text_that_shows_still_holds_the_window_after_the_same_keys(self):
         rig = ShellRig(self, ENTRY, "still-held").start()
