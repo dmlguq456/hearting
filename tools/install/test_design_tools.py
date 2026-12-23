@@ -166,6 +166,12 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(self.left(deadline=time.monotonic() - 1), "unfinished")
         self.assertIsNone(self.left())
 
+    def test_a_shell_and_a_timer_with_other_browser_folders_do_not_download_twice(self):
+        self.assertIsNone(self.left())
+        with mock.patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(self.root / "elsewhere")):
+            self.assertIsNone(self.left())
+        self.assertEqual(len(self.steps()), 4)
+
     def test_a_set_that_does_not_work_never_replaces_one_that_does(self):
         self.assertIsNone(self.left())
         working = os.readlink(self.link)
@@ -337,6 +343,30 @@ class ShippedFilesTest(unittest.TestCase):
             self.assertEqual(said.returncode, code, said.stderr)
             self.assertNotIn("node-unavailable", said.stdout)
             self.assertIn(OFF + "준비가 아직", said.stdout + said.stderr)
+
+    def test_the_tools_start_the_browser_the_installer_saw_working(self):
+        assets, browser = self.root / "assets", self.root / "recorded-browser"
+        package = assets / "node_modules" / "playwright"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"type": "module", "main": "index.js"}')
+        (package / "index.js").write_text("export const chromium = { launch: async (o) => String(o.executablePath) };")
+        (assets / "ready.json").write_text(json.dumps({"key": "k", "browser": str(browser)}))
+        checkout = self.root / "a-checkout"
+        shutil.copytree(self.release / "tools", checkout / "tools")
+        shutil.copytree(assets / "node_modules", checkout / "tools/design-mcp/node_modules")
+        link = self.release.parent.parent / "node_modules"
+        link.symlink_to(assets / "node_modules")
+        # destructive-ok: reason=leave the fixture release unprepared for the other cases; boundary=one symlink this test made
+        self.addCleanup(link.unlink)
+
+        def started(root):
+            code = f"import('{root}/tools/design-mcp/browser.mjs').then(async (m) => console.log(await m.launch()))"
+            return self.run_tool("node", "-e", code, PLAYWRIGHT_BROWSERS_PATH=str(self.root / "elsewhere")).stdout.strip()
+
+        self.assertEqual(started(self.release), "undefined")  # a recorded file that is gone
+        browser.write_text("")
+        self.assertEqual(started(self.release), str(browser))
+        self.assertEqual(started(checkout), "undefined")
 
     def test_a_checkout_is_told_to_install_its_own(self):
         copy = self.root / "checkout"
