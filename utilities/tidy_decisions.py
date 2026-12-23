@@ -249,8 +249,9 @@ def load_mem():
     return mem
 
 
-def project_origin(mem, cwd) -> str:
-    return str(mem.project_key(Path(cwd), seed=True))
+def project_origin(mem, cwd, seed: bool = False) -> str:
+    """The project name of ``cwd``; ``seed`` only where a memory is about to be written (it may create a label)."""
+    return str(mem.project_key(Path(cwd), seed=seed))
 
 
 def existing_decision(mem, payload: dict, cwd_origin: str) -> Optional[str]:
@@ -270,7 +271,8 @@ def write_decision(mem, payload: dict, cwd_origin: Optional[str] = None):
     text is already a record.  The write itself is ``mem.write_record`` with its
     sanitizer, working-tier expiry and write journal.
     """
-    cwd_origin = cwd_origin or project_origin(mem, payload.get("cwd") or os.getcwd())
+    given, folder = cwd_origin, payload.get("cwd") or os.getcwd()
+    cwd_origin = given or project_origin(mem, folder)
     found = existing_decision(mem, payload, cwd_origin)
     if found:
         return "skipped", found
@@ -283,6 +285,7 @@ def write_decision(mem, payload: dict, cwd_origin: Optional[str] = None):
     if duplicate:
         return "skipped", duplicate
     report: dict = {}
+    cwd_origin = given or project_origin(mem, folder, seed=True)
     rid = mem.write_record(
         DECISION_TIER, "project", DECISION_TYPE, body, cwd_origin=cwd_origin,
         source=payload["source"], quiet=True, journal_action="decision-record",
@@ -311,7 +314,9 @@ def drain_pending(mem=None, project_origin_filter: Optional[str] = None, cwd=Non
             origin = project_origin(mem, payload.get("cwd") or os.getcwd())
             if wanted is not None and origin != wanted:
                 continue
-            status, rid = write_decision(mem, payload, origin)
+            status, rid = write_decision(mem, payload)
+            if status == "written" and project_origin_filter is None and cwd is not None:
+                wanted = project_origin(mem, cwd)  # this write may have named the folder
         except BaseException as exc:  # noqa: BLE001 - a failed write keeps its file
             if isinstance(exc, KeyboardInterrupt):
                 raise

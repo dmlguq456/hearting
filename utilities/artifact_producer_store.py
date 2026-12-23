@@ -1286,6 +1286,29 @@ def _read_pass_entry(name: str, factory):
     return scope[name]
 
 
+def _campaign_folders(root: Path, campaigns: Path, campaign_id: str) -> List[Path]:
+    """Every folder in ``campaigns/`` whose ``campaign.json`` names ``campaign_id`` now.
+
+    A folder stays closed only when the index lists it for another campaign, and only while the folder
+    the index lists for this one proves itself; otherwise every folder is read. One the index does not
+    list (new, renamed, copied) is always read, so a second folder with this id is still seen."""
+    with os.scandir(campaigns) as entries:
+        folders = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+    def naming_it(names: Iterable[str]) -> List[Path]:
+        return [campaigns / name for name in names
+                if (_read_json(campaigns / name / "campaign.json") or {}).get("campaign_id") == campaign_id]
+
+    listed = artifact_locator.indexed_campaign_folders(root)
+    own = listed.pop(campaign_id, None)
+    if own in folders:
+        others = set(listed.values()) - {own}
+        matches = naming_it(name for name in folders if name not in others)
+        if campaigns / own in matches:
+            return matches
+    return naming_it(folders)
+
+
 def _record_cycle_manifest_path(root: Path, record: Mapping[str, Any], *,
                                 missing_if_reused: bool = False) -> Optional[Path]:
     """Resolve the manifest; a no-lineage caller may treat another cycle as absent."""
@@ -1305,12 +1328,7 @@ def _record_cycle_manifest_path(root: Path, record: Mapping[str, Any], *,
         raise ProducerError("sealed-cycle-state-unknown", exc.detail or exc.code) from exc
     matches = []
     if campaigns.is_dir() and not campaigns.is_symlink():
-        for candidate in campaigns.iterdir():
-            if candidate.is_symlink() or not candidate.is_dir():
-                continue
-            campaign = _read_json(candidate / "campaign.json")
-            if campaign is not None and campaign.get("campaign_id") == campaign_id:
-                matches.append(candidate)
+        matches = _campaign_folders(root, campaigns, campaign_id)
     if len(matches) != 1:
         raise ProducerError(
             "sealed-cycle-state-unknown",

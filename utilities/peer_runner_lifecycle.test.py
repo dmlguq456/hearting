@@ -2232,9 +2232,9 @@ console.log(JSON.stringify(calls[0]));
             reconciled_process, reconciled_command, reconciled_env = launched[-1]
             self.assertEqual(Path(reconciled_command[1]), current_script)
             self.assertEqual(reconciled_env["AGENT_HOME"], str(self.b))
+            lock_fd = reconciled_command[reconciled_command.index("--obligation-lock-fd") + 1]
             self.assertEqual(Path(os.path.realpath(
-                f"/proc/{reconciled_process.pid}/fd/{reconciled_command[
-                    reconciled_command.index('--obligation-lock-fd') + 1]}")), lease_path.resolve())
+                f"/proc/{reconciled_process.pid}/fd/{lock_fd}")), lease_path.resolve())
             after = batch.read(self.jobs, duty_id)
             for field in ("id", "identity", "arguments", "outcome", "state", "delivery",
                           "effective_attempts", "replacement_lineage"):

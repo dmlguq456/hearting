@@ -586,7 +586,9 @@ class TakenBackTest(WatchBase):
         later, got, gave = self.takes_up("later"), self.takes_up("got", parent="other"), self.takes_up("gave")
         self.assign(got, "other", "predecessor")
         self.assign(gave, "predecessor", "other")
-        self.assertEqual(self.keeps_open(), ["registered-process-live"] * 2)
+        self.assertEqual(self.holders(meta), ["successor" if accepted else "predecessor"])
+        self.assertEqual(sorted(self.keeps_open()), ["registered-process-live"] * 2
+                         + ([] if accepted else ["registered-process-unknown"]))
         self.hand_off_to_a_second()
         line, row = self.accept(sid="second", pane="w1:p3")
         self.assertIn("retire=reserved", line)
@@ -655,7 +657,39 @@ class OpenQuestionTest(TakenBackTest):
         self.assertEqual((self.holders(meta), self.holder(asked, over={"predecessor"})), (["predecessor"], "predecessor"))
         self._write_source_card("card", prompt_seq=0)                             # with one, all goes as before
         self.assertEqual(self._run(["handoff", "w1:p2"])[0], 0)
+        self.assertEqual(self.holders(meta), ["predecessor"])                     # sent, not accepted yet
+        self.accept("codex")
         self.assertEqual(self.holders(meta), ["successor"])
+
+    def test_a_card_not_accepted_leaves_the_question_answerable_through_a_clear_and_a_close(self):
+        import human_wait_state as waits
+        self.seat("claude", "claude")
+        asked = self.ask()
+        refuse = lambda *a, **k: print("prompted=false reason=draft target=w1:p2") or 5  # noqa: E731
+        for send in (refuse, self._fake_prompt):
+            with self.subTest(refused=send is refuse), mock.patch.object(self.steward, "cmd_prompt", side_effect=send):
+                self._run(["handoff", "--text", "진행 중: 카드"])
+                self.assertEqual(self.holder(asked, over={"predecessor"}), "predecessor",
+                                 "nobody took it, also once the old window is closed")
+        self.assertEqual(len(self._pending_handoffs()), 1)
+        self.tidy._append_ledger_entry(self.tidy._pane_seat_of("w1:p1"), {   # the row a confirmed /clear leaves
+            "event": "succession", "source": "tidy-clear", "harness": "claude", "from": "predecessor",
+            "sid": "cleared", "ts": time.time()})
+        self.assertEqual((waits.message_way(asked), self.holder(asked)),
+                         ((("claude", "predecessor"), ("claude", "cleared")), "cleared"))
+        self.assertEqual(self.answered(asked), (0, "questions: %s submitted" % asked["id"]))
+
+    def answered(self, asked):
+        """The person's own ``hearting run questions answer``, from a shell."""
+        import questions
+        from fleet import process_identity
+        out = io.StringIO()
+        with mock.patch("dispatch_parent_completion.interactive_parent_identity", return_value=("", "")), \
+             mock.patch.object(self.tidy, "resolve_seat", return_value=None), \
+             mock.patch.object(process_identity, "current_launch_context", return_value=None), \
+             contextlib.redirect_stdout(out):
+            code = questions.main(["answer", asked["id"], "--choice", "1"])
+        return code, out.getvalue().strip()
 
 
 class RouteDesk(routes.Cases):
@@ -803,7 +837,7 @@ class RunningRoute(without_its_tests(routes.Cases)):
         later, got, gave, back = self.team("later"), self.team("got", parent=D), self.team("gave"), self.team("back", parent=B)
         self.hand(A, "rt-got", who=D), self.hand(D, "rt-gave"), self.hand(A, "rt-back", who=B)  # the real ``request --route``
         self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [B, A, A, D, A])
-        for _ in range(2):  # the send and the acceptance both record it
+        for _ in range(2):  # the acceptance and its replay
             retire(C, "w1:pC", after=(h, B))
         self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [C, C, C, D, C])
         self.assertFalse(routes.handover.lineage_graph().binding_conflicts)

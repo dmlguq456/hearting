@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Refreshing a closed cycle whose raw tree was deleted in place after approval, or moved (§47 D-137).
+"""Refreshing a closed cycle whose raw tree was deleted in place after approval, or moved (§47 D-137),
+and the record a first close leaves of raw data kept outside the artifact root (§47 D-138).
 
 The history is read back from the recorder's own files: one line for each retired tree, whether the
 cycle was sealed with a bundle descriptor or with one row per file."""
@@ -12,6 +13,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import tempfile
 import unittest
 from unittest import mock
 
@@ -19,6 +21,7 @@ import artifact_directory_bundle as B
 import artifact_history as H
 import artifact_lifecycle as L
 import artifact_producer as P
+import artifact_producer_manifest as M
 import artifact_raw_audit as A
 from split_module_fixture import patch_split
 
@@ -406,6 +409,284 @@ class RetiredTreeRefreshTests(F.ProducerTestBase):
         self.assertEqual(self.refresh()["status"], "emitted")
         self.assertEqual(self.lines(), [("delete", RAW + "/chunks")])
         self.assertIn(RAW + "/releases/v1.bin", self.rows())
+
+
+LOCATION = B.DESCRIPTOR_DIRECTORY + "/raw-data.location.json"
+FILES = B.DESCRIPTOR_DIRECTORY + "/raw-data.files.tsv"
+
+
+class OutsideRawDataTests(F.ProducerTestBase):
+    KEPT = {"outputs/a.npz": b"a" * 40, "outputs/음원 1.wav": b"wave", ".claude_reports/run.log": b"", "eval.bin": b"\0\1"}
+
+    def setUp(self):
+        super().setUp()
+        interval = mock.patch.dict(os.environ, {P.CHECKPOINT_INTERVAL_ENV: "0"})
+        interval.start()
+        self.addCleanup(interval.stop)
+        place = tempfile.TemporaryDirectory(prefix="raw-data-")
+        self.addCleanup(place.cleanup)
+        self.place = Path(place.name).resolve()
+        self.raw = self.place / "first"
+        self.raw.mkdir()
+        self.set_root(self.raw)
+
+    def set_root(self, path):
+        config = Path(os.environ["XDG_CONFIG_HOME"]) / "hearting/compute-hosts.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(f"schema_version: 1\nraw_data_root: {path}\nhosts:\n", encoding="utf-8")
+
+    def opened(self, kept=None, report=True):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.cycle_id, self.cycle = result["cycle_id"], Path(result["cycle_dir"]).resolve()
+        if report:
+            self.write_output(result, "reports/final_report.md", b"report\n")
+        self.close(route, route_file)
+        self.inner = self.cycle.relative_to(self.root.resolve()).as_posix()
+        self.outside = self.raw / self.root.resolve().parent.name / self.inner
+        for name, data in (self.KEPT if kept is None else kept).items():
+            (self.outside / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.outside / name).write_bytes(data)
+
+    def seal(self, **kwargs):
+        self.sealed = P.finalize(self.root, cycle_id=self.cycle_id, **kwargs)
+        self.document = json.loads((self.cycle / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(L.verify_artifact_revisions(self.document, self.cycle), ())
+        return [row["locator"]["path"] for row in self.document["artifact_revisions"]]
+
+    def location(self):
+        return json.loads((self.cycle / LOCATION).read_text(encoding="utf-8"))
+
+    def listed(self):
+        rows = [line.split("\t") for line in (self.cycle / FILES).read_text(encoding="utf-8").splitlines()]
+        return {path: (int(size), digest) for path, size, digest in rows}
+
+    @staticmethod
+    def on_disk(folder):
+        return {path.relative_to(folder).as_posix(): (path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest())
+                for path in folder.rglob("*") if path.is_file() and not path.is_symlink()}
+
+    def record_bytes(self):
+        return {path.relative_to(self.cycle).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in self.cycle.rglob("*") if path.is_file()}
+
+    def test_a_first_close_lists_the_files_kept_outside(self):
+        self.opened()
+        self.assertEqual(self.seal(), ["artifacts/reports/final_report.md", LOCATION, FILES])
+        self.assertEqual(self.sealed["raw_data_record"], LOCATION)
+        self.assertEqual(self.listed(), self.on_disk(self.outside))
+        self.assertEqual(len(self.listed()), len(self.KEPT))
+        said = self.location()
+        self.assertEqual(said["location"], {"kind": "raw-data-root",
+                                            "path": f"{self.root.resolve().parent.name}/{self.inner}"})
+        self.assertEqual((said["file_count"], said["total_bytes"], said["problem"]), (4, 46, None))
+        self.assertEqual(said["file_list"], {
+            "path": FILES, "sha256": hashlib.sha256((self.cycle / FILES).read_bytes()).hexdigest()})
+        self.assertEqual(said["read_from"], {"path": str(self.outside), "host": os.uname().nodename})
+        self.assertEqual(said["tree_digest"], B._tree_digest(
+            (path, "sha256:" + digest, size) for path, (size, digest) in self.listed().items()))
+        primary = [row["title"] for row in self.document["artifacts"] if row["role"] == "primary"]
+        self.assertEqual(primary, ["reports/final_report.md"])
+        # The raw data audit reads bundles from this folder: these two files are none.
+        self.assertEqual(A._described_bundles(str(self.root), self.cycle.relative_to(self.root.resolve()).parts), [])
+
+    def test_the_record_holds_after_the_raw_data_moved_and_one_setting_line_changed(self):
+        self.opened()
+        self.seal()
+        before, history = self.record_bytes(), self.root / ".runtime/artifact-producer/v1/history"
+        lines = sorted(history.rglob("hevt_*.jsonl"))
+        second = self.place / "second/_agent_raw"
+        shutil.copytree(self.raw, second)
+        shutil.rmtree(self.raw)
+        self.set_root(second)
+        place = Path(self.setting()) / self.location()["location"]["path"]
+        self.assertTrue(place.is_relative_to(second))
+        self.assertEqual(self.on_disk(place), self.listed())
+        again = B.read_outside(second, self.location()["location"]["path"])
+        self.assertEqual(again.body["tree_digest"], self.location()["tree_digest"])
+        self.assertEqual(again.listing, (self.cycle / FILES).read_bytes())
+        P.finalize(self.root, cycle_id=self.cycle_id)
+        P.refresh_cycle(self.root, self.cycle_id, trigger="explicit")
+        self.assertEqual(self.record_bytes(), before)
+        self.assertEqual(sorted(history.rglob("hevt_*.jsonl")), lines)
+
+    def setting(self):
+        import worker_bootstrap
+        return worker_bootstrap.raw_data_root_setting()
+
+    def test_a_closed_cycle_is_never_given_the_record_or_another_one(self):
+        for kept, change in (({}, self.KEPT), (self.KEPT, {"outputs/a.npz": b"other", "late.bin": b"late"})):
+            with self.subTest(kept=len(kept)):
+                self.doCleanups()
+                self.setUp()
+                self.opened(kept=kept)
+                self.seal()
+                before = self.record_bytes()
+                for name, data in change.items():
+                    (self.outside / name).parent.mkdir(parents=True, exist_ok=True)
+                    (self.outside / name).write_bytes(data)
+                with mock.patch.object(B, "read_outside", side_effect=AssertionError("a closed cycle was looked at")):
+                    P.refresh_cycle(self.root, self.cycle_id, trigger="explicit")
+                    P.refresh_sweep(self.root, first_cycle_id=self.cycle_id)
+                    P.checkpoint(self.root, cycle_id=self.cycle_id)
+                    self.assertEqual(P.finalize(self.root, cycle_id=self.cycle_id)["status"], "already-sealed")
+                self.assertEqual(self.record_bytes(), before)
+
+    def test_without_raw_data_outside_the_manifest_is_as_it_was(self):
+        for case in ("no setting", "nothing kept", "an empty folder"):
+            with self.subTest(case):
+                self.doCleanups()
+                self.setUp()
+                self.opened(kept={})
+                if case == "no setting":
+                    (Path(os.environ["XDG_CONFIG_HOME"]) / "hearting/compute-hosts.yaml").unlink()
+                if case == "an empty folder":
+                    (self.outside / "outputs").mkdir(parents=True)
+                self.assertEqual(self.seal(), ["artifacts/reports/final_report.md"])
+                self.assertNotIn("raw_data_record", self.sealed)
+                self.assertFalse((self.cycle / B.DESCRIPTOR_DIRECTORY).exists())
+
+    def test_a_close_ends_and_says_why_when_the_files_cannot_be_read(self):
+        def gone():
+            shutil.rmtree(self.raw)
+
+        def closed_off():
+            self.outside.chmod(0)
+            self.addCleanup(lambda: self.outside.exists() and self.outside.chmod(0o755))
+
+        def bad_name():
+            (self.outside / "two\nlines.bin").write_bytes(b"x")
+
+        def not_utf8():
+            (self.outside / os.fsdecode(b"\xff.bin")).write_bytes(b"x")
+
+        def linked_away():
+            moved = self.place / "elsewhere"
+            self.outside.rename(moved)
+            self.outside.symlink_to(moved)
+
+        cases = [(gone, "raw-data-unreadable"), (bad_name, "tree-locator-invalid"), (not_utf8, "raw-data-unreadable"),
+                 (linked_away, "tree-ancestor-unsafe")]
+        if os.geteuid():
+            cases.append((closed_off, "tree-ancestor-unsafe"))
+        for spoil, said in cases:
+            with self.subTest(spoil.__name__):
+                self.doCleanups()
+                self.setUp()
+                self.opened()
+                spoil()
+                self.assertEqual(self.seal(), ["artifacts/reports/final_report.md", LOCATION])
+                record = self.location()
+                self.assertTrue(record["problem"].startswith(said), record["problem"])
+                self.assertEqual((record["file_count"], record["tree_digest"], record["file_list"]), (None, None, None))
+                self.assertTrue(record["location"]["path"].endswith(self.inner))
+
+    def test_a_link_is_left_out_and_named_and_the_other_files_are_listed(self):
+        self.opened()
+        (self.outside / "latest").symlink_to("outputs")
+        self.assertIn(FILES, self.seal())
+        self.assertEqual(self.location()["problem"], "symbolic links left out: 1, first latest")
+        self.assertEqual(self.listed(), self.on_disk(self.outside))
+
+    def test_the_files_are_read_with_no_lock_held(self):
+        self.opened()
+        real, seen = B.read_outside, []
+
+        def look(*args, **kwargs):
+            with P._refresh_lock(self.root, self.cycle_id, timeout=0), P._checkpoint_lock(self.root, self.cycle_id, timeout=0):
+                P.artifact_admission._release_lock(self.root, P.artifact_admission._acquire_lock(self.root, 0))
+            seen.append(args)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(B, "read_outside", side_effect=look):
+            self.assertIn(FILES, self.seal())
+        self.assertEqual(len(seen), 1)
+
+    def test_a_cycle_that_changes_meanwhile_does_not_have_the_raw_data_read_twice(self):
+        self.opened()
+        real, seen = B.read_outside, []
+
+        def look(*args, **kwargs):
+            seen.append(args)
+            (self.cycle / "artifacts/reports/final_report.md").write_bytes(b"changed meanwhile\n")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(B, "read_outside", side_effect=look):
+            self.assertIn(FILES, self.seal())
+        self.assertEqual(len(seen), 1)
+
+    def test_a_background_close_reads_a_share_and_seals_without_the_list_past_it(self):
+        for share, late, listed in ((64, 0, True), (45, 0, False), (64, 11, False)):
+            with self.subTest(share=share, late=late):
+                self.doCleanups()
+                self.setUp()
+                self.opened()                                    # 46 bytes
+                budget = P.RefreshBudget(float("inf"), float("inf"), 20.0)
+                with mock.patch.object(M, "BACKGROUND_RAW_DATA_BYTES", share), \
+                        mock.patch.object(M, "time") as clock:
+                    clock.monotonic.side_effect = [budget._started, *[budget._started + late] * 9]
+                    self.assertEqual(FILES in self.seal(_scan_budget=budget), listed)
+                self.assertEqual((self.location()["problem"] or "").startswith("tree-read-stopped"), not listed)
+
+    def test_a_close_its_own_files_refuse_neither_reads_nor_writes(self):
+        self.opened()
+        (self.cycle / "stray.bin").write_bytes(b"outside artifacts/")
+        with mock.patch.object(B, "read_outside", side_effect=AssertionError("read for a refused close")):
+            with self.assertRaisesRegex(P.ProducerError, "output-invalid"):
+                P.finalize(self.root, cycle_id=self.cycle_id)
+        self.assertFalse((self.cycle / B.DESCRIPTOR_DIRECTORY).exists())
+        (self.cycle / "stray.bin").rename(self.cycle / "final_report.md")      # a report there is adopted
+        self.assertIn(FILES, self.seal())
+        self.assertEqual(self.sealed["root_report_moves"][0]["to"], "artifacts/final_report.md")
+
+    def test_a_cycle_with_only_raw_data_is_sealed_and_one_with_nothing_is_not(self):
+        self.opened(report=False)
+        self.assertEqual(self.seal(), [LOCATION, FILES])
+        self.doCleanups()
+        self.setUp()
+        self.opened(kept={}, report=False)
+        shutil.rmtree(self.raw)
+        self.assertEqual(P.finalize(self.root, cycle_id=self.cycle_id)["status"], "no-lineage")
+
+    def test_what_a_stopped_close_left_is_written_again_and_a_file_of_another_origin_is_kept(self):
+        self.opened()
+        folder = self.cycle / B.DESCRIPTOR_DIRECTORY
+        folder.mkdir(parents=True)
+        (self.cycle / LOCATION).write_text(json.dumps({"schema": B.LOCATION_SCHEMA}), encoding="utf-8")
+        (self.cycle / FILES).write_text("old\n", encoding="utf-8")
+        self.assertEqual(self.seal(), ["artifacts/reports/final_report.md", LOCATION, FILES])
+        self.assertEqual(self.listed(), self.on_disk(self.outside))
+        self.doCleanups()
+        self.setUp()
+        self.opened()
+        (self.cycle / B.DESCRIPTOR_DIRECTORY).mkdir(parents=True)
+        (self.cycle / FILES).write_text("someone's own\n", encoding="utf-8")
+        second = [path.replace("raw-data.", "raw-data-2.") for path in (LOCATION, FILES)]
+        self.assertEqual(sorted(self.seal()), sorted(["artifacts/reports/final_report.md", FILES, *second]))
+        self.assertEqual((self.cycle / FILES).read_text(encoding="utf-8"), "someone's own\n")
+
+    def test_a_record_that_cannot_be_written_does_not_stop_the_close(self):
+        self.opened()
+        with patch_split(P, "_write_atomic", side_effect=self.no_space(P._write_atomic)):
+            self.assertEqual(self.seal(), ["artifacts/reports/final_report.md"])
+        self.assertIn("no space", self.sealed["raw_data_record"])
+        self.assertEqual(list((self.cycle / B.DESCRIPTOR_DIRECTORY).iterdir()), [])
+
+    @staticmethod
+    def no_space(real):
+        def write(path, *args, **kwargs):
+            if path.name.startswith("raw-data.files"):
+                raise OSError("no space")
+            return real(path, *args, **kwargs)
+        return write
+
+    def test_an_execution_cycle_of_the_request_records_its_own_files(self):
+        self.opened()
+        member = self.outside / "_internal/executions/cyc_x"
+        member.mkdir(parents=True)
+        (member / "big.bin").write_bytes(b"the execution's")
+        self.seal()
+        self.assertEqual(sorted(self.listed()), sorted(self.KEPT))
 
 
 if __name__ == "__main__":
