@@ -186,7 +186,8 @@ by the dispatch-depth-1 owner). Full contract: `capabilities/autopilot-lab.md`
    `AGENT_ARTIFACT_*` variables. `legacy-compat` means the cutover is inactive
    and the legacy `experiments/` layout is still the write target.
 2. Write every artifact under `$AGENT_ARTIFACT_OUTPUT_DIR/experiments/...` and raw
-   experiment data under `$AGENT_RAW_DATA_DIR`; never
+   experiment data in the two folders your dispatch prompt names as whole paths
+   (below `$AGENT_RAW_DATA_DIR`), given to the runner as its output argument; never
    write to a legacy top-level bucket while the cutover is active, never write
    under `shared/`.
 3. Pass the exported `AGENT_ARTIFACT_*` variables to every stage dispatch

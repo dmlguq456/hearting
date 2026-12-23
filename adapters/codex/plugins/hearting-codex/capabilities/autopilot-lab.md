@@ -10,8 +10,10 @@ Keep `run.json.ckpt_path` as the compatible pointer; once a checkpoint exists,
 record optional `ckpt_sha256` and `ckpt_byte_size` and verify the digest at
 handoff and parent evaluation. While training is running, the expected path is
 valid without a hash or size. Keep configs, logs, reports, tables, figures and
-summary numbers in artifacts; `run.json` records the raw paths.
-A route's declared output (e.g. `eval-run`'s `raw-results/**`) stays at its declared path.
+summary numbers in artifacts; `run.json` records the raw paths. The dispatch prompt gives
+both folders as whole paths: copy them.
+A runner takes its output folder as an argument, never a fixed path in its config.
+Never mix in one file results that can become invalid separately.
 
 ## Contract
 <!-- GENERATED: harness-manifest.json -->
@@ -47,8 +49,8 @@ refinement or library work to autopilot-code.
 Within `eval`, the named **Existing-result analysis** default composes
 `metrics → diagnose → report`. At strong or higher, include `independent-verify`
 with its declared two-way group and automatic owner close. For one requested
-new measurement, add `eval-run` with its existing inputs and sealed raw-result
-write scope. The mode-specific examples below cover both compositions.
+new measurement, add `eval-run` with its existing inputs and write scope. The
+mode-specific examples below cover both compositions.
 
 Adapters may expose this capability through native commands, skill files, prompt instructions, or explicit wrappers. The adapter must report unsupported runtime mechanics instead of silently treating another runtime's native file format as portable.
 
@@ -143,7 +145,7 @@ hearting run capability-route compose --prompt-file <task> \
   --intensity strong --graph metrics,diagnose,report,independent-verify --explain
 ```
 
-Reuse the existing raw results (`raw-results/**` or the paths `run.json` records) and `run.json`; omit already completed
+Reuse the existing raw results (the paths `run.json` records, or an older cycle's `raw-results/**`) and `run.json`; omit already completed
 aggregation when its metrics are sufficient. At standard or lower, the default
 graph is `metrics,diagnose,report`. Selected inputs, report provenance and
 completion contracts still apply.
@@ -158,8 +160,8 @@ Both strong graphs retain the two-way verification and automatic owner close.
 
 Bound a single CPU inference by its sample, checkpoint, count and output paths
 in the eval spec and approved task. Run it through `eval-run`, whose write scope
-already covers `run.json`, its declared `raw-results/**` and `logs/**` (other raw
-output goes under `raw_data_dir`); it retains the registry
+already covers `run.json` and `logs/**` (raw results go to the cycle's folder under
+`raw_data_dir`); it retains the registry
 resource class, hash-bound smoke/config requirements and supervised continuation.
 The `metrics` stage, including `metrics:qa/ml-debug`, writes only `metrics.jsonl`
 and `summary-stats.json`. It cannot create the new raw results.

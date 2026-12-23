@@ -758,9 +758,15 @@ def artifact_context_prompt(environ) -> str:
                         "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
                         f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n")
     else:
+        # Whole paths, ready to copy: the cycle's folder is the one its first close reads (§47 D-138).
+        folder = cycle_raw_data_dir(raw, environ.get("AGENT_ARTIFACT_ROOT", ""),
+                                    values["AGENT_ARTIFACT_CYCLE_DIR"] or Path(output).parent)
+        place = (f"raw results under {folder} (this cycle's folder in raw_data_dir); checkpoints under "
+                 f"{raw}/experiments/<slug>/runs/<run>/ckpt/" if folder
+                 else f"checkpoints and raw results under raw_data_dir ({raw})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         "- Put environments, caches, external checkouts under runtime_dir; "
-                        f"checkpoints and raw results under raw_data_dir ({raw}); reports and summaries in artifacts.\n")
+                        f"{place}; reports and summaries in artifacts.\n")
     return (f"- artifact_cycle_id: {values['AGENT_ARTIFACT_CYCLE_ID']}\n"
             f"- artifact_output_dir: {output}\n"
             f"{runtime_line}"

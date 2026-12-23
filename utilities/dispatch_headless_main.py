@@ -170,6 +170,7 @@ def dispatch_metadata_prompt(h, args, *, guard_session_id: bool = True) -> str:
     qa, intensity = ("-", "-") if getattr(args, "capability", None) == "unit" else (args.qa, args.intensity)
     artifact_env = {
         **os.environ,
+        "AGENT_ARTIFACT_ROOT": args.artifact_root,
         "AGENT_RUNTIME_DIR": getattr(args, "runtime_dir", ""),
         "AGENT_RAW_DATA_DIR": getattr(args, "raw_data_dir", ""),
         "AGENT_RAW_DATA_SOURCE": getattr(args, "raw_data_source", ""),

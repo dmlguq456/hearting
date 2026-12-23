@@ -21,6 +21,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # The card screens these tests compare are Korean and UI text defaults to English,
 # so this suite declares the Korean operator language itself (tools/i18n/ui_text.py).
@@ -600,7 +601,7 @@ class LabEvalPartsTest(CatalogBase):
         diagnose = self.node(route, "diagnose")
         self.assertEqual((diagnose["kind"], diagnose["unit"], diagnose["completion_gate"]),
                          ("review-worker", "qa/ml-debug", "lab-diagnose"))
-        self.assertEqual(diagnose["inputs"], ["raw-results/**", "summary-stats.json"])
+        self.assertEqual(diagnose["inputs"], ["run.json", "summary-stats.json"])
         self.assertEqual(self.node(route, "report")["inputs"],
                          ["metrics.jsonl", "summary-stats.json", "reviews/diagnosis.md"])
         self.assertEqual(route["human_gates"], [])
@@ -609,6 +610,35 @@ class LabEvalPartsTest(CatalogBase):
             "autopilot-lab:eval-spec"])
         text, _ = ADVANCE.render_stage_brief(route, run)
         self.assertIn("part_io: eval-spec=eval-spec.md,smoke-attestation=reviews/smoke-attestation.json\n", text)
+
+    def test_a_new_route_keeps_raw_results_out_of_the_cycle(self):
+        for capability, mode, graph in (
+                ("autopilot-lab", "eval", LAB_EVAL_PARTS),
+                ("autopilot-lab", "eval", "eval-run,metrics,media,report,independent-verify,publish,sync"),
+                ("autopilot-code", "dev", CODE_HOST)):
+            route = self.compose(capability, mode, graph)
+            briefs = [ADVANCE.render_stage_brief(route, node)[0] for node in route["nodes"]
+                      if node.get("kind") != "runtime-terminal"]
+            self.assertFalse("raw-results/" in json.dumps(route) + "".join(briefs), graph)
+
+    def test_a_route_sealed_with_the_old_declaration_still_verifies_as_it_was(self):
+        old = json.loads(json.dumps(TOPO.load_registry()))
+        recipe = next(row for row in old["recipes"]
+                      if row["capability"] == "autopilot-lab" and "eval" in row["modes"])
+        nodes = {node["id"]: node for node in recipe["standard_plus"]["nodes"]}
+        nodes["eval-run"]["outputs"].append("raw-results/**")
+        nodes["eval-run"]["write_scope"].insert(1, "raw-results/**")
+        nodes["metrics"]["inputs"].insert(0, "raw-results/**")
+        nodes["media"]["inputs"][0] = "raw-results/**"
+        with mock.patch.object(TOPO, "load_registry", return_value=old):
+            route = self.compose("autopilot-lab", "eval", "eval-run,metrics,media,report")
+        self.assertNotEqual(route["registry_digest"], TOPO.registry_digest(TOPO.load_registry()))
+        for stale in (False, True):     # starting, completing and going on; then closing
+            verified = R.verify_route(json.loads(json.dumps(route)), R.ROOT, allow_stale_registry=stale)
+            self.assertEqual(verified["nodes"], route["nodes"])
+            run = self.node(verified, "eval-run")
+            self.assertEqual(run["outputs"], ["run.json", "raw-results/**"])
+            self.assertEqual(run["write_scope"], ["run.json", "raw-results/**", "logs/**"])
 
     def test_recipe_order_holds_for_optional_parts(self):
         with self.assertRaisesRegex(ValueError, "compose-graph-order:eval-run-before-eval-smoke"):
@@ -1017,8 +1047,7 @@ class ResourceShareTest(CatalogBase):
         self.assertEqual(host["continuation"], {"kind": "supervised"})
         self.assertEqual(host["completion_gate"], "resource-exit")
         self.assertEqual(host["write_scope"], [
-            "parts/autopilot-lab/host-run/run.json", "parts/autopilot-lab/host-run/logs/**",
-            "parts/autopilot-lab/host-run/raw-results/**"])
+            "parts/autopilot-lab/host-run/run.json", "parts/autopilot-lab/host-run/logs/**"])
         self.assertEqual(host["outputs"], [
             "parts/autopilot-lab/host-run/run.json", "parts/autopilot-lab/host-run/logs/**"])
         for key in ("start_approval", "resource_policy"):
