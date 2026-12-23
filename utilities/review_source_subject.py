@@ -734,10 +734,17 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
         return ("/" in value or bool(PurePosixPath(value).suffix)
                 or value in logical_directories)
 
+    unbound = {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}
+    if node.get("completion_gate") == "lab-diagnose" and not any(
+            "run.json" in (by_id[item].get("write_scope") or ()) and by_id[item].get("completion_gate") != "hash-bound-eval"
+            for item in node.get("depends_on") or () if item in by_id):
+        # After an evaluation a diagnosis reads the run record to find the raw results; finishing that
+        # record afterwards (status, best) changes nothing it judged.  Right after another run
+        # (`host-run`) the record is what it judges, and stays bound.
+        unbound.add("run.json")
     selectors = [value for value in (node.get("inputs") or ())
                  if isinstance(value, str) and value and "<" not in value and ">" not in value
-                 and concrete_selector(value)
-                 and value not in {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}]
+                 and concrete_selector(value) and value not in unbound]
     if not sources and not selectors:
         return None
     artifact_root = Path(str(route.get("artifact_root") or ""))
@@ -849,7 +856,7 @@ def _generic_artifact_review_subject(route: dict, node: dict, *,
             continue  # unresolved symbols/resources keep their existing identity contract
         if selector.startswith("/") or ".." in PurePosixPath(selector).parts or "\\" in selector:
             raise SourceSubjectError("review-artifact-input-path-invalid", selector)
-        if selector in {"logs/**", "checkpoints/**", "raw-results/**", "experiment-artifact"}:
+        if selector in unbound:
             continue
         if not concrete_selector(selector):
             continue

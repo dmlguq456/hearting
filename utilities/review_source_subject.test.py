@@ -478,6 +478,40 @@ class SourceSubjectTest(unittest.TestCase):
             SUBJECT.validate_attempt(jobs, fields, metadata)
         self.assertEqual(refused.exception.reason, "review-source-subject-changed-before-launch")
 
+    def test_finishing_the_run_record_keeps_a_passed_diagnosis(self):
+        import artifact_producer
+        output = self.repo / "campaigns/camp/cycle/artifacts"
+        output.mkdir(parents=True)
+        (output / "summary-stats.json").write_text("{}\n")
+        run = {"id": "eval-run", "kind": "resource-runner", "completion_gate": "hash-bound-eval",
+               "depends_on": [], "write_scope": ["run.json", "logs/**"]}
+        metrics = {"id": "metrics", "kind": "pipeline-stage", "depends_on": ["eval-run"],
+                   "write_scope": ["metrics.jsonl", "summary-stats.json"]}
+        diagnose = {"id": "diagnose", "kind": "review-worker", "completion_gate": "lab-diagnose",
+                    "unit": "qa/ml-debug", "depends_on": ["metrics"],
+                    "inputs": ["run.json", "summary-stats.json"]}
+        route = {"route_id": "rt-diagnose", "capability": "autopilot-lab", "cwd": str(self.repo),
+                 "artifact_root": str(self.repo), "nodes": [run, metrics, diagnose]}
+        with patch_split(artifact_producer, "route_cycle_for",
+                         return_value={"campaign_id": "camp", "cycle_id": "cyc"}), \
+             patch_split(artifact_producer, "cycle_dir", return_value=output.parent):
+            (output / "run.json").write_text('{"status": "running"}\n')
+            before = SUBJECT.observe(route, diagnose)["digest"]
+            (output / "run.json").write_text('{"status": "done"}\n')
+            self.assertEqual(SUBJECT.observe(route, diagnose)["digest"], before)
+            (output / "summary-stats.json").write_text('{"n": 1}\n')
+            self.assertNotEqual(SUBJECT.observe(route, diagnose)["digest"], before)
+            # Right after another measured run, its record is what the diagnosis judges: it stays bound.
+            host = {"id": "host-run", "kind": "resource-runner", "completion_gate": "resource-exit",
+                    "depends_on": [], "write_scope": ["run.json", "logs/**"]}
+            after_host = {**diagnose, "depends_on": ["host-run"], "inputs": ["task", "run.json", "logs/**"]}
+            for nodes in ([host, after_host], [run, {**host, "depends_on": ["eval-run"]}, after_host]):
+                route["nodes"] = nodes
+                (output / "run.json").write_text('{"seconds": 1}\n')
+                before = SUBJECT.observe(route, after_host)["digest"]
+                (output / "run.json").write_text('{"seconds": 2}\n')
+                self.assertNotEqual(SUBJECT.observe(route, after_host)["digest"], before)
+
     def test_emptied_media_folder_keeps_its_earlier_result(self):
         # The in-route media stage (the route that already passed): an emptied
         # folder leaves the manifest incomplete, so the subject stays unbound.

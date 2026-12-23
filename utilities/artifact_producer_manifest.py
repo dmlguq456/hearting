@@ -593,37 +593,69 @@ def _publish_bundle_descriptors(root: Path, cycle_id: str, cycle_directory: Path
 
 
 BACKGROUND_RAW_DATA_BYTES = 64 * 1024 * 1024
+RAW_DATA_KEEP_SECONDS = 30
 
 
-def _read_outside_raw_data(root: Path, directory: Path, *,
+def _read_outside_raw_data(root: Path, prescan: Any, *,
                            budget: Optional[Any] = None) -> Optional[artifact_directory_bundle.Outside]:
     """What this cycle keeps below the raw data root (§47 D-138), read with no lock held.
 
     None when it keeps nothing there or no raw data root is set.  A background close reads at most
-    `BACKGROUND_RAW_DATA_BYTES`, in half of the time its `budget` has left: past either the record says
-    so and the close goes on, instead of running out of time in every sweep."""
+    `BACKGROUND_RAW_DATA_BYTES`: past that the record says so and the close goes on.  One that has used
+    half of the time its `budget` has left is put off (`prescan.complete`), like a close that ran out of
+    time among the cycle's own files.  Digests are kept beside those of the cycle's own files, under
+    `/<path in the folder>`, every `RAW_DATA_KEEP_SECONDS` and at the end, so a close that was put off,
+    refused or killed reads only what is left; each one reads at least one more file."""
+    import artifact_producer_refresh as refresh
     import artifact_request
     import worker_bootstrap
     if worker_bootstrap.raw_data_dir_resolution(root, "")[1] in ("not-configured", "setting-invalid", "overlap"):
         return None
     project = worker_bootstrap.raw_data_project_dir(root, worker_bootstrap.raw_data_root_setting())
-    folder = worker_bootstrap.cycle_raw_data_dir(project, root, directory)
+    folder = worker_bootstrap.cycle_raw_data_dir(project, root, prescan.directory)
     if not folder:
         return None
-    stop = None
-    if budget is not None:
-        now, end, read = time.monotonic(), budget.deadline(), 0
+    now = kept_at = time.monotonic()
+    end = budget.deadline() if budget is not None else None
+    size_read, late, fresh = 0, False, {}
 
-        def stop(size: int) -> bool:
-            nonlocal read
-            read += size
-            return (read > BACKGROUND_RAW_DATA_BYTES
-                    or end is not None and time.monotonic() >= now + max(0.0, end - now) / 2)
+    def stop(size: int, to_read: bool) -> bool:
+        nonlocal size_read, late
+        size_read += size
+        if size_read > BACKGROUND_RAW_DATA_BYTES:
+            return True
+        late = (to_read and bool(fresh) and end is not None
+                and time.monotonic() >= now + max(0.0, end - now) / 2)
+        return late
 
-    return artifact_directory_bundle.read_outside(
+    def keep() -> None:
+        nonlocal kept_at
+        try:
+            state = refresh._read_refresh_state(root, prescan.cycle_id)
+            refresh._write_refresh_state(root, prescan.cycle_id, cursor=state.get("cursor"),
+                                         files={**state.get("files", {}), **fresh},
+                                         observed_at=state.get("observed_at"))
+        except (OSError, ProducerError):
+            pass
+        kept_at = time.monotonic()
+
+    def note(leaf: artifact_directory_bundle.Leaf) -> None:
+        fresh["/" + leaf.path] = [*artifact_directory_bundle.kept_row(leaf.fingerprint), leaf.digest]
+        if time.monotonic() - kept_at >= RAW_DATA_KEEP_SECONDS:
+            keep()
+
+    known = refresh._read_refresh_state(root, prescan.cycle_id).get("files", {})
+    outside = artifact_directory_bundle.read_outside(
         project.parent, Path(folder).relative_to(project.parent).as_posix(),
         skip=("/".join(artifact_request.EXECUTIONS),),      # an execution cycle records its own
-        stop=stop)
+        stop=stop if budget is not None else None,
+        known={path[1:]: row for path, row in known.items() if path.startswith("/")}, note=note)
+    if fresh:
+        keep()
+    if late:
+        prescan.complete = False
+        return None
+    return outside
 
 
 def _with_raw_data_record(directory: Path, outside: artifact_directory_bundle.Outside,
