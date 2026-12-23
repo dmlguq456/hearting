@@ -287,18 +287,40 @@ def scan_tree(cycle_root: Path, directory: str) -> Tree:
                 "sha256:" + hashlib.sha256(descriptor).hexdigest())
 
 
+def kept_row(identity: Sequence[int]) -> List[int]:
+    """Size, mtime and inode of an `_identity`: what the refresh bookkeeping knows an unchanged file by."""
+    return [identity[2], identity[3], identity[1]]
+
+
+def _next_directory(done_fd: int, root_fd: int, rel: str, listed: Tuple[int, ...]) -> int:
+    """Open the next folder, following no link, and close the one just read: still the one that was listed."""
+    try:
+        fd = _open_relative_directory(root_fd, rel)
+    except OSError as exc:
+        raise DirectoryBundleError("output-changed-while-reading", rel, str(exc)) from exc
+    if _identity(os.fstat(fd)) != listed:
+        os.close(fd)
+        raise DirectoryBundleError("output-changed-while-reading", rel)
+    os.close(done_fd)
+    return fd
+
+
 def _totals(leaves: Sequence[Leaf]) -> Dict[str, Any]:
     return {"file_count": len(leaves), "total_bytes": sum(x.size for x in leaves),
             "tree_digest": _tree_digest((x.path, x.digest, x.size) for x in leaves), "digest_algorithm": ALGORITHM}
 
 
 def read_tree(root: Path, directory: str, *, named: Callable[[str], bool], skip: Sequence[str] = (),
-              links: List[str] | None = None, stop: Callable[[int], bool] | None = None):
+              links: List[str] | None = None, stop: Callable[[int, bool], bool] | None = None,
+              known: Mapping[str, Sequence[Any]] | None = None, note: Callable[[Leaf], None] | None = None):
     """The files (hashed, in path order) and folders of `directory` below `root`, following no link.
 
     `named` judges each path below `root`.  A link refuses the tree, or with `links` is left out and
     named there.  `skip` are folders below `directory` that are not its own.  `stop` is asked before
-    each file, with its size."""
+    each file, with its size and whether it has to be read.  `known` holds `[*kept_row, digest]` of files an earlier read hashed: one
+    that is still the same is not read again.  `note` is told of each file that was read.
+
+    Folders are opened in turn, not all at once, so their number has no limit."""
     root = Path(os.path.abspath(root))
     if not named(directory):
         raise DirectoryBundleError("tree-locator-invalid", directory)
@@ -318,11 +340,13 @@ def read_tree(root: Path, directory: str, *, named: Callable[[str], bool], skip:
     leaves: List[Leaf] = []
     dirs: List[Tuple[str, Tuple[int, int, int, int, int]]] = []
     listing: List[Tuple[str, str, Tuple[int, int, int, int, int]]] = []
-    stack = [(base_fd, "")]
-    opened_dirs = [base_fd]
+    stack: List[Tuple[str, Tuple[int, int, int, int, int]]] = [("", _identity(base_stat))]
     try:
       while stack:
-        current_fd, inner = stack.pop()
+        inner, listed = stack.pop()
+        if inner:
+            base_fd = _next_directory(base_fd, root_fd, f"{directory}/{inner}", listed)
+        current_fd = base_fd
         st = os.fstat(current_fd)
         dirs.append((inner, _identity(st)))
         try:
@@ -353,18 +377,24 @@ def read_tree(root: Path, directory: str, *, named: Callable[[str], bool], skip:
                                        getattr(os, "O_NOFOLLOW", 0), dir_fd=current_fd)
                 except OSError as exc:
                     raise DirectoryBundleError("tree-ancestor-unsafe", rel, str(exc)) from exc
-                if _identity(os.fstat(child_fd)) != _identity(pre):
-                    os.close(child_fd)
+                opened = _identity(os.fstat(child_fd))
+                os.close(child_fd)
+                if opened != _identity(pre):
                     raise DirectoryBundleError("output-changed-while-reading", rel)
-                opened_dirs.append(child_fd)
-                stack.append((child_fd, rel_inner))
+                stack.append((rel_inner, opened))
                 continue
             if not stat.S_ISREG(pre.st_mode):
                 raise DirectoryBundleError("tree-non-regular", rel)
             if not named(rel):
                 raise DirectoryBundleError("tree-locator-invalid", rel)
-            if stop is not None and stop(pre.st_size):
+            row = known.get(rel_inner) if known else None
+            same = row is not None and list(row[:3]) == kept_row(_identity(pre))
+            if stop is not None and stop(pre.st_size, not same):
                 raise DirectoryBundleError("tree-read-stopped", rel, "too much for a background close to read")
+            if same:
+                leaves.append(Leaf(rel_inner, row[3], pre.st_size, _identity(pre)))
+                listing.append((rel_inner, "file", _identity(pre)))
+                continue
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             try:
                 fd = os.open(entry.name, flags, dir_fd=current_fd)
@@ -385,12 +415,10 @@ def read_tree(root: Path, directory: str, *, named: Callable[[str], bool], skip:
                 raise DirectoryBundleError("output-changed-while-reading", rel)
             leaves.append(Leaf(rel_inner, digest, size, fingerprint))
             listing.append((rel_inner, "file", fingerprint))
-    except BaseException:
-      raise
+            if note is not None:
+                note(leaves[-1])
     finally:
-      for open_fd in opened_dirs:
-        try: os.close(open_fd)
-        except OSError: pass
+      os.close(base_fd)
       os.close(root_fd)
     if not leaves:
         raise DirectoryBundleError("tree-empty", directory)
@@ -411,7 +439,8 @@ class Outside:
 
 
 def read_outside(raw_root: Path, directory: str, *, skip: Sequence[str] = (),
-                 stop: Callable[[int], bool] | None = None) -> Outside | None:
+                 stop: Callable[[int, bool], bool] | None = None, known: Mapping[str, Sequence[Any]] | None = None,
+                 note: Callable[[Leaf], None] | None = None) -> Outside | None:
     """Read the folder `directory` (a path below the raw data root) for the record of a close.
 
     None when nothing is kept there.  Every other failure is a `problem`, never an error: a close does
@@ -425,7 +454,8 @@ def read_outside(raw_root: Path, directory: str, *, skip: Sequence[str] = (),
             os.lstat(Path(raw_root) / directory)
         except (FileNotFoundError, NotADirectoryError):
             return None
-        leaves, _dirs = read_tree(raw_root, directory, named=_below_a_root, skip=skip, links=links, stop=stop)
+        leaves, _dirs = read_tree(raw_root, directory, named=_below_a_root, skip=skip, links=links, stop=stop,
+                                  known=known, note=note)
     except DirectoryBundleError as exc:
         if exc.code == "tree-empty" and not links:
             return None
@@ -445,12 +475,13 @@ def read_outside(raw_root: Path, directory: str, *, skip: Sequence[str] = (),
 def scan_inventory(cycle_root: Path, directory: str, *, skip: Sequence[str] = (), links_left_out: bool = False):
     rows = []
     root_fd = _open_directory_chain(cycle_root)
-    base_fd = _open_relative_directory(root_fd, directory)
-    stack = [(base_fd, "")]
-    opened_dirs = [base_fd]
+    current_fd = _open_relative_directory(root_fd, directory)
+    stack: List[Tuple[str, Tuple[int, ...]]] = [("", ())]
     try:
         while stack:
-            current_fd, inner = stack.pop()
+            inner, listed = stack.pop()
+            if inner:
+                current_fd = _next_directory(current_fd, root_fd, f"{directory}/{inner}", listed)
             try:
                 entries = list(os.scandir(current_fd))
             except OSError as exc:
@@ -467,20 +498,18 @@ def scan_inventory(cycle_root: Path, directory: str, *, skip: Sequence[str] = ()
                     rows.append((rel, "directory", _identity(st)))
                     child = os.open(entry.name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                                     getattr(os, "O_NOFOLLOW", 0), dir_fd=current_fd)
-                    if _identity(os.fstat(child)) != _identity(st):
-                        os.close(child)
+                    opened = _identity(os.fstat(child))
+                    os.close(child)
+                    if opened != _identity(st):
                         raise DirectoryBundleError("output-changed-while-reading", f"{directory}/{rel}")
-                    opened_dirs.append(child)
-                    stack.append((child, rel))
+                    stack.append((rel, opened))
                 elif stat.S_ISREG(st.st_mode):
                     rows.append((rel, "file", _identity(st)))
                 elif not (links_left_out and stat.S_ISLNK(st.st_mode)):
                     raise DirectoryBundleError("tree-unsafe-entry", f"{directory}/{rel}")
         return tuple(sorted(rows, key=lambda x: x[0].encode("utf-8")))
     finally:
-        for fd in opened_dirs:
-            try: os.close(fd)
-            except OSError: pass
+        os.close(current_fd)
         os.close(root_fd)
 
 

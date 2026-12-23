@@ -1,6 +1,6 @@
 # Memory reach measures
 
-Four read-only scripts that measure the same way before and after a change to how
+Read-only scripts that measure the same way before and after a change to how
 memory reaches sessions and workers. The first values were taken on 2026-12-23.
 
 - The store is opened `mode=ro` + `query_only`; no `mem` command runs and no
@@ -21,6 +21,7 @@ memory reaches sessions and workers. The first values were taken on 2026-12-23.
 | Are project and common records in the right place? | `scope_measure.py` | `count`, `sample`, `score` |
 | How much carries a topic or a project part, and is the part right? | `groups_measure.py` | `count`, `sample`, `score` |
 | How much is out of date? | `stale_measure.py` | `count`, `sample`, `score` |
+| Which records point only at places that are gone, or only say a matter ended? | `stale_list.py` | `count`, `list` |
 
 ```sh
 M=tools/memory/measure
@@ -37,6 +38,11 @@ python3 $M/groups_measure.py sample --out <new private file>
 python3 $M/groups_measure.py score <judged file>
 python3 $M/stale_measure.py count
 python3 $M/stale_measure.py score <judged file>
+# the same judged records as a store shows them now (replaced or put aside ones leave the out-of-date count)
+python3 $M/stale_measure.py score <judged file> --db <memory.db>
+
+python3 $M/stale_list.py count --label-root <folder that holds your projects> [--label-root <folder> ...]
+python3 $M/stale_list.py list --label-root <folder> ... --out <new private file>
 ```
 
 `../replay-candidates.py` is the companion for a change to the candidate search
@@ -45,6 +51,11 @@ of the store, without waiting for new sessions.
 
 Notes for comparing:
 
+- `stale_list.py list` writes record ids, paths and what to do with each (`replace` with a new place, or
+  `search_only`) to its private file and changes nothing. A path is `gone` only where this device can tell:
+  in a record it wrote itself, or when the same report stands here at exactly one new place. A missing path in
+  another device's record, a home path, a folder or mount that does not open and a look past `--seconds` are
+  `not_checkable`.
 - `reach_measure.py count` takes `--until <ISO time>` and `--days` so an earlier
   window can be counted again while its transcripts still exist. Worker numbers
   are not limited by `--days`; use `--worker-since` or `--last`.

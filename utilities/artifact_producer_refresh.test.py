@@ -616,17 +616,79 @@ class OutsideRawDataTests(F.ProducerTestBase):
         self.assertEqual(len(seen), 1)
 
     def test_a_background_close_reads_a_share_and_seals_without_the_list_past_it(self):
-        for share, late, listed in ((64, 0, True), (45, 0, False), (64, 11, False)):
-            with self.subTest(share=share, late=late):
+        for share, listed in ((64, True), (45, False)):
+            with self.subTest(share=share):
                 self.doCleanups()
                 self.setUp()
                 self.opened()                                    # 46 bytes
                 budget = P.RefreshBudget(float("inf"), float("inf"), 20.0)
-                with mock.patch.object(M, "BACKGROUND_RAW_DATA_BYTES", share), \
-                        mock.patch.object(M, "time") as clock:
-                    clock.monotonic.side_effect = [budget._started, *[budget._started + late] * 9]
+                with mock.patch.object(M, "BACKGROUND_RAW_DATA_BYTES", share):
                     self.assertEqual(FILES in self.seal(_scan_budget=budget), listed)
                 self.assertEqual((self.location()["problem"] or "").startswith("tree-read-stopped"), not listed)
+
+    def reads(self, wrong=None):
+        """Every outside file hashed from here on, in order; `wrong(n)` runs before the n-th."""
+        real, seen = B._hash_fd, []
+
+        def hashed(fd, rel):
+            seen.append(rel.rpartition(self.inner + "/")[2])
+            if wrong is not None:
+                wrong(len(seen))
+            return real(fd, rel)
+
+        patched = mock.patch.object(B, "_hash_fd", side_effect=hashed)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return seen
+
+    def kept_outside(self):
+        return sorted(path for path in P._read_refresh_state(self.root, self.cycle_id).get("files", {})
+                      if path.startswith("/"))
+
+    def test_a_background_close_out_of_time_is_put_off_and_the_next_ones_finish(self):
+        import route_autoclose
+        self.opened()
+        seen = self.reads()
+        for sweep in range(1, len(self.KEPT) + 1):               # storage so slow that each file outlasts the share
+            budget, asked = P.RefreshBudget(float("inf"), float("inf"), 20.0), iter(range(0, 10_000, 100))
+            with mock.patch.object(M, "time") as slow:
+                slow.monotonic.side_effect = lambda: budget._started + next(asked)
+                answer = P.finalize(self.root, cycle_id=self.cycle_id, _scan_budget=budget)
+            self.assertEqual(len(seen), sweep, "each sweep reads one more file, none twice")
+            if sweep < len(self.KEPT):
+                self.assertEqual((answer["status"], answer["reason"]), ("deferred", "scan-budget"))
+                self.assertEqual(P.read_cycle_record(self.root, self.cycle_id)["state"], "open")
+                self.assertFalse((self.cycle / LOCATION).exists())
+                self.assertEqual(len(self.kept_outside()), sweep)
+        self.assertEqual(answer["status"], "sealed")
+        self.assertEqual(self.listed(), self.on_disk(self.outside))
+        self.assertIsNone(self.location()["problem"])
+        self.assertEqual(self.kept_outside(), [])
+        # The sweep itself leaves such a cycle open for its next pass, and never abandons it.
+        with mock.patch.object(route_autoclose, "_closed_lineage", return_value=True), \
+                mock.patch.object(P, "_finalize_route", return_value={"route_id": "rt-x"}), \
+                mock.patch.object(P, "finalize", return_value={"status": "deferred"}) as asked:
+            self.assertEqual(route_autoclose._seal_cycle(self.root, {"route_id": "rt-x"}, True, record={
+                "cycle_id": self.cycle_id}, deadline=P.time.monotonic() + 20), "cycle-left-open:scan-in-progress")
+            self.assertEqual(asked.call_count, 1)
+
+    def test_a_stopped_close_goes_on_from_the_files_it_had_read(self):
+        def killed(number):
+            if number == 3:
+                raise KeyboardInterrupt
+
+        self.opened()
+        seen = self.reads(killed)
+        with mock.patch.object(M, "RAW_DATA_KEEP_SECONDS", 0), self.assertRaises(KeyboardInterrupt):
+            P.finalize(self.root, cycle_id=self.cycle_id)
+        self.assertEqual(len(self.kept_outside()), 2)
+        changed = self.outside / seen[0]
+        changed.write_bytes(b"written again since")
+        first, seen[:] = list(seen), [None] * 3                  # past the kill
+        self.assertIn(FILES, self.seal())
+        self.assertEqual(sorted(seen[3:]), sorted(set(self.KEPT) - {first[1]}), "one read before is not read again")
+        self.assertEqual(self.listed(), self.on_disk(self.outside))
+        self.assertEqual(self.kept_outside(), [])
 
     def test_a_close_its_own_files_refuse_neither_reads_nor_writes(self):
         self.opened()

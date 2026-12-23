@@ -10,8 +10,8 @@ takes, and this file is the one home of the order and of the fence every place s
   4 words that match                         -                  3 lines            -
   open work of this project                  the other lines    -                  -
 
-``mem inject`` (session start) reads it. ``mem candidates`` and ``mem bootstrap-context`` still choose
-by their own rules.
+``mem inject`` (session start), ``mem candidates`` (a prompt) and ``mem bootstrap-context`` (a worker's first
+text) all read it.
 
 Read-only: nothing here writes, and an inferred topic never chooses a record (D-89, D-92). Functions
 take the ``mem`` module and an open connection, as ``structure`` does, and return ``(meta, body)`` rows.
@@ -20,6 +20,9 @@ take the ``mem`` module and an open connection, as ``structure`` does, and retur
 from __future__ import annotations
 
 import datetime
+import hashlib
+import math
+import re
 
 # A record a person or a finished matter put aside: found by recall and show, never shown by itself.
 # The tag's rest says why (``reach:search-only:<reason>``).
@@ -37,6 +40,27 @@ START_WORK = 8
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")
 
+# The least share of a prompt's words, weighed by how rare each is, that a candidate carries.
+PROMPT_OVERLAP = 0.15
+# Words that hold a sentence together and name nothing. A headline is short, so there they are rare,
+# and a rare word would weigh like a subject. Listed as the tokenizer leaves them, without particles.
+_FILLERS = frozenset("""
+이 그 저 이것 그것 저것 이거 그거 저거 이건 그건 이게 그게 여기 거기 저기 이런 그런 저런 이렇게 그렇게 이번 그때 제 제가 저희
+내 내가 네 네가 우리 것 것은 것을 것이 것만 것도 것으 거 건 걸 게 수 때 때문 때는 때까지 점 등 및 중 쪽 번 번째 뒤 앞 위 아래 안
+밖 전 후 끝 더 덜 좀 잘 다 또 다시 이미 아직 지금 이제 먼저 바로 직접 모두 전부 함께 같이 그냥 아주 매우 너무 약 계속 이어서
+이어서해 따로 새 각 하나 둘 셋 한 두 세 여러 같은 같음 다른 없는 있는 하는 되는 된 될 할 해 함 하고 해서 하면 되면 했고 됐고 있어 없어
+있고 없고 있으면 없으면 있음 없음 않음 않고 않은 않는 않으면 없이 아니 아니라 대로 그대 그리고 그래서 그러면 그럼 그런데 근데 하지만 왜 뭐
+뭔가 무엇 어떻게 어디 언제 누가 정도 지 은 는 가 을 를 의 에 와 과 도 만 로 으로 에서 까지 부터 라고 라는
+a an the is are was were be been to of in on at and or for with by as it its this that not no
+""".split())
+_FINITE_VERB = re.compile(r"[가-힣](?:니다|세요|까요|어요|아요|해요|네요|지요|시오)\Z")
+_INDEX_WORD = re.compile(r"[^\W_]+")
+
+# How much a worker's first text takes; ``mem bootstrap-context --limit`` (4) bounds its bodies together.
+WORKER_ALWAYS = 3                        # bodies
+WORKER_LATEST = 4                        # titles
+WORKER_LATEST_TYPES = ("preference",)    # a correction often held only where it was said
+
 
 def fence_sql(mem, con):
     """The predicate every place shares; bind ``(project, today)``. A retired, expired, flagged, disputed,
@@ -51,13 +75,19 @@ def fence_sql(mem, con):
             f"AND instr(COALESCE(tags,''), '\"{SEARCH_ONLY_TAG}')=0")
 
 
+def for_repository(mem, project):
+    """A test of a record's topics: false when its ``repo:`` label names only other projects. No other
+    label is read: which reader an ``audience:`` or a ``unit:`` means is for that reader's place to ask."""
+    known = {"repo": mem._bootstrap_known((), project)["repo"]}
+    return lambda topics: mem._bootstrap_matched(mem._bootstrap_stated(topics), known) is not None
+
+
 def _rows(mem, con, project, where, params=()):
     """Fenced records in stored order, without those whose ``repo:`` label names another project."""
-    known = {"repo": mem._bootstrap_known((), project)["repo"]}
+    here = for_repository(mem, project)
     found = mem.db_iter_records(con, f"{fence_sql(mem, con)} AND ({where}) ORDER BY rowid",
                                 (project, mem.today(), *params))
-    return [(meta, body) for meta, body in found
-            if mem._bootstrap_matched(mem._bootstrap_stated(meta.get("topics")), known) is not None]
+    return [(meta, body) for meta, body in found if here(meta.get("topics"))]
 
 
 def said_key(mem, meta):
@@ -159,3 +189,109 @@ def start(mem, con, project, *, lines, work, durable):
         "working": sum(meta["tier"] == "working" and meta["id"] not in shown for meta, _body in unfinished),
         "durable": sum(meta["id"] not in shown for meta, _body in durables)}
     return chosen
+
+
+def prompt_terms(mem, text):
+    """The words of a prompt worth searching, as search terms, at most ``CANDIDATE_MAX_FTS_TERMS``.
+
+    Left out: fillers, finite verbs of polite speech, numbers that name nothing (one or two digits, or a
+    number inside a longer name, which is still searched whole), and a word already taken in another
+    spelling the index reads as the same."""
+    found = {}
+    for word in text.split():
+        terms = mem._tokenize_query(word)
+        for term in terms:
+            parts = tuple(_INDEX_WORD.findall(term.casefold()))
+            plain = "".join(parts)
+            if plain in _FILLERS or _FINITE_VERB.search(plain) or (
+                    plain.isdigit() and len(parts) == 1 and (len(terms) > 1 or len(plain) < 3)):
+                continue
+            found.setdefault(parts, term)
+            if len(found) == mem.CANDIDATE_MAX_FTS_TERMS:
+                return list(found.values())
+    return list(found.values())
+
+
+def prompt_overlap(mem, con, project, terms, record_ids):
+    """``{record id: share}``: how much of a prompt's weight each candidate carries.
+
+    A word weighs more the fewer of the records this project can see carry it (BM25's IDF); a word none
+    of them carries weighs nothing. The share only keeps weak lines from being shown: it neither ranks
+    nor adopts a record.
+    """
+    visible = {row[0] for row in con.execute(f"SELECT id FROM records WHERE {fence_sql(mem, con)}",
+                                             (project, mem.today()))}
+    names = dict(con.execute("SELECT rowid,id FROM records_capsule_fts"))
+    seen = {rowid for rowid, record_id in names.items() if record_id in visible}
+    total, carried = 0.0, dict.fromkeys(record_ids, 0.0)
+    for term in terms:
+        hits = seen.intersection(row[0] for row in con.execute(
+            "SELECT rowid FROM records_capsule_fts WHERE records_capsule_fts MATCH ?", (term,)))
+        if not hits:
+            continue
+        weight = math.log(1 + (len(seen) - len(hits) + 0.5) / (len(hits) + 0.5))
+        total += weight
+        for record_id in {names[rowid] for rowid in hits}.intersection(carried):
+            carried[record_id] += weight
+    return {record_id: share / total if total else 0.0 for record_id, share in carried.items()}
+
+
+def _answered(mem, con, rows, known):
+    """``(meta, body, matched)`` of the rows a worker may be handed: a type that instructs, and no stated
+    condition the worker answers otherwise. ``matched`` names the conditions that held."""
+    ids = [meta["id"] for meta, _body in rows]
+    marks = ",".join("?" for _ in ids)
+    instructs = {rid for rid, in con.execute(
+        f"SELECT r.id FROM records r WHERE r.id IN ({marks}) AND {mem.BOOTSTRAP_TYPE_FENCE}", ids)}
+    found = [(meta, body, mem._bootstrap_matched(mem._bootstrap_stated(meta.get("topics")), known))
+             for meta, body in rows if meta["id"] in instructs]
+    return [row for row in found if row[2] is not None]
+
+
+def worker(mem, con, project, labels, *, bodies, turn=""):
+    """What a worker's first text chooses from: ``(chosen, latest)``, each a list of
+    ``(meta, body, matched)`` in the order it is shown.
+
+    ``chosen``: up to ``WORKER_ALWAYS`` records for everyone, then those labelled for this work until
+    ``bodies`` are filled; what is left of both follows for the titles. ``latest``: the user's latest
+    shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``.
+
+    Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
+    before the field's, then strength and update. When more match than the text holds, that order would
+    leave the same ones out every time. So ``turn`` (one piece of work: its route) shuffles where the first
+    two are equal, and shares the titles out evenly whatever their origin: every worker of that work gets
+    the same order, another piece of work another one, and nothing records what was handed over.
+
+    A record for everyone, or the latest, must have every condition it states answered; a labelled one was
+    asked for by a label, so a kind this worker has no label for does not rule it out.
+    """
+    known = mem._bootstrap_known(labels, project)
+
+    def whole(rows):
+        return [row for row in _answered(mem, con, rows, known)
+                if mem._bootstrap_stated(row[0].get("topics")).keys() <= known.keys()]
+
+    everyone = whole(always(mem, con, project, (AUDIENCE_EVERYONE,)))
+    taken = {meta["id"] for meta, _body, _matched in everyone}
+    labelled = []
+    if labels:
+        marks = ",".join("?" for _ in labels)
+        rows = _answered(mem, con, _by_strength(_rows(
+            mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
+            tuple(labels))), known)
+        labelled = [row for row in rows if row[0]["id"] not in taken]
+
+    def share(row):
+        shuffled = hashlib.sha256(f"{turn}\0{row[0]['id']}".encode()).hexdigest() if turn else ""
+        return not any(label.startswith("unit:") for label in row[2]), shuffled
+
+    labelled.sort(key=lambda row: (
+        mem._BOOTSTRAP_ORIGIN_RANK.get(mem._bootstrap_origin(row[0].get("tags")), 1), *share(row)))
+    first = everyone[:WORKER_ALWAYS]
+    fill = max(0, bodies - len(first))
+    titles = sorted(labelled[fill:], key=share) if turn else labelled[fill:]
+    chosen = first + labelled[:fill] + everyone[WORKER_ALWAYS:] + titles
+    taken.update(meta["id"] for meta, _body, _matched in labelled)
+    latest = [row for row in whole(rules(mem, con, project, "global", WORKER_LATEST_TYPES))
+              if row[0]["id"] not in taken]
+    return chosen, latest

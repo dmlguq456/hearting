@@ -10,6 +10,8 @@ serves all of them, and nothing is written inside a release:
 
 The key is the lock file and the machine, so a new release with the same lock file
 downloads nothing. Ready means the headless browser really drew a page here once.
+The tools start the very browser file that drew it, so a shell and a timer that name
+different browser folders do not download for each other.
 A checkout keeps its own ``node_modules`` and is left alone.
 
 ``HARNESS_NO_NODE_INSTALL=1`` skips this along with the Node install.
@@ -75,10 +77,18 @@ def _assets():
     return paths.xdg_cache_home() / "hearting" / "design-tools" / key
 
 
+def _opted_out():
+    return os.environ.get("HARNESS_NO_NODE_INSTALL") == "1"
+
+
+def _packages(target):
+    return (target / "node_modules" / "playwright" / "cli.js").is_file()
+
+
 def _ready(target):
     try:
         record = json.loads((target / "ready.json").read_text())
-        return record["key"] == target.name and os.path.isfile(record["browser"])
+        return record["key"] == target.name and _packages(target) and os.path.isfile(record["browser"])
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -135,7 +145,21 @@ def _point(link, target):
             return
     leaf = safe_fs.authority(link, owner="design-tools:shared-packages", allowed_paths=(link,),
                              expected=safe_fs.capture_state(link))
-    safe_fs.atomic_write_symlink(leaf, wanted, target_is_directory=True)
+    try:
+        safe_fs.atomic_write_symlink(leaf, wanted, target_is_directory=True)
+    except safe_fs.SafetyError:
+        if not link.is_symlink() or os.readlink(link) != wanted:  # else another preparation just did
+            raise
+
+
+def _say_fetching():
+    """Tell whoever waits that a download begins. On the terminal itself, because an updater
+    keeps what its activation prints; without one, on stderr."""
+    try:
+        with open("/dev/tty", "w", errors="replace") as terminal:
+            print(_text("fetching"), file=terminal)
+    except OSError:
+        print(_text("fetching"), file=sys.stderr)
 
 
 def _build(link, target, end):
@@ -149,11 +173,14 @@ def _build(link, target, end):
     node, npm, env = _runtime()
     if not node:
         raise Gap("node")
-    if not (target / "node_modules").is_dir():
+    told = not _packages(target)
+    if told:
         if not npm:
             raise Gap("npm")
+        seconds = left()
+        _say_fetching()
         try:
-            shell.build_packages(_source(), target, node=node, npm=npm, env=env, timeout=left(),
+            shell.build_packages(_source(), target, node=node, npm=npm, env=env, timeout=seconds, whole=_packages,
                                  probe=["--input-type=module", "-e", LOAD], failed="design tools build failed")
         except shell.BuildFailed as exc:
             raise Gap("packages", _cause(exc.output)) from exc
@@ -161,12 +188,18 @@ def _build(link, target, end):
         _point(link, target)
     # Run from the published folder: the browser cache is shared with other projects and
     # keeps a browser while the folder that asked for it exists. Never sweep theirs.
-    code, output = shell.run_step(
-        [node, "node_modules/playwright/cli.js", "install", "chromium", "--only-shell"], cwd=target,
-        env=dict(env or os.environ, PLAYWRIGHT_SKIP_BROWSER_GC="1"), timeout=left())
-    if code:
-        raise Gap("browser_download", _cause(output))
-    code, output = shell.run_step([node, "--input-type=module", "-e", SHOW], cwd=target, env=env, timeout=left())
+    install = [node, "node_modules/playwright/cli.js", "install", "chromium", "--only-shell"]
+    with shell.private_folder() as (folder, run):  # an unfinished download goes with it
+        env = dict(env or os.environ, PLAYWRIGHT_SKIP_BROWSER_GC="1", TMPDIR=str(folder))
+        if not told:
+            _code, plan = run([*install, "--dry-run"], cwd=target, env=env, timeout=left())
+            places = re.findall(r"Install location:\s*(.+)", plan)
+            if not all(os.path.isfile(os.path.join(place, "INSTALLATION_COMPLETE")) for place in places):
+                _say_fetching()
+        code, output = run(install, cwd=target, env=env, timeout=left())
+        if code:
+            raise Gap("browser_download", _cause(output))
+        code, output = run([node, "--input-type=module", "-e", SHOW], cwd=target, env=env, timeout=left())
     if code:
         raise _failure(output)
     (target / "ready.json").write_text(json.dumps({"key": target.name, "browser": output.strip().splitlines()[-1]}))
@@ -175,7 +208,7 @@ def _build(link, target, end):
 def ensure(*, deadline=None):
     """Prepare what this release still misses. Returns the `Gap` that is left, or None."""
     link = _link()
-    if link is None or os.environ.get("HARNESS_NO_NODE_INSTALL") == "1":
+    if link is None or _opted_out():
         return None
     target = _assets()
     try:
@@ -195,7 +228,7 @@ def ensure(*, deadline=None):
 def gap():
     """What this release still misses, as its last preparation left it; nothing is started or fetched."""
     link = _link()
-    if link is None or os.environ.get("HARNESS_NO_NODE_INSTALL") == "1":
+    if link is None or _opted_out():
         return None
     target = _assets()
     if _ready(target) and _ours(link) and link.exists():
@@ -203,7 +236,7 @@ def gap():
     node, npm, _env = _runtime()
     if not node:
         return Gap("node")
-    if not npm and not (target / "node_modules").is_dir():
+    if not npm and not _packages(target):
         return Gap("npm")
     try:
         record = json.loads((target.parent / "gap.json").read_text())
@@ -214,14 +247,18 @@ def gap():
     return Gap("unfinished")
 
 
-def line(found):
-    """The one sentence for a `Gap`, in the person's declared language."""
+def _text(name, **fields):
+    """One ``design_tools.*`` line in the person's declared language."""
     catalog = str(Path(__file__).resolve().parents[1] / "i18n")
     if catalog not in sys.path:
         sys.path.insert(0, catalog)
     import ui_text
-    return ui_text.translator()("design_tools.gap_" + found.reason,
-                                detail=f" ({found.detail})" if found.detail else "")
+    return ui_text.translator()("design_tools." + name, **fields)
+
+
+def line(found):
+    """The one sentence for a `Gap`."""
+    return _text("gap_" + found.reason, detail=f" ({found.detail})" if found.detail else "")
 
 
 def main(argv):
@@ -235,8 +272,11 @@ def main(argv):
         print("usage: design_tools_install.py node|gap", file=sys.stderr)
         return 64
     found = _failure(sys.stdin.read())
-    if _link() is None and found.reason in ("unfinished", "browser_download"):
-        found = Gap("checkout", str(_source()))
+    if found.reason in ("unfinished", "browser_download"):  # not prepared, and an update may not do it here
+        if _link() is None:
+            found = Gap("checkout", str(_source()))
+        elif _opted_out():
+            found = Gap("opted_out")
     print(line(gap() or found))
     return 0
 

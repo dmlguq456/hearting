@@ -32,6 +32,7 @@ the packages and headless Chromium once per `package-lock.json`, outside the rel
   release through one link, `<data root>/node_modules` beside `releases/`;
 - browser: Playwright's own cache (`~/.cache/ms-playwright`, on macOS
   `~/Library/Caches/ms-playwright`), which other projects share; nothing there is removed.
+  The tools start the file that was prepared, whatever `PLAYWRIGHT_BROWSERS_PATH` says later.
 
 They count as ready once the browser has drawn a page on this host. Until then each tool
 prints one line naming what is missing instead of a Node error, and `hearting verify`

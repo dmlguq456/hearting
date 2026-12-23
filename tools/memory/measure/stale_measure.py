@@ -140,8 +140,25 @@ def score(data):
     return report
 
 
+def still_shown(data, con):
+    """The same judged records as the store holds them now. One that was replaced, deleted or tagged as
+    found by search only no longer misleads by itself: it leaves the out-of-date count, and the whole
+    judged sample stays the denominator, so the share compares with the first one."""
+    live = {row[0] for row in con.execute("SELECT id FROM records WHERE status='active' "
+                                          "AND instr(COALESCE(tags,''),'\"reach:search-only:')=0")}
+    judged = [r for r in data["stale"] if r.get("verdict") in ("ok", "stale", "unknown")]
+    aside = collections.Counter(r["verdict"] for r in judged if r["id"] not in live)
+    stale = sum(r["verdict"] == "stale" for r in judged) - aside["stale"]
+    return {"replaced_or_put_aside": dict(aside), "stale_still_shown": common.share(stale, len(judged)),
+            "stale_still_shown_ci95": common.wilson(stale, len(judged))}
+
+
 def command_score(args):
-    common.emit(score(common.read_json(args.file)))
+    data = common.read_json(args.file)
+    report = score(data)
+    if args.db:
+        report["now"] = still_shown(data, common.open_readonly(args.db))
+    common.emit(report)
     return 0
 
 
@@ -154,6 +171,7 @@ def parser():
         one.set_defaults(handler=handler)
         if name == "score":
             one.add_argument("file", help="judged sample file")
+            one.add_argument("--db", help="also count what this store still shows of the judged records")
             continue
         one.add_argument("--db", default=common.default_db())
         one.add_argument("--today", help="date the expiry rules are read at (default today)")

@@ -348,12 +348,12 @@ grep -q '\[WARN\] working-bloat' /tmp/doctor_bloat.out \
   || bad "doctor working-bloat 미검출: $(cat /tmp/doctor_bloat.out)"
 raw_delete_like 'bloat_%' >/dev/null
 
-# ⑥ durable soft-ceiling
+# ⑥ (retired) the durable count has no ceiling: nothing followed the warning
 for i in $(seq 1 81); do seed "dur_$i" durable project lesson "$PKEY" 1 "$TODAY" "durable body $i" >/dev/null; done
 python3 "$MEM" doctor >/tmp/doctor_durable.out
-grep -q '\[WARN\] durable-ceiling' /tmp/doctor_durable.out \
-  && ok "doctor: durable 81건 > soft-ceiling(80) → durable-ceiling WARN" \
-  || bad "doctor durable-ceiling 미검출: $(cat /tmp/doctor_durable.out)"
+grep -q 'durable-ceiling\|soft ceiling 80' /tmp/doctor_durable.out \
+  && bad "doctor: durable 건수 경고가 다시 생김: $(cat /tmp/doctor_durable.out)" \
+  || ok "doctor: durable 81건이어도 건수 경고 없음"
 raw_delete_like 'dur_%' >/dev/null
 
 # ⑦ graveyard parity — graveyard 에 있는 id 가 DB 에도 생존

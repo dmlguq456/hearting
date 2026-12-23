@@ -7,15 +7,14 @@ other line keeps its bytes.  A missing file starts with the rule's head, and the
 The write holds ``.backlog.md.lock`` (waiting ``LOCK_WAIT`` at most), keeps the bytes it replaces in ``.backlog.md.bak`` (one copy) and
 swaps the file whole, starting over from the file's new bytes when they changed after it read them (a hand edit is not lost).
 
-A correction the person asked for (artifact-path-contract U11a) may carry ``verify:`` (what counts as done), ``route:`` lines (the
-registered work, newest last) and stamped ``correction:`` lines (the person saying it again): ``add --verify --route``, ``link``,
-``note --correction``, and ``add`` with the same title again, wherever it is written, which joins the one open job.  ``evidence``
-shows whether the linked work itself completed after that, and ``close`` writes the same on the ``closed:`` line.  Neither holds a job back.
+A job the person's words started (artifact-path-contract U11a) is done when it is seen working where they met it, not when it is
+installed: ``close`` keeps it in the file with an ``installed:`` line and shows those words, ``close --seen`` closes it at once, and the
+next write after ``B.INSTALLED_DAYS`` moves the ones no one spoke of again.  ``add`` shows the installed jobs a new one may be, with what
+was done; ``note --correction``, ``add`` under the same title and ``link`` to new work open that job again with it.
 """
 import argparse
 import datetime
 import fcntl
-import json
 import os
 import re
 import shlex
@@ -107,149 +106,33 @@ def _block(args, today):
 
 ROUTE_ID = re.compile(r"rt-[0-9a-f]{8,64}")
 _VERIFY_LINE = re.compile(r"  verify:\s*(.*?)\s*$")
-_ROUTE_LINE = re.compile(r"  route:\s*(rt-[0-9a-f]{8,64})\b(?:.*?·\s*linked\s+(\S+))?")
+_ROUTE_LINE = re.compile(r"  route:\s*(rt-[0-9a-f]{8,64})\b")
 _CORRECTION_LINE = re.compile(r"  correction:\s*(.*?)\s*·\s*at\s+(\S+)\s*$")
+_INSTALLED_LINE = re.compile(r"\s+installed:\s*(.*?)\s*$")
 
 
-def _stamp_utc(when=None):
-    return f"{when or datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+def _stamp_utc():
+    return f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
 
 
 def _route_line(route_id):
     return f"  route: {route_id} · linked {_stamp_utc()}"
 
 
-def _parse_utc(value):
-    try:
-        moment = datetime.datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return moment if moment.tzinfo else None
-
-
 def _found(pattern, block):
     return [found for found in (pattern.match(raw.rstrip("\r\n")) for raw in block[1:]) if found]
 
 
-def _cycle_document(root, record):
-    """The sealed manifest of one producer cycle, or None when it cannot be read."""
-    try:
-        import artifact_producer_store as store
-        path = store._record_cycle_manifest_path(root, record)
-        value = json.loads(path.read_text(encoding="utf-8")) if path else None
-    except Exception:
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def route_completion(root, record, route_id):
-    """When ``route_id`` itself completed this cycle, or None.
-
-    A cycle another route continues is closed again by that route (§45 D-127) while the record's ``completion.at`` keeps the first
-    completion.  So the route's own events decide: its ``cycle.completed``, else its ``route.terminal.recorded`` in a cycle now
-    completed that it did not abandon.  Only when the manifest cannot be read does ``completion.at`` stand, for the route that
-    began the cycle."""
-    document = _cycle_document(root, record)
-    if document is None:
-        return _parse_utc((record.get("completion") or {}).get("at")) if record.get("route_id") == route_id else None
-    completed, terminal, abandoned = [], [], False
-    for event in document.get("events") or ():
-        if not isinstance(event, dict) or (at := _parse_utc(event.get("recorded_at"))) is None:
-            continue
-        by, kind = (event.get("provenance") or {}).get("producer_route_id"), event.get("event_type")
-        if kind == "cycle.completed" and by == route_id:
-            completed.append(at)
-        elif kind == "cycle.abandoned" and by == route_id:
-            abandoned = True
-        elif kind == "route.terminal.recorded" and route_id in ((event.get("payload") or {}).get("route_id"), by):
-            terminal.append(at)
-    if not completed and not abandoned and (document.get("cycle") or {}).get("state") == "completed":
-        completed = terminal
-    return max(completed, default=None)
-
-
-def route_evidence(root, route_id):
-    """``{"cycle", "state", "cycle_state", "completed_at"}`` of the cycle this route writes, or None when it has none.  It only reads.
-
-    The cycle is ``artifact_producer_routes.route_cycle_for``'s (its own, or its verified lineage's), else one the route began."""
-    try:
-        import artifact_producer_routes as routes
-        found = routes.route_cycle_for(root, json.loads((root / ".runtime" / "routes" / f"{route_id}.json").read_text(encoding="utf-8")))
-        records = [found] if found else []
-    except Exception:
-        records = []
-    if not records:
-        try:
-            import artifact_producer_store as store
-            records = store.list_cycle_records(root, route_ids={route_id})
-        except Exception:
-            records = []
-    rows = []
-    for record in records:
-        row = {"cycle": record.get("cycle_id"), "state": record.get("state"), "cycle_state": record.get("cycle_state"), "completed_at": None}
-        if row["state"] == "open":
-            return row          # (the work is still going on: nothing earlier stands for it)
-        if (row["state"], row["cycle_state"]) == ("sealed", "completed"):
-            row["completed_at"] = route_completion(root, record, route_id)
-        rows.append(row)
-    return max(rows, key=lambda row: row["completed_at"].timestamp() if row["completed_at"] else 0.0, default=None)
-
-
-def job_result(root, block):
-    """``(confirmed, words)`` for a job with a ``verify:`` line, from its own lines and the work linked last; None for any other job.
-
-    Confirmed is that work's own completion, after it was linked and after the last ``correction:``.  A promise, a memory written,
-    an answer received or an earlier completion is none.  It only says so: no job is held back by it."""
-    if not _found(_VERIFY_LINE, block):
-        return None
-    routes = _found(_ROUTE_LINE, block)
-    if not routes:
-        return False, "not confirmed: no registered work is linked"
-    route_id, linked = routes[-1].group(1), _parse_utc(routes[-1].group(2))
-    corrected = max(filter(None, (_parse_utc(said.group(2)) for said in _found(_CORRECTION_LINE, block))), default=None)
-    try:
-        row = route_evidence(root, route_id)
-    except Exception:       # (a broken record is a result not known, not a job that cannot be closed)
-        return False, f"not confirmed: the record of route {route_id} could not be read"
-    if row is None:
-        why = f"route {route_id} has no producer cycle"
-    elif row["state"] == "open":
-        why = f"route {route_id} is still running (cycle {row['cycle']})"
-    elif (row["state"], row["cycle_state"]) != ("sealed", "completed"):
-        why = f"route {route_id} ended without a completion (cycle {row['cycle']} {row['cycle_state'] or row['state']})"
-    elif row["completed_at"] is None:
-        why = f"cycle {row['cycle']} records no completion of route {route_id} itself"
-    elif linked is None:
-        why = f"the route: line of {route_id} does not say when it was linked"
-    elif row["completed_at"] < linked:
-        why = f"route {route_id} completed before it was linked to this job"
-    elif corrected is not None and row["completed_at"] <= corrected:
-        why = f"route {route_id} completed {_stamp_utc(row['completed_at'])}, before the last correction ({_stamp_utc(corrected)})"
-    else:
-        return True, f"confirmed by linked work {route_id} (cycle {row['cycle']}, {_stamp_utc(row['completed_at'])})"
-    return False, "not confirmed: " + why
-
-
-class _Unchanged(Exception):
-    """A block operation with nothing new to write."""
-
-
-def _compose(old, args, campaign, topic, now, path):
-    """``old`` with the job put in, and its reading: ``(bytes, parsed)``, or ``(None, parsed)`` when the job is already open there."""
-    text = old.decode("utf-8", "surrogateescape")
+def _compose(text, args, campaign, topic, now, path):
+    """``text`` with the job put in, or None when the job is already open there."""
     lines = text.splitlines(keepends=True) if text.strip() else []
     before = B.parse(text.splitlines() if lines else [])
     here = [job for heading, job in B.jobs(before) if heading == campaign and job["topic"] == topic]
     if any(job["title"].strip() == args.title for job in here):
-        return None, before
+        return None
     if not lines:
         lines = ["# Backlog\n", f"갱신 {now:%Y-%m-%d %H:%M}\n"]
-    for i, (part, _name) in enumerate(_shape(lines)):
-        if part == "h2":
-            break
-        if part == "text" and B._stamp(lines[i]):
-            lines[i] = lines[i].replace(B._stamp(lines[i])[1], f"{now:%Y-%m-%d %H:%M}", 1)
-            break
+    _refresh_stamp(lines, now)
     at, heads = _place(lines, campaign, topic)
     new = heads + _block(args, now.date().isoformat())
     eol = next((line[len(line.rstrip("\r\n")):] for line in reversed(lines[:at]) if line.endswith("\n")), "\n")
@@ -258,10 +141,10 @@ def _compose(old, args, campaign, topic, now, path):
     result = "".join(lines[:at]) + piece + "".join(lines[at:])
     after = B.parse(result.splitlines())
     landed = [job for heading, job in B.jobs(after) if heading == campaign and job["topic"] == topic]
-    if len(landed) != len(here) + 1 or B.counts(after)["total"] != B.counts(before)["total"] + 1:
+    if len(landed) != len(here) + 1 or len(B.jobs(after)) != len(B.jobs(before)) + 1:
         raise SystemExit(f"backlog: the new job would not be read where it was put in {path} "
                          "(look at the heading names and code fences); nothing written")
-    return result.encode("utf-8", "surrogateescape"), after
+    return result
 
 
 def _hold(lock):
@@ -294,67 +177,156 @@ def _read(path):
         return None, None
 
 
-def add(args):
-    from artifact_entrance import MAX_BACKLOG_BYTES     # (the readers' limit: the panel and the entrance read this much of it)
+def _write(change, closing=False):
+    """Write what ``change(text, closed text, path, now)`` makes of the two files, and say it with the numbers left.  It gives ``(text or None for
+    nothing to write, closed text, what to say, the titles it showed or touched)``; the other installed jobs whose days are over move with it.
+
+    One lock, one ``.bak`` copy of each file and a whole-file swap; the closed file is read only when a job goes there and is replaced first,
+    so a failed closed write leaves backlog.md untouched."""
     (root := _root()).mkdir(parents=True, exist_ok=True)
-    path, backup, now = root / NAME, root / f".{NAME}.bak", datetime.datetime.now()
-    campaign, topic = (args.campaign or "").strip() or "Unassigned", " ".join((args.topic or "").split()) or None
-    place = f"{campaign} / {topic or 'No topic'}"
-    backup_warning = ""
+    path, closed_path, now, warning = root / NAME, root / CLOSED_NAME, datetime.datetime.now(), ""
     with open(root / f".{NAME}.lock", "a") as lock:
         _hold(lock)
         for _try in range(TRIES):
             old, version = _read(path)
-            if joined := _open_correction(old or b"", args):
-                break
-            result, parsed = _compose(old or b"", args, campaign, topic, now, path)
-            if result is None:
-                return f'"{args.title}" is already open in {path} under {place}; nothing added.', parsed
-            mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
-            staged = []
+            text = (old or b"").decode("utf-8", "surrogateescape")
+            late = any(_overdue(text, now))
             try:
-                if old is not None:
-                    staged.append(_stage(backup, old, mode))
-                staged.append(_stage(path, result, mode))
-                if _read(path) != (old, version) or _file_version(path) != version:
+                cold, cversion = _read(closed_path) if closing or late else (None, None)
+            except (OSError, SystemExit):
+                if closing:
+                    raise
+                late, cold, cversion = False, None, None    # (a closed file that cannot take them holds no other write back)
+            before = (cold or b"").decode("utf-8", "surrogateescape")
+            result, closed, said, shown = change(text, before, path, now)
+            if result is None:
+                result = text
+                break
+            result, closed = _sweep(result, closed, now, shown) if late else (result, closed)
+            mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
+            closed_mode, staged = cversion[0] if cversion is not None else mode, []
+
+            def stage(target, payload, bits):
+                staged.append(_stage(target, payload, bits))
+                return staged[-1], target
+            try:
+                copies = [stage(root / f".{name}.bak", was, bits) for name, was, bits, moved in
+                          ((NAME, old, mode, True), (CLOSED_NAME, cold, closed_mode, closed != before)) if moved and was is not None]
+                swaps = [stage(target, new.encode("utf-8", "surrogateescape"), bits) for target, new, bits, moved in
+                         ((closed_path, closed, closed_mode, closed != before), (path, result, mode, True)) if moved]
+                if _read(path) != (old, version) or _file_version(path) != version \
+                        or (closing or late) and (_read(closed_path) != (cold, cversion) or _file_version(closed_path) != cversion):
                     continue
                 # A hand edit can still land between this last check and the rename.
-                os.replace(staged[-1], path)
-                staged.pop()
-                if staged:
-                    backup_tmp = staged.pop()  # Keep the staged recovery copy if its rename fails.
+                for tmp, target in swaps:
+                    os.replace(tmp, target)
+                    staged.remove(tmp)
+                for tmp, target in copies:  # Keep each staged recovery copy if its rename fails.
+                    staged.remove(tmp)
                     try:
-                        os.replace(backup_tmp, backup)
+                        os.replace(tmp, target)
                     except OSError:
-                        backup_warning = f" Warning: backup {backup} was not updated. Previous contents are in {backup_tmp}."
+                        warning += f" Warning: backup {target} was not updated. Previous contents are in {tmp}."
                 break
             finally:
                 for tmp in staged:
                     Path(tmp).unlink(missing_ok=True)
         else:
             raise SystemExit(f"backlog: {path} kept changing while this job was put in (is it being edited?); nothing written")
-    if joined:
-        said, parsed = _block_op(joined)
-        return f'"{args.title}" is already open in {path}; no second job added. {said}', parsed
-    said = f'Added "{args.title}" to {path}' if old is not None else f'Created {path} and added "{args.title}"'
-    said += f" under {place}.{_unregistered(root, args.route)}"
-    if len(result) > MAX_BACKLOG_BYTES:
-        said += f" The file is over the {MAX_BACKLOG_BYTES >> 20} MiB the panel reads, so jobs past it do not show there: close finished ones."
-    return said + backup_warning, parsed
+    from artifact_entrance import MAX_BACKLOG_BYTES     # (the readers' limit: the panel and the entrance read this much of it)
+    if len(result.encode("utf-8", "surrogateescape")) > MAX_BACKLOG_BYTES:
+        warning = f" The file is over the {MAX_BACKLOG_BYTES >> 20} MiB the panel reads, so jobs past it do not show there: close finished ones." + warning
+    first, _line, more = said.partition("\n")
+    return f"{first}{warning} Backlog: {B.counted(B.parse(result.splitlines()))}." + (f"\n{more}" if more else "")
 
 
-def _open_correction(old, args):
-    """The ``link`` that puts this ``add`` into the one open job it repeats, or None: that exact title is open once, wherever it
-    is written, and the request or that job names what counts as done.  Its ``--note`` is then the person saying it again, unless
-    the job already opens with it (the same command run twice)."""
-    lines = old.decode("utf-8", "surrogateescape").splitlines(keepends=True)
+def _job(block):
+    """What the reader makes of one job's lines."""
+    return B.jobs(B.parse(["##", *"".join(block).splitlines()], memo=True))[0][1]
+
+
+def _overdue(text, now, shown=()):
+    """``(start, end)`` of the installed jobs whose days are over, but the ones just ``shown`` or touched."""
+    lines = text.splitlines(keepends=True) if "installed:" in text else []
+    for start, end in _job_blocks(lines):
+        since = _job(lines[start:end])["installed"]
+        if since and lines[start][2:].strip() not in shown and (now.date() - datetime.date.fromisoformat(since[0])).days >= B.INSTALLED_DAYS:
+            yield start, end
+
+
+def _sweep(text, closed, now, shown):
+    """The two files with those jobs moved: no one spoke of them again."""
+    while late := next(_overdue(text, now, shown), None):
+        said = _notice_translator()("backlog.closed.unsaid", days=B.INSTALLED_DAYS)
+        try:
+            text, closed = _to_closed(text.splitlines(keepends=True), *late, closed, said, now)
+        except SystemExit:
+            break
+    return text, closed
+
+
+def add(args):
+    campaign, topic = (args.campaign or "").strip() or "Unassigned", " ".join((args.topic or "").split()) or None
+
+    def change(text, closed, path, now):
+        if again := _same_job(text, args):
+            result, closed, said, shown = _change_block(text, closed, again, path, now)
+            return result, closed, f'"{args.title}" is already in {path}; no second job added. {said}', shown
+        place = f"{campaign} / {topic or 'No topic'}"
+        if (result := _compose(text, args, campaign, topic, now, path)) is None:
+            return None, closed, f'"{args.title}" is already open in {path} under {place}; nothing added.', ()
+        said = f'Added "{args.title}" to {path}' if path.exists() else f'Created {path} and added "{args.title}"'
+        near = _installed_like(text, args, topic)
+        return (result, closed, f"{said} under {place}.{_unregistered(path.parent, args.route)}{_again(near, args)}",
+                [job["title"].strip() for job in near])
+    return _write(change)
+
+
+def _same_job(text, args):
+    """The change that puts this ``add`` into the one job it repeats, or None: that exact title stands once, wherever it is written, and it is
+    installed, or the request or that job names what counts as done.  Its ``--source`` is the person saying it again only where it names them
+    and is not what the job began with (the same command run twice).  Its ``--note`` is a note, never the person's words."""
+    lines = text.splitlines(keepends=True)
     same = [lines[start:end] for start, end in _job_blocks(lines) if lines[start][2:].strip() == args.title]
-    if len(same) != 1 or not (args.verify or args.route or _found(_VERIFY_LINE, same[0])):
+    if len(same) != 1 or not ((job := _job(same[0]))["installed"] or args.verify or args.route or _found(_VERIFY_LINE, same[0])):
         return None
-    first = next((noted.group(1).strip() for raw in same[0][1:] if (noted := B._MEMO.match(raw.strip()))), None)
-    retried = args.note and args.note.splitlines()[0].strip() == first
+    kept = [job["source"]] * (not job["installed"]) + [memo.group(1).strip() for raw in same[0][1:] if (memo := B._MEMO.match(raw.strip()))]
+    source, note = (value if value and value.splitlines()[0].strip() not in kept else None for value in (args.source, args.note))
     return argparse.Namespace(command="link", title=args.title, exact=True, verify=args.verify, route=args.route,
-                              correction=None if retried else args.note)
+                              correction=source if source and B.PERSON.search(source) else None, note=note and " ".join(note.split()))
+
+
+def _pairs(text):
+    """The pairs of letters in the words of ``text`` (a word of ASCII letters whole): what two titles are compared by."""
+    return {pair for word in re.findall(r"[a-z0-9]{2,}|[^\W\d_a-z]{2,}", text.casefold())
+            for pair in ([word] if word.isascii() else [word[i:i + 2] for i in range(len(word) - 1)])}
+
+
+def _installed_like(text, args, topic):
+    """At most three installed jobs this one may be again: those of its topic, then, where the person said it, the nearest titles.  Which one it
+    is, if any, is the session's to judge: words alone do not tell (12-23: of eight known repeats the first job was among the three for five)."""
+    mine, rows = _pairs(f"{args.title} {topic or ''}"), []
+    for _heading, job in B.jobs(B.parse(text.splitlines(), memo=True)):
+        theirs = _pairs(f"{job['title']} {job['topic'] or ''}")
+        same = bool(topic) and B.area_key(job["topic"] or "") == B.area_key(topic)
+        if job["installed"] and (same or B.PERSON.search(args.source or "") and mine & theirs):
+            rows.append((not same, -len(mine & theirs) / (len(mine) + len(theirs) or 1), job["at"], job))
+    return [row[-1] for row in sorted(rows, key=lambda row: row[:3])[:3]]
+
+
+def _done_then(job):
+    return f"installed {job['installed'][0]}: {job['installed'][1] or job['memo'] or '(nothing written)'}"
+
+
+def _again(near, args):
+    """Those jobs with what was done then, and how one opens again: with the person's words only where this ``add`` brought them."""
+    if not near:
+        return ""
+    opens = "note '<that title>' '<their words>' --correction" if B.PERSON.search(args.source or "") else "state '<that title>' ready --note '<what was seen>'"
+    return ("\nInstalled and not seen working yet. Is this the same thing again?"
+            + "".join(f'\n  - "{job["title"].strip()}": {then if len(then := _done_then(job)) <= 300 else then[:299] + "…"}' for job in near)
+            + f"\nIf so, open that one and fold this one: hearting run backlog {opens}"
+            + f" && hearting run backlog close {shlex.quote(args.title)} --seen 'the same as <that title>'")
 
 
 def _unregistered(root, route_id):
@@ -413,7 +385,7 @@ def _headings_of(lines, start):
     return campaign, topic
 
 
-def _note_line(block, text, eol):
+def _note_line(block, text):
     """The next ``note``/``noteN`` line for a block (a bare ``note:`` counts as note 1)."""
     numbers = []
     for raw in block[1:]:
@@ -421,16 +393,32 @@ def _note_line(block, text, eol):
         if matched:
             numbers.append(int(matched.group(1) or 1))
     label = "note" if not numbers else f"note{max(numbers) + 1}"
-    return f"  {label}: {text}{eol}"
+    return f"  {label}: {text}"
+
+
+def _put(block, new):
+    """``block`` with the lines ``new`` at its end."""
+    eol = _eol_of(block[-1])
+    return block[:-1] + [block[-1].rstrip("\r\n") + eol] + [line + eol for line in new]
+
+
+def _reopened(block):
+    """``block`` open again: what was installed then stays in it as a note."""
+    out = [raw for raw in block if not _INSTALLED_LINE.match(raw)]
+    for then in _found(_INSTALLED_LINE, block):
+        out = _put(out, [_note_line(out, f"installed {then.group(1)}")])
+    return out
 
 
 def _link_lines(block, args):
-    """``block`` with what ``args`` adds to a correction: a criterion where there is none, the person's words again, the work.
+    """``block`` open again with what ``args`` adds: a criterion where there is none, the person's words again, the work that takes it on.
 
     Words said before keep one line with the new time (it has not held since), and so does a route linked again after another."""
-    eol, out, new = _eol_of(block[-1]), list(block), []
+    out, new = _reopened(block), []
     if args.verify and not _found(_VERIFY_LINE, block):
         new.append(f"  verify: {args.verify}")
+    if args.note:
+        new.append(_note_line(out, args.note))
     if words := " ".join((args.correction or "").split()):
         out = [raw for raw in out if not ((said := _CORRECTION_LINE.match(raw.rstrip("\r\n"))) and said.group(1) == words)]
         new.append(f"  correction: {words} · at {_stamp_utc()}")
@@ -438,11 +426,7 @@ def _link_lines(block, args):
     if args.route and linked[-1:] != [args.route]:
         out = [raw for raw in out if not ((found := _ROUTE_LINE.match(raw)) and found.group(1) == args.route)]
         new.append(_route_line(args.route))
-    if not new:
-        raise _Unchanged
-    if not out[-1].endswith("\n"):
-        out[-1] += eol
-    return out + [line + eol for line in new]
+    return _put(out, new) if new else out
 
 
 def _refresh_stamp(lines, now):
@@ -454,180 +438,98 @@ def _refresh_stamp(lines, now):
             break
 
 
-def _compose_block(old, cold, args, today, now, path, closed_path):
-    """``old`` (and ``cold`` for a close) with one job-block operation applied.
+def _to_closed(lines, start, end, closed, said, now):
+    """``(text, closed text)`` with the job at ``start`` moved to the end of the closed file under its headings and a ``closed:`` line."""
+    block, title = lines[start:end], lines[start][2:].strip()
+    campaign, topic = _headings_of(lines, start)
+    lines = lines[:start] + lines[end:]
+    heading = next((k for k in range(start - 1, -1, -1) if lines[k].strip() == topic), None) if topic else None
+    if heading is not None:
+        after = heading + 1
+        while after < len(lines) and not lines[after].strip():
+            after += 1
+        if after >= len(lines) or not lines[after].startswith("- "):
+            del lines[heading:after]
+    closed_lines = closed.splitlines(keepends=True)
+    last_campaign = last_topic = None
+    for raw in closed_lines:
+        stripped = raw.strip()
+        if stripped.startswith("## "):
+            last_campaign, last_topic = stripped, None
+        elif stripped == "###" or stripped.startswith("### "):
+            last_topic = stripped if stripped != "###" else None
+    want_campaign, want_topic = campaign or "## Unassigned", topic or "###"
+    additions = [""] if closed_lines else [want_campaign, "", want_topic, ""]
+    if closed_lines and (last_campaign, last_topic) != (want_campaign, want_topic):
+        additions = ([] if last_campaign == want_campaign else ["", want_campaign]) + ["", want_topic, ""]
+    eol = _eol_of(closed_lines[-1]) if closed_lines else "\n"
+    moved = _put(block, [f"  closed: {now.date()}" + (f" {said}" if said else "")])
+    result = closed + ("" if not closed or closed.endswith("\n") else "\n") + "".join(line + eol for line in additions) + "".join(moved)
+    if _titled(result, title) != _titled(closed, title) + 1:
+        raise SystemExit(f"backlog: the closed job would not be read in {CLOSED_NAME}; nothing written")
+    return "".join(lines), result
 
-    Returns ``(backlog bytes, closed bytes or None, parsed after, full title)``.
-    Raises SystemExit (nothing written) when the title prefix does not match
-    exactly one job, the job has no ``state:`` line to change, or the result
-    would not be read back as intended. Bytes outside the job block (and the
-    one ``갱신`` stamp) are unchanged.
-    """
-    text = old.decode("utf-8", "surrogateescape")
+
+def _titled(text, title):
+    return sum(job["title"].strip() == title for _heading, job in B.jobs(B.parse(text.splitlines())))
+
+
+def _change_block(text, closed, args, path, now):
+    """close / state / note / link on the one job the title names, as ``_write`` takes a change.
+
+    Raises SystemExit (nothing written) when the title prefix does not match exactly one job, the job has no ``state:`` line to change, or the
+    result would not be read back as intended.  Bytes outside the job (and the one ``갱신`` stamp) are unchanged."""
     lines = text.splitlines(keepends=True)
     start, end, title = _find_one(lines, args.title, path, exact=getattr(args, "exact", False))
-    block = lines[start:end]
-    closed_bytes = None
-    if args.command == "close":
-        eol = _eol_of(block[-1]) if block else "\n"
-        args.result = job_result(path.parent, block)
-        said = " · ".join(part for part in (args.text, args.result and args.result[1]) if part)
-        closed_line = f"  closed: {today}" + (f" {said}" if said else "") + eol
-        campaign, topic = _headings_of(lines, start)
-        new_lines = lines[:start] + lines[end:]
-        if topic:
-            heading = next((k for k in range(min(start, len(new_lines)) - 1, -1, -1)
-                            if new_lines[k].rstrip("\r\n").strip() == topic), None)
-            if heading is not None:
-                after = heading + 1
-                while after < len(new_lines) and not new_lines[after].strip():
-                    after += 1
-                if after >= len(new_lines) or not new_lines[after].startswith("- "):
-                    del new_lines[heading:after]
-        lines = new_lines
-        closed_text = cold.decode("utf-8", "surrogateescape") if cold else ""
-        closed_lines = closed_text.splitlines(keepends=True)
-        ceol = _eol_of(closed_lines[-1]) if closed_lines else "\n"
-        last_campaign = last_topic = None
-        for raw in closed_lines:
-            stripped = raw.strip()
-            if stripped.startswith("## "):
-                last_campaign, last_topic = stripped, None
-            elif stripped == "###":
-                last_topic = None
-            elif stripped.startswith("### "):
-                last_topic = stripped
-        want_campaign = campaign or "## Unassigned"
-        want_topic = topic or "###"
-        additions = []
-        if closed_lines:
-            if last_campaign != want_campaign:
-                additions += ["", want_campaign]
-                last_topic = None
-            if want_topic != last_topic:
-                additions += ["", want_topic]
-            additions += [""]
-        else:
-            additions += [want_campaign, "", want_topic, ""]
-        piece = "".join(line + ceol for line in additions)
-        moved = "".join(block)
-        if moved and not moved.endswith("\n"):
-            moved += ceol
-        piece += moved + closed_line
-        closed_bytes = (cold or b"") + (b"\n" if cold and not cold.endswith(b"\n") else b"") \
-            + piece.encode("utf-8", "surrogateescape")
-        closed_after = B.parse(closed_bytes.decode("utf-8", "surrogateescape").splitlines())
-        landed = [job for _heading, job in B.jobs(closed_after) if job["title"].strip() == title]
-        if len(landed) != 1:
-            raise SystemExit(f"backlog: the closed job would not be read in {closed_path}; nothing written")
+    block, moves = lines[start:end], False
+    job = _job(block)
+    if args.command == "close" and (args.seen or not job["said"] or not B.INSTALLED_DAYS):
+        moves, said = True, f'Closed "{title}" from {path} into {path.parent / CLOSED_NAME}.'
+    elif args.command == "close":
+        ask = _ask(block, job, title)
+        if job["installed"] and (args.text or job["installed"][1]) == job["installed"][1]:
+            return None, closed, f'"{title}" already stands as installed {job["installed"][0]} in {path}; nothing written.{ask}', ()
+        block = _reopened(block)
+        block[0:1] = _put(block[:1], [f"  installed: {now.date()}" + (f" {args.text}" if args.text else "")])
+        said = f'"{title}" stays in {path} as installed, for {B.INSTALLED_DAYS} days or until it is seen working.{ask}'
     elif args.command == "state":
-        at = next((i for i in range(start + 1, end) if lines[i].rstrip("\r\n").strip().startswith("state:")), None)
-        if at is None:
+        block = _reopened(block)
+        at = next((i for i, raw in enumerate(block) if i and raw.strip().startswith("state:")), None)
+        if at is not None:
+            block[at] = f"  state: {args.state}" + _eol_of(block[at])
+        elif job["installed"]:
+            block[0:1] = _put(block[:1], [f"  state: {args.state}"])
+        else:
             raise SystemExit(f'backlog: "{title}" has no state: line to change; nothing written')
-        eol = _eol_of(lines[at])
-        lines[at] = f"  state: {args.state}" + eol
-        if args.note:
-            lines.insert(end, _note_line(block, args.note, eol))
-    elif args.command == "link":
-        try:
-            lines[start:end] = _link_lines(block, args)
-        except _Unchanged:
-            raise _Unchanged(f'"{title}" already holds this; nothing written.', B.parse(text.splitlines())) from None
-    else:  # note
-        lines.insert(end, _note_line(block, args.note, _eol_of(block[-1]) if block else "\n"))
-    _refresh_stamp(lines, now)
-    result = "".join(lines).encode("utf-8", "surrogateescape")
-    after = B.parse(result.decode("utf-8", "surrogateescape").splitlines())
-    totals = B.counts(after)["total"]
-    before_total = B.counts(B.parse(text.splitlines()))["total"]
-    here = B.jobs(after)
-    if args.command == "close":
-        if totals != before_total - 1 or [job for _h, job in here if job["title"].strip() == title]:
-            raise SystemExit("backlog: the job would not leave the open file cleanly; nothing written")
-    elif totals != before_total or len([job for _h, job in here if job["title"].strip() == title]) != 1:
-        raise SystemExit("backlog: the job would not be read where it was kept; nothing written")
-    return result, closed_bytes, after, title
-
-
-def _block_op(args):
-    """close / state / note / link under the same lock, .bak copies and whole-file swap as ``add``:
-    the closed file is replaced first, so a failed closed write leaves backlog.md untouched."""
-    (root := _root()).mkdir(parents=True, exist_ok=True)
-    path, closed_path = root / NAME, root / CLOSED_NAME
-    backup, closed_backup = root / f".{NAME}.bak", root / f".{CLOSED_NAME}.bak"
-    now = datetime.datetime.now()
-    warning = ""
-    with open(root / f".{NAME}.lock", "a") as lock:
-        _hold(lock)
-        for _try in range(TRIES):
-            old, version = _read(path)
-            cold, cversion = _read(closed_path)
-            try:
-                result, closed_result, parsed, title = _compose_block(
-                    old or b"", cold, args, now.date().isoformat(), now, path, closed_path)
-            except _Unchanged as same:
-                return same.args
-            mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
-            closed_mode = cversion[0] if cversion is not None else mode
-            staged = []
-            backups = []
-            try:
-                if old is not None:
-                    tmp = _stage(backup, old, mode)
-                    staged.append(tmp)
-                    backups.append((tmp, backup))
-                if cold is not None:
-                    tmp = _stage(closed_backup, cold, closed_mode)
-                    staged.append(tmp)
-                    backups.append((tmp, closed_backup))
-                closed_tmp = None
-                if closed_result is not None:
-                    closed_tmp = _stage(closed_path, closed_result, closed_mode)
-                    staged.append(closed_tmp)
-                back_tmp = _stage(path, result, mode)
-                staged.append(back_tmp)
-                if _read(path) != (old, version) or _file_version(path) != version \
-                        or _read(closed_path) != (cold, cversion) or _file_version(closed_path) != cversion:
-                    continue
-                if closed_tmp is not None:
-                    os.replace(closed_tmp, closed_path)
-                    staged.remove(closed_tmp)
-                os.replace(back_tmp, path)
-                staged.remove(back_tmp)
-                for tmp, dest in backups:  # Keep each staged recovery copy if its rename fails.
-                    staged.remove(tmp)
-                    try:
-                        os.replace(tmp, dest)
-                    except OSError:
-                        warning += f" Warning: backup {dest} was not updated. Previous contents are in {tmp}."
-                break
-            finally:
-                for tmp in staged:
-                    Path(tmp).unlink(missing_ok=True)
-        else:
-            raise SystemExit(f"backlog: {path} kept changing while this job was put in (is it being edited?); nothing written")
-    if args.command == "close":
-        said = f'Closed "{title}" from {path} into {closed_path}.' + (f" Result {args.result[1]}." if args.result else "")
-    elif args.command == "state":
+        block = _put(block, [_note_line(block, args.note)]) if args.note else block
         said = f'Set "{title}" to state: {args.state} in {path}.'
     elif args.command == "link":
-        said = f'Updated "{title}" in {path}.{_unregistered(root, args.route)}'
+        new = _link_lines(block, args)
+        if new == block:
+            return None, closed, f'"{title}" already holds this; nothing written.', ()
+        said = (f'Opened "{title}" again in {path}. Done before: {_done_then(job)}.' if job["installed"] else f'Updated "{title}" in {path}.') + _unregistered(path.parent, args.route)
+        block = new
+    else:  # note
+        block, said = _put(block, [_note_line(block, args.note)]), f'Added a note to "{title}" in {path}.'
+    if moves:
+        result, closed = _to_closed(lines, start, end, closed, " · ".join(part for part in (args.text, args.seen and f"seen: {args.seen}") if part), now)
     else:
-        said = f'Added a note to "{title}" in {path}.'
-    return said + warning, parsed
+        result = "".join(lines[:start] + block + lines[end:])
+    lines = result.splitlines(keepends=True)
+    _refresh_stamp(lines, now)
+    result = "".join(lines)
+    before, after = (len(B.jobs(B.parse(value.splitlines()))) for value in (text, result))
+    if after != before - moves or _titled(result, title) != 1 - moves:
+        raise SystemExit("backlog: the job would not be read where it was kept; nothing written" if not moves
+                         else "backlog: the job would not leave the open file cleanly; nothing written")
+    return result, closed, said, [title]
 
 
-def evidence(args):
-    """``evidence TITLE``: what counts as done, what the person said again, the linked work and the result so far.  It only reads."""
-    root = _root()
-    path = root / NAME
-    lines = (_read(path)[0] or b"").decode("utf-8", "surrogateescape").splitlines(keepends=True)
-    start, end, title = _find_one(lines, args.title, path)
-    block = lines[start:end]
-    out = [f"job: {title}"] + [raw.strip() for raw in block[1:]
-                               if any(pattern.match(raw.rstrip("\r\n")) for pattern in (_VERIFY_LINE, _CORRECTION_LINE, _ROUTE_LINE))]
-    result = job_result(root, block)
-    return "\n".join(out + [f"result: {result[1] if result else 'this job has no verify: line'}"])
+def _ask(block, job, title):
+    """What the person said, what counts as done, and the command that closes the job once it is seen working there."""
+    done = _found(_VERIFY_LINE, block)
+    return (f"\nThe person said: {job['said']}" + (f"\nDone means: {done[-1].group(1)}" if done else "")
+            + f"\nSeen working where they met it? hearting run backlog close {shlex.quote(title)} --seen '<what you saw, and where>'")
 
 
 def _notice_translator():
@@ -636,11 +538,11 @@ def _notice_translator():
     return ui_text.translator()
 
 
-def close_notices(refs, text, root=None, *, translator=None):
+def close_notices(refs, root=None, *, translator=None):
     """One line per open job whose last memo names one of ``refs``, or whose last ``route:`` line is one, with the command that
     closes it.  It only reads.
 
-    ``refs`` maps what to look for to how the line says it; ``text`` is the ``closed:`` text the command offers."""
+    ``refs`` maps what to look for to how the line says it."""
     path = Path(root if root is not None else _root(timeout=20)) / NAME
     if not path.is_file():
         return []
@@ -658,15 +560,13 @@ def close_notices(refs, text, root=None, *, translator=None):
         except SystemExit:
             out.append(said + t("backlog.notice.ambiguous", path=path))
             continue
-        command = f"hearting run backlog close {shlex.quote(title)} --text {shlex.quote(text)}"
-        out.append(said + t("backlog.notice.close", command=command))
+        out.append(said + t("backlog.notice.close", command=f"hearting run backlog close {shlex.quote(title)}"))
     return out
 
 
 def pr_close_notices(pr):
     t = _notice_translator()
-    return close_notices({f"#{pr}": t("backlog.notice.pr_ref", pr=pr)},
-                         t("backlog.notice.pr_text", pr=pr), translator=t)
+    return close_notices({f"#{pr}": t("backlog.notice.pr_ref", pr=pr)}, translator=t)
 
 
 def route_close_notices(route):
@@ -679,7 +579,7 @@ def route_close_notices(route):
                                 capture_output=True, text=True, timeout=10).stdout.strip()
         if branch not in ("", "main", "master"):
             refs[branch] = t("backlog.notice.branch_ref", branch=branch)
-    return close_notices(refs, t("backlog.notice.route_text", route=route_id), root=route["artifact_root"], translator=t)
+    return close_notices(refs, root=route["artifact_root"], translator=t)
 
 
 def _rank(value):
@@ -719,14 +619,14 @@ def main(argv=None):
     link.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
     link.add_argument("route", type=_route_id, help="the route id (rt-…)")
     link.add_argument("--verify", help="what counts as done, when the job has no verify: line yet")
-    show = sub.add_parser("evidence", allow_abbrev=False, help="show whether one job's linked work completed (reads only)")
-    show.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
-    close = sub.add_parser("close", allow_abbrev=False, help="move one job from backlog.md to backlog-closed.md",
+    close = sub.add_parser("close", allow_abbrev=False, help="move one job from backlog.md to backlog-closed.md; one the person's words "
+                           f"started stays {B.INSTALLED_DAYS} days as installed first, or until --seen",
                            epilog="example: hearting run backlog close 'Panel shows the wrong count' --text 'fixed by #1234'")
     close.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
     group = close.add_mutually_exclusive_group()
     group.add_argument("--text", help="the closed: line's decision and evidence")
     group.add_argument("--text-file", metavar="PATH", help="the closed: text from a file ('-': standard input)")
+    close.add_argument("--seen", help="what was seen working where the person met it (or their word to drop it): closes at once")
     state = sub.add_parser("state", allow_abbrev=False, help="change one job's state: line",
                            epilog="example: hearting run backlog state 'Panel shows the wrong count' ready --note 'next step written down'")
     state.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
@@ -741,9 +641,6 @@ def main(argv=None):
     note.add_argument("--note-file", metavar="PATH", help="the note text from a file ('-': standard input)")
     note.add_argument("--correction", dest="again", action="store_true", help="the person said this correction again: a stamped correction: line")
     args = parser.parse_args(argv)
-    if args.command == "evidence":
-        print(evidence(args))
-        return 0
     if args.command in ("close", "state", "note", "link"):
         for name in ("text", "note"):
             file = getattr(args, f"{name}_file", None)
@@ -760,20 +657,18 @@ def main(argv=None):
         if len(args.title.splitlines()) != 1 or not args.title.strip():
             parser.error("the title takes one non-empty line")
         args.title = args.title.strip()
-        for name in ("text", "note", "verify"):
+        for name in ("text", "note", "verify", "seen"):
             value = getattr(args, name, None)
             if value is not None and (len(value.splitlines()) != 1 or not value.strip()):
                 parser.error(f"the {name} takes one non-empty line")
         if args.command == "link":
-            args.correction = None
+            args.correction = args.note = None
         elif args.command == "note" and args.again:
-            args.command, args.correction, args.verify, args.route = "link", args.note, None, None
+            args.command, args.correction, args.verify, args.route, args.note = "link", args.note, None, None, None
         try:
-            message, parsed = _block_op(args)
+            print(_write(lambda text, closed, path, now: _change_block(text, closed, args, path, now), closing=args.command == "close"))
         except OSError as exc:
             raise SystemExit(f"backlog: {exc}; nothing written")
-        counts = B.counts(parsed)
-        print(f"{message} Backlog: {counts['topics']} topics · {counts['total']} items.")
         return 0
     for name in ("source", "note"):
         file = getattr(args, f"{name}_file")
@@ -791,11 +686,9 @@ def main(argv=None):
     if width > TITLE_COLUMNS:
         parser.error(f"the title is {width} columns; keep it to {TITLE_COLUMNS} and put the rest in --note")
     try:
-        message, parsed = add(args)
+        print(add(args))
     except OSError as exc:
         raise SystemExit(f"backlog: {exc}; nothing written")
-    counts = B.counts(parsed)
-    print(f"{message} Backlog: {counts['topics']} topics · {counts['total']} items.")
     return 0
 
 
