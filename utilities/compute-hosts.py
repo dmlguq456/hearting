@@ -407,13 +407,15 @@ def _ssh_namespace_config_options():
         return []
 
 
-def ssh_prefix(host):
-    """Argv prefix that runs a command on this host, locally or over SSH."""
+def ssh_prefix(host, options=()):
+    """Argv prefix that runs a command on this host, locally or over SSH.
+
+    ``options`` are ssh options that win over the defaults here (ssh keeps the first value)."""
     if is_self(host):
         return []
     target = host["ssh_host"]
     user = host.get("ssh_user")
-    argv = ["ssh", "-o", "BatchMode=yes",
+    argv = ["ssh", *options, "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={CONNECT_TIMEOUT}"]
     argv += _ssh_namespace_config_options()
     if host.get("ssh_port"):
@@ -422,7 +424,7 @@ def ssh_prefix(host):
     return argv
 
 
-def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None):
+def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None, options=()):
     """Run one shell script on a host and return the completed process.
 
     ssh joins its command arguments and hands the result to a remote shell,
@@ -435,7 +437,7 @@ def remote(host, script, *, timeout=PROBE_TIMEOUT, input=None):
     input instead: pass a short ``script`` that reads it (``python3 -`` or
     ``bash -s``) and the body as ``input``.
     """
-    prefix = ssh_prefix(host)
+    prefix = ssh_prefix(host, options)
     argv = (prefix + [f"bash -lc {shlex.quote(script)}"] if prefix
             else ["bash", "-lc", script])
     if input is None:
