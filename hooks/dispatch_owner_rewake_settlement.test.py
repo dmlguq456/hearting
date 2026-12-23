@@ -15,6 +15,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -122,9 +123,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             code = rewake._observe_carrier(self.launch, claim, {})
         return code, stderr.getvalue()
 
-    def arm(self, attempt_id):
-        """The arm a hook process that starts now takes. Every hook is a new process: the one
-        before it is gone, and so is all it remembered."""
+    def hook_process_gone(self, attempt_id):
         for memory in (rewake._RECORD_MEMOS, rewake._PROBE_DIRECTORY_MTIME, rewake._PROBE_NEXT_DEADLINE_NS):
             memory.clear()
         path = rewake.arm_path(self.jobs, attempt_id)
@@ -132,6 +131,11 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             held = json.loads(path.read_text(encoding="utf-8"))
             held["holder"] = ["999999999", "1", rewake._process_identity(os.getpid())[2]]
             path.write_text(json.dumps(held), encoding="utf-8")
+
+    def arm(self, attempt_id):
+        """The arm a hook process that starts now takes. Every hook is a new process: the one
+        before it is gone, and so is all it remembered."""
+        self.hook_process_gone(attempt_id)
         claim = rewake.claim_arm(self.jobs, attempt_id, SESSION, fresh=True)
         self.assertIsInstance(claim, rewake.ArmClaim)
         return claim
@@ -195,15 +199,37 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             steward._resume_registered_obligation(
                 self.duty(), rewake.peer_obligations.ObligationStore(self.state))
 
+    def runner_types_into_the_resting_window(self):
+        """One runner pass while the parent rests in a Hearting shell with an empty input: what it types there."""
+        import session_shell
+        steward._RETAINED_RECORD_MEMO.clear()
+        typed = []
+
+        def shell_types(args, *, expected_recipient, **_kwargs):
+            typed.append((expected_recipient, Path(args.body_file).read_text(encoding="utf-8")))
+            return 0
+
+        with mock.patch.object(steward, "_current_shell_binding", return_value=(object(), "")), \
+             mock.patch.object(session_shell, "control", return_value={"ok": True, "state": "idle", "empty": True}), \
+             mock.patch.object(peer_address, "presence", return_value="present"), \
+             mock.patch.object(steward, "cmd_prompt", side_effect=shell_types):
+            steward._resume_registered_obligation(
+                self.duty(), rewake.peer_obligations.ObligationStore(self.state))
+        return typed
+
     def assert_the_completion_arrives_once(self):
-        shown = [self.prompt(text).count(self.meta["delivery_id"]) > 0 for text in ("다음 말", "그다음 말")]
-        self.assertEqual(shown, [True, False])
+        shown = [self.times_received(self.turn(text)) for text in ("다음 말", "그다음 말")]
+        self.assertEqual(shown, [1, 0])
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def transcript(self, *events):
         with self.transcript_path.open("a", encoding="utf-8") as handle:
             for event in events:
-                handle.write(json.dumps({"sessionId": SESSION, **event}, ensure_ascii=False) + "\n")
+                handle.write(json.dumps({"sessionId": SESSION, "timestamp": self.now(), **event}, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def now():
+        return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
     def tool_running(self):
         self.transcript({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1"}]}})
@@ -224,6 +250,11 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         return stdout.getvalue()
 
     def stop(self):
+        """The model's last words, and the Stop hook that turn then runs; what the hook adds."""
+        self.replies = getattr(self, "replies", 0) + 1
+        self.transcript({"type": "assistant", "message": {
+            "id": "msg-%d" % self.replies, "content": [{"type": "text", "text": "알겠습니다."}]}})
+
         class Out(io.StringIO):
             flushed = False
 
@@ -231,7 +262,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
                 self.flushed = True
         out = Out()
         with mock.patch.object(boundary_hook, "_STARTED", time.monotonic()):   # one process per Stop
-            boundary_hook.handle_stop(self.payload("Stop"), out)
+            boundary_hook.handle_stop(self.payload("Stop", last_assistant_message="알겠습니다."), out)
         return out.getvalue()
 
     @staticmethod
@@ -252,13 +283,37 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
                         *({"type": "queue-operation", "operation": "dequeue"} for _note in notes))
 
     def taken(self, note):
-        """Claude Code puts one notification into the turn: the prompt hook runs first, then the
-        transcript shows the notification. Returns everything the model reads for it."""
-        context = self.prompt(note)
-        self.transcript({"type": "user", "origin": {"kind": "task-notification", "producer": "session-task"},
-                         "promptSource": "system", "turnOrigin": "task_notification",
-                         "message": {"content": note}})
+        """Claude Code puts one notification, or what a person typed, into the turn: the prompt hook runs
+        first, then the transcript shows it and what the hook added. Returns everything the model reads for it."""
+        return self.written(note, self.prompt(note))
+
+    def written(self, note, context):
+        """Claude Code writes a prompt and what its hook added; prompts that waited together only once all their
+        hooks ran, or once the running tool returned."""
+        self.transcript({"type": "user", "message": {"content": note}, **({
+            "origin": {"kind": "task-notification", "producer": "session-task"}, "promptSource": "system",
+            "turnOrigin": "task_notification"} if note.startswith("<task-notification>") else {})})
+        self.added("UserPromptSubmit", context)
         return [note, context]
+
+    def added(self, event, output):
+        """Claude Code writes the context a hook gave it, if it gave any."""
+        if output:
+            self.transcript({"type": "attachment", "attachment": {
+                "type": "hook_additional_context", "hookEvent": event,
+                "content": [json.loads(output)["hookSpecificOutput"]["additionalContext"]]}})
+
+    def session_starts(self, source):
+        """The session is reopened (``resume``) or compacted; what the SessionStart hook adds to the conversation."""
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            prompt_hook._process_session(self.payload("SessionStart", source=source), SESSION)
+        self.added("SessionStart", stdout.getvalue())
+        return stdout.getvalue()
+
+    def turn(self, note):
+        """The whole turn ``note`` opens, the model's reply and its Stop included."""
+        return [*self.taken(note), self.stop()]
 
     def times_received(self, read):
         return sum(self.meta["delivery_id"] in text for text in read)
@@ -305,7 +360,9 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(body.count("HEARTING_RECEIPT_V1"), 1)
         self.assertEqual(self.records()[0]["state"], "sent-ambiguous")
-        self.assertEqual(self.prompt(self.notification(body)), "")   # the turn the wake opens
+        note, added = self.taken(self.notification(body))   # the turn the wake opens
+        self.assertEqual((added, self.records()[0]["state"]), ("", "sent-ambiguous"))   # the model has not replied yet
+        self.assertEqual(self.times_received([note, self.stop()]), 1)
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def test_a_wake_queued_behind_a_long_tool_is_not_carried_again_by_the_prompts_taken_with_it(self):
@@ -340,7 +397,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.transcript({"type": "user", "message": {"content": [
             {"type": "text", "text": "[Request interrupted by user for tool use]"}]}})
         with self.lease_expired():
-            self.assertIn(self.meta["delivery_id"], self.prompt("어떻게 됐어?"))
+            self.assertEqual(self.times_received(self.turn("어떻게 됐어?")), 1)
         self.assertEqual(self.records()[0]["state"], "acked")
 
     def check_a_wake_taken_with_another_notification_is_read_once(self, opener):
@@ -400,15 +457,132 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             read = self.taken(self.BACKGROUND_TASK)
             self.transcript(failed)
             self.assertEqual(self.times_received(read), 0)
-            read += [self.prompt("어떻게 됐어?"), self.prompt("그다음 말")]
+            read += [*self.turn("어떻게 됐어?"), *self.turn("그다음 말")]
         self.assertEqual(self.times_received(read), 1)
         self.assertEqual(self.records()[0]["state"], "acked")
-        self.assertTrue(self.records()[0]["acked_by"].startswith("session-sweep:"))
+        self.assertTrue(self.records()[0]["acked_by"].startswith("native-receipt:claude:"))
 
     def test_a_completion_no_wake_was_sent_for_is_still_carried_by_a_notifications_prompt(self):
         self.assertEqual(self.wait(), ("ready", "terminal-quiescent"))
         self.assertEqual(self.records()[0]["state"], "pending")
-        self.assertEqual(self.times_received(self.taken(self.BACKGROUND_TASK)), 1)
+        self.assertEqual(self.times_received(self.turn(self.BACKGROUND_TASK)), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def check_prompts_that_waited_together_carry_it_once(self, texts, *, long_wait):
+        """Measured 12-23: five notifications left the queue at once, their hooks ran one after another over 15 s, and
+        none of them was written before the last had run. A typed prompt's hook runs when it is typed and the prompt is
+        written when it is taken: 22 of 611 waited longer than the claim lease, the longest 25 minutes."""
+        self.wait()   # the run's record exists, and nobody has sent it
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        contexts = [self.prompt(texts[0])]
+        with self.lease_expired() if long_wait else contextlib.nullcontext():
+            contexts += [self.prompt(text) for text in texts[1:]]
+            self.assertEqual([self.meta["delivery_id"] in context for context in contexts], [True] + [False] * (len(texts) - 1))
+            self.assertEqual(self.times_received([self.stop()]), 0)   # the turn they waited behind ends
+            for text, context in zip(texts, contexts):
+                self.written(text, context)
+            self.assertEqual(self.records()[0]["state"], "sent-ambiguous")   # nobody has read it yet
+            self.assertEqual(self.times_received([self.stop(), *self.turn("그다음 말")]), 0)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_two_typed_prompts_that_waited_together_carry_a_completion_once(self):
+        self.check_prompts_that_waited_together_carry_it_once(("첫 입력", "둘째 입력"), long_wait=False)
+
+    def test_a_prompt_typed_long_after_the_first_that_still_waits_carries_nothing_again(self):
+        self.check_prompts_that_waited_together_carry_it_once(("첫 입력", "둘째 입력", "셋째 입력"), long_wait=True)
+
+    def test_notifications_taken_together_carry_a_completion_once(self):
+        self.check_prompts_that_waited_together_carry_it_once(
+            (self.BACKGROUND_TASK, self.BACKGROUND_TASK.replace("b1", "b2")), long_wait=True)
+
+    def test_a_waiting_prompt_that_a_later_one_passed_still_carries_its_completion_alone(self):
+        """12-16 07:32: a prompt typed at 07:32:54 waited while a later one took a turn of its own at 07:33:25, and was
+        written inside that turn (six times in 11,690 prompts, each passed by one turn)."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        first = self.prompt("먼저 친 입력")
+        self.assertIn(self.meta["delivery_id"], first)
+        time.sleep(0.01)
+        with self.lease_expired():
+            read = [*self.taken("나중 입력"), self.stop(), self.prompt("셋째 입력")]
+            self.assertEqual(self.times_received(read), 0)
+            read = [*self.written("먼저 친 입력", first), self.stop(), *self.turn("그다음 말")]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_a_completion_in_a_prompt_that_was_never_taken_is_carried_after_two_later_turns(self):
+        """The person took the waiting prompt back out of the queue: nothing of it is ever written. Two later turns
+        without it show that; the second one's Stop then carries the completion."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        self.assertIn(self.meta["delivery_id"], self.prompt("취소할 입력"))
+        time.sleep(0.01)
+        read = self.turn("고쳐 쓴 입력")
+        self.assertEqual(self.times_received(read), 0)
+        time.sleep(0.01)
+        read += self.turn("그다음 말")
+        self.assertEqual(self.times_received(read), 1)
+
+    def test_a_completion_in_a_prompt_that_died_with_its_process_is_owed_again_when_the_session_resumes(self):
+        """The machine stopped while the prompt waited. The process that would have taken it is gone, so nothing waits
+        for a person's next words: the reopened session's own wait can bring it."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        self.assertIn(self.meta["delivery_id"], self.prompt("잃은 입력"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            prompt_hook._process_session(self.payload("SessionStart", source="resume"), SESSION)
+        self.assertEqual(self.records()[0]["state"], "pending")
+
+    def check_a_completion_in_the_conversation_is_not_shown_again(self, *sources, answering=False):
+        """The wake is in the conversation; its turn meets the usage limit, or the model is still at work on it. What
+        the session shows as it starts again holds no second copy, and the next reply closes the record."""
+        self.tool_running()
+        _code, body = self.carry()
+        self.tool_returned()
+        read = self.taken(self.notification(body))
+        if answering:
+            self.tool_running()
+        else:
+            self.transcript(self.LIMIT)
+        read += [self.session_starts(source) for source in sources]
+        with self.lease_expired():
+            read += [*self.turn("다음 말"), *self.turn("그다음 말")]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_a_completion_whose_turn_died_is_not_shown_again_by_a_reopened_session(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("resume")
+
+    def test_a_completion_whose_turn_died_is_not_shown_again_by_a_session_reopened_twice(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("resume", "resume")
+
+    def test_a_completion_whose_turn_died_is_not_shown_again_by_a_compaction(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("compact")
+
+    def test_a_completion_the_model_is_at_work_on_is_not_shown_again_by_a_compaction(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("compact", answering=True)
+
+    def test_a_completion_in_a_prompt_that_still_waits_is_not_shown_again_by_a_compaction(self):
+        """The conversation is compacted while a typed prompt waits: that prompt still brings the completion."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        context = self.prompt("기다리는 입력")
+        self.assertIn(self.meta["delivery_id"], context)
+        read = [self.session_starts("compact")]
+        with self.lease_expired():
+            self.transcript({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"},
+                            {"type": "user", "isCompactSummary": True, "message": {"content": "The summary so far."}})
+            read += [*self.written("기다리는 입력", context), self.stop(), *self.turn("그다음 말")]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_a_completion_nobody_sent_is_shown_when_a_session_starts_again_and_the_next_prompt_carries_it(self):
+        """What the start of a session shows of a record no carrier sent takes nothing from its delivery."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        for source in ("resume", "compact"):
+            self.assertEqual((self.times_received([self.session_starts(source)]), self.records()[0]["state"]), (1, "pending"))
+        self.assertEqual(self.times_received(self.turn("다음 말")), 1)
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
 
     def test_a_person_who_goes_on_first_gets_the_completion_and_the_hook_stays_silent(self):
@@ -417,7 +591,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
 
         def person_types():
             if self.records() and not shown:
-                shown.append(self.prompt("어떻게 됐어?"))
+                shown.append("".join(self.turn("어떻게 됐어?")))
 
         code, body = self.carry(person_types)
         self.assertEqual(len(shown), 1)
@@ -437,7 +611,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             if code != 2:
                 break
             notices.append(body)
-            self.prompt(self.notification(body))
+            self.turn(self.notification(body))
         self.assertEqual((code, body), (0, ""))
         self.assertIn(last_notice, notices[-1])          # told before the hook left, and
         self.assertEqual(len(notices), len(set(notices)))   # each notice once
@@ -463,7 +637,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual((code, body.count("HEARTING_RECEIPT_V1")), (2, 1))
         self.assertIn(self.meta["delivery_id"], body)
         self.assertNotIn("can never complete", body)
-        self.assertEqual(self.prompt(self.notification(body)), "")
+        self.assertEqual(self.times_received(self.turn(self.notification(body))), 1)
         self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
         named = json.loads(closure.read_text(encoding="utf-8"))
         self.assertEqual((named["summary"], named["terminal_owner_attempt_id"]),
@@ -497,13 +671,104 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual((code, body.count("HEARTING_RECEIPT_V1")), (2, 1))
         self.assertEqual(self.records()[0]["state"], "sent-ambiguous")
 
+    def test_the_first_command_of_a_turn_a_notice_opened_arms_the_wait_again(self):
+        """The notice's record closes on the model's reply, and that first command is the reply. The hook that settles
+        records runs beside the one that arms, so arming waits for neither it nor the next command."""
+        self.longest_step(1.0)
+        self.refuse("needs-owner")
+        code, body = self.carry(retained=True)
+        self.assertEqual((code, self.arm_state(self.owner)), (2, "gate-wake-sent"))
+        self.hook_process_gone(self.owner)
+        self.taken(self.notification(body))
+        rows = mock.patch.object(rewake, "_session_owner_states_in_child", return_value=[(self.owner, 5.0, "done")])
+        rows.start()   # the fixture's row carries no launch marks for the registry scan
+        self.addCleanup(rows.stop)
+        self.tool_running()
+        self.tool_returned()
+        with mock.patch.object(rewake.peer_obligations, "ensure_normal_runner", return_value=True):
+            launch, claim = rewake.registry_launch(self.payload(
+                "PostToolUse", tool_name="Bash", tool_input={"command": "git status"}, tool_response={"stdout": "clean"}))
+        self.assertEqual((launch.attempt_id, launch.armed, self.arm_state(self.owner)),
+                         (self.owner, "registry-rearm", "waiting"))
+        rewake.settle_arm(claim, "lapsed")
+
+    LIMIT = {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429, "message": {
+        "id": "err", "model": "<synthetic>", "content": [{"type": "text", "text": "You've hit your limit"}]}}
+
+    def test_a_session_reopened_after_a_notices_turn_died_is_woken_by_a_completion_due_by_then(self):
+        self.check_a_reopened_session_is_woken_without_input(due_at_look=0)
+
+    def test_a_session_reopened_after_a_notices_turn_died_is_woken_by_a_completion_due_later(self):
+        self.check_a_reopened_session_is_woken_without_input(due_at_look=4)
+
+    def check_a_reopened_session_is_woken_without_input(self, *, due_at_look):
+        """A notice woke the window, that turn met the usage limit, and the machine was restarted. The reopened session
+        waits for the completion again at once and is woken by it; the notice, in its conversation already, is neither
+        announced again nor a reason not to wait."""
+        self.longest_step(1.0)
+        put_right = self.refuse("needs-owner")
+        code, notice = self.carry(retained=True)
+        self.assertEqual((code, self.arm_state(self.owner)), (2, "gate-wake-sent"))
+        marker = next(line for line in notice.splitlines() if line.startswith("HEARTING_RECEIPT_V1 "))
+        self.hook_process_gone(self.owner)
+        self.taken(self.notification(notice))
+        self.transcript(self.LIMIT)
+        rows = mock.patch.object(rewake, "_session_owner_states_in_child", return_value=[(self.owner, 5.0, "done")])
+        rows.start()
+        self.addCleanup(rows.stop)
+        looks = []
+
+        def meanwhile():
+            looks.append(1)
+            if len(looks) == due_at_look:
+                put_right()   # the run can be settled only now, while the window rests
+
+        self.assertNotIn(marker, self.session_starts("resume"))
+        self.longest_step(60.0)   # the new process asks for the record from its first step again
+        if not due_at_look:
+            put_right()
+        with mock.patch.object(rewake.peer_obligations, "ensure_normal_runner", return_value=True):
+            armed = rewake.registry_launch(self.payload("SessionStart", source="resume"))
+        self.assertIsInstance(armed, tuple, getattr(armed, "reason", ""))
+        self.launch, claim = armed
+
+        claims = mock.Mock(wraps=pending.claim)
+        with mock.patch.object(pending, "claim", claims):
+            code, woke = self.carry_claimed(claim, meanwhile, retained=True)
+        self.assertGreaterEqual(len(looks), due_at_look)
+        self.assertEqual((code, self.times_received([woke]), marker in woke), (2, 1, False))
+        self.assertEqual([call.args[2] for call in claims.call_args_list if call.args[2] in marker], [],
+                         "the wait leaves the unread notice alone at every look")
+        read = [woke, *self.turn(self.notification(woke))[1:], *self.turn("다음 말")]
+        self.assertEqual((self.times_received(read), sum(marker in text for text in read)), (1, 0))
+        self.assertEqual({record["state"] for record in self.session_records()}, {"acked"})
+        self.assertEqual(self.runner_types_into_the_resting_window(), [])   # in a Hearting shell too: once
+
+    def test_a_reopened_window_resting_in_a_shell_is_woken_by_the_runners_next_pass(self):
+        """The same window with no hook left to wait for it: the resident runner types the completion in, in one pass."""
+        self.longest_step(1.0)
+        put_right = self.refuse("needs-owner")
+        _code, notice = self.carry(retained=True)
+        marker = next(line for line in notice.splitlines() if line.startswith("HEARTING_RECEIPT_V1 "))
+        self.hook_process_gone(self.owner)
+        self.taken(self.notification(notice))
+        self.transcript(self.LIMIT)
+        self.assertEqual(self.runner_types_into_the_resting_window(), [])   # nothing is due yet, the notice is there
+        put_right()
+        (recipient, body), = self.runner_types_into_the_resting_window()
+        self.assertEqual((recipient, self.times_received([body]), marker in body), (("claude", SESSION), 1, False))
+
+    def session_records(self):
+        folder = pending.record_directory(self.state, SESSION)
+        return [pending.read(self.state, SESSION, path.stem) for path in folder.glob("delivery-*.json")]
+
     def test_a_hook_that_could_not_retain_the_duty_does_not_leave_the_run_to_it(self):
         self.longest_step(1.0)
         self.refuse("needs-owner")
         with mock.patch.object(rewake.peer_obligations, "retain_registered_completion", side_effect=OSError):
             code, body = self.carry(retained=True)
             self.assertEqual(code, 2)
-            self.prompt(self.notification(body))
+            self.turn(self.notification(body))
             with mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_MAX_SECONDS": "3"}):
                 self.assertEqual(self.carry(retained=True), (0, ""))
         self.assertEqual(self.arm_state(self.owner), "lapsed")   # the next call watches it again
@@ -540,7 +805,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.assertEqual(chosen[0].attempt_id, self.owner)   # its open notice first
         code, body = self.carry_claimed(chosen[1], retained=True)
         self.assertEqual(code, 2)
-        self.prompt(self.notification(body))
+        self.turn(self.notification(body))
         seen = []
 
         def meanwhile():

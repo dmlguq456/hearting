@@ -7201,6 +7201,16 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
     if row is None:
         return
     observation = duty.get("observation") or {}
+    # The duty follows confirmed handover; the signed queue stays under the
+    # registered parent, even when its current recipient is a successor.
+    recipient_sid, recipient_harness = _effective(row.metadata, jobs, read_context=read_context)
+    recipient_harness = recipient_harness or harness
+    storage_recipient = row.metadata.get("parent_sid", "")
+
+    def to_current(message):
+        to = message.get("to") or {}
+        return (to.get("harness"), to.get("session_id")) == (recipient_harness, recipient_sid)
+
     transfer_ref = observation.get("transfer_ref")
     transferred = None
     if transfer_ref:
@@ -7211,13 +7221,15 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if transferred and peer_obligations.registered_delivery_settled(
                 transferred, roots=[jobs.parent], read_context=read_context):
             transferred = None
-        elif transferred and transferred.get("state") == "received":
+        elif transferred and transferred.get("state") == "received" and (
+                to_current(transferred) or not bound_received):
             # The exact recipient receipt is durable even when this ACK write
-            # failed. Keep the existing duty/ref for the next natural retry;
-            # preparing another transfer would duplicate a known receipt.
+            # failed or the model has not replied yet. Keep the existing duty/ref for
+            # the next natural retry; preparing another transfer would duplicate a known
+            # receipt. One an earlier recipient's model never answered is the current one's.
             store.update(duty["id"], observation={**observation,
                 "reason": ("received-delivery-ack-pending" if bound_received else
-                           "received-delivery-identity-unresolved")})
+                           "received-delivery-identity-unresolved")}, skip_unchanged=True)
             return
     # A native hook belongs to the runtime that started it: the arm names it,
     # and an older arm without that field belongs to the row's launch-time
@@ -7228,18 +7240,10 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
     parent = (list(armed_runtime) if isinstance(armed_runtime, list) and len(armed_runtime) == 3
               else [row.metadata.get(key, "") for key in
                     ("parent_runtime_pid", "parent_runtime_pid_start", "parent_runtime_ns")])
-    # The duty follows confirmed handover; the signed queue stays under the
-    # registered parent, even when its current recipient is a successor.
-    recipient_sid, recipient_harness = _effective(row.metadata, jobs, read_context=read_context)
-    recipient_harness = recipient_harness or harness
-    storage_recipient = row.metadata.get("parent_sid", "")
     # Transfers are immutable. A transfer reserved for an earlier recipient
     # cannot hold the current duty open or be redirected; the current recipient
     # receives a fresh transfer through the normal path below.
-    transferred_is_current = bool(
-        transferred
-        and (transferred.get("to") or {}).get("session_id") == recipient_sid
-        and (transferred.get("to") or {}).get("harness") == recipient_harness)
+    transferred_is_current = bool(transferred and to_current(transferred))
     if transferred and not transferred_is_current:
         transferred = None
     identity_fields = ("parent_sid", "parent_harness", "parent_completion_delivery",
@@ -8529,6 +8533,9 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         skip_unchanged=True)
                     continue
                 harness, recipient_sid = pair
+                if (harness != "codex" and record.get("claim_authority") in pending.CLAIM_AUTHORITIES
+                        and _has_completion(root, storage_sid, None, record, source_jobs, harness, recipient_sid)):
+                    continue   # In that conversation already: the model's reply closes it, and the rest go on.
                 import session_resume
                 resume_notice = session_resume.is_resume(record)
                 if resume_notice:
@@ -8751,6 +8758,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                 return
     pending_transfers = []
     retargeted = {}
+    unread = set()
     folded = []
     for item in batch:
         obs = item[0].get("observation") or {}
@@ -8762,6 +8770,10 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                        else peer_message._read_pending(ref, roots=[root], state_root=root))
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
+                to = message.get("to") or {}
+                if matched and (to.get("harness"), to.get("session_id")) != group_key:
+                    unread.add((item[2], item[4]["delivery_id"]))   # an earlier holder's model never answered it
+                    continue
                 if not matched:
                     store.update(item[0]["id"], state="unknown", observation={**obs,
                         "reason": "received-notice-history-unbound"},
@@ -8901,9 +8913,14 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         if pending.read_submission_fence(root, storage_sid, fresh["delivery_id"],
                                 expected_identity=pending.submission_fence_identity(fresh, item_sid)) is not None:
                             return
-                        # Only a verified still-pending transfer explains a legacy
-                        # sent-ambiguous preparation; native ambiguity stays held.
-                        if fresh.get("state") == "claimed" or prior and fresh.get("state") == "sent-ambiguous":
+                        # Only a verified still-pending transfer, or one an earlier holder
+                        # took and never answered, explains a sent-ambiguous preparation;
+                        # native ambiguity stays held, and the rest of the batch goes.
+                        resend = prior or (storage_sid, fresh["delivery_id"]) in unread
+                        if fresh.get("state") not in pending.OPEN_STATES or (
+                                fresh.get("state") == "sent-ambiguous" and not resend):
+                            continue
+                        if fresh.get("state") in {"claimed", "sent-ambiguous"}:
                             if (type(fresh.get("claim_deadline_ns")) is not int
                                     or pending.claim_is_live(fresh)):
                                 return
