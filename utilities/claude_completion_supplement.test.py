@@ -74,6 +74,13 @@ REFUSED = {
     "taken by a turn": [("arm", "A"), ("done", "A"), ("at", 2), ("refuse",), ("runner", 1), ("at", 45),
                         ("stop",), ("free",), ("woken",)],
 }
+# The runner's completion was turned away and waits as a message of its own; the turn it is then read in dies of a
+# usage limit: who carried it there, and how often anybody but the person's own prompt did.
+REFUSED_THEN_DEAD = {
+    "a typed prompt": ([("at", 45), ("limit", True), ("typed",)], 0),
+    "the rewake's wake": ([("at", 45), ("limit", True), ("wake", "A")], 1),
+    "the woken runner": ([("limit", True)], 1),
+}
 # Orders no Stop reaches and no resting shell exists for: the next input carries the completion.
 NEEDS_A_PERSON = {("hook died, API error", "out")}
 
@@ -92,6 +99,7 @@ def run_sequence(shell, steps):
     import peer_obligations
     import peer_address
     import session_shell
+    from dispatch_contract import process_start_ticks
     from peer_read_context import PeerReadContext
     with tempfile.TemporaryDirectory(prefix="ccs-") as tmp, fx._own_obligation_runners():
         sc = fx.Scenario(ROOT, Path(tmp), "claude", completions=(("normal", "a"), ("normal", "b")))
@@ -106,6 +114,7 @@ def run_sequence(shell, steps):
         log, injected, looks = [], [], {}
         shell_state, passed = {"idle": False, "refuse": False}, set()
         limit, replies, queued = {"on": False}, [], {"on": False}
+        turned_away = []
         claims = {}
         binding = {"harness": "claude", "sid": sid, "incarnation": "i1", "host_pid": 4242,
                    "host_start": "1", "native_pid": 4243, "native_start": "1",
@@ -119,6 +128,13 @@ def run_sequence(shell, steps):
             if operation == "inject":
                 if shell_state["refuse"]:
                     return {"ok": False, "reason": "not-idle-empty", "not_started": True}
+                # The host's own last check before it types: the completion is still this message's to give.
+                if steward.peer_message.begin_pending_write(
+                        steward.peer_message._read_pending(fields.get("ref")),
+                        recipient={"harness": "claude", "session_id": sid}, receipt="session-shell-inflight",
+                        claimant={"pid": os.getpid(), "start": process_start_ticks(os.getpid())}) is None:
+                    turned_away.append(now())
+                    return {"ok": False, "reason": "peer-claim-changed", "not_started": True}
                 injected.append(fields.get("ref"))
                 return {"ok": True}
             return {"ok": False, "reason": "unsupported", "not_started": True}
@@ -340,7 +356,7 @@ def run_sequence(shell, steps):
         return {key: {"roads": [r["carrier"] for r in log if r["c"] == key and not r["person"]],
                       "person": len([r for r in log if r["c"] == key and r["person"]]),
                       "final": (pending.read(sc.state, sid, items[key]["delivery_id"]) or {}).get("state"),
-                      **({"looks": looks} if looks else {})}
+                      "turned_away": len(turned_away), **({"looks": looks} if looks else {})}
                 for key in sorted(done)}
 
 
@@ -361,6 +377,21 @@ class RunnerHeldCompletionTest(unittest.TestCase):
             with self.subTest(sequence=name):
                 got = run_sequence("in", REFUSED[name])["A"]
                 self.assertEqual((got["roads"], got["person"], got["final"]), ([road], 0, "acked"))
+
+    def test_a_completion_the_window_turned_away_whose_turn_then_died_is_carried_once(self):
+        """The runner's message still asks to be typed in while the completion waits in the conversation for a reply."""
+        away = [("arm", "A"), ("done", "A"), ("at", 2), ("refuse",), ("runner", 1)]
+        for name, (steps, carried) in REFUSED_THEN_DEAD.items():
+            with self.subTest(carried_into_the_dead_turn_by=name):
+                got = run_sequence("in", [
+                    *away, *steps, ("free",), ("woken",), ("look", "dead"), ("rest", 40), ("woken",), ("look", "later"),
+                    ("limit", False), ("typed",), ("look", "answered"), ("rest", 40)])["A"]
+                for when in ("dead", "later"):
+                    self.assertEqual((got["looks"][when]["shown"], got["looks"][when]["state"] in {
+                        "claimed", "sent-ambiguous"}), (1, True), (when, got))
+                self.assertEqual((got["looks"]["answered"]["shown"], got["looks"]["answered"]["state"]), (1, "acked"), got)
+                self.assertEqual((len(got["roads"]), got["person"], got["final"]), (carried, 1 - carried, "acked"), got)
+                self.assertEqual(got["turned_away"] > 0, name != "the woken runner", got)
 
     def test_a_turn_that_ends_while_the_runner_watched_is_supplemented_by_its_stop(self):
         # Before this fix the runner's 30 s claim kept the Stop from carrying the completion:

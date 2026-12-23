@@ -13,11 +13,11 @@ or lease-expired, one bounded receipt line is injected as
 ``additionalContext``. A real UserPromptSubmit holds what it rendered until the
 transcript shows a model reply after it (a turn can die unread of a usage limit), and
 acknowledges at once only where no transcript can be read;
-SessionStart only observes and reconnects the existing courier, since startup
-context does not itself start inference. The Claude Code `asyncRewake` hook only
-wakes an idle session on exit code 2 and its exit-0 output waits for the next
-user interaction, so this sweep is the path that guarantees a completion is
-seen at the latest on the user's next prompt.
+SessionStart only shows what this conversation does not hold yet and reconnects the
+existing courier, since startup context does not itself start inference. The Claude
+Code `asyncRewake` hook only wakes an idle session on exit code 2 and its exit-0
+output waits for the next user interaction, so this sweep is the path that
+guarantees a completion is seen at the latest on the user's next prompt.
 """
 
 from __future__ import annotations
@@ -126,11 +126,13 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
     # claimed may be the next one, so it is left to that turn as at a tool boundary (2026-12-23).
     notified = (_event_name(payload) == "UserPromptSubmit"
                 and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"))
-    if (_event_name(payload) == "SessionStart" and payload.get("source") == "resume"
-            and (observed := claude_hook_evidence(payload, session_id))):
-        # The process that would have taken a prompt still waiting is gone, and what its hook added with it.
-        observed = {**observed, "passed_at": "~"}
-    if _event_name(payload) == "UserPromptSubmit" or observed:
+    resumed = False
+    if _event_name(payload) == "SessionStart" and (observed := claude_hook_evidence(payload, session_id)):
+        resumed = payload.get("source") == "resume"
+        if resumed:
+            # The process that would have taken a prompt still waiting is gone, and what its hook added with it.
+            observed = {**observed, "passed_at": "~"}
+    if _event_name(payload) == "UserPromptSubmit" or resumed:
         # The previous turn's Stop blocks: ACK what the transcript holds, owe
         # the rest again (Claude Code may have overridden a block at its cap).
         try:
@@ -153,7 +155,7 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
         try:
             if _event_name(payload) == "SessionStart":
                 records = activate(root, RECIPIENT_KIND, session_id, request_recovery=False,
-                                   notice_context=notice_context)
+                                   notice_context=notice_context, **({"evidence": observed} if observed else {}))
             else:
                 records, _entries = sweep_deliver(
                     root, RECIPIENT_KIND, session_id,

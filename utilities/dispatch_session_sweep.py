@@ -575,8 +575,11 @@ def _registry_read_scope():
 
 def activate(root: Path, recipient_kind: str, session_id: str, *,
              request_recovery: bool = True, notice_context=None,
-             deadline_ns: int | None = None) -> list[dict]:
-    """Retain this session's duties and request maintenance from its existing runner."""
+             deadline_ns: int | None = None, evidence: dict | None = None) -> list[dict]:
+    """Retain this session's duties and request maintenance from its existing runner.
+
+    Returns the records its start may show: none that ``evidence``, the session's own conversation, holds already or
+    is about to (:func:`dispatch_recipient_receipt.settle_native_receipt`)."""
     records, _ = addressed_records(root, recipient_kind, session_id, deadline_ns=deadline_ns)
     from peer_obligations import retain_ordinary_notice, retain_registered_completion
     for record in records:
@@ -635,13 +638,19 @@ def activate(root: Path, recipient_kind: str, session_id: str, *,
         _reconcile_canonical_dispatch_state(root)
     from dispatch_notice_state import NoticeReadContext, notice_is_current
     notice_context = notice_context or NoticeReadContext()
+    from dispatch_recipient_receipt import settle_native_receipt
+    harness = _recipient_harness(recipient_kind) or ""
     visible = []
     for record in records:
+        if evidence is not None and settle_native_receipt(
+                root, record.get(STORAGE_KEY) or session_id, harness, session_id, record, evidence,
+                acked_by=f"native-receipt:{harness}:{session_id}")["received"]:
+            continue
         try:
             if not notice_is_current(record, jobs=record_jobs(root, record), notice_context=notice_context):
                 continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            pass  # Unknown is still pending; activation never claims/rejects/ACKs.
+            pass  # Unknown is still pending; activation never claims, rejects, or ACKs what it shows.
         visible.append({**record, NOTICE_CONTEXT_KEY: notice_context})
     return visible
 

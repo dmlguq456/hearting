@@ -920,10 +920,13 @@ received it. Nothing wakes a window that has no input once its limit is lifted.
 What a prompt hook added is written only when Claude Code takes that prompt: at a tool's end, or with the next
 turn together with every prompt that waited (measured up to 25 minutes). Until the transcript shows two turns
 newer than the send, the record counts as on its way there, and the hooks of the prompts behind it do not add
-it again; two such turns without it, or a resumed session, owe it again. A notice the conversation holds,
-answered or not, is not announced twice and does not keep the rewake hook from waiting for the completion again,
-which a reopened session does at its `SessionStart`. A window that still has a record no reply follows is not
-retired: its retirement waits as `registered-delivery-unread`.
+it again; two such turns without it, or a resumed session, owe it again. What a Claude `SessionStart` shows
+leaves out every record this conversation holds or that is on its way there, so a session reopened or compacted
+before the reply is not shown it a second time; one that no carrier has sent is shown as before, and the next
+prompt still carries it. A notice the conversation holds, answered or not, is not announced twice and does not
+keep the rewake hook from waiting for the completion again, which a reopened session does at its `SessionStart`.
+A window that still has a record no reply follows is not retired: its retirement waits as
+`registered-delivery-unread`.
 
 **In-turn carrier (Codex, measured 2026-11-10 on Codex CLI 0.163).** Claude keeps
 delivered work in front of the session through `asyncRewake` exit-2 wakes and synchronous

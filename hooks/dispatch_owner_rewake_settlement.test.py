@@ -293,11 +293,23 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
         self.transcript({"type": "user", "message": {"content": note}, **({
             "origin": {"kind": "task-notification", "producer": "session-task"}, "promptSource": "system",
             "turnOrigin": "task_notification"} if note.startswith("<task-notification>") else {})})
-        if context:
-            self.transcript({"type": "attachment", "attachment": {
-                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit",
-                "content": [json.loads(context)["hookSpecificOutput"]["additionalContext"]]}})
+        self.added("UserPromptSubmit", context)
         return [note, context]
+
+    def added(self, event, output):
+        """Claude Code writes the context a hook gave it, if it gave any."""
+        if output:
+            self.transcript({"type": "attachment", "attachment": {
+                "type": "hook_additional_context", "hookEvent": event,
+                "content": [json.loads(output)["hookSpecificOutput"]["additionalContext"]]}})
+
+    def session_starts(self, source):
+        """The session is reopened (``resume``) or compacted; what the SessionStart hook adds to the conversation."""
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            prompt_hook._process_session(self.payload("SessionStart", source=source), SESSION)
+        self.added("SessionStart", stdout.getvalue())
+        return stdout.getvalue()
 
     def turn(self, note):
         """The whole turn ``note`` opens, the model's reply and its Stop included."""
@@ -521,6 +533,58 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             prompt_hook._process_session(self.payload("SessionStart", source="resume"), SESSION)
         self.assertEqual(self.records()[0]["state"], "pending")
 
+    def check_a_completion_in_the_conversation_is_not_shown_again(self, *sources, answering=False):
+        """The wake is in the conversation; its turn meets the usage limit, or the model is still at work on it. What
+        the session shows as it starts again holds no second copy, and the next reply closes the record."""
+        self.tool_running()
+        _code, body = self.carry()
+        self.tool_returned()
+        read = self.taken(self.notification(body))
+        if answering:
+            self.tool_running()
+        else:
+            self.transcript(self.LIMIT)
+        read += [self.session_starts(source) for source in sources]
+        with self.lease_expired():
+            read += [*self.turn("다음 말"), *self.turn("그다음 말")]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_a_completion_whose_turn_died_is_not_shown_again_by_a_reopened_session(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("resume")
+
+    def test_a_completion_whose_turn_died_is_not_shown_again_by_a_session_reopened_twice(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("resume", "resume")
+
+    def test_a_completion_whose_turn_died_is_not_shown_again_by_a_compaction(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("compact")
+
+    def test_a_completion_the_model_is_at_work_on_is_not_shown_again_by_a_compaction(self):
+        self.check_a_completion_in_the_conversation_is_not_shown_again("compact", answering=True)
+
+    def test_a_completion_in_a_prompt_that_still_waits_is_not_shown_again_by_a_compaction(self):
+        """The conversation is compacted while a typed prompt waits: that prompt still brings the completion."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        context = self.prompt("기다리는 입력")
+        self.assertIn(self.meta["delivery_id"], context)
+        read = [self.session_starts("compact")]
+        with self.lease_expired():
+            self.transcript({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"},
+                            {"type": "user", "isCompactSummary": True, "message": {"content": "The summary so far."}})
+            read += [*self.written("기다리는 입력", context), self.stop(), *self.turn("그다음 말")]
+        self.assertEqual(self.times_received(read), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
+    def test_a_completion_nobody_sent_is_shown_when_a_session_starts_again_and_the_next_prompt_carries_it(self):
+        """What the start of a session shows of a record no carrier sent takes nothing from its delivery."""
+        self.wait()
+        self.transcript({"type": "assistant", "message": {"id": "m0", "content": [{"type": "text", "text": "기다립니다."}]}})
+        for source in ("resume", "compact"):
+            self.assertEqual((self.times_received([self.session_starts(source)]), self.records()[0]["state"]), (1, "pending"))
+        self.assertEqual(self.times_received(self.turn("다음 말")), 1)
+        self.assertEqual((self.records()[0]["state"], self.records()[0]["attempts"]), ("acked", 1))
+
     def test_a_person_who_goes_on_first_gets_the_completion_and_the_hook_stays_silent(self):
         self.transcript({"type": "assistant", "message": {"content": [{"type": "text", "text": "기다립니다."}]}})
         shown = []
@@ -659,6 +723,7 @@ class SettledByTheWaitingHookTest(unittest.TestCase):
             if len(looks) == due_at_look:
                 put_right()   # the run can be settled only now, while the window rests
 
+        self.assertNotIn(marker, self.session_starts("resume"))
         self.longest_step(60.0)   # the new process asks for the record from its first step again
         if not due_at_look:
             put_right()
