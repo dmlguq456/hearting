@@ -638,15 +638,18 @@ runtime. It checks the folder, registers it with the person's preview server,
 fetches the served files, copies the folder to the laptop when one is
 configured, and prints:
 
-- `http://localhost:<port>/<name>-<code>/<page>`, for the office PC through VS
-  Code port forwarding and for the server's own screen;
-- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived;
+- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
+  line saying there is no link to open on the laptop and why (with Cairn set up,
+  its registration line instead);
 - `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
 
-`hearting show --status [<id | name | path>]` prints the same later; a browser
+`hearting show --status [<id | name | path>]` prints the same later, and alone
+prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
+address opens on the server's own screen only, not on the person's laptop, and
+is never handed to the person as a link (`--json` keeps it in `url`). A browser
 request appears there once the person opens the page. These lines are output
 only: nothing waits for them and nothing refuses work because of them.
 
@@ -878,7 +881,7 @@ its work says so even when an earlier attempt of the same version was refused
 (only received stays received); a folder that cannot be listed is never taken as empty,
 and a missing or broken record is rebuilt from its waiting copy's request
 when one is there, never made anew. Nothing on the
-Cairn side fails `hearting show` or `--status`: the links and the rest of the
+Cairn side fails `hearting show` or `--status`: the page's lines and the rest of the
 output always come. A received one's copy goes at once, refused copies after
 seven days (only while no command holds the registration) and half-made ones
 after one; records stay, and what still waits is never tidied. Received on
@@ -914,7 +917,7 @@ known, now or from an earlier registration's record, and is not under a blocked
 folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
 not taken back and not placed again: its answer is still read, and its line
 says the folder was blocked afterwards. A copy or a hard link of a blocked file
-is not recognised. `hearting show` prints the links before it touches the
+is not recognised. `hearting show` prints the page's lines before it touches the
 inbox. One command waits ten seconds in all for the shared folder, whatever it
 does there (`--json`, `--status`, the refresh worker and `harness config
 status` too); then the registration waits, the line says the shared folder does

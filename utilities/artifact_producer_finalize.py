@@ -255,10 +255,10 @@ def _finalize(
                 return {"status": "deferred", "reason": "files-changed-during-read", "cycle_id": cycle_id}
             if misses:
                 _reread_misses(prescan, misses)
-        if lock_fd is None and lock_timeout == 0:
-            # A caller that never waits (the background sweep) learns that the lock is held here,
-            # not after the reads below, which grow with the root.
-            artifact_admission._release_lock(root, artifact_admission._acquire_lock(root, 0, now=now))
+        if lock_fd is None and lock_timeout is not None:
+            # A caller with its own wait limit (the background sweep, a cancel) learns that the lock
+            # is held here, not after the reads below, which grow with the root.
+            artifact_admission._release_lock(root, artifact_admission._acquire_lock(root, lock_timeout, now=now))
         # The root sweep's look at every open cycle is taken before the lock (§45 D-124); under
         # it only the cycles that look has work for, and this one, are read again.
         open_candidates = _recovery_open_candidates(root, cycle_id) if _recovery_scope == "root" else None

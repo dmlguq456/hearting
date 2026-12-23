@@ -52,6 +52,8 @@ MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
 SHARED_MIN, SHARED_MAX = 2, 8
 VOCABULARY_BYTES = 12 * 1024
+COMMON_TYPES = ("preference", "user-correction")
+COMMON_MAX = 10
 INFERRED_SAMPLE = 60
 REVIEW_OUTCOMES = ("classified", "unclassified", "skipped", "rejected", "failed")
 SETTLED_OUTCOMES = ("classified", "unclassified", "rejected", "failed")
@@ -732,6 +734,50 @@ def topic_vocabulary(mem, con, project, limit=80, *, visible=None, ids=()) -> li
         if size > VOCABULARY_BYTES:
             break
         out.append(entry)
+    return out
+
+
+def _common_rows(mem, con) -> dict:
+    """The user's rules of every project a current read may serve: ``{id: (type, created, topics, text)}``."""
+    case = duplicate_candidates.exclusion_case(mem, con)
+    marks = ",".join("?" for _ in COMMON_TYPES)
+    return {row[0]: row[1:] for row in con.execute(
+        f"SELECT r.id, r.type, r.created, r.topics, r.tags, r.headline, r.body FROM records r WHERE "
+        f"r.scope='global' AND r.tier='durable' AND r.type IN ({marks}) AND ({case})='' ORDER BY r.updated DESC, r.id",
+        (*COMMON_TYPES, mem.today()))}
+
+
+def common_exclusion(mem, con, rid) -> str:
+    """Why ``rid`` is not a current rule of every project, else ''."""
+    return "" if rid in _common_rows(mem, con) else "not-current-common-rule"
+
+
+def common_rules(mem, con, lines, limit=COMMON_MAX) -> list:
+    """Cards of the rules kept for every project that come nearest to what the user said (``lines``),
+    so the tidy worker does not write one again and changes the one that no longer holds.
+
+    Every line's nearest rule comes before any line's second. Nearness is the words both share, rare ones
+    counting more, over the size of both; Hangul compares by pairs of syllables, since a particle changes
+    a whole word."""
+    def words(text):
+        return set(re.findall(r"\w{2,}", mem._cjk_shadow_text(str(text).casefold())))
+
+    rows = _common_rows(mem, con)
+    held = {rid: words(f"{row[4] or ''} {str(row[5] or '')[:400]}") for rid, row in rows.items()}
+    seen = Counter(word for found in held.values() for word in found)
+    weight = {word: math.log(1 + len(held) / count) for word, count in seen.items()}
+    places: dict = {}
+    for line in dict.fromkeys(" ".join(str(text).split()) for text in lines):
+        wanted = words(line)
+        near = {rid: sum(weight[word] for word in wanted & found) / math.sqrt(len(wanted) * len(found))
+                for rid, found in held.items() if wanted & found}
+        for place, rid in enumerate(sorted(near, key=lambda rid: -near[rid])[:limit]):
+            places[rid] = min(places.get(rid, (place, 0)), (place, -near[rid]))
+    out = []
+    for rid in sorted(places, key=places.get)[:limit]:
+        rtype, created, topics, tags, _headline, body = rows[rid]
+        out.append({"id": rid, "type": rtype, "created": (mem._said_of(_list(tags)) or created or "")[:10],
+                    "excerpt": " ".join(str(body or "").split())[:400], "topics": routing_labels(topics)})
     return out
 
 
