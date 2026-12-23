@@ -1744,6 +1744,38 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         row = peer_steward.peer_message._read_pending(record["transfer_ref"])
         return rc, printed.call_args[0][0], row, sent, schedule
 
+    def test_a_completion_a_window_turns_away_keeps_its_duty_from_that_refusal(self):
+        import session_shell
+        for harness, carrier, answer, kept in (
+                ("claude", "claude-parent-runtime", {"reason": "not-idle-empty", "hold": "form"}, True),
+                ("opencode", "opencode-turn", {"reason": "not-idle-empty", "hold": "busy"}, True),
+                # Not the window's own reason: the registered duty decides again on the next pass.
+                ("claude", "claude-parent-runtime", {"reason": "attachment-changed"}, False)):
+            with self.subTest(harness=harness, answer=answer):
+                sid = f"sid-{harness}-{answer['reason']}"
+                producer = {
+                    "schema": peer_steward.peer_message._RUNTIME_PRODUCER_SCHEMA,
+                    "duty_id": "registered-batch-" + "c" * 32, "jobs": str(self.jobs_path),
+                    "attempt_id": "att-turned-away", "carrier": carrier,
+                    "delivery_id": "delivery-turned-away", "receipt_digest": "b" * 64,
+                    "recipient": {"harness": harness, "session_id": sid},
+                    "route_id": "rt-runtime", "route_node": "execute"}
+                args = peer_steward.build_parser().parse_args(["prompt", f"{harness}:{sid}", "body", *[
+                    word for key in ("duty_id", "attempt_id", "delivery_id") for word in ("--ref", producer[key])]])
+                binding = {"harness": harness, "sid": sid, "host_pid": 1}
+                with mock.patch.object(session_shell, "deliver_pending",
+                                       return_value={"ok": False, "not_started": True, **answer}), \
+                     mock.patch.object(peer_steward, "_current_shell_binding", return_value=(binding, "")), \
+                     mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"), \
+                     mock.patch("builtins.print"):
+                    peer_steward._cmd_prompt_native(
+                        args, "body", harness, sid, from_identity=(None, "runtime", "/fixture"),
+                        from_name="Hearting runtime", producer_binding=producer, binding=binding,
+                        sender_row={"harness": "runtime", "session_id": None, "name": "Hearting runtime"})
+                duties = [duty["intent"]["to"]["session_id"]
+                          for duty in peer_steward.peer_obligations.ObligationStore().list(kinds={"message"})]
+                self.assertEqual(duties.count(sid), int(kept))
+
     def test_registered_runtime_prompt_preserves_producer_through_sender_duty_and_receipt(self):
         import dispatch_pending_delivery as pending
         import dispatch_session_sweep as sweep
