@@ -2214,6 +2214,137 @@ _EXPECTED_WRITER_CENSUS = {
 }
 
 
+class RecordLookupReadsTest(unittest.TestCase):
+    """A sealed record is found through its campaign's folder. The index lets every other campaign's
+    folder stay closed; the answer (one, `missing`, `ambiguous`) is the one reading them all gives."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "reports"
+        self.campaigns = self.root / "campaigns"
+
+    @staticmethod
+    def _campaign_id(number):
+        return f"camp_{number:032x}"
+
+    def _add(self, number, name=None):
+        folder = self.campaigns / (name or f"2026-12-01_topic-{number}")
+        cycle = folder / "2026-12-02_work"
+        cycle.mkdir(parents=True)
+        campaign_id, cycle_id = self._campaign_id(number), f"cyc_{number:032x}"
+        (cycle / loc.CYCLE_BINDING).write_bytes(loc.cycle_binding_bytes(campaign_id, cycle_id))
+        (cycle / "manifest.json").write_text(json.dumps(
+            {"campaign": {"campaign_id": campaign_id},
+             "cycle": {"cycle_id": cycle_id, "state": "completed"}}), encoding="utf-8")
+        (folder / "campaign.json").write_text(json.dumps(
+            {"campaign_id": campaign_id, "title": f"Topic {number}", "state": "active",
+             "created_on": "2026-12-01T00:00:00Z", "cycles": [cycle_id]}), encoding="utf-8")
+        return folder
+
+    def _index(self, count):
+        for number in range(1, count + 1):
+            self._add(number)
+        loc.rebuild_indexes(self.root)
+        listed = json.loads((self.campaigns / loc.INDEX_JSON).read_text(encoding="utf-8"))
+        self.assertEqual(sum(key.startswith("camp_") for key in listed), count)
+
+    def _find(self, number=1):
+        """(the folder that answered, or the refusal's detail; the `campaign.json` files read)."""
+        record = {"campaign_id": self._campaign_id(number), "cycle_id": f"cyc_{number:032x}",
+                  "locator": "2026-12-02_work"}
+        reads, original = [], Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.name == "campaign.json":
+                reads.append(path.parent.name)
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", read_text):
+            try:
+                answer = P._record_cycle_manifest_path(self.root, record)
+            except P.ProducerError as exc:
+                self.assertEqual(exc.code, "sealed-cycle-state-unknown")
+                return exc.detail.split(": ", 1)[1], reads
+        self.assertEqual(answer.name, "manifest.json")
+        return answer.parent.parent.name, reads
+
+    def test_reads_do_not_grow_with_the_number_of_campaigns(self):
+        for count in (10, 40):
+            shutil.rmtree(self.root, ignore_errors=True)
+            self._index(count)
+            for number in (1, count):
+                with self.subTest(count=count, number=number):
+                    name = f"2026-12-01_topic-{number}"
+                    self.assertEqual(self._find(number), (name, [name]))
+
+    def test_a_renamed_folder_answers_at_its_new_name(self):
+        self._index(5)
+        self._find()
+        (self.campaigns / "2026-12-01_topic-1").rename(self.campaigns / "2026-12-01_renamed")
+        self.assertEqual(self._find()[0], "2026-12-01_renamed")
+
+    def test_two_folders_that_swapped_names_answer_at_their_new_names(self):
+        self._index(5)
+        self._find()
+        one, two, aside = (self.campaigns / name for name in
+                           ("2026-12-01_topic-1", "2026-12-01_topic-2", "aside"))
+        one.rename(aside)
+        two.rename(one)
+        aside.rename(two)
+        self.assertEqual(self._find(1)[0], two.name)
+        self.assertEqual(self._find(2)[0], one.name)
+
+    def test_a_folder_newer_than_the_index_is_found(self):
+        self._index(5)
+        self.assertEqual(self._find(6)[0], "campaign-locator=missing")
+        self._add(6)
+        self.assertEqual(self._find(6)[0], "2026-12-01_topic-6")
+        self.assertEqual(self._find(1)[0], "2026-12-01_topic-1")
+
+    def test_a_second_folder_with_the_same_id_is_refused(self):
+        self._index(5)
+        self._find()
+        original = self.campaigns / "2026-12-01_topic-1"
+        for name in ("2026-12-01_copy", ".copy"):   # a hidden folder counts too, and the index never lists one
+            with self.subTest(copy=name):
+                shutil.copytree(original, self.campaigns / name)
+                self.assertEqual(self._find()[0], "campaign-locator=ambiguous")
+                with contextlib.suppress(loc.LocatorError):
+                    loc.rebuild_indexes(self.root)
+                self.assertEqual(self._find()[0], "campaign-locator=ambiguous")
+                shutil.rmtree(self.campaigns / name)
+                self.assertEqual(self._find()[0], original.name)
+
+    def test_a_half_written_campaign_is_not_remembered(self):
+        self._index(5)
+        folder = self._add(6)
+        whole = (folder / "campaign.json").read_bytes()
+        for half in (whole[:20], None):
+            with self.subTest(half=half):
+                (folder / "campaign.json").unlink()
+                if half is not None:
+                    (folder / "campaign.json").write_bytes(half)
+                self.assertEqual(self._find(6)[0], "campaign-locator=missing")
+                self.assertEqual(self._find(1)[0], "2026-12-01_topic-1")
+                (folder / "campaign.json").write_bytes(whole)
+                self.assertEqual(self._find(6)[0], folder.name)
+        # The half-written one is the copy: it counts from the moment it can be read.
+        copy = self.campaigns / "2026-12-01_copy"
+        copy.mkdir()
+        whole = (self.campaigns / "2026-12-01_topic-1" / "campaign.json").read_bytes()
+        (copy / "campaign.json").write_bytes(whole[:20])
+        self.assertEqual(self._find()[0], "2026-12-01_topic-1")
+        (copy / "campaign.json").write_bytes(whole)
+        self.assertEqual(self._find()[0], "campaign-locator=ambiguous")
+
+    def test_an_absent_or_damaged_index_reads_every_folder(self):
+        self._index(5)
+        for damage in (lambda path: path.write_text("{", encoding="utf-8"), Path.unlink):
+            damage(self.campaigns / loc.INDEX_JSON)
+            answer, reads = self._find()
+            self.assertEqual((answer, len(reads)), ("2026-12-01_topic-1", 5))
+
+
 class RowWriterCensusTest(unittest.TestCase):
     def test_every_row_writer_is_classified(self):
         found = _writer_census()

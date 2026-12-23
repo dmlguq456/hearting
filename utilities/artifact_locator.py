@@ -1448,6 +1448,18 @@ def _hint_map(root: Path) -> Dict[str, str]:
     return loaded
 
 
+def indexed_campaign_folders(root: Path) -> Dict[str, str]:
+    """campaign id -> its folder name under `campaigns/`, as `INDEX.json` lists it. A hint like
+    every other row: the caller proves the folder it uses against that folder's own record."""
+
+    folders: Dict[str, str] = {}
+    for identifier, rel in _hint_map(root).items():
+        base, _, name = rel.partition("/")
+        if base == "campaigns" and name and "/" not in name and _CAMPAIGN_ID.fullmatch(identifier):
+            folders[identifier] = name
+    return folders
+
+
 def _campaign_entries(root: Path) -> List[str]:
     """Directory names under `campaigns/` from one `scandir`, using `d_type`
     only (no per-name `stat`). Hidden names and non-directories are excluded.
