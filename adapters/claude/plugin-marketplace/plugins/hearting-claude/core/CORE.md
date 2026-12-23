@@ -690,6 +690,12 @@ Each artifact should be changed through the capability that owns it:
 | `experiments/` | lab capability |
 | user preference records | analyze-user / mem add durable preference |
 
+A project may keep what the person decided about it in `USER-DECISIONS.md`, tracked
+by Git in the folder of the source tree it applies to (not under the artifact root).
+The first instruction of a worker that plans, makes or code-reviews work there names
+every such file and keeps those decisions over older task text. The file is the
+project's own: Hearting only reads it.
+
 Where work runs is a separate axis from who owns its output. The installed
 `compute-hosts` command is the common PATH operator surface; the session host
 runs everything by default. When an operator keeps more than one machine, the

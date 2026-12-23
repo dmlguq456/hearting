@@ -2058,6 +2058,721 @@ class EarlierGroupTests(CairnRegisterTests):
         self.assertIn('the registration record could not be read or written', out)
         self.assertNotIn('could not be read or written now', out)
 
+class CairnSide:
+    """Cairn's side of the inbox, by its contract: checks each bundle as placed, answers it, then clears it."""
+
+    SAFE = {'schema': 'cairn.nas-inbox/v1', 'inbox_id': 'inbox-one', 'last_pass_at': '2026-12-23T02:00:00.000Z',
+            'paused': None, 'accepts': ['plain']}
+
+    def __init__(self, test: unittest.TestCase, root: Path):
+        self.test, self.root, self.seen = test, root, {}
+        root.mkdir()
+
+    def open(self, **values):
+        """Write `inbox.json` (a value given as `...` is left out)."""
+        data = {k: v for k, v in {**self.SAFE, **values}.items() if v is not ...}
+        (self.root / 'inbox.json').write_text(json.dumps(data, ensure_ascii=False))
+
+    def bundles(self) -> list[Path]:
+        return sorted(p for p in (self.root / 'incoming').glob('*/*') if not p.name.startswith('.'))
+
+    def unseen(self) -> list[Path]:
+        return sorted(p for p in (self.root / 'incoming').glob('*/.*'))
+
+    def envelope(self, folder: Path) -> dict:
+        return json.loads((folder / 'hearting-inbox.json').read_text())
+
+    def check(self, folder: Path) -> dict:
+        """The bundle as the contract asks for it; its request."""
+        t = self.test
+        envelope = self.envelope(folder)
+        request, manifest = (folder / 'hearting-request.json').read_bytes(), (folder / 'hearting-manifest.json').read_bytes()
+        t.assertEqual({k: envelope[k] for k in ('schema', 'inbox_id', 'host', 'registration_id', 'encoding')}, {
+            'schema': 'cairn.nas-inbox-bundle/v1', 'inbox_id': 'inbox-one', 'host': folder.parent.name,
+            'registration_id': folder.name, 'encoding': 'plain'})
+        t.assertEqual(set(envelope), {'schema', 'inbox_id', 'host', 'registration_id', 'attempt', 'sent_at', 'encoding',
+                                      'request_sha256', 'manifest_sha256'})
+        t.assertGreaterEqual(len(envelope['attempt']), 16)
+        t.assertIsNotNone(C._ms(envelope['sent_at']))
+        t.assertEqual(envelope['request_sha256'], hashlib.sha256(request).hexdigest())
+        t.assertEqual(envelope['manifest_sha256'], hashlib.sha256(manifest).hexdigest())
+        t.assertEqual(json.loads(request)['registration_id'], folder.name)
+        rows = {row['path']: (row['sha256'], row['bytes']) for row in json.loads(manifest)['files']}
+        found = {}
+        for path in folder.rglob('*'):
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                t.assertEqual(stat.S_IMODE(info.st_mode) & 0o777, 0o755, path)
+                continue
+            t.assertTrue(stat.S_ISREG(info.st_mode), path)
+            t.assertEqual((stat.S_IMODE(info.st_mode), info.st_nlink), (0o644, 1), path)
+            if path.relative_to(folder).parts[0] == 'reading':
+                data = path.read_bytes()
+                found[path.relative_to(folder / 'reading').as_posix()] = (hashlib.sha256(data).hexdigest(), len(data))
+        t.assertEqual(found, rows)
+        t.assertEqual(sorted(p.name for p in folder.iterdir()),
+                      ['hearting-inbox.json', 'hearting-manifest.json', 'hearting-request.json', 'reading'])
+        return json.loads(request)
+
+    def result_file(self, folder: Path) -> Path:
+        return self.root / 'results' / folder.parent.name / (folder.name + '.json')
+
+    def write(self, folder: Path, code: int, reply, /, clear=True, **changes) -> Path:
+        """One result, moved into place, then the bundle cleared (`changes` for a result that is not ours)."""
+        envelope = self.envelope(folder)
+        data = {'schema': 'cairn.nas-inbox-result/v1', **{k: envelope[k] for k in (
+            'inbox_id', 'host', 'registration_id', 'attempt', 'request_sha256')},
+                'at': '2026-12-23T02:00:01.000Z', 'exit': code, 'reply': reply, **changes}
+        path = self.result_file(folder)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name('.' + path.name)
+        tmp.write_text(json.dumps(data, ensure_ascii=False))
+        os.replace(tmp, path)
+        if clear:
+            shutil.rmtree(folder)
+        return path
+
+    def take(self, folder: Path | None = None) -> dict:
+        """Register one bundle: `stored`, or `duplicate` with the first sequence for the same content and request."""
+        folder = folder or self.bundles()[0]
+        request = self.check(folder)
+        same = (request['artifact']['id'], request['revision']['id'], request['attention']['id'])
+        reply = {'ok': True, 'status': 'duplicate' if same in self.seen else 'stored', 'registration_id': folder.name,
+                 'sequence': self.seen.setdefault(same, len(self.seen) + 1)}
+        self.write(folder, 0, reply)
+        return request
+
+
+class InboxTests(CairnRegisterTests):
+    """A host without a Cairn server: the waiting copy goes to Cairn's inbox and its answer is read there."""
+
+    def setUp(self):
+        super().setUp()
+        self.cairn = CairnSide(self, self.base / 'shared')
+        self.cairn.open()
+        self.host = 'cnn'
+        self.set_inbox()
+
+    # -- fixtures -------------------------------------------------------
+    def set_inbox(self, **values):
+        data = {'schema_version': 1, 'inbox_path': str(self.cairn.root), 'host': self.host, 'synthetic': True, **values}
+        self.set_cairn(json.dumps(data))
+
+    @contextlib.contextmanager
+    def here(self):
+        with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
+                                          'HOME': str(self.base / 'home'), 'FLEET_NOW_LANG': 'en'}):
+            yield
+
+    def look_again(self, late=0.0) -> C.Turn:
+        """What waits, tried once more by the command's own code; `late`: how long a placement counts as just made."""
+        with self.here(), mock.patch.object(C, 'RESULT_LATE_SECONDS', late):
+            turn = C.Turn(self.show_state(), D._translator())
+            turn.sweep()
+        self.assertIsNone(turn.failed)
+        return turn
+
+    def lines(self) -> str:
+        with self.here():
+            return '\n'.join(C.Turn(self.show_state(), D._translator()).page_lines(self.bundle()))
+
+    def record_file(self, rid: str, server_root=None) -> Path:
+        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{C.inbox_key(self.host)}/{rid}.json'))
+
+    def pending_folder(self, rid: str, server_root=None) -> Path:
+        return self.show_state() / 'cairn' / 'pending' / C.inbox_key(self.host) / rid
+
+    def another_host(self, host: str):
+        """The same page handed over from another server: its own setting and state, the same inbox."""
+        self.host, self.state, self.config = host, self.base / f'state-{host}', self.base / f'config-{host}'
+        self.env.update(XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.config))
+        self.set_inbox()
+
+    # -- placing --------------------------------------------------------
+    def test_a_page_is_placed_whole_waits_and_is_received_by_cairns_answer(self):
+        done = self.run_show(str(self.page_dir / 'index.html'), disk='py:os.umask(0o077)')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('Cairn registration waiting (v1) — it is in the Cairn inbox, with no answer yet. '
+                      'Tried again at the next `hearting show`', done.stdout)
+        self.assertEqual((self.calls(), self.ssh_calls(), self.cairn.unseen()), ([], [], []))
+        [folder] = self.cairn.bundles()
+        rid = self.pointer()['registration_id']
+        self.assertEqual((folder.name, folder.parent.name), (rid, 'cnn'))
+        request = self.cairn.check(folder)
+        self.assertEqual(request['schema'], 'cairn.instant-registration/v1')
+        waiting = self.pending_folder(rid)
+        for name in ('hearting-request.json', 'hearting-manifest.json'):
+            self.assertEqual((folder / name).read_bytes(), (waiting / name).read_bytes())
+        self.assertNotIn(str(self.work), ''.join(p.read_text() for p in folder.glob('hearting-*.json')))
+        # No answer yet: it stays waiting, and nothing is placed again.
+        attempt = self.cairn.envelope(folder)['attempt']
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('pending', 'inbox-waiting'))
+        self.assertEqual(self.cairn.envelope(folder)['attempt'], attempt)
+        # The answer: received, the waiting copy gone, and Cairn's own files left to Cairn.
+        self.cairn.take()
+        [got] = self.look_again().retried
+        self.assertEqual((got['state'], got['status'], got['sequence']), ('accepted', 'stored', 1))
+        self.assertEqual((self.pending(), self.rec()['state']), ([], 'accepted'))
+        self.assertNotIn('placed', self.rec())
+        self.assertTrue(self.cairn.result_file(folder).is_file())
+        self.assertIn('Already received by the Cairn server', self.show_page().stdout)
+        self.assertEqual(self.cairn.bundles(), [])
+
+    def test_the_bundle_is_seen_only_whole_synced_and_noted_in_the_record(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        synced, seen, rename, fsync = set(), [], os.rename, os.fsync
+
+        def note_sync(fd):
+            synced.add(os.fstat(fd).st_ino)
+            fsync(fd)
+
+        def note_rename(src, dst, **kw):
+            if str(src).startswith('.tmp-hreg_'):
+                [tmp] = self.cairn.unseen()
+                self.assertEqual((tmp.name, tmp.parent.name, self.cairn.bundles()), (src, 'cnn', []))
+                seen.append(({p.stat().st_ino for p in (tmp, *tmp.rglob('*'))} - synced,
+                             self.cairn.envelope(tmp)['attempt'] == self.rec()['placed']['attempt']))
+            rename(src, dst, **kw)
+        with mock.patch.object(C.os, 'rename', note_rename), mock.patch.object(C.os, 'fsync', note_sync):
+            self.look_again()
+        self.assertEqual(seen, [(set(), True)])
+        self.cairn.check(self.cairn.bundles()[0])
+
+    def test_a_bundle_already_there_is_never_written_over(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        there = self.cairn.root / 'incoming' / 'cnn' / self.pointer()['registration_id']
+        there.mkdir(parents=True)
+        (there / 'earlier').write_text('kept')
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('pending', 'inbox-waiting'))
+        self.assertEqual(([p.name for p in there.iterdir()], self.cairn.unseen()), (['earlier'], []))
+        shutil.rmtree(there)
+        self.look_again()
+        self.cairn.check(there)
+
+    def test_a_folder_that_could_not_be_finished_is_removed_and_waits(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        put, names = C._put, []
+
+        def full(parent, name, chunks):
+            names.append(name)
+            if len(names) == 3:
+                raise OSError(28, 'No space left on device')
+            return put(parent, name, chunks)
+        with mock.patch.object(C, '_put', full):
+            [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('pending', 'inbox-write'))
+        self.assertEqual((self.cairn.unseen(), self.cairn.bundles()), ([], []))
+        self.assertNotIn('placed', self.rec())
+        self.look_again()
+        self.cairn.take()
+
+    # -- the inbox itself -------------------------------------------------
+    def test_nothing_is_placed_in_what_is_not_an_open_inbox(self):
+        self.cairn.open(schema='someone.else/v1')
+        done = self.show_page()
+        self.assertIn('Cairn registration waiting (v1) — the `inbox.json` in the set folder is not a Cairn inbox\'s.',
+                      done.stdout)
+        path = self.cairn.root / 'inbox.json'
+
+        def text(value):
+            path.unlink(missing_ok=True)
+            path.write_text(value)
+
+        def link():
+            real = self.base / 'elsewhere.json'
+            real.write_text(json.dumps(self.cairn.SAFE))
+            path.unlink()
+            path.symlink_to(real)
+        cases = (('inbox-missing', path.unlink), ('inbox-other', lambda: text('{')), ('inbox-other', lambda: text('[]')),
+                 ('inbox-other', lambda: text('[' * 100000)), ('inbox-other', link),
+                 ('inbox-other', lambda: text(json.dumps({**self.cairn.SAFE, 'pad': 'x' * C.MAX_INBOX_FILE}))),
+                 ('inbox-other', lambda: self.cairn.open(inbox_id=...)),
+                 ('inbox-no-plain', lambda: self.cairn.open(accepts=['sealed'])),
+                 ('inbox-no-plain', lambda: self.cairn.open(accepts=...)),
+                 # `paused` beside any of them changes nothing: still not placed, for the same reason.
+                 ('inbox-no-plain', lambda: self.cairn.open(accepts=['sealed'], paused='점검')),
+                 ('inbox-other', lambda: self.cairn.open(schema='someone.else/v1', paused='점검')))
+        for reason, change in cases:
+            change()
+            [again] = self.look_again().retried
+            self.assertEqual((again['state'], again['reason']), ('pending', reason))
+            self.assertFalse((self.cairn.root / 'incoming').exists(), reason)
+        self.cairn.open()
+        self.look_again()
+        self.cairn.take()
+        self.look_again()
+        self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_a_paused_inbox_still_gets_the_page_and_its_reason_shows_until_lifted(self):
+        plain = 'it is in the Cairn inbox, with no answer yet. Tried again'
+        paused = 'it is in the Cairn inbox, with no answer yet; Cairn says: 디스크 여유가 부족함(…/store). Tried again'
+        self.cairn.open(paused='디스크 여유가 부족함(/srv/cairn/store)')
+        self.assertIn(paused, self.show_page().stdout)
+        [folder] = self.cairn.bundles()
+        self.cairn.check(folder)
+        self.assertEqual({k: self.info()[k] for k in ('state', 'reason', 'detail')},
+                         {'state': 'pending', 'reason': 'inbox-paused', 'detail': '디스크 여유가 부족함(…/store)'})
+        attempt = self.cairn.envelope(folder)['attempt']
+        # Lifted, then written again while the page waits: the line follows, and nothing is placed again.
+        for change, words in (({}, plain), ({'paused': '디스크 여유가 부족함(/srv/cairn/store)'}, paused), ({}, plain)):
+            self.cairn.open(**change)
+            self.look_again()
+            self.assertIn(words, self.lines())
+            self.assertEqual('detail' in self.info(), bool(change))
+            self.assertEqual(self.cairn.envelope(folder)['attempt'], attempt)
+        # A long reason is cut, and one that is no text still says there is one.
+        for reason, shown in (('가' * 400, '가' * 300), (True, '?')):
+            self.cairn.open(paused=reason)
+            self.look_again()
+            self.assertEqual(self.info()['detail'], shown)
+
+    def test_an_answer_already_written_counts_while_the_inbox_is_paused(self):
+        self.show_page()
+        self.cairn.take()
+        self.cairn.open(paused='점검')
+        self.look_again()
+        self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_a_new_inbox_folder_gets_what_waits(self):
+        self.show_page()
+        self.cairn = CairnSide(self, self.base / 'moved')
+        self.cairn.open(inbox_id='inbox-two')
+        self.set_inbox()
+        self.look_again(late=600)
+        [folder] = self.cairn.bundles()
+        self.assertEqual(self.cairn.envelope(folder)['inbox_id'], 'inbox-two')
+
+    # -- answers ----------------------------------------------------------
+    def test_a_refusal_shows_cairns_reason_and_handing_over_again_is_a_new_attempt(self):
+        self.show_page()
+        cases = [(4, name) for name in ('inbox-envelope', 'inbox-encoding', 'inbox-manifest', 'inbox-file-mismatch',
+                                        'inbox-unlisted-file', 'inbox-too-large', 'inbox-unsafe-file')]
+        attempts = set()
+        for code, reason in [*cases, (4, 'reading-file-unavailable'), (2, 'usage-reason')]:
+            [folder] = self.cairn.bundles()
+            attempts.add(self.cairn.envelope(folder)['attempt'])
+            self.cairn.write(folder, code, {'ok': False, 'status': 'rejected', 'registration_id': folder.name,
+                                            'reason': reason, 'detail': '파일 /srv/cairn/in/그림.png이 목록과 다릅니다.'})
+            self.look_again()
+            record = self.rec()
+            self.assertEqual((record['state'], record['reason'], record['code'], record['detail']),
+                             ('fix', reason, code, '파일 …/그림.png이 목록과 다릅니다.'))
+            self.assertIn(f'refused (v1) — 파일 …/그림.png이 목록과 다릅니다. Fix it, then hand this page over again to '
+                          f'register it ({reason})', self.lines())
+            self.assertEqual(self.pending(), [folder.name])
+            self.assertEqual(self.look_again().retried, [])         # refused stays until handed over again
+            # Handed over again: the earlier answer, still there, is not this attempt's.
+            with self.here():
+                turn = C.Turn(self.show_state())
+                turn._attempt(record['artifact_id'], folder.name, 8, source=(self.page_dir, [], ''))
+            self.assertEqual(self.rec()['reason'], 'inbox-waiting')
+        self.assertEqual(len(attempts), len(cases) + 2)
+        self.cairn.take()
+        self.look_again()
+        self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_an_answer_that_is_not_to_this_attempt_or_not_whole_is_never_used(self):
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        rid = folder.name
+        good = {'ok': True, 'status': 'stored', 'registration_id': rid, 'sequence': 7}
+        path = self.cairn.result_file(folder)
+        for changes in ({'attempt': 'f' * 32}, {'request_sha256': '0' * 64}, {'inbox_id': 'inbox-two'}, {'host': 'mpwav'},
+                        {'registration_id': 'hreg_' + '0' * 32}, {'schema': 'cairn.nas-inbox-result/v2'}, {'exit': 75},
+                        {'exit': 1}, {'exit': True}, {'exit': '0'}, {'reply': 'stored'}, {'reply': {**good, 'sequence': 0}},
+                        {'reply': {**good, 'registration_id': 'hreg_x'}}, {'pad': 'x' * C.MAX_INBOX_FILE}):
+            self.cairn.write(folder, 0, good, clear=False, **changes)
+            [again] = self.look_again().retried
+            self.assertEqual((again['state'], again['reason']), ('pending', 'inbox-waiting'), changes)
+        real = self.base / 'result.json'
+        os.replace(self.cairn.write(folder, 0, good, clear=False), real)
+        for make in (lambda: path.write_text('{"schema": "cairn.nas'), lambda: path.write_text('[' * 100000),
+                     lambda: path.symlink_to(real), lambda: os.mkfifo(path), path.mkdir):
+            make()
+            [again] = self.look_again().retried
+            self.assertEqual((again['state'], again['reason']), ('pending', 'inbox-waiting'))
+            path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+        self.cairn.write(folder, 0, good)
+        self.look_again()
+        self.assertEqual((self.rec()['state'], self.rec()['sequence']), ('accepted', 7))
+
+    def test_a_lost_answer_places_the_same_bundle_again_and_is_a_duplicate(self):
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        first, request = self.cairn.envelope(folder), (folder / 'hearting-request.json').read_bytes()
+        self.cairn.take()
+        self.cairn.result_file(folder).unlink()
+        self.look_again(late=600)                   # just placed: its answer may only be late to show
+        self.assertEqual(self.cairn.bundles(), [])
+        self.look_again()
+        self.assertEqual((folder / 'hearting-request.json').read_bytes(), request)
+        self.assertNotEqual(self.cairn.envelope(folder)['attempt'], first['attempt'])
+        self.cairn.take()
+        self.look_again()
+        self.assertEqual((self.rec()['status'], self.rec()['sequence']), ('duplicate', 1))
+
+    def test_the_refresh_workers_turn_reads_the_answer(self):
+        self.show_page()
+        self.cairn.take()
+        with self.here():
+            self.assertTrue(C.waiting_here())
+            C.retry_waiting()
+            self.assertFalse(C.waiting_here())
+        self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_a_missing_record_comes_back_from_its_waiting_copy_with_the_bare_label(self):
+        self.show_page()
+        rid = self.pointer()['registration_id']
+        before = self.rec()
+        self.record_file(rid).unlink()
+        self.look_again()
+        self.assertEqual({k: self.rec()[k] for k in ('label', 'created_at', 'request')},
+                         {k: before[k] for k in ('label', 'created_at', 'request')})
+        self.assertEqual(self.rec()['label'], 'v1')
+
+    # -- blocked folders ----------------------------------------------------
+    def test_a_file_really_under_a_blocked_folder_keeps_the_page_here(self):
+        wall = self.work / 'company'
+        self.set_inbox(blocked_folders=[str(self.work / 'by-another-name')])
+        (self.work / 'by-another-name').symlink_to(wall)
+        page = self.make_page(wall / 'team', 'Company page', 'x')
+        (self.work / 'link').symlink_to(wall / 'team')
+        done = self.show_page(self.work / 'link')
+        self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does not send '
+                      'from (`blocked_folders`)', done.stdout)
+        self.assertEqual((self.cairn.bundles(), self.cairn.unseen(), self.pending()), ([], [], []))
+        self.assertEqual(self.rec(page)['state'], 'unsent')
+        # One file is enough, wherever the page is; a folder that only begins alike is not under it.
+        self.set_inbox(blocked_folders=[str(self.page_dir / 'figures')])
+        self.assertIn('blocked_folders', self.show_page().stdout)
+        self.assertEqual(self.cairn.bundles(), [])
+        self.set_inbox(blocked_folders=[str(self.page_dir / 'fig'), str(wall)])
+        self.show_page()
+        self.assertEqual(len(self.cairn.bundles()), 1)
+
+    def test_a_folder_blocked_later_stops_what_waits_from_before(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        self.set_inbox(blocked_folders=[str(self.reports)])
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('unsent', 'blocked-folder'))
+        self.assertFalse((self.cairn.root / 'incoming').exists())
+
+    def test_with_blocked_folders_a_rebuilt_record_waits_for_a_new_hand_over(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        self.set_inbox(blocked_folders=['/company'])
+        self.record_file(self.pointer()['registration_id']).unlink()
+        [again] = self.look_again().retried         # where its files are from is not known any more
+        self.assertEqual((again['state'], again['reason']), ('unsent', 'no-record'))
+        self.assertFalse((self.cairn.root / 'incoming').exists())
+        self.show_page()
+        self.cairn.take()
+
+    def link_into(self, wall: Path, path: Path, change=None) -> str:
+        """Move a metadata file under `wall` and link it back; its text as sent before."""
+        data = json.loads(path.read_text()) if path.exists() else {}
+        real = wall / f'{len(list(wall.iterdir()))}-{path.name}'
+        real.write_text(json.dumps({**data, **(change or {})}, ensure_ascii=False))
+        path.unlink(missing_ok=True)
+        path.symlink_to(real)
+
+    def test_a_metadata_file_under_a_blocked_folder_keeps_the_page_here(self):
+        """Every file the request has words or IDs from is checked like the page's own files."""
+        wall = self.work / 'company'
+        wall.mkdir()
+        self.set_inbox(blocked_folders=[str(wall)])
+        campaign = self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent'
+        cycle = campaign / '2026-12-16_draft'
+        by_hand = self.reports / 'campaigns' / '2026-12-16_patent'
+        listed = {'artifact_revisions': [{'artifact_id': 'COMPANY-ID', 'locator': {'path': 'artifacts/spec/index.html'}}]}
+        opened = self.reports / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests' / f"cyc_{'d' * 32}.json"
+        opened.parent.mkdir(parents=True)
+        by_hand.mkdir()
+        cases = (('meta.json', campaign / 'meta.json', {'campaign': {'title': 'COMPANY-TITLE'}}),
+                 ('a sibling meta.json', by_hand / 'meta.json', {'campaign': {'title': 'COMPANY-TITLE'}}),
+                 ('root-identity.json', self.reports / '.runtime' / 'artifact-admission' / 'v1' / 'root-identity.json',
+                  {'repository_id': 'repo_' + 'c' * 32}),
+                 ('manifest.json', cycle / 'manifest.json', listed), ('an open manifest', opened, listed),
+                 ('.cycle.json', cycle / '.cycle.json', None))
+        for name, path, change in cases:
+            with self.subTest(name):
+                kept = path.read_text() if path.exists() else None
+                own = (campaign / 'meta.json').read_text()
+                if path.parent == by_hand:              # the title comes from the folder with the same key
+                    (campaign / 'meta.json').write_text('{}')
+                self.link_into(wall, path, change)
+                done = self.show_page()
+                self.assertIn('Not registered on Cairn (v1) — a file of it is under a folder this server\'s setting does '
+                              'not send from (`blocked_folders`)', done.stdout)
+                self.assertFalse((self.cairn.root / 'incoming').exists())
+                path.unlink()
+                if kept is not None:
+                    path.write_text(kept)
+                (campaign / 'meta.json').write_text(own)
+        # With the files back in their place the same page goes, and nothing of the blocked ones is in its request.
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        request = self.cairn.check(folder)
+        self.assertNotIn('COMPANY', json.dumps(request))
+        self.assertIn('실용신안 등록 준비', request['work']['title'])
+        self.assertEqual((request['project']['id'], request['revision']['label']), (self.repo_id, 'v1 · cnn'))
+
+    def test_a_request_waiting_with_a_blocked_title_is_made_anew(self):
+        wall = self.work / 'company'
+        wall.mkdir()
+        meta = self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent' / 'meta.json'
+        kept = meta.read_text()
+        self.link_into(wall, meta, {'campaign': {'title': 'COMPANY-TITLE'}})
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.assertIn('COMPANY-TITLE', self.rec()['request'])
+        self.cairn.open()
+        self.set_inbox(blocked_folders=[str(wall)])
+        [again] = self.look_again().retried
+        self.assertEqual((again['state'], again['reason']), ('unsent', 'blocked-folder'))
+        meta.unlink()
+        meta.write_text(kept)
+        self.show_page()
+        self.assertNotIn('COMPANY', json.dumps(self.cairn.check(self.cairn.bundles()[0])))
+        # The same when Cairn refused it before the folder was blocked: one hand-over is enough.
+        self.cairn.take()
+        self.set_inbox()
+        self.link_into(wall, meta, {'campaign': {'title': 'COMPANY-TITLE'}})
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'second')
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        self.assertIn('COMPANY-TITLE', json.dumps(self.cairn.check(folder)))
+        self.cairn.write(folder, 4, {'ok': False, 'status': 'rejected', 'reason': 'inbox-manifest'})
+        self.look_again()
+        self.set_inbox(blocked_folders=[str(wall)])
+        meta.unlink()
+        meta.write_text(kept)
+        self.show_page()
+        self.assertNotIn('COMPANY', json.dumps(self.cairn.check(folder)))
+
+    def test_a_producers_id_recorded_from_a_blocked_manifest_never_goes_later(self):
+        wall = self.work / 'company'
+        wall.mkdir()
+        self.set_inbox(blocked_folders=[str(wall)])
+        manifest = self.page_dir.parents[1] / 'manifest.json'
+        self.link_into(wall, manifest, {'artifact_revisions': [
+            {'artifact_id': 'COMPANY-ID', 'locator': {'path': 'artifacts/spec/index.html'}}]})
+        self.assertIn('`blocked_folders`', self.show_page().stdout)
+        self.assertIn('COMPANY-ID', json.dumps(self.bundle()['first_artifacts']))    # the page's first ID, here only
+        manifest.unlink()
+        self.show_page()
+        request = self.cairn.check(self.cairn.bundles()[0])
+        self.assertNotIn('COMPANY', json.dumps(request))
+        self.assertEqual(request['artifact']['id'], D.artifact_ref(str(self.page_dir), 'index.html')['artifact_id'])
+
+    # -- blocked only after it was placed -----------------------------------
+    def test_a_folder_blocked_after_placing_leaves_the_state_true_and_says_so(self):
+        since = 'a folder of it was blocked after it was placed (`blocked_folders`); what was placed is not taken back'
+        refused = {'ok': False, 'status': 'rejected', 'reason': 'inbox-manifest', 'detail': 'the list differs'}
+        self.show_page()
+        [folder] = self.cairn.bundles()
+        self.set_inbox(blocked_folders=[str(self.reports)])
+        # Waiting: still waiting, by any command, and never placed again when the bundle is gone.
+        turn = self.look_again()
+        self.assertEqual([(r['state'], r['reason'], r['blocked_since']) for r in turn.retried],
+                         [('pending', 'inbox-waiting', True)])
+        self.assertTrue(turn.tail_lines()[1].endswith('Tried again at the next `hearting show` · ' + since))
+        out = self.show_page().stdout
+        self.assertIn('Cairn registration waiting (v1) — it is in the Cairn inbox, with no answer yet. '
+                      'Tried again at the next `hearting show` · ' + since, out)
+        kept = self.base / 'kept'
+        shutil.copytree(folder, kept)
+        shutil.rmtree(folder)
+        self.look_again()
+        self.assertEqual((self.cairn.bundles(), self.info()['state']), ([], 'pending'))
+        # Refused: Cairn's reason. Handed over again it is not placed, and that is what the line says.
+        shutil.copytree(kept, folder)
+        self.cairn.write(folder, 4, refused)
+        self.look_again()
+        self.assertIn('refused (v1) — the list differs', self.lines())
+        self.assertIn(since, self.lines())
+        out = self.show_page().stdout
+        self.assertIn('Not registered on Cairn (v1)', out)
+        self.assertNotIn(since, out)
+        self.assertEqual(self.cairn.bundles(), [])
+        # Received, whether the folder was blocked before the answer was read or after.
+        self.set_inbox()
+        self.show_page()
+        self.set_inbox(blocked_folders=[str(self.reports)])
+        self.cairn.take()
+        self.look_again()
+        self.assertIn('eceived by the Cairn server', self.lines())
+        self.assertIn(since, self.lines())
+        self.assertTrue(self.info()['blocked_since'])
+        self.set_inbox()
+        self.assertNotIn(since, self.lines())
+
+    # -- the links first ------------------------------------------------------
+    def test_the_links_come_before_a_stalled_inbox(self):
+        stall = ("import contextlib\nopen_folder = C.Inbox._folder\n@contextlib.contextmanager\n"
+                 "def stalled(self, *a, **k):\n    touch('reached')\n    wait_for('go', 12)\n"
+                 "    with open_folder(self, *a, **k) as fd:\n        yield fd\nC.Inbox._folder = stalled")
+        done = self.start_show(str(self.page_dir / 'index.html'), disk='py:' + stall)
+        first = []
+        while not any(text.startswith('  Link (') for text in first):
+            text = done.stdout.readline()
+            self.assertTrue(text, first)
+            first.append(text)
+        go = self.base / 'flags' / 'go'
+        self.assertFalse((self.cairn.root / 'incoming').exists())
+        self.assertNotIn('Cairn', ''.join(first))
+        waited = time.monotonic()
+        go.parent.mkdir(exist_ok=True)
+        go.touch()
+        rest, err = done.communicate(timeout=60)
+        self.assertEqual(done.returncode, 0, err)
+        self.assertLess(time.monotonic() - waited, 12)
+        self.assertEqual(rest.count('Cairn registration waiting (v1)'), 1)
+        self.assertEqual((''.join(first) + rest).count('  Link ('), 1)
+        self.assertNotIn('\n\n', ''.join(first) + rest)
+        self.assertEqual(len(self.cairn.bundles()), 1)
+
+    # -- several hosts, one Cairn -------------------------------------------
+    def hand_over_from(self, host: str, page=None) -> dict:
+        """The request one host places for a page, with Cairn's answer read back."""
+        if host != self.host:
+            self.another_host(host)
+        self.show_page(page)
+        request = self.cairn.take()
+        self.look_again()
+        return {**request, 'answer': self.rec(page)}
+
+    def test_two_hosts_handing_one_page_are_two_registrations_of_one_artifact(self):
+        first, second = self.hand_over_from('cnn'), self.hand_over_from('mpwav')
+        self.assertNotEqual(first['registration_id'], second['registration_id'])
+        self.assertEqual(first['artifact']['id'], second['artifact']['id'])         # below a root with an identity
+        self.assertEqual(first['artifact']['id'], D.artifact_ref(str(self.page_dir), 'index.html')['artifact_id'])
+        self.assertEqual((second['answer']['status'], second['answer']['sequence']), ('duplicate', 1))
+        self.assertEqual((first['revision']['label'], second['revision']['label']), ('v1 · cnn', 'v1 · mpwav'))
+
+    def test_two_hosts_versions_of_one_artifact_never_share_a_label(self):
+        first = self.hand_over_from('cnn')
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'changed on the other host')
+        second = self.hand_over_from('mpwav')
+        self.assertEqual(first['artifact']['id'], second['artifact']['id'])
+        self.assertNotEqual(first['revision']['id'], second['revision']['id'])
+        self.assertNotEqual(first['revision']['label'], second['revision']['label'])
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'and once more')
+        third = self.hand_over_from('mpwav')
+        self.assertEqual((third['revision']['label'], third['answer']['label']), ('v2 · mpwav', 'v2'))
+
+    def test_an_artifact_named_by_its_path_alone_is_apart_for_each_host(self):
+        outside = self.make_page(self.work / 'plain', 'Outside every root', 'x')
+        nameless = self.make_page(self.work / 'same-name' / '.agent_reports' / 'research' / 'r', 'No identity', 'x')
+        for page, key in ((outside, f'host-path\n{outside}/index.html'),
+                          (nameless, 'project:same-name\nresearch/r/index.html')):
+            with self.subTest(page.name):
+                ids = [self.hand_over_from(host, page)['artifact']['id'] for host in ('cnn', 'mpwav')]
+                here = 'show_' + hashlib.sha256(key.encode()).hexdigest()[:32]
+                self.assertEqual(D.artifact_ref(str(page), 'index.html')['artifact_id'], here)     # as before
+                self.assertEqual(len({*ids, here}), 3)
+
+
+class DirectWayUnchangedTests(CairnRegisterTests):
+    """Registering on this host's own Cairn keeps every ID and label it had before the inbox."""
+
+    def test_ids_and_the_label_name_no_host(self):
+        self.set_cairn()
+        for page, key in ((self.page_dir, f'{self.root_id}\n{self.page_dir.relative_to(self.reports)}/index.html'),
+                          (self.make_page(self.work / 'plain', 'Outside', 'x'), f'host-path\n{self.work}/plain/index.html'),
+                          (self.make_page(self.work / 'n' / '.agent_reports' / 'research' / 'r', 'No identity', 'x'),
+                           'project:n\nresearch/r/index.html')):
+            self.show_page(page)
+            request = json.loads(self.calls()[-1]['request'])
+            artifact, version = 'show_' + hashlib.sha256(key.encode()).hexdigest()[:32], request['revision']['id']
+            self.assertEqual((request['artifact']['id'], request['revision']['label']), (artifact, 'v1'))
+            self.assertEqual(request['registration_id'], 'hreg_' + hashlib.sha256(
+                f"{artifact}\n{version}\n{request['attention']['id']}".encode()).hexdigest()[:32])
+            self.assertEqual(set(self.rec(page)) & {'source', 'placed'}, set())
+
+
+class InboxSettingTests(unittest.TestCase):
+    """The setting for a host without Cairn, its status line and what is shown of another program's words."""
+
+    def test_the_setting_names_one_way_and_is_never_guessed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path, cli = Path(td) / 'cairn-register.json', Path(td) / 'cli.mjs'
+            cli.write_text('')
+            good = {'schema_version': 1, 'inbox_path': '/shared/inbox', 'host': 'cnn'}
+            direct = {'cli_path': str(cli), 'server_root': '/s'}
+            for change, problem in (({'inbox_path': ...}, 'missing'), ({'inbox_path': 'shared'}, 'relative'),
+                                    ({'host': ...}, 'host'), ({'host': 'CNN'}, 'host'), ({'host': 'a' * 41}, 'host'),
+                                    ({'host': '../x'}, 'host'), ({'host': 'cnn\n'}, 'host'),
+                                    ({'blocked_folders': '/home/nas'}, 'blocked'), ({'blocked_folders': ['nas']}, 'blocked'),
+                                    ({'blocked_folders': [1]}, 'blocked'), ({'synthetic': 'yes'}, 'synthetic'),
+                                    (direct, 'both'), ({'cli_path': str(cli)}, 'both'),
+                                    ({**direct, 'inbox_path': ..., 'host': ..., 'blocked_folders': []}, 'both')):
+                path.write_text(json.dumps({k: v for k, v in {**good, **change}.items() if v is not ...}))
+                got = C.load(path)
+                self.assertEqual((got['state'], got.get('problem')), ('invalid', problem), change)
+                for lang in ('en', 'ko'):
+                    with mock.patch.dict(os.environ, {'FLEET_NOW_LANG': lang}):
+                        self.assertNotIn('show.cairn', C.setting_line(got, D._translator()))
+            path.write_text(json.dumps(good))
+            self.assertEqual({k: C.load(path)[k] for k in ('state', 'inbox_path', 'host', 'blocked_folders', 'synthetic')},
+                             {'state': 'valid', 'inbox_path': '/shared/inbox', 'host': 'cnn', 'blocked_folders': [],
+                              'synthetic': False})
+
+    def test_config_status_says_where_it_goes_and_what_stays(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': td}):
+            (Path(td) / 'hearting').mkdir()
+            setting = Path(td) / 'hearting' / 'cairn-register.json'
+            value = {'schema_version': 1, 'inbox_path': td + '/inbox', 'host': 'mpwav', 'blocked_folders': ['/home/nas']}
+            setting.write_text(json.dumps(value))
+            row = C.validate_user_config()
+            self.assertEqual((row['status'], row['ok']), ('valid', True))
+            self.assertEqual(row['detail'], f'hands pages to the inbox {td}/inbox as mpwav (not usable now: inbox-missing); '
+                                            'blocked folders: /home/nas; no laptop copy over ssh')
+            (Path(td) / 'inbox').mkdir()
+            (Path(td) / 'inbox' / 'inbox.json').write_text(json.dumps(CairnSide.SAFE))
+            setting.write_text(json.dumps({**value, 'blocked_folders': []}))
+            self.assertIn('as mpwav (an inbox now); blocked folders: none;', C.validate_user_config()['detail'])
+            (Path(td) / 'inbox' / 'inbox.json').write_text(json.dumps({**CairnSide.SAFE, 'paused': '점검(/srv/cairn)'}))
+            self.assertIn('as mpwav (an inbox now; paused: 점검(…/cairn)); blocked', C.validate_user_config()['detail'])
+            setting.write_text(json.dumps({**value, 'cli_path': td}))
+            row = C.validate_user_config()
+            self.assertEqual((row['status'], row['ok']), ('invalid', False))
+            self.assertIn('keep one', row['detail'])
+
+    def test_every_reason_to_wait_has_its_words_in_both_languages(self):
+        for lang in ('en', 'ko'):
+            with mock.patch.dict(os.environ, {'FLEET_NOW_LANG': lang}):
+                t = D._translator()
+            for reason in C.WAIT_REASONS:
+                self.assertNotIn('show.cairn', C.line({'state': 'pending', 'reason': reason}, t))
+            for reason in C.UNSENT_REASONS:
+                self.assertNotIn('show.cairn', C.line({'state': 'unsent', 'reason': reason}, t))
+
+    def test_labels_stay_within_cairns_limit_and_come_back_bare(self):
+        self.assertEqual((C.sent_label('v2'), C.sent_label('v2', 'mpwav')), ('v2', 'v2 · mpwav'))
+        long = C.sent_label('v' + '9' * 30, 'h' * 40)
+        self.assertEqual((len(long), C.bare_label(long)), (60, 'v' + '9' * 30))
+        self.assertEqual(C.bare_label('v2'), 'v2')
+
+    def test_another_programs_words_lose_absolute_paths_only(self):
+        for text, want in (('/home/nas/a/b.png이 없음', '…/b.png이 없음'), ('파일 ‘/srv/x/그림 1.png’', '파일 ‘…/그림 1.png’'),
+                           ('경로:/srv/store 없음', '경로:…/store 없음'), ('see file:///srv/a/b.html', 'see …/b.html'),
+                           ('root=/srv/a (/srv/b)', 'root=…/a (…/b)'), ('figures/x.png을 추가', 'figures/x.png을 추가'),
+                           ('https://example.org/a/b', 'https://example.org/a/b'), ('1/2 and/or 3 / 4', '1/2 and/or 3 / 4'),
+                           ('../a/b.png', '../a/b.png')):
+            self.assertEqual(C._without_paths(text), want)
+
 
 if __name__ == '__main__':
     unittest.main()
