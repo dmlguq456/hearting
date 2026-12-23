@@ -117,6 +117,17 @@ class SeenTest(Case):
         self.assertIn(f"  closed: {datetime.date.today()} 8일 동안 다시 말씀 없음\n", self.text(self.closed))
         self.assertEqual(self.text(self.closed).count(f"- {TITLE}\n"), 2)
 
+    def test_3_a_closed_file_that_cannot_take_it_holds_no_other_write_back(self):
+        self.backlog("add", TITLE, "--source", SAID)
+        self.backlog("close", TITLE)
+        self.installed_days_ago(9)
+        self.closed.mkdir()
+        self.assertIn("Added", self.backlog("add", "While it is a folder", "--source", "a review"))
+        self.closed.rmdir()
+        self.closed.write_text("## c\n- Old\n```\nnever closed\n", encoding="utf-8")
+        self.assertIn("Added", self.backlog("add", "While it is fenced", "--source", "a review"))
+        self.assertEqual((self.job()["state"], self.counts()["total"]), ("installed", 2))
+
     def test_4_said_again_it_opens_with_what_was_done_then(self):
         for name, (title, said, done, again, second) in CASES.items():
             with self.subTest(name):
@@ -127,7 +138,7 @@ class SeenTest(Case):
                 self.assertIn(f'\n  - "{title}": installed {datetime.date.today() - datetime.timedelta(days=8)}: {done}\n', out)
                 self.assertIn(f"--correction && hearting run backlog close {shlex.quote(second)} --seen ", out)
                 out = self.backlog("note", title, again, "--correction")
-                self.assertRegex(out, rf'Opened "{re.escape(title)}" again .* Then: installed \S+: {re.escape(done)}\.')
+                self.assertRegex(out, rf'Opened "{re.escape(title)}" again .* Done before: installed \S+: {re.escape(done)}\.')
                 self.assertEqual((self.job(title)["state"], self.job(title)["said"]), ("ready", again))
                 self.assertRegex(self.text(), rf"\n  note: installed \S+ {re.escape(done)}\n  correction: {re.escape(again)} · at \S+Z\n")
                 self.backlog("close", second, "--seen", "the same as " + title)

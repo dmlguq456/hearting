@@ -190,14 +190,19 @@ def _write(change, closing=False):
         for _try in range(TRIES):
             old, version = _read(path)
             text = (old or b"").decode("utf-8", "surrogateescape")
-            closing = closing or any(_overdue(text, now))
-            cold, cversion = _read(closed_path) if closing else (None, None)
+            late = any(_overdue(text, now))
+            try:
+                cold, cversion = _read(closed_path) if closing or late else (None, None)
+            except (OSError, SystemExit):
+                if closing:
+                    raise
+                late, cold, cversion = False, None, None    # (a closed file that cannot take them holds no other write back)
             before = (cold or b"").decode("utf-8", "surrogateescape")
             result, closed, said, shown = change(text, before, path, now)
             if result is None:
                 result = text
                 break
-            result, closed = _sweep(result, closed, now, shown)
+            result, closed = _sweep(result, closed, now, shown) if late else (result, closed)
             mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
             closed_mode, staged = cversion[0] if cversion is not None else mode, []
 
@@ -210,7 +215,7 @@ def _write(change, closing=False):
                 swaps = [stage(target, new.encode("utf-8", "surrogateescape"), bits) for target, new, bits, moved in
                          ((closed_path, closed, closed_mode, closed != before), (path, result, mode, True)) if moved]
                 if _read(path) != (old, version) or _file_version(path) != version \
-                        or closing and (_read(closed_path) != (cold, cversion) or _file_version(closed_path) != cversion):
+                        or (closing or late) and (_read(closed_path) != (cold, cversion) or _file_version(closed_path) != cversion):
                     continue
                 # A hand edit can still land between this last check and the rename.
                 for tmp, target in swaps:
@@ -253,7 +258,10 @@ def _sweep(text, closed, now, shown):
     """The two files with those jobs moved: no one spoke of them again."""
     while late := next(_overdue(text, now, shown), None):
         said = _notice_translator()("backlog.closed.unsaid", days=B.INSTALLED_DAYS)
-        text, closed = _to_closed(text.splitlines(keepends=True), *late, closed, said, now)
+        try:
+            text, closed = _to_closed(text.splitlines(keepends=True), *late, closed, said, now)
+        except SystemExit:
+            break
     return text, closed
 
 
@@ -500,7 +508,7 @@ def _change_block(text, closed, args, path, now):
         if new == block:
             return None, closed, f'"{title}" already holds this; nothing written.', ()
         opened = job["installed"] and not _job(new)["installed"]
-        said = (f'Opened "{title}" again in {path}. Then: {_done_then(job)}.' if opened else f'Updated "{title}" in {path}.') + _unregistered(path.parent, args.route)
+        said = (f'Opened "{title}" again in {path}. Done before: {_done_then(job)}.' if opened else f'Updated "{title}" in {path}.') + _unregistered(path.parent, args.route)
         block = new
     else:  # note
         block, said = _put(block, [_note_line(block, args.note)]), f'Added a note to "{title}" in {path}.'
