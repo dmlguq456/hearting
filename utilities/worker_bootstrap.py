@@ -308,15 +308,17 @@ def user_decisions_prompt(worktree) -> str:
                               capture_output=True, env=artifact_context._readonly_git_env(), timeout=3, check=False)
         if done.returncode != 0:
             return ""
-        paths = [f"`{Path(worktree) / name.decode('utf-8')}`" for name in done.stdout.split(b"\0") if name]
+        names = dict.fromkeys(name for name in done.stdout.split(b"\0") if name)   # a conflicted file is listed per stage
+        paths = [f"`{Path(worktree) / name.decode('utf-8')}`" for name in names]
     except Exception:
         return ""
     if not paths:
         return ""
     return (f"The user's earlier decisions are recorded in {', '.join(paths)}. Read the lines that cover what you "
-            "touch. Where the Assignment differs from a decision there, keep the decision and name the mismatch in "
-            "your report; where the Assignment quotes the user's own newer words, follow those words. The "
-            "same holds for the expected values of tests that guard a decision.\n\n")
+            "touch. Where the task text you were given (work request, released task context, corrections or "
+            "Assignment) differs from a decision there, keep the decision and name the mismatch in your report; "
+            "where that text quotes the user's own newer words, follow those words. The same holds for the expected "
+            "values of tests that guard a decision.\n\n")
 
 
 def worker_decisions_prompt(args) -> str:
@@ -335,7 +337,7 @@ def maker_owner_prompt(route, worktree=None) -> str:
     if not one_shot_owner(route):
         return ""
     decisions = user_decisions_prompt(worktree)
-    over = ", except over the user's earlier decisions named in the last paragraph here" if decisions else ""
+    over = ", except over the user's earlier decisions, in the paragraph below this list" if decisions else ""
     lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
              f"grant no permission; the Assignment wins any conflict{over}. A decision only a person can make goes on "
              "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]

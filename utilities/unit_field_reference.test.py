@@ -626,9 +626,10 @@ class ThreeHarnessRenderTest(unittest.TestCase):
 
 def _decision_rule(*paths):
     return (f"The user's earlier decisions are recorded in {', '.join(f'`{p}`' for p in paths)}. Read the lines "
-            "that cover what you touch. Where the Assignment differs from a decision there, keep the decision and "
-            "name the mismatch in your report; where the Assignment quotes the user's own newer words, "
-            "follow those words. The same holds for the expected values of tests that guard a decision.\n\n")
+            "that cover what you touch. Where the task text you were given (work request, released task context, "
+            "corrections or Assignment) differs from a decision there, keep the decision and name the mismatch in "
+            "your report; where that text quotes the user's own newer words, follow those words. The same holds "
+            "for the expected values of tests that guard a decision.\n\n")
 
 
 class UserDecisionsTest(unittest.TestCase):
@@ -729,11 +730,42 @@ class UserDecisionsTest(unittest.TestCase):
                 self.assertEqual(text.count("USER-DECISIONS.md"), 1, text)
                 before = text.replace(rule, "", 1)
                 if name == "maker owner":      # the header names the one thing that now holds over the Assignment
-                    self.assertIn("the Assignment wins any conflict, except over the user's earlier decisions named "
-                                  "in the last paragraph here. ", before)
-                    before = before.replace(", except over the user's earlier decisions named in the last "
-                                            "paragraph here", "")
+                    over = ", except over the user's earlier decisions, in the paragraph below this list"
+                    self.assertIn(f"the Assignment wins any conflict{over}. ", before)
+                    before = before.replace(over, "")
                 self.assertEqual(before, plain[name])
+
+    def test_the_rule_covers_a_stage_whose_task_stands_in_the_work_request(self):
+        # A stage's Assignment is often only a general heading; its task is in the request block above it.
+        import work_intent
+        root = self.folder("staged", "USER-DECISIONS.md")
+        route_file = self.route(self.STAGE)
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        route["work_request"] = {"text": "Keep tap-to-open as it is now.\n"}
+        Path(route_file).write_text(json.dumps(route), encoding="utf-8")
+        args = argparse.Namespace(worker_type="stage", route_node="execute", route_file=route_file,
+                                  route_id="rt-decisions", owner_route_binding=None, worktree=str(root),
+                                  unit="dev/frontend", jobs=str(self.tmp / "no-jobs.log"), parent_attempt_id=None)
+        with mock.patch.object(W, "resolve_node_scope", return_value=argparse.Namespace(output_dir=None)), \
+                mock.patch.object(W, "_child_scope_environment", return_value={}), \
+                mock.patch.object(W, "node_scope_prompt", return_value="Node scope: fixed.\n"):
+            text = self.one_text(lambda h: W.released_task_prompt(args)
+                                 + h.assignment_prompt(args, "Run the requested portable harness work.", {}))
+        request, assignment = text.split("Assignment:\n", 1)
+        self.assertIn("Keep tap-to-open as it is now.", request)
+        self.assertNotIn("tap-to-open", assignment)
+        self.assertTrue(work_intent.REQUEST_PREFIX.lower().startswith("work request"))
+        self.assertIn("Where the task text you were given (work request, released task context, corrections or "
+                      "Assignment) differs from a decision there, keep the decision", assignment)
+
+    def test_a_file_in_a_merge_conflict_is_named_once(self):
+        root = self.folder("conflict", "USER-DECISIONS.md")
+        blob = subprocess.run(["git", "-C", str(root), "hash-object", "-w", "USER-DECISIONS.md"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(root), "rm", "-q", "--cached", "USER-DECISIONS.md"], check=True)
+        subprocess.run(["git", "-C", str(root), "update-index", "--index-info"], check=True, text=True,
+                       input="".join(f"100644 {blob} {stage}\tUSER-DECISIONS.md\n" for stage in (1, 2, 3)))
+        self.assertEqual(W.user_decisions_prompt(str(root)), _decision_rule(root / "USER-DECISIONS.md"))
 
     def test_every_tracked_file_is_named_wherever_it_lies(self):
         root = self.folder("many", "USER-DECISIONS.md", "app/my ui/USER-DECISIONS.md", "lib/USER-DECISIONS.md")
