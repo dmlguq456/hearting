@@ -64,7 +64,7 @@ class MemoryMeasureTest(unittest.TestCase):
     def file_under_a_part(cls):
         """The lesson under a listed part, and a row whose name the list no longer holds."""
         cls.mem("add", "durable", "convention", "- Cabinet: where things are kept\n- Workbench: tools",
-                "--source", "project-parts")
+                "--source", "project-parts", "--tags", "reach:search-only:parts-list")
         code = ("import json, sqlite3, sys; sys.path[:0] = [sys.argv[1]]; import mem, structure\n"
                 "con = sqlite3.connect(sys.argv[2]); rid = sys.argv[3]\n"
                 "key = con.execute('SELECT cwd_origin FROM records WHERE id=?', (rid,)).fetchone()[0]\n"

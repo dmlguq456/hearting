@@ -143,7 +143,8 @@ def run_batch(mem, structure, cwd: str, harness: str, doc: dict) -> tuple:
         return 0, line
     except runner.RunnerFailure as exc:
         _mark_failed(mem, structure, doc)
-        return 1, f"[tidy] 묶음 {batch}: 구조 정리 실패 — {str(exc)[:160]} (이 묶음의 기록은 다음 실행에서 건너뜀)"
+        return 1, (f"[tidy] 묶음 {batch}: 구조 정리 실패 — {str(exc)[:160]} (이 묶음의 기록은 다음 실행에서 건너뜀 · "
+                   f"다시 넣으려면: mem tidy-undo {batch})")
     finally:
         runner.end_batch_files(item, run_dir, clean)
 
@@ -216,7 +217,10 @@ def report_line(mem, structure, cwd: str) -> str:
     c = doc["structure"]["projectActive"]
     left = c["unclassifiedUnreviewed"]
     s = doc["structure"]
-    parts = f" · 부분 {c['withPart']} (남음 {s['withoutPartToOffer']} · 가장 큰 부분 {s['largestPart']})" if s["parts"] else ""
+    rest = s["withoutPart"]
+    parts = (f" · 부분 {c['withPart']} (남음 {rest.get('toOffer', 0)} · 맞는 부분 없음 {rest.get('unclassified', 0)} · "
+             f"건너뜀 {rest.get('skipped', 0)} · 실패 {rest.get('failed', 0)} · 가장 큰 부분 {s['largestPart']})"
+             if s["parts"] else "")
     return (f"[structure] 활성 {c['count']} · 주제 {c['withSubjectTopic']} (추론만 {c['withInferredTopicOnly']}) · "
             f"미분류 남음 {left} · 검토 {c['unclassifiedReviewed']} · 건너뜀 {c['unclassifiedSkipped']} · "
             f"실패 {c['unclassifiedFailed']} · 묶음 {s['inferredBatches']}{parts}")

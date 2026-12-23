@@ -628,7 +628,8 @@ Older records are classified only on request: `hearting run session_tidy structu
 memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
 the conversation tidy; a failed batch marks its records `failed` so the next run moves on. While another tidy runs
 the command says so and waits for it (at most 30 minutes; then it ends with 1, and the same command goes on from
-where it stopped). Between two batches a waiting tidy takes its turn. `--dry-run` never waits.
+where it stopped). Between two batches a waiting tidy takes its turn. `--dry-run` never waits. `mem tidy-undo
+<batch>` of a failed batch offers its records again.
 
 Restore: `mem tidy-undo <batch>` (record operations within the 60-day journal window, then the batch's rows);
 `mem tidy-undo <batch> --classification-only` (this project's rows only, no time limit). A structure batch holds
@@ -645,7 +646,7 @@ leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInf
 `withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
 (records with no subject topic, authored or inferred, split by their last review — the set the structure command
 offers), `withPart`, `inferredBatches`, topic-group counts, and for the parts `parts` (on the list), `largestPart`
-and `withoutPartToOffer`.
+and `withoutPart` (`toOffer`, or why a record is not offered: `unclassified` when no part fits, `skipped`, `failed`).
 
 ### Parts of a project (memory-system D-89–D-92)
 
@@ -654,10 +655,16 @@ each record under one of them, or two. The list is one ordinary record of the pr
 the same place:
 
 ```sh
+cat parts.txt
+project-parts
+- <name>: <what belongs there>
+- <name>: <what belongs there>
 mem add durable convention "$(cat parts.txt)" --source project-parts --tags reach:search-only:parts-list
 ```
 
-Each line `- <name>: <what belongs there>` is a part; other lines are prose. `mem topics` shows the list as it was read.
+Each line `- <name>: <what belongs there>` that starts at the margin is a part; other lines are prose. `mem topics` shows
+the list as it was read. The first line becomes the record's title, so keep it free of the parts' words. The tag keeps the list itself out of what is shown without being asked for (memory-system
+D-97), and only a durable record that carries it is the list: no tidy of any release can write one.
 
 - **Only listed names.** The name is looked up in this project's stored list when the row is written, and the row
   takes the list's spelling. Any other name is dropped. A project without a list gets topics only and no part
@@ -665,7 +672,8 @@ Each line `- <name>: <what belongs there>` is a part; other lines are prose. `me
 - **A changed list.** `- <new name> (was: <old name>; <older>): …` (or `(이전: …)`) keeps what was filed under the
   former names, so a rename or a merge needs no new run. A name that is gone, or claimed by two parts (a split), hides
   its rows without deleting them; those records count as without a part and are offered again. The write guard
-  against late retries refuses an earlier text of the same record: go back to it with `mem history --restore`.
+  against late retries refuses an earlier text of the same record: go back to it with `mem history --restore`, and
+  to a list some older release's tidy replaced with `mem activate <id>`.
 - **Older records.** `hearting run session_tidy structure` gives a record without a topic its topic and part in one
   batch; when none is left it gives the others their part alone, whatever topics they have. A batch of parts alone
   writes no topic, candidate or topic review, so `mem tidy-undo <batch>` of it takes back its parts and nothing else.

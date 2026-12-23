@@ -22,7 +22,8 @@ sys.path.insert(0, str(HERE))
 import test_mem_structure as base  # noqa: E402
 from test_mem_structure import structure  # noqa: E402
 
-LIST = """The parts of this project. Records are filed under these names.
+LIST = """project-parts
+The parts of this project. Records are filed under these names.
 - Lanes view: the list of lanes, its colours
 - Notes, letters and calls: what is written to people
 - Kiln: firing and glaze
@@ -145,6 +146,40 @@ class ListedNamesOnlyTest(PartsCase):
         self.assertEqual(self.sql("SELECT id, body FROM records WHERE status='active'"), listed)
 
 
+    def test_only_the_users_own_record_is_the_list(self):
+        """An older release's tidy knows no reserved source; what it can write there is no list."""
+        self.set_list()
+        listed = self.names()
+        for tier, tags in (("working", ()), ("working", ("--tags", "reach:search-only:parts-list")), ("durable", ())):
+            self.ok("add", tier, "convention", f"- Invented by a {tier} worker {len(tags)}: x", "--source",
+                    "project-parts" if tier == "working" else "project-parts-2", *tags)
+        self.sql("UPDATE records SET source='project-parts' WHERE source='project-parts-2'")
+        self.assertEqual(self.names(), listed)
+        rid = self.seed("A record for an invented part.")
+        doc, _ = self.file(rid, ["Invented by a working worker 0"])
+        self.assertEqual((self.parts(), [d["reason"] for d in doc["dropped"]]), ([], ["not-in-list"]))
+
+    def test_a_preference_is_not_filed_in_any_tier(self):
+        self.set_list()
+        doc, _ = self.apply([{"kind": "add", "type": "preference", "tier": "working", "parts": ["Kiln"],
+                              "body": "Keep the kiln reports short this week."}], self.input_doc())
+        self.assertEqual((len(doc["added"]), self.parts(), doc["dropped"][0]["reason"]), (1, [], "preference-excluded"))
+        self.assertIn("  (no part): 0", self.ok("topics").stdout)
+
+    def test_the_lines_of_a_list_as_people_write_them(self):
+        self.set_list("Prose, and a line about - dashes.\n- **Bold name**: x\n- c (Was: old c；d): about c\n"
+                      "- 가마：굽는 일\n- e:\n- f: about f (이전: old f; g (h))\n  - nested: detail\n* star\n"
+                      "- c: again\n- " + "long" * 20 + ": x\n")
+        con = self.db()
+        try:
+            found = structure.part_list(self.module(), con, self.pkey())
+        finally:
+            con.close()
+        self.assertEqual([(e["part"], e["about"], e["former"]) for e in found], [
+            ("Bold name", "x", []), ("c", "about c", ["old c；d"]), ("가마", "굽는 일", []), ("e", "", []),
+            ("f", "about f", ["old f", "g (h)"]), ("star", "", [])])
+
+
 class ProjectsApartTest(PartsCase):
     """A project's list files its own records only; a record of every project is never filed."""
 
@@ -230,6 +265,18 @@ class UndoTest(PartsCase):
         self.ok("tidy-undo", "s-topics", "--classification-only")
         self.assertEqual(json.loads(self.ok("structure", "select", "--json").stdout), [rid])
         self.assertEqual([p for _r, p, _b in self.parts(rid)], ["Kiln"])
+
+    def test_a_record_whose_part_was_undone_is_offered_again_even_if_a_later_batch_named_it_too(self):
+        self.set_list()
+        rid = self.seed("Two batches agree on this record.")
+        self.file(rid, ["Kiln"], batch="s-first")
+        self.apply([{"kind": "classify", "record_id": rid, "parts": ["Kiln"]}], self.input_doc(recent=[rid]), batch="later")
+        self.ok("tidy-undo", "s-first")
+        con = self.db()
+        try:
+            self.assertEqual(structure.select_without_part(self.module(), con, self.pkey()), [rid])
+        finally:
+            con.close()
 
     def test_another_projects_parts_are_not_undone_from_here(self):
         self.set_list()
@@ -325,6 +372,14 @@ class ReadTest(PartsCase):
         self.assertEqual(len(self.parts()), 3)
         self.assertEqual(self.automatic(), before)
 
+    def test_the_list_is_no_candidate_for_a_prompt_that_uses_its_words(self):
+        self.seeded()
+        prompt = "kiln firing and glaze, letters and calls written to people, colours of the lanes view"
+        plain = self.candidates(prompt)
+        self.set_list()
+        self.assertIn("Kiln", self.names())
+        self.assertEqual(self.candidates(prompt), plain)
+
     def test_topics_start_from_the_parts_and_a_part_opens_its_topics_and_records(self):
         a, b, c = self.seeded()
         plain = self.ok("topics").stdout
@@ -353,6 +408,9 @@ class ReadTest(PartsCase):
         inside = self.ok("recall", "--topic", "Kiln", "--no-touch").stdout
         self.assertEqual([rid in inside for rid in (a, b, c)], [True, True, False])
         self.assertIn(" · inferred", inside)
+        gone = self.seed("A record on kilns that was replaced.", "--topic", "kiln")
+        self.ok("supersede", gone, "--by", c)
+        self.assertEqual(self.ok("recall", "--topic", "Kiln", "--no-touch").stdout, inside)
         named = self.seed("A record on kilns.", "--topic", "kiln")
         topic = self.ok("recall", "--topic", "Kiln", "--no-touch").stdout
         self.assertEqual([rid in topic for rid in (named, a)], [True, False])
@@ -363,7 +421,7 @@ class ReadTest(PartsCase):
         self.file(a, ["Kiln", "Lanes view"], fill="parts")
         report = json.loads(self.ok("structure", "report", "--json").stdout)["structure"]
         self.assertEqual((report["projectActive"]["withPart"], report["parts"], report["largestPart"],
-                          report["withoutPartToOffer"]), (1, 3, 1, 2))
+                          report["withoutPart"]), (1, 3, 1, {"toOffer": 2}))
         self.assertNotIn("Kiln", json.dumps(report))
 
 

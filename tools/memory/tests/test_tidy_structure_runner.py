@@ -296,7 +296,8 @@ class StructureCommandTest(StructureRunnerCase):
 
     def set_list(self, *names):
         result = self.mem("add", "durable", "convention", "The parts of this project.\n" + "".join(
-            f"- {name}: what belongs there\n" for name in names), "--source", "project-parts")
+            f"- {name}: what belongs there\n" for name in names), "--source", "project-parts",
+            "--tags", "reach:search-only:parts-list")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def parts(self):
@@ -328,7 +329,8 @@ class StructureCommandTest(StructureRunnerCase):
         self.assertEqual(sorted(self.inferred()), sorted((r, "archive-layout") for r in unfiled))   # no topic for the filed
         self.assertNotIn(shared, json.dumps([both, alone]))
         self.assertIn("미분류 기록 없음", run.stdout)
-        self.assertIn(" · 부분 5 (남음 0 · 가장 큰 부분 3)", run.stdout)
+        self.assertIn("미분류 남음 0 · ", run.stdout)
+        self.assertIn(" · 부분 5 (남음 0 · 맞는 부분 없음 0 · 건너뜀 0 · 실패 0 · 가장 큰 부분 3)", run.stdout)
         batch = self.parts()[[r for r, _p, _b in self.parts()].index(filed[0])][2]
         topics = self.sql("SELECT * FROM structure_inferred ORDER BY record_id")
         listed = next(line for line in self.structure("--list").stdout.splitlines() if batch in line)
@@ -342,7 +344,8 @@ class StructureCommandTest(StructureRunnerCase):
         self.set_list("Archive")
         ids = [self.seed(f"Filed record number {n:02d} for the parts window.", "--topic", "filed-topic") for n in range(3)]
         self.scenario([], default={"mode": "bad-json"})
-        self.assertEqual(self.structure("--batches", "3", "--batch-size", "2").returncode, 1)
+        failed = self.structure("--batches", "3", "--batch-size", "2").stdout
+        self.assertIn(" · 부분 0 (남음 1 · 맞는 부분 없음 0 · 건너뜀 0 · 실패 2 · ", failed)
         self.assertEqual((self.parts(), self.sql("SELECT name FROM sqlite_master WHERE name='structure_review'")), ([], []))
         self.scenario([], default={"mode": "ok", "policy": "file-parts"})
         self.assertEqual(self.structure("--batches", "3", "--batch-size", "2").returncode, 0)
@@ -351,7 +354,11 @@ class StructureCommandTest(StructureRunnerCase):
         calls = len(self.calls())
         again = self.structure("--batches", "5", "--batch-size", "1", "--include-reviewed")
         self.assertEqual((again.returncode, len(self.calls()) - calls), (0, 2), again.stdout)
-        self.assertEqual(len({r for r, _p, _b in self.parts()} | set(ids)), 3)
+        # Undoing the failed batch, as its line says, offers its records again without that flag.
+        self.assertEqual(self.mem("tidy-undo", failed.split("mem tidy-undo ")[1].split(")")[0]).returncode, 0)
+        self.scenario([], default={"mode": "ok", "policy": "file-parts"})
+        self.assertEqual(self.structure("--batches", "3", "--batch-size", "2").returncode, 0)
+        self.assertEqual(sorted(r for r, _p, _b in self.parts()), sorted(ids))
 
     def test_a_conversation_tidy_files_new_records_and_an_absent_list_changes_nothing(self):
         self.seed("Shelves are numbered from the door.")

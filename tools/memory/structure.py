@@ -30,6 +30,7 @@ from collections import Counter, defaultdict
 import datetime
 import errno
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -58,8 +59,9 @@ MAX_PARTS = 2
 # A project's list of parts is one record: the user's own, edited in one place (``part_list``).
 PARTS_TYPE = "convention"
 PARTS_SOURCE = "project-parts"
-_PART_LINE_RE = re.compile(r"^\s*[-*]\s+(?P<name>.+?)\s*(?:\((?:이전|was)\s*:\s*(?P<former>.*?)\)\s*)?"
-                           r"(?::\s+(?P<about>.*))?$")
+PARTS_TAG = "reach:search-only:parts-list"
+_FORMER_RE = re.compile(r"\(\s*(?:이전|was)\s*[:：]((?:[^()]|\([^()]*\))*)\)", re.IGNORECASE)
+_ABOUT_RE = re.compile(r":(?:\s+|$)|：")
 MAX_LINK_CARDS = 5
 MAX_LINKED_CONTEXT = 20
 MAX_SKIPS = 2
@@ -467,23 +469,27 @@ def part_key(name) -> str:
 def part_list(mem, con, project) -> list:
     """This project's parts as its user set them: ``[{"part", "about", "former"}]``, ``[]`` without a list.
 
-    The list is one record of the project (type ``PARTS_TYPE``, source ``PARTS_SOURCE``) and each of its
-    lines ``- name: what belongs there`` is a part; the rest is prose.  ``- name (was: old; older)`` keeps
-    what was filed under a former name.  Another project's list and a record a current read may not serve
-    (superseded, flagged, in conflict) are no list."""
+    The list is one durable record of the project (``PARTS_TYPE``, ``PARTS_SOURCE``, ``PARTS_TAG``) and each
+    of its lines ``- name: what belongs there`` that starts at the margin is a part; the rest is prose.
+    ``(was: old; older)`` on the line keeps what was filed under a former name.  Another project's list, a
+    record a current read may not serve (superseded, flagged, in conflict) and one without the tag, which
+    no tidy of any release can give it, are no list."""
     case = duplicate_candidates.exclusion_case(mem, con)
     row = con.execute(f"SELECT r.body FROM records r WHERE r.scope='project' AND r.cwd_origin=? AND r.type=? "
-                      f"AND r.source=? AND ({case})='' ORDER BY r.updated DESC, r.rowid DESC LIMIT 1",
-                      (project, PARTS_TYPE, PARTS_SOURCE, mem.today())).fetchone()
+                      f"AND r.source=? AND r.tier='durable' AND instr(COALESCE(r.tags,''), ?)>0 AND ({case})='' "
+                      "ORDER BY r.updated DESC, r.id DESC LIMIT 1",
+                      (project, PARTS_TYPE, PARTS_SOURCE, f'"{PARTS_TAG}"', mem.today())).fetchone()
     out, seen = [], set()
     for line in str(row[0] or "").splitlines() if row else ():
-        found = _PART_LINE_RE.match(line)
-        name = " ".join(found.group("name").split()) if found else ""
+        if line[:2] not in ("- ", "* "):
+            continue
+        former = [old.strip() for found in _FORMER_RE.findall(line) for old in found.split(";") if old.strip()]
+        name, about = [*_ABOUT_RE.split(_FORMER_RE.sub(" ", line[2:]), maxsplit=1), ""][:2]
+        name = " ".join(name.replace("*", " ").replace("`", " ").split())
         if not 0 < len(name) <= TOPIC_DISPLAY_MAX or _CONTROL_RE.search(name) or part_key(name) in seen:
             continue
         seen.add(part_key(name))
-        out.append({"part": name, "about": " ".join((found.group("about") or "").split()),
-                    "former": [old.strip() for old in (found.group("former") or "").split(";") if old.strip()]})
+        out.append({"part": name, "about": " ".join(about.split()), "former": former})
     return out
 
 
@@ -527,16 +533,13 @@ def parts_of(con, rid, names) -> list:
 def add_parts(mem, con, rid, batch, *, project_key, mode, basis, parts) -> dict:
     """File one record under ``parts`` inside the caller's transaction → ``{"error", "parts", "dropped"}``.
 
-    The one place a part is written.  The record must be this project's own and hold the fingerprint the
-    worker saw; a name that is not on this project's list, read here, is dropped, and so is what goes past
-    ``MAX_PARTS`` a record.  The row holds the list's spelling, never the worker's."""
-    result = {"error": "", "parts": [], "dropped": []}
-    row = con.execute("SELECT scope, cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
-    if row is None or tuple(row) != ("project", project_key):
-        result["error"] = "nonexistent" if row is None else "other-project"
-        return result
-    if basis != record_basis(con, rid):
+    The one place a part is written.  The record must be one this project may classify and hold the
+    fingerprint the worker saw; a name that is not on this project's list, read here, is dropped, and so is
+    what goes past ``MAX_PARTS`` a record.  The row holds the list's spelling, never the worker's."""
+    result = {"error": classify_problem(mem, con, rid, project_key), "parts": [], "dropped": []}
+    if not result["error"] and basis != record_basis(con, rid):
         result["error"] = "stale-input"
+    if result["error"]:
         return result
     names = part_names(part_list(mem, con, project_key))
     have = {part for part, _batch in parts_of(con, rid, names)}
@@ -577,28 +580,29 @@ def part_records(mem, con, project, name) -> list:
     return part_members(mem, con, project)[part] if part else []
 
 
-def select_without_part(mem, con, project, *, limit=None, include_reviewed=False, exclude=()) -> list:
-    """Ids of this project's visible records tidy may classify that have no part, oldest first, topic or
-    not; ``[]`` without a list.  A record already looked at with this list is left out, as in
-    ``select_unclassified``."""
+def without_part(mem, con, project, *, exclude=()):
+    """``(id, why it is not offered)`` of this project's visible records tidy may classify that have no
+    part, oldest first, topic or not; nothing without a list.  The reason is ``""`` for a record to offer,
+    else what the batches that looked at it with this list left: ``unclassified`` (no part fits),
+    ``failed``, or ``skipped`` (left unanswered ``MAX_SKIPS`` times)."""
     parts = part_list(mem, con, project)
     names = part_names(parts)
     listed = [entry["part"] for entry in parts]
-    reviewed = _held(con, PART_REVIEW_TABLE) and not include_reviewed
-    out = []
+    reviewed = _held(con, PART_REVIEW_TABLE)
     rows = _fence_rows(mem, con, project) if parts else {}
     for rid in sorted(rows, key=lambda rid: (rows[rid]["created"] or "", rid)):
-        if limit is not None and len(out) >= limit:
-            break
-        if rid in exclude or parts_of(con, rid, names):
+        if rid in exclude or parts_of(con, rid, names) or classify_problem(mem, con, rid, project):
             continue
-        if reviewed:
-            outcome, skipped = _review_state(con, PART_REVIEW_TABLE, rid, _part_basis(record_basis(con, rid), listed))
-            if outcome in SETTLED_OUTCOMES or skipped >= MAX_SKIPS:
-                continue
-        if not classify_problem(mem, con, rid, project):
-            out.append(rid)
-    return out
+        outcome, skipped = _review_state(
+            con, PART_REVIEW_TABLE, rid, _part_basis(record_basis(con, rid), listed)) if reviewed else ("", 0)
+        # "classified" without a part now: the batch that wrote the part was undone.
+        yield rid, (outcome if outcome in ("unclassified", "failed") else "skipped" if skipped >= MAX_SKIPS else "")
+
+
+def select_without_part(mem, con, project, *, limit=None, include_reviewed=False, exclude=()) -> list:
+    """The ids of ``without_part`` to offer; ``include_reviewed`` offers those already looked at too."""
+    found = (rid for rid, why in without_part(mem, con, project, exclude=exclude) if include_reviewed or not why)
+    return list(itertools.islice(found, limit))
 
 
 # ---------------------------------------------------------------------------
@@ -1125,6 +1129,7 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
     index = shared_items(mem, con, project, visible)
     mechanical = {rid for rid in active if mechanical_candidates(mem, con, rid, project, visible=visible, index=index)}
     preferences = sum(1 for rid in active if rows[rid]['type'] == 'preference')
+    lists = {rid for (rid,) in con.execute("SELECT id FROM records WHERE type=? AND source=?", (PARTS_TYPE, PARTS_SOURCE))}
     by_part = part_members(mem, con, project, visible=visible)
     with_part = set().union(*by_part.values())
     review = {}
@@ -1138,7 +1143,7 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
         subject = with_authored | with_inferred
         # Unclassified = what the structure command would offer: no subject topic, authored or inferred
         # (history, links and candidates do not classify a record).
-        unclassified = {k for k in group if k not in subject and rows[k]['type'] not in NOT_CLASSIFIED_TYPES}
+        unclassified = {k for k in group if k not in subject and rows[k]['type'] not in NOT_CLASSIFIED_TYPES} - lists
         reviewed = {k for k in unclassified if review[k][0] in ("unclassified", "rejected", "classified")}
         failed = {k for k in unclassified if review[k][0] == "failed"}
         skipped = {k for k in unclassified - reviewed - failed if review[k][1]}
@@ -1168,7 +1173,7 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
         subjectTopicGroups=len(groups), groupsWithTwoPlus=sum(len(m) > 1 for m in groups.values()),
         groupsMultiType=sum(len({rows[k]['type'] for k in m}) > 1 for m in groups.values()),
         groupsWithPast=with_past, parts=len(by_part), largestPart=max(map(len, by_part.values()), default=0),
-        withoutPartToOffer=len(select_without_part(mem, con, project)))
+        withoutPart=dict(Counter(why or "toOffer" for _rid, why in without_part(mem, con, project))))
     return {"legacy": legacy, "structure": structure}
 
 

@@ -3968,13 +3968,14 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 topic_clause, topic_params = _topic_filter(con, topic)
                 # Explicit lookup also finds the records tidy classified under this topic (D-92).
                 import structure
-                here = project_key(Path.cwd())
+                here, live = project_key(Path.cwd()), "r.status='active'"
                 inferred_topic_ids = next(iter(structure.inferred_members(
                     _this_module(), con, here, topic).values()), [])
                 if not inferred_topic_ids and not con.execute(
                         "SELECT 1 FROM record_topics t JOIN records r ON r.id=t.record_id WHERE "
-                        f"{topic_clause} AND (r.scope='global' OR r.cwd_origin=?) LIMIT 1",
-                        [*topic_params, here]).fetchone():
+                        f"{topic_clause} AND (r.scope='global' OR r.cwd_origin=?) AND "
+                        f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} LIMIT 1",
+                        [*topic_params, here, today()]).fetchone():
                     inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
             settled = settled_preference_sql(con, "r.id")
@@ -4396,11 +4397,9 @@ def _inferred_topic_counts(con, pkey, limit):
 
 
 def _record_subjects(con, pkey):
-    """``{id: {topic key: topic}}`` of this project's visible records (its list of parts aside), authored
-    and inferred together."""
+    """``{id: {topic key: topic}}`` of this project's visible records, authored and inferred together."""
     import structure
-    visible = structure.fence_ids(_this_module(), con, pkey) - {rid for (rid,) in con.execute(
-        "SELECT id FROM records WHERE type=? AND source=?", (structure.PARTS_TYPE, structure.PARTS_SOURCE))}
+    visible = structure.fence_ids(_this_module(), con, pkey)
     held = {rid: {} for rid in visible}
     for rid, topics_json in con.execute("SELECT id,topics FROM records WHERE scope='project' AND cwd_origin=?", (pkey,)):
         if rid in held:
@@ -4432,7 +4431,7 @@ def _parts_lines(con, pkey):
     for part, ids in members.items():
         top = ", ".join(f"{name} {count}" for name, count in _topic_sizes(ids, held)[:3])
         lines.append(f"  {part}: {len(ids)}" + (f" · {top}" if top else ""))
-    return [*lines, f"  (no part): {len(set(held) - set().union(*members.values()))}"]
+    return [*lines, f"  (no part): {sum(1 for _ in structure.without_part(_this_module(), con, pkey))}"]
 
 
 def _part_lines(con, pkey, query, limit):
@@ -7704,7 +7703,9 @@ def structure_command(args):
               f"(2+ records {s['groupsWithTwoPlus']}, several types {s['groupsMultiType']}, with past {s['groupsWithPast']})")
         if s["parts"]:
             print(f"[structure] parts {s['parts']} · records with a part {s['projectActive']['withPart']} of "
-                  f"{s['projectActive']['count']} · largest {s['largestPart']} · to offer {s['withoutPartToOffer']}")
+                  f"{s['projectActive']['count']} · largest {s['largestPart']} · without one: to offer "
+                  f"{s['withoutPart'].get('toOffer', 0)}, none fits {s['withoutPart'].get('unclassified', 0)}, "
+                  f"skipped {s['withoutPart'].get('skipped', 0)}, failed {s['withoutPart'].get('failed', 0)}")
         return 0
     if args.structure_cmd == "select":
         limit = max(1, min(int(args.limit), 200))

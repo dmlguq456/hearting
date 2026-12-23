@@ -968,7 +968,8 @@ class Batch:
             if fields["parts"]:
                 filed = structure.add_parts(mem, con, rid, self.batch_id, project_key=self.pkey, mode=self.mode,
                                             basis=structure.record_basis(con, rid), parts=fields["parts"])
-                inferred.update(parts=filed["parts"], dropped=(inferred.get("dropped") or []) + filed["dropped"])
+                why = [("parts", filed["error"])] if filed["error"] else filed["dropped"]
+                inferred.update(parts=filed["parts"], dropped=(inferred.get("dropped") or []) + why)
 
         report: dict = {}
         self._name_project(body)
