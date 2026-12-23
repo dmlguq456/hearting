@@ -354,7 +354,7 @@ capsule `topics` field:
 - `unit:<family/name>`, for example `unit:qa/code-review`.
 
 ```bash
-mem add durable preference "Keep review comments to blocking issues first." \
+mem add durable preference "Keep review comments to blocking issues first." --scope global \
   --topic field:code --topic unit:qa/code-review
 mem bootstrap-context --cwd . --topic unit:qa/code-review --topic field:code
 ```
@@ -545,9 +545,30 @@ labels and labels from that explicit link enter the key. The current route can s
 labels on the record without changing its identity when another session updates it.
 
 ```bash
-mem add durable preference "Put the date in the first column of every table." \
+mem add durable preference "Put the date in the first column of every table." --scope global \
   --source table-first-column --tags preference-origin:direct --topic field:docs
 ```
+
+`--scope global` keeps a rule for every project; without it the rule holds in this project only. Use it when the
+rule still stands with the project's name, screens, data and models taken out, and it is about how to work, how to
+speak and report, how far to verify, or when to ask. When in doubt, keep it in the project.
+
+**What session tidy writes for every project (memory-system D-89).** Only a durable `preference` with
+`preference-origin:direct` whose quoted words stand in a line surely typed by the user, for a new rule (`"scope":
+"global"`) and for a change of a kept one (a supersede of an id in the input's `common_rules`) alike. The
+transcript reader marks those lines (`sessions[].own`): the harness recorded the row as typed at the prompt
+(Claude `origin.kind` and `promptSource`, Codex `content_item_kinds`; OpenCode files its own text under other
+types), and the row is one line without markup, quotation or code. A row of several lines never counts, since only
+Claude marks a paste and only from four lines on; nor does an answer, whose words the agent wrote. Anything short of
+that is written for the project as before and the reason is in the result's `common_declined`. A common rule
+without a key (a correction, an older preference) is replaced only while it is as the worker read it and by words
+said later. `mem tidy-undo` treats a common rule like any other: a rule changed since, by any project's session, stays.
+`common_rules` (at most 10, nearest to the user's own lines) take their places from the 60 of `existing_records`.
+
+`"search_only": "done"` on an add or supersede stores the tag `reach:search-only:done` on the record of a finished
+matter: search finds it, and the readers that show memory by themselves leave it out (memory-system D-97). It is
+refused on a preference, a correction and an open obligation. A release that does not know the tag shows the record
+as before.
 
 ## Structure: topics, history, links (memory-system D-89–D-93)
 

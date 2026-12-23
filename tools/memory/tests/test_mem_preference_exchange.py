@@ -32,7 +32,7 @@ SAID_FIRST, SAID_LAST, SAID_OTHER = "앞으로 표의 첫 열에는 날짜를", 
 T0, T1, T2, T3, T4, T5 = (f"2026-12-0{day}T09:00:00.000Z" for day in range(1, 7))
 
 
-class PreferenceExchangeTest(unittest.TestCase):
+class PreferenceExchangeCase(unittest.TestCase):
 
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory(prefix="mem-pref-x-")
@@ -124,14 +124,15 @@ class PreferenceExchangeTest(unittest.TestCase):
             done = self.mem(name, "sync", "--json", remote=True, ok=False)
             self.assertIn(done.returncode, (0, 1), done.stderr + done.stdout)  # 1: a conflict is kept, not an error
 
-    def tidy(self, name, batch, body, quote, when, sid="sess-1", key="table-date"):
+    def tidy(self, name, batch, body, quote, when, sid="sess-1", key="table-date", **more):
         line = f"[user] {quote}"
         action = {"kind": "add", "type": "preference", "tier": "durable", "body": body, "origin": "direct",
-                  "evidence": {"session": sid, "quote": quote}, "source_key": key}
+                  "evidence": {"session": sid, "quote": quote}, "source_key": key, **more}
         (self.root / "work" / f"{batch}.json").write_text(json.dumps(
             {"schema_version": 1, "batch_id": batch, "actions": [action]}, ensure_ascii=False))
         (self.root / "work" / f"{batch}-input.json").write_text(json.dumps(
-            {"schema_version": 1, "sessions": [{"harness": "claude", "sid": sid, "text": line, "said": [[0, when]]}],
+            {"schema_version": 1, "sessions": [{"harness": "claude", "sid": sid, "text": line, "said": [[0, when]],
+                                                  "own": [0]}],
              "user_choices": []}, ensure_ascii=False))
         self.mem(name, "tidy-apply", str(self.root / "work" / f"{batch}.json"), "--input",
                  str(self.root / "work" / f"{batch}-input.json"), "--cwd", str(self.project), ok=False)
@@ -172,7 +173,8 @@ class PreferenceExchangeTest(unittest.TestCase):
         variants = json.loads(self.mem(name, "show-conflict", keep, "--json").stdout)["variants"]
         self.mem(name, "resolve", keep, body, "--parents", *[v["op_id"] for v in variants])
 
-    # -- cases --------------------------------------------------------------
+
+class PreferenceExchangeTest(PreferenceExchangeCase):
 
     def test_the_later_words_stay_after_both_stores_exchange(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
@@ -259,6 +261,49 @@ class PreferenceExchangeTest(unittest.TestCase):
         for name in ("a", "b"):
             self.assertIn(rid, [c["record_id"] for c in self.conflicts(name)], name)
             self.assertEqual(set(self.rules(name)) - {rid}, set(), name)
+
+
+class CommonRuleExchangeTest(PreferenceExchangeCase):
+    """A rule tidy keeps for every project crosses stores like any other global record."""
+
+    def scopes(self, name):
+        with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+            return dict(con.execute("SELECT id, scope FROM records WHERE type='preference' AND status='active'"))
+
+    def test_an_undo_on_one_store_leaves_the_change_another_store_made(self):
+        (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1, scope="global")["common"]
+        self.sync("a", "b")
+        self.assertEqual((self.rules("b"), self.scopes("b")), ({rid: ("active", FIRST)}, {rid: "global"}))
+        self.assertEqual(self.tidy("b", "b1", LAST, SAID_LAST, T2, scope="global")["preference_updated"], [rid])
+        self.sync("b", "a")
+        self.assertEqual(self.mem("a", "tidy-undo", "a1", ok=False).returncode, 1)
+        self.sync("a", "b")
+        for name in ("a", "b"):
+            self.assertEqual((self.rules(name), self.conflicts(name)), ({rid: ("active", LAST)}, []), name)
+        self.mem("b", "tidy-undo", "b1")
+        self.sync("b", "a")
+        self.assertEqual(self.rules("a"), {rid: ("active", FIRST)})
+        self.mem("a", "tidy-undo", "a1")
+        self.sync("a", "b")
+        for name in ("a", "b"):
+            self.assertEqual((self.rules(name), self.conflicts(name)), ({rid: ("superseded", FIRST)}, []), name)
+
+    def test_stores_that_write_one_common_rule_before_they_meet_keep_both_words_and_go_on(self):
+        (left,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1, scope="global")["common"]
+        (right,) = self.tidy("b", "b1", LAST, SAID_LAST, T2, scope="global")["common"]
+        self.assertEqual(left, right)
+        self.sync("a", "b", "a")
+        for name in ("a", "b"):
+            self.assertEqual([c["record_id"] for c in self.conflicts(name)], [left], name)
+        self.assertEqual(self.tidy("a", "a2", OTHER, SAID_OTHER, T3, scope="global")["skipped"][0]["reason"],
+                         "preference-conflict")
+        self.mem("a", "add", "durable", "decision", "The exchange still carries a later record.", "--scope", "global")
+        self.sync("a", "b")
+        with sqlite3.connect(self.root / "store-b" / "memory.db") as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM records WHERE type='decision'").fetchone()[0], 1)
+        self.settle("a", left, LAST)
+        self.sync("a", "b")
+        self.assertEqual(self.rules("b"), {left: ("active", LAST)})
 
 
 class PreferenceExchangeEdgeTest(PreferenceExchangeTest):

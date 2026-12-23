@@ -464,10 +464,21 @@ def _record_topics(ids: list) -> dict:
     return out
 
 
-def structure_inputs(cwd: str, existing: list, *, recent: bool = True) -> dict:
+def _said_lines(sessions: list, choices: list) -> list:
+    """What the person said in these sessions, line by line, and what they chose."""
+    out = []
+    for entry in sessions:
+        for at, _when in entry["said"]:
+            end = entry["text"].find("\n[", at)
+            out += entry["text"][at + len("[user] "):end if end >= 0 else None].splitlines()
+    return out + [" ".join(map(str, [*(c.get("answers") or []), c.get("note") or ""])) for c in choices]
+
+
+def structure_inputs(cwd: str, existing: list, *, recent: bool = True, said=()) -> dict:
     """The structure part of a tidy input (memory-system D-90), from one read snapshot: each existing
     record's card fields, the project's topic vocabulary, the recent unclassified cards (21 days,
-    oldest first), cards of linked records outside the batch, and every offered id's fingerprint."""
+    oldest first), cards of linked records outside the batch, the rules of every project nearest to
+    what the person ``said``, and every offered id's fingerprint."""
     mem = td.load_mem()
     if not mem.DB.exists():
         return {}
@@ -491,12 +502,13 @@ def structure_inputs(cwd: str, existing: list, *, recent: bool = True) -> dict:
         batch_ids = [row["id"] for row in existing] + recent_ids
         linked = structure.linked_context(mem, con, batch_ids, project, visible=visible, hist_visible=hist_visible)
         vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible, ids=recent_ids or batch_ids)
-        bases = structure.bases_of(con, [*batch_ids, *(c["id"] for c in linked)])
+        common = structure.common_rules(mem, con, said) if said else []
+        bases = structure.bases_of(con, [*batch_ids, *(c["id"] for c in linked), *(c["id"] for c in common)])
         con.rollback()
     finally:
         con.close()
     return {"cards": cards, "recent_unclassified": [c for c in recent_cards if c], "linked_context": linked,
-            "topic_vocabulary": vocabulary, "bases": bases}
+            "topic_vocabulary": vocabulary, "common_rules": common, "bases": bases}
 
 
 def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
@@ -634,7 +646,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
                              "unit": chunk.unit, "cursor_from": chunk.cursor_from, "cursor_to": chunk.cursor_to,
                              "total": chunk.total, "eof": chunk.eof, "pending_after": chunk.pending_after,
                              "rows": chunk.rows, "skipped_oversize": chunk.skipped_oversize,
-                             "blocked": chunk.blocked, "text": chunk.text, "said": chunk.said})
+                             "blocked": chunk.blocked, "text": chunk.text, "said": chunk.said, "own": chunk.own})
             cursors.append({"harness": target["harness"], "sid": target["sid"], "cursor": chunk.cursor_to,
                             "source": target["transcript"], "chunk": chunk})
             for choice in chunk.choices:
@@ -651,9 +663,11 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     structured: dict = {}
     if sessions or pending or choices:
         try:
-            structured = structure_inputs(item["cwd"], records)
+            structured = structure_inputs(item["cwd"], records, said=_said_lines(sessions, choices))
         except BaseException:  # noqa: BLE001 - the structure part never stops the memory batch
             structured = {}
+        # The common rules take their places from the least related records: the input grows no larger.
+        records = records[:CANDIDATE_MAX - len(structured.get("common_rules") or [])]
         for row in records:
             card = (structured.get("cards") or {}).get(row["id"]) or {}
             for key in ("type", "created", "topics", "inferred", "history", "links", "source"):
@@ -671,7 +685,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     if structured:
         doc.update(mode="conversation", topic_vocabulary=structured["topic_vocabulary"],
                    recent_unclassified=structured["recent_unclassified"], linked_context=structured["linked_context"],
-                   bases=structured["bases"])
+                   common_rules=structured["common_rules"], bases=structured["bases"])
     if item.get("idle_card"):
         import session_tidy_idle_card
         try:
