@@ -39,6 +39,14 @@ correction superseding several members through one ``new_ref`` needs members of 
 text and writes one representative per routing-label set.  The input's ``mode`` (``structure``:
 classify only, choices untouched) comes from the runner.
 
+A rule for every project (memory-system D-89): ``"scope": "global"`` on an add, or on a supersede of
+an id in the input's ``common_rules``, is kept only for a durable ``preference`` the user said directly,
+in words that stand in a line surely their own (the input's ``own`` offsets).  Such a rule changes only
+by its id, and keeps the labels that say whom it reaches.  Anything short of that
+is written for this project as before, with the reason in ``common_declined``; nothing is lost and no
+rule of every project changes.  Its undo is the same undo.  ``"search_only": "done"`` on the record of a
+finished matter becomes the tag ``reach:search-only:done``: found when searched, not shown by itself.
+
 Order of work: the user's own choices (``input.user_choices`` plus the waiting
 folder ``decisions/pending``) first, each as one ``decision`` record unless its
 source exists; then the model's actions, which share what is left of the ten new
@@ -95,6 +103,12 @@ AUDIENCE_RE = re.compile(r"^(?:field:(?:plan|design|code|lab|research|docs|admin
                          r"|unit:[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*|audience:(?:all|main))$")
 BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 APPLY_LOCK_WAIT_SEC = 1800.0
+GLOBAL = "global"
+# The readers that leave such a record out own this tag's meaning (memory-system D-97).
+SEARCH_ONLY_TAG = "reach:search-only:"
+SEARCH_ONLY_REASONS = ("done",)
+# A rule or an open promise is never put out of sight.
+SEARCH_ONLY_NEVER = ("preference", "user-correction", "unresolved-obligation")
 
 
 class ApplyError(Exception):
@@ -256,6 +270,15 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     return _sha(json.dumps(snapshot, sort_keys=True, ensure_ascii=False)) == op["record_state"]
 
 
+def _op_scope(op: dict) -> str:
+    """Where a journal step's record lives; a step without the field is this project's."""
+    return GLOBAL if op.get("scope") == GLOBAL else "project"
+
+
+def _origin(scope: str, pkey: str) -> str:
+    return GLOBAL if scope == GLOBAL else pkey
+
+
 def _source_of(mem, rid: str) -> Optional[str]:
     con = mem.get_con()
     try:
@@ -373,8 +396,8 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     if kind == "add":
         if not isinstance(body, str) or not body.strip():
             return "body-missing"
-        if action.get("scope", "project") != "project":
-            return "scope-not-project"
+        if action.get("scope", "project") not in ("project", GLOBAL):
+            return "scope-invalid"
         if action.get("tier", "working") not in ("working", "durable"):
             return "tier-invalid"
         rtype = action.get("type", "lesson")
@@ -387,8 +410,8 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
         has_ref = isinstance(action.get("new_ref"), str) and bool(action["new_ref"])
         if has_body == has_ref:
             return "supersede-needs-body-xor-new-ref"
-        if action.get("scope", "project") != "project":
-            return "scope-not-project"
+        if action.get("scope", "project") not in ("project", GLOBAL):
+            return "scope-invalid"
         rtype = action.get("type")
         if rtype is not None and (not isinstance(rtype, str) or not TYPE_RE.match(rtype)
                                   or rtype in FORBIDDEN_TYPES):
@@ -401,11 +424,13 @@ def _validate_static(index: int, action, seen_sources: set, groups: list,
     return None
 
 
-def _user_said(input_doc: dict, ref) -> tuple:
+def _user_said(input_doc: dict, ref, own: bool = False) -> tuple:
     """``("<harness>:<sid>#<hash>", times)`` when ``ref`` (``{"session", "quote"}``) quotes the user's own
     words in this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or
     an answer the user chose there; ``times`` contains every matching occurrence's timestamp from the
-    session's ``said`` offsets or the answer's ``answered_at`` (None if the input has none). Else ``("", [])``."""
+    session's ``said`` offsets or the answer's ``answered_at`` (None if the input has none). Else ``("", [])``.
+    ``own``: only the lines the reader marked as surely typed by the person (``own`` offsets) count, and no
+    answer, whose words the agent wrote; an input without the marks confirms nothing."""
     if not isinstance(ref, dict) or not isinstance(ref.get("session"), str) or not isinstance(ref.get("quote"), str):
         return "", []
     quote = " ".join(ref["quote"].split()).casefold()
@@ -422,8 +447,9 @@ def _user_said(input_doc: dict, ref) -> tuple:
         # reader's own marks count when the input carries its position list.
         said = [(text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)], times.get(m.start()))
                 for i, m in enumerate(marks)
-                if m.group(1) == "user" and ("said" not in entry or m.start() in times)]
-        said += [(" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or ""), c.get("answered_at"))
+                if m.group(1) == "user" and ("said" not in entry or m.start() in times)
+                and (not own or m.start() in (entry.get("own") or ()))]
+        said += [] if own else [(" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or ""), c.get("answered_at"))
                  for c in input_doc.get("user_choices") or [] if isinstance(c, dict) and c.get("session") == ref["session"]]
         found = [when for row, when in said if quote in " ".join(row.split()).casefold()]
         if found:
@@ -445,7 +471,7 @@ class Batch:
             "skipped": [], "rejected": [], "discarded_over_budget": 0,
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
             "classified": [], "candidate_links": 0, "unclassified": [], "conflict_suspected": [],
-            "dropped": [], "split_groups": 0,
+            "dropped": [], "split_groups": 0, "common": [], "common_declined": [],
         }
         self.mode = "conversation"
         self.reapply = False
@@ -455,6 +481,7 @@ class Batch:
         self.over_cap: set = set()
         self.classify_ok: set = set()
         self.related_ok: set = set()
+        self.common_ok: set = set()
         self.bases: dict = {}
         self.review_targets_set: set = set()
 
@@ -472,6 +499,7 @@ class Batch:
         groups = {rid for group in doc.get("mechanical_groups") or [] if isinstance(group, dict)
                   for rid in group.get("ids") or [] if isinstance(rid, str)}
         self.related_ok = self.classify_ok | groups | ids("linked_context")
+        self.common_ok = ids("common_rules")
         bases = doc.get("bases")
         self.bases = {k: v for k, v in bases.items() if isinstance(k, str) and isinstance(v, str)} \
             if isinstance(bases, dict) else {}
@@ -499,8 +527,13 @@ class Batch:
     def _structure_fields(self, index, action: dict, rtype: str, own=()) -> dict:
         """The worker's structure fields after the mechanical shape and fence checks; a bad item is
         dropped alone and noted without its value."""
-        out = {"topics": [], "related": [], "candidates": [], "artifact_refs": []}
+        out = {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": []}
         own = set(own)
+        why = action.get("search_only")
+        if why in SEARCH_ONLY_REASONS and rtype not in SEARCH_ONLY_NEVER:
+            out["tags"].append(SEARCH_ONLY_TAG + why)
+        elif why not in (None, "", False):
+            self._drop(index, "search_only", "reason", "type" if why in SEARCH_ONLY_REASONS else "invalid")
         raw = action.get("topics")
         if raw is not None and not isinstance(raw, list):
             self._drop(index, "topics", "list", "not-a-list")
@@ -583,6 +616,11 @@ class Batch:
 
     # -- choice records --------------------------------------------------
 
+    def _name_project(self, body: str) -> None:
+        """The project's name for a write that nothing refuses any more: a new folder gets its label here (D-96)."""
+        self.pkey = td.project_origin(self.mem, self.cwd, seed=self.mem.quality_ok(body)[0])
+        self.journal.doc["project_key"] = self.result["project_key"] = self.pkey
+
     def write_choice(self, payload: dict, pending_path: Optional[Path]) -> None:
         mem = self.mem
         found = td.existing_decision(mem, payload, self.pkey)
@@ -591,6 +629,7 @@ class Batch:
             if pending_path:
                 td.discard_pending(pending_path)
             return
+        self._name_project(td.decision_body(payload))
         op = self.journal.intent(op="add", source=payload["source"], tier=td.DECISION_TIER,
                                  type=td.DECISION_TYPE, via="choice")
         status, rid = td.write_decision(mem, payload, self.pkey)
@@ -610,7 +649,83 @@ class Batch:
 
     # -- model actions ----------------------------------------------------
 
-    def _preference(self, action: dict):
+    def _common_problem(self, action: dict) -> str:
+        """Why this action may not write or change a rule of every project, else ''.  One key for a new
+        rule and a change (memory-system D-89): a durable preference, said by the user directly, in a
+        line surely their own; a change also names a rule the input offered that nobody has touched since."""
+        mem, old_id = self.mem, action.get("old_id") if action["kind"] == "supersede" else None
+        con = mem.get_con()
+        try:
+            old = _row(con, old_id) if old_id else None
+            tier = action.get("tier") or (old[1] if old else "working")
+            rtype = action.get("type") or (old[3] if old else "lesson")
+            if not action.get("body"):
+                return "body-missing"
+            if (tier, rtype) != ("durable", "preference"):
+                return "not-a-preference"
+            if action.get("origin") != "direct":
+                return "not-direct"
+            if not _user_said(self.input_doc, action.get("evidence"), own=True)[0]:
+                return "not-surely-own-words"
+            if not old_id:
+                return ""
+            if old_id not in self.common_ok:
+                return "target-not-in-input"
+            if structure.common_exclusion(mem, con, old_id):
+                return "target-not-current"  # gone, retired, or in an exchange conflict since the input was read
+            # A keyed rule changes by the time its words were said; any other only as the worker read it.
+            keyed = old[3] == "preference" and str(_source_of(mem, old_id) or "").startswith("pref:")
+            return "" if keyed or structure.record_basis(con, old_id) == self.bases.get(old_id) else "target-changed"
+        finally:
+            con.close()
+
+    def _scoped(self, index: int, action: dict) -> tuple:
+        """``(action, scope)``.  An action for every project that ``_common_problem`` refuses, or one that
+        names a common rule without asking for every project, becomes this project's own write; the common
+        rule stays as it is."""
+        asked = action.get("scope") == GLOBAL
+        if not asked and not (action["kind"] == "supersede" and action["old_id"] in self.common_ok):
+            return action, "project"
+        why = self._common_problem(action) if asked else "scope-not-global"
+        if not why:
+            # Two projects may pick one name for two rules, so a name never finds a common rule: its id does.
+            left_out = ("source_key",) if action["kind"] == "add" else ("source_key", "topics")
+            return {name: value for name, value in action.items() if name not in left_out}, GLOBAL
+        self.result["common_declined"].append({"index": index, "reason": why})
+        action = {name: value for name, value in action.items() if name != "scope"}
+        if action["kind"] == "supersede" and action.get("body"):
+            con = self.mem.get_con()
+            try:
+                old = _row(con, action["old_id"])
+            finally:
+                con.close()
+            if action["old_id"] in self.common_ok or old and old[2] == GLOBAL:
+                tier, rtype = (old[1], old[3]) if old else ("durable", "user-correction")
+                action = {"tier": tier, "type": rtype, **action, "kind": "add"}
+        return action, "project"
+
+    def _topics_of(self, rid: str) -> list:
+        con = self.mem.get_con()
+        try:
+            return self.mem._normalize_capsule_list(
+                con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()[0])
+        finally:
+            con.close()
+
+    def _older_words(self, old_id: str, said: Optional[str]) -> str:
+        """Why words said at ``said`` may not replace a common rule without a key, else ''."""
+        con = self.mem.get_con()
+        try:
+            tags, created = con.execute("SELECT tags, created FROM records WHERE id=?", (old_id,)).fetchone()
+        finally:
+            con.close()
+        if not said:
+            return "preference-order-unknown"
+        kept = self.mem._said_of(json.loads(tags or "[]"))
+        day = datetime.datetime.fromisoformat(said.replace("Z", "+00:00")).astimezone().date().isoformat()
+        return "preference-stale" if (said <= kept if kept else day < (created or "")) else ""
+
+    def _preference(self, action: dict, scope: str = "project"):
         """A durable preference's fields for ``mem.write_preference``, its origin confirmed in this
         batch's input: ``(fields, "")``, else ``(None, reason)``."""
         origin = action.get("origin")
@@ -619,7 +734,8 @@ class Batch:
         links, times = [], {}
         for name in ("evidence", "approval"):
             if action.get(name) is not None:
-                where, times[name] = _user_said(self.input_doc, action[name])
+                where, times[name] = _user_said(self.input_doc, action[name],
+                                                own=scope == GLOBAL and name == "evidence")
                 if not where:
                     return None, f"preference-{name}-unconfirmed"
                 links.append(f"{name}:{where}")
@@ -634,8 +750,8 @@ class Batch:
             return None, "topics-invalid"
         subject = action.get("source_key") or action["body"]
         return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
-                "said": said.pop() if len(said) == 1 else None,
-                "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
+                "said": said.pop() if len(said) == 1 else None, "scope": scope,
+                "source": self.mem.preference_source(scope, _origin(scope, self.pkey), topics, subject)}, ""
 
     def _kept_key(self, action: dict, pref: dict):
         """For a body ``supersede`` of a kept rule: ``(old_id, "")`` when it names that rule, the parts it
@@ -643,6 +759,7 @@ class Batch:
         (``pref`` then holds that rule's key); ``(None, reason)`` when the key cannot be known. A rule's
         subject is kept only in its hashed source, so an omitted subject is known only as the old one."""
         mem, old_id = self.mem, action["old_id"]
+        where = pref["scope"], _origin(pref["scope"], self.pkey)
         con = mem.get_con()
         try:
             source, topics = con.execute("SELECT source, topics FROM records WHERE id=?", (old_id,)).fetchone()
@@ -650,16 +767,15 @@ class Batch:
             con.close()
         old_topics = json.loads(topics or "[]")
         given = action.get("topics") or old_topics
-        audience = mem.preference_source("project", self.pkey, given, "") == \
-            mem.preference_source("project", self.pkey, old_topics, "")
+        audience = mem.preference_source(*where, given, "") == mem.preference_source(*where, old_topics, "")
         if action.get("source_key"):
-            named = mem.preference_source("project", self.pkey, given, action["source_key"])
+            named = mem.preference_source(*where, given, action["source_key"])
             if named != source and not action.get("topics"):
                 # A manual write may have stored a field and/or unit from the session
                 # for delivery. Only the exact original key proves the subject matches.
                 for implicit in (("field:",), ("unit:",), ("field:", "unit:")):
                     stated = [t for t in old_topics if not t.strip().casefold().startswith(implicit)]
-                    if mem.preference_source("project", self.pkey, stated, action["source_key"]) == source:
+                    if mem.preference_source(*where, stated, action["source_key"]) == source:
                         return old_id, ""
         elif audience:
             named = source
@@ -678,24 +794,34 @@ class Batch:
         journal holds the exact state the write will store before it runs; the write checks inside its
         transaction that the rule is still what was read here, and links ``tidy-batch:<id>`` →
         ``((rid, op, "added"|"updated"), "")``, else ``(None, reason)``."""
-        mem = self.mem
+        mem, scope = self.mem, pref["scope"]
+        origin = _origin(scope, self.pkey)
         con = mem.get_con()
         try:
-            found = target or mem.find_by_source("durable", "project", "preference", pref["source"], self.pkey, con)
+            found = target or mem.find_by_source("durable", scope, "preference", pref["source"], origin, con)
+            same = None if found or scope != GLOBAL else mem.find_dup(
+                "durable", scope, mem.sanitize(action["body"])[0], origin, con=con)
             before = _state(con, found) if found else None
             source = (con.execute("SELECT source FROM records WHERE id=?", (found,)).fetchone() or [None])[0] \
                 if found else pref["source"]
         finally:
             con.close()
+        if same and same != action.get("old_id"):
+            return None, "duplicate"  # another project's session already keeps these very words for all
         if not found and room <= 0:
             return None, "over-budget"
+        if scope != GLOBAL:  # a rule of every project names no folder
+            self._name_project(action["body"])
+            origin = self.pkey
         links = pref["links"] + ["tidy-batch:" + self.batch_id]
+        place = {"scope": scope} if scope == GLOBAL else {}
         if found:
             op = self.journal.intent(op="update", id=found, source=source, before=before,
-                                     body_sha=_sha(mem.sanitize(action["body"])[0]), planned=None)
+                                     body_sha=_sha(mem.sanitize(action["body"])[0]), planned=None, **place)
         else:
+            source = mem.preference_source(scope, origin, pref["topics"], pref["subject"])  # holds the name
             op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label,
-                                     planned=None)  # filled just before the write; still None: never written
+                                     planned=None, **place)  # filled just before the write; still None: never written
         keep = {"strength": before["strength"], "delivery_state": before["delivery_state"]} if found else {}
 
         def plan(planned):
@@ -705,7 +831,7 @@ class Batch:
         def journal_write(con, operation_id):
             # Capture the actual address, including an older store's chosen ID,
             # while no other writer can replace this operation.
-            rid = found or mem.find_by_source("durable", "project", "preference", source, self.pkey, con)
+            rid = found or mem.find_by_source("durable", scope, "preference", source, origin, con)
             if not rid:
                 raise ApplyError("preference address missing during write")
             op.update(id=rid, after=_digest(con, rid), write_op=operation_id,
@@ -713,7 +839,7 @@ class Batch:
             self.journal.flush()
 
         rid, outcome = mem.write_preference(
-            "project", action["body"], cwd_origin=self.pkey, tags=pref["tags"], links=links,
+            scope, action["body"], cwd_origin=origin, tags=pref["tags"], links=links,
             topics=None if found else pref["topics"], subject=pref["subject"], said=pref["said"], ordered=True,
             prior=[before["body"], before["tags"], before["links"]] if found else False,
             key=(source, found) if found else None, on_plan=plan, before_commit=journal_write, quiet=True,
@@ -725,6 +851,8 @@ class Batch:
                           "pending-protected": "pending-protected", "flagged": "flagged"}.get(
                 outcome, "preference-" + outcome)
         self.journal.done(op, written=op["planned"])
+        if scope == GLOBAL and rid not in self.result["common"]:
+            self.result["common"].append(rid)
         return (rid, op, "updated" if found else "added"), ""
 
     def _same_body_others(self, con, tier: str, body: str, allowed: set, labels=None) -> bool:
@@ -745,7 +873,7 @@ class Batch:
                     siblings: Optional[set] = None, index=None, split_scope: bool = False):
         mem = self.mem
         body = action["body"]
-        fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": []}
+        fields = fields or {"topics": [], "related": [], "candidates": [], "artifact_refs": [], "tags": []}
         op = None
         reason = "quality"
         carried = {"topics": list(routing or []), "refs": [], "links": []}
@@ -807,12 +935,13 @@ class Batch:
                     authored=structure.subject_topics(topics)))
 
         report: dict = {}
+        self._name_project(body)
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                maker=self._maker(inherit),
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
                                dedup_body=False, topics=topics or None, links=links or None,
-                               artifact_refs=refs or None, record_id=record_id,
+                               artifact_refs=refs or None, record_id=record_id, tags=fields["tags"] or None,
                                retry_guard=not self.reapply, report=report,
                                headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
         if report.get("status") in ("historical-retry", "stale-retry"):
@@ -1037,6 +1166,10 @@ class Batch:
             if kind == "classify":
                 self._classify(index, action)
                 continue
+            scope = "project"
+            if kind in ("add", "supersede"):
+                action, scope = self._scoped(index, action)
+                kind = action["kind"]
             plan = plans.get(str(action.get("new_ref"))) if action.get("new_ref") else None
             if plan and plan.get("refuse") and kind in ("add", "supersede"):
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": plan["refuse"]})
@@ -1052,8 +1185,9 @@ class Batch:
                 problem = ""
                 if kind == "supersede":
                     problem = ("old-used-in-batch" if action["old_id"] in old_used and not (
-                        keyed and not action.get("new_ref")) else _target_problem(mem, con, action["old_id"], self.pkey))
-                    if not problem and not keyed:
+                        keyed and not action.get("new_ref")) else "" if scope == GLOBAL
+                        else _target_problem(mem, con, action["old_id"], self.pkey))
+                    if not problem and not keyed and scope != GLOBAL:
                         # A record a replacement reads from must pass the current-read fence (D-90).
                         problem = structure.exclusion_reason(mem, con, action["old_id"], self.pkey)
                 elif kind == "reinforce":
@@ -1102,7 +1236,14 @@ class Batch:
                     continue
             pref, target = None, None
             if tier == "durable" and rtype == "preference":
-                pref, why = self._preference(action)
+                pref, why = self._preference(action, scope)
+                if pref is not None and scope == GLOBAL and kind == "supersede" and not keyed:
+                    late = self._older_words(action["old_id"], pref["said"])
+                    if late:
+                        self.result["skipped"].append({"kind": kind, "reason": late, "index": index})
+                        continue
+                    pref["topics"] = self._topics_of(action["old_id"])  # it reaches whom the old one reached
+                    pref["source"] = mem.preference_source(GLOBAL, GLOBAL, pref["topics"], pref["subject"])
                 if pref is None:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                     continue
@@ -1111,9 +1252,9 @@ class Batch:
                     if why:
                         self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                         continue
-                for name in ("related", "candidates"):
+                for name, value_kind in (("related", "list"), ("candidates", "list"), ("search_only", "reason")):
                     if action.get(name):
-                        self._drop(index, name, "list", "preference")
+                        self._drop(index, name, value_kind, "preference")
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
@@ -1150,7 +1291,8 @@ class Batch:
                 if action.get("new_ref"):
                     refs[str(action["new_ref"])] = rid
             else:
-                self._supersede(index, action["old_id"], rid, created=True)
+                self._supersede(index, action["old_id"], rid, created=True, expect_sha=(
+                    _sha(mem._retry_text(old_row[13])) if scope == GLOBAL else None))
                 old_used.add(action["old_id"])
 
     def finish_structure(self, doc: dict) -> None:
@@ -1210,6 +1352,7 @@ class Batch:
             retired = mem._record_state(con, old_id)
             op = self.journal.intent(
                 op="supersede", old_id=old_id, new_id=new_id, write_op=operation_id,
+                **({"scope": GLOBAL} if _op_scope(target_write) == GLOBAL else {}),
                 before={**old, "status": "active", "superseded_by": None},
                 after={"old": old, "new": _digest(con, new_id)},
                 applied_sha={old_id: _undo_state_sha(retired), new_id: _undo_state_sha(mem._record_state(con, new_id))},
@@ -1224,7 +1367,7 @@ class Batch:
                                            "index": index})
             if created and target_write and not changed:
                 # Cleanup also checks ownership under its own write lock.
-                marker = _marker(mem, self.batch_id, self.pkey, self.cwd)
+                marker = _marker(mem, self.batch_id, self.pkey, self.cwd, _op_scope(target_write))
                 if marker:
                     _takedown(mem, new_id, marker, target_write, chain)
             return
@@ -1279,7 +1422,8 @@ def summary_line(result: dict) -> str:
         parts.append(t("tidy.apply.over_budget", count=result["discarded_over_budget"]))
     if result["choice_over_cap"]:
         parts.append(t("tidy.apply.choice_over_cap", limit=MAX_NEW, count=result["choice_over_cap"]))
-    for key, value in (("classified", len(result.get("classified") or ())),
+    for key, value in (("common", len(result.get("common") or ())),
+                       ("classified", len(result.get("classified") or ())),
                        ("candidates", result.get("candidate_links") or 0),
                        ("unclassified", len(result.get("unclassified") or ())),
                        ("conflicts", len(result.get("conflict_suspected") or ())),
@@ -1434,12 +1578,12 @@ def apply_command(mem, args) -> int:
 # tidy-undo
 # ---------------------------------------------------------------------------
 
-def _marker(mem, batch_id: str, pkey: str, cwd: str) -> Optional[str]:
-    """The one record that stands in as the successor of everything undo takes out of use."""
-    source = f"tidy-undo:{batch_id}"
+def _marker(mem, batch_id: str, pkey: str, cwd: str, scope: str = "project") -> Optional[str]:
+    """The one record of each scope that stands in as the successor of what undo takes out of use there."""
+    source, origin = f"tidy-undo:{batch_id}", _origin(scope, pkey)
     con = mem.get_con()
     try:
-        found = mem.find_by_source("working", "project", "tidy-undo", source, pkey, con)
+        found = mem.find_by_source("working", scope, "tidy-undo", source, origin, con)
     finally:
         con.close()
     if found:
@@ -1447,7 +1591,8 @@ def _marker(mem, batch_id: str, pkey: str, cwd: str) -> Optional[str]:
     # A stored memory record, not screen text: it stays as earlier releases wrote it.
     body = (f"정리 되돌림 표식: 묶음 {batch_id}의 새 기록을 사용에서 내렸습니다. "
             "이 기록에는 따로 기억할 내용이 없습니다.")
-    return mem.write_record("working", "project", "tidy-undo", body, cwd_origin=pkey, source=source,
+    return mem.write_record("working", scope, "tidy-undo", body, cwd_origin=origin, source=source,
+                            tags=[SEARCH_ONLY_TAG + "undo"] if scope == GLOBAL else None,  # not every project's news
                             quiet=True, journal_action="tidy-undo", journal_insert_only=True,
                             journal_actor=ACTOR, journal_cwd=cwd, headline=f"정리 되돌림 {batch_id}")
 
@@ -1468,7 +1613,8 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
             return False
     keyed = str(op.get("source") or "").startswith("pref:")
     if op["op"] in ("add", "update") and keyed:
-        rid, conflicted = mem._preference_address(con, "project", pkey, op.get("source"), op.get("id"))
+        scope = _op_scope(op)
+        rid, conflicted = mem._preference_address(con, scope, _origin(scope, pkey), op.get("source"), op.get("id"))
         rid = op.get("id") or rid
         now = _state(con, rid)
         if conflicted or _in_v2_conflict(con, rid):
@@ -1554,8 +1700,9 @@ def _in_v2_conflict(con, rid: Optional[str]) -> bool:
         return False
 
 
-def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> Optional[str]:
-    """Reason undo must refuse (something changed the records after the batch), else None."""
+def _preflight(mem, journal: Journal, markers: set, pkey: str) -> Optional[str]:
+    """Reason undo must refuse (something changed the records after the batch), else None. ``markers``:
+    the undo markers an earlier run of this undo already wrote."""
     t = st._ui_translator()
     con = mem.get_con()
     try:
@@ -1588,7 +1735,7 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 now = _digest(con, op["id"])
                 if now is None:
                     return t("tidy.undo.gone", record=op["id"])
-                if now["status"] == "superseded" and marker_hint and now["superseded_by"] == marker_hint:
+                if now["status"] == "superseded" and now["superseded_by"] in markers:
                     continue
                 if not _matches_journal_write(mem, con, op, journal.doc["ops"]):
                     return t("tidy.undo.changed", record=op["id"])
@@ -1608,7 +1755,7 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                         and not _matches_action(mem, con, op, op["old_id"], after.get("old"), journal.doc["ops"])):
                     return t("tidy.undo.changed", record=op["old_id"])
                 if (last.get(op["new_id"]) == op["seq"]
-                        and not (marker_hint and new["status"] == "superseded" and new["superseded_by"] == marker_hint)
+                        and not (new["status"] == "superseded" and new["superseded_by"] in markers)
                         and not _matches_action(mem, con, op, op["new_id"], after.get("new"), journal.doc["ops"])):
                     return t("tidy.undo.changed", record=op["new_id"])
             elif op["op"] == "reinforce":
@@ -1836,7 +1983,8 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str, journal=None) -> bool:
     """Put back the words, grounds and title a batch's update replaced (the batch's own words go to
     ``mem history``), only if the rule still holds what the batch wrote when the restoring write runs;
     idempotent."""
-    before = op["before"]
+    before, scope = op["before"], _op_scope(op)
+    origin = _origin(scope, pkey)
     con = mem.get_con()
     try:
         if _as_before(_state(con, op["id"]), before):
@@ -1844,9 +1992,9 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str, journal=None) -> bool:
     finally:
         con.close()
     rid = mem.write_record(
-        "durable", "project", "preference", before["body"], cwd_origin=pkey, source=op["source"],
+        "durable", scope, "preference", before["body"], cwd_origin=origin, source=op["source"],
         tags=before["tags"], links=before["links"], headline=before["headline"], entities=before["entities"],
-        guard=lambda con: mem.find_by_source("durable", "project", "preference", op["source"], pkey, con) != op["id"]
+        guard=lambda con: mem.find_by_source("durable", scope, "preference", op["source"], origin, con) != op["id"]
         or not _matches_journal_write(mem, con, op, journal.doc["ops"] if journal else ()),
         upsert=lambda *_: (before["body"], before["tags"], before["links"]), dedup_body=False, quiet=True,
         journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd,
@@ -2009,16 +2157,17 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
     pkey = journal.doc.get("project_key") or td.project_origin(mem, cwd)
     con = mem.get_con()
     try:
-        marker = mem.find_by_source("working", "project", "tidy-undo", f"tidy-undo:{batch_id}", pkey, con)
+        written = {mem.find_by_source("working", scope, "tidy-undo", f"tidy-undo:{batch_id}",
+                                      _origin(scope, pkey), con) for scope in ("project", GLOBAL)} - {None}
     finally:
         con.close()
-    problem = _preflight(mem, journal, marker, pkey)
+    problem = _preflight(mem, journal, written, pkey)
     if problem:
         return 1, _tidy_line(t, batch_id, t("tidy.undo.refused", problem=problem))
     ops = [op for op in journal.doc["ops"] if op.get("state") == "done"]
-    needs_marker = any(op["op"] in ("add", "supersede") for op in ops)
-    marker = _marker(mem, batch_id, pkey, cwd) if needs_marker else None
-    if needs_marker and not marker:
+    marker = {scope: _marker(mem, batch_id, pkey, cwd, scope)
+              for scope in dict.fromkeys(_op_scope(op) for op in ops if op["op"] in ("add", "supersede"))}
+    if not all(marker.values()):
         return 1, _tidy_line(t, batch_id, t("tidy.undo.no_marker"))
     restored, deferred, found_back = 0, [], []
     # Every record this batch added, its add already undone on an earlier run included.
@@ -2056,14 +2205,14 @@ def undo_batch(mem, batch_id: str, classification_only: bool = False) -> tuple:
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
             _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
-            ok, text = _takedown(mem, op["new_id"], marker, op, journal.doc["ops"])
+            ok, text = _takedown(mem, op["new_id"], marker[_op_scope(op)], op, journal.doc["ops"])
             if ok:
                 ok, text = _reactivate(mem, journal, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         elif _retired_into(mem, op["id"], added_here):
             ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
         else:
-            ok, text = _takedown(mem, op["id"], marker, op, journal.doc["ops"])
+            ok, text = _takedown(mem, op["id"], marker[_op_scope(op)], op, journal.doc["ops"])
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
         if not ok:
             journal.flush()

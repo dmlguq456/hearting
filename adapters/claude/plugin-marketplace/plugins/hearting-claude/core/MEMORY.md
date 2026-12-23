@@ -23,12 +23,17 @@
   the closest `.claude-project-id` at or above it; and only then by its path.
   The label travels inside the folder, so a synchronized copy is the same
   project on every device and at every path. Repositories inside a labelled
-  folder keep their own names. A person decides to label a folder outside Git;
-  no command creates that label. `reattribute --folder` lists the memories
-  still stored under the folder's path names, `--apply` moves them through the
-  same `rekey` as a repository rename, and `reattribute --undo` moves them
-  back. A path name that also fits a folder of another project is listed as an
-  overlap and moves only when `--from` names it. **Moving is safe only once
+  folder keep their own names. The first project memory written in a new folder
+  outside Git creates that label when a repository or a labelled folder is next
+  to it; reading creates none. Any other folder, one that holds a project or
+  has memories under its path name, and one that cannot be written to keep the
+  path name until a person labels them.
+  `reattribute --folder` lists the memories still stored under the folder's
+  path names, `--apply` moves them through the same `rekey` as a repository
+  rename, and `reattribute --undo` moves them back. A path name that also fits
+  a folder of another project is listed as an overlap and moves only when `--from` names it. When a folder gains
+  a Git remote, the same command brings along the memories under its label and its path names; until then they stay,
+  since a copy of the folder carries the same label. **Moving is safe only once
   every device that shares the memory runs a release with this command.** An
   older one that receives a move can stop its memory exchange for every
   project, not only this one; it also stops seeing the moved records
@@ -120,7 +125,7 @@ that missing content explicitly rather than showing a blank change.
   quotation cannot establish who spoke. A known child session cannot use the parent's identity
   to record a direct instruction. If reapplying an undone batch stops halfway, report the partial
   writes from the current journal and keep them available to undo.
-- Manual `mem add` and session tidy share the durable preference writer. Scope, project, explicit audience labels and subject determine its source and ID. A named route can supply a missing audience label. Labels inferred from the current session guide delivery without changing the key, so a retry in another session finds the same rule. The writer gives a direct instruction precedence over an observation. The origin tag (`preference-origin:direct|observed`) requires a supporting link (`evidence:` for the user's words or `approval:` for keeping an observation). One key is one ID on every store, an older build's ID included; a key two stores issued different IDs for is a `split-key` conflict that `mem resolve` settles explicitly, as one `merge` operation every replica applies whole or not at all. `preference-said:` keeps when the user said the kept words (a manual write: now). Session tidy checks quoted words against its input, times them by their transcript row or answer, and changes a kept rule, same ID, only with direct words said later; older or repeated words, an observation, an ambiguous or unknown time, a pending or flagged rule and unresolved sync variants leave it. The apply journal identifies the state and operation each write commits. Undo checks the record and its current head operation under its write lock, including strength, delivery state and local access date, so a change made before a restoring commit or between retries — even one that recreates the same state — survives.
+- Manual `mem add` and session tidy share the durable preference writer. Scope, project, explicit audience labels and subject determine its source and ID. A named route can supply a missing audience label. Labels inferred from the current session guide delivery without changing the key, so a retry in another session finds the same rule. The writer gives a direct instruction precedence over an observation. The origin tag (`preference-origin:direct|observed`) requires a supporting link (`evidence:` for the user's words or `approval:` for keeping an observation). One key is one ID on every store, an older build's ID included; a key two stores issued different IDs for is a `split-key` conflict that `mem resolve` settles explicitly, as one `merge` operation every replica applies whole or not at all. `preference-said:` keeps when the user said the kept words (a manual write: now). Session tidy checks quoted words against its input, times them by their transcript row or answer, and changes a kept rule, same ID, only with direct words said later; it writes or changes a rule of every project (`scope=global`) only when those words also stand in a line the reader marks as surely typed by the user, and otherwise writes for this project (memory-system D-89); older or repeated words, an observation, an ambiguous or unknown time, a pending or flagged rule and unresolved sync variants leave it. The apply journal identifies the state and operation each write commits. Undo checks the record and its current head operation under its write lock, including strength, delivery state and local access date, so a change made before a restoring commit or between retries — even one that recreates the same state — survives.
 - After determining that memory is stale, use the guarded remove or merge path so recovery metadata is preserved.
 - Every supported semantic mutation goes through one `BEGIN IMMEDIATE` transaction that changes local semantic/graveyard state, allocates the replica counter, creates the exact canonical operation, and queues its transactional outbox row. Local commit is the command's durability boundary: offline or failed remote exchange never rolls it back. An unsupported write path fails closed rather than bypassing the outbox.
 - The active replica ID is bound to private local installation evidence outside `memory.db`. A copied/moved database with mismatched evidence is read-diagnosable but cannot author or remotely synchronize until an explicit `mem replica rotate --reason …` creates a new activation boundary; predecessor operations are never rewritten.

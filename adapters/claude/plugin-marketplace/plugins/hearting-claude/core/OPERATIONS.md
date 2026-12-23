@@ -3463,10 +3463,13 @@ a new explicit request for the same lifetime accepts a fresh duty while retainin
 the cancelled record; repeated active or completed requests share that fresh duty.
 The current holder's explicit handoff — its own command, or a supervisor or user
 command that names it with `--from` and whose sealed sender is that observed
-holder — records every eligible logical job and a seat-successor relation in the
-common ledger, independently of card delivery, receiver acceptance and physical
-retirement. A missing card or pane does not
-remove that relation. Explicit receiver acceptance records reading separately. The successor may then
+holder — takes effect when the receiver explicitly accepts its card. That
+acceptance records, once, every eligible logical job the holder has then and a
+seat-successor relation in the common ledger. Sending the card only reads
+whether the sender still holds the seat and the registry can be read: a card
+that is refused, not delivered or not accepted yet leaves the seat, the running
+work and its completions with the predecessor. What the predecessor starts after
+the acceptance is its own. A missing pane does not hold the record back. The successor may then
 `start` and `correct` them, and their stored completion records reach it. The
 registered parent, worker, receipt, claim, and ACK identities stay anchored to
 their original storage; cards and notices are not moved. Physical retirement
@@ -3569,8 +3572,8 @@ then sends the chosen answer with `hearting run questions answer <id>`, the same
 release path Fleet uses. A registered question belongs to the session that asked it until that
 session is proved ended, and then to the first session its seat went on to that has not ended
 (12-23), across harnesses too; with all of them ended, to the last. A conversation a confirmed
-`/clear` (Codex `/new`) replaced counts as ended. A handover on record moves no
-question by itself: one not accepted, refused or taken back, and an old window that goes on
+`/clear` (Codex `/new`) replaced counts as ended. A handover is on record from its acceptance, and
+moves no question by itself: one taken back, and an old window that goes on
 working, leave it where it was asked. The session that holds it is listed as its owner, gets the
 answer once and closes the question as its own; an answer an earlier session already received
 stays there. While an end cannot be told, the answer waits. A session that did not ask receives
@@ -4304,14 +4307,14 @@ command in the transmitted body, including a long card's bounded envelope and
 complete-source path. Receiver guidance is advisory. The receiver reads the
 complete source and referenced documents before using that supplied command;
 ordinary messages and cards have no accept command or successor authority.
-Logical transfer records the current holder's explicit request independently
-of content delivery — the holder's own command, or a supervisor's `--from`
-command whose sealed sender is the observed holder and whose executor is
-informational only. Acceptance records only a card that was handed to the
+The logical transfer is the current holder's explicit request — the holder's
+own command, or a supervisor's `--from` command whose sealed sender is the
+observed holder and whose executor is informational only — and is recorded at
+its acceptance, not at the send. Acceptance records only a card that was handed to the
 successor's input (queued, steered, written or received); on a card still
 pending the command answers `accepted=false reason=handoff-not-delivered` and
-records nothing, while the courier keeps delivering it. Acceptance revalidates the exact native receiver, replays
-the same logical record and schedules the retained reply. Physical retirement
+records nothing, while the courier keeps delivering it. Acceptance revalidates the exact native receiver, records
+the transfer (a replay reuses that record) and schedules the retained reply. Physical retirement
 has its own original lifetime and preserved-context checks; native acceptance
 may report `retire=deferred` without a reservation ID. Queueing, delivery and ACK
 remain receipt facts.

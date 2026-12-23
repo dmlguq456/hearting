@@ -83,7 +83,7 @@ from mem_base import (  # noqa: F401
     _assistant_text, _candidate_body_enabled, _candidate_body_text,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
-    _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
+    _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
     _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
     _event_cwd, _exchange_clean_reason,
@@ -91,12 +91,12 @@ from mem_base import (  # noqa: F401
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
     _extract_entities, _first_line, _folder_label, _folder_label_above, _fts_available, _git_rc,
     _git_run, _github_repository,
-    _graveyard_prepare, _has_cjk, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
+    _graveyard_prepare, _has_cjk, _holds_a_project, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
     _KO_PARTICLES, _lineage_access_times, _logical_project_namespace, _merge_entities,
-    _meta_to_params, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
+    _meta_to_params, _never_named_place, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
     _migrate_v6_apply, _migrate_v8, _migrate_v9, _norm_remote, _normalize_capsule_list,
     _normalize_explicit_entity_candidate, _normalize_headline, _opencode_first_str,
-    _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _pending_backfill,
+    _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _path_names_fit, _pending_backfill,
     _PROBE_PROGRESS_STEPS, _recall_receipt_key, _recall_turn_digest,
     _record_state, _render_candidate_block, _render_candidate_context, _annotate_candidate_block,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
@@ -108,7 +108,7 @@ from mem_base import (  # noqa: F401
     _repository_rekey_status, _repository_rename_evidence, _repository_rename_evidence_status,
     _repository_settled_state, _repository_state_is_rekey, _repository_undo_refusal,
     _resolved_blocked_map, _row_to_meta,
-    _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
+    _seed_folder_label, _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
     RECOVERY_RECORD_TYPE, _recovery_fence_sql,
@@ -639,6 +639,7 @@ def project_key(cwd=None, seed=False):
 
     Prefer normalized origin, the label on the canonical common root, outside
     git the closest label at or above cwd, and finally the encoded path.
+    ``seed`` belongs to a write only: a project without a label may get one.
     """
     cwd = Path(cwd) if cwd else Path.cwd()
     # ① remote
@@ -651,10 +652,44 @@ def project_key(cwd=None, seed=False):
     if root is not None:
         val = _folder_label(root) or (seed and _seed_marker(root / ".claude-project-id"))
         return "id:" + val if val else "root:" + enc_cwd(root)
-    # ③ outside git: a label a person put on this folder or one above it; never
-    # seeded here. Without one, the bare encoded cwd with no prefix.
-    val = _folder_label_above(cwd)
+    # ③ outside git: the label of this folder or the closest one above it.
+    # Without one, the bare encoded cwd with no prefix.
+    val = _folder_label_above(cwd, (lambda folder: _name_new_folder(folder, cwd)) if seed else None)
     return "id:" + val if val else enc_cwd(cwd)
+
+
+def _folder_project(value):
+    """The project a caller named with ``value``: a folder's path stands for that folder's project.
+
+    Stored as written, a path would be a name that no session looks under.
+    """
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        if not value.startswith("."):
+            return value
+        path = Path(os.path.abspath(path))
+    return project_key(path, seed=True) if path.is_dir() else enc_cwd(path)
+
+
+def _name_new_folder(folder, cwd):
+    """Label ``folder`` as its first memory is written, or '' to keep its path name.
+
+    A label holds for everything below it and hides what is stored under the
+    path name. So only a folder next to a project gets one, and any doubt (an
+    error too) leaves it to a person.
+    """
+    if _never_named_place(folder, HOME, (STORE, AGENT_HOME)) or not _beside_a_project(folder):
+        return ""
+    con = get_con()         # as the write itself will: a first store is made, a refused one names nothing
+    try:
+        names = [row[0] for row in con.execute(
+            "SELECT cwd_origin FROM records WHERE scope='project' "
+            "UNION SELECT project_key FROM sync_conflicts WHERE resolved_by IS NULL")]
+    finally:
+        con.close()
+    if _path_names_fit(names, folder, cwd) or _holds_a_project(folder):
+        return ""
+    return _seed_folder_label(folder)
 
 
 def _git_root(cwd):
@@ -2082,7 +2117,7 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
                            quiet=quiet, **kwargs)
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
-        cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
+        cwd_origin = project_key(Path.cwd(), seed=quality_ok(body)[0]) if scope == "project" else "global"
     # Only a named route contributes its resolved labels to the key. Ambient
     # labels are for delivery and are merged with the stored topics by write_record.
     if any(item.startswith("route:") for item in links):
@@ -6113,7 +6148,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
     con = get_con()
     try:
         row = con.execute("SELECT scope,type,cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
-        pkey = project_key(Path.cwd(), seed=True)
+        pkey = project_key(Path.cwd())
         if row and row[0] == "project" and row[1] != "profile" \
                 and (row[2] or "").startswith("git:") and row[2] != pkey:
             evidence, reason = _repository_rename_evidence_status(row[2], pkey)
@@ -6138,7 +6173,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
         if rtype == "profile" or scope != "project":
             return _emit_reattribute_result(
                 {"state": "refused", "reason": "profile-or-non-project-scope"}, json_output)
-        pkey = project_key(Path.cwd(), seed=True)
+        pkey = project_key(Path.cwd())
         if cwd_origin == pkey:
             receipt = _repository_apply_receipt_for_record(rid, pkey)
             if receipt is not None:
@@ -6162,6 +6197,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
         if frontier_projects and frontier_projects != {pkey}:
             return _emit_reattribute_result(
                 {"state": "refused", "reason": "v2-frontier-cutover-required"}, json_output)
+        pkey = project_key(Path.cwd(), seed=True)   # nothing refuses it now: this is the write
         con.execute("UPDATE records SET cwd_origin=? WHERE id=?", (pkey, rid))
         operation = _capture_v2_operation(
             con, "put", post_ids=[rid], project_namespace=pkey,
@@ -6270,12 +6306,11 @@ def _folder_move_sources(con, current, label, asked):
     counts = dict(con.execute(
         "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
         "GROUP BY cwd_origin").fetchall())
-    if current.startswith("git:"):
-        old = "id:" + label
-        return ({old: counts[old]} if old in counts else {},
-                {name: "folder-has-a-git-address" for name in asked}, [])
     moves, refused, overlaps = {}, {}, []
     for name in sorted({*counts, *asked}):
+        if name == "id:" + label != current and name in counts:
+            moves[name] = counts[name]
+            continue
         if name.startswith(("git:", "id:")) or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
@@ -6299,13 +6334,17 @@ def _folder_move_sources(con, current, label, asked):
 def move_folder_memories(asked=(), *, apply=False, json_output=False):
     """Show, or with ``apply`` move, the records this folder's label should hold.
 
-    Old names are its path names (and those of its subfolders), or the label
-    itself once the folder has a git address.
+    Old names are its path names (and those of its subfolders), and the label
+    once the folder has a git address. Every release accepts a move that names
+    a label, so path names reach an address in two moves, through the label or,
+    in a repository without one, a name made from the address.
     """
     cwd = Path.cwd()
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    if not label and current.startswith("git:"):
+        label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
     result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
     if not _rekey_evidence_holds("id:" + label, "", evidence):
@@ -6320,14 +6359,17 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         result.update(reason="names-not-movable", refused=refused)
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
-    backup = None
-    for old, count in moves.items():
-        item = {"state": "planned", "from": old, "record_count": count}
+    backup, stop = None, "id:" + label
+    steps = [(old, stop) for old in moves if old != stop]
+    if stop != current and (stop in moves or (steps and apply)):
+        steps.append((stop, current))
+    for old, target in steps:
+        item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
         if apply:
-            item = _rekey_project(old, current, evidence, return_result=True, backup=backup)
+            item = _rekey_project(old, target, evidence, return_result=True, backup=backup)
             backup = item.get("backup") or backup
         result["migrations"].append(
-            {key: item[key] for key in ("state", "reason", "from", "record_count", "migration_id", "backup")
+            {key: item[key] for key in ("state", "reason", "from", "to", "record_count", "migration_id", "backup")
              if key in item})
     states = {item["state"] for item in result["migrations"]}
     result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
@@ -11984,7 +12026,7 @@ def _cli_main():
     a.add_argument("--scope", choices=SCOPES, default="project")
     a.add_argument("--tags", default="")
     a.add_argument("--links", default="")
-    a.add_argument("--cwd-origin")
+    a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
     a.add_argument("--alias", action="append", default=None)
@@ -12302,6 +12344,8 @@ def _cli_main():
             # evidence:/approval: link is not ground from here (the origin tag then
             # drops in write_preference and the write stays unkeyed).
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
+        if args.cwd_origin:
+            args.cwd_origin = _folder_project(args.cwd_origin)
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
                       auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",

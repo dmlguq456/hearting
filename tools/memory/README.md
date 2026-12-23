@@ -119,10 +119,30 @@ A folder outside Git is named by the closest `.claude-project-id` at or above it
 another device, at another path, is the same project there. Without a label its name is its path on that device, as
 before. A Git repository keeps its own name (remote, or the label at its own root) even inside a labelled folder.
 
-- **Label a folder:** put one line in `<folder>/.claude-project-id` with a name no other project uses, for example
-  `seminar-2f81`. No command does this for you. Subfolders follow it; a subfolder with its own label is its own project.
+- **A new folder next to another project gets its label by itself** when the first project memory is written from it: the
+  folder's own words and eight random digits, for example `2026-12-seminar-2f81a09c`. Another project is a Git repository
+  or a labelled folder in the same parent folder: that is what tells a new project from a folder many things go into, such
+  as an `inbox` or an `archive`. Reading never creates a label. Subfolders follow it; a subfolder with its own label is
+  its own project.
+- **Even next to a project a folder keeps its path name** when a label could mix projects or hide something:
+  - a home folder and the folders directly in it, and hidden, system, temporary, mounted or Hearting's own folders;
+  - a folder that holds a repository or a labelled folder within two levels, or more than 100 folders or 1,000 entries
+    to look through (a data set);
+  - a folder whose path name, or a subfolder's, already has memories in this device's store (see the steps below);
+  - a folder that cannot be written to.
+- **Label a folder yourself** in those cases, and for the first project in a new place, where nothing next to it is a
+  project yet: put one line in `<folder>/.claude-project-id` with a name no other project uses. Edit or delete the file
+  the same way if a label turns out wrong; memories already stored stay under the old name.
 - **Do not label a home folder.** Every unlabelled folder below it would become one project, and devices that share the
   home folder's path name today would split.
+- **Write the first memory from the project's own folder.** One written from a subfolder stays under the subfolder's path
+  name, and then the project folder does not get a label by itself either. When the project folder holds a repository, a
+  subfolder next to that repository gets a label of its own: label such a project folder yourself first.
+- **Two devices before the first synchronization:** if each writes its first memory before it has the other's file, each
+  makes its own label and the file synchronizer keeps one or reports a conflict. Memories stored under the other label
+  are then not visible, and no command moves them. A folder that already has memories under another device's path name
+  cannot be recognized here either; run the steps below on that device. Let a new folder synchronize once after the first
+  memory before you work in it elsewhere.
 - **Copying a labelled folder** copies its name: the copy is the same project, since a synchronized copy and a new
   project started from a copy look alike. To make the copy a separate project, delete its label or write a new name.
 
@@ -154,8 +174,14 @@ command was cut off, the `[rekey]` line of each finished move has its number (`m
 label was there were not moved, so they stay under the label's name and are not visible after it is deleted; put the same
 label back to see them.
 
-A folder that gains a Git remote after it was labelled is named by the remote; keep the label file and run the same
-`--folder` command there to bring its memories along.
+**A folder that gains a Git remote** is named by the remote from then on. Run the same `--folder` command there to bring
+its memories along, from its label and from its path names. They do not follow by themselves: a copy of the folder has the
+same label, and the memories would leave the folder that has no remote. Path names move in two steps, through the label
+(or a name made from the address), because every release accepts that; the printed `--undo` takes them back to that name
+in the middle, and the same command brings them to the address again.
+
+`mem add --cwd-origin <folder>` stores the memory for that folder's project. A folder that is not on this device gives its
+path name.
 
 ## Herdr recovery record
 
@@ -354,7 +380,7 @@ capsule `topics` field:
 - `unit:<family/name>`, for example `unit:qa/code-review`.
 
 ```bash
-mem add durable preference "Keep review comments to blocking issues first." \
+mem add durable preference "Keep review comments to blocking issues first." --scope global \
   --topic field:code --topic unit:qa/code-review
 mem bootstrap-context --cwd . --topic unit:qa/code-review --topic field:code
 ```
@@ -545,9 +571,32 @@ labels and labels from that explicit link enter the key. The current route can s
 labels on the record without changing its identity when another session updates it.
 
 ```bash
-mem add durable preference "Put the date in the first column of every table." \
+mem add durable preference "Put the date in the first column of every table." --scope global \
   --source table-first-column --tags preference-origin:direct --topic field:docs
 ```
+
+`--scope global` keeps a rule for every project; without it the rule holds in this project only. Use it when the
+rule still stands with the project's name, screens, data and models taken out, and it is about how to work, how to
+speak and report, how far to verify, or when to ask. When in doubt, keep it in the project.
+
+**What session tidy writes for every project (memory-system D-89).** Only a durable `preference` with
+`preference-origin:direct` whose quoted words stand in a line surely typed by the user, for a new rule (`"scope":
+"global"`) and for a change of a kept one (a supersede of an id in the input's `common_rules`) alike. The
+transcript reader marks those lines (`sessions[].own`): the harness recorded the row as typed at the prompt
+(Claude `origin.kind` and `promptSource`, Codex `content_item_kinds`; OpenCode files its own text under other
+types), and the row is one line without markup, a quotation mark, code, or a speaker's name before the words. A row
+of several lines never counts, since a Codex record marks no paste and the others only one of four lines or more; nor
+does an answer, whose words the agent wrote. A single line pasted bare, or typed into the window by a tool that leaves no sender mark,
+looks typed: there the worker's judgment is the only check. Anything short of
+that is written for the project as before and the reason is in the result's `common_declined`. A common rule changes
+only by its id (a `source_key` is ignored: two projects may pick one name for two rules) and keeps its labels; one
+without a key (a correction, an older preference) is replaced only while it is as the worker read it and by words
+said later. `mem tidy-undo` treats a common rule like any other: a rule changed since, by any project's session, stays.
+`common_rules` (at most 10, nearest to the user's own lines) take their places from the 60 of `existing_records`.
+
+`"search_only": "done"` on an add or supersede stores the tag `reach:search-only:done` on the record of a finished
+matter: search finds it, and a reader that follows memory-system D-97 does not show it by itself. It is refused on a
+preference, a correction and an open obligation. A reader that does not know the tag shows the record as before.
 
 ## Structure: topics, history, links (memory-system D-89–D-93)
 
