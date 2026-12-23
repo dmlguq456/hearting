@@ -573,8 +573,7 @@ def _fix_artifact(record: dict, bundles: dict, source: str, entry: str) -> None:
     record['first_artifacts'] = {**_obj(record.get('first_artifacts')), path: first}
 
 
-def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '', read: list | None = None,
-                  recorded: bool = True) -> dict:
+def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '', read: list | None = None) -> dict:
     """The page's artifact for this hand-over, under the ID fixed when the page was first handed over.
 
     `register` fixes the ID for the page's entry path the first time (`show_…`
@@ -591,15 +590,11 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '',
     an ID made from the path alone (`_path_only_id`) then carries the host's
     name, so the same path on two hosts is two artifacts. An ID from the root's
     identity or the producer names the same page on every host and stays.
-    `read` collects the files the ID is read from. Without `recorded`, a
-    producer's ID counts only when the manifest there now gives it: which file
-    gave one recorded at an earlier hand-over is not known any more.
+    With `read`, it collects the files read for this, and `listed` is the ID
+    the producer's manifest gives the page now, when it gives one.
     """
     ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256, read)
     first = _obj(_obj(bundle.get('first_artifacts')).get(posixpath.join(bundle['source'], bundle['entry'])))
-    if not recorded:
-        first = first if re.fullmatch(r'show_[0-9a-f]{32}', str(first.get('artifact_id'))) else {}
-        first = {k: v for k, v in first.items() if k != 'producer_artifact_id'}
     out = dict(ref)
     if first.get('artifact_id'):
         out.update({k: first.get(k) for k in ('artifact_id', 'kind', 'locator')})
@@ -608,6 +603,8 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '',
         out['producer_artifact_id'] = producer
     if host and out['artifact_id'] == _path_only_id(posixpath.join(bundle['source'], bundle['entry'])):
         out['artifact_id'] = _id_hash(f"host:{host}\n{out['artifact_id']}")
+    if read is not None and ref.get('kind') == 'producer':
+        out['listed'] = ref['artifact_id']
     return {k: v for k, v in out.items() if v}
 
 

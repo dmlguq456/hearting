@@ -7054,6 +7054,14 @@
    "en": "it is in the Cairn inbox, with no answer yet; Cairn says: {detail}",
    "ko": "케언 접수함에 놓았고 아직 답이 없음(케언이 적은 까닭: {detail})"
   },
+  "show.cairn.why.inbox-stalled": {
+   "en": "not placed in the Cairn inbox yet: the shared folder does not answer",
+   "ko": "케언 접수함에 아직 못 놓음 — 공유 폴더가 답하지 않음"
+  },
+  "show.cairn.why.inbox-unread": {
+   "en": "it was placed in the Cairn inbox, and the shared folder does not answer, so the answer is not read yet",
+   "ko": "케언 접수함에 놓았으나 공유 폴더가 답하지 않아 답을 아직 못 읽음"
+  },
   "show.cairn.why.inbox-unreadable": {
    "en": "the Cairn inbox could not be read",
    "ko": "케언 접수함을 읽지 못함"
@@ -7101,6 +7109,10 @@
   "show.cairn.why.too-large": {
    "en": "over 1 GB",
    "ko": "1 GB가 넘음"
+  },
+  "show.cairn.why.unknown-id": {
+   "en": "the file that gave this page its artifact ID (the producer's manifest) cannot be told now, and this server blocks folders (`blocked_folders`); hand it over again once the manifest can be read",
+   "ko": "이 페이지의 자료 ID를 준 파일(산출물 목록)을 지금 확인할 수 없고 이 서버에는 막을 폴더(`blocked_folders`)가 있음. 목록이 읽히게 된 뒤 다시 건네면 등록"
   },
   "show.cairn.why.unreadable": {
    "en": "the answer could not be read",
