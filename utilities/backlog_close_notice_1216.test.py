@@ -86,7 +86,7 @@ class Noting(unittest.TestCase):
             (Path(temp) / "backlog.md").write_text("## c\n- Still open\n  note: other\n", encoding="utf-8")
             (Path(temp) / "backlog-closed.md").write_text("## c\n- Done\n  note: PR #12\n  closed: 2026-12-16\n",
                                                           encoding="utf-8")
-            self.assertEqual(backlog.close_notices({"#12": "PR #12을"}, "PR #12 병합", root=temp), [])
+            self.assertEqual(backlog.close_notices({"#12": "PR #12을"}, root=temp), [])
 
     def test_the_parse_other_readers_use_is_unchanged(self):
         self.assertFalse(any("memo" in job for _h, job in B.jobs(B.parse(DOC.splitlines()))))
@@ -104,7 +104,7 @@ class Notices(unittest.TestCase):
         self.file.write_text(DOC, encoding="utf-8")
 
     def lines(self, ref):
-        return backlog.close_notices({ref: f"PR {ref}을"}, f"PR {ref} 병합", root=self.root)
+        return backlog.close_notices({ref: f"PR {ref}을"}, root=self.root)
 
     def test_the_printed_command_closes_exactly_that_job(self):
         for ref, title in (("#12", "Last memo names the PR"), ("#8", 'It\'s quoted "here"')):
@@ -147,7 +147,7 @@ class Notices(unittest.TestCase):
         self.assertEqual(len(said), 2, said)
         self.assertIn("rt-0123456789abcdef route를 적음", said[0])
         self.assertIn("fix-the-thing 가지를 적음", said[1])
-        self.assertIn("--text 'rt-0123456789abcdef 완료'", said[1])
+        self.assertNotIn("--text", said[1])     # (12-23: that the work ended is not a reason to close)
 
     def test_english_and_undeclared_route_and_ambiguous_notice(self):
         git = lambda *args: subprocess.run(["git", "-C", str(self.project), *args], check=True, capture_output=True)
@@ -162,8 +162,7 @@ class Notices(unittest.TestCase):
                 lines = backlog.route_close_notices(route)
                 self.assertIn("last memo mentions route rt-0123456789abcdef · close:", lines[0])
                 self.assertIn("last memo mentions branch fix-the-thing · close:", lines[1])
-                self.assertIn("--text 'rt-0123456789abcdef completed'", lines[1])
-                (line,) = backlog.close_notices({"#7": "PR #7"}, "PR #7 merged", root=self.root)
+                (line,) = backlog.close_notices({"#7": "PR #7"}, root=self.root)
                 self.assertIn(f"this title does not select a single item; close it manually in {self.file}", line)
 
 
@@ -214,7 +213,7 @@ class MergeLine(unittest.TestCase):
         self.assertEqual((code, out), plain[:2])
         self.assertEqual(err.splitlines(), [
             'backlog: "Last memo names the PR" — 마지막 메모가 PR #12을 적음 · 닫기: '
-            "hearting run backlog close 'Last memo names the PR' --text 'PR #12 병합'"])
+            "hearting run backlog close 'Last memo names the PR'"])
 
     def test_english_and_undeclared_merge_notice(self):
         (self.root / "backlog.md").write_text(DOC, encoding="utf-8")
@@ -227,7 +226,7 @@ class MergeLine(unittest.TestCase):
                 self.assertIn("merge-line: merged PR=#12", out)
                 self.assertEqual(err.splitlines(), [
                     'backlog: "Last memo names the PR" — last memo mentions PR #12 · close: '
-                    "hearting run backlog close 'Last memo names the PR' --text 'PR #12 merged'"])
+                    "hearting run backlog close 'Last memo names the PR'"])
 
     def test_a_failed_merge_says_nothing_about_the_backlog(self):
         (self.root / "backlog.md").write_text(DOC, encoding="utf-8")
@@ -281,14 +280,14 @@ class Finish(unittest.TestCase):
         route_id, err = self.finish(lambda path, route_id: path.write_text(
             f"## c\n- Waiting on this route\n  note: {route_id} 진행\n", encoding="utf-8"))
         self.assertIn(f'backlog: "Waiting on this route" — 마지막 메모가 {route_id} route를 적음 · 닫기: '
-                      f"hearting run backlog close 'Waiting on this route' --text '{route_id} 완료'", err)
+                      "hearting run backlog close 'Waiting on this route'\n", err)
 
     def test_finish_uses_english(self):
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
             route_id, err = self.finish(lambda path, route_id: path.write_text(
                 f"## c\n- Waiting on this route\n  note: {route_id} 진행\n", encoding="utf-8"))
         self.assertIn(f'backlog: "Waiting on this route" — last memo mentions route {route_id} · close: '
-                      f"hearting run backlog close 'Waiting on this route' --text '{route_id} completed'", err)
+                      "hearting run backlog close 'Waiting on this route'\n", err)
 
     def test_finish_succeeds_without_a_backlog_or_with_a_broken_one(self):
         for name, write in (("missing", lambda path, _id: None), ("folder", lambda path, _id: path.mkdir())):

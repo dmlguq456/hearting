@@ -470,7 +470,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   blanks folded to one; the first spelling written is the name shown. A job written under a campaign
   with no `###` heading above it stands in `No topic`; a campaign may keep that form and gain topics
   later. Jobs without a topic stay accessible on the board and in the document.
-- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일). A readable file with only ungrouped jobs has zero named topics.
+- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일), and the installed jobs not seen working yet as a third number beside them, in neither. A readable file with only ungrouped jobs has zero named topics.
 - **Topic identity.** A topic is its campaign heading and its folded name together: the same name under
   the same campaign is one topic however many times it is written, and the same name under another
   campaign is another topic (the board joins the campaign's name where it shows two of them together).
@@ -493,8 +493,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **`state:` line.** `discuss` (the direction is to be settled together; there is no concrete
   question to put yet), `ready` (the next step is written down; starting it follows the normal
   flow) or `waiting` (it waits on something that can be named: an earlier job, an environment, a
-  time). Confirming an installed fix on a real event, or the condition that would reopen a folded job, is not
-  `waiting`: close the job and write it in the `closed:` text (seen again, it returns by Recurrence). No line, another value or two different values is no state (shown `—`). Once a concrete
+  time). No line, another value or two different values is no state (shown `—`). Once a concrete
   choice or confirmation needs the person's answer, it is not put here:
   register it as a question, which stands on the question screens (the status document does not
   list it).
@@ -509,22 +508,18 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   holds a decision waiting on the person. No new state, field or check carries this.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
-- **A correction the person asked for** (12-22, artifact-path-contract U11a). When a fix or a recurrence
-  prevention outlives the conversation, its job can carry what counts as done and the registered work that
-  carries it, so a later session looks at the result, not at the promise:
-  - `verify: <criterion>` and `route: <route id> · linked <UTC time>`, newest last — by
-    `hearting run backlog add … --verify '<criterion>' --route <id>`, or later by
-    `hearting run backlog link '<title prefix>' <route id> [--verify '<criterion>']`. Work that takes over links its own route.
-  - `correction: <words> · at <UTC time>`, the person saying it again — by
-    `hearting run backlog note '<title prefix>' '<words>' --correction`, or by `add` with the same exact title: where
-    that correction is open once, in any campaign or topic, its `--note`, criterion and route join that job.
-  - `hearting run backlog evidence '<title prefix>'` prints these lines and the result: `confirmed` when the
-    route linked last itself completed (its own `cycle.completed` or `route.terminal.recorded` in a sealed, completed
-    producer cycle) after it was linked and after the last `correction:`, else `not confirmed` with the reason. A
-    promise, a memory written, an answer received or an earlier completion is no confirmation.
-
-  None of this holds a job back: `close` closes it as any other and writes that result after the decision on the
-  `closed:` line. A job without `verify:` is as before, and nothing reads free text, complaints or apologies to open one.
+- **What the person said is done when it is seen working where they met it** (12-23, artifact-path-contract U11a), not
+  when it is installed. It holds for a job whose first `source:` names the person, or that has a `correction:` line.
+  - `close` never refuses: it keeps such a job in place under one `installed: YYYY-MM-DD <what was done>` line, shows the
+    person's words and what to do once it is seen; `close … --seen '<what was seen, and where>'` closes it at once. After
+    eight days the next write moves the ones not said again to `backlog-closed.md`.
+  - Said again, that job opens again with what was done then as its note: by `note '<title prefix>' '<their words>'
+    --correction`, or by `add` with its exact title. `add` shows up to three installed jobs a new one may be. New work
+    that takes the job on (`link`) opens it the same way.
+  - `correction: <words> · at <UTC time>` is the person's words alone (`--correction`, or an `add` whose `--source` names
+    them); a session's own remark is a `note:`.
+  - A job may carry `verify: <what counts as done>` and `route: <route id> · linked <UTC time>`, newest last (`add
+    --verify --route`, or `link '<title prefix>' <route id> [--verify …]`). That the work ended confirms nothing.
 - **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop
   work, and 3 to the rest, without lowering a priority the person set. Order is by positive whole
   number, 1 first (`priority: 1`), then by newest `date:` (no date
@@ -585,8 +580,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   open file; when the last job of a topic leaves, its `###` heading leaves too. A new closing always
   appends to `backlog-closed.md` only: the older
   `backlog-closed-*.md` files (such as `backlog-closed-1127.md`) and their `판정:` lines are read-only
-  history, and nothing is appended to or rewritten in them. The session that judges a fix merged or
-  installed, or decides to fold a job, closes it in that same turn.
+  history, and nothing is appended to or rewritten in them.
 - **Recurrence.** A request that is the same result again: find its topic by name in the open file
   first, then in `backlog-closed.md` and the older `backlog-closed-*.md` files (a text search is enough;
   no ID is needed). A closed topic is opened again with the same words as a `###` heading, and the new
@@ -599,9 +593,9 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Readers.** The panel's BACKLOG part, its board and the entrance only read it. It is written by
   `hearting run backlog add` (one job in this form, `utilities/backlog.py`) or by hand, which needs only this rule.
 - **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
-  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>']`
-  (the block moves to `backlog-closed.md` with its `closed:` line), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
-  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), and `link` and `evidence` for a correction (above). All share `add`'s lock,
+  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>'] [--seen '<what was seen>']`
+  (the block moves to `backlog-closed.md` with its `closed:` line, or stays as `installed:`, above), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
+  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), and `link` (above). All share `add`'s lock,
   `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document

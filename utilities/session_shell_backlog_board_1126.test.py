@@ -123,7 +123,7 @@ class ReadingTest(unittest.TestCase):
             for name, value in want.items():
                 self.assertEqual(job[name], value, (body, name))
         counts = backlog_items.counts(backlog_items.parse(SAMPLE.splitlines()))
-        self.assertEqual(counts, {"fix": 3, "task": 3, "note": 1, "tbd": 1, "discuss": 2, "ready": 1, "waiting": 1, "total": 8, "topics": 0, "no_topic": 8})
+        self.assertEqual(counts, {"fix": 3, "task": 3, "note": 1, "tbd": 1, "discuss": 2, "ready": 1, "waiting": 1, "total": 8, "topics": 0, "no_topic": 8, "installed": 0})
 
     def test_nothing_is_written_and_a_strange_document_still_opens(self):
         from fleet import session_status

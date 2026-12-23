@@ -410,6 +410,10 @@
    "en": "unknown",
    "ko": "모름"
   },
+  "backlog.closed.unsaid": {
+   "en": "not said again in {days} days",
+   "ko": "{days}일 동안 다시 말씀 없음"
+  },
   "backlog.notice.ambiguous": {
    "en": "this title does not select a single item; close it manually in {path}",
    "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
@@ -434,17 +438,9 @@
    "en": "PR #{pr}",
    "ko": "PR #{pr}을"
   },
-  "backlog.notice.pr_text": {
-   "en": "PR #{pr} merged",
-   "ko": "PR #{pr} 병합"
-  },
   "backlog.notice.route_ref": {
    "en": "route {route}",
    "ko": "{route} route를"
-  },
-  "backlog.notice.route_text": {
-   "en": "{route} completed",
-   "ko": "{route} 완료"
   },
   "board.run.added": {
    "en": "Added · {part}",
@@ -1941,6 +1937,10 @@
   "entrance.backlog_discuss": {
    "en": "Discuss {discuss}",
    "ko": "Discuss {discuss}"
+  },
+  "entrance.backlog_installed": {
+   "en": "{count} installed, not seen working yet",
+   "ko": "설치함 · 아직 못 봄 {count}"
   },
   "entrance.backlog_items": {
    "en": "{count} items",
