@@ -311,10 +311,10 @@ class CairnRegisterTests(unittest.TestCase):
     def set_modes(self, modes: str):
         self.modes.write_text(modes)
 
-    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180):
+    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180, before=None):
         return subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), str(limit), str(sweep), disk, *args],
                               cwd=self.base, capture_output=True, text=True, env={**self.env, **(extra or {})},
-                              timeout=timeout)
+                              timeout=timeout, preexec_fn=before)
 
     def start_show(self, *args, disk='ok'):
         """The real command, started and left running (its output is read with `communicate`)."""
@@ -2687,9 +2687,14 @@ class InboxTests(CairnRegisterTests):
                  "        open(os.path.join(os.path.dirname(os.environ['FAKE_SSH_LOG']), 'child'), 'w').write(str(os.getpid()))\n"
                  "        wait_for('go', 60)\n    return put(parent, name, chunks)\nC._put = stalled")
 
-    def timed(self, *args, stall=None):
+    # Only the sync after the rename stalls: the bundle is placed, and its child does not come back in time.
+    STALL_SYNC = ("C.INBOX_SECONDS, C.HOLD_SECONDS = 1.0, 0.2\nfsync = os.fsync\ndef stalled(fd):\n"
+                  "    if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':\n        wait_for('go', 60)\n"
+                  "    fsync(fd)\nos.fsync = stalled")
+
+    def timed(self, *args, stall=None, **how):
         started = time.monotonic()
-        done = self.run_show(*args, disk='py:' + (stall or self.STALL), timeout=50)
+        done = self.run_show(*args, disk='py:' + (stall or self.STALL), timeout=50, **how)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertLess(time.monotonic() - started, 15)         # the stand-in stall lasts sixty seconds
         return done.stdout
@@ -2739,7 +2744,8 @@ class InboxTests(CairnRegisterTests):
         self.assertEqual(self.look_again().retried, [])
         self.assertIn('another command is sending it', self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_PUT))
         self.assertEqual((len(self.cairn.unseen()), self.cairn.bundles()), (1, []))
-        attempt = self.rec()['placed']['attempt']
+        before = self.rec()
+        attempt = before['placed']['attempt']
         (self.base / 'flags' / 'go').touch()
         deadline = time.monotonic() + 20
         while 'sent_at' not in self.rec()['placed'] and time.monotonic() < deadline:
@@ -2747,6 +2753,7 @@ class InboxTests(CairnRegisterTests):
         [folder] = self.cairn.bundles()
         self.cairn.check(folder)
         self.assertEqual((self.cairn.envelope(folder)['attempt'], self.cairn.unseen()), (attempt, []))
+        self.assertEqual([self.rec()[k] for k in ('tries', 'last_try_at')], [before[k] for k in ('tries', 'last_try_at')])
         self.assertIn('it is in the Cairn inbox, with no answer yet', self.lines())
         # Taken with its answer late to show, it is not placed a second time; then the answer is its own.
         self.cairn.take()
@@ -2757,6 +2764,81 @@ class InboxTests(CairnRegisterTests):
         (self.base / 'late.json').rename(result)
         self.look_again()
         self.assertEqual((self.rec()['state'], self.rec()['status']), ('accepted', 'stored'))
+
+    def test_a_bundle_placed_whose_child_does_not_come_back_is_said_to_be_placed(self):
+        out = self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_SYNC)
+        self.assertIn('it is in the Cairn inbox, with no answer yet', out)
+        [folder] = self.cairn.bundles()
+        record = self.rec()
+        self.assertEqual((record['reason'], record['tries']), ('inbox-waiting', 1))
+        self.assertIsNotNone(C._ms(record['placed']['sent_at']))
+        # Cairn takes it, its answer late to show; the child ends. It is not placed a second time.
+        self.cairn.take()
+        result = self.cairn.result_file(folder)
+        result.rename(self.base / 'late.json')
+        (self.base / 'flags' / 'go').touch()
+        deadline = time.monotonic() + 20
+        while not self.look_again(late=600).retried and time.monotonic() < deadline:     # held until the child ends
+            time.sleep(0.05)
+        self.assertEqual((self.cairn.bundles(), self.rec()['reason']), ([], 'inbox-waiting'))
+        (self.base / 'late.json').rename(result)
+        self.look_again()
+        self.assertEqual((self.rec()['state'], self.rec()['status']), ('accepted', 'stored'))
+
+    def test_the_command_writing_at_the_same_moment_does_not_take_back_that_it_was_placed(self):
+        (self.cairn.root / 'inbox.json').unlink()
+        self.show_page()
+        self.cairn.open()
+        fsync, after = os.fsync, []
+
+        def command_writes(fd):         # its own word, from what it read before the child wrote
+            if os.path.basename(os.readlink(f'/proc/self/fd/{fd}')) == 'cnn':
+                record = self.rec()
+                placed = {k: v for k, v in record['placed'].items() if k != 'sent_at'}
+                self.record_file(record['registration_id']).write_text(json.dumps(
+                    {**record, 'placed': placed, 'reason': 'inbox-stalled', 'tries': 7}))
+            fsync(fd)
+
+        def here(work, seconds, **how):
+            value = work()
+            after.append(self.rec())
+            return value
+        with mock.patch.object(C, '_apart', here), mock.patch.object(C.os, 'fsync', command_writes):
+            self.look_again()
+        self.assertEqual((after[-1]['reason'], after[-1]['tries'], 'sent_at' in after[-1]['placed']),
+                         ('inbox-waiting', 7, True))
+
+    def test_a_command_called_with_its_stdin_closed_keeps_the_limit_and_the_record(self):
+        page = str(self.page_dir / 'index.html')
+        done = self.run_show(page, before=lambda: os.close(0))
+        self.assertIn('it is in the Cairn inbox, with no answer yet', done.stdout)
+        self.assertIsNotNone(C._ms(self.rec()['placed']['sent_at']))
+        self.cairn.take()
+        self.look_again()
+        self.assertEqual(self.rec()['state'], 'accepted')
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'second')
+        self.assertIn(self.STALLED, self.timed(page, stall=self.STALL_PUT, before=lambda: os.close(0)))
+        self.assertNotIn('sent_at', self.rec()['placed'])
+
+    def test_the_child_keeps_only_what_it_is_given_whatever_its_number(self):
+        code = ("import json, os, sys\nsys.path.insert(0, sys.argv[1])\nimport cairn_register as C\n"
+                "keep = tuple(int(n) for n in sys.argv[3].split(','))\nout = os.open(sys.argv[2], os.O_RDWR | os.O_CREAT)\n"
+                "os.dup2(out, 40)\nfor fd in keep:\n    os.dup2(40, fd)\n"
+                "same = lambda fd: os.path.samestat(os.fstat(fd), os.stat(sys.argv[2]))\n"
+                "def alive(fd):\n    try:\n        return bool(os.fstat(fd))\n    except OSError:\n        return False\n"
+                "seen = C._apart(lambda: [[fd for fd in range(64) if alive(fd)], [fd for fd in range(3) if alive(fd) and same(fd)],"
+                " all(same(fd) for fd in keep)], 5, keep=keep)\nos.write(40, json.dumps(seen).encode())\n")
+        for keep in ((0,), (1,), (2,), (0, 1), (0, 2), (0, 1, 2), (0, 9), (9,), (20, 30)):
+            with self.subTest(keep=keep):
+                path = self.base / 'seen.json'
+                path.unlink(missing_ok=True)
+                subprocess.run([sys.executable, '-c', code, str(HERE), str(path), ','.join(map(str, keep))], env=self.env,
+                               timeout=60, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                alive, low, kept = json.loads(path.read_text())
+                self.assertTrue(kept)
+                self.assertEqual(low, [fd for fd in keep if fd < 3])        # nothing else stands in for stdio
+                self.assertTrue({0, 1, 2, *keep} <= set(alive))
+                self.assertEqual(len(alive), len({0, 1, 2, *keep}) + 1)     # and the pipe its answer goes through
 
     def test_a_placement_that_died_is_placed_by_the_next_command(self):
         self.timed(str(self.page_dir / 'index.html'), stall=self.STALL_PUT)

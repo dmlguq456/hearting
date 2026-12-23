@@ -1026,8 +1026,11 @@ def _apart(work, seconds: float, keep: tuple = (), linger: bool = False):
             null = os.open(os.devnull, os.O_RDWR)
             for fd in {0, 1, 2}.difference(wanted):
                 os.dup2(null, fd)
-            for low, high in zip([2, *wanted], [*wanted, os.sysconf('SC_OPEN_MAX')]):
-                os.closerange(max(low, 2) + 1, high)
+            low = 3
+            for fd in (*wanted, os.sysconf('SC_OPEN_MAX')):
+                if fd > low:            # a range that ends before it begins would close everything above it
+                    os.closerange(low, fd)
+                low = max(low, fd + 1)
             try:
                 answer = pickle.dumps((True, work()))
             except Exception as exc:  # noqa: BLE001 -- raised again in the command
@@ -1244,7 +1247,7 @@ class Inbox:
             return {'state': 'pending', 'reason': 'inbox-paused', 'detail': look['paused']}
         return {'state': 'pending', 'reason': look.get('problem', 'inbox-waiting')}
 
-    def send(self, record: dict, copy: Path, write, held: tuple) -> dict:
+    def send(self, record: dict, store: Store, held: tuple) -> dict:
         """Place the waiting copy unless it is there already; the answer comes later (`result`).
 
         The record names the attempt before anything is written, so its answer
@@ -1268,13 +1271,15 @@ class Inbox:
         except OSError:
             return {'state': 'pending', 'reason': 'inbox-write'}
         noted = {**{k: v for k, v in record.items() if k not in ANSWER_KEYS}, **waiting, 'placed': placed}
-        write({**noted, 'reason': 'waiting'})
+        store.write({**noted, 'reason': 'waiting'})
         try:
-            return {**waiting, 'placed': self._touch(lambda: self._place(noted, copy, write), keep=held, linger=True)}
-        except _Stalled:
-            return {'state': 'pending', 'reason': 'inbox-stalled', 'placed': placed}
-        except OSError:
-            return {'state': 'pending', 'reason': 'inbox-write'}
+            return {**waiting, 'placed': self._touch(lambda: self._place(noted, store), keep=held, linger=True)}
+        except (OSError, _Stalled) as exc:
+            now = _of_attempt(store, noted)         # it may stand there already, its child only not back
+            if now and _placed(now):
+                return {**waiting, 'placed': now['placed']}
+            return {'state': 'pending', **({'reason': 'inbox-stalled', 'placed': placed} if isinstance(exc, _Stalled)
+                                           else {'reason': 'inbox-write'})}
 
     def _there(self, rid: str) -> bool:
         try:
@@ -1284,23 +1289,32 @@ class Inbox:
             return False
         return True
 
-    def _place(self, record: dict, copy: Path, write) -> dict:
+    def _place(self, record: dict, store: Store) -> dict:
         """Write the bundle in an unseen folder and rename it into place; `placed` with the time it was."""
         rid = record['registration_id']
+
+        def note() -> None:
+            """Say so in the record as it stands: the command may have written in it since, and gone on."""
+            with contextlib.suppress(Exception):
+                now = _of_attempt(store, record)
+                if now and not _placed(now):
+                    store.write({**{k: v for k, v in now.items() if k not in ANSWER_KEYS},
+                                 **{k: record[k] for k in ('reason', 'detail') if k in record}, 'placed': placed})
+
         with self._folder('incoming', self.host, make=True) as lane:
             tmp = f'.tmp-{rid}-{secrets.token_hex(4)}'
             _make_folder(tmp, lane)
             try:
-                self._fill(lane, tmp, record, copy)
+                self._fill(lane, tmp, record, store.copy(rid))
                 os.rename(tmp, rid, src_dir_fd=lane, dst_dir_fd=lane)
             except BaseException:
                 shutil.rmtree(tmp, ignore_errors=True, dir_fd=lane)
                 raise
             placed = {**record['placed'], 'sent_at': _utc()}
-            with contextlib.suppress(Exception):        # the command may have gone on without this
-                write({**record, 'placed': placed})
+            note()
             with contextlib.suppress(OSError):
                 os.fsync(lane)
+            note()          # again, should the command have written over the first from what it read before it
         return placed
 
     def _fill(self, lane: int, tmp: str, record: dict, copy: Path) -> None:
@@ -1367,6 +1381,12 @@ def outcome(record: dict, **extra) -> dict:
 def _placed(record: dict) -> bool:
     """Whether its bundle is known to stand whole in the inbox (`placed` alone names an attempt begun)."""
     return bool((record.get('placed') or {}).get('sent_at'))
+
+
+def _of_attempt(store: Store, record: dict) -> dict | None:
+    """The registration's record as it stands, when it is still of `record`'s attempt."""
+    now = store.read(record['artifact_id'], record['registration_id'])
+    return now if now and (now.get('placed') or {}).get('attempt') == record['placed']['attempt'] else None
 
 
 def _left(record: dict) -> bool:
@@ -1582,7 +1602,7 @@ class Turn:
                 record = store.write({**record, 'state': 'pending', 'reason': 'waiting'})
                 if record['state'] != 'pending':
                     return outcome(record, again=True)
-            return self._settle(record, self.inbox.send(record, store.copy(rid), store.write, held)
+            return self._settle(record, self.inbox.send(record, store, held)
                                 if self.inbox is not None else call(self.setting, store.copy(rid) / REQUEST, rid, timeout))
 
     def _settle(self, record: dict, result: dict) -> dict:
