@@ -579,8 +579,8 @@ speak and report, how far to verify, or when to ask. When in doubt, keep it in t
 transcript reader marks those lines (`sessions[].own`): the harness recorded the row as typed at the prompt
 (Claude `origin.kind` and `promptSource`, Codex `content_item_kinds`; OpenCode files its own text under other
 types), and the row is one line without markup, a quotation mark, code, or a speaker's name before the words. A row
-of several lines never counts, since only Claude marks a paste and only from four lines on; nor does an answer, whose
-words the agent wrote. A single line pasted bare, or typed into the window by a tool that leaves no sender mark,
+of several lines never counts, since a Codex record marks no paste and the others only one of four lines or more; nor
+does an answer, whose words the agent wrote. A single line pasted bare, or typed into the window by a tool that leaves no sender mark,
 looks typed: there the worker's judgment is the only check. Anything short of
 that is written for the project as before and the reason is in the result's `common_declined`. A common rule changes
 only by its id (a `source_key` is ignored: two projects may pick one name for two rules) and keeps its labels; one
