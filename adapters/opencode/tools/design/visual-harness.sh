@@ -30,4 +30,8 @@ export AGENT_HOME
 
 printf 'adapter=opencode\n'
 printf 'runtime_surface=adapter-owned-visual-harness\n'
-exec node "$AGENT_HOME/tools/design-mcp/visual-check.mjs" "$@"
+NODE=$("${HEARTING_PYTHON:-python3}" -B "$SCRIPT_DIR/../../../../tools/install/design_tools_install.py" node) || {
+  printf 'status=tool-contract\nreason=node-unavailable\n'
+  exit 69
+}
+exec "$NODE" "$AGENT_HOME/tools/design-mcp/visual-check.mjs" "$@"

@@ -1402,6 +1402,38 @@
    "en": "↳ Work done: {name} — {result}",
    "ko": "↳ 작업 끝: {name} — {result}"
   },
+  "design_tools.gap_browser_download": {
+   "en": "design tools (page preview and screenshots) off — the headless browser could not be downloaded{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — headless 브라우저를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_browser_libraries": {
+   "en": "design tools (page preview and screenshots) off — the browser does not start; system libraries are missing{detail}. Install them, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 브라우저가 뜨지 않습니다. 빠진 시스템 라이브러리{detail}를 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_browser_start": {
+   "en": "design tools (page preview and screenshots) off — the browser does not start{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 브라우저가 뜨지 않습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_checkout": {
+   "en": "design tools (page preview and screenshots) off — this checkout lacks their packages or browser{detail}. Run `npm ci` and `npx playwright install chromium --only-shell` there.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 이 저장소 폴더에 패키지나 브라우저가 없습니다{detail}. 그 폴더에서 `npm ci`와 `npx playwright install chromium --only-shell`을 실행하세요."
+  },
+  "design_tools.gap_node": {
+   "en": "design tools (page preview and screenshots) off — Node 20.9.0 or newer is missing{detail}. Install it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — Node가 없습니다{detail}. Node 20.9.0 이상을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_npm": {
+   "en": "design tools (page preview and screenshots) off — npm is missing{detail}. Install it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — npm이 없습니다{detail}. npm을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_packages": {
+   "en": "design tools (page preview and screenshots) off — their packages could not be installed{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 패키지를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_unfinished": {
+   "en": "design tools (page preview and screenshots) off — they are not prepared yet{detail}. The next `hearting update` goes on with it.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 준비가 아직 끝나지 않았습니다{detail}. 다음 `hearting update`가 이어서 합니다."
+  },
   "direction.default_means": {
    "en": "Start in the direction both legs agreed on",
    "ko": "두 갈래가 함께 낸 방향대로 시작합니다"

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -197,33 +198,66 @@ def panel_gap():
     return "not_ready" if npm else "npm"
 
 
+class BuildFailed(ValueError):
+    """A package build that ended wrong; ``output`` is what its failed step printed."""
+
+    def __init__(self, message, output):
+        super().__init__(message)
+        self.output = output
+
+
+def run_step(argv, *, cwd, env=None, timeout=None):
+    """``(exit code, output)`` of one build step. Past ``timeout`` it ends with everything it started."""
+    with tempfile.TemporaryFile() as said:
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=said,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = process.wait(timeout=timeout)
+        except BaseException:
+            # A download runs in a child of npm or of the browser installer: end the whole group.
+            for sign in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(process.pid, sign)
+                    process.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            raise
+        said.seek(0)
+        return code, said.read().decode("utf-8", "replace")
+
+
+def build_packages(source, target, *, node, npm, env, probe, failed, timeout=None, ready=None):
+    """Install ``source``'s lock file and publish it as ``target`` once ``node <probe>`` loads it.
+
+    Build away from the published cache. A failed build cannot replace a
+    working runtime and there is no build/network operation in the launcher.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent) as directory:
+        stage = Path(directory)
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(source / name, stage / name)
+        for step in ([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], [node, *probe]):
+            code, output = run_step(step, cwd=stage, env=env, timeout=timeout)
+            if code:
+                raise BuildFailed(failed, output)
+        if ready is not None:
+            (stage / "ready.json").write_text(json.dumps(ready))
+        if target.exists():
+            raise ValueError(f"incomplete asset directory preserved: {target}")
+        # destructive-ok: reason=publish the prepared runtime assets; boundary=one private staging directory and its absent content-keyed cache destination
+        os.rename(stage, target)
+
+
 def prepare_assets(*, dry_run=False, timeout=None):
     node, npm, env = _runtime(_finder())
     if not node or not npm:
         raise RuntimeUnavailable("session shell runtime unavailable; native launchers remain in use")
     target = _entry().asset_root(node)
-    if _ready(target):
-        return target
-    if dry_run:
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Build away from the published cache. A failed build cannot replace a
-    # working runtime and there is no build/network operation in the launcher.
-    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent) as directory:
-        stage = Path(directory)
-        for name in ("package.json", "package-lock.json"):
-            shutil.copyfile(_source() / name, stage / name)
-        result = subprocess.run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=stage, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
-        if result.returncode:
-            raise ValueError("session shell asset build failed; native launchers remain in use")
-        subprocess.run([node, "-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
-                       cwd=stage, check=True, stdout=subprocess.DEVNULL)
-        (stage / "ready.json").write_text(json.dumps({"key": target.name}))
-        if target.exists():
-            raise ValueError("incomplete session shell asset directory preserved")
-        # destructive-ok: reason=publish the prepared runtime assets; boundary=one private staging directory and its absent content-keyed cache destination
-        os.rename(stage, target)
+    if not _ready(target) and not dry_run:
+        build_packages(_source(), target, node=node, npm=npm, env=env, timeout=timeout, ready={"key": target.name},
+                       probe=["-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
+                       failed="session shell asset build failed; native launchers remain in use")
     return target
 
 
