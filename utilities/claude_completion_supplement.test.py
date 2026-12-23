@@ -78,7 +78,7 @@ REFUSED = {
 # usage limit: who carried it there, and how often anybody but the person's own prompt did.
 REFUSED_THEN_DEAD = {
     "a typed prompt": ([("at", 45), ("limit", True), ("typed",)], 0),
-    "the rewake's wake": ([("at", 45), ("limit", True), ("wake", "A")], 1),
+    "another task's notification": ([("at", 45), ("limit", True), ("note",)], 1),
     "the woken runner": ([("limit", True)], 1),
 }
 # Orders no Stop reaches and no resting shell exists for: the next input carries the completion.
