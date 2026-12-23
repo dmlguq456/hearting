@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""What a session start shows without being asked (memory-system D-97, ``reach.py``).
+
+Every command runs in ``tidy_isolation`` on synthetic records only.
+"""
+
+from __future__ import annotations
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(ROOT / "tools" / "memory"))
+
+from test_mem_reading import ReadingCase  # noqa: E402
+import mem_base  # noqa: E402
+
+ALWAYS = "## Always shown"
+WORK = "## Working memory (this project; expires automatically)"
+RULES = "## The user's latest rules"
+OTHER = "## Durable memory — this project"
+ELSEWHERE = "git:example.com/another/project"
+
+
+def day(back=0):
+    return (datetime.date.fromisoformat(mem_base.today()) - datetime.timedelta(days=back)).isoformat()
+
+
+class ReachCase(ReadingCase):
+    def setUp(self):
+        super().setUp()
+        anchor = self.seed("anchor record that only names this project", tier="working", rtype="note")
+        self.project = self.pkey()
+        self.sql("DELETE FROM records WHERE id=?", (anchor,))
+
+    def put(self, body, *, tier="durable", rtype="preference", scope="project", project=None, back=0,
+            topics=(), tags=(), **columns):
+        """One stored record, as a write leaves it."""
+        rid = f"{rtype}_{len(body)}_{hashlib.sha256((body + scope + str(project)).encode()).hexdigest()[:6]}"
+        row = {"id": rid, "tier": tier, "scope": scope, "type": rtype, "body": body, "headline": body[:80],
+               "cwd_origin": "global" if scope == "global" else project or self.project,
+               "created": day(back), "updated": day(back), "tags": json.dumps(list(tags)), "links": "[]",
+               "topics": json.dumps(list(topics)), "strength": 1, "injection_flag": 0,
+               "delivery_state": "ordinary", "status": "active", "canonical_id": rid, "capsule_version": 1,
+               "expires": day(-15) if tier == "working" else None, **columns}
+        self.sql(f"INSERT INTO records({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+        for topic in topics:
+            self.sql("INSERT INTO record_topics VALUES(?,?)", (rid, topic.casefold()))
+        return rid
+
+    def open_items(self, count, body="open item {} still being worked on", **kw):
+        return [self.put(body.format(n), tier="working", rtype="decision", **kw) for n in range(count)]
+
+    def text(self, *args, extra=None):
+        return self.ok("inject", *args, extra=extra).stdout.rstrip("\n")
+
+    def sections(self, text=None):
+        """``{heading: record lines}`` of a summary."""
+        out, at = {}, None
+        for line in (self.text() if text is None else text).splitlines():
+            if line.startswith("## "):
+                at = line
+            elif line.startswith("- ") and at:
+                out.setdefault(at, []).append(line[2:])
+        return out
+
+
+class ChoiceTest(ReachCase):
+    def test_the_users_rules_come_from_both_scopes_latest_said_first(self):
+        for back in (9, 2, 5):
+            self.put(f"shared rule said {back} days ago", scope="global", back=back)
+            self.put(f"project correction said {back} days ago", rtype="user-correction", back=back)
+        self.put("an old decision everyone saved again", rtype="decision", strength=50)
+        self.open_items(8)
+        rules = self.sections()[RULES]
+        self.assertEqual([re.sub(r" …_\w{6}$", "", line) for line in rules],
+                         ["[all projects] shared rule said 2 days ago", "[all projects] shared rule said 5 days ago",
+                          "project correction said 2 days ago", "project correction said 5 days ago"])
+        self.assertNotIn("an old decision", self.text())
+
+    def test_the_day_it_was_said_counts_not_the_day_it_was_stored(self):
+        said = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self.put("rule kept since long ago and said again now", scope="global", back=40,
+                 tags=["preference-origin:direct", "preference-said:" + said])
+        self.put("rule stored yesterday", scope="global", back=1)
+        self.put("habit seen in the work", scope="global", back=2, tags=["preference-origin:observed"])
+        rules = self.sections()[RULES]
+        self.assertTrue(rules[0].startswith("[all projects] rule kept since long ago"), rules)
+        self.assertTrue(rules[1].startswith("[all projects] rule stored yesterday"), rules)
+        self.sql("UPDATE records SET status='superseded' WHERE body='rule stored yesterday'")
+        self.assertTrue(self.sections()[RULES][1].startswith("[all projects · observed] habit"), self.text())
+
+    def test_always_shows_the_labelled_records_and_only_once(self):
+        for n in range(4):
+            self.put(f"standing words {n}", rtype="decision", back=n, topics=["purpose", "audience:main"])
+        self.put("a shared rule for everyone", scope="global", topics=["audience:all"], back=30)
+        self.put("words for some other reader", rtype="decision", topics=["audience:reviewer"])
+        self.open_items(9)
+        shown = self.sections()
+        self.assertEqual([line.split(" …_")[0] for line in shown[ALWAYS]],
+                         ["[decision] standing words 0", "[decision] standing words 1", "[decision] standing words 2"])
+        self.sql("DELETE FROM record_topics WHERE topic='audience:main'")
+        shown = self.sections()
+        self.assertEqual([line.split(" …_")[0] for line in shown[ALWAYS]], ["[preference] a shared rule for everyone"])
+        self.assertNotIn(RULES, shown)
+        self.assertNotIn("some other reader", self.text())
+
+    def test_every_line_ends_with_the_six_characters_that_find_it(self):
+        rid = self.put("release notes name the changed command first", scope="global")
+        line = self.sections()[RULES][0]
+        self.assertTrue(line.endswith("…_" + rid[-6:]), line)
+        self.ok("index", "--rebuild")
+        self.assertIn(rid, self.ok("recall", rid[-6:], "--no-touch").stdout)
+
+
+class FenceTest(ReachCase):
+    def test_nothing_of_another_project_is_shown(self):
+        repo = mem_base.repo_topic(ELSEWHERE)
+        leaks = [self.put("LEAK their rule", project=ELSEWHERE),
+                 self.put("LEAK their correction", rtype="user-correction", project=ELSEWHERE),
+                 self.put("LEAK their open work", tier="working", rtype="decision", project=ELSEWHERE),
+                 self.put("LEAK their promise", tier="working", rtype="unresolved-obligation", project=ELSEWHERE),
+                 self.put("LEAK their standing words", rtype="decision", project=ELSEWHERE, topics=["audience:all"]),
+                 self.put("LEAK shared but only for them", scope="global", topics=[repo]),
+                 self.put("LEAK shared, standing, only for them", scope="global", topics=[repo, "audience:main"])]
+        mine = [self.put("shared rule", scope="global"),
+                self.put("shared rule for this one", scope="global", topics=[mem_base.repo_topic(self.project)])]
+        text = self.text()
+        self.assertNotIn("LEAK", text)
+        for rid in mine:
+            self.assertIn(rid[-6:], text)
+        self.assertCountEqual(self.events("session-inject")[-1]["injected_ids"], mine)
+        self.assertEqual(len(leaks), 7)
+
+    def test_disputed_flagged_expired_conflicted_and_search_only_records_stay_out(self):
+        settled = self.put("settled shared rule", scope="global", back=3)
+        key = "pref:" + "a" * 32
+        for n in range(2):
+            self.put(f"OUT disputed wording {n}", scope="global", source=key)
+        self.put("OUT flagged", scope="global", injection_flag=1)
+        self.put("OUT expired", scope="global", expires=day(1))
+        self.put("OUT replaced", scope="global", status="superseded", superseded_by=settled)
+        self.put("OUT old profile", scope="global", rtype="profile", topics=["audience:main"])
+        torn = self.put("OUT conflicted", scope="global", topics=["audience:all"])
+        self.sql("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id) VALUES('global',?,'op','d')",
+                 (torn,))
+        aside = ["reach:search-only:finished"]
+        self.put("OUT put aside", scope="global", tags=aside)
+        self.put("OUT put aside though labelled", scope="global", tags=aside, topics=["audience:main"])
+        self.put("OUT put aside work", tier="working", rtype="decision", tags=["x", *aside])
+        self.put("OUT expired work", tier="working", rtype="decision", expires=day(1))
+        text = self.text()
+        self.assertNotIn("OUT", text)
+        self.assertIn("settled shared rule", text)
+        self.assertNotIn("omitted", text)                # what is put aside is not counted as cut
+        self.ok("index", "--rebuild")
+        found = self.ok("recall", "aside", "--no-touch").stdout
+        self.assertIn("OUT put aside", found)            # asking for it still finds it
+
+
+class OpenWorkTest(ReachCase):
+    LONG = "a long line " * 12
+
+    def test_rules_never_take_a_line_from_open_work(self):
+        promise = self.put("PROMISE " + self.LONG, tier="working", rtype="unresolved-obligation", back=6)
+        waiting = self.put("WAITING " + self.LONG, tier="working", rtype="handoff", back=5,
+                           delivery_state="pending", expires=None)
+        self.open_items(12, "newer item {} " + self.LONG, strength=3)
+        for n in range(5):
+            self.put(f"standing {n} " + self.LONG, rtype="decision", topics=["audience:main"])
+            self.put(f"shared {n} " + self.LONG, scope="global")
+            self.put(f"local {n} " + self.LONG, rtype="user-correction")
+        text = self.text()
+        shown = self.sections(text)
+        self.assertEqual([len(shown[part]) for part in (ALWAYS, WORK, RULES)], [3, 8, 4], text)
+        self.assertLessEqual(len(text), 2000)
+        self.assertLessEqual(sum(line.startswith("- ") for line in text.splitlines()), 15)
+        self.assertTrue(shown[WORK][0].startswith(f"[pending:{waiting}] WAITING"), shown[WORK])
+        self.assertTrue(shown[WORK][1].startswith("PROMISE"), shown[WORK])
+        self.assertTrue(shown[WORK][1].endswith(promise[-6:]))
+        self.assertIn("working 6, durable 5;", text)     # what is left out is still counted
+
+    def test_a_delivery_nobody_took_for_weeks_no_longer_goes_first(self):
+        self.put("STALE delivery", tier="working", rtype="handoff", back=60, delivery_state="pending", expires=None)
+        self.open_items(3)
+        lines = self.sections()[WORK]
+        self.assertEqual(len(lines), 4)
+        self.assertIn("STALE", lines[-1])
+
+    def test_open_work_that_waits_for_nothing_keeps_its_order(self):
+        self.open_items(6)
+        self.open_items(2, "older item {}", back=4)
+        self.open_items(1, "saved twice {}", back=9, strength=2)
+        self.assertEqual([line.split(" …_")[0] for line in self.sections()[WORK]],
+                         ["saved twice 0", *(f"open item {n} still being worked on" for n in range(6)), "older item 0"])
+
+
+class SmallStoreTest(ReachCase):
+    def test_a_store_without_a_single_label_still_has_a_summary(self):
+        self.open_items(1)
+        self.put("a plain shared rule", scope="global")
+        self.assertEqual(sorted(self.sections()), sorted([WORK, RULES]))
+        self.assertEqual(self.sql("SELECT count(*) FROM record_topics"), [(0,)])
+
+    def test_a_new_project_gets_the_shared_rules_and_an_empty_store_gets_nothing(self):
+        self.assertEqual(self.text(), "")
+        self.put("a plain shared rule", scope="global")
+        self.assertEqual(list(self.sections()), [RULES])
+
+    def test_other_durable_records_fill_only_what_open_work_leaves(self):
+        for n in range(6):
+            self.put(f"fact {n}", rtype="lesson", strength=n + 1)
+        self.put("a shared rule", scope="global")
+        self.assertEqual([line.split(" …_")[0] for line in self.sections()[OTHER]],
+                         ["[lesson] fact 5", "[lesson] fact 4", "[lesson] fact 3"])
+        self.open_items(8)
+        self.assertNotIn(OTHER, self.sections())
+        self.assertIn("durable 6", self.text())
+
+
+class SeenTest(ReachCase):
+    """A line the summary showed is not offered again as a prompt candidate."""
+
+    def setUp(self):
+        super().setUp()
+        self.ok("add", "durable", "user-correction", "gadget tables always name their unit")
+        self.rule = self.sql("SELECT id FROM records WHERE type='user-correction'")[0][0]
+
+    def offered(self, session):
+        return self.rule in self.ok("candidates", "gadget tables", "--session-id", session).stdout
+
+    def start(self, session, source="startup"):
+        result = self.iso.run([sys.executable, str(ROOT / "tools/memory/mem.py"), "inject", "--hook"], cwd=self.proj,
+                              input=json.dumps({"session_id": session, "source": source}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_shown_at_the_start_and_after_a_compaction(self):
+        self.assertTrue(self.offered("never-started"))
+        self.assertIn(self.rule[-6:], self.start("claude-1"))
+        self.assertFalse(self.offered("claude-1"))
+        self.assertIn(self.rule[-6:], self.start("claude-1", "compact"))
+        self.assertEqual(self.start("claude-1", "compact"), "")     # the same start delivered twice
+        self.assertFalse(self.offered("claude-1"))                  # its first copy is still in the context
+
+    def test_codex_and_opencode_starts_count_the_same(self):
+        home = self.hook_env()
+        for runtime in ("codex", "opencode"):
+            with self.subTest(runtime=runtime):
+                out = self.iso.run(["bash", str(ROOT / "adapters" / runtime / "bin" / "preflight.sh"), "memory",
+                                    str(self.proj), f"{runtime}-1"], cwd=self.proj, extra=home)
+                self.assertIn(self.rule[-6:], out.stdout, out.stderr)
+                self.assertFalse(self.offered(f"{runtime}-1"))
+        hook = (ROOT / "adapters/codex/hooks/sessionstart-lifecycle.py").read_text(encoding="utf-8")
+        plugin = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
+        self.assertIn('run_preflight("memory", current_cwd, sid)', hook)
+        self.assertIn('collectPreflight("memory", [cwd, sid])', plugin)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_opencode_builds_the_summary_again_after_a_compaction(self):
+        root, proj, mem = (json.dumps(str(path)) for path in (ROOT, self.proj, ROOT / "tools/memory/mem.py"))
+        script = f"""
+process.env.AGENT_HOME = {root}
+const {{ spawnSync }} = await import("node:child_process")
+const mod = await import({root} + "/adapters/opencode/plugins/hearting-guards.js")
+const plugin = await mod.AgentHarnessGuards({{ directory: {proj}, worktree: {proj}, client: {{ session: {{
+  get: async (request) => ({{ data: {{ id: request.path.id, parentID: null }} }}),
+  messages: async () => ({{ data: [] }}),
+}} }} }})
+const summary = async () => {{
+  const output = {{ system: [] }}
+  await plugin["experimental.chat.system.transform"]({{ sessionID: "oc-1" }}, output)
+  return output.system.join("\\n")
+}}
+const first = await summary()
+spawnSync({json.dumps(sys.executable)}, [{mem}, "add", "durable", "user-correction", "said between the two summaries"], {{ cwd: {proj} }})
+const again = await summary()
+await plugin.event({{ event: {{ type: "session.compacted", properties: {{ sessionID: "oc-1" }} }} }})
+console.log("RESULT" + JSON.stringify([first, again, await summary()]))
+"""
+        out = self.iso.run([shutil.which("node"), "--input-type=module", "-e", script], cwd=self.proj)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        first, again, after = json.loads(out.stdout.split("RESULT", 1)[1])
+        self.assertIn(self.rule[-6:], first)
+        self.assertEqual(again, first)                              # one build, shown on every model call
+        self.assertIn("said between the two summaries", after)
+        self.assertFalse(self.offered("oc-1"))                      # the lines shown after it count as shown
+
+
+class ParityTest(ReachCase):
+    def test_three_runtimes_show_the_same_lines(self):
+        self.put("standing words", rtype="decision", topics=["audience:main"])
+        self.put("shared rule", scope="global")
+        self.put("local rule", rtype="user-correction")
+        self.open_items(9)
+        home = self.hook_env()
+        claude = self.iso.run([sys.executable, str(ROOT / "tools/memory/mem.py"), "inject", "--hook"], cwd=self.proj,
+                              input=json.dumps({"session_id": "c-1", "source": "startup"}))
+        expected = json.loads(claude.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual({part: len(lines) for part, lines in self.sections(expected).items()
+                          if part in (ALWAYS, WORK, RULES)}, {ALWAYS: 1, WORK: 8, RULES: 2})
+        for runtime in ("codex", "opencode"):
+            out = self.iso.run(["bash", str(ROOT / "adapters" / runtime / "bin" / "preflight.sh"), "memory",
+                                str(self.proj), f"{runtime}-1"], cwd=self.proj, extra=home)
+            self.assertEqual(out.stdout.rstrip("\n"), expected, runtime)
+
+    def test_an_older_release_reads_a_store_with_the_new_marks(self):
+        self.put("standing words", rtype="decision", topics=["audience:main"])
+        self.put("put aside", tags=["reach:search-only:finished"])
+        old = self.old("inject")
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertIn("standing words", old.stdout)
+        self.assertIn("put aside", old.stdout)           # it does not know the mark and shows the record as before
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -162,8 +162,8 @@ const runtimeStatusBySession = new Map()
 // fires once per model call (title generation, the answering turn, and every
 // tool-loop continuation), so a once-per-session injection is consumed by the
 // title call and never reaches the answering model at all.
-//   * memoryBySession — session memory briefing, computed once per session and
-//     re-emitted on every call so it persists the way Claude's SessionStart
+//   * memoryBySession — session memory briefing, computed once per session (again
+//     after a compaction) and re-emitted on every call so it persists the way Claude's SessionStart
 //     additionalContext does.
 //   * turnContextBySession — { turn, blocks } for the capsule candidate probe
 //     and the per-turn signals: recomputed when a new user turn arrives, then
@@ -4242,7 +4242,9 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     if (event && event.type === "session.compacted") {
       const sid = event.properties?.sessionID || ""
       await afterCompact(ctx, event)
-      // The compacted session no longer holds this turn's card or candidates.
+      // The compacted session no longer holds this turn's card or candidates, and its
+      // summary is built again, as Claude and Codex do at a compact start.
+      memoryBySession.delete(sid)
       turnContextBySession.delete(sid)
       cardBySession.delete(sid)
       forgetShownCandidates(sid)
@@ -4446,7 +4448,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // caps in core/MEMORY.md are unchanged and no extra process is spawned per
     // tool-loop continuation.
     if (!memoryBySession.has(sid)) {
-      memoryBySession.set(sid, collectPreflight("memory", [cwd]))
+      memoryBySession.set(sid, collectPreflight("memory", [cwd, sid]))
     }
     appendContext(output, memoryBySession.get(sid))
 

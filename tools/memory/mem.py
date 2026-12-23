@@ -8625,8 +8625,81 @@ def _inject_shared_topics(project, ids):
             con.close()
 
 
-def inject(max_working=None, max_durable=None, hook=False, payload=None):
-    """Build the SessionStart memory block and optional hook JSON wrapper."""
+def _inject_seen(session_id, project, ids):
+    """Count the summary's lines as shown to this session, so a prompt candidate does not repeat them.
+
+    The candidate history is advisory: with no real session, or on any failure, nothing is kept."""
+    sid = _seen_session(session_id)
+    if not sid or not ids or not project or not _candidate_dedup_enabled():
+        return
+    try:
+        digest, name = _seen_names(sid, project)
+        with _seen_lock(name) as held:
+            if held:
+                now = time.time()
+                state = _seen_load(name, now)
+                state["ids"].update((rid, now) for rid in ids)
+                _seen_save(name, digest, project, state, now)
+    except Exception:
+        pass
+
+
+def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, snippet_chars):
+    """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules."""
+    import structure
+    entries = []
+
+    def section(title, rows, label=lambda meta: ""):
+        if not rows:
+            return
+        _append_inject_line(entries, title)
+        for meta, body in rows:
+            rid = meta["id"]
+            # A waiting delivery already names its whole id; other lines end with its last six characters.
+            pending = f"[pending:{rid}] " if meta.get("delivery_state") == "pending" else ""
+            handle = "" if pending else structure.short_handle(rid)
+            text = f"- {pending}{label(meta)}{_first_line(body)[:snippet_chars]}"
+            _append_inject_line(entries, f"{text} {handle}".rstrip(), rid)
+        _append_inject_line(entries, "")
+
+    def rule_label(meta):
+        marks = [name for name, holds in (("all projects", meta.get("scope") == "global"),
+                                          ("observed", _origin_of(meta.get("tags")) == "observed")) if holds]
+        return f"[{' · '.join(marks)}] " if marks else ""
+
+    def type_label(meta):
+        return f"[{meta.get('type')}] "
+
+    _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
+    _append_inject_line(entries, "")
+    section("## Always shown", chosen["always"], type_label)
+    section("## Working memory (this project; expires automatically)", chosen["work"])
+    section("## The user's latest rules", chosen["shared"] + chosen["local"], rule_label)
+    section("## Durable memory — this project", chosen["other"], type_label)
+    notes_at = len(entries)
+    # Informational cleanup signals; housekeeping is a manual pass (D-80).
+    if signals:
+        for line in ("## 🧹 Cleanup signals (manual cleanup pass)",
+                     *(line[:snippet_chars + 40] for line in signals), ""):
+            _append_inject_line(entries, line)
+    # Surface only the count of masked injection-flagged records.
+    if flagged_cnt > 0:
+        _append_inject_line(entries, f"⚠️ injection-flagged {flagged_cnt} (excluded from recall/inject; inspect false positives)")
+        _append_inject_line(entries, "")
+    left_out = {**chosen["left_out"], "cleanup": signal_count - len(signals)}
+    omitted = [f"{name} {count}" for name, count in left_out.items() if count]
+    if omitted:
+        _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
+        _append_inject_line(entries, "")
+    _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` "
+                                 "(store and session FTS; a line's last six characters find it)")
+    return entries, notes_at
+
+
+def inject(max_working=None, max_durable=None, hook=False, payload=None, session_id=None):
+    """Build the SessionStart memory block and optional hook JSON wrapper.
+
+    ``reach.start`` chooses the records (memory-system D-97); this lays them out within the budget."""
     payload = payload if isinstance(payload, dict) else {}
 
     def emit(block):
@@ -8642,20 +8715,21 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     if not DB.exists():
         return
 
+    max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
+    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", INJECT_DEFAULT_MAX_BULLETS, 1)
+    if max_working is None:
+        max_working = _env_int("MEM_INJECT_MAX_WORKING", INJECT_DEFAULT_MAX_WORKING, 0)
+    if max_durable is None:
+        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", INJECT_DEFAULT_MAX_DURABLE, 0)
+    cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
+    snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
+
+    import reach
     con = get_con()
     try:
         encc = project_key(Path.cwd())
-        work = list(db_iter_records(
-            con, "status='active' AND tier='working' AND cwd_origin=? "
-                 f"AND {_unexpired_sql('')}"
-                 " AND (injection_flag=0 OR injection_flag IS NULL)",
-            (encc, today())))
-        dur  = list(db_iter_records(
-            con, "status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')} "
-                 f"AND {_unexpired_sql('')}"
-                 " AND (injection_flag=0 OR injection_flag IS NULL)",
-            (encc, today())))
+        chosen = reach.start(_this_module(), con, encc, lines=max_bullets, work=max_working,
+                             durable=max_durable)
         # Collect cleanup candidates while the connection remains open.
         cleanup_lines = inject_cleanup_candidates(con, encc)
         stale = _exchange_stale_line(con)
@@ -8671,76 +8745,23 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     finally:
         con.close()
 
-    if not (work or dur):
+    if not any(chosen[part] for part in ("always", "work", "shared", "local", "other")) \
+            and not any(chosen["left_out"].values()):
         return
 
-    max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
-    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", INJECT_DEFAULT_MAX_BULLETS, 1)
-    if max_working is None:
-        max_working = _env_int("MEM_INJECT_MAX_WORKING", INJECT_DEFAULT_MAX_WORKING, 0)
-    if max_durable is None:
-        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", INJECT_DEFAULT_MAX_DURABLE, 0)
-    cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
-    snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
-
-    entries = []
-    _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
-    _append_inject_line(entries, "")
-    # Injection budget keeps top-K by descending strength and update time.
-    bullet_count = 0
-    omitted = []
-    if work:
-        _append_inject_line(entries, "## Working memory (this project; expires automatically)")
-        shown = 0
-        for m, b in sorted(work, key=lambda x: (x[0].get("strength") or 1, x[0].get("updated", "")),
-                           reverse=True)[:max_working]:
-            if bullet_count >= max_bullets:
-                break
-            pending = f"[pending:{m['id']}] " if m.get("delivery_state") == "pending" else ""
-            _append_inject_line(entries, f"- {pending}{_first_line(b)[:snippet_chars]}", m["id"])
-            bullet_count += 1
-            shown += 1
-        if len(work) > shown:
-            omitted.append(f"working {len(work) - shown}")
-        _append_inject_line(entries, "")
-    if dur:
-        _append_inject_line(entries, "## Durable memory — this project")
-        shown = 0
-        for m, b in sorted(dur, key=lambda x: (x[0].get("strength") or 1, x[0].get("updated", "")),
-                           reverse=True)[:max_durable]:
-            if bullet_count >= max_bullets:
-                break
-            pending = f"[pending:{m['id']}] " if m.get("delivery_state") == "pending" else ""
-            _append_inject_line(
-                entries, f"- {pending}[{m.get('type')}] {_first_line(b)[:snippet_chars]}", m["id"])
-            bullet_count += 1
-            shown += 1
-        if len(dur) > shown:
-            omitted.append(f"durable {len(dur) - shown}")
-        _append_inject_line(entries, "")
-    notes_at = len(entries)
-    # Informational cleanup signals; housekeeping is a manual pass (D-80).
-    if cleanup_lines:
-        _append_inject_line(entries, "## 🧹 Cleanup signals (manual cleanup pass)")
-        shown = 0
-        for line in cleanup_lines[:cleanup_limit]:
-            if line.startswith("- ") and bullet_count >= max_bullets:
-                break
-            _append_inject_line(entries, line[:snippet_chars + 40])
-            if line.startswith("- "):
-                bullet_count += 1
-            shown += 1
-        if len(cleanup_lines) > shown:
-            omitted.append(f"cleanup {len(cleanup_lines) - shown}")
-        _append_inject_line(entries, "")
-    # Surface only the count of masked injection-flagged records.
-    if flagged_cnt > 0:
-        _append_inject_line(entries, f"⚠️ injection-flagged {flagged_cnt} (excluded from recall/inject; inspect false positives)")
-        _append_inject_line(entries, "")
-    if omitted:
-        _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
-        _append_inject_line(entries, "")
-    _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` (store and session FTS)")
+    # The housekeeping signals give way first, then every line gets shorter: a record line is dropped
+    # only when even the shortest lines do not fit.
+    free = max_bullets - sum(len(rows) for part, rows in chosen.items() if part != "left_out")
+    signals = []
+    for line in cleanup_lines[:cleanup_limit]:
+        if line.startswith("- ") and free <= sum(kept.startswith("- ") for kept in signals):
+            break
+        signals.append(line)
+    alerts = [line for line in signals if not line.startswith("- ")]
+    for kept, width in [(signals, snippet_chars), *((alerts, n) for n in range(snippet_chars, 39, -10))]:
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), flagged_cnt, snippet_chars=width)
+        if max_chars <= 0 or len("\n".join(line for line, _ in entries)) <= max_chars:
+            break
 
     block, emitted_ids = _inject_block(entries, max_chars)
     if emitted_ids and block == "\n".join(line for line, _ in entries):
@@ -8756,7 +8777,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
                 block = trial
                 break
 
-    # Update last_accessed for emitted project records as a fail-open cold-decay signal.
+    # Update last_accessed for emitted records as a fail-open cold-decay signal.
     if emitted_ids:
         con2 = None
         try:
@@ -8776,6 +8797,10 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
             "runtime": os.environ.get("MEM_RECALL_RUNTIME", "unknown"),
             "injected_ids": emitted_ids,
         })
+        # A repeat this hook leaves out is still in the session's context, so it counts as shown too.
+        sid = next((payload[key] for key in ("session_id", "sessionID", "thread_id", "threadID")
+                    if isinstance(payload.get(key), str) and payload[key]), "")
+        _inject_seen(sid or session_id or os.environ.get("MEM_SID") or _session_id_from_env(), encc, emitted_ids)
 
     emit(block)
 
@@ -12151,6 +12176,7 @@ def _cli_main():
 
     ij = sub.add_parser("inject", help="Build the SessionStart injection block")
     ij.add_argument("--hook", action="store_true", help="SessionStart additionalContext JSON")
+    ij.add_argument("--session-id", help="The session shown the block; its lines are then not offered again as candidates")
 
     rp = sub.add_parser("register-postit", help="Register a post-it.md path")
     rp.add_argument("path")
@@ -12411,7 +12437,7 @@ def _cli_main():
             # model's context lost what the display history says it saw.
             hook_payload = _hook_stdin_payload()
             _seen_reset_from_hook_payload(hook_payload)
-        inject(hook=args.hook, payload=hook_payload)
+        inject(hook=args.hook, payload=hook_payload, session_id=args.session_id)
     elif args.cmd == "register-postit":
         register_postit(args.path)
     elif args.cmd == "export":

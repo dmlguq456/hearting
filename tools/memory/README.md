@@ -596,6 +596,21 @@ offers), `inferredBatches` and topic-group counts.
 
 ### Reading notes (memory-system D-94)
 
+What a session start shows is chosen in `reach.py` (memory-system D-97), in this order:
+
+1. up to three records labelled `audience:all` (everyone) or `audience:main` (a person's own window);
+2. this project's open work, eight lines: open promises and untaken deliveries of the last three weeks first, then by
+   strength and update. A rule never takes one of these lines;
+3. the user's latest `preference` and `user-correction` records, by the day they were said: two shared, two of this project;
+4. only when open work leaves lines free, this project's strongest other durable records, up to the durable limit.
+
+Retired, expired, flagged, disputed and conflicted records, another project's records, a record whose `repo:` label names
+another project, and a record tagged `reach:search-only:<reason>` are never shown by themselves; `recall` and `show` still
+find the last kind. To have a record always shown, save the same text again with the label **and the topics it already has**
+(a repeated save replaces the whole topic list): `mem add durable <type> "<same text>" --topic <each topic it has> --topic
+audience:main`. A line ends with `…_` and the last six characters of its id (`mem recall <six characters>` finds it), and a
+shown record is not offered again to that session as a prompt candidate.
+
 The everyday reads show the classification already made on lines they already chose. They never select, rank,
 add or remove a record, and the notes drop first when space runs out:
 
@@ -755,7 +770,9 @@ uses the key that ssh finds by itself.
   `MEM_INJECT_MAX_WORKING`, `MEM_INJECT_MAX_DURABLE`,
   `MEM_INJECT_CLEANUP_LINES`, and `MEM_INJECT_SNIPPET_CHARS` tune bounded
   injection budgets. Defaults are 2,000 characters, 15 bullets, 8 working,
-  4 durable, 2 cleanup lines, and 100 characters per snippet.
+  4 durable (after the always-shown lines), 2 cleanup lines, and 100 characters
+  per snippet. When the lines do not fit, the cleanup lines go first and every
+  snippet is shortened, down to 40 characters, before a record line is dropped.
 - `MEM_DISTILL=1` is only an actor label in `mem.py` and a Fleet/peer
   classification now; no hook tests it (there is no distiller, D-78).
 - `MEM_EXCHANGE_AUTO=0` turns the automatic background exchange off (an emergency
