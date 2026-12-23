@@ -5224,8 +5224,9 @@ class ReplacementTest(unittest.TestCase):
             if retry:meta['automatic_retry_of']=retry
             if digest:meta['replacement_input_digest']=digest
             self.write(meta,append=True)
+        work={'worktree':self.root,'route':{'route_id':'rt-test','route_hash':'sha256:test'}}
         def carried(attempt,*,home=vb,agent_home=None,**options):
-            return R.carried_allowed_tools(self.jobs,attempt,**{'harness':'claude','worker_type':'owner',
+            return R.carried_allowed_tools(self.jobs,attempt,**{**work,'harness':'claude','worker_type':'owner',
                 'agent_home':agent_home or home,'current_home':home,**options})
         sealed=rules(va)
         seal('att-p',va,sealed)
@@ -5249,8 +5250,13 @@ class ReplacementTest(unittest.TestCase):
             with self.subTest(refused=name):
                 options={name:value} if name!='retry_of' else {}
                 self.assertIsNone(R.carried_allowed_tools(self.jobs,value if name=='retry_of' else 'att-p',
-                    **{'harness':'claude','worker_type':'owner','agent_home':vb,'current_home':vb,**options}))
+                    **{**work,'harness':'claude','worker_type':'owner','agent_home':vb,'current_home':vb,**options}))
         self.assertIsNone(carried('att-unknown'))
+        # The launch names its predecessor itself: an owner of other work hands it no list.
+        for other in ({'worktree':share},{'route':{'route_id':'rt-other','route_hash':'sha256:other'}},
+                      {'route':{'route_id':None,'route_hash':None}}):
+            with self.subTest(other=other):
+                self.assertIsNone(carried('att-p',**other))
         # (b) A lineage that stayed on one release keeps computing afresh, so a change there is
         # still refused by the comparator.
         seal('att-same',vb,rules(vb))
@@ -5292,10 +5298,10 @@ class ReplacementTest(unittest.TestCase):
         # The default current home is read when called, so a patched ROOT is honoured.
         with mock.patch.object(R,'ROOT',vb):
             self.assertEqual(R.carried_allowed_tools(self.jobs,'att-p',harness='claude',worker_type='owner',
-                                                     agent_home=vb),rules(vb))
+                                                     agent_home=vb,**work),rules(vb))
         with mock.patch.object(R,'ROOT',va):
             self.assertIsNone(R.carried_allowed_tools(self.jobs,'att-p',harness='claude',worker_type='owner',
-                                                      agent_home=va))
+                                                      agent_home=va,**work))
 
     def test_the_sealed_publish_branch_is_read_only_from_an_owner_seal_that_names_one(self):
         import opencode_runtime
@@ -5340,7 +5346,8 @@ class ReplacementTest(unittest.TestCase):
                 self.assertIsNone(read(attempt,route_id=None))
             self.assertIsNone(sealed('att-pb-routeless','claude',{**claude(f'Bash({push})'),'route_id':''}))
             self.assertIsNone(read('att-pb-routeless',route_id=None,route_hash=None,route_file=None))
-            # The verified route an owner moved to keeps the branch; an unverified one does not.
+            # The route an owner moved to keeps the branch, by the record of its move. A route file
+            # that names the owner's route as its source proves no move.
             import route_identity
             folder=self.root/'.runtime'/'routes';folder.mkdir(parents=True,exist_ok=True)
             def route(**fields):
@@ -5357,10 +5364,17 @@ class ReplacementTest(unittest.TestCase):
                 self.assertIsNone(sealed('att-pb-moved','claude',{**claude(f'Bash({push})'),'route_id':'',
                     'route_node':'','owner_route_binding':SimpleNamespace(**first)}))
             self.assertEqual(read('att-pb-moved',**first),'route-branch')
-            self.assertEqual(read('att-pb-moved',**moved),'route-branch')
-            self.assertIsNone(read('att-pb-moved',**unrelated))
-            self.assertIsNone(read('att-pb-moved',**{**moved,'route_hash':'sha256:forged'}))
-            self.assertIsNone(read('att-pb-moved',worktree=other,**moved))
+            self.assertIsNone(read('att-pb-moved',**moved))
+            with mock.patch('owner_route_binding.current_owner_route',
+                            return_value=(SimpleNamespace(**moved),'owner-route-advance-current')) as current:
+                self.assertEqual(read('att-pb-moved',**moved),'route-branch')
+                self.assertEqual(current.call_args.kwargs,{'owner_attempt_id':'att-pb-moved'})
+                self.assertIsNone(read('att-pb-moved',**unrelated))
+                self.assertIsNone(read('att-pb-moved',**{**moved,'route_hash':'sha256:forged'}))
+                self.assertIsNone(read('att-pb-moved',worktree=other,**moved))
+                current.side_effect=ValueError('unreadable')
+                self.assertIsNone(read('att-pb-moved',**moved))
+                self.assertEqual(read('att-pb-moved',**first),'route-branch')
 
     def test_historical_read_axis_mismatch_is_detailed_on_normal_and_never_started_reentry(self):
         import route_authority

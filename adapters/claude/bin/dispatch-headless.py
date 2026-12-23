@@ -1273,10 +1273,10 @@ def main(argv: list[str]) -> int:
         # A same-harness owner replacement after a release move keeps its sealed allow list.
         # Anything unreadable keeps the ordinary computation, which admission then judges.
         try:
-            from dispatch_replacement import carried_allowed_tools
+            from dispatch_replacement import carried_allowed_tools, launch_work
             args.carried_allowed_tools = carried_allowed_tools(
                 jobs, args.automatic_retry_of, harness="claude", worker_type=args.worker_type,
-                agent_home=args.agent_home, current_home=ROOT)
+                agent_home=args.agent_home, current_home=ROOT, **launch_work(args))
         except Exception as exc:  # noqa: BLE001 -- never hides a refusal: admission compares as before
             args.carried_allowed_tools = None
             # Same non-fatal stderr line the launcher already uses for a caution: a defect in the
