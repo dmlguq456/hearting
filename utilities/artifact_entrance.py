@@ -186,7 +186,9 @@ def _fallback_translator(message: str, /, **fields: Any) -> str:
         "entrance.status_ambiguous": "conflicting status pages",
         "entrance.status_recorded": "recorded",
         "entrance.status_unknown": "unconfirmed",
-        "open.viewer": "Viewer: {url}",
+        "show.link.server": "Opens on the server screen only (not on the laptop): {url}",
+        "show.link.server_note": ("Do not give that address to the person as a link; to hand them a page, "
+                                  "run `hearting show <file|folder>`."),
         "reports.empty": "No documents yet.",
         "reports.foreign": "Kept an existing {name}: it carries no Hearting entrance marker.",
         "reports.entrance": "Entrance: {path}",
@@ -1934,10 +1936,10 @@ def _open_deliverable(root, identifier, t):
 
 def _show_viewer(root: Path, target: Path, t) -> Optional[str]:
     try:
-        from artifact_viewer import viewer_url
+        from artifact_viewer import server_screen_lines, viewer_url
         url = viewer_url(root, target)
         if url:
-            print(t("open.viewer", url=url))
+            print(server_screen_lines(url, t))
         return url
     except Exception:
         return None

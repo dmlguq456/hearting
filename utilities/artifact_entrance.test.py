@@ -1024,6 +1024,7 @@ class EntranceIntegrationTests(EntranceFixture):
         import artifact_viewer as V
         import threading
         self.cycle("2026-01-02_one", "2026-01-02_alpha", [("artifacts/report.md", "# Hello\ntext")])
+        os.environ["FLEET_NOW_LANG"] = "en"
         server = V.ViewerServer(self.root, 0)
         thread = threading.Thread(target=server.serve_forever); thread.start()
         try:
@@ -1034,7 +1035,8 @@ class EntranceIntegrationTests(EntranceFixture):
                     self.assertEqual(E._command_open(self.root, ['Hello']), 0)
                 lines = out.getvalue().splitlines()
                 self.assertTrue(lines[0].endswith('report.md'))
-                self.assertIn('http://127.0.0.1:', lines[1])
+                self.assertIn('server screen only (not on the laptop): http://127.0.0.1:', lines[1])
+                self.assertTrue(lines[-1].startswith('Do not give that address to the person as a link'), lines)
                 self.assertTrue(opener.call_args.args[0].startswith('http://'))
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), mock.patch.object(E, '_open_externally') as opener:

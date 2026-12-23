@@ -319,7 +319,7 @@ class ProbeTests(unittest.TestCase):
     def test_default_port_is_preserved_without_opening_a_listener(self):
         resolved = mock.Mock(returncode=0, stdout='/tmp/private-viewer-root', stderr='')
         server = mock.Mock(server_address=('127.0.0.1', V.PORT))
-        server.t.side_effect = lambda key, **kw: kw['url']
+        server.t.side_effect = lambda key, **kw: kw.get('url', key)
         server.serve_forever.side_effect = KeyboardInterrupt
         selected = []
         def viewer(root, port=V.PORT):
@@ -331,7 +331,7 @@ class ProbeTests(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             self.assertEqual(V.main([]), 0)
         self.assertEqual(selected, [('/tmp/private-viewer-root', 8765)])
-        self.assertIn('http://127.0.0.1:8765/', output.getvalue())
+        self.assertEqual(output.getvalue().splitlines(), ['http://127.0.0.1:8765/', 'show.link.server_note'])
         server.server_close.assert_called_once()
 
     def test_invalid_ports_and_help_do_not_resolve_a_root_or_open_a_listener(self):
@@ -376,19 +376,23 @@ class ViewerCLITests(unittest.TestCase):
         # The CLI chooses a private ephemeral port; never probe the host's 8765.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp); root = base/'root'; root.mkdir(); other = base/'other'; other.mkdir()
-            env = dict(os.environ, AGENT_ARTIFACT_ROOT=str(root), HOME=tmp, PYTHONDONTWRITEBYTECODE='1')
+            env = dict(os.environ, AGENT_ARTIFACT_ROOT=str(root), HOME=tmp, PYTHONDONTWRITEBYTECODE='1', FLEET_NOW_LANG='en')
             script = str(Path(__file__).resolve().parent/'artifact_viewer.py')
             process = subprocess.Popen([sys.executable, '-B', script, '--port', '0'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             try:
                 ready, _, _ = select.select([process.stdout], [], [], 10)
                 self.assertTrue(ready, 'viewer did not report readiness')
-                match = re.search(r'http://127\.0\.0\.1:(\d+)/', process.stdout.readline())
-                self.assertIsNotNone(match, 'viewer must print its actual loopback URL')
+                match = re.search(r'server screen only \(not on the laptop\): http://127\.0\.0\.1:(\d+)/',
+                                  process.stdout.readline())
+                self.assertIsNotNone(match, 'viewer must print its actual loopback URL, named as server-screen only')
+                self.assertIn('to hand them a page, run `hearting show', process.stdout.readline())
                 port = match.group(1)
                 self.assertGreater(int(port), 0)
                 duplicate = subprocess.run([sys.executable, '-B', script, '--port', port], capture_output=True, text=True, env=env, timeout=10)
                 self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
-                self.assertIn('127.0.0.1:' + port, duplicate.stdout)
+                first, last = duplicate.stdout.splitlines()
+                self.assertIn('server screen only (not on the laptop): http://127.0.0.1:' + port, first)
+                self.assertTrue(last.startswith('Do not give that address to the person as a link'), last)
                 other_env = dict(env, AGENT_ARTIFACT_ROOT=str(other))
                 collision = subprocess.run([sys.executable, '-B', script, '--port', port], capture_output=True, text=True, env=other_env, timeout=10)
                 self.assertEqual(collision.returncode, 2); self.assertIn(port, collision.stderr)

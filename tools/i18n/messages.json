@@ -5790,10 +5790,6 @@
    "en": "No artifact matches {query}.",
    "ko": "\"{query}\"에 해당하는 산출물이 없습니다."
   },
-  "open.viewer": {
-   "en": "Viewer: {url}",
-   "ko": "뷰어: {url}"
-  },
   "owner.changed": {
    "en": "Owner changed: requested {requested} → {actual} — {reason}",
    "ko": "담당 변경: 요청 {requested} → {actual} — {reason}"
@@ -7322,6 +7318,10 @@
    "en": "Opens on the server screen only (not on the laptop): {url}",
    "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
   },
+  "show.link.server_note": {
+   "en": "Do not give that address to the person as a link; to hand them a page, run `hearting show <file|folder>`.",
+   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지를 건네려면 `hearting show <파일|폴더>`를 쓰세요."
+  },
   "show.next": {
    "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
    "ko": "위 줄을 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
@@ -8093,10 +8093,6 @@
   "viewer.raw": {
    "en": "View raw",
    "ko": "원문 보기"
-  },
-  "viewer.start": {
-   "en": "Artifact viewer: {url}",
-   "ko": "산출물 뷰어: {url}"
   },
   "viewer.too_large": {
    "en": "This document is too large to render.",
