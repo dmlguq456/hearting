@@ -849,6 +849,9 @@ def classify_supervisor_log(path: str | Path | None, harness: str) -> Supervisor
         return classify_supervisor_error(harness, "terminal-log-missing")
     try:
         rows, raw_lines = _tail_rows(Path(path))
+    except FileNotFoundError:
+        # Gone, not unread: a registry restored on another host comes without worker logs.
+        return classify_supervisor_error(harness, "terminal-log-missing")
     except OSError:
         return classify_supervisor_error(harness, "terminal-log-unreadable")
     return classify_supervisor_rows(rows, raw_lines, harness)
