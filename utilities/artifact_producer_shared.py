@@ -1195,7 +1195,9 @@ def _admit_shared(
         if merge_proof is not None:
             journal["spec_merge"] = merge_proof
         _ensure_dir(shared_journal_path(root, revision_id).parent)
-        _write_exclusive(shared_journal_path(root, revision_id), _json_bytes(journal), 0o600)
+        # Whole or absent: an empty journal left by a publisher that died writing it
+        # reads as an unresolved publication and refuses every later one.
+        _write_atomic(shared_journal_path(root, revision_id), _json_bytes(journal), 0o600)
         os.makedirs(str(staging))
         try:
             stored_in = {}

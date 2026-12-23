@@ -95,7 +95,12 @@ def held_at(path, *, dir_fd=None, parts=(), directories=None):
     Only `lstat` is used, so nothing is opened. With `parts` (under `dir_fd`), every
     directory on the way must still be a directory and not a link (`directories`
     remembers those looked at). None leaves the caller to open and read it, with
-    its own refusals."""
+    its own refusals.
+
+    On NFS `lstat` may answer from this host's attribute cache, so an edit another host
+    made within about the last minute (`acregmax`) can go unseen, where an open would
+    have seen it. For a file of an earlier revision (sealed read-only) the new revision
+    then points at bytes its next reader refuses, naming the copy to restore from."""
     held = _HELD.get()
     if held is None:
         return None
