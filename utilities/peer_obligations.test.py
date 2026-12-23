@@ -2800,7 +2800,8 @@ class ObligationStoreTest(unittest.TestCase):
 
         An answer notice completes (answer preserved in the record) only when the
         recipient's native end is confirmed and its lineage has no successor; any
-        unknown end, or a successor, keeps the duty pending as ``recipient-unavailable``.
+        unknown end, or a successor, keeps the duty pending as ``recipient-unavailable``
+        (a lineage that cannot be read as that).
         The same pass still goes on to the live group behind the settled one.
         """
         import peer_address
@@ -2812,7 +2813,7 @@ class ObligationStoreTest(unittest.TestCase):
         cases = (("ended", "self", "complete", "recipient-session-ended-answer-preserved"),
                  ("unknown", "self", "pending", "recipient-unavailable"),
                  ("ended", "successor", "pending", "recipient-unavailable"),
-                 ("ended", "unresolved", "pending", "recipient-unavailable"))
+                 ("ended", "unresolved", "pending", "recipient-lineage-unavailable"))
         for lifetime, disposition, state, reason in cases:
             with self.subTest(lifetime=lifetime, disposition=disposition):
                 case_root = self.root / f"answer-gone-{lifetime}-{disposition}"
@@ -2885,10 +2886,11 @@ class ObligationStoreTest(unittest.TestCase):
                          mock.patch.object(peer_steward_native, "native_lifetime",
                                            return_value=lifetime), \
                          mock.patch.object(
-                             handover, "_chain_end",
-                             side_effect=lambda _g, _h, sid: (
-                                 (sid, "self") if sid == "sid-z-live"
-                                 else ("sid-next", disposition))), \
+                             handover, "seat_way",
+                             side_effect=lambda sid, harness, **_k: (
+                                 ((harness, sid),) if sid == "sid-z-live" else
+                                 {"self": ((harness, sid),), "unresolved": None,
+                                  "successor": ((harness, sid), (harness, "sid-next"))}[disposition])), \
                          mock.patch.object(peer_steward, "_resolve_target",
                                            return_value=("claude", "sid-z-live", "current")), \
                          mock.patch.object(peer_steward.peer_message, "_read_pending",

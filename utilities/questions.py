@@ -14,9 +14,12 @@ who answers it now, and whether it is current, older or ownerless. A steward rel
 that summary with the recommendation to its person through its own native question
 surface; it never answers on the person's behalf.
 
+A question goes on with its seat: once the session that asked it has ended, the first one its seat was
+handed on to that has not is its owner here, gets the answer and closes it (``human_wait_state.message_holder``).
+
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
-id closes, every other question and draft stays. A question whose asking session ended with no
-live successor (ownerless) can also be closed by another session or by a person at a shell; who
+id closes, every other question and draft stays. A question whose holder ended (ownerless) can
+also be closed by another session or by a person at a shell; who
 closed it stays on its record, and an answer it has not received yet is withdrawn with it. While
 the end cannot be verified the close is refused as that. Nothing closes by itself.
 
@@ -563,10 +566,11 @@ def _recorder():
 
 
 def _withdraw(item_id):
-    """Close this session's own question, or an ownerless one for any session or a person.
+    """Close this session's own question, asked here or handed on with the seat, or an ownerless one
+    for any session or a person.
 
     Anything else keeps the refusal the caller got before: a worker, an ambiguous caller, or a
-    question whose asker or successor may still take an answer."""
+    question another session may still take an answer for."""
     from dispatch_parent_completion import interactive_parent_identity
     try:
         harness, sid, seat = _caller()

@@ -1778,6 +1778,10 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             sender_sid, sender_harness = (caller[2], caller[1]) if caller else steward._current_session_identity()
         if not sender_sid or sender_harness not in st.HARNESSES:
             return "prompted=false reason=handoff-predecessor-mismatch", 5, "none"
+    card = st.read_latest_card(seat)
+    if not card or not st.sanitize_body(card.get("body", "")):
+        return "prompted=false reason=no-card", 1, "none"   # nothing is sent, so nothing is handed on
+    if not injected:
         lineage = "at-accept"
         if successor_candidate.get("session_id"):
             import dispatch_seat_handover as handover
@@ -1794,9 +1798,6 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             if relation is None:
                 return "prompted=false reason=handoff-source-not-holder", 5, "none"
             lineage = "recorded"
-    card = st.read_latest_card(seat)
-    if not card or not st.sanitize_body(card.get("body", "")):
-        return "prompted=false reason=no-card", 1, lineage
     path = st.state_root() / "handoff" / f"{new_id()}.md"
     st.atomic_write(path, (card["body"].rstrip() + "\n").encode("utf-8"))
     prepared_refs = []

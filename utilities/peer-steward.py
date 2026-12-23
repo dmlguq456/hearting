@@ -8771,7 +8771,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 to = message.get("to") or {}
-                if matched and (to.get("harness"), to.get("session_id")) != group_key:
+                if (matched and "answer_binding" not in (item[4].get("receipt") or {})   # taken is taken for an answer
+                        and (to.get("harness"), to.get("session_id")) != group_key):
                     unread.add((item[2], item[4]["delivery_id"]))   # an earlier holder's model never answered it
                     continue
                 if not matched:
@@ -8826,11 +8827,11 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                     from peer_steward_native import native_lifetime
                     import dispatch_seat_handover as handover
                     lifetime = native_lifetime(harness, recipient_sid)
-                    graph = handover.lineage_graph()
-                    _end, disposition = handover._chain_end(graph, harness, recipient_sid)
+                    # A seat that went on takes the answer on: the next pass finds who holds it.
+                    way = handover.seat_way(recipient_sid, harness)
                 except Exception:
-                    lifetime, disposition = "unknown", "unresolved"
-                if lifetime == "ended" and disposition == "self":
+                    lifetime, way = "unknown", None
+                if lifetime == "ended" and way is not None and len(way) == 1:
                     answer_ids = {item[0]["id"] for item in answers}
                     for item in batch:
                         duty = item[0]
@@ -8950,7 +8951,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                         continue
                     stored = dict(claim)
                     identity = pending.received_ack_identity(stored, storage_sid, fresh["delivery_id"])
-                    view = {**claim, STORAGE_KEY: storage_sid, IDENTITY_KEY: identity}
+                    view = {**claim, STORAGE_KEY: storage_sid, IDENTITY_KEY: identity,
+                            **session_notice.taken_over_question(fresh, (harness, recipient_sid))}
                     claimed.append((item_duty, storage_sid, fresh["delivery_id"], owner, stored, view))
                     producer_records.append({"duty_id": item_duty["id"], "storage_sid": storage_sid,
                         "delivery_id": fresh["delivery_id"], "receipt_digest": fresh["receipt_digest"]})
