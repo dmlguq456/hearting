@@ -839,8 +839,14 @@ class SessionShellSuccessionTest(unittest.TestCase):
             window.pump(.05)
         self.assertEqual(reason, 'composer-unconfirmed')
         self.assertEqual(window.binding()['host_pid'], first['host_pid'])
-        window.until('input?')
-        self.assertTrue(any('New release waiting: input?' in line for line in window.screen()['lines']))
+        # On a busy machine the line says `busy` between two looks at the input box: the screen is read till it says this.
+        end = time.monotonic() + 20
+        while True:
+            lines = window.screen()['lines']
+            if any('New release waiting: input?' in line for line in lines) or time.monotonic() >= end:
+                break
+            window.pump(.1)
+        self.assertTrue(any('New release waiting: input?' in line for line in lines), lines)
 
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws
