@@ -578,17 +578,19 @@ speak and report, how far to verify, or when to ask. When in doubt, keep it in t
 "global"`) and for a change of a kept one (a supersede of an id in the input's `common_rules`) alike. The
 transcript reader marks those lines (`sessions[].own`): the harness recorded the row as typed at the prompt
 (Claude `origin.kind` and `promptSource`, Codex `content_item_kinds`; OpenCode files its own text under other
-types), and the row is one line without markup, quotation or code. A row of several lines never counts, since only
-Claude marks a paste and only from four lines on; nor does an answer, whose words the agent wrote. Anything short of
-that is written for the project as before and the reason is in the result's `common_declined`. A common rule
+types), and the row is one line without markup, a quotation mark, code, or a speaker's name before the words. A row
+of several lines never counts, since only Claude marks a paste and only from four lines on; nor does an answer, whose
+words the agent wrote. A single line pasted bare, or typed into the window by a tool that leaves no sender mark,
+looks typed: there the worker's judgment is the only check. Anything short of
+that is written for the project as before and the reason is in the result's `common_declined`. A common rule changes
+only by its id (a `source_key` is ignored: two projects may pick one name for two rules) and keeps its labels; one
 without a key (a correction, an older preference) is replaced only while it is as the worker read it and by words
 said later. `mem tidy-undo` treats a common rule like any other: a rule changed since, by any project's session, stays.
 `common_rules` (at most 10, nearest to the user's own lines) take their places from the 60 of `existing_records`.
 
 `"search_only": "done"` on an add or supersede stores the tag `reach:search-only:done` on the record of a finished
-matter: search finds it, and the readers that show memory by themselves leave it out (memory-system D-97). It is
-refused on a preference, a correction and an open obligation. A release that does not know the tag shows the record
-as before.
+matter: search finds it, and a reader that follows memory-system D-97 does not show it by itself. It is refused on a
+preference, a correction and an open obligation. A reader that does not know the tag shows the record as before.
 
 ## Structure: topics, history, links (memory-system D-89–D-93)
 

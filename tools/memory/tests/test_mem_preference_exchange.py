@@ -133,6 +133,7 @@ class PreferenceExchangeCase(unittest.TestCase):
         (self.root / "work" / f"{batch}-input.json").write_text(json.dumps(
             {"schema_version": 1, "sessions": [{"harness": "claude", "sid": sid, "text": line, "said": [[0, when]],
                                                   "own": [0]}],
+             "common_rules": [{"id": more["old_id"]}] if "old_id" in more else [],
              "user_choices": []}, ensure_ascii=False))
         self.mem(name, "tidy-apply", str(self.root / "work" / f"{batch}.json"), "--input",
                  str(self.root / "work" / f"{batch}-input.json"), "--cwd", str(self.project), ok=False)
@@ -266,6 +267,9 @@ class PreferenceExchangeTest(PreferenceExchangeCase):
 class CommonRuleExchangeTest(PreferenceExchangeCase):
     """A rule tidy keeps for every project crosses stores like any other global record."""
 
+    def rules(self, name, like="put-the-date"):
+        return super().rules(name, like)
+
     def scopes(self, name):
         with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
             return dict(con.execute("SELECT id, scope FROM records WHERE type='preference' AND status='active'"))
@@ -274,7 +278,8 @@ class CommonRuleExchangeTest(PreferenceExchangeCase):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1, scope="global")["common"]
         self.sync("a", "b")
         self.assertEqual((self.rules("b"), self.scopes("b")), ({rid: ("active", FIRST)}, {rid: "global"}))
-        self.assertEqual(self.tidy("b", "b1", LAST, SAID_LAST, T2, scope="global")["preference_updated"], [rid])
+        change = {"scope": "global", "kind": "supersede", "old_id": rid}
+        self.assertEqual(self.tidy("b", "b1", LAST, SAID_LAST, T2, **change)["preference_updated"], [rid])
         self.sync("b", "a")
         self.assertEqual(self.mem("a", "tidy-undo", "a1", ok=False).returncode, 1)
         self.sync("a", "b")
@@ -288,22 +293,26 @@ class CommonRuleExchangeTest(PreferenceExchangeCase):
         for name in ("a", "b"):
             self.assertEqual((self.rules(name), self.conflicts(name)), ({rid: ("superseded", FIRST)}, []), name)
 
-    def test_stores_that_write_one_common_rule_before_they_meet_keep_both_words_and_go_on(self):
-        (left,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1, scope="global")["common"]
-        (right,) = self.tidy("b", "b1", LAST, SAID_LAST, T2, scope="global")["common"]
-        self.assertEqual(left, right)
+    def test_stores_that_change_one_common_rule_before_they_meet_keep_both_words_and_go_on(self):
+        (left,) = self.tidy("a", "a0", FIRST, SAID_FIRST, T0, scope="global")["common"]
+        self.sync("a", "b")
+        change = {"scope": "global", "kind": "supersede", "old_id": left}
+        self.tidy("a", "a1", OTHER, SAID_OTHER, T1, **change)
+        self.tidy("b", "b1", LAST, SAID_LAST, T2, **change)
         self.sync("a", "b", "a")
         for name in ("a", "b"):
             self.assertEqual([c["record_id"] for c in self.conflicts(name)], [left], name)
-        self.assertEqual(self.tidy("a", "a2", OTHER, SAID_OTHER, T3, scope="global")["skipped"][0]["reason"],
-                         "preference-conflict")
+        blocked = self.tidy("a", "a2", "The words said while both stand.", "앞으로 날짜는 빼", T3, **change)
+        self.assertEqual([r["reason"] for r in blocked["common_declined"]], ["target-not-current"])
+        self.assertEqual((self.scopes("a").get(*blocked["added"]), len(self.conflicts("a"))), ("project", 1))  # not lost
         self.mem("a", "add", "durable", "decision", "The exchange still carries a later record.", "--scope", "global")
         self.sync("a", "b")
         with sqlite3.connect(self.root / "store-b" / "memory.db") as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM records WHERE type='decision'").fetchone()[0], 1)
         self.settle("a", left, LAST)
         self.sync("a", "b")
-        self.assertEqual(self.rules("b"), {left: ("active", LAST)})
+        self.assertEqual(self.rules("b")[left], ("active", LAST))
+        self.assertEqual(self.conflicts("b"), [])
 
 
 class PreferenceExchangeEdgeTest(PreferenceExchangeTest):

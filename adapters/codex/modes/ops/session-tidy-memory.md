@@ -154,9 +154,10 @@ only — no Markdown fence, no prose:
   project or product name. It must be the user's own instruction in a line they typed, never words
   they paste, quote or pass on for someone else, an answer label, or an agent's words. What the
   apply cannot confirm it writes for this project.
-- **`common_rules`.** When one already says it, write nothing. When the user's new words change one,
-  `supersede` its id with a body, `"type": "preference"`, `"tier": "durable"` and the same ground,
-  without `topics` or `source_key`.
+- **`common_rules`.** When one already says it, write nothing. When the user's new words change one
+  for every project, `supersede` its id with a body, `"type": "preference"`, `"tier": "durable"`,
+  `"scope": "global"` and the same ground. When they hold in this project only, `add` a rule without
+  `scope`; the common one stays.
 - **A finished matter.** Put `"search_only": "done"` on a record that only keeps how a finished
   matter ended or where it lies, when the conversation says it ended: searching finds it, but it is
   not shown by itself. Never on a preference, a correction or an open obligation.

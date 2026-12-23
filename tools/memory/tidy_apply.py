@@ -39,9 +39,10 @@ correction superseding several members through one ``new_ref`` needs members of 
 text and writes one representative per routing-label set.  The input's ``mode`` (``structure``:
 classify only, choices untouched) comes from the runner.
 
-A rule for every project (memory-system D-89): ``"scope": "global"`` on an add, or a supersede of an
-id in the input's ``common_rules``, is kept only for a durable ``preference`` the user said directly,
-in words that stand in a line surely their own (the input's ``own`` offsets).  Anything short of that
+A rule for every project (memory-system D-89): ``"scope": "global"`` on an add, or on a supersede of
+an id in the input's ``common_rules``, is kept only for a durable ``preference`` the user said directly,
+in words that stand in a line surely their own (the input's ``own`` offsets).  Such a rule changes only
+by its id, and keeps the labels that say whom it reaches.  Anything short of that
 is written for this project as before, with the reason in ``common_declined``; nothing is lost and no
 rule of every project changes.  Its undo is the same undo.  ``"search_only": "done"`` on the record of a
 finished matter becomes the tag ``reach:search-only:done``: found when searched, not shown by itself.
@@ -668,12 +669,10 @@ class Batch:
                 return "not-surely-own-words"
             if not old_id:
                 return ""
-            if old is None or old[2] != GLOBAL:
-                return "target-not-common"
             if old_id not in self.common_ok:
                 return "target-not-in-input"
             if structure.common_exclusion(mem, con, old_id):
-                return "target-not-current"
+                return "target-not-current"  # gone, retired, or in an exchange conflict since the input was read
             # A keyed rule changes by the time its words were said; any other only as the worker read it.
             keyed = old[3] == "preference" and str(_source_of(mem, old_id) or "").startswith("pref:")
             return "" if keyed or structure.record_basis(con, old_id) == self.bases.get(old_id) else "target-changed"
@@ -681,14 +680,17 @@ class Batch:
             con.close()
 
     def _scoped(self, index: int, action: dict) -> tuple:
-        """``(action, scope)``.  An action for every project that ``_common_problem`` refuses becomes this
-        project's own write; the common rule it named stays as it is."""
-        if action.get("scope") != GLOBAL and not (
-                action["kind"] == "supersede" and action["old_id"] in self.common_ok):
+        """``(action, scope)``.  An action for every project that ``_common_problem`` refuses, or one that
+        names a common rule without asking for every project, becomes this project's own write; the common
+        rule stays as it is."""
+        asked = action.get("scope") == GLOBAL
+        if not asked and not (action["kind"] == "supersede" and action["old_id"] in self.common_ok):
             return action, "project"
-        why = self._common_problem(action)
+        why = self._common_problem(action) if asked else "scope-not-global"
         if not why:
-            return action, GLOBAL
+            # Two projects may pick one name for two rules, so a name never finds a common rule: its id does.
+            left_out = ("source_key",) if action["kind"] == "add" else ("source_key", "topics")
+            return {name: value for name, value in action.items() if name not in left_out}, GLOBAL
         self.result["common_declined"].append({"index": index, "reason": why})
         action = {name: value for name, value in action.items() if name != "scope"}
         if action["kind"] == "supersede" and action.get("body"):
@@ -697,9 +699,17 @@ class Batch:
                 old = _row(con, action["old_id"])
             finally:
                 con.close()
-            if old is not None and old[2] == GLOBAL:
-                action = {"tier": old[1], "type": old[3], **action, "kind": "add"}
+            if action["old_id"] in self.common_ok or old and old[2] == GLOBAL:
+                action = {**({"tier": old[1], "type": old[3]} if old else {}), **action, "kind": "add"}
         return action, "project"
+
+    def _topics_of(self, rid: str) -> list:
+        con = self.mem.get_con()
+        try:
+            return self.mem._normalize_capsule_list(
+                con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()[0])
+        finally:
+            con.close()
 
     def _older_words(self, old_id: str, said: Optional[str]) -> str:
         """Why words said at ``said`` may not replace a common rule without a key, else ''."""
@@ -1202,6 +1212,8 @@ class Batch:
                     if late:
                         self.result["skipped"].append({"kind": kind, "reason": late, "index": index})
                         continue
+                    pref["topics"] = self._topics_of(action["old_id"])  # it reaches whom the old one reached
+                    pref["source"] = mem.preference_source(GLOBAL, GLOBAL, pref["topics"], pref["subject"])
                 if pref is None:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                     continue

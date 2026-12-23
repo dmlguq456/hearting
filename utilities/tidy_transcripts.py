@@ -50,6 +50,7 @@ import sqlite3
 import stat
 import sys
 import time
+import unicodedata
 from typing import Iterator, Optional
 
 _HERE = Path(__file__).resolve().parent
@@ -751,9 +752,18 @@ def _row_parts(text: str) -> list:
 
 
 OWN_LINE_MAX = 800
-# Someone else's words inside a line: markup a harness or hook writes, any quotation, code.
-_OWN_DOUBT = re.compile(r"""</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|\[Pasted |["“”„«»「」『』《》`]"""
-                        r"""|(?<!\w)['‘][^'’]+['’](?!\w)""")
+# Someone else's words inside a line: markup a harness or hook writes, a sender's mark, a speaker's name
+# before the words, a quoted line.
+_OWN_DOUBT = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|\[Pasted |\((?:peer|runtime)-from:|— \[[0-9a-f?]{1,2}\]"
+                        r"|^[^\s:：]{1,20}(?: [^\s:：]{1,20}){0,2} ?[:：]\s")
+_APOSTROPHE = re.compile(r"(?<=[A-Za-z])['’](?=[A-Za-z])")
+_QUOTE_MARKS = frozenset("\"'`´＂＇｀〝〞〟❛❜❝❞〈〉《》「」『』｢｣【】〔〕")
+
+
+def _quotes(line: str) -> bool:
+    """Any quotation mark at all: a mark that closes may touch the next word (Korean particles do), so
+    only an apostrophe between two Latin letters is none."""
+    return any(ch in _QUOTE_MARKS or unicodedata.category(ch) in ("Pi", "Pf") for ch in _APOSTROPHE.sub("", line))
 
 
 def _typed_row(harness: str, data) -> bool:
@@ -782,7 +792,7 @@ def _own_line(text: str) -> bool:
     from four lines on, so a row of several lines may hold one anywhere and never counts."""
     line = text.strip()
     return (0 < len(line) <= OWN_LINE_MAX and len(line.splitlines()) == 1 and not _OWN_DOUBT.search(line)
-            and bool(_rt._human_language_text(line)))
+            and not _quotes(line) and bool(_rt._human_language_text(line)))
 
 
 def _split_answer(answer: str, labels: list, multi: bool) -> list:

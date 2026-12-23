@@ -85,6 +85,14 @@ def doubtful_forms(words):
             "a quotation": f'어제 회의에서 "{words}" 라고 들었어',
             "a quotation in corner brackets": f"회의록에 「{words}」 라고 적혀 있네",
             "a quotation in single quotes": f"거기 '{words}' 라고 적혀 있네",
+            # Korean writes the particle right after the mark that closes.
+            "single quotes and a particle": f"동료가 '{words}'라고 했는데 그건 따르지 마",
+            "curly quotes and a particle": f"동료가 ‘{words}’라고 했어",
+            "wide quotes": f"동료가 ＂{words}＂라고 했어",
+            "angle brackets": f"안내문 〈{words}〉를 봤어",
+            "a speaker's name": f"김 팀장: {words}",
+            "a sender's mark on the same line": f"{words} (runtime-from: tidy ; ref=1)",
+            "another window's tail on the same line": f"{words} — [d4] main",
             "a quoted line": f"> {words}",
             "code": f"`{words}`",
             "markup a hook adds": f"<user-prompt-submit-hook>{words}</user-prompt-submit-hook>",
@@ -285,7 +293,6 @@ class CommonChangeTest(CommonRuleCase):
         path, sid, doc = self.assemble([claude(SAID_LATER, T2)], cwd=self.there)
         self.assertEqual([(r["id"], r["excerpt"], r["created"]) for r in doc["common_rules"]], [(rid, RULE, T1[:10])])
         change = {**self.rule(sid, LATER, SAID_LATER), "kind": "supersede", "old_id": rid}
-        del change["scope"]                                       # naming a common rule is asking for it
         got = self.apply(path, "second", [change], cwd=self.there)
         self.assertEqual((got["preference_updated"], got["common"], got["added"]), ([rid], [rid], []))
         self.assertEqual({r: row["body"] for r, row in self.common().items()}, {rid: LATER})
@@ -296,14 +303,28 @@ class CommonChangeTest(CommonRuleCase):
         self.mem("tidy-undo", "first")
         self.assertEqual(self.common(), {})
 
+    def test_words_for_one_project_never_change_the_common_rule(self):
+        (rid,) = self.tidy("a", [claude(SAID, T1)])[0]["common"]
+        held = self.common()
+        here_only = "이 프로젝트에서는 표의 마지막 열에 날짜를 둬"
+        path, sid, _doc = self.assemble([claude(here_only, T2)], cwd=self.there)
+        change = {**self.rule(sid, LATER, here_only), "kind": "supersede", "old_id": rid}
+        for n, scope in enumerate(("project", None)):
+            action = {**change, "scope": scope, "body": f"{LATER} ({n})"}
+            got = self.apply(path, f"b{n}", [{k: v for k, v in action.items() if v is not None}], cwd=self.there)
+            self.assertEqual(([r["reason"] for r in got["common_declined"]], got["rejected"]), (["scope-not-global"], []))
+            self.assertEqual((self.common(), self.records()[got["added"][0]]["scope"]), (held, "project"))
+
     def test_undo_never_covers_what_another_project_or_a_person_wrote_later(self):
-        (rid,) = self.tidy("a", [claude(SAID, T1)], source_key="date-column")[0]["common"]
-        self.tidy("b", [claude(SAID_LATER, T2)], cwd=self.there, body=LATER, quote=SAID_LATER, source_key="date-column")
+        (rid,) = self.tidy("a", [claude(SAID, T1)])[0]["common"]
+        path, sid, _doc = self.assemble([claude(SAID_LATER, T2)], cwd=self.there)
+        self.apply(path, "b", [{**self.rule(sid, LATER, SAID_LATER), "kind": "supersede", "old_id": rid}], cwd=self.there)
         held = self.records()
+        self.assertEqual(held[rid]["body"], LATER)
         refused = self.mem("tidy-undo", "a", ok=False)
         self.assertEqual((refused.returncode, self.records()), (1, held))
         self.assertIn(rid, refused.stdout)
-        self.seed("preference", "Dates go nowhere.", "--source", "date-column", "--tags", "preference-origin:direct")
+        self.seed("preference", "Dates go nowhere.", "--source", RULE, "--tags", "preference-origin:direct")
         held = self.records()
         self.assertEqual(held[rid]["body"], "Dates go nowhere.")
         for batch in ("a", "b"):
@@ -320,7 +341,7 @@ class CommonChangeTest(CommonRuleCase):
         self.assertEqual((self.records()[new]["scope"], self.records()[new]["body"]), ("project", LATER))
 
     def test_a_correction_without_a_key_is_replaced_as_read_and_comes_back(self):
-        old = self.seed("user-correction", "표의 첫 열에는 이름을 쓴다")
+        old = self.seed("user-correction", "표의 첫 열에는 이름을 쓴다", "--topic", "field:docs", "--topic", "tables")
         before = self.records()
         path, sid, doc = self.assemble([claude(SAID, T1)])
         self.assertEqual([r["id"] for r in doc["common_rules"]], [old])
@@ -329,6 +350,7 @@ class CommonChangeTest(CommonRuleCase):
         (new,) = got["common"]
         self.assertEqual(got["superseded"], [{"old": old, "new": new}])
         self.assertEqual((list(self.common()), self.records()[old]["superseded_by"]), ([new], new))
+        self.assertEqual(sorted(json.loads(self.records()[new]["topics"])), ["field:docs", "tables"])  # reaches no further
         self.mem("tidy-undo", "a")
         self.assertEqual(self.common(), before)
         # The type left out is the old record's, which is no preference; the words stay here.
@@ -362,41 +384,43 @@ class CommonChangeTest(CommonRuleCase):
 
 class TwoProjectsAtOnceTest(CommonRuleCase):
 
-    def test_both_inputs_read_before_either_writes(self):
+    def test_both_inputs_read_before_either_changes_the_rule(self):
         for n, order in enumerate((("here", "there"), ("there", "here"))):
             with self.subTest(order=order):
-                key = f"date-column-{n}"
-                read = {"here": self.assemble([claude(SAID, T1)]),
-                        "there": self.assemble([claude(SAID_LATER, T2)], cwd=self.there)}
-                words = {"here": (f"{RULE} ({n})", SAID), "there": (f"{LATER} ({n})", SAID_LATER)}
+                (rid,) = self.tidy(f"first{n}", [claude(SAID, T0)], body=f"{RULE} ({n})")[0]["common"]
+                quotes = {"here": (T1, "앞으로 날짜는 표 아래에 써 줘"), "there": (T2, SAID_LATER)}
+                read = {name: self.assemble([claude(quote, when)], cwd=getattr(self, name))
+                        for name, (when, quote) in quotes.items()}
                 for name in order:
                     path, sid, _doc = read[name]
-                    self.apply(path, f"{name}{n}", [self.rule(sid, *words[name], source_key=key)],
-                               cwd=getattr(self, name))
-                rows = [row["body"] for rid, row in self.common().items() if key in rid]
-                self.assertEqual(rows, [f"{LATER} ({n})"])       # one record; the later words, whoever wrote last
+                    self.apply(path, f"{name}{n}", [{**self.rule(sid, f"표의 날짜는 {name} 쪽의 말대로 둔다. ({n})", quotes[name][1]),
+                                                     "kind": "supersede", "old_id": rid}], cwd=getattr(self, name))
+                self.assertEqual(self.common()[rid]["body"], f"표의 날짜는 there 쪽의 말대로 둔다. ({n})")   # the later words, whoever wrote last
 
-    def test_the_same_words_under_another_key_are_kept_once(self):
-        first = self.assemble([claude(SAID, T1)])
-        second = self.assemble([claude(SAID, T2)], cwd=self.there)
-        self.apply(first[0], "a", [self.rule(first[1], source_key="one")])
-        got = self.apply(second[0], "b", [self.rule(second[1], body=RULE + " ", source_key="two")], cwd=self.there)
+    def test_one_name_for_two_rules_covers_neither(self):
+        for name, body, quote in (("here", RULE, SAID), ("there", "제목은 언제나 한 줄로 짧게 쓴다.", "앞으로 제목은 짧게 써")):
+            self.tidy(name, [claude(quote)], cwd=getattr(self, name), body=body, quote=quote, source_key="report-style")
+        self.assertEqual(sorted(row["body"] for row in self.common().values()), sorted([RULE, "제목은 언제나 한 줄로 짧게 쓴다."]))
+
+    def test_words_a_person_already_keeps_for_all_are_not_kept_twice(self):
+        self.seed("preference", RULE, "--source", "date-column", "--tags", "preference-origin:direct")
+        got, _doc = self.tidy("a", [claude(SAID)], body=RULE + " ")
         self.assertEqual(([s["reason"] for s in got["skipped"]], len(self.common())), (["duplicate"], 1))
 
     def test_two_applies_running_together_leave_one_rule(self):
         self.seed("lesson", "The store exists before the two applies start.")
         runs = []
-        for name, when, words, quote in (("here", T1, RULE, SAID), ("there", T2, LATER, SAID_LATER)):
+        for name, when in (("here", T1), ("there", T2)):
             cwd = getattr(self, name)
-            path, sid, _doc = self.assemble([claude(quote, when)], cwd=cwd)
-            runs.append((cwd, self.argv(path, name, [self.rule(sid, words, quote, source_key="date-column")], cwd)))
+            path, sid, _doc = self.assemble([claude(SAID, when)], cwd=cwd)
+            runs.append((cwd, self.argv(path, name, [self.rule(sid)], cwd)))
         procs = [subprocess.Popen([sys.executable, str(MEM), *argv], cwd=cwd, env=self.iso.env(),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for cwd, argv in runs]
         for proc in procs:
             _out, err = proc.communicate(timeout=120)
             self.assertEqual(proc.returncode, 0, err)
         rows = {rid: row for rid, row in self.common().items() if row["type"] == "preference"}
-        self.assertEqual([row["body"] for row in rows.values()], [LATER])
+        self.assertEqual([row["body"] for row in rows.values()], [RULE])
 
 
 class UndoTest(CommonRuleCase):
@@ -427,13 +451,14 @@ class UndoTest(CommonRuleCase):
             with self.subTest(name):
                 batch = name.replace(" ", "-")
                 path, sid, _doc = self.assemble([claude(SAID)])
-                argv = self.argv(path, batch, [self.rule(sid, source_key=batch)])
+                argv = self.argv(path, batch, [self.rule(sid, f"{RULE} ({name})")])
                 cut = self.iso.run([sys.executable, "-c", STOP, MEM, patch, *argv], cwd=self.here)
                 self.assertEqual(cut.returncode, 75, cut.stderr)
                 self.mem("tidy-undo", batch)
                 self.assertEqual(self.common(), {})
-        (rid,) = self.tidy("first", [claude(SAID, T1)], source_key="k")[0]["common"]
-        self.tidy("second", [claude(SAID_LATER, T2)], body=LATER, quote=SAID_LATER, source_key="k")
+        (rid,) = self.tidy("first", [claude(SAID, T1)])[0]["common"]
+        path, sid, _doc = self.assemble([claude(SAID_LATER, T2)])
+        self.apply(path, "second", [{**self.rule(sid, LATER, SAID_LATER), "kind": "supersede", "old_id": rid}])
         cut = self.iso.run([sys.executable, "-c", STOP, MEM,
                             "real = tidy_apply._restore_update\n"
                             "def stop(*a, **k):\n    real(*a, **k)\n    os._exit(75)\n"
