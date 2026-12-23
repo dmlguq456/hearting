@@ -20,6 +20,7 @@ import importlib.util
 import io
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -187,7 +188,8 @@ class ClaudePromptSweepTest(FixtureHome):
     def wrote(self, *events) -> None:
         with self.transcript.open("a", encoding="utf-8") as handle:
             for event in events:
-                handle.write(json.dumps({"sessionId": self.SID, **event}) + "\n")
+                handle.write(json.dumps({"sessionId": self.SID, "timestamp": datetime.now(timezone.utc).isoformat(
+                    timespec="milliseconds").replace("+00:00", "Z"), **event}) + "\n")
 
     def replied(self) -> None:
         self.replies = getattr(self, "replies", 0) + 1
@@ -303,7 +305,8 @@ class ClaudePromptSweepTest(FixtureHome):
         self.assertIn(shown[0][0], take("one"))
         self.assertEqual(take("two"), "")
         self.assertEqual(self.states(shown), {"sent-ambiguous"})
-        self.assertIn(shown[0][0], self.prompt())   # a later typed prompt finds it nowhere: that turn never took it
+        self.assertEqual((self.prompt(), self.prompt()), ("", ""))   # on its way still, for all the transcript shows
+        self.assertIn(shown[0][0], self.prompt())   # two turns passed without it: it was dropped
 
     def test_a_stop_proves_the_reply_the_transcript_does_not_hold_yet(self):
         # Claude Code may write the turn's last message after its Stop hooks ran.

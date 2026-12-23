@@ -63,6 +63,9 @@ class RecipientReceiptTest(unittest.TestCase):
             "a Stop block": said("Stop hook feedback:\n" + sent, isMeta=True),
             "the prompt hook's context": hook("UserPromptSubmit", sent),
             "the shell's copy": said('\n\n<pasted_content id="1">\n' + copy + '\n</pasted_content id="1">\n'),
+            "the shell's copy taken into a running turn": {"type": "attachment", "sessionId": self.session, "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
+                "prompt": '<pasted_content id="1">\n' + copy + '\n</pasted_content id="1">'}},
             "the shell's one-line copy": hook("UserPromptSubmit", "Hearting delivery; the full text:\n" + copy),
             "a tool hook's context under a peer message": hook("PostToolUse", "[ab] a peer's words\n\n" + sent),
             "a failed tool's": hook("PostToolUseFailure", sent),
@@ -107,6 +110,8 @@ class RecipientReceiptTest(unittest.TestCase):
         for name, event in {
                 "typed alone": {"type": "user", "message": {"content": marker}},
                 "typed with a person's words after it": {"type": "user", "message": {"content": copy + "\nwhat is this?"}},
+                "typed so while a turn ran": {"type": "attachment", "attachment": {
+                    "type": "queued_command", "commandMode": "prompt", "prompt": copy + "\nwhat is this?"}},
                 "a tool's output": {"type": "user", "message": {"content": [
                     {"type": "tool_result", "tool_use_id": "t", "content": copy}]}},
                 "another hook's context": {"type": "attachment", "attachment": {

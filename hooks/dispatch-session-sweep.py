@@ -33,12 +33,13 @@ _STARTED_NS = time.monotonic_ns()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utilities"))
 from dispatch_contract import dispatch_state_roots, resolve_agent_home  # noqa: E402
+from dispatch_recipient_receipt import PROMPT_SEND_SOURCE  # noqa: E402
 from dispatch_session_sweep import (  # noqa: E402
     ACTION_BUDGET_SECONDS,
     CLAUDE_CONTEXT_CHARS,
-    CONTEXT_SEND_SOURCE,
     activate,
     ack_delivered,
+    claude_hook_evidence,
     claude_receipt_observer,
     fit_inline,
     hold_stop_sends,
@@ -125,12 +126,16 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
     # claimed may be the next one, so it is left to that turn as at a tool boundary (2026-12-23).
     notified = (_event_name(payload) == "UserPromptSubmit"
                 and str(payload.get("prompt") or "").lstrip().startswith("<task-notification>"))
-    if _event_name(payload) == "UserPromptSubmit":
+    if (_event_name(payload) == "SessionStart" and payload.get("source") == "resume"
+            and (observed := claude_hook_evidence(payload, session_id))):
+        # The process that would have taken a prompt still waiting is gone, and what its hook added with it.
+        observed = {**observed, "passed_at": "~"}
+    if _event_name(payload) == "UserPromptSubmit" or observed:
         # The previous turn's Stop blocks: ACK what the transcript holds, owe
         # the rest again (Claude Code may have overridden a block at its cap).
         try:
             settle_stop_sends(session_id, roots, RECIPIENT_KIND, observed,
-                              new_prompt=not (turn_running or notified), deadline_ns=deadline_ns)
+                              new_prompt=not turn_running, deadline_ns=deadline_ns)
         except Exception:  # noqa: BLE001 -- they wait for their lease
             pass
     for root in roots:
@@ -231,7 +236,7 @@ def _process_session(payload: object, session_id: str, deadline_ns: int | None =
     sys.stdout.flush()
     if prompt:
         if observed is not None:
-            hold_stop_sends(session_id, batches, RECIPIENT_KIND, source=CONTEXT_SEND_SOURCE)
+            hold_stop_sends(session_id, batches, RECIPIENT_KIND, source=PROMPT_SEND_SOURCE)
         else:   # nothing could show the reply later, so waiting for it would only show these again
             for root, records in batches:
                 try:

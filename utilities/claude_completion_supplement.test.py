@@ -62,6 +62,9 @@ DEAD_TURNS = {
     "a typed prompt's turn": ([("done", "A"), ("limit", True), ("typed",)], ("in", "out"), 0),
     "the turn of the copy the shell put in": ([("arm", "A"), ("done", "A"), ("at", 5), ("limit", True), ("rest",)],
                                               ("in",), 1),
+    # A turn began as the shell typed: Claude Code queues the copy and that turn takes it as a `queued_command`.
+    "a running turn that took the shell's copy": ([("arm", "A"), ("done", "A"), ("at", 5), ("queued", True),
+                                                   ("limit", True), ("rest",)], ("in",), 1),
 }
 # Orders no Stop reaches and no resting shell exists for: the next input carries the completion.
 NEEDS_A_PERSON = {("hook died, API error", "out")}
@@ -93,7 +96,7 @@ def run_sequence(shell, steps):
         sc.transcript_path().write_text("", encoding="utf-8")
         log, injected, looks = [], [], {}
         shell_state = {"idle": False}
-        limit, replies = {"on": False}, []
+        limit, replies, queued = {"on": False}, [], {"on": False}
         claims = {}
         binding = {"harness": "claude", "sid": sid, "incarnation": "i1", "host_pid": 4242,
                    "host_start": "1", "native_pid": 4243, "native_start": "1",
@@ -185,6 +188,9 @@ def run_sequence(shell, steps):
                 sc.transcript({"type": "user", "origin": {"kind": "task-notification",
                                "producer": "session-task"}, "promptSource": "system",
                                "turnOrigin": "task_notification", "message": {"content": text_in}})
+            elif queued["on"] and label == "shell-inject":
+                sc.transcript({"type": "attachment", "attachment": {
+                    "type": "queued_command", "commandMode": "prompt", "prompt": text_in, "origin": {"kind": "human"}}})
             else:
                 sc.transcript({"type": "user", "message": {"content": text_in}})
             if context:
@@ -282,6 +288,8 @@ def run_sequence(shell, steps):
                     stop()
                 elif op == "limit":
                     limit["on"] = step[1]
+                elif op == "queued":
+                    queued["on"] = step[1]
                 elif op == "dies":
                     limit["on"] = True
                     model()

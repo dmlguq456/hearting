@@ -503,8 +503,8 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
 def _holds_back(outcome, root, storage, record, harness, sid) -> bool:
     """Whether this look at ``sid``'s conversation keeps the record from being sent: its model has answered it, or
     it is there unanswered and that session is still the one to read it. After a hand-off the receiver reads it."""
-    from dispatch_recipient_receipt import UNANSWERED
-    if not outcome.get("received") or outcome.get("reason") != UNANSWERED:
+    from dispatch_recipient_receipt import UNANSWERED, WAITING
+    if not outcome.get("received") or outcome.get("reason") not in {UNANSWERED, WAITING}:
         return bool(outcome.get("received"))
     from dispatch_seat_handover import record_recipient_binding
     from dispatch_session_sweep import record_jobs
@@ -525,12 +525,10 @@ def received_by_a_holder(root, storage, record, jobs) -> bool:
     from dispatch_seat_handover import _effective, job_sessions, record_recipient_binding
     from dispatch_session_sweep import _recipient_harness, is_completion_record
     if not is_completion_record(record):
-        pair = record_recipient_binding(record, storage, jobs=jobs,
-                                        harness=_recipient_harness(record.get("recipient_kind") or "") or "")
-        if pair is None or pair[0] == "codex":
-            return False
         try:
-            return _has_completion(root, storage, None, record, jobs, *pair)
+            pair = record_recipient_binding(record, storage, jobs=jobs,
+                                            harness=_recipient_harness(record.get("recipient_kind") or "") or "")
+            return pair is not None and pair[0] != "codex" and _has_completion(root, storage, None, record, jobs, *pair)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             return False
     try:

@@ -648,6 +648,17 @@ class StopFollowThroughTest(_BaseTest):
                     self.tmp_root, self.SID, self.DELIVERY)["attempts"], 1)
                 self.assertEqual(self._stop(cwd=str(moved), prompt_id="prompt-2"), [])
 
+    def test_an_action_in_a_prompt_that_still_waits_is_not_asked_of_the_turn_before_it(self):
+        """The prompt hook put the completion into a prompt typed while this turn ran. The model has not been given
+        that prompt, so neither this turn's tools nor its Stop count the completion as received, or carry it."""
+        import dispatch_recipient_receipt as receipts
+        self._completion()
+        self._rewake_delivered()
+        Path(self.transcript).write_text("", encoding="utf-8")
+        pending_delivery.record_send(self.tmp_root, self.SID, self.DELIVERY, source=receipts.PROMPT_SEND_SOURCE,
+                                     event_id=self.SID + ":fixture")
+        self.assertEqual((self._tool("ls -1 /"), self._stop(), self._state()), ("", [], "sent-ambiguous"))
+
     def test_a_tool_naming_the_attempt_meets_the_action(self):
         self._completion()
         self._rewake_delivered()

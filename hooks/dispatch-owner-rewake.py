@@ -560,10 +560,7 @@ def registry_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
         # lock every one of a long session's ended arms re-read the registry row and
         # re-observed the lineage, ~40ms each, so one Bash call held the shared lock
         # ~700 times for ~23s of CPU and the session's hooks queued behind it (2026-11-17).
-        claim = _settled_arm(path)
-        if claim is None:
-            _settle_answered_gate(path, jobs, session, payload)
-            claim = claim_arm(jobs, attempt_id, session, fresh=fresh)
+        claim = _settled_arm(path) or claim_arm(jobs, attempt_id, session, fresh=fresh)
         if isinstance(claim, ArmRefusal):
             # Keep the receipt-named attempt's reason above any other's
             # (review R2 M2): the notice must say why *that* start did not arm.
@@ -613,10 +610,7 @@ def boundary_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
         path = arm_path(jobs, attempt_id)
         if not fresh and not path.exists():
             continue
-        claim = _settled_arm(path)   # see `registry_launch`
-        if claim is None:
-            _settle_answered_gate(path, jobs, session, payload)
-            claim = claim_arm(jobs, attempt_id, session, fresh=fresh)
+        claim = _settled_arm(path) or claim_arm(jobs, attempt_id, session, fresh=fresh)  # see `registry_launch`
         if isinstance(claim, ArmRefusal):
             refusal = refusal or claim
             continue
@@ -775,7 +769,7 @@ def _gate_due_attempt(launches: list[Launch], scans: dict[str, tuple[float, int]
             state = record.get("state")
             if state == "pending" or (state in {"claimed", "sent-ambiguous"}
                                       and not pending_delivery.claim_is_live(record, now)):
-                due = due or sorted(mine)[0]
+                due = due or (None if _told(root, _key, record, members[0].jobs) else sorted(mine)[0])
             elif state in {"claimed", "sent-ambiguous"}:
                 next_deadline = min(next_deadline, record["claim_deadline_ns"])
         scans[directory] = (mtime, next_deadline)
@@ -853,9 +847,9 @@ def _write_arm(path: Path, record: dict[str, Any]) -> None:
 
 
 def _gate_record_open(jobs: Path, session: str, delivery_id: object) -> bool:
-    """Whether the gate record a spent wake announced is still open.
+    """Whether the gate record a spent wake announced is still open and not in the session's conversation.
 
-    Only a record that was read and carries a closed state counts as closed.
+    Only a record that was read and carries a closed state, or that conversation holds (`_told`), counts as closed.
     An unnamed, unreadable, or *missing* record counts as open (review R1 B2:
     `pending_delivery.read` returns None for a missing file, and treating
     that as closed re-armed a waiter with no closing evidence)."""
@@ -869,29 +863,19 @@ def _gate_record_open(jobs: Path, session: str, delivery_id: object) -> bool:
         return True
     if not isinstance(record, dict):
         return True
-    return record.get("state") in pending_delivery.OPEN_STATES
+    return record.get("state") in pending_delivery.OPEN_STATES and not _told(root, session, record, jobs)
 
 
-def _settle_answered_gate(path: Path, jobs: Path, session: str, payload: object) -> None:
-    """Close the gate record a spent wake announced once the model has answered it.
+def _told(root: Path, recipient_key: str, record: dict, jobs: Path) -> bool:
+    """Whether the recipient's conversation holds this gate or notice already, answered or not yet.
 
-    The command that calls this hook is such an answer. The hook that also settles it runs beside this one, and the
-    boundary they share may be the last before the gate is answered, so the arm must not depend on which is first."""
+    It then waits for no carrier: a model reply closes it, and neither it nor a turn that died before one keeps the
+    completion from being waited for."""
 
-    arm = _read_arm(path)
-    if (arm or {}).get("state") != "gate-wake-sent":
-        return
-    try:
-        from dispatch_recipient_receipt import settle_native_receipt
-        from dispatch_session_sweep import claude_hook_evidence
-        root = jobs.resolve(strict=False).parent
-        storage = (_row_metadata(jobs, arm.get("attempt_id")) or {}).get("parent_sid") or session
-        record = pending_delivery.read(root, storage, arm["gate_delivery_id"])
-        if record is not None and record.get("state") in pending_delivery.OPEN_STATES:
-            settle_native_receipt(root, storage, "claude", session, record, claude_hook_evidence(payload, session),
-                                  acked_by=f"native-receipt:claude:{session}")
-    except (OSError, KeyError, TypeError, ValueError, pending_delivery.PendingDeliveryError):
-        pass   # it stays open, and the next boundary looks again
+    if not int(record.get("attempts") or 0):
+        return False
+    from peer_steward_native import received_by_a_holder
+    return received_by_a_holder(root, recipient_key, record, jobs)
 
 
 def _row_metadata(jobs: Path, attempt_id: object) -> dict[str, str] | None:
@@ -1963,7 +1947,8 @@ def _open_gate_pending(launch: Launch) -> bool:
     waiting for a carrier? `pending`, or a lease another carrier let expire.
     The hook's interval and one-wake boundary govern its work; earlier failed
     claims do not cancel delivery responsibility.
-    A live claim by the sweep is left alone -- it acks within its own turn.
+    A live claim by the sweep is left alone -- it acks within its own turn. One the
+    session's conversation holds already waits for the model, not for a carrier.
 
     The recipient directory is only scanned when its mtime moved since the
     last probe -- a record being created, claimed or acked rewrites a file in
@@ -1992,13 +1977,11 @@ def _open_gate_pending(launch: Launch) -> bool:
                 and launch.attempt_id not in (record.get("attempt_ids") or [])):
             continue
         state = record.get("state")
-        if state == "pending":
-            return True
-        if state in {"claimed", "sent-ambiguous"}:
-            if not pending_delivery.claim_is_live(record, now):
-                return True
+        if state != "pending" and pending_delivery.claim_is_live(record, now):
             deadline = record["claim_deadline_ns"]
             _PROBE_NEXT_DEADLINE_NS[key] = min(_PROBE_NEXT_DEADLINE_NS.get(key, deadline), deadline)
+        elif not _told(root, recipient_key, record, launch.jobs):
+            return True
     return False
 
 

@@ -27,6 +27,8 @@ MARKER_RE = re.compile(r"HEARTING_RECEIPT_V1\s+(delivery-[A-Za-z0-9._-]{1,128})\
 MARKER_LINE_RE = re.compile(r"HEARTING_RECEIPT_V1 (delivery-[A-Za-z0-9._-]{1,128}) ([0-9a-f]{64})")
 _RUNTIME_COPY_END_RE = re.compile(
     r"\n\(runtime-from: [^\n]*; ref=[0-9a-f]{32}\)\s*(?:</pasted_content[^>\n]*>\s*)?\Z")
+# What Claude Code writes for a command it runs itself (`/compact`, `!ls`): no prompt a turn takes.
+_OWN_COMMAND_RE = re.compile(r"\s*<(?:command|local-command|bash)-")
 OPENCODE_MARKER_LINE_RE = re.compile(
     r"(?m)^HEARTING_RECEIPT_V1 (delivery-[A-Za-z0-9._-]{1,128}) ([0-9a-f]{64})$"
 )
@@ -52,8 +54,11 @@ LEGACY_COMPLETION_RE = re.compile(
 # Added to a carrier's in-memory copy only: the stored immutable identity
 # behind a view whose receipt the carrier projected (e.g. a settled parent close).
 IDENTITY_KEY = "_immutable_identity"
-# ``settle_native_receipt``'s reason for a receipt that is in the conversation with no model reply after it yet.
-UNANSWERED = "native-receipt-unanswered"
+# ``settle_native_receipt``'s reasons for a receipt no model reply follows yet: in the conversation, or in a prompt
+# on its way there (``_waits_with_its_prompt``), which no turn has been given.
+UNANSWERED, WAITING = "native-receipt-unanswered", "native-receipt-waits-with-its-prompt"
+# The send source of what a Claude prompt hook added to a prompt (``_waits_with_its_prompt``).
+PROMPT_SEND_SOURCE = "prompt-context-rendered"
 # The hooks whose added context carries records. ``SessionStart`` only shows what the next prompt carries.
 _CARRYING_HOOKS = frozenset({"UserPromptSubmit", "PostToolUse", "PostToolUseFailure"})
 SOURCE_BY_HARNESS = {
@@ -323,17 +328,20 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
     A Stop-hook notification that arrived while the model was working is attached
     to the running turn as a ``queued_command`` record instead of a user event;
     that record is the same native receipt. So are the context a prompt or tool hook
-    added (``hook_additional_context``) and the copy a Hearting shell typed.
+    added (``hook_additional_context``) and the copy a Hearting shell typed, at rest or while a turn ran.
 
     ``bindings`` are the receipts a later model reply follows, ``unanswered`` those none
     follows yet. A piece of a response that had begun before the receipt is no reply to it
     (a tool hook's context lands between two pieces of one response). ``replied_at`` is when
-    the last response began, as the transcript has it.
+    the last response began and ``passed_at`` when the newest prompt before the last turn was taken, as the
+    transcript has them.
     """
     if not isinstance(session_id, str) or not session_id or not isinstance(events, list):
         return None
     texts, waiting, replies, replied_at = [], [], set(), None
+    passed_at, prompted_at, turn_over = "", "", True
     for event in events:
+        turn_over = turn_over or isinstance(event, dict) and event.get("type") == "assistant" and not event.get("isSidechain")
         reply = _claude_reply_id(event, session_id)
         if reply is not None:
             if reply not in replies:
@@ -350,6 +358,8 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
                 head = _stop_feedback_head(attachment.get("prompt"))
                 if head:
                     waiting.append(head)
+            elif isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+                waiting += filter(None, [_typed_copy(_text_content(attachment.get("prompt")))])
             elif (isinstance(attachment, dict) and attachment.get("type") == "hook_additional_context"
                     and attachment.get("hookEvent") in _CARRYING_HOOKS):
                 content = attachment.get("content")
@@ -362,6 +372,10 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else event.get("content")
         text = _text_content(content)
+        if text and not (event.get("isMeta") or event.get("isCompactSummary") or _OWN_COMMAND_RE.match(text)):
+            if turn_over:   # prompts written one after another were taken together
+                passed_at, turn_over = prompted_at, False
+            prompted_at = max(prompted_at, str(event.get("timestamp") or ""))
         legacy_feedback = event.get("summary") == "Stop hook feedback"
         # A Stop `block` reason Claude Code put in the conversation: the meta
         # user message it continues with, or keeps in history past its cap.
@@ -383,6 +397,7 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
     # Marker-free feedback of older releases is matched by its text alone, wherever it stands.
     return {**_evidence("claude", session_id, "claude-transcript", texts + waiting),
             "bindings": _markers(texts), "unanswered": _markers(waiting), "replied_at": replied_at,
+            "passed_at": passed_at,
             "turn_running": _claude_turn_running(events, session_id)}
 
 
@@ -766,6 +781,20 @@ def release_unsubmitted_claim(root, storage, record, claim_owner, session, **kwa
         return None
 
 
+def _waits_with_its_prompt(record: dict, evidence: dict) -> bool:
+    """Whether this conversation's prompt hook put the record into a prompt that is not written yet.
+
+    Claude Code runs that hook when a prompt is typed, or for one after another of those that waited together, and
+    writes the prompts and what the hooks added only when it takes them: at a tool's end, or with the next turn
+    (12-23: up to 25 minutes later). Until then the record is as good as there. A later prompt may pass the waiting
+    one by a turn (6 of 11,690), and it is written in that turn or at its end: a second later turn without it shows
+    that its prompt was dropped."""
+    timeline = record.get(pending.TIMESTAMP_PROVENANCE_FIELD) or {}
+    return (record.get("state") == "sent-ambiguous" and timeline.get("last_send_source") == PROMPT_SEND_SOURCE
+            and str(timeline.get("last_send_event_id")).startswith(str(evidence.get("session_id")) + ":")
+            and evidence.get("passed_at", "~") <= str(timeline.get("last_send_at_utc")))
+
+
 def settle_native_receipt(root: str | Path, storage_recipient: str,
                           receiving_harness: str, receiving_session: str,
                           record: dict, evidence: dict | None, *,
@@ -799,6 +828,8 @@ def settle_native_receipt(root: str | Path, storage_recipient: str,
         if not isinstance(bindings, (list, tuple, set)) or expected_binding not in bindings:
             if expected_binding in (evidence.get("unanswered") or ()):
                 result.update(received=True, reason=UNANSWERED)
+            elif _waits_with_its_prompt(record, evidence):
+                result.update(received=True, reason=WAITING)
             return result
         current = pending.read(Path(root), storage_recipient, delivery_id)
         if current is None or pending.received_ack_identity(

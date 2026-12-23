@@ -458,13 +458,13 @@ def settle_tool_boundary_records(session_id, batches, shown, payload=None):
     if str(_UTILITIES_DIR) not in sys.path:
         sys.path.insert(0, str(_UTILITIES_DIR))
     from dispatch_session_sweep import (
-        CONTEXT_SEND_SOURCE, ack_delivered, claude_hook_evidence, hold_stop_sends, release_claims)
+        TOOL_SEND_SOURCE, ack_delivered, claude_hook_evidence, hold_stop_sends, release_claims)
     if not shown:
         release_claims(session_id, batches, _CLAUDE_RECIPIENT_KIND,
                        reason="claude-tool-boundary-unshown")
         return
     if claude_hook_evidence(payload, session_id) is not None:
-        hold_stop_sends(session_id, batches, _CLAUDE_RECIPIENT_KIND, source=CONTEXT_SEND_SOURCE)
+        hold_stop_sends(session_id, batches, _CLAUDE_RECIPIENT_KIND, source=TOOL_SEND_SOURCE)
         return
     for root, records in batches:
         with contextlib.suppress(Exception):

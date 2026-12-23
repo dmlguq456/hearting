@@ -812,7 +812,7 @@ def sweep_deliver(
         deadline_ns=deadline_ns)
     settle_only = addressed.settle_only
     addressed = [{**record, NOTICE_CONTEXT_KEY: notice_context} for record in addressed]
-    from dispatch_recipient_receipt import settle_native_receipt
+    from dispatch_recipient_receipt import WAITING, settle_native_receipt
     harness = ("claude" if recipient_kind.startswith("claude") else
                "codex" if recipient_kind.startswith("codex") else
                "opencode" if recipient_kind.startswith("opencode") else "")
@@ -917,8 +917,9 @@ def sweep_deliver(
         storage_key = current[STORAGE_KEY]
         delivery_id = current["delivery_id"]
         observed_evidence.clear()
-        if settle_observed(current)["received"]:
-            if received_out is not None:
+        seen = settle_observed(current)
+        if seen["received"]:
+            if received_out is not None and seen["reason"] != WAITING:
                 received_out.append(current)
             continue
         if is_completion_record(current) and (defer_completions or defer_woken and str(
@@ -2054,8 +2055,8 @@ def release_claims(session_id: str, batches, recipient_kind: str, *, reason: str
 
 # The send source a Claude Stop `block` reason leaves on each record it showed.
 CLAUDE_STOP_SEND_SOURCE = "claude-stop-block"
-# The send source a prompt or tool hook's context leaves.
-CONTEXT_SEND_SOURCE = "prompt-context-rendered"
+# The send source a tool hook's context leaves; a prompt hook's is ``PROMPT_SEND_SOURCE``.
+TOOL_SEND_SOURCE = "tool-context-rendered"
 # A handed-back record is claimable again after the courier retry base delay.
 STOP_RELEASE_SETTLE_SECONDS = pending_delivery.COURIER_RETRY_BASE_SECONDS
 
@@ -2125,9 +2126,9 @@ def hold_stop_sends(session_id: str, batches, recipient_kind: str, *,
     cap), and the turn may die before the model replies (a usage limit), so printing
     is not the model reading it. Each shown record
     stays this process's open claim as ``sent-ambiguous`` with ``source`` as its
-    send source; :func:`settle_stop_sends` ACKs it once the session's native
-    record holds its receipt and a reply after it, or hands it back at a new prompt
-    that finds it in no conversation. A record that cannot be held
+    send source and the session in its send event; :func:`settle_stop_sends` ACKs it
+    once the session's native record holds its receipt and a reply after it, or hands it
+    back at a new prompt that finds it in no conversation. A record that cannot be held
     is handed back pending now (shown twice rather than marked unseen received).
     """
     owner_prefix = f"session-sweep:{recipient_kind}:{os.getpid()}:"
@@ -2144,7 +2145,7 @@ def hold_stop_sends(session_id: str, batches, recipient_kind: str, *,
                         or not isinstance(owner, str) or not owner.startswith(owner_prefix)):
                     continue
                 identity = pending_delivery.received_ack_identity(fresh, storage, delivery_id)
-                event_id = hashlib.sha256((delivery_id + "\0" + owner).encode("utf-8")).hexdigest()
+                event_id = session_id + ":" + hashlib.sha256((delivery_id + "\0" + owner).encode("utf-8")).hexdigest()[:32]
                 pending_delivery.record_send(root, storage, delivery_id, source=source,
                                              event_id=event_id, expected_identity=identity)
                 pending_delivery.mark_sent_ambiguous(root, storage, delivery_id, claim_owner=owner,
@@ -2162,9 +2163,10 @@ def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
     ``evidence``, this session's native Claude record read at this boundary: the model read
     it. One without the reply stays held. A record not found there stays held within the turn and is
     looked for again at the next boundary; at a new prompt (``new_prompt``) it
-    is handed back pending so this boundary shows it again.
+    is handed back pending so this boundary shows it again. One a prompt's context showed is
+    handed back at any boundary once that prompt is known to be dropped; until then it waits there.
     """
-    from dispatch_recipient_receipt import settle_native_receipt
+    from dispatch_recipient_receipt import PROMPT_SEND_SOURCE, settle_native_receipt
     settled = released = 0
     for root in dict.fromkeys(roots):
         if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
@@ -2177,9 +2179,9 @@ def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
         except Exception:  # noqa: BLE001 - left for the lease
             continue
         for record in records:
-            timeline = record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
+            source = (record.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}).get("last_send_source")
             if (record.get("state") != "sent-ambiguous"
-                    or timeline.get("last_send_source") not in {CLAUDE_STOP_SEND_SOURCE, CONTEXT_SEND_SOURCE}):
+                    or source not in {CLAUDE_STOP_SEND_SOURCE, TOOL_SEND_SOURCE, PROMPT_SEND_SOURCE}):
                 continue
             storage = record.get(STORAGE_KEY) or session_id
             delivery_id = record["delivery_id"]
@@ -2187,7 +2189,7 @@ def settle_stop_sends(session_id: str, roots, recipient_kind: str, evidence, *,
                 if settle_native_receipt(root, storage, "claude", session_id, record, evidence,
                                          acked_by=f"native-receipt:claude:{session_id}")["received"]:
                     settled += 1
-                elif new_prompt:
+                elif new_prompt or source == PROMPT_SEND_SOURCE and evidence is not None:
                     pending_delivery.release_claim(
                         root, storage, delivery_id, claim_owner=record.get("claim_owner"),
                         failure_reason=f"claude-stop-not-received:{time.time_ns()}",
@@ -2444,6 +2446,7 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
 
     acked = 0
     acknowledged: list[dict] = []
+    from dispatch_recipient_receipt import PROMPT_SEND_SOURCE
     for record in records:
         try:
             storage = record.get(STORAGE_KEY) or session_id
@@ -2451,7 +2454,7 @@ def ack_delivered(root: Path, session_id: str, records: list[dict], *, acked_by:
             try:
                 event_id = hashlib.sha256((delivery_id + "\0" + acked_by).encode("utf-8")).hexdigest()
                 pending_delivery.record_send(root, storage, delivery_id,
-                    source=CONTEXT_SEND_SOURCE, event_id=event_id)
+                    source=PROMPT_SEND_SOURCE, event_id=event_id)
             except (pending_delivery.PendingDeliveryError, OSError):
                 pass  # Timestamp observation is advisory; it never withholds an exact ACK.
             updated = pending_delivery.ack(root, storage, delivery_id, acked_by=acked_by)
@@ -2645,7 +2648,8 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                     # Loaded only once an open completion of an earlier session exists: the common
                     # prompt has none, and this module is the heavier import.
                     from dispatch_completion_join import current_attempt_row, is_recorded_parent_runtime
-                    from dispatch_recipient_receipt import UNANSWERED, conversation_evidence, settle_native_receipt
+                    from dispatch_recipient_receipt import (
+                        UNANSWERED, WAITING, conversation_evidence, settle_native_receipt)
                     row = current_attempt_row(jobs, attempts[0])
                     meta = row.metadata if row is not None else {}
                     if (row is None or row.status != "done" or meta.get("parent_sid") != previous_sid
@@ -2666,7 +2670,7 @@ def replaced_session_notices(roots, session_id: str, *, env=None, deadline_ns: i
                             conversation_evidence("claude", previous_sid, record, previous_sid,
                                                   cwd=str(meta.get("parent_cwd") or "")),
                             acked_by=f"native-receipt:claude:{previous_sid}")
-                        if read["received"] and read["reason"] != UNANSWERED:
+                        if read["received"] and read["reason"] not in {UNANSWERED, WAITING}:
                             continue
                     received = carried and _receipt_shown_here(evidence, session_id, record, previous_sid)
                     found.append(ReplacedSessionNotice(
