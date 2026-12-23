@@ -271,6 +271,29 @@ class SpecPublicationReadTest(PT.ProducerTestBase):
         self.assertEqual(repeat["shared_reference_revision_id"], again["shared_reference_revision_id"])
         self.assertEqual(self.latest_file("c/prd.md"), PRD.replace(b"first", b"changed"))
 
+    def test_a_publisher_killed_while_writing_its_journal_does_not_block_the_next_ones(self):
+        killed, other = self.author(b"first", b"changed"), self.author(b"second", b"other")
+        journals = P.shared_journal_path(self.root, "any").parent
+        fdopen = os.fdopen
+        def die_on_the_journal(*args, **kwargs):
+            if any(journals.glob("*")):
+                os._exit(9)     # created, nothing written, no handler runs
+            return fdopen(*args, **kwargs)
+        child = os.fork()
+        if not child:
+            try:
+                with mock.patch.object(os, "fdopen", die_on_the_journal):
+                    self.admit(killed)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 9)
+        self.assertEqual(self.reference()["latest_revision_id"], self.first)
+        for cycle in (other, killed):
+            self.assertEqual(self.admit(cycle)["status"], "admitted")
+        self.assertEqual(len(self.reference()["revisions"]), 3)
+        self.assertEqual(self.latest_file("c/prd.md"),
+                         PRD.replace(b"first", b"changed").replace(b"second", b"other"))
+
 
 if __name__ == "__main__":
     unittest.main()

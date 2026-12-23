@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
+import dispatch_registry_cache
 from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
@@ -401,6 +402,8 @@ def bind_live_parent(h, args, action: str, *, jobs: Path,
 
 def bind_entry(h, args, argv: list[str]) -> int | None:
     """Reconcile the launch lifecycle and validate the retry evidence and worktree path."""
+    # A launch asks the registry many times; it keeps the generation it read.
+    dispatch_registry_cache.hold_registry()
     args.replacement_input_argv = h.frame_repository.durable_argv(argv[1:])
     # parent_sandbox is used here only to tighten the override gate, never to
     # loosen it, so consuming it before the tuple-validity check is safe even

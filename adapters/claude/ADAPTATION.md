@@ -105,6 +105,10 @@ claude mcp add design --scope user -- node ~/.claude/tools/design-mcp/server.js
 cd ~/.claude/tools/design-mcp && npm run smoke
 ```
 
+The install and every update prepare the packages and the browser it needs
+(`tools/design-mcp/README.md`); never run `npm install` in this path, which is a
+sealed release.
+
 Portable capability specs refer to this as the runtime design harness. The
 Claude adapter owns the concrete MCP command, `~/.claude/tools/design-mcp`
 runtime path, and any Claude-specific preview/screenshot/console wiring.
