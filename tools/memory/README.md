@@ -586,12 +586,19 @@ transcript reader marks those lines (`sessions[].own`): the harness recorded the
 (Claude `origin.kind` and `promptSource`, Codex `content_item_kinds`; OpenCode files its own text under other
 types), and the row is one line without markup, a quotation mark, code, or a speaker's name before the words. A row
 of several lines never counts, since a Codex record marks no paste and the others only one of four lines or more; nor
-does an answer, whose words the agent wrote. A single line pasted bare, or typed into the window by a tool that leaves no sender mark,
-looks typed: there the worker's judgment is the only check. Anything short of
-that is written for the project as before and the reason is in the result's `common_declined`. A common rule changes
-only by its id (a `source_key` is ignored: two projects may pick one name for two rules) and keeps its labels; one
-without a key (a correction, an older preference) is replaced only while it is as the worker read it and by words
-said later. `mem tidy-undo` treats a common rule like any other: a rule changed since, by any project's session, stays.
+does an answer, whose words the agent wrote, or a line Hearting types into a window itself. A single line pasted bare,
+or typed there by another tool that leaves no sender mark, still looks typed.
+
+The rule's own text, its headline included, must come from the line it quotes: at least a quarter of its words stand
+there (Hangul by pairs of syllables), and no word of it begins only in a text that may be someone else's, a `[peer]` row
+or a `[user]` row not marked as typed. A change of a kept rule does not count the words that rule already had. Someone
+else's text put in other words is not recognised; there the quarter and the worker's judgment remain.
+
+Anything short of that is written for the project as before and the reason is in the result's `common_declined`
+(`body-not-from-that-line` when the text is not the line's). A common rule changes only by its id (a `source_key` is
+ignored: two projects may pick one name for two rules) and keeps its labels; one without a key (a correction, an older
+preference) is replaced only while it is as the worker read it and by words said later. `mem tidy-undo` treats a common
+rule like any other: a rule changed since, by any project's session, stays.
 `common_rules` (at most 10, nearest to the user's own lines) take their places from the 60 of `existing_records`.
 
 `"search_only": "done"` on an add or supersede stores the tag `reach:search-only:done` on the record of a finished
