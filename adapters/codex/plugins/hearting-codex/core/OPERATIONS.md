@@ -1757,6 +1757,11 @@ denied same-UID parents only, carries another attempt's tag, names this attempt 
 born after this attempt's leader (another task's sandbox). It still waits when any process on
 that walk, the ancestor included, is a zombie, is exiting or may have adopted it (a PID-namespace
 init or a Hearting subreaper), and when the ancestor's task is older than this attempt.
+A denied process that lives outside the user namespace recorded at launch (`launch_user_ns`) is
+outside the attempt when this observer is in that same one (a terminal server under `bwrap` beside
+ordinary logins), because a process enters only namespaces below its own; its
+`/proc/<pid>/uid_map` stays readable and shows it. An attempt launched outside and judged from
+inside, a row without the record, and a process whose namespace maps the same ids still wait.
 A worker's governor adopts its orphans (child subreaper) without waiting for them; ending with
 no child left, it writes `lineage_empty=<pid>:<pid_start>` on its row (skipped after a brief
 try while the registry lock stays busy), and a denied environment
