@@ -113,6 +113,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 import pickle
 import re
@@ -164,7 +165,7 @@ RESULT_LATE_SECONDS = 120.0                 # a shared folder may show a result 
 WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unreadable', 'mismatch', 'held',
                           'deferred-record', 'deferred-copy', 'deferred-lock', 'deferred-error',
                           'inbox-waiting', 'inbox-missing', 'inbox-other', 'inbox-unreadable', 'inbox-paused',
-                          'inbox-no-plain', 'inbox-write', 'inbox-stalled', 'inbox-unread'})
+                          'inbox-no-plain', 'inbox-write', 'inbox-stalled', 'inbox-placing', 'inbox-unread'})
 # A refusal keeps Cairn's own code in `reason`; these two words name exit 2 and 4 when it gives none
 # (and were the `reason` of a refusal recorded before).
 FIX_REASONS = frozenset({'usage', 'rejected'})
@@ -1082,7 +1083,9 @@ class Inbox:
     INBOX_SECONDS for all of it together, then touches it no more (`stalled`)
     and leaves the registration waiting. A placement cut off so keeps the
     registration's lock until it ends, so no other command places the same one
-    beside it, and it says in the record when it did finish.
+    beside it, and it says in the record when it did finish. It is said to be
+    going on (`inbox-placing`) when the folder answered within the last quarter
+    of that wait, else not answering (`inbox-stalled`).
     """
 
     def __init__(self, setting: dict):
@@ -1090,6 +1093,7 @@ class Inbox:
         self.blocked_folders = setting['blocked_folders']
         self.left = INBOX_SECONDS
         self._look: dict | None = None
+        self._heard = memoryview(mmap.mmap(-1, 8)).cast('d')       # last answer while placing; the child writes it
 
     @property
     def stalled(self) -> bool:
@@ -1272,14 +1276,25 @@ class Inbox:
             return {'state': 'pending', 'reason': 'inbox-write'}
         noted = {**{k: v for k, v in record.items() if k not in ANSWER_KEYS}, **waiting, 'placed': placed}
         store.write({**noted, 'reason': 'waiting'})
+        self._hear()                                # the folder has just answered
         try:
             return {**waiting, 'placed': self._touch(lambda: self._place(noted, store), keep=held, linger=True)}
         except (OSError, _Stalled) as exc:
             now = _of_attempt(store, noted)         # it may stand there already, its child only not back
             if now and _placed(now):
                 return {**waiting, 'placed': now['placed']}
-            return {'state': 'pending', **({'reason': 'inbox-stalled', 'placed': placed} if isinstance(exc, _Stalled)
-                                           else {'reason': 'inbox-write'})}
+            if not isinstance(exc, _Stalled):
+                return {'state': 'pending', 'reason': 'inbox-write'}
+            answering = time.monotonic() - self._heard[0] < INBOX_SECONDS / 4
+            return {'state': 'pending', 'reason': 'inbox-placing' if answering else 'inbox-stalled', 'placed': placed}
+
+    def _hear(self) -> None:
+        self._heard[0] = time.monotonic()
+
+    def _heard_each(self, chunks):
+        for chunk in chunks:
+            yield chunk
+            self._hear()
 
     def _there(self, rid: str) -> bool:
         try:
@@ -1331,10 +1346,13 @@ class Inbox:
                     if parts[:depth] not in folders:
                         with _below(top, parts[:depth - 1]) as parent:
                             _make_folder(parts[depth - 1], parent)
+                        self._hear()
                         folders[parts[:depth]] = None
                 with _below(top, parts[:-1]) as parent:
-                    if _put(parent, parts[-1], _copy_chunks(copy.joinpath(*parts))) != (row['sha256'], row['bytes']):
+                    chunks = self._heard_each(_copy_chunks(copy.joinpath(*parts)))
+                    if _put(parent, parts[-1], chunks) != (row['sha256'], row['bytes']):
                         raise Deferred('copy', copy)
+                self._hear()
             _put(top, ENVELOPE, [_dump({
                 'schema': BUNDLE_SCHEMA, 'inbox_id': placed['inbox_id'], 'host': self.host,
                 'registration_id': record['registration_id'], 'attempt': placed['attempt'], 'sent_at': _utc(),
@@ -1343,6 +1361,7 @@ class Inbox:
             for parts in reversed(folders):
                 with _below(top, parts) as folder:
                     _sync_folder(folder)
+                self._hear()
             _sync_folder(top)
         finally:
             os.close(top)
@@ -1969,6 +1988,8 @@ def line(info: dict, t) -> str | None:
     elif state in ('pending', 'fixing') and reason == 'held':
         # Another command holds it: what that command meets (maybe a refusal) decides, so no "tried again".
         text = t('show.cairn.held', which=which)
+    elif state in ('pending', 'fixing') and reason == 'inbox-placing':      # it goes on: no "tried again"
+        text = t('show.cairn.placing', which=which, reason=_why(info, t))
     elif state in ('pending', 'fixing', 'deferred'):
         why = _why(info, t)
         text = t('show.cairn.pending' if state != 'deferred' else 'show.cairn.hand_again', which=which, reason=why)
@@ -2003,6 +2024,8 @@ def earlier_line(info: dict, page: str, t) -> str | None:
     elif state == 'unsent':
         what = t('show.cairn.earlier.unsent', reason=t('show.cairn.why.' + (
             reason if reason in UNSENT_REASONS else 'unreadable-source')))
+    elif state in ('pending', 'fixing') and reason == 'inbox-placing':
+        what = t('show.cairn.earlier.placing', reason=_why(info, t))
     elif state in ('pending', 'fixing', 'deferred'):
         what = t('show.cairn.earlier.pending', reason=_why(info, t))
     else:
