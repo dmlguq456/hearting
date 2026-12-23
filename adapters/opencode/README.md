@@ -36,7 +36,10 @@ service catalog observation and records the original request in the receipt.
 V2's shared service owns credentials, configuration,
 sessions, permissions, and tool execution. Dispatch clients use the normal
 service discovery path without linking or copying `opencode.db`; V1 retains
-its isolated worker home and read-only legacy auth link. For V2 Go usage,
+its isolated worker home and read-only legacy auth link. A V1 worker home links
+the plugin packages the user's OpenCode home has finished installing
+(`node_modules` with a lock that names every declared package), so a launch does
+not wait for OpenCode to install them again. For V2 Go usage,
 Hearting reads the active OpenCode OAuth first, then an OpenCode Go API key
 only when that OAuth credential is absent, with legacy auth.json as the
 compatibility tier. A present credential rejection is never bypassed.
