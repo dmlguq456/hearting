@@ -242,9 +242,10 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-# They wait for the file server. Measured on a 406-campaign root whose attributes had expired
-# (2026-12-24): a reconcile took 5.5-7.4s with 8 and 3.1-3.3s with 32.
-_READERS = 32
+# They wait for the file server. Opens a second there (2026-12-24): 13,700 with 8, 24,000 with 16,
+# 36,700 with 32, and 29,900 with 64, where another process's open takes three times as long.
+# 16, so that two scans at once stay at 32.
+_READERS = 16
 
 
 def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:

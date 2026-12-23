@@ -1033,9 +1033,9 @@ class ConcurrentReadTest(ProducerTestBase):
             rows = store._campaigns_by_key(self.root, "beta")
         self.assertEqual([row["key"] for row in rows], ["beta"])
 
-    def test_a_scan_has_32_reads_waiting_at_once(self):
+    def test_a_scan_has_16_reads_waiting_at_once(self):
         import artifact_producer_store as store
-        read = self.meeting(lambda item: item, 32, lambda item: True)
+        read = self.meeting(lambda item: item, 16, lambda item: True)
         self.assertEqual(store._read_many(read, range(64)), list(range(64)))
 
 
