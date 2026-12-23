@@ -17,7 +17,8 @@ surface; it never answers on the person's behalf.
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
 id closes, every other question and draft stays. A question whose asking session ended with no
 live successor (ownerless) can also be closed by another session or by a person at a shell; who
-closed it stays on its record. Nothing closes by itself.
+closed it stays on its record, and an answer it has not received yet is withdrawn with it. While
+the end cannot be verified the close is refused as that. Nothing closes by itself.
 
 ``hearting run questions ask TEXT --choice A --choice B --multi`` lets several be chosen
 (12-11): ``answer ID --choice 1 --choice 3`` sends them, as the panel's popup and Fleet do,
