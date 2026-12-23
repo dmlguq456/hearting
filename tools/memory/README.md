@@ -184,8 +184,13 @@ a project's own memories are read (`project_names` in `mem_base.py` is the one p
   preference starts a new record under the remote, because its new words would otherwise be written under the label.
 - **A copy of the folder** has the same label, so both read those memories, and what one of them closes is closed for
   both. What a copy with its own remote stores is seen only there.
-- Inferred topics and parts (`mem structure`, notes on shown lines), `mem duplicates` and session tidy stay with the one
-  name, so `mem topics <topic>` lists the label's memories under "other".
+- Inferred topics and parts (`mem structure`, notes on shown lines) and `mem duplicates` stay with the one name, so
+  `mem topics <topic>` lists the label's memories under "other".
+- Session tidy stays with the one name as well: its worker is not shown the label's memories, so it neither changes nor
+  closes them, and a text it adds that already stands under the label is stored again under the remote.
+  `curate-snapshot`, read before a manual cleanup, lists both, since the commands that follow it take both.
+- The label is left out where the folder does not say which repository git answered for: in a bare repository kept inside
+  a labelled one, and while `GIT_DIR` or `GIT_COMMON_DIR` is set.
 - Path names are not read along. `mem reattribute --folder --apply` still moves them, and the label's memories too, in
   two steps, through the label (or a name made from the address), because every release accepts that; the printed
   `--undo` takes them back to that name in the middle, and the same command brings them to the address again. Do not

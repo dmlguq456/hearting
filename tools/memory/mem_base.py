@@ -200,19 +200,35 @@ def _folder_label(folder):
         return ""
 
 
-def _repository_label(cwd):
-    """The label on top of the repository ``cwd`` is in (a worktree's main repository), or ''.
+def _is_git_directory(path):
+    """Whether git itself takes ``path`` for a git directory; a bare repository is one."""
+    return all(os.path.exists(os.path.join(path, name)) for name in ("HEAD", "objects", "refs"))
 
-    Reads the files git reads, so naming a project takes no further git call. Nothing here raises.
+
+def _repository_label(cwd):
+    """The label on top of the repository git finds from ``cwd`` (a worktree's main repository), or ''.
+
+    Reads the files git reads, in git's order, so naming a project takes no further git call. A label of
+    any other repository would show another project's memories, so in doubt there is none. Nothing here raises.
     """
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_COMMON_DIR"):
+        return ""       # the environment names the repository, not the folder
     try:
         here = Path(cwd).resolve()
-        top = next(folder for folder in (here, *here.parents) if _is_repository(folder))
-        git = top / ".git"
-        if git.is_file():
-            git = top / git.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
-            if (git / "commondir").is_file():
-                git = git / (git / "commondir").read_text(encoding="utf-8").strip()
+        for top in (here, *here.parents):
+            git = top / ".git"
+            if git.is_file():
+                git = top / git.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+                if (git / "commondir").is_file():
+                    git = git / (git / "commondir").read_text(encoding="utf-8").strip()
+                break
+            if _is_git_directory(git):
+                break
+            if _is_git_directory(top):      # a bare repository, or a folder inside ``.git``
+                git = top
+                break
+        else:
+            return ""
         git = git.resolve()
         return _folder_label(git.parent if git.name == ".git" else top)
     except Exception:

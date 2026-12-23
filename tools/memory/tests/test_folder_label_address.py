@@ -19,6 +19,7 @@ from test_folder_label_move import LABEL, MARK, LabelledFolders
 UTILITIES = Path(__file__).resolve().parents[3] / "utilities"
 sys.path.append(str(UTILITIES))
 import mem_base  # noqa: E402
+from test_tidy_common_rules import CommonRuleCase, claude  # noqa: E402
 
 ADDRESS = "git:example.invalid/team/docs"
 KEPT = "id:" + LABEL
@@ -195,6 +196,29 @@ class ReadTest(AddressCase):
         self.assertTrue(self._sees("a", kept, "orchid"))
         self.assertFalse(self._sees("a", by_path, "orchid"))
 
+    def test_a_repository_the_folder_does_not_name_never_reads_its_label(self):
+        kept = self.add("orchid promise to send the venue list is still open", rtype=PROMISE)
+        give_address(self.folder)
+        self.assertTrue(self._sees("a", kept, "orchid"))
+        bare = self.folder / "tool.git"         # it has no .git of its own: git answers for the folder itself
+        git(self.folder, "init", "--bare", str(bare))
+        git(bare, "remote", "add", "origin", "git@example.invalid:team/tool.git")
+        self.assertEqual(self._keys(bare), ["git:example.invalid/team/tool"] * 2)
+        for folder in (bare, bare / "refs"):
+            self.assertFalse(self._sees("a", kept, "orchid", cwd=folder))
+        other = self.root / "other"
+        other.mkdir()
+        give_address(other, "other")
+        plain = self._environment
+        for name in ("GIT_DIR", "GIT_COMMON_DIR"):
+            with self.subTest(name):
+                self._environment = lambda *a, **k: {**plain(*a, **k), name: str(other / ".git")}
+                try:
+                    self.assertEqual(self._keys(self.folder), ["git:example.invalid/team/other"] * 2)
+                    self.assertFalse(self._sees("a", kept, "orchid"))
+                finally:
+                    self._environment = plain
+
     def test_the_label_costs_no_git_call(self):
         self.add("orchid promise to send the venue list is still open", rtype=PROMISE)
         give_address(self.folder)
@@ -299,6 +323,56 @@ class ChangeTest(AddressCase):
         self.assertEqual(self._records("a"), self._records("b"))
 
 
+class TidyTest(CommonRuleCase):
+    """A session tidy stays with the one name, in what its worker is shown and in what it may change."""
+
+    def setUp(self):
+        super().setUp()
+        (self.here / MARK).write_text(LABEL + "\n")
+        self.kept = {body: self.seed(rtype, body, scope="project") for rtype, body in (
+            (PROMISE, "orchid promise to send the venue list is still open"),
+            ("decision", "orchid tables put the date in the first column of every page and keep the short title at the top, "
+                         "then the seats"),
+            ("decision", "orchid tables put the date in the first column of every page and keep the short title at the top, "
+                         "then the seats too"))}
+        give_address(self.here)
+        self.own = self.seed("decision", "orchid parking is booked for the talk", scope="project")
+
+    def test_what_a_worker_writes_is_kept_and_it_is_offered_only_what_it_may_change(self):
+        said = "orchid venue list was sent, the tables keep the date column and parking moved to the north gate"
+        path, _sid, doc = self.assemble([claude(said)])
+        self.assertEqual([row["id"] for row in doc["existing_records"]], [self.own])
+        self.assertEqual(doc["duplicate_groups"], [])
+        self.assertLessEqual(set(doc["bases"]), {self.own})
+        # A worker updates a listed record and adds what no listed record says.
+        news = {"orchid promise": "orchid venue list was sent to everyone today",
+                "orchid parking": "orchid parking moved to the north gate"}
+        actions = []
+        for start, body in news.items():
+            old = [row["id"] for row in doc["existing_records"] if row["headline"].startswith(start)]
+            actions.append({"type": "decision", "tier": "durable", "body": body,
+                            **({"kind": "supersede", "old_id": old[0]} if old else {"kind": "add"})})
+        got = self.apply(path, "orchid", actions)
+        self.assertEqual(got["rejected"], [])
+        rows = {row["body"]: (row["status"], row["cwd_origin"]) for row in self.records("scope='project'").values()}
+        for body in news.values():
+            self.assertEqual(rows.get(body), ("active", ADDRESS))
+        for body in self.kept:
+            self.assertEqual(rows[body], ("active", KEPT))
+        self.assertEqual(self.records()[self.own]["status"], "superseded")
+
+    def test_a_text_kept_under_the_label_is_stored_again_when_a_tidy_adds_it(self):
+        body = "orchid promise to send the venue list is still open"
+        path, _sid, _doc = self.assemble([claude("orchid venue list")])
+        self.apply(path, "again", [{"kind": "add", "type": PROMISE, "tier": "durable", "body": body}])
+        self.assertEqual(sorted(row["cwd_origin"] for row in self.records("body=?", body).values()), [ADDRESS, KEPT])
+
+    def test_the_manual_pass_lists_both_names_because_its_commands_take_both(self):
+        listed = self.mem("curate-snapshot").stdout.split("IDS: ")[1].split("\n")[0].split()
+        self.assertEqual(set(listed), {self.own, *self.kept.values()})
+        self.assertIn("[prune]", self.mem("prune", next(iter(self.kept.values()))).stdout)
+
+
 class NamesTest(unittest.TestCase):
     def test_a_name_written_out_reads_only_itself(self):
         for name in (ADDRESS, KEPT, "root:-tmp-x", "-tmp-x"):
@@ -321,6 +395,13 @@ class NamesTest(unittest.TestCase):
             git(root, "init", "--separate-git-dir", str(root / "store" / "apart"), str(apart))
             (apart / MARK).write_text("apart\n")
             self.assertEqual(mem_base._repository_label(apart), "apart")
+            inside = root / "real" / ".git"
+            self.assertEqual(mem_base._repository_label(inside / "hooks"), "real")
+            self.assertEqual(mem_base._repository_label(root / "store" / "apart"), "")
+            (real / "deep" / ".git").mkdir()        # broken, so git goes on to the repository around it
+            (real / "deep" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (real / "deep" / MARK).write_text("deep\n")
+            self.assertEqual(mem_base._repository_label(real / "deep"), "real")
             (apart / ".git").write_text("gitdir: /gone/worktrees/x\n")
             self.assertEqual(mem_base._repository_label(root / "nowhere"), "")
 
