@@ -44,11 +44,13 @@ classify only, choices untouched) comes from the runner.
 
 A rule for every project (memory-system D-89): ``"scope": "global"`` on an add, or on a supersede of
 an id in the input's ``common_rules``, is kept only for a durable ``preference`` the user said directly,
-in words that stand in a line surely their own (the input's ``own`` offsets).  Such a rule changes only
-by its id, and keeps the labels that say whom it reaches.  Anything short of that
-is written for this project as before, with the reason in ``common_declined``; nothing is lost and no
-rule of every project changes.  Its undo is the same undo.  ``"search_only": "done"`` on the record of a
-finished matter becomes the tag ``reach:search-only:done``: found when searched, not shown by itself.
+in words that stand in a line surely their own (the input's ``own`` offsets), and whose text comes from
+that line: at least a quarter of its words stand there and none stands only in a text that may be someone
+else's (``_from_line``).  Such a rule changes only by its id, and keeps the labels that say whom it
+reaches.  Anything short of that is written for this project as before, with the reason in
+``common_declined``; nothing is lost and no rule of every project changes.  Its undo is the same undo.
+``"search_only": "done"`` on the record of a finished matter becomes the tag ``reach:search-only:done``:
+found when searched, not shown by itself.
 
 Order of work: the user's own choices (``input.user_choices`` plus the waiting
 folder ``decisions/pending``) first, each as one ``decision`` record unless its
@@ -102,7 +104,10 @@ FORBIDDEN_KINDS = ("delete", "prune", "merge", "graduate", "reattribute", "resto
 FORBIDDEN_TYPES = ("profile", "handoff", "herdr-recovery-record")
 TYPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 ROW_RE = re.compile(r"^\[([a-z-]+)\] ", re.M)
+SPEAKER_RE = re.compile(r"^\[(user|peer|assistant)\] ", re.M)  # the reader's own marks; a pasted "[info] " is none
 QUOTE_MIN, QUOTE_MAX = 4, 500
+LINE_SHARE = 4  # one word in this many of a common rule stands in the line the user typed
+WORD_START_RE = re.compile(r"(?<!\w)[가-힣]{2}|[^\W가-힣]{2,}")
 AUDIENCE_RE = re.compile(r"^(?:field:(?:plan|design|code|lab|research|docs|admin|other)"
                          r"|unit:[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*|audience:(?:all|main))$")
 BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -464,6 +469,48 @@ def _user_said(input_doc: dict, ref, own: bool = False) -> tuple:
     return "", []
 
 
+def _words(mem, text) -> set:
+    """The words two texts are compared by; Hangul by pairs of syllables, since a particle changes a whole word."""
+    return set(re.findall(r"\w{2,}", mem._cjk_shadow_text(str(text).casefold())))
+
+
+def _typed_and_others(input_doc: dict, ref: dict) -> tuple:
+    """``(lines, others)`` of this batch's input: the lines surely typed by the person that hold the words
+    ``ref`` quotes, and every other ``[user]`` or ``[peer]`` row, where someone else's words may stand."""
+    quote = " ".join(ref["quote"].split()).casefold()
+    lines, others = [], []
+    for entry in input_doc.get("sessions") or []:
+        if not isinstance(entry, dict):
+            continue
+        text, own = str(entry.get("text") or ""), set(entry.get("own") or ())
+        marks = list(SPEAKER_RE.finditer(text))
+        for mark, after in zip(marks, [*marks[1:], None]):
+            row = text[mark.end():after.start() if after else len(text)]
+            if mark.start() in own:  # one line; what follows it without a mark is not the person's
+                line, _, row = row.partition("\n")
+                if entry.get("sid") == ref["session"] and quote in " ".join(line.split()).casefold():
+                    lines.append(line)
+            if row.strip() and mark.group(1) != "assistant":
+                others.append(row)
+    return lines, others
+
+
+def _word_starts(text) -> set:
+    """How each word begins (Hangul: its first two syllables), so an ending two texts share by chance is no match."""
+    return set(WORD_START_RE.findall(str(text).casefold()))
+
+
+def _from_line(mem, rule: str, line: str, others: list, kept: str = "") -> bool:
+    """Whether a rule for every project comes from the ``line`` the user typed: one in ``LINE_SHARE`` of its
+    words stands there, and no word of it stands only in ``others``, the texts that may be someone else's.
+    Words of the rule it changes (``kept``) are not new and do not count."""
+    said, old = _words(mem, line), _words(mem, kept)
+    new = _words(mem, rule) - (old - said)
+    if len(new & said) * LINE_SHARE < max(1, len(new)):
+        return False
+    return not (_word_starts(rule) - said - old) & _word_starts("\n".join(others))
+
+
 class Batch:
     """One apply run: state, counters and the result document."""
 
@@ -684,7 +731,8 @@ class Batch:
     def _common_problem(self, action: dict) -> str:
         """Why this action may not write or change a rule of every project, else ''.  One key for a new
         rule and a change (memory-system D-89): a durable preference, said by the user directly, in a
-        line surely their own; a change also names a rule the input offered that nobody has touched since."""
+        line surely their own that its text comes from; a change also names a rule the input offered that
+        nobody has touched since."""
         mem, old_id = self.mem, action.get("old_id") if action["kind"] == "supersede" else None
         con = mem.get_con()
         try:
@@ -699,6 +747,11 @@ class Batch:
                 return "not-direct"
             if not _user_said(self.input_doc, action.get("evidence"), own=True)[0]:
                 return "not-surely-own-words"
+            lines, others = _typed_and_others(self.input_doc, action["evidence"])
+            rule = f"{action.get('headline') or ''} {action['body']}"
+            kept = old[13] if old and old_id in self.common_ok else ""
+            if not any(_from_line(mem, rule, line, others, kept) for line in lines):
+                return "body-not-from-that-line"
             if not old_id:
                 return ""
             if old_id not in self.common_ok:

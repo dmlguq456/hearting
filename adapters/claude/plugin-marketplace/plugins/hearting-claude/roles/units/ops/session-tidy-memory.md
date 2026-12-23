@@ -119,10 +119,10 @@ only — no Markdown fence, no prose:
 - **This project or every project.** Give such a rule `"scope": "global"` when it still holds with
   this project's name, screens, data and models taken out and it is one of four: how to work, how
   to speak and report, how far to verify, when to ask. When in doubt leave `scope` out; it stays in
-  this project. Its body is the rule alone, in one or two sentences: no incident, date, session,
-  project or product name. It must be the user's own instruction in a line they typed, never words
-  they paste, quote or pass on for someone else, an answer label, or an agent's words. What the
-  apply cannot confirm it writes for this project.
+  this project. Its body is the rule alone, in one or two sentences and in the words the user used
+  in that line: no incident, date, session, project or product name. It must be the user's own
+  instruction in a line they typed, never words they paste, quote or pass on for someone else, an
+  answer label, or an agent's words. What the apply cannot confirm it writes for this project.
 - **`common_rules`.** When one already says it, write nothing. When the user's new words change one
   for every project, `supersede` its id with a body, `"type": "preference"`, `"tier": "durable"`,
   `"scope": "global"` and the same ground, never by an `add`. When they hold in this project
