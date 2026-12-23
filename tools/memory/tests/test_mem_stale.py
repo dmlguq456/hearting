@@ -200,9 +200,10 @@ class ListTest(ReachCase):
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(out.stat().st_mode & 0o777, 0o600)
-        items = {item["id"]: item for item in json.loads(out.read_text())["items"]}
-        self.assertFalse([rid for rid in items if rid in run.stdout])
-        return items, json.loads(run.stdout)
+        made = json.loads(out.read_text())
+        items = {item["id"]: item for item in made["items"]}
+        self.assertFalse([rid for rid in (*items, *made["left_as_they_are"]) if rid in run.stdout])
+        return items, json.loads(run.stdout), made["left_as_they_are"]
 
     def db_path(self):
         return next(row[2] for row in self.sql("PRAGMA database_list") if row[1] == "main")
@@ -222,7 +223,8 @@ class ListTest(ReachCase):
         clear = {
             "a code path git cannot tell about": put("규칙은 tools/removed.py에 있다", "fact"),
             "there": put("보고서 .agent_reports/campaigns/2026-12-01_garden/2026-12-05_seed-list/artifacts/report.md"),
-            "one of two": put("tools/kept.py가 tools/removed.py를 부른다", "fact"),
+            "one of two": put("보고서 .agent_reports/campaigns/2026-12-01_garden/2026-12-05_seed-list/artifacts/report.md와 "
+                              ".agent_reports/plans/2026-11-01_b/plan.md", "fact"),
             "another machine": put("원본은 moving4:/home/nas/none/set-a.md에 있다"),
             "a home of some device": put("설정은 ~/.config/none-such/tool.json에 있다"),
             "a pattern": put("결과는 .agent_reports/plans/none-*/plan.md 꼴이다"),
@@ -239,7 +241,7 @@ class ListTest(ReachCase):
         done = put("해결 확인: 화면 오응답")
         locked.chmod(0)
         try:
-            items, counts = self.listed("--label-root", str(folder.parent))
+            items, counts, left = self.listed("--label-root", str(folder.parent))
         finally:
             locked.chmod(0o755)
         self.assertEqual({name for name, rid in clear.items() if rid in items}, set())
@@ -248,6 +250,10 @@ class ListTest(ReachCase):
         self.assertEqual(list(items[moved]["new_place"].values()),
                          [str(campaigns / "2026-12-01_garden/2026-12-05_seed-list/artifacts/report.md")])
         self.assertEqual(counts["list"]["replace"], 1)
+        self.assertEqual({why: left.get(clear[name]) for name, why in (
+            ("a rule", "every_place_gone_but_holds_a_rule"), ("one of two", "some_places_gone"),
+            ("closed folder", "not_checkable"), ("a home of some device", "not_checkable"))},
+            {why: why for why in ("every_place_gone_but_holds_a_rule", "some_places_gone", "not_checkable")})
         self.assertEqual(counts["places"]["every_place_gone_but_holds_a_rule"], 1)
 
     def test_a_code_path_is_read_from_the_index_of_its_repository(self):

@@ -7,6 +7,8 @@
 A record that also states a rule or a user's decision is counted and left out unless its new place is
 certain: the rule can hold although the file moved.
 
+``left_as_they_are`` names those and the ones this device could not settle, with the reason.
+
 An item of the list is ``{id, action, reason, gone, new_place}``: ``replace`` with the new place where
 that is certain, else ``search_only``. Nothing here changes a record. Stdout carries counts only.
 
@@ -307,21 +309,21 @@ def build(con, mem, args):
         return "gone"
 
     ruled = {row[0] for row in rows if RULE.search(row[4])}
-    verdicts, gone = collections.Counter(), {}
+    verdict, gone = {}, {}
     for rid, (own, checkable, uncheckable) in pointing.items():
         found = {path: standing(own, path, choices) for path, choices in checkable.items()}
         kinds = collections.Counter(kind for kind in found.values() if kind)
         if kinds["gone"] and not kinds["there"] and not kinds["unknown"] and not uncheckable:
-            verdicts["every_place_gone"] += 1
+            verdict[rid] = "every_place_gone"
             gone[rid] = [path for path, kind in found.items() if kind == "gone"]
         elif kinds["gone"] and kinds["there"]:
-            verdicts["some_places_gone"] += 1
+            verdict[rid] = "some_places_gone"
         elif kinds["there"]:
-            verdicts["there"] += 1
+            verdict[rid] = "there"
         elif kinds["gone"] or kinds["unknown"] or uncheckable:
-            verdicts["not_checkable"] += 1
+            verdict[rid] = "not_checkable"
         else:
-            verdicts["points_nowhere"] += 1
+            verdict[rid] = "points_nowhere"
 
     choices = {rid: {path: repos.moved(pointing[rid][0], path) for path in paths}
                for rid, paths in gone.items() if rid not in done}
@@ -331,14 +333,14 @@ def build(con, mem, args):
         now = {path: [place for place in found if again.get(place) == "there"] for path, found in paths.items()}
         certain = all(len(found) == 1 for found in now.values())
         if not certain and rid in ruled:
-            verdicts["every_place_gone_but_holds_a_rule"] += 1  # left as it is: a person decides
+            verdict[rid] = "every_place_gone_but_holds_a_rule"  # left as it is: a person decides
             continue
         items.append({"id": rid, "action": "replace" if certain else "search_only", "reason": "gone",
                       "gone": gone[rid],
                       "new_place": {path: found[0] for path, found in now.items()} if certain else None})
     types = dict(con.execute("SELECT id,type FROM records").fetchall())
     counts = {
-        "records_that_can_point": len(rows), "places": dict(verdicts),
+        "records_that_can_point": len(rows), "places": dict(collections.Counter(verdict.values())),
         "projects_with_a_folder": [len(folders), len({row[3] for row in rows if row[2] == "project"})],
         "list": {"replace": sum(item["action"] == "replace" for item in items),
                  "search_only_place_gone": sum(item["action"] == "search_only" and item["reason"] == "gone"
@@ -346,16 +348,18 @@ def build(con, mem, args):
                  "search_only_done": len(done), "place_gone_and_done": len(done & set(gone))},
         "list_by_type": dict(collections.Counter(types[item["id"]] for item in items)),
         "seconds": round(time.monotonic() - began, 1)}
-    return counts, items
+    left = {rid: why for rid, why in verdict.items()
+            if why in ("some_places_gone", "every_place_gone_but_holds_a_rule", "not_checkable")}
+    return counts, items, left
 
 
 def command(args):
     con = common.open_readonly(args.db)
     mem, _structure = common.load_mem()
-    counts, items = build(con, mem, args)
+    counts, items, left = build(con, mem, args)
     if args.command == "list":
         common.write_private(args.out, {"made": args.today or datetime.date.today().isoformat(),
-                                        "counts": counts, "items": items})
+                                        "counts": counts, "items": items, "left_as_they_are": left})
     common.emit(counts)
     return 0
 
