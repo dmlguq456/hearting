@@ -321,6 +321,55 @@ class LeasesTest(unittest.TestCase):
         self.assertEqual(wrapper_env["HEARTING_RESOURCE_RUN_ID"], "")
         self.assertEqual(wrapper_env["FIXTURE_QUOTING"], options["tmux_environment"]["FIXTURE_QUOTING"])
 
+    def test_a_session_leaves_the_shared_server_only_when_that_one_lives_outside_the_launcher(self):
+        fakebin, asked = self.root / "ask-bin", self.root / "asked"
+        fakebin.mkdir()
+        fake = fakebin / "tmux"
+        fake.write_text(f"#!/bin/sh\necho \"$*\" >> {asked}\n. {self.root}/answer\n", encoding="utf-8")
+        fake.chmod(0o755)
+        env = {"PATH": str(fakebin) + os.pathsep + os.environ.get("PATH", "")}
+        shared = G.tmux_server_name(self.state)
+        real_link, real_text = os.readlink, Path.read_text
+
+        def choose(namespace, answer, uid_map):
+            (self.root / "answer").write_text(answer, encoding="utf-8")
+            asked.unlink(missing_ok=True)
+
+            def link(path, *args, **kwargs):
+                if str(path) != "/proc/self/ns/user":
+                    return real_link(path, *args, **kwargs)
+                if namespace is None:
+                    raise FileNotFoundError(path)
+                return namespace
+
+            def text(path, *args, **kwargs):
+                if str(path) != "/proc/4242/uid_map":
+                    return real_text(path, *args, **kwargs)
+                if uid_map is None:
+                    raise FileNotFoundError(path)
+                return uid_map
+            with mock.patch.dict(os.environ, env), mock.patch.object(G.os, "readlink", link), \
+                 mock.patch.object(Path, "read_text", text):
+                return G._tmux_launch_server(self.state, env)
+
+        initial, own, alive = "user:[4026531837]", "user:[4026533507]", "echo 4242"
+        outside, inside = "0 4294967295 4294967295\n", "1000 1000 1\n"
+        # One user namespace (or none, macOS): today's name, and no tmux client is asked anything.
+        for namespace in (initial, None):
+            self.assertEqual(choose(namespace, alive, outside), shared)
+            self.assertFalse(asked.exists())
+        for name, answer, uid_map in (("inside", alive, inside), ("not running", "exit 1", outside),
+                                      ("not visible from here", alive, None), ("no answer", "echo", outside),
+                                      ("malformed map", alive, "x\n")):
+            with self.subTest(name):
+                self.assertEqual(choose(own, answer, uid_map), shared)
+                self.assertEqual(asked.read_text().split(), ["-L", shared, "display-message", "-p", "#{pid}"])
+        taken = choose(own, alive, outside)
+        self.assertRegex(taken, r"^hearting-[0-9a-f]{20}$")       # what `runs` and `stop` accept
+        self.assertNotEqual(taken, shared)
+        self.assertEqual(choose(own, alive, outside), taken)
+        self.assertNotEqual(choose("user:[4026533999]", alive, outside), taken)
+
     def test_tmux_21_and_30a_fakes_run_both_launch_paths_without_legacy_options(self):
         fakebin = self.root / "old-tmux-bin"
         fakebin.mkdir()

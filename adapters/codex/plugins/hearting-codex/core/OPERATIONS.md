@@ -2989,6 +2989,10 @@ without a transport keeps its legacy default
 tmux lookup; an unknown or malformed new transport is left untouched rather
 than falling back to another server. This does not stop or rewrite an existing
 general tmux server or its sessions.
+A launcher inside a user namespace of its own (a terminal server under `bwrap`) starts a separate
+server when the one of that name lives outside the namespace: a session is a child of its server,
+and out there the attempt's own watcher could not see the run. Everywhere else the name is the
+same, and a run already started stays with the server its metadata records.
 Before the payload starts, the launcher removes the four allowlisted runtime
 session variables and restores only one unique, validated launcher identity.
 The payload's exact `HEARTING_COMPUTE_RUN_ID` is then an attribution boundary:

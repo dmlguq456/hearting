@@ -25,12 +25,14 @@ A worker that leaves a helper behind has no such fact. When its terminal server 
 `bwrap`, every process of the account outside that user namespace is unreadable, and one of
 them alone used to hold the end back for good (2026-12-23). Scenes U1-U3 run this file again
 inside a real `bwrap` beside such a process: the end follows, while an attempt launched outside
-and an unreadable child of the attempt itself still wait.
+and an unreadable child of the attempt itself still wait. Scene U4 starts an experiment inside
+beside a Hearting tmux server that a login outside started: it must stay where it can be seen.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import fcntl
+import importlib.util
 import json
 import shutil
 import signal
@@ -51,6 +53,7 @@ import dispatch_contract_process as PROCESS  # noqa: E402
 import dispatch_contract_registry as REGISTRY  # noqa: E402
 import dispatch_replacement as REPLACEMENT  # noqa: E402
 import foreground_activity as ACTIVITY  # noqa: E402
+import gpu_leases as GPU  # noqa: E402
 import route_authority as AUTHORITY  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -690,6 +693,12 @@ class LineageFactTest(unittest.TestCase):
         self.assertNotIn("skipped", text)
         print("".join(line for line in text.splitlines(True) if line.startswith("U")), end="", flush=True)
 
+    def required(self, command):
+        if not shutil.which(command):
+            if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":
+                self.fail(f"{command} is required for this scene")
+            self.skipTest(f"{command} is absent here")
+
     def outside_process(self):
         shared = Path(os.environ["QLF_OUTSIDE"])
         (shared / "wanted").touch()
@@ -759,6 +768,65 @@ class LineageFactTest(unittest.TestCase):
         while alive(leak, leak_start) and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(self.verdicts(meta)["verdict"][0], "quiescent")
+
+    def test_a_user_namespace_u4_an_experiment_started_inside_stays_where_its_watcher_sees_it(self):
+        self.required("tmux")
+        sockets = Path(tempfile.mkdtemp(prefix="qlf-tmux-", dir="/tmp"))   # a socket path is short
+        self.addCleanup(shutil.rmtree, sockets, True)
+        env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
+        env["TMUX_TMPDIR"] = str(sockets)
+        patched = mock.patch.dict(os.environ, env, clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+        state = self.base / "gpu" / "gpu-leases.json"
+        state.parent.mkdir()
+        shared, run_id = GPU.tmux_server_name(state), "fixture-experiment"
+
+        def tmux(server, *args):
+            return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, timeout=10)
+
+        def stop_servers():
+            for socket in sockets.glob("tmux-*/*"):
+                tmux(socket.name, "kill-server")
+        self.addCleanup(stop_servers)
+        # The server a login outside the sandbox started, with an experiment of its own.
+        self.assertEqual(tmux(shared, "-f", "/dev/null", "new-session", "-d", "-s", "earlier", "sleep 120").returncode, 0)
+        self.sandboxed("inside_an_experiment", {"state": str(state), "run_dir": str(self.base / "run-dir"),
+                                               "run_id": run_id})
+        shown = json.loads((self.base / "outside" / "experiment.json").read_text(encoding="utf-8"))
+        # Outside, the commands that follow a run find both by the server each one recorded.
+        spec = importlib.util.spec_from_file_location("compute_hosts", HERE / "compute-hosts.py")
+        hosts = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosts)
+        here = {"ssh_host": "local"}
+        earlier = {"kind": "hearting-tmux-v1", "server": shared}
+        self.assertNotEqual(shown["transport"], earlier)
+        self.assertTrue(hosts._tmux_session_alive(here, run_id, transport=shown["transport"]))
+        self.assertTrue(hosts._tmux_session_alive(here, "earlier", transport=earlier))
+        self.assertEqual(self.verdicts(shown["meta"])["verdict"][:2], ("live", "attempt-descendant-live"))
+        self.assertEqual(tmux(shown["transport"]["server"], "kill-session", "-t", run_id).returncode, 0)
+        self.assertFalse(hosts._tmux_session_alive(here, run_id, transport=shown["transport"]))
+        self.assertTrue(hosts._tmux_session_alive(here, "earlier", transport=earlier))
+
+    def inside_an_experiment(self):
+        shared = Path(os.environ["QLF_OUTSIDE"])
+        launch = json.loads((shared / "meta.json").read_text(encoding="utf-8"))
+        governor, directory, attempt = self.start("untagged")
+        self.outside_process()
+        started = GPU.launch_compute(
+            {"state_path": launch["state"], "observation": {"gpus": []}, "requested": "", "task": "fixture",
+             "run_id": launch["run_id"], "run_dir": launch["run_dir"], "cwd": str(shared),
+             "inner": "__HEARTING_GPU_SETUP__ && sleep 120",
+             "tmux_environment": {"AGENT_DISPATCH_ATTEMPT_ID": attempt}}, GPU.serialized_payload_source())
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        self.own_pid(directory, "leak.pid")
+        _fields, meta = self.row(attempt)
+        read = self.verdicts(meta)
+        print(f"U4 its experiment runs: {read['verdict'][:2]} on {started['tmux_transport']['server']}", flush=True)
+        self.assertEqual(read["verdict"][:2], ("live", "attempt-descendant-live"))
+        self.assertEqual(read["batch"][:2], read["verdict"][:2])
+        (shared / "experiment.json").write_text(
+            json.dumps({"meta": meta, "transport": started["tmux_transport"]}), encoding="utf-8")
 
     # -- W1, W2: the registry lock is only tried briefly; a free one still takes the fact ----------
     def test_w1_w2_a_busy_registry_lock_leaves_no_fact_and_the_end_as_today(self):

@@ -10,6 +10,7 @@ for package in "$@"; do
     ripgrep) command_name=rg ;;
     strace) command_name=strace ;;
     bubblewrap) command_name=bwrap ;;
+    tmux) command_name=tmux ;;
     *) echo "Unknown CI fixture: $package" >&2; exit 2 ;;
   esac
   if ! command -v "$command_name" >/dev/null; then
