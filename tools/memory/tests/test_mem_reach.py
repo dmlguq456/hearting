@@ -115,6 +115,17 @@ class ChoiceTest(ReachCase):
         self.assertNotIn(RULES, shown)
         self.assertNotIn("some other reader", self.text())
 
+    def test_saving_the_same_text_with_the_label_keeps_it_shown(self):
+        """The documented way to label a record: the same text, its topics and the label."""
+        body = "what this tool is for, in the user's words"
+        rid = self.seed(body, "--topic", "purpose")
+        self.open_items(8)
+        self.assertNotIn(ALWAYS, self.sections())
+        self.ok("add", "durable", "decision", body, "--topic", "purpose", "--topic", "audience:main")
+        self.assertEqual(self.sql("SELECT id, topics FROM records WHERE body=?", (body,)),
+                         [(rid, '["purpose", "audience:main"]')])
+        self.assertEqual(self.sections()[ALWAYS], [f"[decision] {body} …_{rid[-6:]}"])
+
     def test_every_line_ends_with_the_six_characters_that_find_it(self):
         rid = self.put("release notes name the changed command first", scope="global")
         line = self.sections()[RULES][0]
