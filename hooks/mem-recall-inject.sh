@@ -154,9 +154,10 @@ case "$DECISION" in
 esac
 [ -n "$QUERY" ] || exit 0
 
-args=(candidates "$QUERY" --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
+args=(candidates --runtime "$RUNTIME" --session-id "${SID:-memory-prompt-hook}")
 [ -z "$TURN" ] || args+=(--turn-id "$TURN")
 [ "$FORMAT" = hook-json ] && args+=(--hook)
+args+=(-- "$QUERY")  # a prompt may start with a dash
 
 (cd "$CWD" 2>/dev/null && "${HEARTING_PYTHON:-python3}" "$MEM_PY" "${args[@]}") 2>/dev/null || true
 exit 0

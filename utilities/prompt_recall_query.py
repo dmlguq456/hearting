@@ -37,25 +37,31 @@ MAX_PROMPT_BYTES = 256 * 1024
 MAX_SEARCH_CHARS = 16000            # what ``mem.py candidates`` reads of a query
 
 # What wraps a message without saying what it is about. The words inside a paste or a peer
-# message stay; a path keeps its last name, which is the part people and records call it by.
-_WINDOW = r"\[(?:[0-9a-f]{2}|\?)(?:\s*[→·,&]\s*(?:[0-9a-f]{2}|\?))*\]"
+# message stay. Only forms Hearting or a harness writes are taken for framing.
+_FRAMING = tuple(map(re.compile, (
+    r"</?(?:pasted_content|cross-session-message|agent-message)\b[^>\n]*>",
+    r"\A\s*\[지연 전달 [^\]\n]*\] \(ref [0-9a-f]{8}\)\n",
+    r"\((?:peer|runtime)-from:[^)\n]*\)",
+    r"HEARTING_RECEIPT_V1 \S+ [0-9a-f]+",
+    r"(?<![\w)\]])(?<!— )\[(?:[0-9a-f]{2}|\?)(?:\s*[→·]\s*(?:[0-9a-f]{2}|\?))*\]",
+    r"\[요청(?: 답)? rq-[0-9a-f]+\]",
+    r"(?:본문|열기): hearting run peer-steward show \S+(?: --report \d+)?",
+    r"https?://[^\s)>\]\u0080-\uffff]+",
+)))
+_SIGN = re.compile(r"\s*— \[(?:[0-9a-f]{2}|\?)\]")      # a peer message's last line
 _NAME = r"[\w.@+~%=-]+"
-_WRAPPING = tuple((re.compile(pattern), kept) for pattern, kept in (
-    (r"</?(?:pasted_content|cross-session-message|agent-message)\b[^>\n]*>", " "),
-    (r"\A\s*\[지연 전달 [^\]\n]*\] \(ref [0-9a-f]{8}\)\n", " "),
-    (r"\((?:peer|runtime)-from:[^)\n]*\)", " "),
-    (r"HEARTING_RECEIPT_V1 \S+ [0-9a-f]+", " "),
-    (rf"(?:\n— (?:{_WINDOW}|claude|codex|opencode)(?: [^\n]*)?\s*)+\Z", " "),
-    (rf"{_WINDOW}|\[(?:요청 답|요청|알림|notice|retire)(?: [\w-]+)?\]", " "),
-    (r"(?:본문|열기): hearting run peer-steward show \S+(?: --report \d+)?", " "),
-    (r"https?://[^\s)>\]」』]+", " "),
-    (rf"(?<![\w/])(?:~|\.{{1,2}})?/(?:{_NAME}/)+({_NAME})?", r" \1 "),
-    (rf"(?<![\w/.@+~%=-])(?:{_NAME}/)+({_NAME}\.[A-Za-z][A-Za-z0-9]{{0,7}})(?![\w/])", r" \1 "),
-    (r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])", " "),
-    (r"(?<![0-9A-Za-z])(?:rt|rq|att|cyc|camp|msg|toolu|delivery)[-_][0-9A-Za-z]{6,}(?![0-9A-Za-z])", " "),
-    (r"(?<![0-9A-Za-z])(?=[0-9]*[a-f])(?=[a-f]*[0-9])[0-9a-f]{7,64}(?![0-9A-Za-z])", " "),
-    (r"(?<![\w#:.,/~-])\d+(?:[:.,/~-]\d+)*(?!\w|[:.,/~-]?\d)", " "),
-))
+_PATHS = tuple(map(re.compile, (
+    rf"(?<![\w/])(?:~|\.{{1,2}})?/(?:{_NAME}/)+(?:{_NAME})?",
+    rf"(?<![\w/.@+~%=-])(?:{_NAME}/)+{_NAME}\.[A-Za-z][A-Za-z0-9]{{0,7}}(?![\w/])",
+)))
+# Ids and loose numbers. A short prompt keeps them: there they are what it asks about.
+SHORT_PROMPT_CHARS = 200
+_IDS = tuple(map(re.compile, (
+    r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])",
+    r"(?<![0-9A-Za-z])(?:rt|rq|att|cyc|camp|msg|toolu|delivery)[-_](?=[A-Za-z]*\d)[0-9A-Za-z]{6,}(?![0-9A-Za-z])",
+    r"(?<![0-9A-Za-z])(?=[0-9]*[a-f])(?=[a-f]*[0-9])[0-9a-f]{7,64}(?![0-9A-Za-z])",
+    r"(?<![\w#:.,/~-])\d+(?:[:.,/~-]\d+)*(?!\w|[:.,/~-]?\d)",
+)))
 _WORD = re.compile(r"[^\W\d_]")
 
 
@@ -77,11 +83,20 @@ def _peer():
 def search_text(prompt: str) -> str:
     """``prompt`` without its wrapping, or ``prompt`` itself when nothing but wrapping is in it.
 
-    A prompt that is only a path, an address or an id is searched as it was typed: there the
-    wrapping is what the person said."""
+    A path keeps its last name, the part people and records call it by. A prompt that is only an
+    address or an id is searched as it was typed."""
     text = prompt = prompt[:MAX_SEARCH_CHARS]
-    for pattern, kept in _WRAPPING:
-        text = pattern.sub(kept, text)
+    for pattern in _FRAMING:
+        text = pattern.sub(" ", text)
+    lines = text.splitlines()
+    while lines and (not lines[-1].strip() or _SIGN.match(lines[-1])):
+        lines.pop()
+    text = "\n".join(lines)
+    for pattern in _PATHS:
+        text = pattern.sub(lambda path: f" {path.group().rstrip('/').rsplit('/', 1)[-1]} ", text)
+    if len(text) > SHORT_PROMPT_CHARS:
+        for pattern in _IDS:
+            text = pattern.sub(" ", text)
     return text.strip() if _WORD.search(text) else prompt
 
 

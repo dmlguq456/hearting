@@ -215,14 +215,19 @@ class SearchTextTest(unittest.TestCase):
         for said in ("작업/소통/기록 쪽에 한 칸 띄워", "S23/태블릿/아이폰 다 봐줘", "and/or 조건으로 바꿔", "3/4만 해",
                      "[중요] 이거부터 해줘", "a < b 이고 b > c 이면?", "<div class=\"row\"> 가 왜 안 닫혀?", "1번으로 해",
                      "#2618 병합됐어?", "v4.130.7에서 뭐가 바뀌었어?", "— claude 위주로 하자", "10초로 바꿔",
-                     "패널이 이상해\n\n— 왼쪽만", "`git diff --stat` 돌려봐", "/compact 하고 이어서"):
+                     "패널이 이상해\n\n— 왼쪽만", "`git diff --stat` 돌려봐", "/compact 하고 이어서",
+                     "분석\n\n— claude 가 낫다고 봄", "msg_delivery delivery_failed delivery-pipeline 버그", "arr[0a] = x",
+                     "[알림] 이거 뭐야", "rt-ba93bade3e28bb77 어떻게 됐어?", "c785fd5c 확인해줘", "21:30까지 끝내"):
             self.assertEqual(recall.search_text(said), said)
+        self.assertEqual(recall.search_text("~/proj/myapp/ 빌드 깨짐").split(), ["myapp", "빌드", "깨짐"])
+        self.assertEqual(recall.search_text("이 링크https://example.com/x,그리고결제오류").split(), ["이", "링크", "그리고결제오류"])
 
     def test_a_prompt_that_is_only_a_path_address_or_id_is_searched_as_typed(self):
         for said in ("https://example.com/a/b", "rt-ba93bade3e28bb77", "c785fd5c", "docs/plans/", "1", "21:30",
-                     "/srv/data/runs/", "NativeSheet.kt"):
+                     "NativeSheet.kt"):
             self.assertEqual(recall.search_text(said), said)
         self.assertEqual(recall.search_text("tools/memory/mem.py"), "mem.py")
+        self.assertEqual(recall.search_text("/srv/data/runs/"), "runs")
         self.assertEqual(recall.search_text("~/notes/roadmap.md 봐줘").split(), ["roadmap.md", "봐줘"])
 
     def test_wrapping_goes_and_the_message_inside_stays(self):
@@ -231,9 +236,20 @@ class SearchTextTest(unittest.TestCase):
                         "[지연 전달 — 원래 보낸 시각 2026-01-02 03:04, 약 16분 지연] (ref 2494b41e)\n패널 테두리 색을 고쳤습니다",
                         "[요청 rq-635495] 패널 테두리 색을 고쳤습니다",
                         "패널 테두리 색을 고쳤습니다 (peer-from: claude [ab] 이름 ; ref=" + "0" * 32 + ")",
-                        "패널 테두리 색을 고쳤습니다 (rt-ba93bade3e28bb77, c785fd5c, 03:35, https://example.com/x)"):
+                        "패널 테두리 색을 고쳤습니다 (https://example.com/x)"):
             words = [word for word in recall.search_text(wrapped).split() if any(c.isalnum() for c in word)]
             self.assertEqual(words, ["패널", "테두리", "색을", "고쳤습니다"], wrapped)
+
+    def test_a_long_message_loses_its_ids_and_loose_numbers(self):
+        message = "패널 테두리 색을 고쳤습니다. " * 20
+        text = recall.search_text(message + "(rt-ba93bade3e28bb77, c785fd5c, 03:35, 12.5) #2618 v4.130.7")
+        self.assertEqual([word for word in text.split() if any(c.isdigit() for c in word)], ["#2618", "v4.130.7"])
+
+    def test_line_ends_and_trailing_spaces_do_not_stall_it(self):
+        for text in ("— claude says\r\n" * 26 + "end", ("\n— [ab] x" + " " * 20) * 200 + "\nz", "\n— [ab] " + " " * 15000 + "\nz"):
+            began = time.monotonic()
+            recall.search_text(text)
+            self.assertLess(time.monotonic() - began, 5)
 
     def test_only_a_turn_of_runtime_blocks_is_skipped(self):
         reminder = "<system-reminder>\nstop hook\n</system-reminder>"
@@ -315,6 +331,12 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
                 sid = f"empty-{runtime}-{name}"
                 self.assertEqual(self.hook(said, sid, runtime), "")
                 self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, sid)
+            sid = f"dash-{runtime}"
+            self.assertIn("Turso 동기화 할당량 사고", self.hook("--help Turso 동기화 할당량", sid, runtime))
+            for said in ("https://example.com/x --help", "--force"):
+                sid = f"dash-{runtime}-{said[-6:]}"
+                self.assertEqual(self.hook(said, sid, runtime), "")
+                self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, said)
             notice = f"empty-{runtime}-notice"
             self.assertEqual(self.hook(NOTICE.replace("completed", "Turso"), notice, runtime), "")
             self.assertIsNone(self.receipt(notice), "a runtime notice is not searched")
