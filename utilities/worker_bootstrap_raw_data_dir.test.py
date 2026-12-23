@@ -276,6 +276,27 @@ class RawDataDirCandidateTest(unittest.TestCase):
         for word in ("checkpoints", "raw results", "artifacts"):
             self.assertIn(word, rule)
 
+    def test_without_a_raw_data_root_each_cycle_still_gets_its_own_folder(self):
+        _write_hosts(self.home, None)
+        runtime = self.runtime
+        self.assertEqual(self.candidate(), runtime)
+        lines = []
+        for cycle in ("campaigns/2026-12_camp/2026-12-23_eval-A", "campaigns/2026-12_camp/2026-12-24_eval-B"):
+            prompt = W.artifact_context_prompt({
+                "AGENT_ARTIFACT_ROOT": str(self.artifacts), "AGENT_ARTIFACT_CYCLE_ID": "cyc_x",
+                "AGENT_ARTIFACT_OUTPUT_DIR": str(self.artifacts / cycle / "artifacts"),
+                "AGENT_RUNTIME_DIR": runtime, "AGENT_RAW_DATA_DIR": runtime,
+                "AGENT_RAW_DATA_SOURCE": "not-configured"})
+            self.assertEqual(len(prompt.splitlines()), 5, prompt)
+            lines.append(prompt.splitlines()[3])
+            self.assertEqual(lines[-1], (
+                "- Put environments, caches, external checkouts under runtime_dir; "
+                f"raw results under {runtime}/{cycle} (this cycle's folder); "
+                f"checkpoints under {runtime}/experiments/<slug>/runs/<run>/ckpt/ (no raw_data_dir: not-configured; "
+                "the close lists no raw files here, so write their paths in run.json); "
+                "keep reports and provenance in artifacts."))
+        self.assertNotEqual(*lines)
+
     def test_no_raw_value_says_so_in_the_runtime_line(self):
         def expected(why):
             return ("- artifact_cycle_id: cyc_x\n- artifact_output_dir: /a/artifacts\n"
@@ -524,7 +545,10 @@ class AdapterRawDataGrantTest(unittest.TestCase):
                     self.assertNotIn("no raw_data_dir", prompt)
                 else:
                     self.assertEqual(receipt.get("raw_data_source"), "not-configured", output)
-                    self.assertIn("(no raw_data_dir: not-configured)", prompt)
+                    cycle = Path(producer_env["AGENT_ARTIFACT_CYCLE_DIR"]).relative_to(artifact)
+                    self.assertIn(f"; raw results under {expected_runtime}/{cycle} (this cycle's folder); "
+                                  f"checkpoints under {expected_runtime}/experiments/<slug>/runs/<run>/ckpt/ "
+                                  "(no raw_data_dir: not-configured; ", prompt)
                     self.assertNotIn("this cycle's folder in raw_data_dir", prompt)
                     # The child never sees the reason: it would recompute a false one.
                     self.assertNotIn("AGENT_RAW_DATA_SOURCE", child["env"])

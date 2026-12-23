@@ -748,19 +748,24 @@ def artifact_context_prompt(environ) -> str:
         return ""
     runtime = values.get("AGENT_RUNTIME_DIR", "")
     raw = environ.get("AGENT_RAW_DATA_DIR", "")
+    separate = raw not in ("", runtime)
+    # Whole paths, ready to copy: below the raw data root the cycle's folder is the one its first close
+    # reads (§47 D-138); without a root it is the same path below the runtime dir, so no two cycles share one.
+    folder = cycle_raw_data_dir(raw or runtime, environ.get("AGENT_ARTIFACT_ROOT", ""),
+                                values["AGENT_ARTIFACT_CYCLE_DIR"] or Path(output).parent)
     if not runtime:
         runtime_line = ""
-    elif not raw or raw == runtime:
+    elif not separate:
         # No separate raw place: say so, with the launcher's reason when it gave one.
         source = environ.get("AGENT_RAW_DATA_SOURCE", "")
-        why = f": {source}" if source else ""
+        why = f"no raw_data_dir: {source}" if source else "no raw_data_dir"
+        place = (f"external checkouts under runtime_dir; raw results under {folder} (this cycle's folder); "
+                 f"checkpoints under {runtime}/experiments/<slug>/runs/<run>/ckpt/ ({why}; the close lists no raw "
+                 "files here, so write their paths in run.json)" if folder
+                 else f"external checkouts, checkpoints, raw results under runtime_dir ({why})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
-                        f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n")
+                        f"- Put environments, caches, {place}; keep reports and provenance in artifacts.\n")
     else:
-        # Whole paths, ready to copy: the cycle's folder is the one its first close reads (§47 D-138).
-        folder = cycle_raw_data_dir(raw, environ.get("AGENT_ARTIFACT_ROOT", ""),
-                                    values["AGENT_ARTIFACT_CYCLE_DIR"] or Path(output).parent)
         place = (f"raw results under {folder} (this cycle's folder in raw_data_dir); checkpoints under "
                  f"{raw}/experiments/<slug>/runs/<run>/ckpt/" if folder
                  else f"checkpoints and raw results under raw_data_dir ({raw})")
