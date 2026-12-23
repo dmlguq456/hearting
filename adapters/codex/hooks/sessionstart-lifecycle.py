@@ -202,7 +202,7 @@ def main() -> int:
             # a compact may carry two copies in one request; that duplicate
             # is accepted so no start ever goes without its summary.
             if summary_enabled():
-                parts.append(run_preflight("memory", current_cwd))
+                parts.append(run_preflight("memory", current_cwd, sid))
         emit_context("SessionStart", parts)
     finally:
         if not worker:

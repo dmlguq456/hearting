@@ -241,6 +241,55 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self.assertEqual(artifact_cutover.prd_candidates(self.root),
             [str(self.base / 'revisions' / self.old / 'topic/prd.md')])
 
+    def large_revision(self):
+        logical = {'prd.md': b'# Root\n', 'topic/prd.md': self.previous['topic/prd.md'],
+                   'zeta/prd.md': b'# Zeta\n', '_internal/prd.md': b'# Not governing\n',
+                   'topic/sub/prd.md': b'# Too deep\n', 'topic/notes.md': b'notes\n',
+                   'assets/blob.bin': b'x' * (4 * 1024 * 1024)}
+        physical = {name: raw for name, raw in logical.items() if name != 'topic/prd.md'}
+        return self.revision(self.new, physical, logical, sequence=2, stored_in={'topic/prd.md': self.old})
+
+    def digested(self, call):
+        """(result, bytes hashed): every payload byte a reader verifies passes the digest."""
+        from unittest import mock
+        with mock.patch.object(storage, '_digest', wraps=storage._digest) as digest:
+            result = call()
+        return result, sum(len(args[0]) for args, _ in digest.call_args_list)
+
+    def test_prd_candidates_answer_as_a_full_read_did_without_reading_the_other_files(self):
+        import artifact_cutover
+        directory = self.large_revision()
+        files, _ = storage.read_files(self.root, self.ref, self.new)
+        # The list and order the full read used to filter out of the whole revision.
+        expected = [str(files[name].path) for name in sorted(files, key=lambda name: (name.count('/'), name))
+                    if name == 'prd.md' or (name.count('/') == 1 and name.endswith('/prd.md')
+                                            and not name.startswith('_internal/'))]
+        result, read = self.digested(lambda: artifact_cutover.prd_candidates(self.root))
+        self.assertEqual(result, expected)
+        self.assertEqual(result, [str(directory / 'prd.md'),
+                                  str(self.base / 'revisions' / self.old / 'topic/prd.md'),
+                                  str(directory / 'zeta/prd.md')])
+        self.assertLess(read, 64 * 1024)
+        # A damaged unrelated payload is left to the readers that return it; a returned PRD is still verified.
+        (directory / 'assets/blob.bin').write_bytes(b'damaged')
+        self.assertEqual(artifact_cutover.prd_candidates(self.root), expected)
+        with self.assertRaises(storage.StorageError):
+            storage.read_revision(self.root, self.ref, self.new)
+        (directory / 'zeta/prd.md').write_bytes(b'# Zeta?\n')
+        with self.assertRaises(storage.StorageError):
+            artifact_cutover.prd_candidates(self.root)
+
+    def test_a_compose_looks_at_the_shared_spec_once_and_reads_only_its_prds(self):
+        from unittest import mock
+        import capability_route_compose as compose
+        directory = self.large_revision()
+        with mock.patch.object(storage._Snapshot, 'roster', autospec=True,
+                               side_effect=storage._Snapshot.roster) as looks:
+            result, read = self.digested(lambda: compose.compose_spec_read(self.root.parent, self.root, 'auto'))
+        self.assertIn(str(directory / 'zeta/prd.md'), result['source'])
+        self.assertEqual(looks.call_count, 1)
+        self.assertLess(read, 64 * 1024)
+
     def transaction(self):
         spec = importlib.util.spec_from_file_location('d_transaction', Path(__file__).with_name('spec-transaction.py'))
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)

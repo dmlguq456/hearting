@@ -105,6 +105,10 @@ claude mcp add design --scope user -- node ~/.claude/tools/design-mcp/server.js
 cd ~/.claude/tools/design-mcp && npm run smoke
 ```
 
+The install and every update prepare the packages and the browser it needs
+(`tools/design-mcp/README.md`); never run `npm install` in this path, which is a
+sealed release.
+
 Portable capability specs refer to this as the runtime design harness. The
 Claude adapter owns the concrete MCP command, `~/.claude/tools/design-mcp`
 runtime path, and any Claude-specific preview/screenshot/console wiring.
@@ -129,7 +133,8 @@ keeps only the Fleet and herdr state hooks, and an install removes the managed
 SessionEnd and `mem sync` hooks stay). Memory exchanges in the background after
 writes and stale reads (`tools/memory/README.md`). `SessionStart` runs
 `mem.py inject --hook`, which also reads the hook JSON on stdin: `source` of
-`compact` or `clear` empties that session's candidate display history. Hook
+`compact` or `clear` empties that session's candidate display history, and the
+summary's own lines are then counted as shown. Hook
 registration lives in `adapters/claude/settings.json`, with concrete hook
 scripts under `adapters/claude/hooks/`. `MEM_DISTILL=1` is now only an actor
 label in `mem.py` and a Fleet/peer classification; no hook tests it.

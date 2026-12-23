@@ -53,6 +53,22 @@ try {
 
   const prev = parse(await client.callTool({ name: "preview", arguments: { path: "page.html" } }));
   check("preview loads page", prev?.ok === true && prev?.title === "Smoke", prev?.title);
+  check(
+    "preview names its address as server-screen only, not as a link",
+    prev?.url === undefined &&
+      prev?.address?.[0]?.startsWith("Opens on the server screen only (not on the laptop): http://127.0.0.1:") &&
+      prev?.address?.[1]?.includes("hearting show"),
+    prev?.address?.[0]
+  );
+
+  const { previewAddress } = await import("./server.js");
+  const at = "http://127.0.0.1:1/page.html";
+  check(
+    "on the person's own computer the preview address is the link",
+    ["darwin", "win32"].every((platform) => String(previewAddress(at, platform)) === `Link: ${at}`) &&
+      previewAddress(at, "linux").length === 2,
+    String(previewAddress(at, "darwin"))
+  );
 
   const logs = parse(await client.callTool({ name: "getConsoleLogs", arguments: {} }));
   check(

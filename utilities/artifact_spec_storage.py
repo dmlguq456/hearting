@@ -4,10 +4,16 @@ No reference-chain traversal, persistent cache or producer imports. Reads never
 write; the only writes here are the permission changes that seal a committed
 revision. One read snapshots metadata and verifies the bytes it returns. A file
 lookup verifies that file; read_revision verifies the entire logical inventory.
+
+Inside `held_reads()` (one publication) a file already read is not read again
+while its stat mark is the same: the bytes and their digest stay in memory and
+every check still runs on them. A logical file confirmed that way is only
+`lstat`ed, so a share is not asked to open each one again.
 """
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from dataclasses import dataclass
 import hashlib
 import json
@@ -33,6 +39,126 @@ class StorageError(ValueError):
 
 def _digest(raw):
     return 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+
+# (dev, inode) -> (stat mark, digest or parsed value), and digest -> bytes.
+# Memory only, for one publication; nothing is stored on disk.
+_HELD: "contextvars.ContextVar" = contextvars.ContextVar('spec_held_reads', default=None)
+
+
+@contextlib.contextmanager
+def held_reads():
+    """Keep what is read until the block ends. Nested blocks share the outer one."""
+    if _HELD.get() is not None:
+        yield
+        return
+    token = _HELD.set(({}, {}))
+    try:
+        yield
+    finally:
+        _HELD.reset(token)
+
+
+def _mark(info):
+    # Any rewrite moves one of these, and a replacement is another inode.
+    return info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _seen(held, info):
+    """`(bytes, digest)` held for this regular file as it is now, or None."""
+    seen = held[0].get((info.st_dev, info.st_ino))
+    if not stat.S_ISREG(info.st_mode) or seen is None or seen[0] != _mark(info):
+        return None
+    return held[1][seen[1]], seen[1]
+
+
+def read_open(handle, info, limit=-1):
+    """`(bytes, digest, held still while read)` of the open regular file `info` describes."""
+    held = _HELD.get()
+    if held is not None:
+        kept = _seen(held, info)
+        if kept is not None:
+            return *kept, True
+    raw = handle.read(limit)
+    after = os.fstat(handle.fileno())
+    digest = _digest(raw)
+    still = (info.st_mtime_ns, info.st_size) == (after.st_mtime_ns, after.st_size)
+    if held is not None and _mark(info) == _mark(after) and len(raw) == after.st_size:
+        held[0][info.st_dev, info.st_ino] = _mark(after), digest
+        raw = held[1].setdefault(digest, raw)
+    return raw, digest, still
+
+
+def held_at(path, *, dir_fd=None, parts=(), directories=None):
+    """`(bytes, digest)` of the held, unchanged regular file at `path`, or None.
+
+    Only `lstat` is used, so nothing is opened. With `parts` (under `dir_fd`), every
+    directory on the way must still be a directory and not a link (`directories`
+    remembers those looked at). None leaves the caller to open and read it, with
+    its own refusals.
+
+    On NFS `lstat` may answer from this host's attribute cache, so an edit another host
+    made within about the last minute (`acregmax`) can go unseen, where an open would
+    have seen it. For a file of an earlier revision (sealed read-only) the new revision
+    then points at bytes its next reader refuses, naming the copy to restore from."""
+    held = _HELD.get()
+    if held is None:
+        return None
+    try:
+        for depth in range(1, len(parts)):
+            prefix = '/'.join(parts[:depth])
+            if prefix not in directories:
+                if not stat.S_ISDIR(os.lstat(prefix, dir_fd=dir_fd).st_mode):
+                    return None
+                directories.add(prefix)
+        return _seen(held, os.lstat(path, dir_fd=dir_fd))
+    except OSError:
+        return None
+
+
+def read_bytes(path):
+    """`Path(path).read_bytes()`, not repeated inside `held_reads` while unchanged."""
+    if _HELD.get() is None:
+        return Path(path).read_bytes()
+    held = held_at(path)
+    if held is not None:
+        return held[0]
+    with open(path, 'rb') as handle:
+        return read_open(handle, os.fstat(handle.fileno()))[0]
+
+
+def held_facts(path):
+    """`(digest, size)` of a regular file inside `held_reads`; None when the caller must read."""
+    if _HELD.get() is None:
+        return None
+    held = held_at(path)
+    if held is not None:
+        return held[1], len(held[0])
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        raw, digest, still = read_open(handle, info)
+    return (digest, len(raw)) if still else None
+
+
+def held_value(path, parse):
+    """`parse(path)`, not repeated inside `held_reads` while unchanged. The value is shared: read only."""
+    held = _HELD.get()
+    if held is None:
+        return parse(path)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return parse(path)
+    key = 'value', info.st_dev, info.st_ino
+    seen = held[0].get(key)
+    if seen is not None and seen[0] == _mark(info):
+        return seen[1]
+    value = parse(path)
+    if value is not None:  # a read that failed is tried again, not remembered
+        held[0][key] = _mark(info), value
+    return value
 
 
 def _inventory_digest(rows):
@@ -124,7 +250,7 @@ class _Snapshot:
         self.root = Path(root).resolve()
         self.reference_id, self.revision_id = reference_id, revision_id
         self.fd = None
-        self.headers, self.data = {}, {}
+        self.headers, self.data, self.directories = {}, {}, set()
         self.reference = None
         root_fd = None
         try:
@@ -149,9 +275,10 @@ class _Snapshot:
     def _json(self, parts):
         fd = open_relative(self.fd, parts)
         with os.fdopen(fd, 'rb') as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
                 raise StorageError('metadata is not regular')
-            raw = handle.read(META_LIMIT + 1)
+            raw = read_open(handle, info, META_LIMIT + 1)[0]
         if len(raw) > META_LIMIT:
             raise StorageError('metadata exceeds read bound')
         value = json.loads(raw)
@@ -318,6 +445,11 @@ class _Snapshot:
                 raise StorageError('storage source is not the matching physical file')
         key = provider, source_path
         if key not in self.data:
+            parts = ['revisions', provider, *_parts(source_path)]
+            held = held_at('/'.join(parts), dir_fd=self.fd, parts=parts, directories=self.directories)
+            if held is not None and (len(held[0]), held[1]) == (expected['byte_size'], expected['sha256']):
+                self.data[key] = held
+        if key not in self.data:
             where = expected, provider, source_path, logical
             try:
                 fd = open_relative(self.fd, ['revisions', provider, *_parts(source_path)])
@@ -330,13 +462,10 @@ class _Snapshot:
                     raise self._mismatch('physical source size/type mismatch', *where, 'is not a regular file')
                 if before.st_size != expected['byte_size']:
                     raise self._mismatch('physical source size/type mismatch', *where, f'is {before.st_size} B')
-                raw = handle.read(expected['byte_size'] + 1)
-                after = os.fstat(handle.fileno())
-            digest = _digest(raw)
-            # ctime is not compared: sealing changes it while the bytes, checked
-            # below against the recorded digest, stay the same.
-            if ((before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size)
-                    or len(raw) != expected['byte_size'] or digest != expected['sha256']):
+                # ctime is not compared by `still`: sealing changes it while the bytes,
+                # checked below against the recorded digest, stay the same.
+                raw, digest, still = read_open(handle, before, expected['byte_size'] + 1)
+            if not still or len(raw) != expected['byte_size'] or digest != expected['sha256']:
                 raise self._mismatch('physical source bytes mismatch', *where, f'is {len(raw)} B {digest}')
             self.data[key] = raw, digest
         raw, digest = self.data[key]
@@ -386,15 +515,16 @@ def read_file(root, reference_id, revision_id, logical_path, *, missing_ok=False
 def read_files(root, reference_id, revision_id, *, paths=None):
     """Verified files and physical addresses in one snapshot.
 
-    With paths, only the selected payload bytes are verified; the complete
-    metadata and physical roster are still checked. No persistent cache.
+    With paths (logical names, or a predicate over the inventory's names), only
+    the selected payload bytes are verified; the complete metadata and physical
+    roster are still checked. No persistent cache.
     """
     snapshot = None
     try:
         snapshot = _Snapshot(root, reference_id, revision_id)
         snapshot.roster()
         record, entries, _ = snapshot.header(revision_id)
-        selected = entries if paths is None else paths
+        selected = entries if paths is None else filter(paths, entries) if callable(paths) else paths
         return {name: snapshot.file(name) for name in sorted(selected)}, record
     except StorageError:
         raise

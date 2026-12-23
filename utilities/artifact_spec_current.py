@@ -13,7 +13,8 @@ import re
 import stat
 
 from artifact_nofollow import open_relative, open_root
-from artifact_spec_storage import StorageError, _digest, _parts, read_files, read_inventory
+from artifact_spec_storage import (StorageError, _digest, _parts, held_at, read_files, read_inventory,
+                                   read_open)
 
 SCHEMA = 'shared-spec-current/v1'
 
@@ -109,6 +110,35 @@ def _names(fd, prefix=''):
     return names
 
 
+def _view_digest(fd, parts, bound, directories):
+    """`(digest, size)` of one view file; reading it is skipped while it is held unchanged."""
+    held = held_at('/'.join(parts), dir_fd=fd, parts=parts, directories=directories)
+    if held is not None:
+        return held[1], len(held[0])
+    child = open_relative(fd, parts)
+    with os.fdopen(child, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('view entry is not regular')
+        raw, digest, _still = read_open(stream, info, bound + 1)
+    return digest, len(raw)
+
+
+def hold_view(root, reference):
+    """Read the view before the admission lock, so `refresh` under it only confirms it."""
+    ref_fd = view_fd = None
+    try:
+        ref_fd = _reference_fd(root, reference)
+        view_fd = open_relative(ref_fd, ['current'])
+        directories = set()
+        for name in sorted(_names(view_fd) - {'revision.json'}):
+            size = os.stat(name, dir_fd=view_fd, follow_symlinks=False).st_size
+            _view_digest(view_fd, _parts(name), size, directories)
+    finally:
+        if view_fd is not None: os.close(view_fd)
+        if ref_fd is not None: os.close(ref_fd)
+
+
 def refresh(root, reference, revision):
     """Best-effort projection after the existing immutable pointer commit.
 
@@ -148,9 +178,11 @@ def refresh(root, reference, revision):
                 if _bytes(view_fd, _parts(name), files[name].byte_size) != files[name].data:
                     raise ValueError('unowned current view bytes')
         written = written_bytes = deleted = 0
+        directories = set()
         for name, file in files.items():
             try:
-                unchanged = _bytes(view_fd, _parts(name), file.byte_size) == file.data
+                unchanged = (_view_digest(view_fd, _parts(name), file.byte_size, directories)
+                             == (file.sha256, file.byte_size))
             except (OSError, ValueError):
                 unchanged = False
             if not unchanged:

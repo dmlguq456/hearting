@@ -632,15 +632,24 @@ runtime. It checks the folder, registers it with the person's preview server,
 fetches the served files, copies the folder to the laptop when one is
 configured, and prints:
 
-- `http://localhost:<port>/<name>-<code>/<page>`, for the office PC through VS
-  Code port forwarding and for the server's own screen;
-- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived;
+- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
+  line saying there is no link to open on the laptop and why (with Cairn set up,
+  its registration line instead);
 - `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
 
-`hearting show --status [<id | name | path>]` prints the same later; a browser
+When Hearting runs on the person's own computer (macOS or Windows) there is no
+laptop to copy to: the preview server's `http://localhost:<port>/...` address is
+printed as the link, by `show` and `--status`, and `hearting view` and
+`hearting open` print their viewer address the same way. With Cairn set up the
+lines are the same on every platform.
+
+`hearting show --status [<id | name | path>]` prints the same later, and on a
+server alone prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
+address opens on the server's own screen only, not on the person's laptop, and
+is never handed to the person as a link (`--json` keeps it in `url`). A browser
 request appears there once the person opens the page. These lines are output
 only: nothing waits for them and nothing refuses work because of them.
 
@@ -872,7 +881,7 @@ its work says so even when an earlier attempt of the same version was refused
 (only received stays received); a folder that cannot be listed is never taken as empty,
 and a missing or broken record is rebuilt from its waiting copy's request
 when one is there, never made anew. Nothing on the
-Cairn side fails `hearting show` or `--status`: the links and the rest of the
+Cairn side fails `hearting show` or `--status`: the page's lines and the rest of the
 output always come. A received one's copy goes at once, refused copies after
 seven days (only while no command holds the registration) and half-made ones
 after one; records stay, and what still waits is never tidied. Received on
@@ -902,13 +911,21 @@ the real path of any file to send is under a blocked folder, or of any metadata
 file the request has words or IDs from (a campaign's `meta.json`, a cycle's
 `.cycle.json` and manifest, `root-identity.json`), nothing is placed and the
 line says so; a request that never left is made anew once those files are
-elsewhere, and with folders to block a producer's ID goes only when the
-manifest there now gives it. What was placed before its folder was blocked is
+elsewhere. A page's artifact ID never changes for this: with folders to block,
+one the producer's manifest gave goes only when the file it was read from is
+known, now or from an earlier registration's record, and is not under a blocked
+folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
 not taken back and not placed again: its answer is still read, and its line
 says the folder was blocked afterwards. A copy or a hard link of a blocked file
-is not recognised. `hearting show` prints the links before it touches the
-inbox, so a stalled shared folder holds back only what follows (`--json` is one
-answer and comes at the end). Both files are another program's: read up to a limit, no
+is not recognised. `hearting show` prints the page's lines before it touches the
+inbox. One command waits ten seconds in all for the shared folder, whatever it
+does there (`--json`, `--status`, the refresh worker and `harness config
+status` too); then the registration waits, the line says the shared folder does
+not answer, and the next command tries again. The calls run in a child process,
+since one on a network folder that does not answer cannot be interrupted. A
+placement cut off so goes on by itself when the folder answers again; until it
+ends it keeps the registration's lock, so no command places the same one beside
+it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
 link followed, absolute paths left out of what is shown. Only Cairn clears the
 inbox; Hearting removes only a dot folder it could not finish. Since several
 hosts share one Cairn, through an inbox only, the host's name is part of the

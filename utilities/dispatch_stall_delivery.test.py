@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import subprocess
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -612,6 +613,109 @@ class StartGapNoticeTest(unittest.TestCase):
         self.assertEqual(later["state"], "unknown")
         self.assertEqual(len(records), 1)
         self.assertIn("execution or progress is unverified", body)
+
+
+class UnverifiedEndNoticeTest(unittest.TestCase):
+    """2026-12-23: four units wrote their report and stayed open, because a process nobody could read
+    held the check that their own processes had ended. Each time another process took that place the
+    parent was told again, as if something new had happened."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="unverified-end-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.attempt = "att-unverified-end"
+        self.reason = "procfs-environ:4242:same-uid-unobservable"
+        metadata = {
+            "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+            "execution_surface": "registered-headless", "registered_worker": "1",
+            "fallback_hop": "same-harness-headless", "worker_type": "review", "harness": "claude",
+            "capability": "unit", "route_id": "rt-unverified-end", "route_hash": "sha256:" + "e" * 64,
+            "route_node": "unit", "attempt_id": self.attempt, "parent_sid": "unverified-end-parent",
+            "parent_harness": "claude", "parent_completion_delivery": parent_completion("claude")["carrier"],
+            "managed_sealed_batch_id": "", "launch_claimed": "1", "launch_started": "1",
+        }
+        self.log = self.root / "worker.jsonl"
+        self.artifact_root = self.root / ".agent_reports"
+        self.report = self.artifact_root / "campaigns" / "c" / "artifacts" / "report.md"
+        self.report.parent.mkdir(parents=True)
+        self.report.write_text("# Report\n\nFinal verdict: approved\n", encoding="utf-8")
+        os.utime(self.report, (1_797_880_758, 1_797_880_758))
+        metadata.update(log_file=str(self.log), artifact_root=str(self.artifact_root))
+        self.jobs.write_text(f"2026-12-22T09:00:00Z\topen\t/repo\t{self.root}\tunit\t"
+                             + ",".join(f"{key}={value}" for key, value in metadata.items()) + "\n",
+                             encoding="utf-8")
+        for patcher in (
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "xdg-state"),
+                                             "AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state")}),
+                mock.patch.object(dispatch_contract, "attempt_execution_observation", side_effect=lambda _meta: (
+                    dispatch_contract.AttemptExecutionObservation("unknown", self.reason))),
+                mock.patch.object(supervision, "_attempt_human_wait", return_value=False),
+                mock.patch("peer_obligations.ensure_normal_runner")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def observe(self, now):
+        """The runner's own pass at `now`: the deliveries it records and the notice each one shows."""
+        with mock.patch.object(supervision.time, "time", return_value=now):
+            records = supervision.update_open_attempt_stall_observations(self.jobs)
+            self.texts = [supervision.render_text(record["receipt"]) for record in records]
+        return [record["delivery_id"] for record in records]
+
+    def test_the_same_wait_on_another_process_is_not_told_again(self):
+        start = 1_797_900_000.0
+        self.assertEqual(self.observe(start), [])
+        self.reason = "procfs-environ:4300:same-uid-unobservable"      # inside the first ten minutes
+        self.assertEqual(self.observe(start + 300), [])
+        first = self.observe(start + 601)
+        self.assertEqual(len(first), 1)
+        for after, pid in ((700, 5001), (1400, 5002), (4000, 5003)):
+            self.reason = f"procfs-environ:{pid}:same-uid-unobservable"
+            self.assertEqual(self.observe(start + after), first, pid)
+        self.assertEqual(len(list((self.root / "pending-delivery").glob("*/delivery-*.json"))), 1)
+        # Another kind of doubt is another wait, with its own ten minutes.
+        self.reason = "observer-namespace-mismatch"
+        self.assertEqual(self.observe(start + 4100), [])
+
+    def notice(self, *events):
+        """The one notice of an unverified attempt whose log holds `events`."""
+        self.log.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        start = 1_797_900_000.0
+        self.observe(start)
+        self.observe(start + 601)
+        self.assertEqual(len(self.texts), 1)
+        print(self.texts[0], flush=True)
+        return self.texts[0]
+
+    def result(self, *lines):
+        return {"type": "result", "subtype": "success", "is_error": False, "result": "\n".join(lines)}
+
+    def test_a_result_already_in_the_log_is_named_instead_of_an_unverified_end(self):
+        text = self.notice(self.result(f"artifact: {self.report}", "verdict: PASS", "blocker: none"))
+        written = time.strftime("%Y-%m-%d %H:%M", time.localtime(self.report.stat().st_mtime))
+        self.assertIn(
+            f"rt-unverified-end/unit attempt {self.attempt}: the worker already handed over its result "
+            "(verdict PASS); only the check that its processes ended remains. Read that result instead "
+            f"of starting the work again: {self.report} (last written {written}). This notice did not start", text)
+        self.assertNotIn("do not infer that it ended", text)
+        self.assertIn(f"--attempt {self.attempt}.", text)
+
+    def test_a_result_that_names_no_artifact_names_none(self):
+        text = self.notice(self.result("artifact: -", "verdict: BLOCKED", "blocker: needs the person"))
+        self.assertIn("handed over its result (verdict BLOCKED)", text)
+        self.assertNotIn("Read that result", text)
+
+    def test_without_a_valid_result_the_end_stays_unverified(self):
+        turn = {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "working"}]}}
+        parked = self.result("runtime_wait: registered-children")
+        missing = self.result(f"artifact: {self.report}.gone", "verdict: PASS", "blocker: none")
+        for name, events in (("no result", (turn,)), ("a parked turn", (parked,)), ("its artifact is absent", (missing,))):
+            with self.subTest(name):
+                text = self.notice(*events)
+                self.assertIn(f"rt-unverified-end/unit attempt {self.attempt}: execution or progress is "
+                              "unverified; do not infer that it ended. This notice", text)
+                (self.root / "watchdog" / f"{self.attempt}.json").unlink()
 
 
 class StageHandoffNoticeTest(unittest.TestCase):

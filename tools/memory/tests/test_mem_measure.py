@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""The memory-reach measures: counts only, read-only, on a throwaway store."""
+
+from __future__ import annotations
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from helpers import MEMORY_DIR, git
+
+
+MEM = MEMORY_DIR / "mem.py"
+MEASURE = MEMORY_DIR / "measure"
+sys.path.insert(0, str(MEMORY_DIR.parents[1] / "utilities"))
+from claude_project_dir import encode_project_dir  # noqa: E402
+
+SECRET = "SECRETBODYMARKER4417"
+
+
+class MemoryMeasureTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tempdir = tempfile.TemporaryDirectory(prefix="measure-", dir="/var/tmp")
+        cls.root = Path(cls.tempdir.name)
+        cls.project = cls.root / "work" / "gadget"
+        cls.project.mkdir(parents=True)
+        git(cls.project, "init")
+        git(cls.project, "remote", "add", "origin", "https://example.invalid/team/gadget.git")
+        (cls.root / "home").mkdir()
+        config = cls.root / "config" / "hearting"
+        config.mkdir(parents=True)
+        (config / "memory-sync.json").write_text('{"enabled": false}\n')
+        cls.store = cls.root / "store"
+        cls.db = cls.store / "memory.db"
+        cls.mem("add", "durable", "lesson", f"gadget cache layout stays flat {SECRET}")
+        cls.mem("add", "durable", "user-correction", f"widget report starts with the result {SECRET}",
+                "--scope", "global")
+        cls.mem("add", "durable", "fact", f"gadget build notes live in the docs folder {SECRET}")
+        cls.mem("add", "working", "thread", f"gadget release check is still open {SECRET}")
+        with sqlite3.connect(cls.db) as con:
+            cls.ids = {t: i for i, t in con.execute("SELECT id,type FROM records")}
+            # A replaced record whose replacement is gone, and a project kept under a
+            # label name whose folder now has a git address.
+            con.execute("UPDATE records SET status='superseded', superseded_by='gone_record_000000' "
+                        "WHERE id=?", (cls.ids["fact"],))
+        (cls.project / ".claude-project-id").write_text("old-label\n")
+        cls.mem("add", "durable", "lesson", f"gadget note kept under the old label {SECRET}")
+        with sqlite3.connect(cls.db) as con:
+            con.execute("UPDATE records SET cwd_origin='id:old-label' WHERE body LIKE '%old label%'")
+        cls.file_under_a_part()
+        cls.write_transcripts()
+
+    @classmethod
+    def file_under_a_part(cls):
+        """The lesson under a listed part, and a row whose name the list no longer holds."""
+        cls.mem("add", "durable", "convention", "- Cabinet: where things are kept\n- Workbench: tools",
+                "--source", "project-parts", "--tags", "reach:search-only:parts-list")
+        code = ("import json, sqlite3, sys; sys.path[:0] = [sys.argv[1]]; import mem, structure\n"
+                "con = sqlite3.connect(sys.argv[2]); rid = sys.argv[3]\n"
+                "key = con.execute('SELECT cwd_origin FROM records WHERE id=?', (rid,)).fetchone()[0]\n"
+                "done = structure.add_parts(mem, con, rid, 'b1', project_key=key, mode='structure', "
+                "basis=structure.record_basis(con, rid), parts=['Cabinet', 'Workbench'])\n"
+                "assert len(done['parts']) == 2, done\n"
+                "con.execute(\"UPDATE structure_part SET part='Gone', part_key='gone' WHERE part='Workbench'\")\n"
+                "con.commit()\n")
+        result = subprocess.run([sys.executable, "-c", code, str(MEMORY_DIR), str(cls.db), cls.ids["lesson"]],
+                                cwd=cls.project, env=cls.environment(), text=True, capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tempdir.cleanup()
+
+    @classmethod
+    def environment(cls):
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "FLEET_"))}
+        env.update({
+            "HOME": str(cls.root / "home"),
+            "XDG_CONFIG_HOME": str(cls.root / "config"),
+            "XDG_STATE_HOME": str(cls.root / "state"),
+            "XDG_DATA_HOME": str(cls.root / "data"),
+            "MEM_STORE": str(cls.store),
+            "MEM_EXCHANGE_AUTO": "0",
+            "MEM_SYNC_REMOTE": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        return env
+
+    @classmethod
+    def mem(cls, *args):
+        result = subprocess.run([sys.executable, str(MEM), *args], cwd=cls.project,
+                                env=cls.environment(), text=True, capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+
+    @classmethod
+    def write_transcripts(cls):
+        lesson, correction = cls.ids["lesson"], cls.ids["user-correction"]
+        cls.transcripts = cls.root / "transcripts"
+        session = cls.transcripts / encode_project_dir(str(cls.project))
+        session.mkdir(parents=True)
+
+        def lines(rows):  # compact, as Claude writes its transcripts
+            return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+
+        def user(stamp, text):
+            return {"type": "user", "timestamp": stamp, "message": {"content": text}}
+
+        def hook(stamp, event, text):
+            return {"type": "attachment", "timestamp": stamp, "attachment": {
+                "type": "hook_additional_context", "hookEvent": event, "hookName": event,
+                "content": [text]}}
+
+        def assistant(stamp, *parts):
+            return {"type": "assistant", "timestamp": stamp, "message": {"content": list(parts)}}
+
+        summary = ("# 🧠 Unified memory (session-start summary)\n\n"
+                   "## Working memory (this project; expires automatically)\n"
+                   f"- gadget release check is still open {SECRET}\n\n"
+                   "## Durable memory — this project\n"
+                   f"- [lesson] gadget cache layout stays flat {SECRET}\n"
+                   f"- [user-correction] shown with its handle {correction[-6:]}\n")
+        candidates = ("# Memory candidates\n"
+                      f"- [durable/lesson] {lesson}: gadget cache layout\n"
+                      f"- [durable/user-correction] {correction}: widget report")
+        rows = [hook("2020-01-02T00:00:00Z", "SessionStart", summary),
+                user("2020-01-02T00:00:01Z", f"check the gadget cache layout {SECRET}"),
+                hook("2020-01-02T00:00:02Z", "UserPromptSubmit", candidates),
+                assistant("2020-01-02T00:00:03Z", {"type": "text", "text": "looking"},
+                          {"type": "tool_use", "input": {"command": f"mem show {lesson}"}}),
+                user("2020-01-02T00:00:04Z", "and the widget report"),
+                hook("2020-01-02T00:00:05Z", "UserPromptSubmit", candidates),
+                assistant("2020-01-02T00:00:06Z", {"type": "text", "text": "done"})]
+        (session / "one.jsonl").write_text(lines(rows))
+        cls.workers = cls.root / "workers"
+        block = ("# Saved preferences (bodies, read-only reference)\n"
+                 f"## [durable/user-correction] {correction} (global)\n  {SECRET}\n"
+                 "# End of saved preferences\n")
+        for name, text in (("w1", block + "Assignment: a"), ("w2", "Assignment: b")):
+            folder = cls.workers / name / "projects" / "p"
+            folder.mkdir(parents=True)
+            (folder / "s.jsonl").write_text(lines([user("2020-01-02T00:00:00Z", text)]))
+
+    def run_measure(self, script, *args, expect=0):
+        result = subprocess.run([sys.executable, str(MEASURE / script), *args], cwd=self.root,
+                                env=self.environment(), text=True, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, expect, result.stderr)
+        for text in (result.stdout, result.stderr):
+            self.assertNotIn(SECRET, text)
+            for record_id in self.ids.values():
+                self.assertNotIn(record_id, text)
+        return json.loads(result.stdout) if expect == 0 else result.stderr
+
+    def dump(self):
+        with sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True) as con:
+            return list(con.iterdump())
+
+    def reach_args(self):
+        return ["--project", str(self.project), "--transcripts", str(self.transcripts),
+                "--until", "2020-01-03T00:00:00Z"]
+
+    def test_reach_count_and_the_two_judging_steps(self):
+        before = self.dump()
+        report = self.run_measure("reach_measure.py", "count", *self.reach_args(),
+                                  "--db", str(self.db), "--workers", str(self.workers))
+        self.assertEqual((report["candidates"]["lines"], report["candidates"]["repeated_lines"],
+                          report["candidates"]["lines_opened_same_turn"]), (4, 2, 1))
+        summary = report["session_start"]
+        self.assertEqual((summary["memory_lines"], summary["unmatched_lines"],
+                          summary["common_record_lines"], summary["summaries_with_common_rule"]),
+                         (3, 0, 1, 1))
+        self.assertEqual(report["workers"]["without_memory"], [1, 2, 50.0])
+        self.assertEqual(report["workers"]["distinct_records"], 1)
+
+        out = self.root / "reach-sample.json"
+        self.run_measure("reach_measure.py", "sample", *self.reach_args(), "--out", str(out))
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        data = json.loads(out.read_text())
+        self.assertEqual((len(data["inputs"]), len(data["session_starts"])), (2, 1))
+        for item in data["inputs"]:
+            item["judgment_per_line"] = [2, 0]
+        data["session_starts"][0]["line_judgments"] = [1, 0, 0]
+        out.write_text(json.dumps(data))
+        score = self.run_measure("reach_measure.py", "score", str(out), "--db", str(self.db))
+        self.assertEqual(score["candidates"]["lines_direct"], [2, 4, 50.0])
+        self.assertEqual(score["session_start"]["relevant_open_work_lines"], [1, 1, 100.0])
+        self.assertEqual(score["overlap_simulation"]["as_shown"]["kept"], 4)
+        self.assertEqual(self.dump(), before)
+
+    def test_scope_groups_and_stale(self):
+        before = self.dump()
+        counts = self.run_measure("scope_measure.py", "count", "--db", str(self.db),
+                                  "--label-root", str(self.root / "work"))
+        self.assertEqual(counts["visibility"]["invisible_after_a_rename"], 1)
+        self.assertEqual(counts["global_records"], 1)
+
+        out = self.root / "scope-sample.json"
+        self.run_measure("scope_measure.py", "sample", "--db", str(self.db), "--out", str(out))
+        data = json.loads(out.read_text())
+        for row in data["sample"]["P"]:
+            row.update({"class": "나", "global": "없음"})
+        for row in data["sample"]["G"]:
+            row["class"] = "공통"
+        out.write_text(json.dumps(data))
+        score = self.run_measure("scope_measure.py", "score", str(out))
+        self.assertEqual(score["of_those_missing_from_common"]["records"], 2)
+
+        groups = self.run_measure("groups_measure.py", "count", "--db", str(self.db))
+        self.assertEqual(groups["with_part"][0], 1)
+        shape = groups["largest_projects"]["gadget"]
+        self.assertEqual((shape["listed_parts"], shape["largest_part"], shape["largest_part_percent"]), (2, 1, 100.0))
+        out = self.root / "groups-sample.json"
+        drawn = self.run_measure("groups_measure.py", "sample", "--db", str(self.db), "--out", str(out))
+        self.assertEqual((drawn, out.stat().st_mode & 0o777), ({"with_part": 1, "projects": 1, "sample": 1}, 0o600))
+        data = json.loads(out.read_text())
+        self.assertEqual([(row["id"], row["parts"]) for row in data["groups"]], [(self.ids["lesson"], ["Cabinet"])])
+        self.assertIn("verdict", data["rubric"])
+        data["groups"] = [dict(data["groups"][0], verdict=v) for v in ("ok", "wrong", "unknown", "ok", "")]
+        out.write_text(json.dumps(data))
+        score = self.run_measure("groups_measure.py", "score", str(out))
+        self.assertEqual((score["wrong"], score["unknown"], score["unjudged"]), ([1, 4, 25.0], 1, 1))
+        self.assertEqual(score["by_project"]["gadget"]["sample"], 4)
+
+        chains = self.run_measure("stale_measure.py", "count", "--db", str(self.db))
+        self.assertEqual(chains["broken_chains"], 1)
+        out = self.root / "stale-sample.json"
+        self.run_measure("stale_measure.py", "sample", "--db", str(self.db), "--out", str(out))
+        data = json.loads(out.read_text())
+        self.assertEqual([row["type"] for row in data["stale"]], ["convention"])   # the list of parts alone
+        data["stale_pop"]["N"] = 4
+        data["stale"] = [{"verdict": v, "type": "fact", "project": "gadget"}
+                         for v in ("ok", "stale", "unknown", "ok")]
+        out.write_text(json.dumps(data))
+        score = self.run_measure("stale_measure.py", "score", str(out))
+        self.assertEqual(score["stale_share"], [1, 4, 25.0])
+        self.assertEqual(self.dump(), before)
+
+    def test_a_sample_is_never_written_into_the_repository_or_over_a_file(self):
+        inside = MEASURE / "sample.json"
+        self.run_measure("scope_measure.py", "sample", "--db", str(self.db), "--out", str(inside),
+                         expect=1)
+        self.assertFalse(inside.exists())
+        taken = self.root / "taken.json"
+        taken.write_text("keep")
+        self.run_measure("stale_measure.py", "sample", "--db", str(self.db), "--out", str(taken),
+                         expect=1)
+        self.assertEqual(taken.read_text(), "keep")
+
+
+if __name__ == "__main__":
+    unittest.main()

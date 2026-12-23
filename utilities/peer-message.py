@@ -145,11 +145,29 @@ def _sender_display_parts(harness, session_id, name):
     return parts + [display_name]
 
 
-def peer_trailer(harness, session_id, name=None, *, transfer_ref=None, pane_id=None):
+def _server_sender_parts(harness, session_id, name, server, tag):
+    """``_sender_display_parts`` of a sender on another registered server (``peer_servers``):
+    ``[harness-text, alias, "@server name"]``. Its tag and name are what its own server gave;
+    this server's numbers say nothing about it."""
+    if not server:
+        return _sender_display_parts(harness, session_id, name)
+    return [_clean_display(harness) or "unknown", f"[{tag}]" if tag else "[?]",
+            ("@" + _clean_display(server) + " " + _clean_display(name)).strip()]
+
+
+def server_sender_name(sender):
+    """A sealed sender's display name; one on another server leads with its address there."""
+    server, name = sender.get("server"), sender.get("name")
+    if not server:
+        return name
+    return " ".join(part for part in ("%s@%s" % (sender.get("tag") or sender.get("harness"), server), name) if part)
+
+
+def peer_trailer(harness, session_id, name=None, *, transfer_ref=None, pane_id=None, server=None, tag=None):
     """Human display; the bracket token keeps display identity off the legacy path.
 
     ``pane_id`` is accepted for callers that still pass it and is not shown."""
-    harness_text, alias, display_name = _sender_display_parts(harness, session_id, name)
+    harness_text, alias, display_name = _server_sender_parts(harness, session_id, name, server, tag)
     parts = [harness_text, alias]
     if display_name:
         parts.append(display_name)
@@ -325,12 +343,12 @@ def looks_like_peer_text(text):
     return "peer-from:" in text or "runtime-from:" in text or looks_like_display_text(text)
 
 
-def display_tail(harness, session_id, name=None):
+def display_tail(harness, session_id, name=None, server=None, tag=None):
     """`— [d4]` / `— [d4] <name>`; `— <harness>` when Fleet has no tag. None for a sender
     that is not one of the three harnesses (the runtime's `↳` line is built by its producer)."""
     if harness not in _DISPLAY_HARNESSES:
         return None
-    _harness_text, alias, display_name = _sender_display_parts(harness, session_id, name)
+    _harness_text, alias, display_name = _server_sender_parts(harness, session_id, name, server, tag)
     shown = alias if alias != "[?]" else harness
     if display_name:
         shown += " " + display_name[:_DISPLAY_NAME_MAX].strip()
@@ -400,7 +418,8 @@ def receiver_reads_display(recipient):
 def _display_entry(kind, old_text, trailer, sender, line=None):
     """The `display` entry sealed with a transfer, or None when no display form applies."""
     if kind == "peer":
-        tail = display_tail(sender.get("harness"), sender.get("session_id"), sender.get("name"))
+        tail = display_tail(sender.get("harness"), sender.get("session_id"), sender.get("name"),
+                            sender.get("server"), sender.get("tag"))
         if tail is None or not old_text.endswith("\n\n" + trailer):
             return None
         visible = old_text[:len(old_text) - len(trailer)] + tail
@@ -624,12 +643,22 @@ def _sender_sentence(lead, trailer, sender, *, always=False):
     if sender.get("harness") in _DISPLAY_HARNESSES and usable_session_id(sender.get("session_id")):
         reply = notice_text.text(
             "notice.peer.sender_reply", " Reply with `{command}`.",
-            command="hearting run peer-steward prompt %s:%s --body-file <file>"
-                    % (sender["harness"], sender["session_id"]))
+            command="hearting run peer-steward prompt %s:%s%s --body-file <file>"
+                    % (sender["harness"], sender["session_id"],
+                       "@" + sender["server"] if sender.get("server") else ""))
     elif not always:
         return ""
     return notice_text.text("notice.peer.sender", "Sender of the message above{lead}: {trailer}.{reply}",
                             lead=lead, trailer=trailer, reply=reply)
+
+
+def _server_reply_sentence(row):
+    """How to answer a sender on another registered server, for a carrier that shows only the sealed
+    text: the number in that text belongs to the other server and is no address here."""
+    sender = row.get("from") or {}
+    if not sender.get("server") or row.get("no_trailer"):
+        return ""
+    return _sender_sentence("", row["text"].rpartition("\n\n")[2], sender)
 
 
 def _trailer_form_sender_sentence(text, recipient):
@@ -1016,7 +1045,9 @@ def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
     inline_body = wire_body
     trailer = peer_trailer(
         sender.get("harness"), sender.get("session_id"), sender.get("name"),
-        transfer_ref=ref, pane_id=sender.get("pane_id")) if include_trailer else None
+        transfer_ref=ref, pane_id=sender.get("pane_id"),
+        **({"server": sender["server"], "tag": sender.get("tag")} if sender.get("server") else {}),
+    ) if include_trailer else None
     body_ref = None
     payload_path = None
     raw_body = body.encode("utf-8")
@@ -4576,7 +4607,7 @@ def prompt_origin(text, harness, session_id):
         if (producer is not None or sender.get("harness") not in {"claude", "codex", "opencode"}
                 or not sender.get("session_id")):
             return None
-        return {**base, "kind": "peer", "name": sender.get("name") or sender["session_id"],
+        return {**base, "kind": "peer", "name": server_sender_name(sender) or sender["session_id"],
                 "sender_harness": sender["harness"], "sender_session_id": sender["session_id"]}
 
     if harness != "claude":
@@ -6110,9 +6141,10 @@ def _fit_claude_context(claims, context):
             release_pending_herdr_claim(row)
             del context[index]
             return
+        reply = "\n\n" + row["reply_text"] if row.get("reply_text") else ""
         shown = overflow_pointer(row["text"], _pending_dir().parent,
-                                 max(1_000, CLAUDE_CONTEXT_CHARS - others), keep_last_lines=1)
-        if shown == row["text"] or others + len(shown) > CLAUDE_CONTEXT_CHARS:
+                                 max(1_000, CLAUDE_CONTEXT_CHARS - others - len(reply)), keep_last_lines=1) + reply
+        if shown == row["text"] + reply or others + len(shown) > CLAUDE_CONTEXT_CHARS:
             # No whole copy, or no room for the pointer: nothing is received cut.
             claims.pop()
             release_pending_herdr_claim(row)
@@ -6272,6 +6304,13 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     system.append(agent)
                 if secret:
                     claimed["shown_text"], claimed["secret_answer"] = shown, True
+                elif reply := _server_reply_sentence(claimed):
+                    if claude:
+                        shown += "\n\n" + reply
+                        claimed["shown_text"], claimed["reply_text"] = shown, reply
+                    else:
+                        claimed["system_text"] = reply
+                        system.append(reply)
                 prefix = None if _row_is_runtime_display(claimed) else _delay_header_for(claimed)
                 if prefix:
                     # The header rides in front of whatever this boundary shows;
