@@ -360,7 +360,9 @@ and the advisory names its program; the same advisory may identify an exact term
 existing route settlement or completion marker remains pending, once nobody live is left to take
 it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
 within the same two windows. An unverified wait that moves from one unreadable process to
-another is the same wait, not a new notice. Normal long
+another is the same wait, not a new notice. When the unverified attempt's log already ends with a
+valid result, the advisory says so, names its artifact with the time it was last written, and says
+only the check that its processes ended remains. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
