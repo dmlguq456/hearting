@@ -128,11 +128,10 @@ class ObligationError(ValueError):
     pass
 
 
-def undeliverable_due(duty) -> bool:
-    """Whether a duty is old enough to close once nobody is left to take it."""
-    accepted = duty.get("accepted_at")
-    return (type(accepted) in (int, float)
-            and time.time_ns() - accepted * 1e9 >= _UNDELIVERABLE_NS)
+def undeliverable_due(since) -> bool:
+    """Whether what was made at ``since`` (``time.time()``) may close once nobody is left to take it."""
+    return (type(since) in (int, float)
+            and time.time_ns() - since * 1e9 >= _UNDELIVERABLE_NS)
 
 
 def _code_root() -> Path:
@@ -975,6 +974,24 @@ def obligations_root(root: str | Path | None = None) -> Path:
     if directory.exists() and directory.is_symlink():
         raise ObligationError("peer-obligations-root-symlink")
     return directory
+
+
+def closed_as_undeliverable(duty) -> bool:
+    """Whether the runner closed this duty because nobody was left to take what it carries.
+
+    A message's duty then stays open (``cleanup-pending``) until its sender has been told."""
+    observation = (duty or {}).get("observation")
+    reason = observation.get("reason") if isinstance(observation, dict) else None
+    return isinstance(reason, str) and reason in UNDELIVERABLE_REASONS
+
+
+def closed_undeliverable(ref: str, state_root: str | Path) -> dict | None:
+    """The duty of a message closed as undeliverable, else None. One read; a damaged record closed nothing."""
+    try:
+        duty = _read_record(obligations_root(state_root) / (_safe_id("message-" + ref) + ".json"))
+    except (OSError, ValueError):
+        return None
+    return duty if closed_as_undeliverable(duty) else None
 
 
 RUNNER_DUTY_DIRECTORY = "runner-duties"
@@ -3863,7 +3880,7 @@ class ObligationStore:
                                 "first-input-process-dead", "request-withdrawn",
                                 "recipient-never-found", "recipient-ended-with-successor"}:
                     return record
-                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record):
+                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record.get("accepted_at")):
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")
@@ -3934,9 +3951,12 @@ class ObligationStore:
                     "reason": evidence["kind"],
                     "terminal_evidence": dict(evidence),
                 })
-                record["state"] = "cancelled"
+                # Nobody hands an undeliverable message over from here on, but its sender has still
+                # to be told: its duty ends after that, so that a later pass can take the telling up.
+                owed = kind in UNDELIVERABLE_REASONS
+                record["state"] = "cleanup-pending" if owed else "cancelled"
                 record["delivery"] = "failed"
-                record["cleanup"] = "complete"
+                record["cleanup"] = "pending" if owed else "complete"
                 record["observation"] = updated_observation
                 record["revision"] = int(record.get("revision", 0)) + 1
                 record["updated_at"] = time.time()

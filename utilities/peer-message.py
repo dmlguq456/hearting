@@ -1865,7 +1865,7 @@ def reserve_pending_first_input(ref, recipient, process_proof, *, claimant=None)
                 or expected is None
                 or not first_input_process_matches(expected, process_proof)):
             return None
-        if _registered_delivery_settled(row):
+        if _delivery_over(row):
             return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "first_input": True,
@@ -2927,7 +2927,8 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
                 continue
         elif (ref in received_refs and not incoming) or (ref in sent_refs and not outgoing):
             return None
-        if not _registered_delivery_settled(row, read_context=read_context):
+        if (not _registered_delivery_settled(row, read_context=read_context)
+                and (outgoing or not _closed_undeliverable(row))):
             rows.append(row)
             if candidates and incoming:
                 deliverable |= row["state"] == "pending" or _recoverable_claude_hook_row(row, now)
@@ -2975,6 +2976,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
                   deadline=None, ref=None, indexed_candidates=False, claude_seed=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
+    One the runner closed as undeliverable is listed for its sender, not for its recipient.
 
     ``deadline`` (a ``time.monotonic()`` value) bounds a hook boundary's scan:
     once it passes, the scan stops and yields nothing more. Rows it did not
@@ -3118,7 +3120,8 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
                 observed_sent.append(entry)
         if (recipient is not None or sender is not None) and not (receiver_match or sender_match):
             continue
-        if not _registered_delivery_settled(row, read_context=read_context):
+        if (not _registered_delivery_settled(row, read_context=read_context)
+                and (sender_match or not receiver_match or not _closed_undeliverable(row))):
             yield row
     if observed is not None and verified_all:
         # The scan already opened every row, so publishing this session's
@@ -3206,6 +3209,24 @@ def _request_send_held(row, recipient, *, first_input=False):
         return not peer_request.current_transfer(row)
     except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
         return True
+
+
+def _closed_undeliverable(row):
+    """The duty of a message the runner closed because nobody was left to take it, else None.
+
+    Its sender was told it is not sent again, so no session takes it, whatever its harness.
+    Every listing asks this of every waiting row. A duty is never older than its message, so
+    one too young to have closed costs a comparison, and an older one a single small read."""
+    from peer_obligations import closed_undeliverable, undeliverable_due
+    created = row.get("created")
+    if type(created) in (int, float) and not undeliverable_due(created):
+        return None
+    return closed_undeliverable(row["ref"], peer_state_root())
+
+
+def _delivery_over(row):
+    """Whether no session may take this row any more; asked under its lock before every hand-over."""
+    return bool(_closed_undeliverable(row)) or _registered_delivery_settled(row)
 
 
 def _registered_delivery_settled(row, *, read_context=None):
@@ -3559,19 +3580,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         # including refs that a previous writer could not index.
         claude_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
-    def closed_undelivered(row):
-        # Nothing carries it any more: the same words sent again are a new message.
-        from peer_obligations import ObligationStore, UNDELIVERABLE_REASONS
-        try:
-            duty = ObligationStore().get("message-" + row["ref"]) or {}
-        except (OSError, ValueError):
-            return False
-        return (duty.get("observation") or {}).get("reason") in UNDELIVERABLE_REASONS
-
     def existing():
         for row in _pending_rows(strict=True, received_match=first_input_candidate,
                                  claude_seed=claude_seed):
-            if same_intent(row) and not closed_undelivered(row):
+            # Nothing carries a closed one any more: the same words sent again are a new message.
+            if same_intent(row) and not _closed_undeliverable(row):
                 if _unresolved_target(row.get("to")) and not row.get("bound_to"):
                     # Reuse still-unresolved or submitted intents without acquiring
                     # a send/binding claim. Only a known unsent exact recovery binds.
@@ -3794,7 +3807,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             return None
         if _request_send_held(row, recipient):
             return None
-        if _registered_delivery_settled(row):
+        if _delivery_over(row):
             return None
         if (recipient["harness"] == "claude" and receipt in {"session-shell-inflight", "hook-context-inflight"}
                 and _ordered_peer_row(row)):
@@ -3868,7 +3881,7 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
                 or not exact_recipient
                 or (not claim.get("first_input")
                     and not _pending_target_matches(current, recipient))
-                or _registered_delivery_settled(current)
+                or _delivery_over(current)
                 or _request_send_held(current, recipient, first_input=claim.get("first_input"))
                 or opencode_terminal):
             # A request revision cancelled or superseded after its reservation is
@@ -4187,6 +4200,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             return {"status": "received", "reason": "exact-peer-ref"}
         if _request_withdrawn(row):
             return {"status": "not-required", "reason": "request-withdrawn"}
+        if _closed_undeliverable(row):
+            return {"status": "not-required", "reason": "closed-undeliverable"}
         if _registered_delivery_settled(row):
             return {"status": "not-required", "reason": "dispatch-notice-consumed"}
         if not _valid_transfer_sender(row["from"], row.get("producer_binding"),
@@ -5108,6 +5123,14 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
             elif evidence.get("kind") == "recipient-never-found":
                 if effective.get("session_id") is not None:
                     return "changed"
+                if evidence.get("address"):
+                    # The pass looked it up in a table it read before its other duties.
+                    import peer_address
+                    server = evidence.get("server")
+                    if not peer_address.nobody_at(*peer_address.resolve(
+                            evidence["address"], server=None if server == "default" else server,
+                            namespace=evidence.get("namespace"))):
+                        return "changed"
                 if original_process is not None:
                     # The window's own native can still make the session while it runs.
                     from dispatch_contract import process_identity_disposition
@@ -5167,7 +5190,7 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                 duty_id, expected_revision=expected_revision, ref=ref,
                 body_digest=current.get("body_sha256"), identity=identity,
                 message=current, evidence=evidence)
-            if result and result.get("state") == "cancelled":
+            if result and result.get("state") in {"cancelled", "cleanup-pending"}:
                 return "cancelled"
             return "changed"
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -6285,6 +6308,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 from peer_obligations import ObligationStore
                 if ObligationStore().get("delay-" + row["ref"]):
                     continue
+                if (_closed_undeliverable(current) or {}).get("state") == "cleanup-pending":
+                    continue  # The runner has closed it and is about to tell this sender itself.
                 from peer_request import suppress_sender_delay_notice
                 if suppress_sender_delay_notice(current, overdue=True):
                     continue
