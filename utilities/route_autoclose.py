@@ -591,8 +591,10 @@ def _seal_cycle(root: Path, route: Mapping[str, Any], proven, *, record: Mapping
             result = artifact_producer.finalize(root, cycle_id=record["cycle_id"], state="completed",
                                                 lock_timeout=0, _scan_budget=budget)
             return "cycle-left-open:scan-in-progress" if result.get("status") == "deferred" else "cycle-completed"
-        except Exception:
-            pass
+        except Exception as exc:
+            busy = "cycle-left-open:" + str(exc)[:80]
+            if _transient(busy):
+                return busy     # finished work: a held lock is a later sweep's, never a reason to abandon it
     try:
         result = artifact_producer.finalize(root, cycle_id=record["cycle_id"], state="abandoned",
                                             abandon_reason="route-unrecoverable", lock_timeout=0,

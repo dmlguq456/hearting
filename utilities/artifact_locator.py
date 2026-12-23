@@ -12,7 +12,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional,
@@ -629,12 +629,26 @@ def _settle_campaign_start(rows: Rows, campaign_id: str) -> None:
         rows[campaign_id]["started"] = min(cycle_starts)
 
 
+# (inode, size, mtime_ns) of a cycle record file, or None when there is none.
+Stamp = Optional[Tuple[int, int, int]]
+
+
+def _record_stamp(root: Path, cycle_id: str) -> Stamp:
+    try:
+        info = os.lstat(os.path.join(str(root), ".runtime", "artifact-producer", "v1", "cycles", f"{cycle_id}.json"))
+    except (OSError, ValueError):
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
 @dataclass
 class _ScanReads:
     """What one `scan_campaign` read (in process only): its campaign view and the
-    folders it opened (`iter_cycle_dirs`' ``_seen``)."""
+    folders it opened (`iter_cycle_dirs`' ``_seen``).  With ``stamps`` set, each
+    record it read is stamped (`_record_stamp`) just before the read."""
     view: Optional[Dict[str, Any]] = None
     places: Places = field(default_factory=dict)
+    stamps: Optional[Dict[str, Stamp]] = None
 
 
 def scan_campaign(root: Path, campaign_path: Path, *,
@@ -672,6 +686,8 @@ def scan_campaign(root: Path, campaign_path: Path, *,
         """Each record is opened once a scan: a folder with no identity file is matched against all of them.
         One that was not there is looked for again, as it always was."""
         if cycle_id not in records:
+            if _reads is not None and _reads.stamps is not None:
+                _reads.stamps.setdefault(cycle_id, _record_stamp(root, cycle_id))
             record = read_cycle_record(root, cycle_id)
             if record is None:
                 return None
@@ -722,25 +738,135 @@ IndexBytes = Tuple[Optional[bytes], Optional[bytes]]   # the published (`INDEX.j
 
 @dataclass(frozen=True)
 class _PlanScans:
-    """A begin's precheck scan of the one campaign it touches, kept in process
-    for the same begin's `update_indexes` (never persisted)."""
+    """A scan of the one campaign a begin or a close touches, kept in process
+    for that caller's `update_indexes` (never persisted)."""
     rel: str               # the campaign folder name
     view: Dict[str, Any]   # the campaign record that scan read
     rows: Rows             # its rows
     places: Places         # every folder that scan opened, with the read that judged it
-    index: IndexBytes      # the published index that precheck read
+    index: IndexBytes      # the published index that scan was read against
+    lines: Rows            # that index's lines for this campaign
+    stamps: Dict[str, Stamp] = field(default_factory=dict)   # a close's: the records it read
 
 
-def _scan_to_hand_over(root: Path, campaign_path: Path, rel: str,
-                       index: IndexBytes) -> Tuple[Optional[Rows], Optional[_PlanScans]]:
-    """`scan_campaign` of the begin's own campaign, with what its update needs to
+def _campaign_lines(published: Rows, rel: str) -> Rows:
+    return {identifier: published[identifier] for identifier in _rel_prefix_rows(published, f"campaigns/{rel}")}
+
+
+def _scan_to_hand_over(root: Path, campaign_path: Path, rel: str, index: IndexBytes, published: Rows,
+                       *, stamp: bool = False) -> Tuple[Optional[Rows], Optional[_PlanScans]]:
+    """`scan_campaign` of the caller's own campaign, with what its update needs to
     reuse it: the folders that scan opened, as it read each of them."""
 
-    reads = _ScanReads()
+    reads = _ScanReads(stamps={} if stamp else None)
     part = scan_campaign(root, campaign_path, _reads=reads)
     if reads.view is None or part is None:
         return part, None
-    return part, _PlanScans(rel, reads.view, part, reads.places, index)
+    return part, _PlanScans(rel, reads.view, part, reads.places, index,
+                            _campaign_lines(published, rel), reads.stamps or {})
+
+
+def scan_before_lock(root: Path, campaign_id: str) -> Optional[_PlanScans]:
+    """A close's scan of its campaign, read with no lock held: `prepare_index_update`
+    takes it as ``prior`` under the lock and reads only what changed since.  None when
+    there is nothing to carry (no trusted index, or the campaign has no line in it)."""
+
+    root = Path(root).resolve()
+    index = _published_index(root)
+    published = _load_published_rows(root, index)
+    row = (published or {}).get(campaign_id)
+    parts = row["path"].split("/") if row else []
+    if len(parts) != 2 or parts[0] != "campaigns":
+        return None
+    return _scan_to_hand_over(root, campaigns_dir(root) / parts[1], parts[1], index, published, stamp=True)[1]
+
+
+def _accept_published(root: Path, prior: _PlanScans, index: IndexBytes, published: Rows,
+                      added: Optional[Path]) -> Optional[_PlanScans]:
+    """``prior`` carried over what other writers did since it was read, or None: scan again.
+
+    Only this campaign's published lines matter; another campaign's are not this scan's.  A
+    changed line, or a stamped record that changed, has its cycle read again from disk, and a
+    changed line must then be what was published.  A folder the campaign gained must be exactly
+    one of those cycles; every other folder reads as before (`_rows_after_own_cycle` checks).
+    ``added`` is the caller's own new cycle folder, left for that check.  Anything else --
+    a line or folder gone, a campaign record change, an unexplained folder -- is None."""
+
+    lines = _campaign_lines(published, prior.rel)
+    if prior.lines.keys() - lines.keys():
+        return None
+    moved = {identifier for identifier, row in lines.items() if prior.lines.get(identifier) != row}
+    stale = {identifier for identifier, stamp in prior.stamps.items() if _record_stamp(root, identifier) != stamp}
+    if not moved and not stale:
+        return replace(prior, index=index, lines=lines)
+
+    campaign_path = campaigns_dir(root) / prior.rel
+    view = _campaign_view(root, campaign_path)
+    if view is None or ({key: value for key, value in view.items() if key != "cycles"}
+                        != {key: value for key, value in prior.view.items() if key != "cycles"}):
+        return None
+    cycles, before = view.get("cycles"), prior.view.get("cycles")
+    if not isinstance(cycles, list) or not isinstance(before, list):
+        return None
+    if added is not None:
+        cycles = cycles[:-1]
+    if cycles[:len(before)] != before:
+        return None
+    appended = set(cycles[len(before):])
+
+    campaign_id = view["campaign_id"]
+    again = (moved | stale) - {campaign_id}
+    if stale - prior.rows.keys():
+        return None   # a record the scan read without giving it a row
+    places = dict(prior.places)
+    listed: Set[str] = set()
+    grown: Set[str] = set()
+    for path, (read, then) in prior.places.items():
+        now = read()
+        if path == campaign_path and then[0] == "dir" and now[0] == "dir":
+            if added is not None:
+                now = ("dir", tuple(entry for entry in now[1] if entry[0] != added.name))
+            if not set(then[1]) <= set(now[1]):
+                return None
+            listed = {name for name, _inode in then[1]}
+            grown = {name for name, _inode in set(now[1]) - set(then[1])}
+            places[path] = (read, now)
+        elif now != then:
+            return None
+
+    rows: Rows = {}
+    add = _row_adder(root, rows, campaign_id)
+    _add_campaign_row(add, view, campaign_path)
+    for identifier, row in prior.rows.items():
+        if identifier != campaign_id and identifier not in again:
+            rows[identifier] = dict(row)
+    direct: Set[str] = set()
+    for identifier in sorted(again):
+        path = root / (lines.get(identifier) or prior.rows[identifier])["path"]
+        layout = ("readable" if path.parent == campaign_path else
+                  "legacy-id" if path.parent == campaign_path / "cycles" else "request-execution")
+        if _cycle_entry_id(root, view, campaign_id, path, layout) != identifier:
+            return None
+        _add_cycle_row(root, add, campaign_path, identifier, path, _campaign_title(view))
+        if layout == "readable":
+            direct.add(path.name)
+    if grown != direct - listed:
+        return None
+    import artifact_request
+    for name in grown:
+        folder = campaign_path / name
+        if artifact_request.has_execution_folder(folder):
+            return None
+        places[folder / Path(*artifact_request.EXECUTIONS)] = (
+            partial(artifact_request.has_execution_folder, folder), False)
+    legacy = places.get(campaign_path / "cycles", (None, ("absent",)))[1]
+    if appended - rows.keys() or (legacy[0] == "dir" and appended & {name for name, _inode in legacy[1]}):
+        return None
+    _settle_campaign_start(rows, campaign_id)
+    if any(rows.get(identifier) != lines[identifier] for identifier in moved):
+        return None
+    return replace(prior, view=dict(view, cycles=cycles), rows=rows, places=places, index=index,
+                   lines=lines, stamps={})
 
 
 def _grew_by_one(then: Place, now: Place, name: str) -> bool:
@@ -768,7 +894,8 @@ def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
     the begin reads none of them after its precheck, so the rows written are
     the ones main writes when that write lands just after the update. Once
     another writer has published such a write, the index bytes differ from
-    the precheck's and `_plan_update` scans again instead.
+    the precheck's in this campaign's lines, and `_accept_published` reads that
+    cycle again (or the campaign is scanned again).
     """
 
     def without_cycles(view: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1257,10 +1384,13 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
     published = _load_published_rows(root, index)
     if published is None:
         return (*_lenient_rebuild(root, touched), None)   # a lenient plan hands nothing over
-    if prior is not None and prior.index != index:
-        # Another writer published since the precheck (a residue rebuild, a heal): what it
-        # published may already show a write the handed-over scan did not see. Scan again.
-        prior = None
+    if prior is not None and (prior.index != index or prior.stamps):
+        # Another writer published since the scan: what it published may already show a write the
+        # handed-over scan did not see.  This campaign's changed cycles are read again.
+        try:
+            prior = _accept_published(root, prior, index, published, added)
+        except (OSError, ValueError):   # e.g. a folder now a link: the scan below answers or refuses
+            prior = None
 
     touched_set = set(touched)
     on_disk = set(_campaign_entries(root))
@@ -1305,9 +1435,11 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
             part = (_rows_after_own_cycle(root, campaign_path, prior, added, changed)
                     if prior is not None and rel == prior.rel else None)
             if part is None and rel == keep_rel:
-                part, kept = _scan_to_hand_over(root, campaign_path, rel, index)
+                part, kept = _scan_to_hand_over(root, campaign_path, rel, index, published)
             elif part is None:
                 part = scan_campaign(root, campaign_path)
+            elif rel == keep_rel:   # checked here, under this lock: the records need no second look
+                kept = replace(prior, rows={key: dict(row) for key, row in part.items()}, stamps={})
         except LocatorError as exc:
             if touches_target:
                 raise
@@ -1340,17 +1472,21 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
     return rows, mapping, status, tuple(rescanned), tuple(skipped), kept
 
 
-def prepare_index_update(root: Path, campaign_ids: Iterable[str], *, hand_over: bool = False) -> IndexUpdate:
+def prepare_index_update(root: Path, campaign_ids: Iterable[str], *, hand_over: bool = False,
+                         prior: Optional[_PlanScans] = None) -> IndexUpdate:
     """Read-only precheck: identical computation to `update_indexes`, no
     write. Callers run this before their own first write so a duplicate-copy
     conflict on the touched campaign is refused before any byte changes.
 
-    With ``hand_over`` (a begin), the result also carries, in process only,
-    its scan of the one touched campaign. A begin can prepare outside the
+    With ``hand_over`` (a begin or a close), the result also carries, in process
+    only, its scan of the one touched campaign. A begin can prepare outside the
     admission lock, then recheck its selected campaign under the lock and pass
-    the scan to `update_indexes`, which verifies the index and opened folders."""
+    the scan to `update_indexes`, which verifies the index and opened folders.
+    A close passes its `scan_before_lock` as ``prior`` under the lock, so only
+    what changed since is read there."""
 
-    _rows, _mapping, status, rescanned, skipped, scans = _plan_update(root, campaign_ids, keep=hand_over)
+    _rows, _mapping, status, rescanned, skipped, scans = _plan_update(
+        root, campaign_ids, prior=prior, keep=hand_over)
     return IndexUpdate(status=status, rescanned=rescanned, skipped=skipped, scans=scans)
 
 
@@ -1424,12 +1560,14 @@ def _load_index(root: Path) -> Optional[Dict[str, str]]:
     return dict(payload)
 
 
-# Module-memoized `INDEX.json` reads, keyed by the file identity that would
-# change if anyone replaced it: realpath plus (dev, ino, size, mtime_ns). The
-# memo is never trusted on its own -- every hit still goes through
-# `_verify_candidate`'s record check -- so a stale entry can only ever cost a
-# fallback scan, never a wrong answer.
-_HINT_CACHE: Dict[Tuple[Any, ...], Dict[str, str]] = {}
+# Module-memoized `INDEX.json` reads: for each root's realpath, the last one read
+# and the file identity that would change if anyone replaced it, (dev, ino, size,
+# mtime_ns). Only the last, because a resident reader outlives many indexes. The
+# pair is stored in one assignment, so threads never see one index's identity with
+# another's rows. The memo is never trusted on its own -- every hit still goes
+# through `_verify_candidate`'s record check -- so a stale entry can only ever cost
+# a fallback scan, never a wrong answer.
+_HINT_CACHE: Dict[str, Tuple[Optional[Tuple[int, ...]], Dict[str, str]]] = {}
 
 
 def _hint_map(root: Path) -> Dict[str, str]:
@@ -1437,15 +1575,27 @@ def _hint_map(root: Path) -> Dict[str, str]:
     json_path = campaigns_dir(root) / INDEX_JSON
     try:
         st = json_path.stat()
-        key: Tuple[Any, ...] = (str(root), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        identity: Optional[Tuple[int, ...]] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
-        key = (str(root), None)
-    cached = _HINT_CACHE.get(key)
-    if cached is not None:
-        return cached
+        identity = None
+    held = _HINT_CACHE.get(str(root))
+    if held is not None and held[0] == identity:
+        return held[1]
     loaded = _load_index(root) or {}
-    _HINT_CACHE[key] = loaded
+    _HINT_CACHE[str(root)] = (identity, loaded)
     return loaded
+
+
+def indexed_campaign_folders(root: Path) -> Dict[str, str]:
+    """campaign id -> its folder name under `campaigns/`, as `INDEX.json` lists it. A hint like
+    every other row: the caller proves the folder it uses against that folder's own record."""
+
+    folders: Dict[str, str] = {}
+    for identifier, rel in _hint_map(root).items():
+        base, _, name = rel.partition("/")
+        if base == "campaigns" and name and "/" not in name and _CAMPAIGN_ID.fullmatch(identifier):
+            folders[identifier] = name
+    return folders
 
 
 def _campaign_entries(root: Path) -> List[str]:

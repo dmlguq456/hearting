@@ -88,7 +88,7 @@ composer and no open form, leaving its cell and name to the successor. The
 successor replies with its accept command's `say=` line, which says why an old
 window is still open; it closes by itself once that clears. If work arrives
 first, run the same command again: the same successor gets the newer card, or a
-new one starts if its window was closed. A failed start or a successor closed
+new one starts if its window was closed or refused the card. A failed start or a successor closed
 first leaves this session open. `--from <세션> --kind <하네스>` does the same for
 a session a supervisor or user names.
 
@@ -112,14 +112,18 @@ The stored card is the complete merged card either way.
 The memory worker of a tidy also links new and changed records to existing
 topics and related records, and classifies up to 20 unclassified records of the
 last 21 days, oldest first (memory-system D-90). Topics and candidate links the
-worker infers stay in this machine's local classification table of memory.db;
+worker infers stay in this machine's local classification tables of memory.db,
+and so do the parts it files records under where the user listed the project's
+parts (`tools/memory/README.md`, "Parts of a project");
 records, exchange and delivery do not change, and `mem tidy-undo <batch>
 --classification-only` removes one batch's classification alone. Older
 unclassified records are classified only on an explicit
 `hearting run session_tidy structure` (memory-system D-91): `--dry-run` shows
 the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
 shows this project's batches with their undo commands, and a worker session is
-refused. Each batch prints one line with `mem tidy-undo <batch>`.
+refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
+parts, the records without a topic come first and get both; the others then get
+their part alone.
 
 ### Card Format
 
@@ -190,7 +194,7 @@ continues to apply. Old nine-section cards remain readable, including `관련`,
 The 2,400-byte injection remains a preview with its full-card location and uses
 complete lines too; this changes neither its event nor idle scheduling/compaction.
 
-Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, replays the existing logical record, and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
+Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, records the logical transfer (a replay reuses that record), and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
 
 The same-seat snapshot carries already valid steward evidence and unresolved exact watch
 references separately from registered bindings, including when the binding list is empty.

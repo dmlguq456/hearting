@@ -11,6 +11,7 @@ Split out of `mem.py`, which re-exports every name defined here.
 import datetime
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -19,7 +20,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from artifact_root_selection import select_artifact_root
 from claude_project_dir import encode_project_dir_component
@@ -41,9 +44,6 @@ FM_ORDER = ["id", "tier", "scope", "type", "cwd_origin", "created", "updated",
             "delivery_state", "headline", "aliases", "entities", "topics", "artifact_refs",
             "status", "canonical_id", "superseded_by", "capsule_version"]
 INJECT_DEFAULT_MAX_CHARS = 2000
-INJECT_DEFAULT_MAX_BULLETS = 15
-INJECT_DEFAULT_MAX_WORKING = 8
-INJECT_DEFAULT_MAX_DURABLE = 4
 INJECT_DEFAULT_CLEANUP_LINES = 2
 INJECT_DEFAULT_SNIPPET_CHARS = 100
 
@@ -202,22 +202,140 @@ def _folder_label(folder):
         return ""
 
 
-def _folder_label_above(cwd):
+def _is_repository(folder):
+    """Whether ``folder`` is the top of a repository or worktree. An empty ``.git`` directory is not one."""
+    git = os.path.join(folder, ".git")
+    return os.path.isfile(git) or os.path.exists(os.path.join(git, "HEAD"))
+
+
+def _folder_label_above(cwd, name_new=None):
     """The label of the closest labelled folder at or above ``cwd`` outside git, or ''.
 
     A repository git gave no answer for keeps its path name instead of taking
-    an outer folder's label. An empty ``.git`` directory is not a repository.
+    an outer folder's label.
+    ``name_new(folder)`` is given only by a write: with no label found it may
+    create one and returns it, or '' to keep the path name. Nothing here raises.
     """
     try:
         here = Path(cwd).resolve()
         for folder in (here, *here.parents):
-            if (folder / ".git").is_file() or (folder / ".git" / "HEAD").exists():
+            if _is_repository(folder):
                 return ""
             if os.path.lexists(folder / ".claude-project-id"):
-                return _folder_label(folder)
+                return _settled_label(folder) if name_new else _folder_label(folder)
+        if name_new:
+            return name_new(here)
     except Exception:
         pass
     return ""
+
+
+# Where nobody keeps a project: system, install and temporary folders.
+_SYSTEM_ROOTS = tuple(map(Path, (
+    "/Applications", "/Library", "/System", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/nix",
+    "/opt", "/private", "/proc", "/run", "/sbin", "/snap", "/sys", "/tmp", "/usr", "/var")))
+
+
+def _never_named_place(folder, home, own_roots):
+    """Whether resolved ``folder`` is no project by its place: a home folder or one directly in it, a hidden,
+    system, temporary or mounted folder, or one of Hearting's ``own_roots``."""
+    home = Path(home).resolve()
+    roots = (*_SYSTEM_ROOTS, *(Path(root).resolve() for root in (tempfile.gettempdir(), *own_roots)))
+    return (home in (folder, folder.parent) or any(part.startswith(".") for part in folder.parts)
+            or any(root in (folder, *folder.parents) for root in roots) or os.path.ismount(folder))
+
+
+# How much one look around a new folder may touch, on a slow network folder a tenth of a second for each
+# folder and some milliseconds for each entry: a data set next to a project can hold thousands of files.
+_LOOK_LIMIT = 100
+_ENTRY_LIMIT = 1000
+
+
+def _subfolders(folder, looked):
+    """The folders in ``folder``. ``looked`` counts every entry of one look; past the limit nobody can
+    tell what is there, and the folder keeps its path name as after any other error."""
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if next(looked) >= _ENTRY_LIMIT:
+                raise OSError(f"too much to look through: {folder}")
+            if not entry.name.startswith(".") and entry.is_dir():
+                yield Path(entry.path)
+
+
+def _is_project(folder):
+    return os.path.lexists(folder / ".claude-project-id") or _is_repository(folder)
+
+
+def _beside_a_project(folder):
+    """Whether a repository or a labelled folder is next to ``folder``: projects are kept here.
+
+    Its own name or files cannot tell a new project from a folder many things go into (``inbox``, ``archive``).
+    """
+    return any(map(_is_project, itertools.islice(_subfolders(folder.parent, itertools.count()), _LOOK_LIMIT)))
+
+
+def _holds_a_project(folder, depth=2):
+    """Whether a repository or a labelled folder is within ``depth`` levels below ``folder``, or there are
+    too many folders to tell."""
+    waiting, seen, looked = [(folder, 1)], 0, itertools.count()
+    for here, level in waiting:         # grows while it is walked
+        for below in _subfolders(here, looked):
+            seen += 1
+            if seen > _LOOK_LIMIT or _is_project(below):
+                return True
+            if level < depth:
+                waiting.append((below, level + 1))
+    return False
+
+
+def _path_names_fit(names, folder, cwd):
+    """Whether one of the stored project ``names`` is, or may be, the path name of ``folder`` (also
+    written ``cwd``) or of a folder below it. A longer name whose folder is not here counts."""
+    own = {encode(str(path)) for path in (folder, cwd) for encode in (enc_cwd, encode_project_dir_component)}
+    for name in names:
+        if not name or name.startswith(("git:", "id:")):
+            continue
+        name = enc_cwd(name.removeprefix("root:"))
+        if name in own:
+            return True
+        if any(name.startswith(prefix + "-") for prefix in own):
+            places = [place.resolve() for place in _enc_cwd_folders(name)]
+            if not places or any(folder in place.parents for place in places):
+                return True
+    return False
+
+
+def _settled_label(folder):
+    """``folder``'s label for a write; an empty file is given a second, as another session may be
+    writing it right now."""
+    for _ in range(20):
+        label = _folder_label(folder)
+        if label or not os.path.lexists(folder / ".claude-project-id"):
+            return label
+        time.sleep(0.05)
+    return ""
+
+
+def _seed_folder_label(folder):
+    """Create ``folder``'s label, its own words plus random digits, and return the label it has now.
+
+    Of two sessions only one creates the file; the other takes that name.
+    """
+    marker = folder / ".claude-project-id"
+    label = f"{slugify(unicodedata.normalize('NFC', folder.name), n=6)}-{os.urandom(4).hex()}"
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        return _settled_label(folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(label + "\n")
+    except OSError:
+        marker.unlink(missing_ok=True)
+        return ""
+    sys.stderr.write(f"[project_key] named {folder} \"{label}\" (.claude-project-id): "
+                     "its memories follow the folder\n")
+    return label
 
 
 def _enc_cwd_folders(enc):
@@ -1481,7 +1599,8 @@ def _emit_folder_move(result, json_output):
         print(f"[reattribute] {result['folder']} → {result['to']}")
         for item in moves:
             note = f" ({item['reason']})" if item.get("reason") else ""
-            print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}")
+            way = f" by way of {item['to']}" if item["to"] != result["to"] else ""
+            print(f"  {item['state']}{note}: {item['record_count']} records from {item['from']}{way}")
         for item in result.get("overlaps", ()):
             print(f"  overlap, not moved: {item['record_count']} records from {item['from']}")
             print("    this name fits folders of different projects: " + ", ".join(item["folders"]))
@@ -1494,7 +1613,8 @@ def _emit_folder_move(result, json_output):
             print("  nothing was changed; move them with --apply")
         elif state == "deferred":
             print("  run `mem sync`, then the same command again for the names not moved")
-        undo = [item["migration_id"] for item in moves if item["state"] == "applied"]
+        undo = [item["migration_id"] for item in moves
+                if item["state"] == "applied" and item["to"] == result["to"]]
         if undo:
             print("  undo: mem reattribute --undo " + " ".join(undo))
     return state not in ("refused", "deferred")
@@ -2002,9 +2122,9 @@ def _inject_block(entries, max_chars):
 
 # ---------- sync ----------
 def _sync_envelopes(con):
+    """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once."""
     return [
-        {"op_id": op_id,
-         "payload": protocol_v2.canonical_loads(bytes(payload))}
+        protocol_v2.envelope_bytes(op_id, bytes(payload))
         for op_id, payload in con.execute(
             "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id")
     ]
@@ -2013,7 +2133,7 @@ def _sync_envelopes(con):
 def _ingest_remote_objects(con, snapshot):
     for op_id, item in sorted(snapshot.operations.items()):
         op = protocol_v2.validate_operation(item)
-        payload = protocol_v2.canonical_bytes(op.payload)
+        payload = protocol_v2.payload_bytes(op.op_id, op.raw)
         prior = con.execute(
             "SELECT payload_bytes FROM sync_objects WHERE op_id=?", (op_id,)
         ).fetchone()

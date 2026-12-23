@@ -30,7 +30,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 
 # Before the package imports below: under load their time counts toward the
@@ -83,7 +83,7 @@ from mem_base import (  # noqa: F401
     _assistant_text, _candidate_body_enabled, _candidate_body_text,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
-    _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
+    _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
     _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
     _event_cwd, _exchange_clean_reason,
@@ -91,12 +91,12 @@ from mem_base import (  # noqa: F401
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
     _extract_entities, _first_line, _folder_label, _folder_label_above, _fts_available, _git_rc,
     _git_run, _github_repository,
-    _graveyard_prepare, _has_cjk, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
+    _graveyard_prepare, _has_cjk, _holds_a_project, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
     _KO_PARTICLES, _lineage_access_times, _logical_project_namespace, _merge_entities,
-    _meta_to_params, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
+    _meta_to_params, _never_named_place, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
     _migrate_v6_apply, _migrate_v8, _migrate_v9, _norm_remote, _normalize_capsule_list,
     _normalize_explicit_entity_candidate, _normalize_headline, _opencode_first_str,
-    _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _pending_backfill,
+    _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _path_names_fit, _pending_backfill,
     _PROBE_PROGRESS_STEPS, _recall_receipt_key, _recall_turn_digest,
     _record_state, _render_candidate_block, _render_candidate_context, _annotate_candidate_block,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
@@ -108,7 +108,7 @@ from mem_base import (  # noqa: F401
     _repository_rekey_status, _repository_rename_evidence, _repository_rename_evidence_status,
     _repository_settled_state, _repository_state_is_rekey, _repository_undo_refusal,
     _resolved_blocked_map, _row_to_meta,
-    _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
+    _seed_folder_label, _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
     RECOVERY_RECORD_TYPE, _recovery_fence_sql,
@@ -129,8 +129,7 @@ from mem_base import (  # noqa: F401
     EXCHANGE_STALE_DAYS,
     EXCHANGE_STATE_FILE,
     EXCHANGE_WINDOW_SECONDS, find_by_source, FM_ORDER, INJECT_DEFAULT_CLEANUP_LINES,
-    INJECT_DEFAULT_MAX_BULLETS, INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_MAX_DURABLE,
-    INJECT_DEFAULT_MAX_WORKING, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
+    INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
     norm_body, parse_record, quality_ok, RECALL_RECEIPT_MAX_AGE_SECONDS,
     RECALL_RECEIPT_SCHEMA, RECORD_COLS, RECORD_STATUSES, sanitize, SCHEMA_VERSION, SCOPES,
     SECRET_PAT, serialize_record, slugify, SOURCE_HISTORY_LOCK_WAIT_SECONDS,
@@ -253,22 +252,63 @@ def _artifact_reader():
     return _ARTIFACT_READER or None
 
 
-def _session_id_from_env():
-    """This session's native id (`utilities/session_identity`), or "" when unknown.
+_SESSION_IDENTITY = None
 
-    Resolved like `_artifact_reader`; a missing resolver degrades to "", never raises.
-    """
+
+def _session_identity():
+    """`utilities/session_identity`, resolved like `_artifact_reader`; None when it is missing."""
+    global _SESSION_IDENTITY
+    if _SESSION_IDENTITY is not None:  # asked once per entity: resolve the file once
+        return _SESSION_IDENTITY or None
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
         if not (base / "session_identity.py").is_file():
             continue
         if str(base) not in sys.path:
             sys.path.insert(0, str(base))
         try:
-            from session_identity import session_label
-            return session_label(default="")
+            import session_identity
+            _SESSION_IDENTITY = session_identity
         except Exception:
-            return ""
-    return ""
+            _SESSION_IDENTITY = False
+        return _SESSION_IDENTITY or None
+    _SESSION_IDENTITY = False
+    return None
+
+
+def _session_id_from_env():
+    """This session's native id, or "" when unknown; never raises."""
+    try:
+        return _session_identity().session_label(default="")
+    except Exception:
+        return ""
+
+
+# Records that are one session's promise: the writing session is kept among their entities.
+_OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
+
+
+def _current_maker():
+    """The entity naming this command's session, or "" when unknown; never raises."""
+    try:
+        return _session_identity().current_maker_entity()
+    except Exception:
+        return ""
+
+
+def is_maker_entity(item):
+    identity = _session_identity()
+    return bool(identity) and identity.is_maker_entity(item)
+
+
+def _with_maker(entities, held, writer=""):
+    """``entities`` naming the record's writer: the one it already names (``held``), else ``writer``.
+    A list already at its limit stays as it is: naming the writer would drop its last item."""
+    if any(map(is_maker_entity, entities)):
+        return entities
+    maker = [item for item in held if is_maker_entity(item)][:1] or ([writer] if writer else [])
+    if not maker or len(_normalize_capsule_list(entities + maker)) <= len(entities):
+        return entities
+    return _normalize_capsule_list(maker + entities)
 
 def _work_labels(tier, rtype, links=()):
     """The field/unit labels of the session's one current route, for a work-style record (D-82).
@@ -598,6 +638,7 @@ def project_key(cwd=None, seed=False):
 
     Prefer normalized origin, the label on the canonical common root, outside
     git the closest label at or above cwd, and finally the encoded path.
+    ``seed`` belongs to a write only: a project without a label may get one.
     """
     cwd = Path(cwd) if cwd else Path.cwd()
     # ① remote
@@ -610,10 +651,44 @@ def project_key(cwd=None, seed=False):
     if root is not None:
         val = _folder_label(root) or (seed and _seed_marker(root / ".claude-project-id"))
         return "id:" + val if val else "root:" + enc_cwd(root)
-    # ③ outside git: a label a person put on this folder or one above it; never
-    # seeded here. Without one, the bare encoded cwd with no prefix.
-    val = _folder_label_above(cwd)
+    # ③ outside git: the label of this folder or the closest one above it.
+    # Without one, the bare encoded cwd with no prefix.
+    val = _folder_label_above(cwd, (lambda folder: _name_new_folder(folder, cwd)) if seed else None)
     return "id:" + val if val else enc_cwd(cwd)
+
+
+def _folder_project(value):
+    """The project a caller named with ``value``: a folder's path stands for that folder's project.
+
+    Stored as written, a path would be a name that no session looks under.
+    """
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        if not value.startswith("."):
+            return value
+        path = Path(os.path.abspath(path))
+    return project_key(path, seed=True) if path.is_dir() else enc_cwd(path)
+
+
+def _name_new_folder(folder, cwd):
+    """Label ``folder`` as its first memory is written, or '' to keep its path name.
+
+    A label holds for everything below it and hides what is stored under the
+    path name. So only a folder next to a project gets one, and any doubt (an
+    error too) leaves it to a person.
+    """
+    if _never_named_place(folder, HOME, (STORE, AGENT_HOME)) or not _beside_a_project(folder):
+        return ""
+    con = get_con()         # as the write itself will: a first store is made, a refused one names nothing
+    try:
+        names = [row[0] for row in con.execute(
+            "SELECT cwd_origin FROM records WHERE scope='project' "
+            "UNION SELECT project_key FROM sync_conflicts WHERE resolved_by IS NULL")]
+    finally:
+        con.close()
+    if _path_names_fit(names, folder, cwd) or _holds_a_project(folder):
+        return ""
+    return _seed_folder_label(folder)
 
 
 def _git_root(cwd):
@@ -699,7 +774,8 @@ def _sync_capsule_row(con, rid):
         con.execute(
             "INSERT INTO records_capsule_fts(id,headline,aliases,entities,topics,artifact_refs,canonical_id) "
             "VALUES(?,?,?,?,?,?,?)",
-            (rid, headline or "", " ".join(aliases_v), " ".join(entities_v),
+            (rid, headline or "", " ".join(aliases_v),
+             " ".join(e for e in entities_v if not is_maker_entity(e)),  # who wrote it is not what it is about
              " ".join(topics_v), " ".join(artifact_refs_v), canonical_id or rid))
 
 
@@ -1654,7 +1730,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None):
+                 retry_guard=True, report=None, maker=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1672,9 +1748,13 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     earlier state, or an older body of the active record of the same ``source``, writes nothing and prints
     one line; ``report["status"]`` then says ``historical-retry``/``stale-retry``. Explicit restores
     (``history --restore``, tidy undo and re-apply) pass ``retry_guard=False``.
+    ``maker`` names the writing session of an obligation record (``session_identity.maker_entity``):
+    a new record, or a replaced body naming none, keeps it among its entities; a record that
+    already names a writer keeps that one.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
+    maker = maker if rtype in _OBLIGATION_TYPES else None
     ok, why = quality_ok(body)
     if not ok:
         if not quiet:
@@ -1686,7 +1766,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     # reserved namespace before validation so quoted/overlong extracted text
     # cannot consume capacity or reject an otherwise valid write.
     _extracted = [item for item in _extracted
-                  if not (isinstance(item, str) and item.startswith("apid:"))]
+                  if not (isinstance(item, str) and item.startswith("apid:")) and not is_maker_entity(item)]
     _validate_apid_state(list(entities or []) + list(_extracted), artifact_refs)
     if not quiet and not any((headline, aliases, entities, topics, artifact_refs)) and not _extracted:
         sys.stderr.write("[capsule] no capsule fields; add --headline/--alias/--entity/--topic "
@@ -1701,7 +1781,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         if guard is not None and guard(con):
             con.rollback()
             return None
-        def refresh_capsule(rid, *, body_replaced=False):
+        def refresh_capsule(rid, *, body_replaced=False, writer=None):
             current = con.execute(
                 "SELECT headline,aliases,entities,topics,artifact_refs FROM records WHERE id=?",
                 (rid,)).fetchone()
@@ -1720,7 +1800,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     lacking = _merge_auto_topics(had, auto_topics)[len(had):]
                     normalized = _normalize_capsule_list(_merge_auto_topics(normalized, lacking))
                 if idx == 1:  # entities slot: merge in deterministic extraction
-                    normalized = _merge_entities(normalized, _extracted)
+                    normalized = _with_maker(_merge_entities(normalized, _extracted),
+                                             _normalize_capsule_list(old), writer)
                 values.append(json.dumps(normalized, ensure_ascii=False))
             _validate_apid_state(json.loads(values[1]), json.loads(values[3]))
             if headline is not None or body_replaced:
@@ -1803,7 +1884,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                             (existing, _cjk_shadow_text(body)))
             if upsert is None or replaced:  # a kept body keeps its capsule as well
-                refresh_capsule(existing, body_replaced=True)
+                refresh_capsule(existing, body_replaced=True, writer=maker if replaced else None)
             operation = _capture_v2_operation(
                 con, "put", post_ids=[existing],
                 reason="tidy-undo-update" if journal_action == "tidy-undo" else "source-upsert"
@@ -1909,7 +1990,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             "injection_flag": 1 if "injection-pattern" in flags else 0,
             "delivery_state": requested_delivery,
             "headline": _normalize_headline(headline, body),
-            "aliases": aliases or [], "entities": _merge_entities(entities, _extracted), "topics": _merge_auto_topics(topics, auto_topics),
+            "aliases": aliases or [], "entities": _with_maker(_merge_entities(entities, _extracted), (), maker),
+            "topics": _merge_auto_topics(topics, auto_topics),
             "artifact_refs": artifact_refs or [], "status": "active",
             "canonical_id": sid, "superseded_by": None, "capsule_version": 1,
         }
@@ -2034,7 +2116,7 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
                            quiet=quiet, **kwargs)
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
-        cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
+        cwd_origin = project_key(Path.cwd(), seed=quality_ok(body)[0]) if scope == "project" else "global"
     # Only a named route contributes its resolved labels to the key. Ambient
     # labels are for delivery and are merged with the stored topics by write_record.
     if any(item.startswith("route:") for item in links):
@@ -3933,8 +4015,16 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 topic_clause, topic_params = _topic_filter(con, topic)
                 # Explicit lookup also finds the records tidy classified under this topic (D-92).
                 import structure
+                here, live = project_key(Path.cwd()), "r.status='active'"
                 inferred_topic_ids = next(iter(structure.inferred_members(
-                    _this_module(), con, project_key(Path.cwd()), topic).values()), [])
+                    _this_module(), con, here, topic).values()), [])
+                if not inferred_topic_ids and not con.execute(
+                        "SELECT 1 FROM record_topics t JOIN records r ON r.id=t.record_id WHERE "
+                        f"{topic_clause} AND (r.scope='global' OR r.cwd_origin=?) AND "
+                        f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} "
+                        "AND (r.injection_flag=0 OR r.injection_flag IS NULL) LIMIT 1",
+                        [*topic_params, here, today()]).fetchone():
+                    inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
             settled = settled_preference_sql(con, "r.id")
 
@@ -4285,12 +4375,13 @@ def _this_module():
 
 
 def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
-                    guard=None):
-    """Add inferred topics/candidates of one record to the local classification table (memory-system D-89).
+                    guard=None, parts=()):
+    """Add inferred topics/candidates/parts of one record to the local classification tables (memory-system D-89).
 
     The record row, its indexes and the v2 operation log are only read: no operation, write event or
     exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
-    to refuse.  Returns ``structure.add_inferred``'s result, ``{"error": reason}`` when refused."""
+    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` written, ``{"error": reason}``
+    when refused."""
     import structure
     con = get_con()
     try:
@@ -4298,11 +4389,16 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
         why = guard(con) if guard is not None else ""
         if why:
             con.rollback()
-            return {"error": why, "topics": [], "candidates": [], "dropped": []}
+            return {"error": why, "topics": [], "candidates": [], "parts": [], "dropped": []}
         row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
         result = structure.add_inferred(con, rid, batch, project_key=project_key, mode=mode, basis=basis,
                                         topics=topics, candidates=candidates, target_bases=target_bases,
                                         authored=structure.subject_topics(row[0] if row else "[]"))
+        result["parts"] = []
+        if parts and not result["error"]:
+            filed = structure.add_parts(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
+                                        basis=basis, parts=parts)
+            result.update(error=filed["error"], parts=filed["parts"], dropped=result["dropped"] + filed["dropped"])
         if result["error"]:
             con.rollback()
         else:
@@ -4313,7 +4409,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
 
 
 def structure_delete_batch(batch, project_key):
-    """Delete one batch's classification and review rows of one project → (topics, candidates, reviews)."""
+    """Delete one batch's classification and review rows of one project → ``structure.delete_batch``'s counts."""
     import structure
     con = get_con()
     try:
@@ -4325,8 +4421,9 @@ def structure_delete_batch(batch, project_key):
         con.close()
 
 
-def structure_review_write(rows):
-    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count."""
+def structure_review_write(rows, parts=None):
+    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count.
+    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics."""
     import structure
     rows = list(rows)
     if not rows:
@@ -4334,7 +4431,7 @@ def structure_review_write(rows):
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        count = structure.review_write(con, rows)
+        count = structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts)
         con.commit()
         return count
     finally:
@@ -4347,11 +4444,69 @@ def _inferred_topic_counts(con, pkey, limit):
     return sorted(((name, len(ids)) for name, ids in members.items()), key=lambda kv: (-kv[1], kv[0]))[:limit]
 
 
+def _record_subjects(con, pkey):
+    """``{id: {topic key: topic}}`` of this project's visible records, authored and inferred together."""
+    import structure
+    visible = structure.fence_ids(_this_module(), con, pkey)
+    held = {rid: {} for rid in visible}
+    for rid, topics_json in con.execute("SELECT id,topics FROM records WHERE scope='project' AND cwd_origin=?", (pkey,)):
+        if rid in held:
+            held[rid].update((structure.topic_key(name), name) for name in structure.subject_topics(topics_json))
+    for name, ids in structure.inferred_members(_this_module(), con, pkey, visible=visible).items():
+        for rid in ids:
+            held[rid].setdefault(structure.topic_key(name), name)
+    return held
+
+
+def _topic_sizes(ids, held):
+    """``[(topic, count)]`` over ``ids``, largest first."""
+    counts, shown = Counter(), {}
+    for rid in ids:
+        for key, name in held[rid].items():
+            counts[key] += 1
+            shown.setdefault(key, name)
+    return [(shown[key], counts[key]) for key in sorted(counts, key=lambda key: (-counts[key], key))]
+
+
+def _parts_lines(con, pkey):
+    """``mem topics``: the project's parts, each with its largest topics (memory-system D-92); [] without a list."""
+    import structure
+    members = structure.part_members(_this_module(), con, pkey)
+    if not members:
+        problem = structure.part_list_problem(_this_module(), con, pkey)
+        return [f"# parts ({problem})"] if problem else []
+    held = _record_subjects(con, pkey)
+    lines = [f"# parts ({len(members)}, inferred)"]
+    for part, ids in members.items():
+        top = ", ".join(f"{name} {count}" for name, count in _topic_sizes(ids, held)[:3])
+        lines.append(f"  {part}: {len(ids)}" + (f" · {top}" if top else ""))
+    return [*lines, f"  (no part): {sum(1 for _ in structure.without_part(_this_module(), con, pkey))}"]
+
+
+def _part_lines(con, pkey, query, limit):
+    """``mem topics <part>``: that part's topics, then its records, newest first; [] when it names no part."""
+    import structure
+    part = structure.part_names(structure.part_list(_this_module(), con, pkey)).get(structure.part_key(query))
+    if part is None:
+        return []
+    ids = set(structure.part_records(_this_module(), con, pkey, part))
+    held = _record_subjects(con, pkey)
+    rows = [row for row in con.execute(
+        "SELECT id,tier,scope,type,headline,status FROM records WHERE scope='project' AND cwd_origin=? "
+        "ORDER BY updated DESC,id", (pkey,)) if row[0] in ids][:limit]
+    return [f"# part: {part} ({len(ids)}, inferred)", "## topics",
+            *(f"  {name}: {count}" for name, count in _topic_sizes(ids, held)[:limit]),
+            f"  (no topic): {sum(not held[rid] for rid in ids)}", f"## records ({len(rows)} of {len(ids)}, newest first)",
+            *(f"  [{tier}/{scope}/{rtype}/{status}] {rid}: {headline or ''} · inferred"
+              for rid, tier, scope, rtype, headline, status in rows)]
+
+
 def topics(query=None, limit=30, include_superseded=False):
     """List normalized active topics or records for one exact topic.
 
     The authored-topic lines are unchanged; inferred topics (memory-system D-92) follow in their own
-    section, and one topic's records are grouped as current by type, past and other."""
+    section, and one topic's records are grouped as current by type, past and other. A project whose user
+    set a list of its parts shows them first, and a part's name lists that part."""
     import structure
     con = get_con()
     try:
@@ -4372,12 +4527,14 @@ def topics(query=None, limit=30, include_superseded=False):
                                           superseded_ids=superseded)
             successors = {row[0]: (con.execute("SELECT superseded_by FROM records WHERE id=?", (row[0],)).fetchone()
                                    or [None])[0] for row in group["past_rows"]}
+            part_lines = _part_lines(con, pkey, query, limit)
         else:
             rows = con.execute(
                 "SELECT t.topic,COUNT(*) FROM record_topics t JOIN records r ON r.id=t.record_id "
                 f"WHERE {status} AND {visible} GROUP BY t.topic ORDER BY COUNT(*) DESC,t.topic LIMIT ?",
                 (pkey, limit)).fetchall()
             inferred_counts = _inferred_topic_counts(con, pkey, limit)
+            part_lines = _parts_lines(con, pkey)
     finally:
         con.close()
 
@@ -4385,6 +4542,9 @@ def topics(query=None, limit=30, include_superseded=False):
         rid, tier, scope, rtype, headline, record_status = row
         print(f"  [{tier}/{scope}/{rtype}/{record_status}] {rid}: {headline or ''}{suffix}")
 
+    if query and part_lines and not rows and not group["current"]:
+        print("\n".join(part_lines))
+        return rows
     if query:
         print(f"# topic: {query}")
         if group["current"]:
@@ -4405,7 +4565,11 @@ def topics(query=None, limit=30, include_superseded=False):
                 line(row)
         if not rows and not group["current"]:
             print("(no topic matches)")
+        if part_lines:
+            print("\n".join(part_lines))
         return rows
+    if part_lines:
+        print("\n".join(part_lines))
     print("# topics")
     for topic_name, count in rows:
         print(f"  {topic_name}: {count}")
@@ -5314,6 +5478,9 @@ def _show_structure(con, rid, meta, project, *, full):
     topic_bits += [f"inferred({batch}): {', '.join(names)}" for batch, names in by_batch.items()]
     if topic_bits:
         lines.append("topics: " + " · ".join(topic_bits))
+    parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, project)))
+    if parts_held:
+        lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
     hist = structure.history(me, con, rid)
     hist_bits = []
     replaces = [r for r in hist["replaces"] if r in hist_visible]
@@ -6065,7 +6232,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
     con = get_con()
     try:
         row = con.execute("SELECT scope,type,cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
-        pkey = project_key(Path.cwd(), seed=True)
+        pkey = project_key(Path.cwd())
         if row and row[0] == "project" and row[1] != "profile" \
                 and (row[2] or "").startswith("git:") and row[2] != pkey:
             evidence, reason = _repository_rename_evidence_status(row[2], pkey)
@@ -6090,7 +6257,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
         if rtype == "profile" or scope != "project":
             return _emit_reattribute_result(
                 {"state": "refused", "reason": "profile-or-non-project-scope"}, json_output)
-        pkey = project_key(Path.cwd(), seed=True)
+        pkey = project_key(Path.cwd())
         if cwd_origin == pkey:
             receipt = _repository_apply_receipt_for_record(rid, pkey)
             if receipt is not None:
@@ -6114,6 +6281,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
         if frontier_projects and frontier_projects != {pkey}:
             return _emit_reattribute_result(
                 {"state": "refused", "reason": "v2-frontier-cutover-required"}, json_output)
+        pkey = project_key(Path.cwd(), seed=True)   # nothing refuses it now: this is the write
         con.execute("UPDATE records SET cwd_origin=? WHERE id=?", (pkey, rid))
         operation = _capture_v2_operation(
             con, "put", post_ids=[rid], project_namespace=pkey,
@@ -6222,12 +6390,11 @@ def _folder_move_sources(con, current, label, asked):
     counts = dict(con.execute(
         "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
         "GROUP BY cwd_origin").fetchall())
-    if current.startswith("git:"):
-        old = "id:" + label
-        return ({old: counts[old]} if old in counts else {},
-                {name: "folder-has-a-git-address" for name in asked}, [])
     moves, refused, overlaps = {}, {}, []
     for name in sorted({*counts, *asked}):
+        if name == "id:" + label != current and name in counts:
+            moves[name] = counts[name]
+            continue
         if name.startswith(("git:", "id:")) or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
@@ -6251,13 +6418,17 @@ def _folder_move_sources(con, current, label, asked):
 def move_folder_memories(asked=(), *, apply=False, json_output=False):
     """Show, or with ``apply`` move, the records this folder's label should hold.
 
-    Old names are its path names (and those of its subfolders), or the label
-    itself once the folder has a git address.
+    Old names are its path names (and those of its subfolders), and the label
+    once the folder has a git address. Every release accepts a move that names
+    a label, so path names reach an address in two moves, through the label or,
+    in a repository without one, a name made from the address.
     """
     cwd = Path.cwd()
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    if not label and current.startswith("git:"):
+        label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
     result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
     if not _rekey_evidence_holds("id:" + label, "", evidence):
@@ -6272,14 +6443,17 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         result.update(reason="names-not-movable", refused=refused)
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
-    backup = None
-    for old, count in moves.items():
-        item = {"state": "planned", "from": old, "record_count": count}
+    backup, stop = None, "id:" + label
+    steps = [(old, stop) for old in moves if old != stop]
+    if stop != current and (stop in moves or (steps and apply)):
+        steps.append((stop, current))
+    for old, target in steps:
+        item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
         if apply:
-            item = _rekey_project(old, current, evidence, return_result=True, backup=backup)
+            item = _rekey_project(old, target, evidence, return_result=True, backup=backup)
             backup = item.get("backup") or backup
         result["migrations"].append(
-            {key: item[key] for key in ("state", "reason", "from", "record_count", "migration_id", "backup")
+            {key: item[key] for key in ("state", "reason", "from", "to", "record_count", "migration_id", "backup")
              if key in item})
     states = {item["state"] for item in result["migrations"]}
     result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
@@ -7437,7 +7611,7 @@ def _browse_cooc(con, db_rows):
     with_topic = with_entity = 0
     for rid, record in by_id.items():
         topics = topics_of.get(rid, ())
-        entities = _normalize_capsule_list(record.get("entities"))
+        entities = [e for e in _normalize_capsule_list(record.get("entities")) if not is_maker_entity(e)]
         if topics:
             with_topic += 1
         if entities:
@@ -7576,6 +7750,11 @@ def structure_command(args):
                   f"failed {c['unclassifiedFailed']})")
         print(f"[structure] batches {s['inferredBatches']} · topic groups {s['subjectTopicGroups']} "
               f"(2+ records {s['groupsWithTwoPlus']}, several types {s['groupsMultiType']}, with past {s['groupsWithPast']})")
+        if s["parts"]:
+            print(f"[structure] parts {s['parts']} · records with a part {s['projectActive']['withPart']} of "
+                  f"{s['projectActive']['count']} · largest {s['largestPart']} · without one: to offer "
+                  f"{s['withoutPart'].get('toOffer', 0)}, none fits {s['withoutPart'].get('unclassified', 0)}, "
+                  f"skipped {s['withoutPart'].get('skipped', 0)}, failed {s['withoutPart'].get('failed', 0)}")
         return 0
     if args.structure_cmd == "select":
         limit = max(1, min(int(args.limit), 200))
@@ -7587,10 +7766,13 @@ def structure_command(args):
     if not rows:
         print("(no classification batches in this project)")
         return 0
-    for batch, mode, topics_n, candidates_n, reviews_n, first in rows:
+    for row in rows:
+        batch = row["batch"]
         undo = f"mem tidy-undo {batch}" + (f" (classification only: mem tidy-undo {batch} --classification-only)"
-                                           if mode == "conversation" else "")
-        print(f"{batch} [{mode}] topics {topics_n} · candidates {candidates_n} · reviewed {reviews_n} · {first} — {undo}")
+                                           if row["mode"] == "conversation" else "")
+        parts_n = f"parts {row['parts']} · " if row["parts"] else ""
+        print(f"{batch} [{row['mode']}] topics {row['topics']} · candidates {row['candidates']} · {parts_n}"
+              f"reviewed {row['reviews']} · {row['first']} — {undo}")
     return 0
 
 
@@ -7641,6 +7823,8 @@ def browse(out=None):
         for column in _BROWSE_LIST_COLUMNS:
             if isinstance(row.get(column), str):
                 row[column] = _browse_meta(row[column])
+        if isinstance(row.get("entities"), list):
+            row["entities"] = [item for item in row["entities"] if not is_maker_entity(item)]
         if isinstance(row.get("links"), list):
             # A related: link shows only while its target passes the current-read fence (D-92).
             row["links"] = [item for item in row["links"] if not (
@@ -7971,6 +8155,8 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
         for name, value in (("aliases", aliases), ("entities", entities),
                             ("topics", topics), ("artifact_refs", artifact_refs)):
             if value is not None:
+                if name == "entities":
+                    value = _with_maker(list(value), state.get(name) or ())
                 state[name] = sorted(set(value))
         _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
         _materialize_fold_state(con, rid, state)
@@ -8506,13 +8692,12 @@ def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
     """
     lines = []
 
-    # 1. Project-scoped durable near-duplicate groups in one pass.
-    dup_where = ("status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')}")
-    dup_params = (encc,)
+    # 1. Project-scoped durable near-duplicate groups in one pass. The line carries a record's words, so
+    # it reads behind the fence of every other line a session start shows.
+    import reach
     seen = {}
     excerpts = {}  # ID to first-line excerpt; no re-query.
-    for meta, body in db_iter_records(con, dup_where, dup_params):
+    for meta, body in reach._rows(_this_module(), con, encc, "tier='durable' AND scope='project'"):
         mid = meta["id"]
         key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
         seen.setdefault(key, []).append(mid)
@@ -8625,8 +8810,80 @@ def _inject_shared_topics(project, ids):
             con.close()
 
 
-def inject(max_working=None, max_durable=None, hook=False, payload=None):
-    """Build the SessionStart memory block and optional hook JSON wrapper."""
+def _inject_seen(session_id, project, ids):
+    """Count the summary's lines as shown to this session, so a prompt candidate does not repeat them.
+
+    The candidate history is advisory: with no real session, or on any failure, nothing is kept."""
+    sid = _seen_session(session_id)
+    if not sid or not ids or not project or not _candidate_dedup_enabled():
+        return
+    try:
+        digest, name = _seen_names(sid, project)
+        with _seen_lock(name) as held:
+            if held:
+                now = time.time()
+                state = _seen_load(name, now)
+                state["ids"].update((rid, now) for rid in ids)
+                _seen_save(name, digest, project, state, now)
+    except Exception:
+        pass
+
+
+def _inject_entries(chosen, signals, signal_count, flagged_cnt, *, always_chars, snippet_chars):
+    """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules."""
+    import structure
+    entries = []
+
+    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0):
+        if not rows and not more:
+            return
+        _append_inject_line(entries, title)
+        for meta, body in rows:
+            rid = meta["id"]
+            # A waiting delivery already names its whole id; other lines end with its last six characters.
+            pending = f"[pending:{rid}] " if meta.get("delivery_state") == "pending" else ""
+            handle = "" if pending else structure.short_handle(rid)
+            text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
+            _append_inject_line(entries, f"{text} {handle}".rstrip(), rid)
+        if more:
+            _append_inject_line(entries, f"(+{more} more always-shown records not listed)")
+        _append_inject_line(entries, "")
+
+    def rule_label(meta):
+        marks = [name for name, holds in (("all projects", meta.get("scope") == "global"),
+                                          ("observed", _origin_of(meta.get("tags")) == "observed")) if holds]
+        return f"[{' · '.join(marks)}] " if marks else ""
+
+    _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
+    _append_inject_line(entries, "")
+    section("## Always shown", chosen["always"], chars=always_chars, more=chosen["always_more"])
+    section("## Working memory (this project; expires automatically)", chosen["work"])
+    section("## The user's latest rules", chosen["shared"] + chosen["local"], rule_label)
+    section("## Durable memory — this project", chosen["other"], lambda meta: f"[{meta.get('type')}] ")
+    notes_at = len(entries)
+    # Informational cleanup signals; housekeeping is a manual pass (D-80).
+    if signals:
+        for line in ("## 🧹 Cleanup signals (manual cleanup pass)",
+                     *(line[:snippet_chars + 40] for line in signals), ""):
+            _append_inject_line(entries, line)
+    # Surface only the count of masked injection-flagged records.
+    if flagged_cnt > 0:
+        _append_inject_line(entries, f"⚠️ injection-flagged {flagged_cnt} (excluded from recall/inject; inspect false positives)")
+        _append_inject_line(entries, "")
+    left_out = {**chosen["left_out"], "cleanup": signal_count - len(signals)}
+    omitted = [f"{name} {count}" for name, count in left_out.items() if count]
+    if omitted:
+        _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
+        _append_inject_line(entries, "")
+    _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` "
+                                 "(store and session FTS; a line's last six characters find it)")
+    return entries, notes_at
+
+
+def inject(max_working=None, max_durable=None, hook=False, payload=None, session_id=None):
+    """Build the SessionStart memory block and optional hook JSON wrapper.
+
+    ``reach.start`` chooses the records (memory-system D-97); this lays them out within the budget."""
     payload = payload if isinstance(payload, dict) else {}
 
     def emit(block):
@@ -8642,20 +8899,21 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     if not DB.exists():
         return
 
+    import reach
+    max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
+    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", reach.START_LINES, 1)
+    if max_working is None:
+        max_working = _env_int("MEM_INJECT_MAX_WORKING", reach.START_WORK, 0)
+    if max_durable is None:
+        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", reach.START_DURABLE, 0)
+    cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
+    snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
+
     con = get_con()
     try:
         encc = project_key(Path.cwd())
-        work = list(db_iter_records(
-            con, "status='active' AND tier='working' AND cwd_origin=? "
-                 f"AND {_unexpired_sql('')}"
-                 " AND (injection_flag=0 OR injection_flag IS NULL)",
-            (encc, today())))
-        dur  = list(db_iter_records(
-            con, "status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')} "
-                 f"AND {_unexpired_sql('')}"
-                 " AND (injection_flag=0 OR injection_flag IS NULL)",
-            (encc, today())))
+        chosen = reach.start(_this_module(), con, encc, lines=max_bullets, work=max_working,
+                             durable=max_durable)
         # Collect cleanup candidates while the connection remains open.
         cleanup_lines = inject_cleanup_candidates(con, encc)
         stale = _exchange_stale_line(con)
@@ -8671,76 +8929,25 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     finally:
         con.close()
 
-    if not (work or dur):
+    if not any(chosen[part] for part in reach.START_PARTS) and not any(chosen["left_out"].values()):
         return
 
-    max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
-    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", INJECT_DEFAULT_MAX_BULLETS, 1)
-    if max_working is None:
-        max_working = _env_int("MEM_INJECT_MAX_WORKING", INJECT_DEFAULT_MAX_WORKING, 0)
-    if max_durable is None:
-        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", INJECT_DEFAULT_MAX_DURABLE, 0)
-    cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
-    snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
-
-    entries = []
-    _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
-    _append_inject_line(entries, "")
-    # Injection budget keeps top-K by descending strength and update time.
-    bullet_count = 0
-    omitted = []
-    if work:
-        _append_inject_line(entries, "## Working memory (this project; expires automatically)")
-        shown = 0
-        for m, b in sorted(work, key=lambda x: (x[0].get("strength") or 1, x[0].get("updated", "")),
-                           reverse=True)[:max_working]:
-            if bullet_count >= max_bullets:
-                break
-            pending = f"[pending:{m['id']}] " if m.get("delivery_state") == "pending" else ""
-            _append_inject_line(entries, f"- {pending}{_first_line(b)[:snippet_chars]}", m["id"])
-            bullet_count += 1
-            shown += 1
-        if len(work) > shown:
-            omitted.append(f"working {len(work) - shown}")
-        _append_inject_line(entries, "")
-    if dur:
-        _append_inject_line(entries, "## Durable memory — this project")
-        shown = 0
-        for m, b in sorted(dur, key=lambda x: (x[0].get("strength") or 1, x[0].get("updated", "")),
-                           reverse=True)[:max_durable]:
-            if bullet_count >= max_bullets:
-                break
-            pending = f"[pending:{m['id']}] " if m.get("delivery_state") == "pending" else ""
-            _append_inject_line(
-                entries, f"- {pending}[{m.get('type')}] {_first_line(b)[:snippet_chars]}", m["id"])
-            bullet_count += 1
-            shown += 1
-        if len(dur) > shown:
-            omitted.append(f"durable {len(dur) - shown}")
-        _append_inject_line(entries, "")
-    notes_at = len(entries)
-    # Informational cleanup signals; housekeeping is a manual pass (D-80).
-    if cleanup_lines:
-        _append_inject_line(entries, "## 🧹 Cleanup signals (manual cleanup pass)")
-        shown = 0
-        for line in cleanup_lines[:cleanup_limit]:
-            if line.startswith("- ") and bullet_count >= max_bullets:
-                break
-            _append_inject_line(entries, line[:snippet_chars + 40])
-            if line.startswith("- "):
-                bullet_count += 1
-            shown += 1
-        if len(cleanup_lines) > shown:
-            omitted.append(f"cleanup {len(cleanup_lines) - shown}")
-        _append_inject_line(entries, "")
-    # Surface only the count of masked injection-flagged records.
-    if flagged_cnt > 0:
-        _append_inject_line(entries, f"⚠️ injection-flagged {flagged_cnt} (excluded from recall/inject; inspect false positives)")
-        _append_inject_line(entries, "")
-    if omitted:
-        _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
-        _append_inject_line(entries, "")
-    _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` (store and session FTS)")
+    # The housekeeping signals give way first, then the lines get shorter, the always-shown ones last: a
+    # record line is dropped only when even the shortest lines do not fit.
+    free = max_bullets - sum(len(chosen[part]) for part in reach.START_PARTS)
+    signals = []
+    for line in cleanup_lines[:cleanup_limit]:
+        if line.startswith("- ") and free <= sum(kept.startswith("- ") for kept in signals):
+            break
+        signals.append(line)
+    alerts = [line for line in signals if not line.startswith("- ")]
+    widths = range(snippet_chars, 39, -5)
+    for kept, full, width in [(signals, snippet_chars, snippet_chars),
+                              *((alerts, snippet_chars, n) for n in widths), *((alerts, n, widths[-1]) for n in widths)]:
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines), flagged_cnt,
+                                            always_chars=full, snippet_chars=width)
+        if max_chars <= 0 or len("\n".join(line for line, _ in entries)) <= max_chars:
+            break
 
     block, emitted_ids = _inject_block(entries, max_chars)
     if emitted_ids and block == "\n".join(line for line, _ in entries):
@@ -8756,7 +8963,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
                 block = trial
                 break
 
-    # Update last_accessed for emitted project records as a fail-open cold-decay signal.
+    # Update last_accessed for emitted records as a fail-open cold-decay signal.
     if emitted_ids:
         con2 = None
         try:
@@ -8776,6 +8983,10 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
             "runtime": os.environ.get("MEM_RECALL_RUNTIME", "unknown"),
             "injected_ids": emitted_ids,
         })
+        # A repeat this hook leaves out is still in the session's context, so it counts as shown too.
+        sid = next((payload[key] for key in ("session_id", "sessionID", "thread_id", "threadID")
+                    if isinstance(payload.get(key), str) and payload[key]), "")
+        _inject_seen(sid or session_id or os.environ.get("MEM_SID") or _session_id_from_env(), encc, emitted_ids)
 
     emit(block)
 
@@ -10227,7 +10438,8 @@ def _join_exchange():
         return {"sync_exit_code": 0, "received": True}
     reason = status.get("reason") or status.get("status")
     return {"sync_exit_code": exit_code, "sync_reason": reason,
-            "received": (status.get("phases") or {}).get("remote-fold") == "ok" and reason != "deferred-operations"}
+            "received": (status.get("phases") or {}).get("remote-fold") == "ok"
+                        and not status.get("deferred_ids") and not status.get("quarantine_ids")}
 
 
 def _migration_current(module, epoch, *, writable=False, store=None):
@@ -11355,7 +11567,7 @@ def _migration_command_locked(args):
                     "SELECT manifest_bytes FROM sync_migration_seals "
                     "WHERE epoch_id=? AND seal_kind='evidence'", (args.epoch,)
                 ).fetchone()
-                local_envelopes = _sync_envelopes(read)
+                local_envelopes = [protocol_v2.canonical_loads(raw) for raw in _sync_envelopes(read)]
                 artifacts = sync_v2.migration_artifacts(read, args.epoch)
                 required_artifacts = {"snapshot", "snapshot-seed", "delta-seed",
                     "fence", "delta", "no-tail", "evidence", "equality",
@@ -11931,7 +12143,7 @@ def _cli_main():
     a.add_argument("--scope", choices=SCOPES, default="project")
     a.add_argument("--tags", default="")
     a.add_argument("--links", default="")
-    a.add_argument("--cwd-origin")
+    a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
     a.add_argument("--alias", action="append", default=None)
@@ -12150,6 +12362,7 @@ def _cli_main():
 
     ij = sub.add_parser("inject", help="Build the SessionStart injection block")
     ij.add_argument("--hook", action="store_true", help="SessionStart additionalContext JSON")
+    ij.add_argument("--session-id", help="The session shown the block; its lines are then not offered again as candidates")
 
     rp = sub.add_parser("register-postit", help="Register a post-it.md path")
     rp.add_argument("path")
@@ -12249,6 +12462,8 @@ def _cli_main():
             # evidence:/approval: link is not ground from here (the origin tag then
             # drops in write_preference and the write stays unkeyed).
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
+        if args.cwd_origin:
+            args.cwd_origin = _folder_project(args.cwd_origin)
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
                       auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",
@@ -12260,10 +12475,11 @@ def _cli_main():
                              session_evidence=main_evidence,
                              **common)
         else:
-            write_record(args.tier, args.scope, args.type, args.body, source=args.source, **common)
+            write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                         maker=_current_maker(), **common)
     elif args.cmd == "note":
         write_record("working", "project", args.type, args.body,
-                     requires_consume=args.requires_consume, journal_action="note")
+                     requires_consume=args.requires_consume, journal_action="note", maker=_current_maker())
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic:
             ap.error("recall needs a query, or --topic without one")
@@ -12410,7 +12626,7 @@ def _cli_main():
             # model's context lost what the display history says it saw.
             hook_payload = _hook_stdin_payload()
             _seen_reset_from_hook_payload(hook_payload)
-        inject(hook=args.hook, payload=hook_payload)
+        inject(hook=args.hook, payload=hook_payload, session_id=args.session_id)
     elif args.cmd == "register-postit":
         register_postit(args.path)
     elif args.cmd == "export":

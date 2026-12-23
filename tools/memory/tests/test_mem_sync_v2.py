@@ -16,6 +16,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from helpers import MEMORY_DIR, git, init_bare, load_module
 
@@ -1049,6 +1050,16 @@ assert calls[0] >= 2, calls
         self.assertEqual(status["phases"]["lifecycle"], "failed")
         self.assertEqual(status["phases"]["remote-push"], "not-reached")
 
+    def test_a_join_counts_unread_operations_as_not_received(self):
+        # A newer device's operations this release cannot read were "joined (ok)" beside a missing memory.
+        mem = load_module("mem")
+        folded = {"phases": {"remote-fold": "ok"}, "quarantine_ids": [], "deferred_ids": []}
+        for status, received in (({}, True), ({"reason": "blocked-operations"}, True), ({"phases": {}}, False),
+                                 ({"quarantine_ids": ["a" * 64]}, False), ({"deferred_ids": ["b" * 64]}, False)):
+            with self.subTest(status=status), mock.patch.object(mem, "_sync_locked", return_value=1), \
+                    mock.patch.object(mem, "_LAST_SYNC_STATUS", {**folded, **status}):
+                self.assertIs(mem._join_exchange()["received"], received)
+
     def _assert_access_dates_follow_the_fold(self, name):
         mem, protocol = load_module("mem"), load_module("protocol_v2")
         connection = sqlite3.connect(self.stores[name] / "memory.db")
@@ -1247,6 +1258,24 @@ assert calls[0] >= 2, calls
             self.assertEqual(self._sync(name)["status"], "remote-confirmed")
             self.assertEqual([row[0] for row in self._rows(name)], sorted((received, written)))
         self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_a_write_during_the_readiness_check_does_not_refuse_the_exchange(self):
+        self._written_id(self._mem("a", "add", "durable", "lesson", "held before the check"))
+        checked = subprocess.run(
+            [sys.executable, "-c",
+             f"import subprocess, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem, protocol_v2, sync_v2\n"
+             "fold = protocol_v2.fold_operations\n"
+             "def busy(operations):\n"
+             f"    subprocess.run([sys.executable, {str(MEMORY_DIR / 'mem.py')!r}, 'add', 'durable', 'lesson',\n"
+             "                    'written while the check folds'], check=True, stdout=subprocess.DEVNULL)\n"
+             "    return fold(operations)\n"
+             "protocol_v2.fold_operations = busy\n"
+             "con = mem.get_con()\n"
+             "print(sync_v2.remote_readiness(con)['reason'], con.in_transaction)\n"],
+            cwd=self.project, env=self._environment("a", remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(checked.stdout.split(), ["None", "False"], checked.stderr)
+        self.assertEqual(len(self._rows("a")), 2)
 
     def test_supersede_merge_delete_and_restore_converge(self):
         source = self._mem(

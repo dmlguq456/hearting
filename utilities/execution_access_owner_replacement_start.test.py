@@ -23,7 +23,10 @@ import time
 import unittest
 from unittest import mock
 
+import route_identity
+from owner_route_binding import current_owner_route
 from split_module_fixture import patch_split
+from work_start import capture_request_context
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -201,7 +204,7 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
 
     # #1510: a Claude owner sealed on release vA (before task-branch publication was granted to
     # an unscoped route) is replaced on release vB, which would compute a longer allow list.
-    def _release_move_lineage(self):
+    def _release_move_lineage(self, *, dies=False):
         import commit_policy
         import dispatch_replacement as replacement
 
@@ -263,7 +266,10 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
         sealed_rules = sealed["applied_permissions"]["claude"]["allowed_tools"]
         self.assertTrue(any(rule.startswith(f"Bash(python3 {va}/utilities/") for rule in sealed_rules))
         self.assertFalse(any("git push" in rule or "gh pr" in rule for rule in sealed_rules))
-        self._end_blocked_and_correct("claude", origin, "approved: continue the work", "answer-origin")
+        if dies:
+            self._die(origin)
+        else:
+            self._end_blocked_and_correct("claude", origin, "approved: continue the work", "answer-origin")
 
         def advance(attempt, *, release, launches, carried=None):
             parent_env = dict(self.env, AGENT_HOME=str(release))
@@ -293,7 +299,7 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
                             return replacement.advance(
                                 self.jobs, attempt, run=launch, resume_capacity=True)
 
-        return {"va": va, "vb": vb, "origin": origin, "sealed_rules": sealed_rules,
+        return {"va": va, "vb": vb, "origin": origin, "sealed_rules": sealed_rules, "on_release": on_release,
                 "advance": advance, "external_read": external_read, "route": route,
                 "output_dir": output_dir}
 
@@ -416,8 +422,7 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
     # rt-65ac8ab53e797dd8: a worker moved the route's worktree to another branch at the same
     # commit, the owner died with the host, and every `start --route` was refused because the
     # launcher named the branch checked out now in the publication rules.
-    def _dead_owner_on_a_moved_branch(self, adapter, *, start="task-route"):
-        import dispatch_contract as contract
+    def _dead_owner_on_a_moved_branch(self, adapter, *, start="task-route", moves_route=False):
         import dispatch_replacement as replacement
 
         def git(*args):
@@ -434,23 +439,39 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
         self.worker.write_text(
             "import os,pathlib,sys,time\n"
             "marker=pathlib.Path(sys.argv[1]); release=pathlib.Path(sys.argv[2])\n"
+            "import json\n"
             "pathlib.Path(sys.argv[1] + '.ctx').write_text("
             "os.environ.get('AGENT_OWNER_RUNTIME_PERMISSION_CONTEXT', ''))\n"
+            "pathlib.Path(sys.argv[1] + '.env').write_text(json.dumps(dict(os.environ)))\n"
             "marker.write_text(str(os.getpid()))\n"
             "while not release.exists(): time.sleep(.01)\n")
-        route = self.route(adapter)
+        route = self.route(adapter, child_adapter=adapter)
+        if moves_route:
+            # A composed route keeps its request, and a moved owner's replacement works from it.
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                record = dict(route[1], work_request=capture_request_context(
+                    {"text": "fixture request", "owner_harness": adapter}, route[1]))
+            record["route_hash"] = route_identity.route_hash(record)
+            record["route_id"] = route_identity.route_id_from_hash(record["route_hash"])
+            route = (route[0].with_name(record["route_id"] + ".json"), record)
+            route[0].write_text(json.dumps(record))
         request = self.request(adapter + "-moved-branch")
         origin = unique_attempt_id(
             "att-" + hashlib.sha256((adapter + start).encode()).hexdigest()[:32])
         status, output = self.start(adapter, origin, request, route=route, capture_native=True)
         self.assertEqual(status, 0, output)
-        pid = int(self.row(origin)[1]["pid"])
-        os.killpg(pid, 9)
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
-        self.assertTrue(contract.close_attempt_row(self.jobs, origin, "dead-exact-pid"))
+        if moves_route:
+            # The live owner compiles a continuation and starts a stage of it: that is its move.
+            owner_env = json.loads((self.root / (origin + ".started.env")).read_text())
+            route = self._continuation(route, env=owner_env)
+            stage = unique_attempt_id("att-" + hashlib.sha256((adapter + "-stage").encode()).hexdigest()[:32])
+            with mock.patch.dict(self.env):
+                del self.env["AGENT_ARTIFACT_OUTPUT_DIR"]  # the owner's publication folder, not a stage's cycle
+                status, output = self.start(
+                    adapter, stage, request, route=route, owner=origin, parent_adapter=adapter)
+            self.assertEqual(status, 0, output)
+            self._die(stage)
+        self._die(origin)
         git("checkout", "-q", "-B", "task-moved")
 
         def resume(attempt, launches):
@@ -472,6 +493,28 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
                             "producer_id": "prod-fixture", "gate_releases": []}):
                         return replacement.advance(self.jobs, attempt, run=launch, resume_capacity=True)
         return origin, route, resume
+
+    def _die(self, attempt):
+        import dispatch_contract as contract
+        pid = int(self.row(attempt)[1]["pid"])
+        os.killpg(pid, 9)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        self.assertTrue(contract.close_attempt_row(self.jobs, attempt, "dead-exact-pid"))
+
+    def _continuation(self, route, *, env=None):
+        """The route the official continuation command makes from ``route``'s first node on."""
+        path, record = route
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "utilities/capability-route.py"), "continuation",
+             "--source-route", str(path), "--resume-from-node", record["nodes"][0]["id"],
+             "--requested-boundary", record["nodes"][-1]["id"], "--reason", "fixture continuation"],
+            cwd=self.worktree, env=env or self.env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        made = next(line.split("=", 1)[1] for line in done.stderr.splitlines() if line.startswith("route_file="))
+        return Path(made), json.loads(Path(made).read_text())
 
     def _sealed_permissions(self, attempt):
         import dispatch_replacement as replacement
@@ -563,6 +606,62 @@ class OwnerGrantReplacementStartTest(FIXTURE.OwnerGrantStartFixture):
                 self.assertIn("git push origin HEAD:refs/heads/my-task-" + adapter, published)
                 self.assertFalse([rule for rule in published if "other-task" in rule])
                 self.assertEqual(self._turn_publications(adapter, forged, route), published)
+
+    def test_a_continuation_route_its_dead_owner_never_moved_to_gives_no_publication(self):
+        # Anyone in the worktree can compile a continuation of another owner's route. That route
+        # names the dead owner's route as its ancestor, but the owner never worked on it.
+        for adapter in ("claude", "opencode"):
+            with self.subTest(adapter=adapter):
+                origin, route, _resume = self._dead_owner_on_a_moved_branch(adapter, start="other-task")
+                claimed = self._continuation(route)
+                self.assertEqual(claimed[1]["source_route_id"], route[1]["route_id"])
+                current, _status = current_owner_route(self.jobs, owner_attempt_id=origin)
+                self.assertEqual(current.route_id, route[1]["route_id"])
+                forged = unique_attempt_id("att-" + hashlib.sha256(("claimed-" + adapter).encode()).hexdigest()[:32])
+                status, output = self.start(adapter, forged, self.request(forged), route=claimed,
+                                            automatic_retry_of=origin, capture_native=True)
+                self.assertEqual(status, 0, output)
+                published = self._publications(self._sealed_permissions(forged))
+                self.assertIn("git push origin HEAD:refs/heads/task-moved", published)
+                self.assertFalse([rule for rule in published if "other-task" in rule])
+                self.assertEqual(self._turn_publications(adapter, forged, claimed), published)
+
+    def test_an_owner_that_moved_to_a_continuation_route_is_replaced_with_its_branch(self):
+        for adapter in ("claude", "opencode"):
+            with self.subTest(adapter=adapter):
+                origin, route, resume = self._dead_owner_on_a_moved_branch(adapter, moves_route=True)
+                self.assertNotEqual(self.row(origin)[1]["owner_route_id"], route[1]["route_id"])
+                launches = []
+                result = resume(origin, launches)
+                self.assertEqual([status for _, status, _ in launches], [0], (result, launches))
+                replaced = result["attempt_id"]
+                self.assertEqual(self.row(replaced)[1]["owner_route_id"], route[1]["route_id"])
+                before, after = map(self._sealed_permissions, (origin, replaced))
+                for key in ("claude", "opencode_permission"):
+                    self.assertEqual(after.get(key), before.get(key), key)
+                published = self._publications(after)
+                self.assertIn("git push origin HEAD:refs/heads/task-route", published)
+                self.assertEqual(self._turn_publications(adapter, replaced, route), published)
+
+    def test_naming_another_routes_dead_claude_owner_carries_none_of_its_allow_list(self):
+        # The release moved since that owner was sealed, which is when a list is carried at all.
+        fixture = self._release_move_lineage(dies=True)
+        first, origin = self.worktree, fixture["origin"]
+        self.worktree = self.root / "second-worktree"
+        subprocess.run(["git", "-C", str(first), "worktree", "add", "-q", "-b", "my-task",
+                        str(self.worktree)], check=True)
+        self.env["AGENT_HOME"] = str(fixture["vb"])
+        forged = unique_attempt_id("att-" + hashlib.sha256(b"carried-foreign").hexdigest()[:32])
+        with fixture["on_release"](fixture["vb"]):
+            status, output = self.start("claude", forged, self.request(forged), route=self.route("claude"),
+                                        automatic_retry_of=origin, capture_native=True)
+        self.assertEqual(status, 0, output)
+        rules = self._sealed_permissions(forged)["claude"]["allowed_tools"]
+        self.assertEqual([rule for rule in rules if str(first) + "/" in rule], [])
+        self.assertTrue([rule for rule in rules if rule.startswith("Edit(") and str(self.worktree) in rule], rules)
+        self.assertIn("Bash(git push origin HEAD:refs/heads/my-task)", rules)
+        context = json.loads((self.root / (forged + ".started.ctx")).read_text())
+        self.assertNotIn("carried_allowed_tools", context)
 
     def test_each_owner_tree_runs_on_the_release_its_launch_resolved(self):
         # Launched through a moving pointer (`<share>/hearting/current`), the owner gets the

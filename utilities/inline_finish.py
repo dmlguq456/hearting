@@ -948,23 +948,52 @@ def _finish_deleted_cycle(root: Path, route: dict, route_file: Path, record: dic
 def pending_state(root: Path, route_id: str):
     return _read(Path(root)/".runtime"/"inline-finish"/"v1"/route_id/"finish.json")
 
-def pending_for_cycle(root: Path, cycle_id: str):
+def settled_slots(root: Path, cycle_id: str) -> frozenset:
+    """Read with no lock: the finish slots that cannot be this cycle's unfinished finish.
+
+    A record naming another cycle, or a finished one naming none (a journal finish), never
+    becomes that, so `pending_for_cycle` need not open it again.  A slot with no record, this
+    cycle's, or one that could not be read here is left out and judged there; nothing is
+    refused here (this may be the middle of another write).
+    """
+    settled = set()
+    try:
+        for route_home in (Path(root)/".runtime"/"inline-finish"/"v1").iterdir():
+            try:
+                if route_home.is_symlink() or not route_home.is_dir():
+                    continue
+                state = _read(route_home/"finish.json")
+                other = (state.get("intent") or {}).get("cycle_id") if state else None
+            except (OSError, ValueError, AttributeError):
+                continue
+            if state and other != cycle_id and (other or state.get("state") == "finished"):
+                settled.add(route_home.name)
+    except OSError:
+        pass
+    return frozenset(settled)
+
+def pending_for_cycle(root: Path, cycle_id: str, *, settled: frozenset = frozenset()):
     """Find a cycle's unfinished exact finish slot, including a continuation route slot.
 
     The cycle record retains its begin route, so looking up only that route
-    would miss a finish claimed by a verified continuation.
+    would miss a finish claimed by a verified continuation.  The folder is listed
+    here and now; `settled` (`settled_slots`) names the slots whose record is not
+    opened again.
     """
     home = Path(root)/".runtime"/"inline-finish"/"v1"
     if not home.is_dir():
         return None
     matches = []
-    for route_home in home.iterdir():
-        if route_home.is_symlink() or not route_home.is_dir():
-            raise InlineFinishError("finish-intent-unsafe")
-        state = _read(route_home/"finish.json")
-        if (state and (state.get("intent") or {}).get("cycle_id") == cycle_id
-                and state.get("state") != "finished"):
-            matches.append(state)
+    with os.scandir(home) as entries:   # the listing gives each entry's kind: no stat per slot
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                raise InlineFinishError("finish-intent-unsafe")
+            if entry.name in settled:
+                continue
+            state = _read(home/entry.name/"finish.json")
+            if (state and (state.get("intent") or {}).get("cycle_id") == cycle_id
+                    and state.get("state") != "finished"):
+                matches.append(state)
     if len(matches) > 1:
         raise InlineFinishError("finish-cycle-ambiguous")
     return matches[0] if matches else None

@@ -6623,6 +6623,16 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False, closed=()):
                     held = "" if closed else peer_request.hold_words(row)
                     if held:
                         body += f" {held}."
+                    if sender.get("server"):
+                        # Its session is on another registered server: one bounded call takes the
+                        # notice there. No duty here could deliver it, and it is not tried again.
+                        if current is None:
+                            return None  # Nowhere to note that it was told: every pass would tell it again.
+                        row = dict(row, sender_notice_at=time.time(), sender_notice_receipt="server-notice-started")
+                        peer_message._save_pending(row)
+                        import peer_servers
+                        peer_servers.tell_sender(_this_module(), row, body)
+                        return row
                     duty = default_store.create(
                         notice_id, "message", identity,
                         {"delay_notice_for": original_ref, "target": sender.get("name") or sender.get("session_id"),
@@ -6710,13 +6720,19 @@ def _pass_lifetime(harness, sid, read_context):
 def _closed_message(duty):
     """What a closed duty's sender is told about: its message as it is now, else as the duty sealed it."""
     intent, observation = duty["intent"], duty["observation"]
-    ref = observation["ref"]
-    with contextlib.suppress(OSError, ValueError):
-        if row := peer_message._read_pending(ref):
-            return row
+    ref = intent.get("ref") or observation.get("transfer_ref") or observation.get("ref")
+    if isinstance(ref, str):
+        with contextlib.suppress(OSError, ValueError):
+            if row := peer_message._read_pending(ref):
+                return row
     delayed = intent.get("delay_notice_for")
     return {"ref": ref, "refs": ["delay-notice:" + delayed] if delayed else intent.get("refs") or [],
             "from": intent.get("from") or {}, "to": intent.get("to") or {}, "created": duty.get("accepted_at")}
+
+
+def _end_closed_duty(duty, store):
+    store.update_message_checkpoint(duty["id"], expected_revision=duty.get("revision"),
+                                    state="cancelled", cleanup="complete")
 
 
 def _close_undeliverable(items, store, *, read_context=None):
@@ -6725,23 +6741,39 @@ def _close_undeliverable(items, store, *, read_context=None):
     ``items`` are what ``_resume_message_obligation`` returned. The cancellation reads the row,
     the duty's age and the evidence again; what it refuses is seen again by the next pass. From
     there on no session takes the message, and its duty is open only for its sender: the next
-    pass brings it here again until that sender has been told, or cannot be."""
-    senders = {}
+    pass brings it here again until that sender has been told, or cannot be. What goes wrong
+    with one duty or one sender stays with it."""
+    closed = []
     for duty, row, evidence in items:
-        identity = duty["intent"].get("identity") or {}
-        if evidence is not None and peer_message.cancel_message_obligation(
-                row["ref"], duty_id=duty["id"], expected_revision=duty.get("revision"),
-                identity=identity, message=row,
-                evidence={"server": identity.get("server") or "default", **evidence}) != "cancelled":
-            continue
-        duty = store.get(duty["id"])
-        row = _closed_message(duty)
-        sender = _sender_notice_target(row) or {}
-        address = (sender.get("harness"), sender.get("session_id"), sender.get("pane_id"))
-        senders.setdefault(address, []).append((duty, row))
-    for (harness, sid, _pane), group in senders.items():
-        reachable = harness is not None and _pass_lifetime(harness, sid, read_context) != "ended"
-        _finish_undeliverable(group, store, reachable=reachable)
+        with contextlib.suppress(Exception):
+            identity = duty["intent"].get("identity") or {}
+            if evidence is None or peer_message.cancel_message_obligation(
+                    row["ref"], duty_id=duty["id"], expected_revision=duty.get("revision"),
+                    identity=identity, message=row,
+                    evidence={"server": identity.get("server") or "default", **evidence}) == "cancelled":
+                closed.append(duty["id"])
+    # A wake brings only some duties, and a notice is kept under only one of the messages it
+    # names: all closed duties still open are looked at, so that each of them finds its notice.
+    closed += [duty["id"] for duty in store.list(kinds={"message"})
+               if peer_obligations.closed_as_undeliverable(duty)]
+    senders = {}
+    for duty_id in dict.fromkeys(closed):
+        with contextlib.suppress(Exception):
+            duty = store.get(duty_id)
+            if duty["state"] in {"complete", "cancelled"}:
+                continue
+            row = _closed_message(duty)
+            sender = _sender_notice_target(row)
+            if sender is None:
+                _end_closed_duty(duty, store)  # A notice itself, or nobody who could be told.
+                continue
+            address = (sender.get("harness"), sender.get("session_id"), sender.get("pane_id"), sender.get("server"))
+            senders.setdefault(address, []).append((duty, row))
+    for (harness, sid, _pane, server), group in senders.items():
+        with contextlib.suppress(Exception):
+            # A sender on another server is asked for there, not in this server's sessions.
+            _finish_undeliverable(group, store, reachable=bool(server) or
+                                  _pass_lifetime(harness, sid, read_context) != "ended")
 
 
 def _finish_undeliverable(group, store, *, reachable):
@@ -6764,8 +6796,7 @@ def _finish_undeliverable(group, store, *, reachable):
     if not _mark_senders_told(named):
         return
     for duty, _row in group:
-        store.update_message_checkpoint(duty["id"], expected_revision=duty["revision"],
-                                        state="cancelled", cleanup="complete")
+        _end_closed_duty(duty, store)
 
 
 def _resume_message_obligation_scoped(duty, store, *, read_context=None):
@@ -10542,6 +10573,12 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
             return 5
         from_sid, from_harness, from_name = None, "runtime", "Hearting runtime"
         from_identity = (None, "runtime", "")
+    elif sender is not None and sender.get("server"):
+        # A session on another registered server (`peer_servers.arrive`): its name, tag and
+        # project are what its own server said; nothing here is looked up under its id.
+        from_sid, from_harness = sender.get("session_id"), sender.get("harness")
+        from_identity = (from_sid, from_harness, sender.get("project") or "")
+        from_name = peer_message.server_sender_name(sender)
     elif sender is not None:
         from_sid, from_harness = sender.get("session_id"), sender.get("harness")
         from_identity = (from_sid, from_harness, _project_of(sender.get("cwd") or os.getcwd()))
@@ -10551,6 +10588,8 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         from_identity = (from_sid, from_harness, _project_of(os.getcwd()))
         from_name = _from_name(from_harness, from_sid)
     sender_row = {"harness": from_harness, "session_id": from_sid, "name": from_name}
+    if (sender or {}).get("server"):
+        sender_row.update(name=sender.get("name"), server=sender["server"], tag=sender.get("tag") or "")
     relay_pane = (sender or {}).get("pane") or ""
     if relay_pane:
         # The supervisor is not the sender; the observed predecessor's pane is what
@@ -10599,6 +10638,12 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         if identity is not None and not reason and identity.get("session_id") is None:
             first_input = _window_first_input(identity)
             reason = None if first_input else "target-session-unresolved"
+        if first_input_send and request is None and not args.no_trailer and not getattr(args, "here", False):
+            import peer_servers
+            code = peer_servers.prompt(_this_module(), args, body, identity, reason,
+                                       from_identity=from_identity, from_name=from_name)
+            if code is not None:
+                return code
     if identity is None or reason:
         return unresolved_reply(args, body, reason or "target-observation-unavailable",
                                   **unresolved)
@@ -10636,6 +10681,21 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         expected_recipient=expected_recipient, on_prepared=on_prepared,
         producer_binding=producer_binding, handoff=handoff, sender_row=sender_row,
         request=request, display_line=display_line, private_body=private_body)
+
+
+def _this_module():
+    """This module's names for a sibling that calls back; a copy loaded by path is not in ``sys.modules``."""
+    return SimpleNamespace(**globals())
+
+
+def cmd_arrive(_args):
+    import peer_servers
+    return peer_servers.arrive(_this_module())
+
+
+def cmd_server_notice(_args):
+    import peer_servers
+    return peer_servers.server_notice(_this_module())
 
 
 def cmd_request(args):
@@ -11702,6 +11762,10 @@ def build_parser():
     p_recover.add_argument("--lifecycle-root", default=None, help=argparse.SUPPRESS)
     p_recover.set_defaults(func=cmd_ensure_obligations)
 
+    # Hidden: one call from another registered server, and the notice this one sends back.
+    sub.add_parser("__arrive", help=argparse.SUPPRESS).set_defaults(func=cmd_arrive)
+    sub.add_parser("__server-notice", help=argparse.SUPPRESS).set_defaults(func=cmd_server_notice)
+
     p_wait = sub.add_parser("wait")
     p_wait.add_argument("target")
     p_wait.add_argument("--until", action="append", default=[])
@@ -11775,7 +11839,8 @@ def build_parser():
     p_ack.add_argument("--carrier", required=True)
     p_ack.set_defaults(func=cmd_ack)
     p_prompt = sub.add_parser("prompt")
-    p_prompt.add_argument("target")
+    p_prompt.add_argument("target", help="a session address; a number, name or session id not on this "
+                          "server is looked up on the registered servers, and <address>@<server> names one of them")
     p_prompt.add_argument("text", nargs="?", default=None)
     p_prompt.add_argument("--body-file", default=None)
     p_prompt.add_argument("--body-stdin", action="store_true")

@@ -19,7 +19,7 @@ hearting_test_isolate
 #   T9   empty store → inject emits nothing
 #   T10  inject --hook with cleanup section → valid JSON + additionalContext contains 정리 신호
 #   T11  scope coherence: global durable near-dups excluded (project-scoped, matches inject body)
-#   T12  default budget: SessionStart context stays ≤2000 chars and ≤15 bullet lines
+#   T12  default budget: SessionStart context stays ≤2000 chars and ≤20 bullet lines
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -392,7 +392,7 @@ echo "$inject_out_t11" | grep -q "Durable memory.*this project" \
 rm -rf "$STORE_T11"
 
 # ── T12: default budget — SessionStart context remains compact by default ──────────────────────
-echo "== T12: default inject budget ≤2000 chars and ≤15 bullet lines =="
+echo "== T12: default inject budget ≤2000 chars and ≤20 bullet lines =="
 
 STORE_T12="$(mktemp -d)"; export MEM_STORE="$STORE_T12"
 for i in $(seq 1 30); do
@@ -412,8 +412,8 @@ bullets_t12="$(printf '%s\n' "$inject_out_t12" | grep -c '^- ' || echo 0)"
   && ok "T12a: default inject output chars ≤2000 (got $chars_t12)" \
   || bad "T12a: default inject output too large ($chars_t12 chars)"
 
-[ "$bullets_t12" -le 15 ] \
-  && ok "T12b: default inject bullet lines ≤15 (got $bullets_t12)" \
+[ "$bullets_t12" -le 20 ] \
+  && ok "T12b: default inject bullet lines ≤20 (got $bullets_t12)" \
   || bad "T12b: default inject bullet line cap exceeded ($bullets_t12)"
 
 printf '%s' "$inject_out_t12" | grep -q "omitted by session-start cap" \

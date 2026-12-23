@@ -1194,6 +1194,27 @@ class LeftoverCyclesTest(PRODUCER_FIXTURE.ProducerTestBase):
             self.assertEqual(self._record(cycle)["state"], "sealed")
             self.assertEqual(self._manifest_routes(cycle), [route["route_id"]])
 
+    def test_finished_work_is_not_abandoned_because_a_lock_was_held_once(self):
+        import route_autoclose
+        a = self._root_route("leftover-busy-once")
+        self._publish_root(a)
+        cycle = self._begin(a)
+        self.write_output(cycle, "plans/leftover/note.md", b"leftover\n")
+        self._close(a)
+        busy, real = [self.P.artifact_admission.AdmissionBusy("admission lock busy")], self.P.finalize
+
+        def finalize(*args, **kwargs):
+            if busy:
+                raise busy.pop()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(self.P, "finalize", side_effect=finalize):
+            self.assertEqual(route_autoclose._seal_cycle(self.root, a, True, record=self._record(cycle)),
+                             "cycle-left-open:admission lock busy")
+            self.assertEqual(self._record(cycle)["state"], "open")
+            self.assertEqual(route_autoclose._seal_cycle(self.root, a, True, record=self._record(cycle)),
+                             "cycle-completed")
+
     def test_a_file_outside_artifacts_leaves_the_cycle_open_for_the_sweep_proven_or_not(self):
         # The sweep never abandons for a person: a regular file outside `artifacts/` stops both closes, so the
         # cycle stays open with the reason recorded (as it did), whether or not the route was proven.

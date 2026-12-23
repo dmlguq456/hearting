@@ -7,6 +7,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import os
+import select
 import tempfile
 import unittest
 from pathlib import Path
@@ -119,8 +120,9 @@ class BareGitExchangeTest(unittest.TestCase):
             "stuck", f"exec 9>{pipe}; echo up >&9; sleep 60"))
         with self.assertRaisesRegex(Exception, "timed out after 5 seconds"):
             self._fill(exchange, timeout=5)
-        os.set_blocking(reader, True)          # reads to the end only once nobody holds the pipe
+        os.set_blocking(reader, True)
         self.assertEqual(os.read(reader, 8), b"up\n")
+        self.assertTrue(select.select([reader], [], [], 10)[0], "the helper still holds its pipe")
         self.assertEqual(os.read(reader, 8), b"")
 
     def test_two_writers_form_immutable_union_with_fast_forward_tips(self):
