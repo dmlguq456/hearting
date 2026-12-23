@@ -67,6 +67,24 @@ OUT="$(run_fresh migration join --apply --json 2>/dev/null)"
   && ok "a second join is a no-op, not a second epoch" \
   || bad "repeated join was not idempotent: $OUT"
 
+echo "== a join that did not reach the remote says so, and the same command tries again =="
+LATE="$TMP/late.git"
+run_late(){ MEM_STORE="$TMP/late-store" MEM_INIT=1 MEM_SYNC_DIR="$TMP/ex-late" MEM_SYNC_REF="$REF" \
+  MEM_SYNC_REMOTE_URL="$LATE" MEM_SYNC_REMOTE=1 python3 "$MEM" migration join --apply --sync --json 2>/dev/null | tail -1; }
+OUT="$(run_late)"
+[ "$(printf '%s' "$OUT" | json migration_state)" = "joined" ] \
+  && [ "$(printf '%s' "$OUT" | json sync_exit_code)" = "1" ] \
+  && [ "$(printf '%s' "$OUT" | json sync_reason)" = "remote-unavailable" ] \
+  && ok "an unreachable remote is named beside the join" \
+  || bad "an unreachable remote was not named: $OUT"
+git init -q --bare "$LATE"
+OUT="$(run_late)"
+[ "$(printf '%s' "$OUT" | json reason)" = "already-joined" ] \
+  && [ "$(printf '%s' "$OUT" | json sync_exit_code)" = "0" ] \
+  && [ "$(printf '%s' "$OUT" | json sync_reason)" = "None" ] \
+  && ok "the same join exchanges once the remote is reached" \
+  || bad "a repeated join did not exchange: $OUT"
+
 echo "== the shared config file supplies the policy without any env =="
 CONFIG_STORE="$TMP/config-store"
 CONFIG_EXCHANGE="$TMP/ex-config"

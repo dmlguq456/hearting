@@ -480,6 +480,15 @@ def _panel_off_line():
     return "session shell: " + off[1] if off else None
 
 
+def _ui_text(key, **values):
+    """One catalog line in the person's declared language (`tools/i18n/messages.json`)."""
+    catalog = str(Path(__file__).resolve().parents[1] / "i18n")
+    if catalog not in sys.path:
+        sys.path.insert(0, catalog)
+    import ui_text
+    return ui_text.translator()(key, **values)
+
+
 def _personal_setup(*, verify=False):
     """The person's own check of this device, run once: ``(result, lines)``. Only shown, never a
     reason for the command that asked to end differently."""
@@ -1956,11 +1965,17 @@ def cmd_memory(args):
         except json.JSONDecodeError:
             payload = {}
     ok = completed.returncode == 0 and payload.get("status") != "hard-failure"
+    unsent = payload.get("sync_reason") if ok and payload.get("sync_exit_code") else None
     lines.append(
         f"join: {payload.get('migration_state', 'failed')}"
-        f" ({payload.get('reason', completed.stderr.strip()[:120] or 'no output')})")
+        f" ({unsent or payload.get('reason', completed.stderr.strip()[:120] or 'no output')})")
     if ok:
         lines.append(f"sync exit: {payload.get('sync_exit_code', 'n/a')}")
+    if unsent:
+        # This store is ready, but the join was asked for the shared memory, and none of it is here yet.
+        ok = False
+        lines.append(_ui_text("memory_join.unreached" if unsent == "remote-unavailable" else "memory_join.unfinished",
+                              remote=written["remote_url"], reason=unsent))
     # Joining is how a new device becomes one of the person's own, so what it lacks is said here.
     setup, said = _personal_setup()
     lines.extend(said)

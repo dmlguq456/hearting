@@ -10,6 +10,7 @@ executed. Remote history is transport evidence only.
 from __future__ import annotations
 
 import configparser
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -179,6 +180,7 @@ class GitExchange:
         self.guard_tip = guard_tip
         self._forbidden_roots = [Path(item).expanduser() for item in forbidden_roots]
         self._prepared = False
+        self._login: str | None = None
         self._hooks_dir = self.root / "disabled-hooks"
         if (
             not self.ref.startswith("refs/heads/")
@@ -412,6 +414,24 @@ class GitExchange:
         detail = re.sub(r"://[^/@\s]+@", "://***@", detail)
         return detail[-512:]
 
+    def _login_helper(self) -> str:
+        """The credential helper this person's own git uses for an https remote (gh, a keychain), or "".
+
+        Commands here read no git configuration, so an https remote had no login at all on a device
+        whose ordinary git reaches it (12-23). Only the helper's name is taken over; git asks it."""
+        if self._login is None:
+            self._login = ""
+            if self.remote.lower().startswith("https://"):
+                env = {name: value for name, value in os.environ.items()
+                       if not name.startswith("GIT_") or name.startswith("GIT_CONFIG_")}
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    # From `/`: no repository's own configuration is read.
+                    self._login = subprocess.run(
+                        ["git", "-C", "/", "config", "--get-urlmatch", "credential.helper", self.remote],
+                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=10).stdout.decode("utf-8", errors="replace").strip()
+        return self._login
+
     def _command_env(self, args: tuple[str, ...]) -> tuple[list[str], dict[str, str]]:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -451,8 +471,14 @@ class GitExchange:
             # the next validation walks the tree.
             "-c", "maintenance.autoDetach=false",
             "-c", "gc.autoDetach=false",
-            "--git-dir", str(self.root), *args,
         ]
+        if helper := self._login_helper():
+            command += ["-c", f"credential.helper={helper}"]
+            # Where a helper finds the login it keeps.
+            for name in ("XDG_CONFIG_HOME", "GH_CONFIG_DIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                if os.environ.get(name):
+                    env[name] = os.environ[name]
+        command += ["--git-dir", str(self.root), *args]
         return command, env
 
     def _run(

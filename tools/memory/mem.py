@@ -10178,8 +10178,11 @@ def _migration_join(args):
             "required_action": "repair-input-and-retry"},
             json_output=args.json_output)
     if already:
-        return _migration_emit({**plan, "reason": "already-joined"},
-                               json_output=args.json_output)
+        result = {**plan, "reason": "already-joined"}
+        if args.apply and args.sync:
+            # The first exchange may have failed (no login yet): the same command is how it is tried again.
+            result.update(_join_exchange())
+        return _migration_emit(result, json_output=args.json_output)
     if not args.apply:
         return _migration_emit({**plan, "reason": "dry-run"},
                                json_output=args.json_output)
@@ -10208,11 +10211,18 @@ def _migration_join(args):
               "v2_only": bool(final["v2_only"]),
               "remote_allowed": bool(final["remote_allowed"])}
     if args.sync:
-        # An applying migration leaf already holds the sync process lock, so
-        # entering it again would report the caller's own lock as contention.
-        exit_code = _sync_locked(json_output=False)
-        result["sync_exit_code"] = int(exit_code or 0)
+        result.update(_join_exchange())
     return _migration_emit(result, json_output=args.json_output)
+
+
+def _join_exchange():
+    """The exchange a join ends with, and why it did not finish."""
+    # An applying migration leaf already holds the sync process lock, so
+    # entering it again would report the caller's own lock as contention.
+    exit_code = int(_sync_locked(json_output=False) or 0)
+    status = _LAST_SYNC_STATUS or {}
+    return {"sync_exit_code": exit_code,
+            **({"sync_reason": status.get("reason") or status.get("status")} if exit_code else {})}
 
 
 def _migration_current(module, epoch, *, writable=False, store=None):

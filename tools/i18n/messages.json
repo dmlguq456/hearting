@@ -5958,6 +5958,14 @@
    "en": "This session now supervises {targets}.",
    "ko": "이제 이 세션이 감독합니다: {targets}."
   },
+  "memory_join.unfinished": {
+   "en": "the shared memory did not arrive whole ({reason}). Run the same command again; `mem doctor` says more.",
+   "ko": "공유 기억을 다 받지 못했습니다({reason}). 같은 명령을 다시 실행하세요. 자세한 것은 `mem doctor`가 말합니다."
+  },
+  "memory_join.unreached": {
+   "en": "the shared memory is not here yet: this device could not reach {remote}. Make `git ls-remote {remote}` work here (`gh auth login` for https, a key on GitHub for ssh), then run the same command again.",
+   "ko": "공유 기억을 아직 받지 못했습니다. 이 기기에서 {remote}에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`, ssh면 GitHub에 키 등록) 같은 명령을 다시 실행하세요."
+  },
   "personal_setup.absent": {
    "en": "no personal setup check — which of your own settings this device lacks was not looked at. Name your check command in {path} as {example}, and `hearting verify` shows what it finds.",
    "ko": "개인 설정 점검 없음 — 이 기기에 빠진 개인 설정이 있는지 보지 못했습니다. {path}에 {example}처럼 점검 명령을 적으면 `hearting verify`가 찾은 것을 보여 줍니다."
