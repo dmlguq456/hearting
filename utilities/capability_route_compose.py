@@ -567,7 +567,7 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
         else:
             node["inputs"], sources = _compose_inputs(
                 origin_nodes, source_of[node_id], kept, find_input, alternates,
-                made={out for prior in nodes for out in prior["outputs"]} if node_id in optional else ())
+                made={out for prior in nodes for out in prior["outputs"]})
         if sources:
             node["input_sources"] = sources
             if set(sources) & set(input_names):

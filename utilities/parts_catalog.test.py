@@ -637,6 +637,31 @@ class LabEvalPartsTest(CatalogBase):
         self.assertEqual((diagnose["inputs"], sorted(diagnose["input_sources"])),
                          (["run.json", "summary-stats.json"], ["run.json"]))
 
+    def test_metrics_and_media_after_a_host_run_read_the_record_that_run_made(self):
+        made = ["run.json", "logs/**"]
+        after_host = (["task", *made], [])
+        for prior, media in ((False, after_host), (True, (["summary-stats.json", *made], ["summary-stats.json"]))):
+            if prior:       # an earlier cycle of the campaign has files of the same names
+                self.cycle(("run.json", "summary-stats.json", "metrics.jsonl"), "lab-media", "autopilot-lab", "eval")
+            for graph, expected in (
+                    ("host-run,media", {"media": media}),
+                    ("host-run,metrics,report", {"metrics": after_host}),
+                    ("host-run,metrics,media,report", {"metrics": after_host, "media": (["summary-stats.json"], [])})):
+                with self.subTest(graph=graph, prior=prior):
+                    route = self.compose("autopilot-lab", "eval", graph, **({"campaign_key": "lab-media"} if prior else {}))
+                    R.verify_route(route, R.ROOT)
+                    for name, inputs in expected.items():
+                        node = self.node(route, name)
+                        self.assertEqual((node["inputs"], sorted(node.get("input_sources") or {})), inputs, name)
+
+    def test_the_check_after_a_resumed_run_reads_the_record_that_run_made(self):
+        self.cycle(("run.json", "logs/train.log"), "lab-resume", "autopilot-lab", "setup")      # the run it resumes
+        route = self.compose("autopilot-lab", "setup", "resume-run,run-verify,handoff", campaign_key="lab-resume")
+        R.verify_route(route, R.ROOT)
+        verify = self.node(route, "run-verify")
+        self.assertEqual(verify["inputs"], ["experiment-artifact", "run.json", "logs/**"])
+        self.assertNotIn("input_sources", verify)
+
     def test_a_route_sealed_with_the_old_declaration_still_verifies_as_it_was(self):
         old = json.loads(json.dumps(TOPO.load_registry()))
         recipe = next(row for row in old["recipes"]
