@@ -3145,7 +3145,10 @@ remaining work from existing sources only — the holder repository's open recor
 shown as one to raise with the user, not one to assign; a record handed off — every route
 it names is one the holder launched that still runs, or it names a peer request the holder
 or its confirmed predecessor sent that is still open and whose recipient has not ended — is
-neither offered nor counted as remaining work), peer requests still queued for
+neither offered nor counted as remaining work; an obligation record another session wrote —
+the memory write names its writer — is that session's, not the holder's, unless the holder
+took over from it through a confirmed `/clear` or handover, or the writer is proven ended
+with no successor), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
 out) — and prints each as a `next=` action (for example
 `next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the

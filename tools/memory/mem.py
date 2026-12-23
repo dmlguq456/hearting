@@ -253,22 +253,52 @@ def _artifact_reader():
     return _ARTIFACT_READER or None
 
 
-def _session_id_from_env():
-    """This session's native id (`utilities/session_identity`), or "" when unknown.
-
-    Resolved like `_artifact_reader`; a missing resolver degrades to "", never raises.
-    """
+def _session_identity():
+    """`utilities/session_identity`, resolved like `_artifact_reader`; None when it is missing."""
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
         if not (base / "session_identity.py").is_file():
             continue
         if str(base) not in sys.path:
             sys.path.insert(0, str(base))
         try:
-            from session_identity import session_label
-            return session_label(default="")
+            import session_identity
+            return session_identity
         except Exception:
-            return ""
-    return ""
+            return None
+    return None
+
+
+def _session_id_from_env():
+    """This session's native id, or "" when unknown; never raises."""
+    try:
+        return _session_identity().session_label(default="")
+    except Exception:
+        return ""
+
+
+# Records that are one session's promise: the writing session is kept among their entities.
+_OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
+
+
+def _current_maker():
+    """The entity naming this command's session, or "" when unknown; never raises."""
+    try:
+        return _session_identity().current_maker_entity()
+    except Exception:
+        return ""
+
+
+def is_maker_entity(item):
+    identity = _session_identity()
+    return bool(identity) and identity.is_maker_entity(item)
+
+
+def _with_maker(entities, held, writer=""):
+    """``entities`` naming the record's writer: the one it already names (``held``), else ``writer``."""
+    if any(map(is_maker_entity, entities)):
+        return entities
+    maker = [item for item in held if is_maker_entity(item)][:1] or ([writer] if writer else [])
+    return _normalize_capsule_list(maker + entities) if maker else entities
 
 def _work_labels(tier, rtype, links=()):
     """The field/unit labels of the session's one current route, for a work-style record (D-82).
@@ -1654,7 +1684,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None):
+                 retry_guard=True, report=None, maker=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1672,9 +1702,13 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     earlier state, or an older body of the active record of the same ``source``, writes nothing and prints
     one line; ``report["status"]`` then says ``historical-retry``/``stale-retry``. Explicit restores
     (``history --restore``, tidy undo and re-apply) pass ``retry_guard=False``.
+    ``maker`` names the writing session of an obligation record (``session_identity.maker_entity``):
+    a new record, or a replaced body naming none, keeps it among its entities; a record that
+    already names a writer keeps that one.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
+    maker = maker if rtype in _OBLIGATION_TYPES else None
     ok, why = quality_ok(body)
     if not ok:
         if not quiet:
@@ -1686,7 +1720,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     # reserved namespace before validation so quoted/overlong extracted text
     # cannot consume capacity or reject an otherwise valid write.
     _extracted = [item for item in _extracted
-                  if not (isinstance(item, str) and item.startswith("apid:"))]
+                  if not (isinstance(item, str) and item.startswith("apid:")) and not is_maker_entity(item)]
     _validate_apid_state(list(entities or []) + list(_extracted), artifact_refs)
     if not quiet and not any((headline, aliases, entities, topics, artifact_refs)) and not _extracted:
         sys.stderr.write("[capsule] no capsule fields; add --headline/--alias/--entity/--topic "
@@ -1701,7 +1735,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         if guard is not None and guard(con):
             con.rollback()
             return None
-        def refresh_capsule(rid, *, body_replaced=False):
+        def refresh_capsule(rid, *, body_replaced=False, writer=None):
             current = con.execute(
                 "SELECT headline,aliases,entities,topics,artifact_refs FROM records WHERE id=?",
                 (rid,)).fetchone()
@@ -1720,7 +1754,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     lacking = _merge_auto_topics(had, auto_topics)[len(had):]
                     normalized = _normalize_capsule_list(_merge_auto_topics(normalized, lacking))
                 if idx == 1:  # entities slot: merge in deterministic extraction
-                    normalized = _merge_entities(normalized, _extracted)
+                    normalized = _with_maker(_merge_entities(normalized, _extracted),
+                                             _normalize_capsule_list(old), writer)
                 values.append(json.dumps(normalized, ensure_ascii=False))
             _validate_apid_state(json.loads(values[1]), json.loads(values[3]))
             if headline is not None or body_replaced:
@@ -1803,7 +1838,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                             (existing, _cjk_shadow_text(body)))
             if upsert is None or replaced:  # a kept body keeps its capsule as well
-                refresh_capsule(existing, body_replaced=True)
+                refresh_capsule(existing, body_replaced=True, writer=maker if replaced else None)
             operation = _capture_v2_operation(
                 con, "put", post_ids=[existing],
                 reason="tidy-undo-update" if journal_action == "tidy-undo" else "source-upsert"
@@ -1909,7 +1944,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             "injection_flag": 1 if "injection-pattern" in flags else 0,
             "delivery_state": requested_delivery,
             "headline": _normalize_headline(headline, body),
-            "aliases": aliases or [], "entities": _merge_entities(entities, _extracted), "topics": _merge_auto_topics(topics, auto_topics),
+            "aliases": aliases or [], "entities": _with_maker(_merge_entities(entities, _extracted), (), maker),
+            "topics": _merge_auto_topics(topics, auto_topics),
             "artifact_refs": artifact_refs or [], "status": "active",
             "canonical_id": sid, "superseded_by": None, "capsule_version": 1,
         }
@@ -7437,7 +7473,7 @@ def _browse_cooc(con, db_rows):
     with_topic = with_entity = 0
     for rid, record in by_id.items():
         topics = topics_of.get(rid, ())
-        entities = _normalize_capsule_list(record.get("entities"))
+        entities = [e for e in _normalize_capsule_list(record.get("entities")) if not is_maker_entity(e)]
         if topics:
             with_topic += 1
         if entities:
@@ -7641,6 +7677,8 @@ def browse(out=None):
         for column in _BROWSE_LIST_COLUMNS:
             if isinstance(row.get(column), str):
                 row[column] = _browse_meta(row[column])
+        if isinstance(row.get("entities"), list):
+            row["entities"] = [item for item in row["entities"] if not is_maker_entity(item)]
         if isinstance(row.get("links"), list):
             # A related: link shows only while its target passes the current-read fence (D-92).
             row["links"] = [item for item in row["links"] if not (
@@ -7971,6 +8009,8 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
         for name, value in (("aliases", aliases), ("entities", entities),
                             ("topics", topics), ("artifact_refs", artifact_refs)):
             if value is not None:
+                if name == "entities":
+                    value = _with_maker(list(value), state.get(name) or ())
                 state[name] = sorted(set(value))
         _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
         _materialize_fold_state(con, rid, state)
@@ -12261,10 +12301,11 @@ def _cli_main():
                              session_evidence=main_evidence,
                              **common)
         else:
-            write_record(args.tier, args.scope, args.type, args.body, source=args.source, **common)
+            write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                         maker=_current_maker(), **common)
     elif args.cmd == "note":
         write_record("working", "project", args.type, args.body,
-                     requires_consume=args.requires_consume, journal_action="note")
+                     requires_consume=args.requires_consume, journal_action="note", maker=_current_maker())
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic:
             ap.error("recall needs a query, or --topic without one")
