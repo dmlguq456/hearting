@@ -102,27 +102,43 @@ keeps them unproven. Keys and reports that cannot put a character into an empty 
 (a lone Esc, Left, Home and page keys, a click the native reads, the terminal's own
 replies), when nothing else came since the composer was last seen empty, owe no repaint:
 they change nothing on screen, so after their two quiet seconds the reading alone settles
-them (11-16: a window kept messages for hours after an Esc). Keys that may have typed, or
-brought a past prompt or a suggestion back (Up, Down, Right, End), and the native has not
-painted after (an unechoed CSI u key) wait for its next paint or
-submitted turn; a focus report is no key and restarts no quiet time.
+them (11-16: a window kept messages for hours after an Esc). So with any key that only changes what
+already shows, or whose effect is not known (Backspace, Enter, Right, Down, Ctrl-Q, Alt+letter):
+over an empty composer the native paints nothing after it (12-23). A typed character, a paste, a new
+line, or a key that brings a whole text back (Up, Ctrl-P, Ctrl-R, Ctrl-Y, Ctrl-V, an undo, the Ctrl-S that gives a draft back) waits for the
+native's next paint or submitted turn; a focus report is no key and restarts no quiet time.
 
 What proves the box empty after such keys is the screen, never the time that passed (12-22: `?`
 and Esc, or a draft and Ctrl-C, left an empty box "maybe a draft" until the window's next prompt,
 and a retire and four messages waited for it). The box is found first, from its first row to its
 closing rule, footer or border, in all three harnesses alike. Anything that shows in it besides the
 native's own placeholder is a draft, whatever the caret and the keys say; a box with an end missing
-is not read. Only a box where nothing shows is then told from a draft of blanks: by the native's own
-faint placeholder, which only an empty box has, or by the caret on the first cell of a one-row box,
-since it stands after everything typed. So the clearing key need not be known. A caret that was
-moved back (Left, Home, Up, a click) may stand before blanks; the host keeps only that from the keys
-(`composer-keys.cjs`), and such a box, or one after a key of unknown effect, stays unproven. An Enter
-on blanks alone and Ctrl-J submit nothing in any of the three, so neither ends that doubt. A draft
-Claude's Ctrl-S put away holds the window as long as Claude says so over the box: only the person's
-own Enter gives it back, not a background task's turn. (OpenCode keeps its stashed prompts in a file
-that outlives the window.) OpenCode's focus can leave the composer while the composer still reads
-empty (a dialog such as `/models` over the transcript, its terminal pane): there every key and click
-since the last submitted turn needs the caret in the composer. For
+is not read. After a key or a click the caret has to stand in that box: OpenCode's focus can leave the
+composer while it still reads empty (a dialog such as `/models` over the transcript, its terminal
+pane), and there every key and click since the last submitted turn counts.
+
+**A message, and the hand-over to a newer host, ask nothing more: a box where nothing shows is empty.**
+They lose nothing that does not show (measured 12-23 on the real Claude 2.1.356): blanks go in with
+the message, and a draft Claude's Ctrl-S put away comes back into the box after the message's Enter,
+as after the person's own; from then on it shows, and holds the window. Before, a key of unknown
+effect or a Ctrl-S over an empty box kept such a window out of reach until its person's own next
+prompt, and two windows kept most of three days' late messages.
+
+**Closing the window (a retire) loses what stands there unseen, so it still tells a draft of blanks
+from nothing** (`status.unseen`, the host's `retire-keys`): by the native's own faint placeholder,
+which only an empty box has, or by the caret on the first cell of a one-row box, since it stands after
+everything typed. So the clearing key need not be known. A caret that was moved back (Left, Home, Up, a
+click) or a key of unknown effect may have left blanks right of it; the host keeps only that from the
+keys (`composer-keys.cjs`), and such a box stays unproven until it is emptied again or a turn takes it.
+An Enter on blanks alone and Ctrl-J submit nothing in any of the three, so neither ends that doubt. A
+draft Claude's Ctrl-S put away keeps the window open as long as Claude says so over the box, or no
+Enter that sent a text has given it back; a background task's turn does not. (OpenCode keeps its
+stashed prompts in a file that outlives the window.)
+
+A held message says why in the receiving host's word: `draft` only for a text in the box,
+`input-unknown` when no whole box shows or the keys go elsewhere, which closing that view or dialog
+ends. Its record keeps the first reason beside the last one, and what the reading had beside the text
+(`saw`: keys since the last turn, their doubt, where the caret stood), never a typed character. For
 delivery a Claude session record that says `shell` (the turn ended while a background shell
 it started still runs) is at rest as `idle` is; tidy and Fleet read that record as before.
 A start or selection (a resume picker's Enter, `/clear`,

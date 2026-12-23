@@ -5846,6 +5846,10 @@
    "en": "a menu or question is open · it goes in once that closes",
    "ko": "메뉴·질문 창 열림 · 닫으면 받음"
   },
+  "peer.delivery.hold_input_unknown": {
+   "en": "its input box does not show whole, or its keys go elsewhere · it goes in once the menu or view open in that window is closed",
+   "ko": "입력창이 다 보이지 않거나 키가 다른 곳으로 감 · 그 창에 열린 메뉴나 화면을 닫으면 받음"
+  },
   "peer.delivery.hold_old_shell_large": {
    "en": "this window's older shell cannot read so large a screen · it goes in once the window is made smaller once or reopened",
    "ko": "이 창의 옛 셸이 큰 화면을 읽지 못함 · 창을 한 번 줄이거나 다시 띄우면 받음"
