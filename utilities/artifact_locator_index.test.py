@@ -1552,14 +1552,23 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
             self.assertEqual(self.scans, [])   # nothing changed: the handed-over scan answers
         finally:
             adm._release_lock(self.root, fd)
-        # After another begin (its campaign record and folders changed) the old precheck is stale: rescan.
+        # After another begin the old scan takes its published line and new folder; nothing is rescanned.
         route, route_file, opened = self._begin(campaign_id=first["campaign_id"])
         fd = adm._acquire_lock(self.root, timeout=5.0)
         try:
             self.scans.clear()
-            stale = loc.update_indexes(self.root, [first["campaign_id"]], prepared=prepared)
+            carried = loc.update_indexes(self.root, [first["campaign_id"]], prepared=prepared)
+            self.assertEqual(self.scans, [])
+            self.assertEqual(carried.status, "unchanged")
+        finally:
+            adm._release_lock(self.root, fd)
+        # A folder no published line accounts for is a rescan.
+        (Path(first["cycle_dir"]).parent / "made-by-hand").mkdir()
+        fd = adm._acquire_lock(self.root, timeout=5.0)
+        try:
+            self.scans.clear()
+            loc.update_indexes(self.root, [first["campaign_id"]], prepared=prepared)
             self.assertEqual(self.scans, [rel])
-            self.assertEqual(stale.status, "unchanged")
         finally:
             adm._release_lock(self.root, fd)
         self.assert_index_matches_full_rebuild("direct calls")
@@ -1798,7 +1807,7 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
                 published = loc.parse_index_markdown(self._index_bytes()[1])
                 self.assertEqual(published[first["cycle_id"]]["title"], title)
             self._hand_write_begin(first, retitle_then_residue, journal=journal)
-            self.assertEqual(self.update_scans, [[Path(first["cycle_dir"]).parent.name]])
+            self.assertEqual(self.update_scans, [[]])   # the changed line's cycle is read again, not the campaign
             self.assertEqual(loc.parse_index_markdown(self._index_bytes()[1])[first["cycle_id"]]["title"], title)
             self._then(first, then)
         self._each_scene(scene)
@@ -1824,7 +1833,7 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
                 same.update(json=before[0] == after[0], md=before[1] == after[1])
             self._hand_write_begin(first, retitle_and_republish, journal=journal)
             self.assertEqual(same, {"json": True, "md": False})
-            self.assertEqual(self.update_scans, [[Path(first["cycle_dir"]).parent.name]])
+            self.assertEqual(self.update_scans, [[]])   # the changed line's cycle is read again, not the campaign
             self.assertEqual(loc.parse_index_markdown(self._index_bytes()[1])[first["cycle_id"]]["title"], title)
             self._then(first, then)
         self._each_scene(scene)
