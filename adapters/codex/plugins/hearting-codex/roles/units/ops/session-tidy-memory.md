@@ -125,8 +125,8 @@ only — no Markdown fence, no prose:
   apply cannot confirm it writes for this project.
 - **`common_rules`.** When one already says it, write nothing. When the user's new words change one
   for every project, `supersede` its id with a body, `"type": "preference"`, `"tier": "durable"`,
-  `"scope": "global"` and the same ground. When they hold in this project only, `add` a rule without
-  `scope`; the common one stays.
+  `"scope": "global"` and the same ground, never by an `add`. When they hold in this project
+  only, `add` a rule without `scope`; the common one stays.
 - **A finished matter.** Put `"search_only": "done"` on a record that only keeps how a finished
   matter ended or where it lies, when the conversation says it ended: searching finds it, but it is
   not shown by itself. Never on a preference, a correction or an open obligation.

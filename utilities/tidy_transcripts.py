@@ -754,10 +754,11 @@ def _row_parts(text: str) -> list:
 OWN_LINE_MAX = 800
 # Someone else's words inside a line: markup a harness or hook writes, a sender's mark, a speaker's name
 # before the words, a quoted line.
-_OWN_DOUBT = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|\[Pasted |\((?:peer|runtime)-from:|— \[[0-9a-f?]{1,2}\]"
-                        r"|^[^\s:：]{1,20}(?: [^\s:：]{1,20}){0,2} ?[:：]\s")
+_OWN_DOUBT = re.compile(r"</?[A-Za-z][\w-]*(?:[\s/>]|$)|^>|<<|\[Pasted |\((?:peer|runtime)-from:"
+                        r"|— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)"
+                        r"|^[^\s:：]{1,20}(?: [^\s:：]{1,20}){0,3} ?(?::\s|：)|^\[[^\]]{1,20}\]\s|^\S{1,20}> ")
 _APOSTROPHE = re.compile(r"(?<=[A-Za-z])['’](?=[A-Za-z])")
-_QUOTE_MARKS = frozenset("\"'`´＂＇｀〝〞〟❛❜❝❞〈〉《》「」『』｢｣【】〔〕")
+_QUOTE_MARKS = frozenset("\"'`´＂＇｀〝〞〟❛❜❝❞〈〉⟨⟩《》≪≫「」『』｢｣【】〔〕")
 
 
 def _quotes(line: str) -> bool:

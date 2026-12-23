@@ -700,7 +700,8 @@ class Batch:
             finally:
                 con.close()
             if action["old_id"] in self.common_ok or old and old[2] == GLOBAL:
-                action = {**({"tier": old[1], "type": old[3]} if old else {}), **action, "kind": "add"}
+                tier, rtype = (old[1], old[3]) if old else ("durable", "user-correction")
+                action = {"tier": tier, "type": rtype, **action, "kind": "add"}
         return action, "project"
 
     def _topics_of(self, rid: str) -> list:
