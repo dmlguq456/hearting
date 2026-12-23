@@ -397,6 +397,12 @@ class PreparationTest(unittest.TestCase):
                 self.run_command("update")
 
 
+SERVER_PACKAGES = {
+    "@modelcontextprotocol/sdk/server/stdio.js": "export class StdioServerTransport {}",
+    "zod/index.js": "const any = new Proxy(() => any, { get: () => any }); export const z = any;",
+    "sharp/index.js": "export default 1;"}
+
+
 @unittest.skipUnless(shutil.which("node"), "needs the host's Node")
 class ShippedFilesTest(unittest.TestCase):
     """The files as a release carries them, at the depth an install gives them."""
@@ -422,14 +428,29 @@ class ShippedFilesTest(unittest.TestCase):
         for name in ("sh", "bash", "env", "cat", "dirname", "python3", "git"):
             (cls.bare / name).symlink_to(shutil.which(name))
 
-    def run_tool(self, *argv, text="", path=None, **env):
+    def tool_env(self, path=None, **env):
         home = self.root / "home"
         home.mkdir(exist_ok=True)
-        env = {"PATH": path or os.environ["PATH"], "HOME": str(home), "XDG_DATA_HOME": str(self.root / "data"),
-               "XDG_CACHE_HOME": str(self.root / "cache"), "XDG_CONFIG_HOME": str(self.root / "config"),
-               "AGENT_HOME": str(self.release), "FLEET_NOW_LANG": "ko", "PYTHONDONTWRITEBYTECODE": "1", **env}
-        return subprocess.run([str(part) for part in argv], input=text, env=env, cwd=self.root,
+        return {"PATH": path or os.environ["PATH"], "HOME": str(home), "XDG_DATA_HOME": str(self.root / "data"),
+                "XDG_CACHE_HOME": str(self.root / "cache"), "XDG_CONFIG_HOME": str(self.root / "config"),
+                "AGENT_HOME": str(self.release), "FLEET_NOW_LANG": "ko", "PYTHONDONTWRITEBYTECODE": "1", **env}
+
+    def run_tool(self, *argv, text="", path=None, **env):
+        return subprocess.run([str(part) for part in argv], input=text, env=self.tool_env(path, **env), cwd=self.root,
                               capture_output=True, text=True, timeout=60)
+
+    def share(self, packages, files):
+        """Stand-in ``packages`` behind the one link every release finds its packages through."""
+        for name, body in files.items():
+            file = packages / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(body)
+        for name in {"/".join(name.split("/")[:2 if name[0] == "@" else 1]) for name in files}:
+            (packages / name / "package.json").write_text('{"type": "module", "main": "index.js"}')
+        link = self.release.parent.parent / "node_modules"
+        link.symlink_to(packages)
+        # destructive-ok: reason=leave the fixture release unprepared for the other cases; boundary=one symlink this test made
+        self.addCleanup(link.unlink)
 
     def test_an_unprepared_tool_says_one_line(self):
         server = self.run_tool("node", self.release / "tools/design-mcp/server.js")
@@ -482,18 +503,12 @@ class ShippedFilesTest(unittest.TestCase):
 
     def test_the_tools_start_the_browser_the_installer_saw_working(self):
         assets, browser = self.root / "assets", self.root / "recorded-browser"
-        package = assets / "node_modules" / "playwright"
-        package.mkdir(parents=True)
-        (package / "package.json").write_text('{"type": "module", "main": "index.js"}')
-        (package / "index.js").write_text("export const chromium = { launch: async (o) => String(o.executablePath) };")
+        self.share(assets / "node_modules", {
+            "playwright/index.js": "export const chromium = { launch: async (o) => String(o.executablePath) };"})
         (assets / "ready.json").write_text(json.dumps({"key": "k", "browser": str(browser)}))
         checkout = self.root / "a-checkout"
         shutil.copytree(self.release / "tools", checkout / "tools")
         shutil.copytree(assets / "node_modules", checkout / "tools/design-mcp/node_modules")
-        link = self.release.parent.parent / "node_modules"
-        link.symlink_to(assets / "node_modules")
-        # destructive-ok: reason=leave the fixture release unprepared for the other cases; boundary=one symlink this test made
-        self.addCleanup(link.unlink)
 
         def started(root):
             code = f"import('{root}/tools/design-mcp/browser.mjs').then(async (m) => console.log(await m.launch()))"
@@ -512,25 +527,41 @@ class ShippedFilesTest(unittest.TestCase):
         self.assertIn("npm ci", said.stderr)
 
     def test_every_release_finds_the_packages_through_the_one_link(self):
-        packages = self.root / "packages"
-        for name, body in (("@modelcontextprotocol/sdk/server/mcp.js", "export class McpServer { tool() {} async connect() {} }"),
-                           ("@modelcontextprotocol/sdk/server/stdio.js", "export class StdioServerTransport {}"),
-                           ("zod/index.js", "const any = new Proxy(() => any, { get: () => any }); export const z = any;"),
-                           ("sharp/index.js", "export default 1;")):
-            file = packages / name
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(body)
-        for name in ("@modelcontextprotocol/sdk", "zod", "sharp"):
-            (packages / name / "package.json").write_text('{"type": "module", "main": "index.js"}')
-        link = self.release.parent.parent / "node_modules"
-        link.symlink_to(packages)
-        # destructive-ok: reason=leave the fixture release unprepared for the other cases; boundary=one symlink this test made
-        self.addCleanup(link.unlink)
+        self.share(self.root / "packages", {**SERVER_PACKAGES, "@modelcontextprotocol/sdk/server/mcp.js":
+                                            "export class McpServer { tool() {} async connect() {} }"})
         registered = self.root / "claude-tools"  # ~/.claude/tools is a link, and so is the file in it
         registered.symlink_to(self.release / "tools")
         for server in (self.release / "tools", registered):
             said = self.run_tool("node", server / "design-mcp/server.js")
             self.assertEqual((said.returncode, said.stderr), (0, f"[design-mcp] ready (root={self.root})\n"))
+
+    def test_a_server_whose_client_is_gone_closes_its_browser_and_ends(self):
+        self.share(self.root / "serving", {
+            **SERVER_PACKAGES,
+            "@modelcontextprotocol/sdk/server/mcp.js": """export class McpServer {
+  tool(name, _about, _fields, run) { this[name] = run; }
+  async connect() {
+    process.stdin.on("data", async (path) => {
+      await this.preview({ path: String(path).trim() });
+      console.error("previewed");
+    });
+  }
+}""",
+            "playwright/index.js": """const page = new Proxy({}, { get: (_, name) => (name === "then" ? undefined : async () => name) });
+const close = async () => console.error("browser closed");
+export const chromium = { launch: async () => ({ newPage: async () => page, close }) };"""})
+        for how, end in (("input closed", lambda server: server.stdin.close()), ("SIGTERM", lambda server: server.terminate())):
+            with self.subTest(how), subprocess.Popen(
+                    ["node", str(self.release / "tools/design-mcp/server.js")], env=self.tool_env(), cwd=self.root,
+                    stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
+                try:
+                    print(self.page, file=server.stdin, flush=True)
+                    self.assertIn("ready", server.stderr.readline())
+                    self.assertEqual(server.stderr.readline(), "previewed\n")  # a page and the static server are up
+                    end(server)
+                    self.assertEqual((server.wait(timeout=10), server.stderr.read()), (0, "browser closed\n"))
+                finally:
+                    server.kill()
 
 
 if __name__ == "__main__":
