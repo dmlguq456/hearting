@@ -11,6 +11,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { launch } from "./browser.mjs";
 
 // Only spend a browser launch on HTML that is plausibly a design artifact.
 const DESIGN_RE = /(designs?\/|\/design\/|spec\/design|preview\.html$|slides?\.html$|03_components|scaffolds\/)/;
@@ -36,8 +37,7 @@ async function resolveTarget() {
 async function check(file) {
   const abs = path.resolve(file);
   if (!fs.existsSync(abs)) return { errors: [], skipped: "not found" };
-  const { chromium } = await import("playwright");
-  const browser = await chromium.launch();
+  const browser = await launch();
   try {
     const page = await browser.newPage();
     const errors = [];
@@ -62,9 +62,11 @@ try {
     new Promise((_, rej) => setTimeout(() => rej(new Error("console-check timeout")), 10000)),
   ]);
 } catch (e) {
-  // Render tooling itself failed — stay silent in hook mode (don't nag on infra issues).
-  if (!process.argv.includes("--hook")) console.error(String(e?.message || e));
-  process.exit(0);
+  // Render tooling itself failed — stay silent in hook mode (don't nag on infra issues), except
+  // that 69 hands the hook one line about packages or a browser this host still lacks.
+  const hook = process.argv.includes("--hook");
+  if (!hook || e?.unavailable) console.error(String(e?.message || e));
+  process.exit(hook && e?.unavailable ? 69 : 0);
 }
 
 if (res.errors && res.errors.length) {

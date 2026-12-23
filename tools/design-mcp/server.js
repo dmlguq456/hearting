@@ -18,11 +18,18 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
-import { chromium } from "playwright";
-import sharp from "sharp";
+import { launch, unavailable } from "./browser.mjs";
+
+let McpServer, StdioServerTransport, z, sharp;
+try {
+  ({ McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js"));
+  ({ StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js"));
+  ({ z } = await import("zod"));
+  ({ default: sharp } = await import("sharp"));
+} catch (cause) {
+  process.stderr.write(`[design-mcp] ${unavailable(cause).message}\n`);
+  process.exit(69);
+}
 
 // ---------------------------------------------------------------------------
 // Static file server (serves the project root so a browser can load its files)
@@ -113,7 +120,7 @@ let consoleBuffer = [];
 
 async function ensurePage() {
   if (!browser) {
-    browser = await chromium.launch({ headless: true });
+    browser = await launch();
   }
   if (!page) {
     page = await browser.newPage();
@@ -350,7 +357,8 @@ async function main() {
 // Allow `node server.js --selftest` without MCP (used by smoke-test).
 if (process.argv.includes("--selftest")) {
   // no-op: smoke-test.mjs imports the helpers it needs directly.
-} else if (fileURLToPath(import.meta.url) === path.resolve(process.argv[1] || "")) {
+} else if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+  // Real path: the registered one (~/.claude/tools/...) reaches this file through links.
   main().catch((e) => {
     process.stderr.write(`[design-mcp] fatal: ${String(e?.stack || e)}\n`);
     process.exit(1);

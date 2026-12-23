@@ -32,6 +32,7 @@ import runtime_activation
 import extensions
 import distribution
 import codex_launcher
+import design_tools_install
 import routing_config
 import harness_connect
 import report_bundle_config
@@ -509,6 +510,19 @@ def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeou
         lines.append("session shell: native fallback (" + str(exc) + ")")
 
 
+def _ensure_design_tools(lines, *, deadline=None):
+    """Prepare the design tools' packages and browser; the one line that says what is still
+    missing, else None. Never a reason for the command that asked to end differently."""
+    try:
+        gap = design_tools_install.ensure(deadline=deadline)
+        line = design_tools_install.line(gap) if gap else None
+    except Exception as exc:  # noqa: BLE001 -- the next update tries again
+        line = f"design tools: not prepared ({exc})"
+    if line:
+        lines.append(line)
+    return line
+
+
 def cmd_install(args):
     first_install = _new_global_install(args.scope)
     runtimes = resolve_runtimes(args)
@@ -636,6 +650,8 @@ def cmd_install(args):
     # Node first: the panel's assets are built with it.
     environment = [node_runtime.ensure_node(dry_run=args.dry_run)]
     _ensure_session_shell(lines, dry_run=args.dry_run, default_enabled=first_install and not any_blocked)
+    if not args.dry_run:
+        _ensure_design_tools(lines)
     environment.extend(host_probes.run())
     for probe in environment:
         lines.append(f"environment: {probe['id']} -> {probe['status']} ({probe['detail']})")
@@ -767,7 +783,15 @@ def cmd_verify(args):
     if panel:
         all_checks.append({"id": "session-shell.panel", "ok": False, "detail": panel[1]})
         ok = False
-    lines = [("✓" if c["ok"] else "✗") + f" {c['id']} {c['detail']}" for c in all_checks]
+    try:
+        gap = design_tools_install.gap() if args.scope == "global" else None
+    except Exception:  # noqa: BLE001 -- an observation only
+        gap = None
+    if gap:  # a warning: nothing else depends on the design tools
+        all_checks.append({"id": "design-tools", "ok": True, "warning": True,
+                           "detail": design_tools_install.line(gap)})
+    lines = [("⚠" if c.get("warning") else "✓" if c["ok"] else "✗") + f" {c['id']} {c['detail']}"
+             for c in all_checks]
     result = {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,
               "drift": [], "exit": EXIT_OK if ok else EXIT_VERIFY_FAIL, "lines": lines}
     setup, said = _personal_setup(verify=True)
@@ -775,6 +799,11 @@ def cmd_verify(args):
         lines.extend(said)
         result["personal_setup"] = setup
     return result
+
+
+def _is_current_release(root):
+    """This very program belongs to ``root`` (an update leaves the older one running to its end)."""
+    return bool(root) and Path(root).resolve() == design_tools_install.ROOT
 
 
 def cmd_update(args):
@@ -862,6 +891,8 @@ def cmd_update(args):
                            if line.strip()), "launchctl failed")
             lines.append(f"auto-update: the daily check could not be registered again ({detail[:200]}); "
                          "next: run hearting auto-update enable")
+        if not result.get("runtimes") and _is_current_release(result.get("release_root")):
+            _ensure_design_tools(lines)  # no activation ran, so an unfinished preparation goes on here
         panel = _panel_off_line()
         if panel:  # said once, at the end (an activation's notice carries it too)
             lines = [line for line in lines if not line.endswith(panel)] + [panel]
@@ -1736,11 +1767,13 @@ def cmd_runtime(args):
         lines.append(node_line)
         _ensure_session_shell(lines, default_enabled=first_install,
                               timeout=max(30, started + 270 - time.monotonic()))
+        design = _ensure_design_tools(lines, deadline=started + 270)
         panel = _panel_off_line()
         if panel:
             lines.append(panel)
         # A release's installer and updater print only an activation's notices.
-        said = ([node_line] if node["status"] != "ok" else []) + ([panel] if panel else [])
+        said = [*([node_line] if node["status"] != "ok" else []), *([design] if design else []),
+                *([panel] if panel else [])]
         if said and reports:
             reports[0]["notices"] = [*reports[0].get("notices", []), *said]
 
