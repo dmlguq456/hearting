@@ -1767,7 +1767,8 @@ def cmd_runtime(args):
         lines.append(node_line)
         _ensure_session_shell(lines, default_enabled=first_install,
                               timeout=max(30, started + 270 - time.monotonic()))
-        design = _ensure_design_tools(lines, deadline=started + 270)
+        # One update activates once and may then refresh each runtime: only the first prepares these.
+        design = _ensure_design_tools(lines, deadline=started + 270) if args.runtime_command == "activate" else None
         panel = _panel_off_line()
         if panel:
             lines.append(panel)

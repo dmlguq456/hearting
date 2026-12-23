@@ -30,7 +30,8 @@ export AGENT_HOME
 
 printf 'adapter=opencode\n'
 printf 'runtime_surface=adapter-owned-visual-harness\n'
-NODE=$("${HEARTING_PYTHON:-python3}" -B "$SCRIPT_DIR/../../../../tools/install/design_tools_install.py" node) || {
+. "$SCRIPT_DIR/../../../../utilities/select-python.sh"
+NODE=$("$HEARTING_PYTHON" -B "$SCRIPT_DIR/../../../../tools/install/design_tools_install.py" node) || {
   printf 'status=tool-contract\nreason=node-unavailable\n'
   exit 69
 }

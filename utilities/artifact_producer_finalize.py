@@ -193,7 +193,7 @@ def _finalize(
                  or state == "completed" and _root_report_candidates(prescan.directory))):
         # Raw data the cycle keeps outside the artifact root (§47 D-138), read once, here, for a close
         # that its own files do not already refuse; the second call of a stale scan is handed it.
-        _outside = _read_outside_raw_data(root, prescan.directory, budget=_scan_budget)
+        _outside = _read_outside_raw_data(root, prescan, budget=_scan_budget)
     lock_fd = _admission_lock_fd
     interim_guard = contextlib.ExitStack()
     sweep_unresolved: List[Dict[str, Any]] = []

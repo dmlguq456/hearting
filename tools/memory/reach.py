@@ -10,8 +10,8 @@ takes, and this file is the one home of the order and of the fence every place s
   4 words that match                         -                  3 lines            -
   open work of this project                  the other lines    -                  -
 
-``mem inject`` (session start) reads it. ``mem candidates`` and ``mem bootstrap-context`` still choose
-by their own rules.
+``mem inject`` (session start) and ``mem bootstrap-context`` (a worker's first text) read it.
+``mem candidates`` still chooses by its own rules.
 
 Read-only: nothing here writes, and an inferred topic never chooses a record (D-89, D-92). Functions
 take the ``mem`` module and an open connection, as ``structure`` does, and return ``(meta, body)`` rows.
@@ -20,6 +20,7 @@ take the ``mem`` module and an open connection, as ``structure`` does, and retur
 from __future__ import annotations
 
 import datetime
+import hashlib
 
 # A record a person or a finished matter put aside: found by recall and show, never shown by itself.
 # The tag's rest says why (``reach:search-only:<reason>``).
@@ -36,6 +37,11 @@ START_LINES = 20                         # every line together
 START_WORK = 8
 START_DURABLE = 2 * START_RULES          # rules, and other durable records where no rule is
 START_PARTS = ("always", "work", "shared", "local", "other")
+
+# How much a worker's first text takes; ``mem bootstrap-context --limit`` (4) bounds its bodies together.
+WORKER_ALWAYS = 3                        # bodies
+WORKER_LATEST = 4                        # titles
+WORKER_LATEST_TYPES = ("preference",)    # a correction often held only where it was said
 
 
 def fence_sql(mem, con):
@@ -159,3 +165,64 @@ def start(mem, con, project, *, lines, work, durable):
         "working": sum(meta["tier"] == "working" and meta["id"] not in shown for meta, _body in unfinished),
         "durable": sum(meta["id"] not in shown for meta, _body in durables)}
     return chosen
+
+
+def _answered(mem, con, rows, known):
+    """``(meta, body, matched)`` of the rows a worker may be handed: a type that instructs, and no stated
+    condition the worker answers otherwise. ``matched`` names the conditions that held."""
+    ids = [meta["id"] for meta, _body in rows]
+    marks = ",".join("?" for _ in ids)
+    instructs = {rid for rid, in con.execute(
+        f"SELECT r.id FROM records r WHERE r.id IN ({marks}) AND {mem.BOOTSTRAP_TYPE_FENCE}", ids)}
+    found = [(meta, body, mem._bootstrap_matched(mem._bootstrap_stated(meta.get("topics")), known))
+             for meta, body in rows if meta["id"] in instructs]
+    return [row for row in found if row[2] is not None]
+
+
+def worker(mem, con, project, labels, *, bodies, turn=""):
+    """What a worker's first text chooses from: ``(chosen, latest)``, each a list of
+    ``(meta, body, matched)`` in the order it is shown.
+
+    ``chosen``: up to ``WORKER_ALWAYS`` records for everyone, then those labelled for this work until
+    ``bodies`` are filled; what is left of both follows for the titles. ``latest``: the user's latest
+    shared preferences that hold for this worker and are not chosen; the text shows ``WORKER_LATEST``.
+
+    Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
+    before the field's, then strength and update. When more match than the text holds, that order would
+    leave the same ones out every time. So ``turn`` (one piece of work: its route) shuffles where the first
+    two are equal, and shares the titles out evenly whatever their origin: every worker of that work gets
+    the same order, another piece of work another one, and nothing records what was handed over.
+
+    A record for everyone, or the latest, must have every condition it states answered; a labelled one was
+    asked for by a label, so a kind this worker has no label for does not rule it out.
+    """
+    known = mem._bootstrap_known(labels, project)
+
+    def whole(rows):
+        return [row for row in _answered(mem, con, rows, known)
+                if mem._bootstrap_stated(row[0].get("topics")).keys() <= known.keys()]
+
+    everyone = whole(always(mem, con, project, (AUDIENCE_EVERYONE,)))
+    taken = {meta["id"] for meta, _body, _matched in everyone}
+    labelled = []
+    if labels:
+        marks = ",".join("?" for _ in labels)
+        rows = _answered(mem, con, _by_strength(_rows(
+            mem, con, project, f"id IN (SELECT record_id FROM record_topics WHERE topic IN ({marks}))",
+            tuple(labels))), known)
+        labelled = [row for row in rows if row[0]["id"] not in taken]
+
+    def share(row):
+        shuffled = hashlib.sha256(f"{turn}\0{row[0]['id']}".encode()).hexdigest() if turn else ""
+        return not any(label.startswith("unit:") for label in row[2]), shuffled
+
+    labelled.sort(key=lambda row: (
+        mem._BOOTSTRAP_ORIGIN_RANK.get(mem._bootstrap_origin(row[0].get("tags")), 1), *share(row)))
+    first = everyone[:WORKER_ALWAYS]
+    fill = max(0, bodies - len(first))
+    titles = sorted(labelled[fill:], key=share) if turn else labelled[fill:]
+    chosen = first + labelled[:fill] + everyone[WORKER_ALWAYS:] + titles
+    taken.update(meta["id"] for meta, _body, _matched in labelled)
+    latest = [row for row in whole(rules(mem, con, project, "global", WORKER_LATEST_TYPES))
+              if row[0]["id"] not in taken]
+    return chosen, latest

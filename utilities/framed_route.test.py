@@ -522,7 +522,29 @@ class RegistryRegistrationTest(unittest.TestCase):
         self._assert_borrowed_read_parts_delta_and_restore(layout)
         self._assert_write_unit_delta_and_restore(layout)
         self._assert_media_mode_delta_and_restore(layout)
+        self._assert_outside_raw_results_delta_and_restore(layout)
         return layout
+
+    def _assert_outside_raw_results_delta_and_restore(self, registry):
+        # A new evaluation writes its raw results outside the artifact root: exactly these
+        # declarations lost `raw-results/**`, and the stages after it read `run.json`.
+        raw = "raw-results/**"
+        self.assertNotIn(raw, json.dumps(registry))
+        lab = next(r for r in registry["recipes"] if r["capability"] == "autopilot-lab" and "eval" in r["modes"])
+        nodes = {node["id"]: node for node in lab["standard_plus"]["nodes"]}
+        nodes.update({part: registry["part_catalog"]["parts"]["autopilot-lab:" + part]["optional"]["node"]
+                      for part in ("diagnose", "host-run")})
+        self.assertEqual(nodes["eval-run"]["outputs"], ["run.json"])
+        nodes["eval-run"]["outputs"].append(raw)
+        self.assertEqual(nodes["eval-run"]["write_scope"], ["run.json", "logs/**"])
+        nodes["eval-run"]["write_scope"].insert(1, raw)
+        self.assertEqual(nodes["metrics"]["inputs"], ["run.json"])
+        nodes["metrics"]["inputs"].insert(0, raw)
+        for reader in ("media", "diagnose"):
+            self.assertEqual(nodes[reader]["inputs"], ["run.json", "summary-stats.json"])
+            nodes[reader]["inputs"][0] = raw
+        self.assertEqual(nodes["host-run"]["write_scope"], ["run.json", "logs/**"])
+        nodes["host-run"]["write_scope"].append(raw)
 
     def _assert_media_mode_delta_and_restore(self, registry):
         # The design `media` mode adds exactly: the mode name, the `render-output` external scope,
