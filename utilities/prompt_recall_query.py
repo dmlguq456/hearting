@@ -6,6 +6,8 @@
 
 - ``skip``: search nothing (a runtime notice that is not an answer, or an answer
   to a secret question);
+- ``undecided``: search nothing, because a read failed and the prompt may be one of
+  those; the hook notes it, as it does when this helper cannot run;
 - ``search`` then a newline and the text to search: for an answer to this session's
   own registered question, that question and the answer; for any other prompt whose
   wrapping says nothing about its subject, the prompt without it (``search_text``);
@@ -150,21 +152,22 @@ def decide(harness: str, session_id: str, prompt: str):
                 return "skip", ""
     # A notice no seal proves is what the person typed: a secret question may take it.
     action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin)
-    if trailer and origin is None and action != "skip":
+    if trailer and origin is None and action == "search":
         return None, ""     # a trailer that does not verify gets no question context
     return action, text
 
 
 def query(harness: str, session_id: str, prompt: str):
-    """What the hook is told: ``("skip", "")``, ``("search", text)`` or ``("prompt", "")``."""
+    """What the hook is told: ``skip``, ``undecided`` or ``prompt`` with ``""``, or ``("search", text)``."""
     try:
         action, text = decide(harness, session_id, prompt)
-        if action != "skip":
-            text = text if action == "search" and text.strip() else search_text(prompt)
+        if action in ("skip", "undecided"):
+            return action, ""
+        text = text if action == "search" and text.strip() else search_text(prompt)
     except Exception:
-        # Undecided: the prompt may be a sealed notice, or the answer to a secret question.
-        return "skip", ""
-    return ("skip", "") if action == "skip" else ("search", text) if text != prompt else ("prompt", "")
+        # The prompt may be a sealed notice, or the answer to a secret question.
+        return "undecided", ""
+    return ("search", text) if text != prompt else ("prompt", "")
 
 
 def main(argv=None) -> int:

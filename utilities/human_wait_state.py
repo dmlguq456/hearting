@@ -2039,11 +2039,13 @@ def _direct_answer_recall(harness, session_id, prompt, now):
 
     Open: the one unanswered question at its seat takes this prompt (``message_prompt_answer``).
     Closed: answered ``direct`` within ``RECALL_DIRECT_SECONDS`` with this prompt's answer
-    (``answer_sha256``). Exactly one such question, or none; ``"secret"`` when any question that
-    takes it is secret or the session's question file is there but cannot be read."""
+    (``answer_sha256``). Exactly one such question, or none. ``"secret"`` when any question that
+    takes it is secret; an open secret question counts even beside another one, with an answer on
+    its way, or when that state does not read. ``"unreadable"`` when the session's question file is
+    there but cannot be read."""
     rows, state = message_questions(harness, session_id)
     if state != "ok":
-        return "secret"         # it may hold a secret question this prompt answers
+        return "unreadable"     # it may hold a secret question this prompt answers
     if not rows:
         return None
     found, seats = [], {}
@@ -2065,6 +2067,9 @@ def _direct_answer_recall(harness, session_id, prompt, now):
                 == hashlib.sha256(_joined_answer(answer).encode("utf-8")).hexdigest()):
             found.append((row, answer))
     for opened in seats.values():
+        if any(_first_question(row).get("is_secret") and message_prompt_answer(row, prompt) is not None
+               for row in opened):
+            return "secret"
         unanswered = [row for row in opened if not message_answer_pending(row)]
         if len(unanswered) == 1:
             answer = message_prompt_answer(unanswered[0], prompt)
@@ -2081,12 +2086,12 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
     ``("search", text)``: the prompt answers this session's own registered question, and the
     text is that question and the chosen answer. ``("skip", "")``: a sealed runtime notice
     that is not an answer, or an answer to a secret question (nothing is searched, so no
-    query digest is kept either). ``(None, "")``: search the prompt as before. ``origin`` is
+    query digest is kept either). ``("undecided", "")``: a read failed, so the prompt may be the
+    answer to a secret question; nothing is searched. ``(None, "")``: search the prompt. ``origin`` is
     ``peer-message.prompt_origin`` of the prompt when it carried a sealed transfer, else None.
 
     Read-only: no lock is taken and nothing is written, so delivery, ACK, question completion
-    and permission stay with their own paths. A failed read searches nothing: the prompt may be
-    the answer to a secret question."""
+    and permission stay with their own paths."""
     if (harness not in {"claude", "codex", "opencode"} or not isinstance(prompt, str)
             or not prompt.strip() or not isinstance(session_id, str)
             or _safe_native_ref(session_id) != session_id):
@@ -2114,13 +2119,15 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
         import session_tidy     # only here: most prompts answer no question
         if len(prompt) <= RECALL_NOTICE_CHARS and session_tidy.runtime_turn_source(prompt):
             return None, ""     # runtime blocks alone are no answer from the person (as close_signal reads it)
+        if found == "unreadable":
+            return "undecided", ""
         if found == "secret":
             return "skip", ""
         row, answer = found
         question = _first_question(row)
         return "search", _recall_text(question.get("question") or row.get("question"), _joined_answer(answer))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return "skip", ""
+        return "undecided", ""
 
 
 def _read(path: Path, *, display_reads=None):

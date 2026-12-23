@@ -2939,6 +2939,10 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     dropped and their places stay empty. Bodies are neither read nor touched
     unless MEM_CANDIDATE_BODY=1.
 
+    A ``query`` of None searches nothing: the bridge could not tell what to
+    search, and the ``candidate-probe-error`` event, without a query digest, is
+    the only trace.
+
     ``deadline`` (``_probe_clock()`` value) bounds the git and FTS reads of a
     hook probe; past it nothing is shown and no record counts as seen.
     """
@@ -2952,7 +2956,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                    else _bounded_project_key(Path.cwd(), deadline))
         if project is None:
             return []
-    query_hash = hashlib.sha256((query or "").encode()).hexdigest()
+    query_hash = "" if query is None else hashlib.sha256(query.encode()).hexdigest()
     deferred = [] if (hook and _candidate_defer_requested()) else None
     limit = max(1, min(int(limit), CANDIDATE_MAX_RESULTS))
     max_bytes = max(1, min(int(max_bytes), CANDIDATE_MAX_UTF8_BYTES))
@@ -2960,7 +2964,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     weak = 0
     lead_body = ""
     notes = {}
-    probe_ok = True
+    probe_ok = query is not None
     want_body = _candidate_body_enabled()
     import reach
     terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
@@ -2995,7 +2999,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     (expression, project, today(), limit),
                 ).fetchall()
                 # A shared record labelled for another repository (``repo:``) is not for this one.
-                found = [row for row in found if bootstrap_qualifies(row[5], (), project)]
+                here = reach.for_repository(_this_module(), project)
+                found = [row for row in found if here(row[5])]
                 share = reach.prompt_overlap(_this_module(), con, project, terms,
                                              [row[0] for row in found]) if found else {}
                 rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]
@@ -12166,7 +12171,8 @@ def _cli_main():
                    help="Include historical superseded records")
 
     ca = sub.add_parser("candidates", help="Expose bounded active capsule indexes")
-    ca.add_argument("query")
+    ca.add_argument("query", nargs="?",
+                    help="what to search; none: the bridge could not tell, which is noted as a probe error")
     ca.add_argument("--limit", type=_recall_limit, default=CANDIDATE_MAX_RESULTS)
     ca.add_argument("--max-bytes", type=int, default=CANDIDATE_MAX_UTF8_BYTES)
     ca.add_argument("--runtime")

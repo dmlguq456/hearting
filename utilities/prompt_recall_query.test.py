@@ -147,16 +147,32 @@ class AnswerRecallQueryTest(unittest.TestCase):
         for broken in ("_direct_answer_recall", "message_questions"):
             for error in (OSError("disk"), KeyError("row"), RuntimeError("other")):
                 with mock.patch.object(waits, broken, side_effect=error):
-                    self.assertEqual(recall.query("codex", sid, "tok-SECRET-123"), ("skip", ""), (broken, error))
+                    self.assertEqual(recall.query("codex", sid, "tok-SECRET-123"), ("undecided", ""), (broken, error))
         with mock.patch.object(recall, "_peer", side_effect=ImportError("gone")):
-            self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
-        path = waits._questions_path("codex", sid)
-        kept = path.read_text()
-        path.write_text("{broken")
-        self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
-        path.write_text(kept)
+            self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("undecided", ""))
+        # Whether an answer is already on its way does not matter, so its state file may be broken.
+        for path, told in ((waits._questions_path("codex", sid), "undecided"), (waits._cache_path(), "skip")):
+            kept = path.read_text()
+            path.write_text("{broken")
+            for said in ("tok-SECRET-123", "↳ tok-SECRET-123"):
+                self.assertEqual(recall.query("codex", sid, said), (told, ""), path.name)
+            path.write_text(kept)
         self.f.direct(signal, "↳ tok-SECRET-123")       # just answered by it: the question is closed
         self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
+
+    def test_an_open_secret_question_counts_with_an_answer_on_its_way_or_beside_another(self):
+        _signal, envelope = self.f.ask("codex", "on-its-way", text="운영 토큰을 입력하세요", secret=True)
+        self.assertEqual(self.f.submit(envelope, "tok-SECRET-1", action="act-panel")["state"], "submitted")
+        self.assertEqual(recall.query("codex", "on-its-way", "tok-SECRET-1"), ("skip", ""))
+        self.f.ask("codex", "one-seat", text="운영 토큰을 입력하세요", secret=True)
+        self.f.ask("codex", "one-seat", text="메모를 남길까요?")
+        self.assertEqual(recall.query("codex", "one-seat", "tok-SECRET-2"), ("skip", ""))
+
+    def test_an_unreadable_answer_state_holds_back_only_a_session_with_an_open_secret_question(self):
+        self.f.ask("codex", "free-question", text=QUESTION, choices=[ANSWER, OTHER])
+        waits._cache_path().write_text("{broken")
+        self.assertEqual(recall.query("codex", "free-question", "그건 왜 그런 거야?"), ("prompt", ""))
+        self.assertEqual(recall.query("codex", "no-question", "그건 왜 그런 거야?"), ("prompt", ""))
 
     def test_a_secret_question_beside_another_keeps_the_input_unsearched(self):
         import session_tidy as tidy
@@ -172,7 +188,7 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
         path = waits._questions_path("codex", sid)
         path.write_text("{broken")
-        self.assertEqual(self.decide("codex", sid, "1"), ("skip", ""))
+        self.assertEqual(self.decide("codex", sid, "1"), ("undecided", ""))
 
     def test_runtime_blocks_and_long_answers(self):
         sid = "free-text"
@@ -374,15 +390,36 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         before = len(self.events())
         for said in ("tok-SECRET-789", "↳ tok-SECRET-789"):
             self.assertEqual(self.hook(said, sid), "")
-        # The deciding helper itself breaks.
+        self.assertEqual(len(self.events()), before, "nothing searched, so no digest of the secret")
+
+    def test_an_undecided_prompt_is_not_searched_and_leaves_one_error_event(self):
         python = self.f.root / "python-without-the-helper"
         python.write_text('#!/bin/sh\ncase "$1" in *prompt_recall_query.py) exit 1 ;; esac\n'
                           f'exec "{sys.executable}" "$@"\n')
         python.chmod(0o700)
-        self.env["HEARTING_PYTHON"] = str(python)
-        self.assertEqual(self.hook("tok-SECRET-789", sid), "")
-        self.assertEqual(self.hook("Turso 동기화 할당량", "bridge-broken"), "")
-        self.assertEqual(len(self.events()), before, "nothing searched, so no digest of the secret")
+        said = "Turso 동기화 할당량"         # it would find the lesson
+        for runtime in ("claude", "codex", "opencode"):
+            sid = "undecided-" + runtime
+            self.f.ask(runtime, sid, text="운영 토큰을 입력하세요", secret=True)
+            questions = waits._questions_path(runtime, sid)
+            kept = questions.read_text()
+            for broken in ("the helper", "the question file"):
+                with self.subTest(runtime=runtime, broken=broken):
+                    self.env.pop("HEARTING_PYTHON", None)
+                    if broken == "the helper":
+                        self.env["HEARTING_PYTHON"] = str(python)
+                    else:
+                        questions.write_text("{broken")
+                    before = self.events()
+                    self.assertEqual(self.hook(said, sid, runtime), "")
+                    (event,) = self.events()[len(before):]
+                    self.assertEqual((event["event"], event["runtime"], event["query_sha256"], event["result_count"]),
+                                     ("candidate-probe-error", runtime, "", 0))
+                    self.assertIsNone(self.receipt(sid), "a prompt that was not searched leaves no receipt")
+            questions.write_text(kept)
+        # Not even the event can be written: the prompt goes on, silent.
+        self.env.update(HEARTING_PYTHON=str(python), MEM_RECALL_EVENTS=str(self.f.root / "store" / "memory.db" / "x"))
+        self.assertEqual(self.hook(said, "undecided-no-event"), "")
 
     def test_ordinary_prompt_without_questions_is_unchanged(self):
         out = self.hook("Turso 동기화 할당량", "bridge-plain")

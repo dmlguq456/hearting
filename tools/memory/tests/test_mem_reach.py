@@ -444,6 +444,19 @@ class CandidateTest(ReachCase):
         shared = self.note("gadget seven", scope="global")
         self.assertEqual(sorted(self.offered("gadget")), sorted([here, shared]))
 
+    def test_a_record_for_a_persons_window_is_offered_there_and_not_to_a_worker(self):
+        """Candidates read the ``repo:`` label alone; whom an ``audience:`` means is a worker's condition."""
+        elsewhere = "repo:git:example.com/another/project"
+        mine = [self.note("gadget one", topics=["audience:main"], rtype="preference"),
+                self.note("gadget two", topics=["audience:main"], rtype="preference", scope="global"),
+                self.note("gadget three", topics=["unit:qa/test"], rtype="preference")]
+        away = self.note("gadget four", topics=["audience:main", elsewhere], rtype="preference", scope="global")
+        self.assertEqual(sorted(self.offered("gadget")), sorted(mine))
+        self.assertNotIn(away[-6:], self.text())
+        handed = self.ok("bootstrap-context", "--query", "gadget", "--cwd", str(self.proj)).stdout
+        for record in (*mine[:2], away):
+            self.assertNotIn(record, handed)
+
     def test_an_empty_result_still_leaves_its_receipt(self):
         receipts = self.iso.root / "receipts"
         self.note("gadget settings")

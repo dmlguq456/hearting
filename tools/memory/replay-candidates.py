@@ -154,7 +154,7 @@ def replay_variant(mem, key, switches, prompts, limit, run_id):
     for index, prompt in enumerate(prompts):
         action, text = query("claude", "", prompt)
         sink = io.StringIO()
-        if action != "skip":
+        if action in ("search", "prompt"):
             with contextlib.redirect_stdout(sink):
                 mem.candidates(text or prompt, limit=limit, runtime="replay",
                                session_id=session, turn_id=f"turn-{index}")
