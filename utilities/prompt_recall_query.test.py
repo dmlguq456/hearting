@@ -374,11 +374,14 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         before = len(self.events())
         for said in ("tok-SECRET-789", "↳ tok-SECRET-789"):
             self.assertEqual(self.hook(said, sid), "")
-        # The deciding helper itself cannot run.
-        home = self.f.root / "no-helper"
-        (home / "utilities").mkdir(parents=True)
-        self.env["AGENT_HOME"] = str(home)
+        # The deciding helper itself breaks.
+        python = self.f.root / "python-without-the-helper"
+        python.write_text('#!/bin/sh\ncase "$1" in *prompt_recall_query.py) exit 1 ;; esac\n'
+                          f'exec "{sys.executable}" "$@"\n')
+        python.chmod(0o700)
+        self.env["HEARTING_PYTHON"] = str(python)
         self.assertEqual(self.hook("tok-SECRET-789", sid), "")
+        self.assertEqual(self.hook("Turso 동기화 할당량", "bridge-broken"), "")
         self.assertEqual(len(self.events()), before, "nothing searched, so no digest of the secret")
 
     def test_ordinary_prompt_without_questions_is_unchanged(self):

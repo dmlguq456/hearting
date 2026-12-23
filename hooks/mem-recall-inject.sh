@@ -138,8 +138,10 @@ fi
 # no answer, and an answer to a secret question, search nothing; any other prompt is
 # searched without its wrapping. The helper only reads; when it fails nothing is
 # searched, since the prompt may be the answer to a secret question.
+HELPER=$AGENT_HOME/utilities/prompt_recall_query.py
+[ -f "$HELPER" ] || HELPER=$HOOK_DIR/../utilities/prompt_recall_query.py  # the one this hook came with
 DECISION=$(printf '%s' "$PROMPT" | AGENT_HOME="$AGENT_HOME" "${HEARTING_PYTHON:-python3}" \
-  "$AGENT_HOME/utilities/prompt_recall_query.py" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
+  "$HELPER" --harness "$RUNTIME" --session-id "${SID:-}" 2>/dev/null) \
   || exit 0
 NL='
 '
