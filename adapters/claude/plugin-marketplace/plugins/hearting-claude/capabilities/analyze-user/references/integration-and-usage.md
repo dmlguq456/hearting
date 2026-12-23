@@ -1,6 +1,6 @@
 ## Role-to-Preference Delivery
 
-Relevant preferences are delivered read-only to each worker by `mem bootstrap-context` (declared `bootstrap:` topics, else unit/field tags). The durable preference records are the source of truth; this agent-centered view mirrors the domain matrix in [`MEMORY.md §7.6`](../../../core/MEMORY.md). If they drift, MEMORY wins.
+Relevant preferences are delivered read-only to each worker by `mem bootstrap-context` (records for everyone, unit/field tags, declared `bootstrap:` topics, and the latest shared ones by title). The durable preference records are the source of truth; this agent-centered view mirrors the domain matrix in [`MEMORY.md §7.6`](../../../core/MEMORY.md). If they drift, MEMORY wins.
 
 | Unit family | Preference domains | Purpose |
 |---|---|---|
