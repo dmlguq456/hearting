@@ -31,9 +31,10 @@
   `reattribute --folder` lists the memories still stored under the folder's
   path names, `--apply` moves them through the same `rekey` as a repository
   rename, and `reattribute --undo` moves them back. A path name that also fits
-  a folder of another project is listed as an overlap and moves only when `--from` names it. When a folder gains
-  a Git remote, the same command brings along the memories under its label and its path names; until then they stay,
-  since a copy of the folder carries the same label. **Moving is safe only once
+  a folder of another project is listed as an overlap and moves only when `--from` names it. When a repository has
+  both a Git remote and a label at its root, it also reads and may change the memories under that label; they stay
+  where they are, since a copy of the folder carries the same label, and a new memory is stored under the remote.
+  Memories under its path names are not read; the same command brings those along. **Moving is safe only once
   every device that shares the memory runs a release with this command.** An
   older one that receives a move can stop its memory exchange for every
   project, not only this one; it also stops seeing the moved records
