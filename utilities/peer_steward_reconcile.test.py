@@ -1667,6 +1667,46 @@ class RunStatesPublishTest(IsolatedCase):
         again = peer_steward._publish_run_states(self.store, self.duties())
         self.assertFalse(again["published"])
 
+    def test_publish_never_reads_the_route_of_a_run_without_a_notice(self):
+        artifact_root = self.root / "artifacts"
+        public = artifact_root / "resource-runs" / "run-1.json"
+        public.parent.mkdir(parents=True)
+        public.write_text(json.dumps({"schema_version": 1, "run_id": "run-1",
+                                      "status": "succeeded", "ended_at": 42.0}))
+        routes, runs = self.root / "routes", {}
+        routes.mkdir()
+        for run_id in ("run-1", "run-2"):
+            (routes / f"{run_id}.json").write_text(json.dumps(
+                {"route_id": f"rt-{run_id}", "artifact_root": str(artifact_root)}))
+            runs[run_id] = {"run_id": run_id, "status": "running", "exit_code": 0,
+                            "ended_at": 41.0, "route": str(routes / f"{run_id}.json"),
+                            "route_id": f"rt-{run_id}", "jobs": str(self.jobs)}
+        registry_path = self.root / "runs.json"
+        registry_path.write_text(json.dumps({"schema_version": 1, "runs": runs}))
+        index_path = self.root / "resource-runs.index.json"
+        index_path.write_text(json.dumps({"schema_version": 1, "registries": {
+            "fixture": {"path": str(registry_path)}}}))
+        os.environ["AGENT_RESOURCE_RUN_INDEX"] = str(index_path)
+        _notice("claude", "A", key="experiment:run-1:final:1:claude:A",
+                subject="experiment final (1/1)", text="experiment finished",
+                jobs=self.jobs)
+        read, original = [], Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.parent == routes:
+                read.append(path.name)
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            result = peer_steward._publish_run_states(self.store, self.duties())
+        self.assertEqual(result["runs"], 1)
+        self.assertEqual(read, ["run-1.json"])
+        payload = inbox.read_run_states(inbox.dispatch_inbox_root())
+        self.assertEqual(payload["runs"], {"run-1": {
+            "status": "succeeded", "exit_code": 0, "ended_at": 42.0,
+            "artifact_root": str(artifact_root), "parent_attempt_id": None,
+            "jobs": str(self.jobs)}})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
