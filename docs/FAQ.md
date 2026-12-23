@@ -80,9 +80,10 @@ Optional: `hearting view` starts a local viewer (Ctrl-C to stop); `hearting open
 It uses port 8765; if that port is occupied, `hearting view --port 0` picks a
 free one, or `--port 8766` chooses one.
 An HTML page an agent made (a mockup, an analysis page) comes from
-`hearting show`: one fixed `http://localhost:<port>/` address from your own
-preview server, plus a copy on your laptop when `~/.config/hearting/show.json`
-names one. Each copy also rewrites one list page beside the copies
+`hearting show`: a copy on your laptop when `~/.config/hearting/show.json`
+names one, with a link that opens there. Your own preview server also serves it
+at a fixed address that opens on that server's screen only
+(`hearting show --status`). Each copy also rewrites one list page beside the copies
 (`<laptop dir>/index.html`): keep it open and reload it to find every page.
 `hearting show --status` says whether your browser opened it.
 
