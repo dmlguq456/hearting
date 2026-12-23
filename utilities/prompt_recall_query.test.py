@@ -29,6 +29,7 @@ QUESTION = ("이 검증 결과를 바탕으로 운영 Turso에서 최신 사본�
 ANSWER = "최신 운영 사본으로 격리 복원 시험 진행"
 OTHER = "운영 DB 접근은 보류하고 구현과 검증 기록만 보존"
 LESSON = "fixture-lesson: Turso 전체 내보내기 전 조직의 동기화 한도를 확인한다"
+NOTICE = "<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>"
 SYSTEM_PATH = os.environ.get("PATH", "/usr/bin:/bin")
 
 
@@ -132,6 +133,47 @@ class AnswerRecallQueryTest(unittest.TestCase):
         origin = {"kind": "human-answer", "question_answers": [binding]}
         self.assertEqual(waits.answer_recall_query("codex", sealed, "answer notice", origin=origin), ("skip", ""))
 
+    def test_no_shape_or_failure_brings_a_secret_answer_into_the_search(self):
+        """Whatever a typed secret answer looks like, and whatever breaks on the way, nothing is searched."""
+        sid = "secret-shapes"
+        signal, _envelope = self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
+        ref = "0" * 32
+        shapes = ("tok-SECRET-123", "↳ tok-SECRET-123", '<pasted_content id="ab12">\n↳ tok-SECRET-123\n</pasted_content id="ab12">',
+                  "tok-SECRET-123 (runtime-from: runtime [ab] Hearting runtime ; ref=" + ref + ")",
+                  "tok-SECRET-123\n— [ab] 창", "tok-SECRET-123 https://example.com/x", "tok-SECRET-123 " + "x" * 20000,
+                  "↳ tok-SECRET-123 " + "x" * 20000, "(runtime-from: tok-SECRET-123 " * 2000)
+        for said in shapes:
+            self.assertEqual(recall.query("codex", sid, said), ("skip", ""), said[:60])
+        for broken in ("_direct_answer_recall", "message_questions"):
+            for error in (OSError("disk"), KeyError("row"), RuntimeError("other")):
+                with mock.patch.object(waits, broken, side_effect=error):
+                    self.assertEqual(recall.query("codex", sid, "tok-SECRET-123"), ("undecided", ""), (broken, error))
+        with mock.patch.object(recall, "_peer", side_effect=ImportError("gone")):
+            self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("undecided", ""))
+        # Whether an answer is already on its way does not matter, so its state file may be broken.
+        for path, told in ((waits._questions_path("codex", sid), "undecided"), (waits._cache_path(), "skip")):
+            kept = path.read_text()
+            path.write_text("{broken")
+            for said in ("tok-SECRET-123", "↳ tok-SECRET-123"):
+                self.assertEqual(recall.query("codex", sid, said), (told, ""), path.name)
+            path.write_text(kept)
+        self.f.direct(signal, "↳ tok-SECRET-123")       # just answered by it: the question is closed
+        self.assertEqual(recall.query("codex", sid, "↳ tok-SECRET-123"), ("skip", ""))
+
+    def test_an_open_secret_question_counts_with_an_answer_on_its_way_or_beside_another(self):
+        _signal, envelope = self.f.ask("codex", "on-its-way", text="운영 토큰을 입력하세요", secret=True)
+        self.assertEqual(self.f.submit(envelope, "tok-SECRET-1", action="act-panel")["state"], "submitted")
+        self.assertEqual(recall.query("codex", "on-its-way", "tok-SECRET-1"), ("skip", ""))
+        self.f.ask("codex", "one-seat", text="운영 토큰을 입력하세요", secret=True)
+        self.f.ask("codex", "one-seat", text="메모를 남길까요?")
+        self.assertEqual(recall.query("codex", "one-seat", "tok-SECRET-2"), ("skip", ""))
+
+    def test_an_unreadable_answer_state_holds_back_only_a_session_with_an_open_secret_question(self):
+        self.f.ask("codex", "free-question", text=QUESTION, choices=[ANSWER, OTHER])
+        waits._cache_path().write_text("{broken")
+        self.assertEqual(recall.query("codex", "free-question", "그건 왜 그런 거야?"), ("prompt", ""))
+        self.assertEqual(recall.query("codex", "no-question", "그건 왜 그런 거야?"), ("prompt", ""))
+
     def test_a_secret_question_beside_another_keeps_the_input_unsearched(self):
         import session_tidy as tidy
         sid = "secret-two-seats"
@@ -146,13 +188,12 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
         path = waits._questions_path("codex", sid)
         path.write_text("{broken")
-        self.assertEqual(self.decide("codex", sid, "1"), ("skip", ""))
+        self.assertEqual(self.decide("codex", sid, "1"), ("undecided", ""))
 
     def test_runtime_blocks_and_long_answers(self):
         sid = "free-text"
         self.f.ask("codex", sid, text="운영 사본을 어디에 둘까요?")
-        notice = "<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>"
-        self.assertEqual(self.decide("codex", sid, notice), (None, ""))
+        self.assertEqual(self.decide("codex", sid, NOTICE), ("skip", ""))
         long = "서버의 격리 폴더에 두고 " * 20 + "Turso 전체 복제는 하지 마"
         action, text = self.decide("codex", sid, long)
         self.assertEqual(action, "search")
@@ -191,6 +232,111 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(waits.read_signals and waits.seat_open_messages("codex", sid, signal["seat_key"])[0]["id"],
                          signal["id"], "the question is still open: the decision did not answer it")
+
+
+    def test_the_visible_form_of_a_sealed_notice_is_read_as_the_old_form(self):
+        self.f.display = True
+        self.f.hold_projection_lock()
+        for harness in ("claude", "opencode"):      # Codex keeps the full text
+            with self.subTest(harness=harness):
+                sid = "visible-" + harness
+                signal, envelope = self.f.ask(harness, sid, text=QUESTION, choices=[ANSWER, OTHER])
+                self.assertEqual(self.f.submit(envelope, ANSWER, action="act-" + harness)["state"], "submitted")
+                (line,), _ref, _row = self.f.courier(signal)
+                self.assertTrue(line.startswith("↳ "), line)
+                self.assert_question_search(self.decide(harness, sid, line))
+                self.assertIsNone(self.decide(harness, sid + "-other", line)[0], "no seal for it, no question")
+        self.assertIsNone(self.decide("codex", "typed", "↳ 작업 끝: 이 줄이 왜 떠?")[0], "typed by the person")
+
+
+class SearchTextTest(unittest.TestCase):
+    """What is taken off a prompt before the search, and what the person said that never is."""
+
+    def test_the_persons_words_stay(self):
+        for said in ("작업/소통/기록 쪽에 한 칸 띄워", "S23/태블릿/아이폰 다 봐줘", "and/or 조건으로 바꿔", "3/4만 해",
+                     "[중요] 이거부터 해줘", "a < b 이고 b > c 이면?", "<div class=\"row\"> 가 왜 안 닫혀?", "1번으로 해",
+                     "#2618 병합됐어?", "v4.130.7에서 뭐가 바뀌었어?", "— claude 위주로 하자", "10초로 바꿔",
+                     "패널이 이상해\n\n— 왼쪽만", "`git diff --stat` 돌려봐", "/compact 하고 이어서",
+                     "분석\n\n— claude 가 낫다고 봄", "msg_delivery delivery_failed delivery-pipeline 버그", "arr[0a] = x",
+                     "[알림] 이거 뭐야", "rt-ba93bade3e28bb77 어떻게 됐어?", "c785fd5c 확인해줘", "21:30까지 끝내"):
+            self.assertEqual(recall.search_text(said), said)
+        self.assertEqual(recall.search_text("~/proj/myapp/ 빌드 깨짐").split(), ["myapp", "빌드", "깨짐"])
+
+    def words(self, said):
+        return [word for word in recall.search_text(said).split() if any(c.isalnum() for c in word)]
+
+    def test_a_folder_keeps_its_name_when_the_sentence_goes_on_after_its_slash(self):
+        for said, words in (("/srv/data/SR_CorrNet/를 확인해", ["SR_CorrNet", "를", "확인해"]),
+                            ("~/.config/hearting/에는 쓰지 마", ["hearting", "에는", "쓰지", "마"]),
+                            ("~/프로젝트/회의록 봐줘", ["프로젝트", "회의록", "봐줘"]),
+                            ("/srv/data/runs/log.txt를 확인해", ["log.txt를", "확인해"])):
+            self.assertEqual(self.words(said), words)
+
+    def test_an_address_keeps_its_last_name_and_number(self):
+        for said, words in (("https://github.com/o/repo/pull/2788 이거 병합해", ["repo", "#2788", "이거", "병합해"]),
+                            ("https://github.com/o/repo/pull/2788/files#diff-1 봐줘", ["repo", "#2788", "봐줘"]),
+                            ("https://github.com/o/repo?tab=readme 봐줘", ["repo", "봐줘"]),
+                            ("이 링크https://example.com/x,그리고결제오류", ["이", "링크", "x", "그리고결제오류"]),
+                            ("https://notes.example.app 안 열려", ["notes.example.app", "안", "열려"]),
+                            ("http://localhost:3110 열어줘", ["열어줘"]), ("http://127.0.0.1:3110/ 열어줘", ["열어줘"])):
+            self.assertEqual(self.words(said), words)
+        long = "패널 테두리 색을 고쳤습니다. " * 20 + "https://github.com/o/repo/pull/2788"
+        self.assertEqual(self.words(long)[-2:], ["repo", "#2788"], "a long message keeps the number too")
+
+    def test_only_the_tag_of_a_sign_is_taken_off(self):
+        self.assertEqual(self.words("설치해\n— [de] 창은 끄지마"), ["설치해", "창은", "끄지마"])
+        self.assertEqual(self.words("설치해\n\n— [de]"), ["설치해"])
+
+    def test_a_long_text_that_only_opens_blocks_is_not_read_as_a_notice(self):
+        import human_wait_state as waits
+        import session_tidy
+        slow = AssertionError("a reader that slows down on such a text was given all of it")
+        size = recall.MAX_SEARCH_CHARS
+        for text in ("<system-reminder>" * size + "</x>", "↳ " + "(peer-from: a " * size, "(runtime-from: a " * size):
+            with mock.patch.object(session_tidy, "runtime_turn_source", side_effect=slow), \
+                    mock.patch.object(recall, "_peer", side_effect=slow):
+                self.assertEqual(recall.query("claude", "s", text)[0], "search")
+        self.assertLessEqual(size, 20000)
+        self.assertEqual(waits.RECALL_NOTICE_CHARS, size)
+
+    def test_a_prompt_that_is_only_a_path_address_or_id_is_searched_as_typed(self):
+        for said in ("http://localhost:3110/", "rt-ba93bade3e28bb77", "c785fd5c", "docs/plans/", "1", "21:30",
+                     "NativeSheet.kt"):
+            self.assertEqual(recall.search_text(said), said)
+        self.assertEqual(recall.search_text("tools/memory/mem.py"), "mem.py")
+        self.assertEqual(recall.search_text("/srv/data/runs/"), "runs")
+        self.assertEqual(recall.search_text("~/notes/roadmap.md 봐줘").split(), ["roadmap.md", "봐줘"])
+
+    def test_wrapping_goes_and_the_message_inside_stays(self):
+        for wrapped in ('\n\n<pasted_content id="5b5a">\n패널 테두리 색을 고쳤습니다\n</pasted_content id="5b5a">\n',
+                        "[74 → 5f] 패널 테두리 색을 고쳤습니다\n\n— [74]\n\n— [74]",
+                        "[지연 전달 — 원래 보낸 시각 2026-01-02 03:04, 약 16분 지연] (ref 2494b41e)\n패널 테두리 색을 고쳤습니다",
+                        "[요청 rq-635495] 패널 테두리 색을 고쳤습니다",
+                        "패널 테두리 색을 고쳤습니다 (peer-from: claude [ab] 이름 ; ref=" + "0" * 32 + ")",
+                        "패널 테두리 색을 고쳤습니다 (http://localhost:3110)"):
+            words = [word for word in recall.search_text(wrapped).split() if any(c.isalnum() for c in word)]
+            self.assertEqual(words, ["패널", "테두리", "색을", "고쳤습니다"], wrapped)
+
+    def test_a_long_message_loses_its_ids_and_loose_numbers(self):
+        message = "패널 테두리 색을 고쳤습니다. " * 20
+        text = recall.search_text(message + "(rt-ba93bade3e28bb77, c785fd5c, 03:35, 12.5) #2618 v4.130.7")
+        self.assertEqual([word for word in text.split() if any(c.isdigit() for c in word)], ["#2618", "v4.130.7"])
+
+    def test_line_ends_and_trailing_spaces_do_not_stall_it(self):
+        for text in ("— claude says\r\n" * 26 + "end", ("\n— [ab] x" + " " * 20) * 200 + "\nz", "\n— [ab] " + " " * 15000 + "\nz"):
+            began = time.monotonic()
+            recall.search_text(text)
+            self.assertLess(time.monotonic() - began, 5)
+
+    def test_only_a_turn_of_runtime_blocks_is_skipped(self):
+        reminder = "<system-reminder>\nstop hook\n</system-reminder>"
+        for runtime in (NOTICE, NOTICE + "\n" + reminder, reminder):
+            self.assertEqual(recall.query("claude", "s", runtime), ("skip", ""))
+        action, text = recall.query("claude", "s", NOTICE + "\n이 알림은 왜 온 거야?")
+        self.assertNotEqual(action, "skip")
+        self.assertIn("이 알림은 왜 온 거야?", text or NOTICE + "\n이 알림은 왜 온 거야?")
+        peer = '<agent-message from="a1b2">패널 색을 봐 주세요</agent-message>'
+        self.assertEqual(recall.query("claude", "s", peer), ("search", "패널 색을 봐 주세요"))
 
 
 class PromptBridgeEndToEndTest(unittest.TestCase):
@@ -242,13 +388,65 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         sid = "bridge-secret"
         self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
         before = len(self.events())
-        self.assertEqual(self.hook("tok-SECRET-789", sid), "")
+        for said in ("tok-SECRET-789", "↳ tok-SECRET-789"):
+            self.assertEqual(self.hook(said, sid), "")
         self.assertEqual(len(self.events()), before, "nothing searched, so no digest of the secret")
+
+    def test_an_undecided_prompt_is_not_searched_and_leaves_one_error_event(self):
+        python = self.f.root / "python-without-the-helper"
+        python.write_text('#!/bin/sh\ncase "$1" in *prompt_recall_query.py) exit 1 ;; esac\n'
+                          f'exec "{sys.executable}" "$@"\n')
+        python.chmod(0o700)
+        said = "Turso 동기화 할당량"         # it would find the lesson
+        for runtime in ("claude", "codex", "opencode"):
+            sid = "undecided-" + runtime
+            self.f.ask(runtime, sid, text="운영 토큰을 입력하세요", secret=True)
+            questions = waits._questions_path(runtime, sid)
+            kept = questions.read_text()
+            for broken in ("the helper", "the question file"):
+                with self.subTest(runtime=runtime, broken=broken):
+                    self.env.pop("HEARTING_PYTHON", None)
+                    if broken == "the helper":
+                        self.env["HEARTING_PYTHON"] = str(python)
+                    else:
+                        questions.write_text("{broken")
+                    before = self.events()
+                    self.assertEqual(self.hook(said, sid, runtime), "")
+                    (event,) = self.events()[len(before):]
+                    self.assertEqual((event["event"], event["runtime"], event["query_sha256"], event["result_count"]),
+                                     ("candidate-probe-error", runtime, "", 0))
+                    self.assertIsNone(self.receipt(sid), "a prompt that was not searched leaves no receipt")
+            questions.write_text(kept)
+        # Not even the event can be written: the prompt goes on, silent.
+        self.env.update(HEARTING_PYTHON=str(python), MEM_RECALL_EVENTS=str(self.f.root / "store" / "memory.db" / "x"))
+        self.assertEqual(self.hook(said, "undecided-no-event"), "")
 
     def test_ordinary_prompt_without_questions_is_unchanged(self):
         out = self.hook("Turso 동기화 할당량", "bridge-plain")
         self.assertIn("Turso 동기화 할당량 사고", out)
         self.assertEqual(self.hook("unrelated words only", "bridge-plain-2"), "")
+
+    def receipt(self, sid):
+        key = hashlib.sha256(b"memory-recall-opportunity-v1\0" + sid.encode()).hexdigest()
+        path = self.f.root / "receipts" / f"{key}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_every_runtime_leaves_a_receipt_when_nothing_is_worth_showing(self):
+        for runtime in ("claude", "codex", "opencode"):
+            for name, said in (("no-match", "unrelated words only"), ("a-number", "1"), ("fillers", "그거 좀 더 해주세요"),
+                               ("only-a-path", "/srv/data/runs/")):
+                sid = f"empty-{runtime}-{name}"
+                self.assertEqual(self.hook(said, sid, runtime), "")
+                self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, sid)
+            sid = f"dash-{runtime}"
+            self.assertIn("Turso 동기화 할당량 사고", self.hook("--help Turso 동기화 할당량", sid, runtime))
+            for said in ("https://example.com/x --help", "--force"):
+                sid = f"dash-{runtime}-{said[-6:]}"
+                self.assertEqual(self.hook(said, sid, runtime), "")
+                self.assertEqual((self.receipt(sid) or {}).get("result_count"), 0, said)
+            notice = f"empty-{runtime}-notice"
+            self.assertEqual(self.hook(NOTICE.replace("completed", "Turso"), notice, runtime), "")
+            self.assertIsNone(self.receipt(notice), "a runtime notice is not searched")
 
 
 if __name__ == "__main__":
