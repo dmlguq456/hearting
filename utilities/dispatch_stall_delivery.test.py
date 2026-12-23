@@ -614,6 +614,63 @@ class StartGapNoticeTest(unittest.TestCase):
         self.assertIn("execution or progress is unverified", body)
 
 
+class UnverifiedEndNoticeTest(unittest.TestCase):
+    """2026-12-23: four units wrote their report and stayed open, because a process nobody could read
+    held the check that their own processes had ended. Each time another process took that place the
+    parent was told again, as if something new had happened."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="unverified-end-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.jobs = self.root / "jobs.log"
+        self.attempt = "att-unverified-end"
+        self.reason = "procfs-environ:4242:same-uid-unobservable"
+        metadata = {
+            "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+            "execution_surface": "registered-headless", "registered_worker": "1",
+            "fallback_hop": "same-harness-headless", "worker_type": "review", "harness": "claude",
+            "capability": "unit", "route_id": "rt-unverified-end", "route_hash": "sha256:" + "e" * 64,
+            "route_node": "unit", "attempt_id": self.attempt, "parent_sid": "unverified-end-parent",
+            "parent_harness": "claude", "parent_completion_delivery": parent_completion("claude")["carrier"],
+            "managed_sealed_batch_id": "", "launch_claimed": "1", "launch_started": "1",
+        }
+        self.jobs.write_text(f"2026-12-22T09:00:00Z\topen\t/repo\t{self.root}\tunit\t"
+                             + ",".join(f"{key}={value}" for key, value in metadata.items()) + "\n",
+                             encoding="utf-8")
+        for patcher in (
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "xdg-state"),
+                                             "AGENT_PEER_LEDGER_ROOT": str(self.root / "peer-state")}),
+                mock.patch.object(dispatch_contract, "attempt_execution_observation", side_effect=lambda _meta: (
+                    dispatch_contract.AttemptExecutionObservation("unknown", self.reason))),
+                mock.patch.object(supervision, "_attempt_human_wait", return_value=False),
+                mock.patch("peer_obligations.ensure_normal_runner")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def observe(self, now):
+        """The runner's own pass at `now`: the deliveries it records and the notice each one shows."""
+        with mock.patch.object(supervision.time, "time", return_value=now):
+            records = supervision.update_open_attempt_stall_observations(self.jobs)
+            self.texts = [supervision.render_text(record["receipt"]) for record in records]
+        return [record["delivery_id"] for record in records]
+
+    def test_the_same_wait_on_another_process_is_not_told_again(self):
+        start = 1_797_900_000.0
+        self.assertEqual(self.observe(start), [])
+        self.reason = "procfs-environ:4300:same-uid-unobservable"      # inside the first ten minutes
+        self.assertEqual(self.observe(start + 300), [])
+        first = self.observe(start + 601)
+        self.assertEqual(len(first), 1)
+        for after, pid in ((700, 5001), (1400, 5002), (4000, 5003)):
+            self.reason = f"procfs-environ:{pid}:same-uid-unobservable"
+            self.assertEqual(self.observe(start + after), first, pid)
+        self.assertEqual(len(list((self.root / "pending-delivery").glob("*/delivery-*.json"))), 1)
+        # Another kind of doubt is another wait, with its own ten minutes.
+        self.reason = "observer-namespace-mismatch"
+        self.assertEqual(self.observe(start + 4100), [])
+
+
 class StageHandoffNoticeTest(unittest.TestCase):
     """2026-12-21 13:39 and 16:28 (rt-f5011149567ccf52): an implementation review ended with PASS,
     the observer read its still-open row 6 s later, and the parent was told that "route settlement

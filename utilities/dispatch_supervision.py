@@ -902,6 +902,14 @@ def confirmed_execution_attempts(jobs, attempts) -> set[str]:
     return confirmed
 
 
+_REASON_PID = re.compile(r"^(proc\w*-\w+):\d+:")
+
+
+def _reason_kind(reason) -> str:
+    """An observation's reason without the pid it names: a wait that moves to another process is the same wait."""
+    return _REASON_PID.sub(r"\1:", str(reason or ""))
+
+
 def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
                                      progress_window_seconds=300.0,
                                      max_quiet_windows=2, persist=True, worktree=None,
@@ -1089,7 +1097,7 @@ def update_attempt_stall_observation(jobs, attempt_id, *, now=None,
 
         prior = state.get("stall_observation") if isinstance(state.get("stall_observation"), dict) else {}
         # Recorded only while a bounded state holds, so a same-reason value is this state's start.
-        unknown_since = prior.get("unknown_since") if prior.get("reason") == reason else now
+        unknown_since = prior.get("unknown_since") if _reason_kind(prior.get("reason")) == _reason_kind(reason) else now
         if observation_state in {"unknown", "settling"}:
             try:
                 persisted_unknown_since = float(unknown_since)

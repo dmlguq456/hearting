@@ -359,7 +359,8 @@ command may (the 50-minute headless command ceiling); a command that outlives it
 and the advisory names its program; the same advisory may identify an exact terminal result whose
 existing route settlement or completion marker remains pending, once nobody live is left to take
 it (the worker's owner, or a unit leg's own post-exit watcher) or that party has not taken it
-within the same two windows. Normal long
+within the same two windows. An unverified wait that moves from one unreadable process to
+another is the same wait, not a new notice. Normal long
 commands, verification leases, explicit human waits, and uncertain process or
 progress evidence are not declared stalled.
 
