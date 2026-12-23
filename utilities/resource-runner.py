@@ -1223,6 +1223,19 @@ def _write_scope_root(base, pattern):
     return (Path(base).joinpath(*parts) if parts else None)
 
 
+def _written_during(root, started, ended):
+    """Whether a file at or below `root` is dated within the run; one that cannot be read may be."""
+    def unreadable(error):
+        raise error
+    try:
+        if not root.is_dir():
+            return root.exists() and started <= root.stat().st_mtime <= ended
+        return any(started <= (Path(folder) / name).stat().st_mtime <= ended
+                   for folder, _folders, names in os.walk(root, onerror=unreadable) for name in names)
+    except OSError:
+        return True
+
+
 def _instant(value):
     """Seconds since the epoch for a recorded epoch number or ISO-8601 time, else None."""
     if isinstance(value, bool):
@@ -1360,10 +1373,10 @@ def route_direct_compute_candidate(COMPUTE, config, compute_run_id, route, route
     # run of an earlier stage (a smoke run of the same route), not this node's.
     # Unreadable times are only recorded.
     try:
-        started = _instant(json.loads((run_dir / "launch-receipt.json").read_text(
-            encoding="utf-8")).get("started_at"))
+        receipt = json.loads((run_dir / "launch-receipt.json").read_text(encoding="utf-8"))
+        started, ended = _instant(receipt.get("started_at")), _instant(receipt.get("ended_at"))
     except (OSError, ValueError, AttributeError):
-        started = None
+        started = ended = None
     ready = {dependency: _first_completed_at(completion_root, dependency)
              for dependency in node.get("depends_on") or []}
     ready = {dependency: moment for dependency, moment in ready.items() if moment is not None}
@@ -1376,12 +1389,24 @@ def route_direct_compute_candidate(COMPUTE, config, compute_run_id, route, route
                          "so it is an earlier stage's run; give the run started for this node"))
     tokens = _command_path_tokens(meta.get("command"))
 
+    def scope_roots(candidate):
+        return [root.resolve(strict=False) for root in
+                (_write_scope_root(output_dir, item) for item in candidate.get("write_scope") or [])
+                if root is not None]
+
     def writes_into(candidate):
-        roots = [root.resolve(strict=False) for root in
-                 (_write_scope_root(output_dir, item) for item in candidate.get("write_scope") or [])
-                 if root is not None]
-        return any(token == root or token.is_relative_to(root) for token in tokens for root in roots)
-    others = [item["id"] for item in nodes if item is not node and writes_into(item)]
+        return any(token == root or token.is_relative_to(root)
+                   for token in tokens for root in scope_roots(candidate))
+
+    def only_read(candidate):
+        # An evaluation names the training's checkpoint and writes outside the cycle. A stage this node
+        # builds on, finished before the run started and with nothing in it from the run, was only read.
+        finished = _first_completed_at(completion_root, candidate["id"])
+        return (candidate["id"] in ancestors and None not in (started, finished) and finished <= started
+                and not any(_written_during(root, started, ended or float("inf")) for root in scope_roots(candidate)))
+    from review_source_subject import _ancestor_ids
+    ancestors = _ancestor_ids(route, node)
+    others = [item["id"] for item in nodes if item is not node and writes_into(item) and not only_read(item)]
     if others and not writes_into(node):
         fail_compute("resource-compute-binding-conflict", differences=[
             {"field": "compute-run.command", "expected": f"a run of {node['id']}",
