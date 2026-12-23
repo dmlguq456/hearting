@@ -128,11 +128,10 @@ class ObligationError(ValueError):
     pass
 
 
-def undeliverable_due(duty) -> bool:
-    """Whether a duty is old enough to close once nobody is left to take it."""
-    accepted = duty.get("accepted_at")
-    return (type(accepted) in (int, float)
-            and time.time_ns() - accepted * 1e9 >= _UNDELIVERABLE_NS)
+def undeliverable_due(since) -> bool:
+    """Whether what was made at ``since`` (``time.time()``) may close once nobody is left to take it."""
+    return (type(since) in (int, float)
+            and time.time_ns() - since * 1e9 >= _UNDELIVERABLE_NS)
 
 
 def _code_root() -> Path:
@@ -2618,6 +2617,20 @@ class ObligationStore:
                 and record["intent"].get("kind") == "message"
                 and _message_intent_matches_transfer(record, message))
 
+    def closed_undeliverable(self, message: dict) -> bool:
+        """Whether the runner closed this message because nobody was left to take it.
+
+        Its sender was told it is not sent again, so no session takes it, whatever its harness.
+        A duty is never older than its message: one too young to have closed is not looked up."""
+        created = message.get("created")
+        if type(created) in (int, float) and not undeliverable_due(created):
+            return False
+        try:
+            record = self.get("message-" + message["ref"]) or {}
+        except (OSError, ValueError):
+            return False
+        return (record.get("observation") or {}).get("reason") in UNDELIVERABLE_REASONS
+
     @staticmethod
     def _list_signature(path: Path):
         info = path.lstat()
@@ -3830,7 +3843,7 @@ class ObligationStore:
                                 "first-input-process-dead", "request-withdrawn",
                                 "recipient-never-found", "recipient-ended-with-successor"}:
                     return record
-                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record):
+                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record.get("accepted_at")):
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")

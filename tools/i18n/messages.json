@@ -5719,8 +5719,16 @@
    "ko": "먼저 `{partial}`로 부분 답을 하거나(최종 답은 논의를 연 쪽의 후속 질문 뒤에 합니다) `{reject}`를 쓰세요."
   },
   "notice.peer.undelivered": {
-   "en": "[notice] These peer messages you sent found no one to take them for 30 days. They are closed as not delivered and will not be sent again:\n{messages}",
-   "ko": "[알림] 보내신 아래 글은 30일 동안 받을 세션이 없어 못 전한 것으로 닫았습니다. 다시 보내지 않습니다:\n{messages}"
+   "en": "[notice] These peer messages you sent could not be delivered within 30 days. They are closed and will not be sent again:\n{messages}",
+   "ko": "[알림] 보내신 아래 글은 30일 안에 전하지 못해 닫았습니다. 다시 보내지 않습니다:\n{messages}"
+  },
+  "notice.peer.undelivered_nobody": {
+   "en": "no session was found at that address",
+   "ko": "받을 세션을 찾지 못했습니다"
+  },
+  "notice.peer.undelivered_successor": {
+   "en": "that session ended, and the session that followed it was not sent this",
+   "ko": "받을 세션이 끝났고, 뒤를 이은 세션에는 보내지 않았습니다"
   },
   "notice.peer.update": {
    "en": "Peer request {request_id} update (read only; nothing to answer). Details: `{show}`",

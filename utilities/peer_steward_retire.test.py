@@ -8928,9 +8928,22 @@ class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
             self.assertIn(kept["state"], {"pending", "unknown"})
             self.assertEqual(record()["state"], "pending")
 
+        def completed(days):
+            made = peer_steward.datetime.datetime.now(peer_steward.datetime.timezone.utc) \
+                - peer_steward.datetime.timedelta(days=days)
+            path = pending.record_path(fixture.jobs_path.parent, fixture.PARENT, delivery_id)
+            with pending._record_reference_lock(path) as value:
+                value["timestamp_provenance"]["record_materialized_at_utc"] = made.isoformat(timespec="milliseconds")
+                pending._write_unlocked(path, value)
+            self.assertAlmostEqual(pending.made_at(record()), made.timestamp(), delta=1)
+
+        with self.subTest("a job of forty days that ended just now"):
+            assert_open(resume(self._open_for(store, duty["id"], 40)))
         with self.subTest("twenty-nine days"):
-            assert_open(resume(self._open_for(store, duty["id"], 29)))
-        old = self._open_for(store, duty["id"], 2)
+            completed(29)
+            assert_open(resume(store.get(duty["id"])))
+        completed(31)
+        old = store.get(duty["id"])
         for name, session in (("its end is unknown", {"lifetimes": ("unknown",)}),
                               ("it is alive", {"lifetimes": ("live",), "presence": "present"}),
                               ("it is back since the pass read it", {"lifetimes": ("ended", "live")})):
