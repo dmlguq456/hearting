@@ -79,7 +79,8 @@ of an entry is optional; the writer adds fields as they become known.
   keeps folding underneath it. The writer is the official
   `set --presentation-kind archive_bundle` (a person or an agent may record the
   classification evidence in the existing optional `--reason`; the background
-  model judgement never creates it); readers
+  model judgement never creates it), and `set --presentation-kind none` takes the
+  mark off again: the field and its source go, and history keeps one `delete` line. Readers
   skip an invalid mark without repairing it.
 
 ```json
@@ -1129,7 +1130,7 @@ selector; a short ID or alias works when it names one owner.
 | Subcommand | Meaning |
 |---|---|
 | `show --campaign ID [--cycle ID]` / `show --project` | Values, sources, aliases. |
-| `set --campaign ID [--cycle ID] [--title] [--summary] [--branches A,B] [--kinds 학습,…] [--short-id ID] [--presentation-kind archive_bundle] [--by human\|agent] [--reason] [--session] [--dry-run]` | Change the given fields; each changed field is one history line. `--presentation-kind` is campaign-only (refused with `--cycle`) and official marks only. |
+| `set --campaign ID [--cycle ID] [--title] [--summary] [--branches A,B] [--kinds 학습,…] [--short-id ID] [--presentation-kind archive_bundle\|none] [--by human\|agent] [--reason] [--session] [--dry-run]` | Change the given fields; each changed field is one history line. `--presentation-kind` is campaign-only (refused with `--cycle`) and official marks only; `none` takes the mark off. |
 | `set --project --display-name TEXT` | Project display name. |
 | `release --campaign ID [--cycle ID] --field F … [--dry-run]` | Hand a field back to the model; the value stays. |
 | `branches list` / `add --code --label [--note]` / `import --input FILE` / `rename --code OLD [--new-code NEW] [--label] [--note]` / `merge --from OLD --into DEST` / `remove --code CODE` | Vocabulary. `import` takes `{"branches":[…]}` once, adds only, and is a no-op on rerun. A rename or merge rewrites every tag and, for a changed representative, the IDs. `remove` takes only unused codes; `ETC` cannot be renamed, merged away, or removed. |

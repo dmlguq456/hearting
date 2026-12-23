@@ -1148,6 +1148,29 @@ class ReadOnlyTest(MetaBase):
 
 
 class CommandTest(MetaBase):
+    def test_the_archive_mark_comes_off_with_the_command_that_put_it_on(self):
+        def mark(value, *argv):
+            code, result = self.cli("set", "--artifact-root", str(self.root), "--campaign", self.A["campaign_id"],
+                                    "--presentation-kind", value, *argv)
+            self.assertEqual(code, 0, result)
+            return self.meta(self.A)["campaign"]
+
+        self.set(self.A, title="기록 묶음")
+        before = mark("none")  # nothing to take off
+        self.assertEqual(mark("archive_bundle")["presentation_kind"], "archive_bundle")
+        self.assertEqual(mark("none", "--reason", "다시 보통 캠페인으로"), before)
+        raw = self.raw_meta_path(self.A).read_bytes()
+        mark("none")
+        self.assertEqual(self.raw_meta_path(self.A).read_bytes(), raw)
+        # Lines of one second carry no order of their own.
+        changes = {e["operation"]: e for e in self.events() if e["field"] == "campaign.presentation_kind"}
+        self.assertEqual(sorted(changes), ["add", "delete"])
+        off = changes["delete"]
+        self.assertEqual((off["before"], off["after"], off["reason"]),
+                         ({"value": "archive_bundle"}, {"value": None}, "다시 보통 캠페인으로"))
+        with self.assertRaisesRegex(M.MetaError, "presentation-model-forbidden"):
+            self.set(self.A, by="model", presentation_kind=None)
+
     def test_show_set_release_and_branches_through_the_command(self):
         code, out = self.cli("branches", "add", "--artifact-root", str(self.root), "--code", "CMD", "--label", "명령어")
         self.assertEqual((code, out["status"]), (0, "applied"))
