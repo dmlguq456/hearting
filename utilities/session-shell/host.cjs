@@ -303,6 +303,11 @@ let lastHold = 'unsettled';
 // What that reading saw beside the text (`status().saw`, `session_shell._input_readiness`): whether keys
 // came since the last submitted turn, their doubt and where the caret stood; never a typed character.
 let lastSaw = '';
+// The lifecycle event the native was last read at rest after. Claude calls no stop back after a
+// `/compact` (its start hook leaves the state unknown) or a turn a usage limit or an error ended (it
+// stays `working`): what keeps such a window is its input box, not a turn (12-23: it read `busy`).
+let restedAt = -1;
+function resting(){return state==='idle'||state==='unknown'||state==='working'&&restedAt===sequence;}
 const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'input-unknown','screen-large':'screen-large'};
 const QUIET_KEY=/^(?:\x1b|\x1b\[[\d;]*[DEGHPQRSZ]|\x1b\[(?:[1-3567]|1\d|2[0-689]|3[0-4])(?:;\d+)*~|\x1bO[DHP-S]|\x1b\[<[\d;]*[Mm]|\x1b\[[?>=][\d;:$ ]*[@-~]|\x1b\[[\d;]*[nt]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\))$/;
 // Cursor-only keys (2026-12-14 R2): Left/Right/Home/End in CSI, SS3 and
@@ -373,7 +378,7 @@ function status() {
   // composer, `input-unknown` no whole input box shows or the keys go elsewhere (a view or dialog over
   // it), `paste` one is under way, `unsettled` keys are not settled yet, `screen-large` the screen is
   // too large for its input box to be read, `unobserved` the native's rest is not confirmed.
-  const hold=ready&&state==='idle'?'':paste?'paste':state==='blocked'?'form':state!=='idle'?'busy'
+  const hold=ready&&state==='idle'?'':paste?'paste':state==='blocked'?'form':!resting()?'busy'
     :table||settings||fleetView||block.focused&&!block.waitingForReceipt?'form':keyTail?'unsettled':lastHold||'unsettled';
   return {...identity(),epoch,state,empty:ready,hold,...(ready&&unseen?{unseen}:{}),...(hold==='draft'||hold==='input-unknown'?{saw:lastSaw}:{}),alive:live(),expanded,focused:block.focused||!!table||!!settings||!!fleetView,held_bytes:heldBytes,projection_state:relay||sourceError?"unavailable":"current"};
 }
@@ -2261,7 +2266,7 @@ function queueLayout(){
   if(layoutQueued)return;layoutQueued=true;
   setImmediate(()=>{layoutQueued=false;try{applyLayout();}catch{rawRelay();}});
 }
-const block=require('./block-input.cjs')({changed:queueDisplay,cellWidth,hold:()=>empty||state!=='idle'?'':lastHold,
+const block=require('./block-input.cjs')({changed:queueDisplay,cellWidth,hold:()=>empty||!resting()?'':lastHold,
   answer:async fields=>{const result=await source('answer',fields);queueProjection();return result;},
   action:key=>blockAction(key)});
 let actionLines=[];
@@ -2673,6 +2678,7 @@ async function refreshReadiness() {
     ...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
+  restedAt=result.ok===true&&result.idle===true?sequence:-1;
   unseen=empty&&typeof result.unseen==='string'?result.unseen:'';
   lastSaw=typeof result.saw==='string'?result.saw:'';
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';

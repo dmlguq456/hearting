@@ -250,6 +250,10 @@ while True:
         if mode=='slow' and line.startswith('slow'):
             note(taken=line);paint()
             while not os.path.exists(os.environ['ARI_NATIVE_GATE']):time.sleep(0.05)
+        if line=='/compact':   # Claude starts the session anew (its start hook); no turn, no stop callback
+            last='COMPACTED';paint(draft);event('start');note(local=line);continue
+        if line=='limit':   # a turn a usage limit ended: its prompt callback came, no stop callback does
+            event('prompt');last='LIMIT_REACHED';paint(draft);record('idle');note(local=line);continue
         if line.startswith('/') and harness!='opencode' or line.startswith('/models'):
             if os.environ.get('ARI_CODEX_MODEL'):last=line
             menu=True;record('waiting','dialog open');note(local=line);paint();continue

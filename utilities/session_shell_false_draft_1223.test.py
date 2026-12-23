@@ -49,6 +49,32 @@ class EmptyLookingWindowTest(AnswerReachesIdleShellTest):
                 rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the message never reached the native")
                 rig.wait(rig.idle_empty, "the window never rested again")
 
+    def test_a_window_at_rest_after_a_compact_or_a_usage_limit(self):
+        # Claude calls no stop back after either: the two windows that kept the most messages had both.
+        # With such a key too it goes in, and a text that shows is named, not a turn that is over.
+        rig = ShellRig(self, ENTRY, "after-compact").start()
+        for number, line in enumerate(("/compact", "limit")):
+            for keys in ([], ["\x1bq", "\x1b[C"]):
+                with self.subTest(after=line, keys=keys):
+                    before, body = len(rig.local_commands()), f"PEER-AFTER-REST-{number}-{len(keys)}"
+                    rig.type(line + "\r")
+                    rig.wait(lambda: len(rig.local_commands()) > before, "the native never took it")
+                    self.press(rig, keys)
+                    result = session_shell.deliver_pending(self.message(body), "claude", SID)
+                    self.assertTrue(result.get("ok"), result)
+                    rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the message never reached the native")
+                    rig.wait(rig.idle_empty, "the window never rested again")
+            with self.subTest(after=line, case="a text"):
+                before = len(rig.local_commands())
+                rig.type(line + "\r")
+                rig.wait(lambda: len(rig.local_commands()) > before, "the native never took it")
+                self.press(rig, ["x"])
+                ref = self.message("PEER-HELD-" + str(number))
+                self.assertEqual(session_shell.deliver_pending(ref, "claude", SID).get("hold"), "draft")
+                self.press(rig, ["\x7f"])
+                self.assertTrue(session_shell.deliver_pending(ref, "claude", SID).get("ok"))
+                rig.wait(rig.idle_empty, "the window never rested again")
+
     def test_an_answer_the_person_picked_goes_in_after_such_a_key(self):
         # An answer is the runtime's own message (`producer_binding`): three of them waited two hours
         # for such a window while its panel said "answer sent". It takes the screen path in both.
