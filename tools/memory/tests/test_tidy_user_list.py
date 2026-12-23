@@ -293,6 +293,26 @@ class LaterWritesTest(ListCase):
         now = self.records()
         self.assertEqual((now[old[1]]["tags"], json.loads(now[shared[0]]["topics"])), ("[]", ["windows"]))
 
+    def test_a_mark_a_closing_already_carries_is_not_the_lists_to_take_back(self):
+        """``mem supersede`` marks the record that closed a promise by itself; a list may reach the same record."""
+        closing = []
+        for n in range(2):
+            promise = self.seed("unresolved-obligation", f"표 {n}번의 단위를 맞추기로 했다", scope="project")
+            closing.append(self.seed("artifact-pointer", f"[이행 2026-12-24] 표 {n}번의 단위를 맞췄다. 남은 것 없음.", scope="project"))
+            self.mem("supersede", promise, "--by", closing[n])
+        before = self.records()
+        self.assertEqual([json.loads(before[rid]["tags"]) for rid in closing], [[MARK + "done"]] * 2)
+        got = self.choose("a", self.reach(closing[0], search_only="promoted", topics=["field:lab"]),
+                          self.reach(closing[1], search_only="done"))
+        self.assertEqual((got["reached"], [(entry["index"], entry["reason"]) for entry in got["skipped"]]),
+                         ([closing[0]], [(1, "unchanged")]))
+        now = self.records()
+        self.assertEqual([json.loads(now[rid]["tags"]) for rid in closing],
+                         [[MARK + "done", MARK + "promoted"], [MARK + "done"]])
+        self.assertRegex(self.mem("recall", "표 0번의 단위를 맞췄다").stdout, rf"{closing[0]}.*search only: done, promoted")
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.records(), before)
+
     def test_a_record_with_unsettled_variants_waits_and_the_rest_goes_back(self):
         old, shared, _other = self.here_and_there()
         actions = self.full_list(old, shared)
