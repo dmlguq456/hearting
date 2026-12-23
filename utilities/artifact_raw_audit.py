@@ -1129,9 +1129,10 @@ def _gone(cand: Mapping[str, Any], rel: str, described: Sequence[Mapping[str, An
 
 
 def _splits_checkpoint(rel: str, group: bool, list_file: Optional[str]) -> bool:
-    """Whether moving a candidate takes files out of a checkpoint folder and leaves the others behind.
+    """Whether a candidate row would move files of a checkpoint folder, in part or whole.
 
-    A file or group inside one does, and so does a group above one whose member list reaches into it."""
+    Such a folder is never moved by a row, only asked about as a folder: a file or group inside it is
+    held, and so are the whole folder as one group and a group above it whose member list reaches in."""
     if any(map(_is_checkpoint_dir, rel.split("/") if group else rel.split("/")[:-1])):
         return True
     return bool(list_file) and any(any(map(_is_checkpoint_dir, member.get("rel", "").split("/")[:-1]))
