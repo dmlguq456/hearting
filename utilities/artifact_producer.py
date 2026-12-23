@@ -137,7 +137,7 @@ from artifact_producer_store import (  # noqa: F401
     _earlier_documents, _ensure_dir, _excluded_by_roots, _fallback_blocks, _folder_cycle_id,
     _fsync_dir, _HASH_CHUNK_BYTES, _HISTORICAL_OBSERVATIONS, _HISTORICAL_PROJECTIONS,
     _is_payload_directory, _is_runtime_owned_entry, _is_runtime_owned_top_level, _json_bytes, _KEY_RE, _LayoutScan,
-    _legacy_content_names, _published_cycle_state, _QUIET_HISTORY, _read_json,
+    _legacy_content_names, _published_cycle_state, _QUIET_HISTORY, _read_json, _read_many,
     _record_content_digest, _record_cycle_manifest_path, _reference_path, _rfc3339,
     _rfc3339_precise, _rfc3339_to_epoch, _SEALED_CYCLE_STATES, _stream_file_facts,
     _valid_cycle_state, _walk_cycle_files, _walk_files, _write_atomic, _write_campaign,
@@ -1154,21 +1154,25 @@ def _list_campaign_summaries(root: Path, *, active_only: bool,
     """
     root = Path(root)
     rows: List[Dict[str, Any]] = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
+
+    def read(entry: Path):
         try:
             record, _ = artifact_campaign.read_json(root, entry / "campaign.json")
         except artifact_campaign.CampaignError:
-            continue
+            return None
         if not isinstance(record.get("campaign_id"), str):
-            continue
+            return None
         try:
             folded = artifact_campaign.campaign_state(root, entry / "campaign.json", record)
-            state = folded.state
-            projection_pending = folded.projection_pending
-            state_error = None
+            return entry, record, folded.state, folded.projection_pending, None
         except artifact_campaign.CampaignError as exc:
-            state, state_error = "invalid", exc.code
-            projection_pending = False
+            return entry, record, "invalid", False, exc.code
+
+    # Each campaign is read from its own files; several wait for the file server at once.
+    for found in _read_many(read, list(artifact_locator.iter_campaign_dirs(root))):
+        if found is None:
+            continue
+        entry, record, state, projection_pending, state_error = found
         if active_only and state != "active":
             continue
         cycles = record.get("cycles")

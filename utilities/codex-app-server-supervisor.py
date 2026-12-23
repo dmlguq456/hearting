@@ -34,6 +34,7 @@ from typing import Any
 from types import SimpleNamespace
 import commit_policy
 from dispatch_receipt_identity import JOIN_REASONS, COMPLETION_ACTIONS
+from route_authority import ANSWER_MARKER_TYPE, answers_launch
 from dispatch_owner_input import OwnerInput
 import dispatch_resource_wait as RESOURCE_WAIT
 import git_index_lock
@@ -1018,6 +1019,14 @@ def _run_turn_once(
                         "turn_id": event_params.get("turnId"),
                         "token_usage": usage,
                     })
+            if (method in ("item/started", "item/completed") and event_params.get("turnId") == turn_id
+                    and not getattr(args, "model_answer_announced", False)):
+                raw_item = event_params.get("item")
+                if isinstance(raw_item, dict) and answers_launch(
+                        {"type": "item.started", "item": raw_item}):
+                    args.model_answer_announced = True
+                    emit({"type": ANSWER_MARKER_TYPE,
+                          "parent_attempt_id": getattr(args, "parent_attempt_id", "")})
             if method == "item/started" and event_params.get("turnId") == turn_id:
                 raw_item = event_params.get("item")
                 if isinstance(raw_item, dict) and raw_item.get("type") == "commandExecution":

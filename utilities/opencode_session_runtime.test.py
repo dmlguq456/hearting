@@ -85,6 +85,21 @@ class NativeSessionTest(unittest.TestCase):
         self.assertEqual(result["result"], "answer")
         self.assertEqual(result["subtype"], "success")
 
+    def test_the_first_model_part_is_announced_once_for_the_launchers_early_watch(self):
+        marker = {"type": "dispatch.supervisor.model-response", "parent_attempt_id": "att-native"}
+        self.program("event('step_start', part={})\n"
+                     "event('text', part={'text':'answer'})\n"
+                     "event('tool_use', part={'tool':'bash'})\n")
+        with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
+            runtime.run_turn(self.args, "question", emit=self.events.append)
+        self.assertEqual([row for row in self.events if row.get("type") == marker["type"]], [marker])
+        self.events.clear()
+        self.args.model_answer_announced = False
+        self.program("event('step_start', part={})\nevent('step_finish', part={'reason':'stop'})\n")
+        with unittest.mock.patch.object(runtime.opencode_runtime, "is_v2", return_value=True):
+            runtime.run_turn(self.args, "question", emit=self.events.append)
+        self.assertEqual([row for row in self.events if row.get("type") == marker["type"]], [])
+
     def test_a_turns_steps_add_up_to_its_token_usage_counters_only(self):
         self.program("event('step_start', part={})\n"
                      "event('step_finish', part={'reason':'tool-calls','tokens':{'input':100,'output':20,"
@@ -357,7 +372,8 @@ event('step_finish', part={'reason':'stop'})
         self.assertEqual([json.loads(x) for x in (self.root/'trace').read_text().splitlines()],
                          [[None, 'first'], ['ses_native', 'second']])
         self.assertEqual([e['type'] for e in self.events],
-                         ['dispatch.supervisor.session', 'tool_use', 'dispatch.supervisor.session', 'tool_use'])
+                         ['dispatch.supervisor.session', 'dispatch.supervisor.model-response', 'tool_use',
+                          'dispatch.supervisor.session', 'tool_use'])  # announced once per supervisor process
         self.assertNotIn('private', json.dumps(self.events))
 
     def test_direct_and_resumed_native_processes_inherit_the_final_config_override(self):
