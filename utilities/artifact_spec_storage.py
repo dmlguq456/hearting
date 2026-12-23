@@ -386,15 +386,16 @@ def read_file(root, reference_id, revision_id, logical_path, *, missing_ok=False
 def read_files(root, reference_id, revision_id, *, paths=None):
     """Verified files and physical addresses in one snapshot.
 
-    With paths, only the selected payload bytes are verified; the complete
-    metadata and physical roster are still checked. No persistent cache.
+    With paths (logical names, or a predicate over the inventory's names), only
+    the selected payload bytes are verified; the complete metadata and physical
+    roster are still checked. No persistent cache.
     """
     snapshot = None
     try:
         snapshot = _Snapshot(root, reference_id, revision_id)
         snapshot.roster()
         record, entries, _ = snapshot.header(revision_id)
-        selected = entries if paths is None else paths
+        selected = entries if paths is None else filter(paths, entries) if callable(paths) else paths
         return {name: snapshot.file(name) for name in sorted(selected)}, record
     except StorageError:
         raise
