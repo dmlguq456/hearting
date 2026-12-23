@@ -37,6 +37,8 @@ import sqlite3
 import duplicate_candidates
 
 ROUTING_KINDS = ("field", "unit", "repo", "audience")
+# Entities no two records share as evidence: labels, and the session that wrote one (session_identity.MAKER_PREFIX).
+UNSHARED_KINDS = ROUTING_KINDS + ("maker-session",)
 INFERRED_TABLE = "structure_inferred"
 REVIEW_TABLE = "structure_review"
 KIND_TOPIC = "topic"
@@ -486,7 +488,7 @@ def shared_items(mem, con, project, visible) -> dict:
         if rid not in visible:
             continue
         for item in dict.fromkeys([*mem._normalize_capsule_list(entities), *mem._normalize_capsule_list(refs)]):
-            if not item.startswith("apid:") and not mem.is_maker_entity(item) and _kind(item) not in ROUTING_KINDS:
+            if not item.startswith("apid:") and _kind(item) not in UNSHARED_KINDS:
                 holders[item].append(rid)
     return holders
 
@@ -511,7 +513,7 @@ def mechanical_candidates(mem, con, rid, project, *, visible=None, index=None) -
     items = []
     for column, raw in (("entities", row[0]), ("artifact_refs", row[1])):
         for item in mem._normalize_capsule_list(raw):
-            if item.startswith("apid:") or mem.is_maker_entity(item) or _kind(item) in ROUTING_KINDS:
+            if item.startswith("apid:") or _kind(item) in UNSHARED_KINDS:
                 continue
             holders = [other for (other,) in con.execute(
                 f"SELECT r.id FROM records r, json_each(r.{column}) j WHERE j.value=? AND r.scope='project' "
@@ -796,7 +798,7 @@ def _legacy(mem, con, project, split, recent):
             topics[rid].add(t)
     for k, r in rows.items():
         r['links'] = json.loads(r['links'] or '[]')
-        r['entity'] = any(not mem.is_maker_entity(e) for e in mem._normalize_capsule_list(r['entities']))
+        r['entity'] = any(_kind(e) != "maker-session" for e in mem._normalize_capsule_list(r['entities']))
         r['artifact'] = bool(mem._normalize_capsule_list(r['artifact_refs']))
         r['classes'] = {t for t in topics[k] if not t.startswith(('unit:', 'field:', 'repo:'))}
     active = {k for k, r in rows.items() if r['status'] == 'active'}
