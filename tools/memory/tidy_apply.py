@@ -809,6 +809,7 @@ class Batch:
         report: dict = {}
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
+                               maker=self._maker(inherit),
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
                                dedup_body=False, topics=topics or None, links=links or None,
                                artifact_refs=refs or None, record_id=record_id,
@@ -828,6 +829,31 @@ class Batch:
         if sources:
             self.inherited.update(sources)
         return (rid, op), ""
+
+    def _maker(self, replaced=()) -> str:
+        """The writer of an obligation this batch writes: the one the replaced records name, else the
+        tidied window. "" when it cannot be told (records of several windows, or several windows read
+        at a seat that windows share)."""
+        import session_identity
+        if replaced:
+            con = self.mem.get_con()
+            try:
+                marks = ",".join("?" * len(replaced))
+                rows = con.execute(f"SELECT entities FROM records WHERE id IN ({marks})", list(replaced)).fetchall()
+            finally:
+                con.close()
+            held = {session_identity.maker_of(json.loads(row[0] or "[]")) for row in rows} - {None}
+            if held:
+                return session_identity.maker_entity(*held.pop()) if len(held) == 1 else ""
+        doc = self.input_doc or {}
+        window = doc.get("caller")
+        if (doc.get("seat") or {}).get("kind") not in ("pane", "native"):
+            read = [entry for entry in doc.get("sessions") or [] if isinstance(entry, dict)]
+            if read:
+                window = read[0] if len(read) == 1 else None
+        if not isinstance(window, dict):
+            return ""
+        return session_identity.maker_entity(str(window.get("harness") or ""), str(window.get("sid") or ""))
 
     def _classify(self, index: int, action: dict) -> None:
         """Inferred topics and candidates for one offered record: the local table only (D-89, D-91)."""

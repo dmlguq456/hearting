@@ -186,6 +186,45 @@ class ObligationMakerTest(unittest.TestCase):
                                     .fetchone()[0])
         self.assertIn(f"maker-session:opencode:{OTHER}", stored)
 
+    def tidy(self, batch, actions, seat, sessions, caller=STEWARD):
+        """One ``mem tidy-apply`` as the detached runner calls it: no session variable of its own."""
+        (self.root / f"{batch}.json").write_text(json.dumps(
+            {"schema_version": 1, "batch_id": batch, "actions": actions}))
+        (self.root / f"{batch}-input.json").write_text(json.dumps(
+            {"schema_version": 1, "seat": {"kind": seat, "key": "k"}, "user_choices": [],
+             "caller": {"harness": "codex", "sid": caller},
+             "sessions": [{"harness": "codex", "sid": sid, "text": "[user] hello"} for sid in sessions]}))
+        self.mem("codex", "", "tidy-apply", str(self.root / f"{batch}.json"), "--input",
+                 str(self.root / f"{batch}-input.json"), "--cwd", str(self.project))
+
+    def writers(self, headline):
+        return [item for item in self.entities(headline) if item.startswith("maker-session:")]
+
+    def promise(self, headline, **extra):
+        return {"kind": "add", "type": "unresolved-obligation", "tier": "durable",
+                "body": f"{headline} is still owed to the user.", "headline": headline, **extra}
+
+    def test_a_tidy_writes_the_tidied_window(self):
+        mine = f"maker-session:codex:{STEWARD}"
+        # One window's own seat: whatever part of it was read, the tidied window is the writer.
+        self.tidy("b-pane", [self.promise("from a pane")], "pane", [EARLIER, STEWARD])
+        self.assertEqual(self.writers("from a pane"), [mine])
+        # A seat windows share: only one read window is certain.
+        self.tidy("b-one", [self.promise("from one window")], "project", [OTHER])
+        self.assertEqual(self.writers("from one window"), [f"maker-session:codex:{OTHER}"])
+        self.tidy("b-two", [self.promise("from two windows")], "project", [OTHER, STEWARD])
+        self.assertEqual(self.writers("from two windows"), [])
+        self.assertEqual(self.work("codex"), ["from a pane", "from two windows"])
+
+    def test_a_tidy_replacement_keeps_the_writer_it_replaces(self):
+        self.add("claude", OTHER, "old wording")
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            old = con.execute("SELECT id FROM records WHERE headline='old wording'").fetchone()[0]
+        self.tidy("b-replace", [{"kind": "supersede", "old_id": old, "headline": "new wording",
+                                 "body": "new wording is still owed to the user."}], "pane", [STEWARD])
+        self.assertEqual(self.writers("new wording"), [f"maker-session:claude:{OTHER}"])
+        self.assertEqual(self.work("claude"), [])
+
     def test_the_session_number_links_no_records_to_each_other(self):
         self.add("claude", OTHER, "one promise")
         self.add("claude", OTHER, "second promise")
