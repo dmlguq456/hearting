@@ -160,5 +160,5 @@ Portable behavior contract = `roles/response-policy.md`.
   recommendation and why, what waits unanswered.
 - **Pages** — hand an HTML page with `hearting show <page|folder>`, pass on its
   link/no-link and state lines as printed; no hand-made `http.server`, network
-  address, `localhost`/`127.0.0.1` link (opens only there), or bare server path.
+  address, unprinted `localhost`/`127.0.0.1` link, or bare server path.
 - Verify before asserting, follow conventions, match promises with same-turn action.

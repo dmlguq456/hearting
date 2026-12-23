@@ -136,10 +136,27 @@ def _translator():
         import ui_text
         return ui_text.translator()
     except Exception:
-        messages = {'viewer.start': 'Artifact viewer: {url}', 'viewer.busy': 'Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.',
+        messages = {'show.link.own': 'Link: {url}',
+                    'show.link.server': 'Opens on the server screen only (not on the laptop): {url}',
+                    'show.link.server_note': ('Do not give that address to the person as a link; to hand them a page, '
+                                              'run `hearting show <file|folder>`.'),
+                    'viewer.busy': 'Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.',
                     'viewer.raw': 'View raw', 'viewer.too_large': 'This document is too large to render.',
                     'viewer.empty': 'No visible files.', 'viewer.next': 'Next', 'viewer.previous': 'Previous'}
         return lambda key, **kw: messages.get(key, key).format(**kw)
+
+
+def own_computer():
+    """Whether Hearting runs on the person's own computer (macOS or Windows); anything else is a server."""
+    return sys.platform in ('darwin', 'win32')
+
+
+def address_lines(url, t):
+    """A loopback address as a command prints it: the person's link on their own computer; on a server,
+    where it opens and that it is no link for the person."""
+    if own_computer():
+        return t('show.link.own', url=url)
+    return t('show.link.server', url=url) + '\n' + t('show.link.server_note')
 
 
 class ViewerServer(ThreadingHTTPServer):
@@ -451,11 +468,11 @@ def main(argv=None):
         server = ViewerServer(root, port)
     except OSError as exc:
         if exc.errno == getattr(__import__('errno'), 'EADDRINUSE') and port and _probe(root, port):
-            print(_translator()('viewer.start', url=f'http://127.0.0.1:{port}/'), flush=True); return 0
+            print(address_lines(f'http://127.0.0.1:{port}/', _translator()), flush=True); return 0
         print(_translator()('viewer.busy', port=port) if exc.errno == getattr(__import__('errno'), 'EADDRINUSE') else 'viewer: cannot open artifact root or listener', file=sys.stderr); return 2
     except RuntimeError as exc:
         print('viewer: ' + str(exc), file=sys.stderr); return 2
-    print(server.t('viewer.start', url=f'http://127.0.0.1:{server.server_address[1]}/'), flush=True)
+    print(address_lines(f'http://127.0.0.1:{server.server_address[1]}/', server.t), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
