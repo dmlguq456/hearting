@@ -1554,6 +1554,23 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(first["intent"], again["intent"])
         self.assertNotIn("text", first["intent"])
 
+    def test_only_a_new_duty_wakes_the_runner_and_only_once_it_can_be_read(self):
+        import shared_readiness
+        seen = []
+
+        def wake(root):
+            with (self.store.root / "message-new.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the producer holds no lock over its wake
+            seen.append((root, [duty["id"] for duty in obligations.ObligationStore(
+                self.store.state_root).list(fast_active_only=True)]))
+
+        with mock.patch.object(shared_readiness, "wake_runner", side_effect=wake):
+            for _ in range(2):
+                self.store.create("message-new", "message", {"session_id": "sid-1"}, {"ref": "a" * 32})
+            with self.assertRaisesRegex(obligations.ObligationError, "intent-conflict"):
+                self.store.create("message-new", "message", {"session_id": "sid-2"}, {"ref": "a" * 32})
+        self.assertEqual(seen, [(self.store.root, ["message-new"])])
+
     def test_immutable_identity_conflict_is_refused(self):
         self.store.create("retire-1", "retire", {"pane": "w1:p1"}, {"target": "worker"})
         with self.assertRaisesRegex(obligations.ObligationError, "intent-conflict"):
