@@ -1598,11 +1598,31 @@ class Batch:
         """Every entry of a checked list (``_list_problem``); one that no longer holds is skipped with its reason."""
         answer = doc["answer"]
         self.journal.doc.update(mode=LIST_MODE, answer=answer)
+        self._settle_open_steps()
         for index, action in enumerate(doc["actions"]):
             why = (self._list_rule(action, f"question:{answer['question']}@{answer['date']}")
                    if action["kind"] == "add" else self._list_reach(action))
             if why:
                 self.result["skipped"].append({"kind": action["kind"], "reason": why, "index": index})
+
+    def _settle_open_steps(self) -> None:
+        """Decide the steps an earlier run left open before this one writes: an undo would otherwise take what
+        this run writes for theirs, and call both changed since. A step that never got its operation's id landed
+        only if its record is in use: a batch applied again after its undo finds its own retired records under
+        the same link. One that cannot be decided stays open, and the undo says so."""
+        con = self.mem.get_con()
+        try:
+            for op in self.journal.doc["ops"]:
+                if op.get("state") != "intent":
+                    continue
+                landed = _adopt(self.mem, con, op, self.pkey, self.batch_id)
+                if op.pop("unsettled", None):
+                    continue
+                if landed and "write_op" not in op:
+                    landed = (_digest(con, op["id"]) or {}).get("status") == "active"
+                op["state"] = "done" if landed else "dropped"
+        finally:
+            con.close()
 
     def _list_rule(self, action: dict, ref: str) -> str:
         mem, body, origin = self.mem, action["body"], action["origin"]

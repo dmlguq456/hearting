@@ -339,6 +339,58 @@ class LaterWritesTest(ListCase):
                 self.mem("tidy-undo", batch)
                 self.assertEqual(self.records("status='active' AND type!='tidy-undo'"), before)
 
+    CUTS = {"the journal's first word": "real = tidy_apply.Journal.intent\n"
+                                        "def stop(self, **op):\n    real(self, **op); os._exit(75)\n"
+                                        "tidy_apply.Journal.intent = stop",
+            "its plan": "mem.write_record = lambda *a, **k: os._exit(75)",
+            "a busy store": "import sqlite3\n"
+                            "def busy(*a, **k): raise sqlite3.OperationalError('database is locked')\n"
+                            "mem.write_preference = busy"}
+
+    def test_a_step_cut_before_its_write_never_claims_what_the_next_run_writes(self):
+        old, _shared, _other = self.here_and_there()
+        before = self.records()
+        actions = [rule(MAIN, "audience:main"), rule(FIELD, "field:lab"), self.reach(old[0], search_only="promoted")]
+        for again in (False, True):                           # the batch's first apply, and one after its own undo
+            for n, (name, patch) in enumerate(self.CUTS.items()):
+                with self.subTest(name, again=again):
+                    batch = f"gap-{n}-{again}"
+                    argv = self.write(batch, *actions)
+                    if again:
+                        self.mem(*argv)
+                        self.mem("tidy-undo", batch)
+                    cut = self.iso.run([sys.executable, "-c", STOP, MEM, patch, *argv], cwd=self.here)
+                    self.assertIn(cut.returncode, (75, 1), cut.stderr)
+                    self.assertEqual(self.records("status='active' AND type!='tidy-undo'"), before)   # nothing was written
+                    self.mem(*argv)
+                    self.assertEqual(len(self.common()), 4 + 2)
+                    told = self.mem("tidy-undo", batch).stdout
+                    self.assertEqual((" 3건" in told, "그대로" in told), (True, False), told)
+                    self.assertEqual(self.records("status='active' AND type!='tidy-undo'"), before)
+                    self.assertNotIn(MAIN, self.mem("inject", cwd=self.there).stdout)
+
+    def test_a_step_that_can_not_be_decided_stays_open_for_the_undo(self):
+        old, _shared, _other = self.here_and_there()
+        before = self.records()
+        argv = self.write("a", rule(MAIN, "audience:main"), self.reach(old[0], search_only="promoted"))
+        cut = self.iso.run([sys.executable, "-c", STOP, MEM, self.CUTS["its plan"], *argv], cwd=self.here)
+        self.assertEqual(cut.returncode, 75, cut.stderr)
+        journal = self.runs / "a" / "undo.json"
+        (step,) = json.loads(journal.read_text(encoding="utf-8"))["ops"]
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:      # another machine's variants of that rule
+            op, project = con.execute("SELECT op_id, project_key FROM sync_frontier WHERE record_id=?", (old[1],)).fetchone()
+            con.execute("INSERT INTO sync_conflicts(project_key,record_id,op_id,diagnostic_id,variant_bytes) VALUES(?,?,?,'t',?)",
+                        (project, "preference_variant_000000", op, ('{"source":"%s"}\n' % step["source"]).encode()))
+        self.mem(*argv)
+        self.assertEqual([entry["reason"] for entry in self.result("a")["skipped"]], ["preference-conflict"])
+        states = [op["state"] for op in json.loads(journal.read_text(encoding="utf-8"))["ops"]]
+        self.assertEqual(states, ["intent", "dropped", "done"])
+        self.assertEqual(self.mem("tidy-undo", "a", ok=False).returncode, 1)
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:
+            con.execute("DELETE FROM sync_conflicts")
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.records("type!='tidy-undo'"), before)
+
     def test_a_failure_in_the_middle_is_told_and_the_same_command_goes_on(self):
         old, shared, _other = self.here_and_there()
         argv = self.write("a", *self.full_list(old, shared))
