@@ -1645,6 +1645,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     summary leaves, so neither pushes the artifact path out; what is not known adds no line.
     A field the report does not state adds no line either; a report that yields neither checks nor a
     remaining-work section, or whose result points at lines there are none of, is named as one to read.
+    The line of the goal document the request points at goes right under the intent, on top of the
+    summary's cap: every other line is as it would be without it.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1736,7 +1738,12 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     if asked_done and len(asked_done) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
         lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
         rendered = "\n".join(line for line in lines if line.strip())
-    return rendered[:MAX_SUMMARY_CHARS].rstrip() + "\n" + _results_tables(text)
+    rendered = rendered[:MAX_SUMMARY_CHARS].rstrip()
+    under = goal_line_of(route, t)
+    if under:
+        shown = rendered.split("\n")
+        rendered = "\n".join(shown[:1 + bool(goal)] + [under] + shown[1 + bool(goal):])
+    return rendered + "\n" + _results_tables(text)
 
 
 # Up to this many product lines made at one of these tiers, the tool itself says no independent review is

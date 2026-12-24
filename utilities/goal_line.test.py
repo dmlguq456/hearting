@@ -157,6 +157,44 @@ class LaunchCardTest(Base):
             self.assertEqual(WI.card_lines(route, t=korean()), before)
 
 
+class CompletionSummaryTest(Base):
+    def report(self, text):
+        path = self.repo / "final_report.md"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_the_line_goes_right_under_the_intent_and_the_rest_is_unchanged(self):
+        path = self.goal()
+        short = self.report("## 바뀐 것\n- 하나\n\n## 못 한 것\n- 둘\n")
+        long = self.repo / "long" / "final_report.md"                      # a summary that fills its cap
+        long.parent.mkdir()
+        long.write_text("## 바뀐 것\n" + "- 바뀐 줄 " * 200 + "\n\n## 검증\n" + "- 확인한 줄 " * 200
+                        + "\n\n## 못 한 것\n" + "- 남은 줄 " * 200 + "\n", encoding="utf-8")
+        line = G.line(G.read_goal(path), str(self.root), korean())
+        for request in (f"의도: 고친다.\n완료: 시험 통과.\n\n목표 글: {path}", f"목표 글: {path} 의 표를 채운다."):
+            for primary in (short, str(long)):
+                route = self.route(request)
+                with mock.patch.object(WI, "goal_line_of", return_value=""):
+                    before = WI.completion_summary(route, primary, t=korean())
+                got = WI.completion_summary(route, primary, t=korean())
+                lines = got.split("\n")
+                self.assertTrue(lines[1].startswith("의도: "), lines)
+                self.assertEqual(lines[2], line, lines)
+                self.assertEqual(got.replace(line + "\n", "", 1), before)
+                self.assertIn(primary, got)                               # the report path is never pushed out
+                self.assertEqual(WI.completion_line(got, korean()), WI.completion_line(before, korean()))
+
+    def test_without_a_document_the_summary_is_the_same_bytes(self):
+        path = self.goal()
+        primary = self.report("## 바뀐 것\n- 하나\n")
+        path.unlink()
+        for request in ("의도: 고친다.\n\n본문.", f"의도: 고친다.\n\n목표 글: {path}"):
+            route = self.route(request)
+            with mock.patch.object(WI, "goal_line_of", return_value=""):
+                before = WI.completion_summary(route, primary, t=korean())
+            self.assertEqual(WI.completion_summary(route, primary, t=korean()), before)
+
+
 class StewardCheckTest(Base):
     def setUp(self):
         super().setUp()
