@@ -595,6 +595,32 @@ class PanelGoalsTest(Base):
         self.assertEqual(again, [first] * 5)
         self.assertLess(took, 2)
 
+    def test_one_failed_read_of_a_document_does_not_hide_its_heading_for_good(self):
+        route, real = self.launch(f"목표 글: {self.one}"), G.read_goal
+        with mock.patch.object(G, "read_goal", return_value=None):
+            self.assertIsNone(self.read(self.panel(route)))
+        with mock.patch.object(G, "read_goal", side_effect=real) as again:
+            self.assertEqual(self.names(self.read(self.panel(route)), "mine"), ["GOAL-ONE.md"])
+            self.read(self.panel(route))
+        self.assertEqual(again.call_count, 1)
+
+    def test_another_project_s_stalled_folder_does_not_hold_the_first_headings(self):
+        route, far, gate = self.launch(f"목표 글: {self.one}"), "/stalled/project/.agent_reports", __import__("threading").Event()
+        self.launch("이름 없음", sid=self.OTHER)
+        rows = self.jobs.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.jobs.write_text("".join([*rows[:-1], rows[-1].replace(f"artifact_root={self.root}", f"artifact_root={far}")]), encoding="utf-8")
+        self.assertIn(far, [row["root"] for row in G.week_launches(None, self.now).values()])
+        real, goals, deadline = os.path.realpath, None, time.time() + 10
+        self.addCleanup(gate.set)
+        with mock.patch.object(G.os.path, "realpath", lambda path, **more: (str(path) == far and gate.wait(20), real(path, **more))[1]), \
+                mock.patch.object(G, "_FIRST_READ_SECONDS", 0.2):
+            while goals is None and time.time() < deadline:
+                goals = self.read(self.panel(route))
+            self.assertFalse(gate.is_set())
+            self.assertNotIn(("real", far), G._reads)
+            gate.set()
+        self.assertEqual(self.names(goals or {"mine": []}, "mine"), ["GOAL-ONE.md"])
+
     def test_a_route_file_no_reader_can_take_is_no_goal_and_ends_the_first_reading(self):
         broken = self.launch("이름 없음")
         (self.root / ".runtime/routes" / (broken["route_id"] + ".json")).write_text("[" * 200_000, encoding="utf-8")
