@@ -3081,6 +3081,12 @@ steward checks report only counts and waiting sessions as facts; the user decide
 sessions run. Those open-route counts are the registry's open owner rows, so a route can
 still count for a moment after it closes.
 
+A broad request from the user becomes a `GOAL-<topic>.md` the steward writes: the user's
+words, 「끝의 모습」, 「전제」 already settled, a table of each thing the user does with its
+value now and at the end, and the day to measure again. The steward shows it to the user and
+starts; task prompts name its path, and the launch card, completion summary, steward check and
+saved card then show its one line.
+
 **Optional session shell.** An opt-in PTY attachment supplies a collapsed status
 line, a read-only panel and guarded idle wake. Its exact-session transport and
 input-preservation contract is in [session-shell](references/session-shell.md).
@@ -4208,7 +4214,9 @@ A discussion between two sessions can be a round of a topic (12-22): `hearting r
 discuss round <address> "<question>"` opens it as this section says, with `topic` on its
 request record (the topic's document, the round's number), and `discuss round <rq-id>` or
 `discuss start "<title>" --round <rq-id>` names one its opener already has, running or
-ended. Only what the opener named is a round. The person's words go into the one that runs
+ended. In a window with no open record, `request --discussion` begins one under the request's
+title with itself as the first round; beside an open record only what the opener named is a
+round, and the command prints how to name it. The person's words go into the one that runs
 with `discuss say`: one sealed message (role `said`) that uses no turn, keeps the state and
 the 30 minutes, and stands by time in both sessions' `show`; whether it arrived is its own
 receipt's word. Where a discussion is settled its conclusion, remaining disagreement,

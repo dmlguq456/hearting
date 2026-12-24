@@ -56,11 +56,12 @@ def request_id_for(route_id, text) -> str:
     return "input-" + _digest([route_id, _digest(text)])[:32]
 
 
-def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None) -> dict:
+def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=None, seen=None) -> dict:
     """Keep `text` for the route's next turn: `{"entry": …, "duplicate": bool}`.
 
     `source_session` and `unit` (the `unit:<family/name>` label) are only noted on a new entry, for the sender's
-    work-style record (`memory_work_labels`); they never decide anything here and a duplicate keeps its first.
+    work-style record (`memory_work_labels`), and `seen` is the commit the text asks a review to look at
+    (`review_seen`); they never decide anything here and a duplicate keeps its first.
 
     The same id with the same text is a duplicate (nothing new is kept); the same id with other text is
     refused. Without `request_id` the id is a digest of the text, so sending a file twice is one request."""
@@ -89,6 +90,8 @@ def submit(jobs, route_id, text, request_id=None, *, source_session=None, unit=N
             entry["source_session"] = source_session
         if unit:
             entry["unit"] = unit
+        if seen:
+            entry["seen"] = seen
         value["requests"].append(entry)
         handle, name = tempfile.mkstemp(prefix=".unit-continue-", dir=path.parent)
         with os.fdopen(handle, "w", encoding="utf-8") as stream:

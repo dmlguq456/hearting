@@ -558,9 +558,17 @@
    "en": "{count} commands · {passed} passed · {failed} failed",
    "ko": "명령 {count}개 · 통과 {passed} · 실패 {failed}"
   },
+  "completion.command_checks_in_report": {
+   "en": "{count} commands · results in the report",
+   "ko": "명령 {count}개 · 결과는 보고서에"
+  },
   "completion.command_checks_unmarked": {
    "en": "{count} commands · no pass/fail shown",
    "ko": "명령 {count}개 · 결과 표시 없음"
+  },
+  "completion.correct": {
+   "en": "To fix something: {command} --message-file <file>",
+   "ko": "고칠 것이 나오면: {command} --message-file <글>"
   },
   "completion.corrections_undelivered": {
    "en": "Unapplied correct {count}: no delivery evidence; application is unverified.",
@@ -646,14 +654,6 @@
    "en": "Artifact: none",
    "ko": "산출물: 없음"
   },
-  "completion.no_checks": {
-   "en": "Checks could not be extracted reliably; see the report",
-   "ko": "검증 내역을 확실히 추출하지 못함 · 보고서 확인"
-  },
-  "completion.no_remaining": {
-   "en": "Unverified or remaining work could not be extracted reliably; see the report",
-   "ko": "미검증·남은 일을 확실히 추출하지 못함 · 보고서 확인"
-  },
   "completion.outside_plan_item": {
    "en": "outside the plan: {item}",
    "ko": "계획 밖: {item}"
@@ -714,6 +714,26 @@
    "en": "Finished with failures or unfinished work (below)",
    "ko": "끝남 — 실패·못 한 것 있음(아래)"
   },
+  "completion.review_none_yet": {
+   "en": "Review: none inside this work yet — {count} lines of product code. If needed, run one with --unit qa/code-review",
+   "ko": "검토: 작업 안에는 아직 없음 — 제품 코드 {count}줄. 필요하면 --unit qa/code-review로 한 번"
+  },
+  "completion.review_none_yet_since_pass": {
+   "en": "Review: {count} lines of product code changed after a review passed. If needed, run one with --unit qa/code-review",
+   "ko": "검토: 앞 검토가 통과한 뒤 제품 코드 {count}줄이 바뀜. 필요하면 --unit qa/code-review로 한 번"
+  },
+  "completion.review_not_run": {
+   "en": "Review: not run — {count} lines of product code, made at the {profile} tier",
+   "ko": "검토: 하지 않습니다 — 제품 코드 {count}줄, {profile} 등급이 만듦"
+  },
+  "completion.review_not_run_since_pass": {
+   "en": "Review: not run — {count} lines of product code changed after a review passed, made at the {profile} tier",
+   "ko": "검토: 하지 않습니다 — 앞 검토가 통과한 뒤 제품 코드 {count}줄, {profile} 등급이 만듦"
+  },
+  "completion.review_passed": {
+   "en": "Review: passed inside this work — do not start another",
+   "ko": "검토: 작업 안에서 통과했습니다 — 다시 띄우지 않습니다"
+  },
   "completion.review_same_model": {
    "en": "Reviewed with the producer's own model: {items}",
    "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
@@ -730,6 +750,22 @@
    "en": "{node} ({model}, ran on the same model)",
    "ko": "{node} ({model} · 같은 모델로 돎)"
   },
+  "completion.seen": {
+   "en": "Looked at: {commit}{notes}",
+   "ko": "본 것: {commit}{notes}"
+  },
+  "completion.seen_later": {
+   "en": "{count} commit(s) after it",
+   "ko": "그 뒤 커밋 {count}개"
+  },
+  "completion.seen_tip": {
+   "en": "same as the branch tip",
+   "ko": "가지 끝과 같음"
+  },
+  "completion.seen_uncommitted": {
+   "en": "with uncommitted edits",
+   "ko": "커밋하지 않은 고침 있음"
+  },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
    "ko": "고른 등급보다 낮게 돈 단계: {items}"
@@ -743,8 +779,8 @@
    "ko": "외 {count}"
   },
   "completion.unreadable": {
-   "en": "Checks / remaining: the report's format differs, so no machine summary — read the report itself",
-   "ko": "검증·남은 것: 보고서 형식이 달라 기계 요약 안 함 — 보고서 본문을 그대로 볼 것"
+   "en": "Checks / remaining: no machine summary — read the report itself",
+   "ko": "검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것"
   },
   "completion.verdict": {
    "en": "Verdict: {verdict}",
@@ -5554,6 +5590,14 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "goal.line": {
+   "en": "Goal: {end} (goal file changed {date} · {path})",
+   "ko": "목표: {end} (목표 글 {date} 고침 · {path})"
+  },
+  "goal.line_premise": {
+   "en": "Goal: {end} · premise: {premise} (goal file changed {date} · {path})",
+   "ko": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})"
+  },
   "handoff.say.closed": {
    "en": "This session took over the seat and the old window is closed.",
    "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
@@ -5711,8 +5755,8 @@
    "ko": "\n\n[확인을 마친 원문 끝]"
   },
   "notice.peer.ordinary": {
-   "en": "Peer request: do the requested work now; an acknowledgement alone is not completion. Reply once with the result (notices need no reply). If part must wait, say so in one line and keep working on it in this turn or the registered continuation.",
-   "ko": "다른 세션의 요청: 요청받은 일을 지금 하세요. 받았다는 답만으로는 끝난 것이 아닙니다. 결과를 한 번 답하세요(알림에는 답하지 않아도 됩니다). 일부를 미뤄야 하면 한 줄로 알리고, 이번 턴이나 등록해 둔 후속 작업에서 계속하세요."
+   "en": "A message from another session. If it asks for work, do that work and reply once with the result; an acknowledgement alone is not completion. If it only informs, go on with your own work without replying.",
+   "ko": "다른 세션이 보낸 글입니다. 일을 부탁하는 글이면 그 일을 하고 결과를 한 번 답하세요(받았다는 답만으로는 끝나지 않습니다). 알리기만 하는 글이면 답하지 말고 하던 일을 계속하세요."
   },
   "notice.peer.original_unreadable": {
    "en": "The referenced original could not be verified or read by the trusted receiver. Do not act on this preview; leave the request unprocessed for its existing continuation.",
@@ -6498,18 +6542,6 @@
    "en": "yes",
    "ko": "예"
   },
-  "route.advice.adapters": {
-   "en": "the request names more than one adapter ({detail})",
-   "ko": "과제에 어댑터 둘 이상({detail})"
-  },
-  "route.advice.capability": {
-   "en": "a {detail} job",
-   "ko": "{detail} 작업"
-  },
-  "route.advice.protected-path": {
-   "en": "the request names {detail}",
-   "ko": "과제에 {detail}"
-  },
   "route.advice.result-path": {
    "en": "to replace {detail} with the result, use --replace {detail} or a frame with a code leg",
    "ko": "결과로 {detail}을 교체하려면 --replace {detail}, 또는 코드 다리를 포함한 방향 잡기"
@@ -6594,10 +6626,6 @@
    "en": "Cost: two top-model legs · at most one direction-check question",
    "ko": "비용: 최상위 모델 두 갈래 · 방향 확인 질문 최대 1회"
   },
-  "route.card.frame_advice": {
-   "en": "Direction check advised: {reason}",
-   "ko": "방향 잡기 권함: {reason}"
-  },
   "route.card.frame_proposes": {
    "en": "frame assembles and proposes the direction and route",
    "ko": "frame이 방향과 경로를 조립해 제안합니다"
@@ -6642,10 +6670,6 @@
    "en": " (inherited)",
    "ko": " (상속)"
   },
-  "route.card.prior_fail": {
-   "en": "Advisory: this folder's previous work ({route_id}) ended FAIL. To keep fixing it: {command} — starting fresh reruns the review from the first round. Starting as-is is fine too.",
-   "ko": "안내: 이 폴더의 앞 작업({route_id})이 FAIL로 끝났습니다. 이어서 고치려면: {command} — 새로 시작하면 검토가 처음부터 다시 돕니다. 그대로 시작해도 됩니다."
-  },
   "route.card.review_model": {
    "en": "Review: {node} on {harness} — same {model} as its producer ({producer}), so {rotated} ({profile}){keep} · usage left {usage}",
    "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
@@ -6657,10 +6681,6 @@
   "route.card.scope": {
    "en": "Execution scope {scope}",
    "ko": "실행 범위 {scope}"
-  },
-  "route.card.screen_advice": {
-   "en": "Advisory: this looks like screen-changing work. Showing mockups first and letting you choose is an available path (--capability autopilot-design). Show the first implementation as a picture before review (hearting show). Starting as-is is fine too.",
-   "ko": "안내: 화면이 바뀌는 작업으로 보입니다. 시안을 먼저 보여 고르시게 하는 길이 있습니다(--capability autopilot-design). 첫 구현은 검토 전에 그림으로 먼저 보여 주세요(hearting show). 그대로 시작해도 됩니다."
   },
   "route.card.split": {
    "en": "Approved split: {items}",
@@ -6701,10 +6721,6 @@
   "route.intensity.framed": {
    "en": "frame request={requested} (source={source}) · frame legs={legs} · bootstrap intensity={bootstrap}; execution intensity follows the approved proposal",
    "ko": "frame 요청={requested} (source={source}) · frame {legs}갈래 · 준비 실행 강도={bootstrap}; 본 작업 강도는 승인된 제안에서 결정"
-  },
-  "route.intensity.hint": {
-   "en": "Intensity note: consider --intensity strong for a judgment or root-cause analysis",
-   "ko": "강도 안내: 판정·원인 분석이면 --intensity strong 검토"
   },
   "route.intensity.unspecified": {
    "en": ", not specified",

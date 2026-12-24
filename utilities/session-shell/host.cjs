@@ -2151,7 +2151,7 @@ function render() {
     if(harness==='claude'){
       // The first concealed row (the top of the status area) carries the notice;
       // any further concealed row stays blank.
-      if(claudePanelPainted())for(const y of nativeDisplay.claudeStatusRows(nativeLines,sid,claudeStatusRecord())){concealed.add(y);if(notice<0||y<notice)notice=y;}
+      if(claudePanelPainted())for(const y of nativeDisplay.claudeStatusRows(nativeLines,sid,claudeStatusRecord(),cellWidth)){concealed.add(y);if(notice<0||y<notice)notice=y;}
     }
     const contextChanged=(observed||harness==='claude')&&JSON.stringify(observed)!==JSON.stringify(nativeContext);
     if(contextChanged){

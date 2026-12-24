@@ -23,7 +23,7 @@ turns, else keeps them for the next one. A round's end is written into the recor
 ``add`` takes decided, dissent, open, changed, basis or roadmap; ``--replaces "<first words>"`` settles or corrects a line that
 stands. With no argument the record is printed. Every call ends with one ``next`` line, so nothing here has to be remembered.
 Start one only when the person asks for it or says yes to the one-line offer; it asks for no approval and no required input, and
-opens no route. ``start --file <record>`` goes on with a record in another session (after ``/clear``) or one that had ended.
+opens no route. A discussion opened with ``peer-steward request --discussion`` in a window without an open record begins one by itself. ``start --file <record>`` goes on with a record in another session (after ``/clear``) or one that had ended.
 Exit 0 when written (or shown), 1 when nothing is written, 2 for a usage error. Words follow the person's language.
 """
 import argparse
@@ -383,7 +383,7 @@ def start(harness, sid, args):
         current = None                      # (a record that cannot be read is left as it is; a new one may begin)
     if current and current["state"] == "open":
         print(t("discuss.already", title=current["title"], path=current["path"]))
-        print(_next(current))
+        print(_next(current, caller=(harness, sid)))
         return 1
     if args.file:
         path = os.path.realpath(args.file)
@@ -409,6 +409,26 @@ def start(harness, sid, args):
     for at, words in enumerate(said, 1):
         code = _put_in(harness, sid, path, words, last=at == len(said)) or code
     return code
+
+
+def keep(request, harness, sid):
+    """A discussion this window opened with ``peer-steward request --discussion`` while it keeps no open record begins one, as
+    ``start "<its title>" --round <request>`` does (12-24: 14 of 18 discussions had none, so the panel's work tab never showed them and
+    the person's words had nowhere to go). True once it is the record's first round. A worker, which has no person, and a window whose
+    record is open keep what they have; the request itself is sent already and is never touched by what fails here."""
+    import discussion_rounds
+    import session_tidy
+    if session_tidy.is_worker() or R.pointer_path(harness, sid) is None:
+        return False
+    current = R.mine(harness, sid)
+    if current and current["state"] == "open":
+        return False
+    record, _why = discussion_rounds.join(request, "", 1, (harness, sid))
+    if record is None or record.get("topic"):
+        return False
+    path = R.start(_open_root(_root()), harness, sid, record["title"])
+    print(t("discuss.started"))
+    return _join((harness, sid), path, record["id"], 1) == 0
 
 
 def change(harness, sid, args):

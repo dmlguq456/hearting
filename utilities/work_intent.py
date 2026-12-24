@@ -425,7 +425,21 @@ _KO_LABELS = {
     "route.intent.original": "원문 \"{original}\"",
     "route.card.split_more": "; 외 {count}개(route·owner 지시문에 전부)",
     "route.intent.more": "; 외 {count}개(route·owner 지시문에 전부)",
+    "goal.line": "목표: {end} (목표 글 {date} 고침 · {path})",
+    "goal.line_premise": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})",
 }
+
+
+def goal_line_of(route, t) -> str:
+    """The one line of the goal document this route's request points at (the first one written), or ""."""
+    try:
+        import goal_line
+        request = route.get("work_request")
+        root = route.get("artifact_root")
+        goals = goal_line.task_goals(original_work_request(request["text"]), root)
+        return goal_line.line(goals[0], root, t) if goals else ""
+    except Exception:  # noqa: BLE001 -- the line is an aid; without it the text is as before
+        return ""
 
 
 def card_lines(route, *, original=None, t=None) -> list[str]:
@@ -442,6 +456,9 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
     if value.get("why"):                                          # alone, it takes the `[의도]` line
         why = label("route.intent.why", why=_line(value["why"], 160))
         lines.append("    " + why if lines else "  " + label("route.intent.line", intent=why))
+    goal = goal_line_of(route, label)
+    if goal:
+        lines.insert(1 if lines else 0, "    " + goal)            # right under the `[의도]` line
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))
@@ -1061,7 +1078,47 @@ def _has_word(title: str, word: str) -> bool:
                      + r"(?=$|[^a-z0-9가-힣]|[과와](?:\s|$))", title) is not None
 
 
+# A heading that names what the work left ("재지 못한 것", "정리 · 남은 것", "Left unfixed / not verified"),
+# wherever in the title the phrase stands. It must close a part of the title: a sentence that only holds the
+# word ("등록부에서 하나도 못 지우던 문제") tells a story and names nothing left.
+_LEFT_PHRASE = re.compile(
+    r"(?<![가-힣])(?:"
+    r"(?:못\s?\S+(?:\s\S+)?|\S+지\s*못한|(?:확인|검증|입증|실행|재현|해결|고치|돌리|재|하|지키|끝내|닫히)\S*\s*않(?:은|고\s*(?:둔|남긴))"
+    r"|안\s?(?:한|돌린)|모르는|불확실한)\s*(?:것|일|점|곳|칸|길|화면|경우|범위|문장|판단|확인|검증|시험)"
+    r"|(?:남은|남는|남긴)\s*(?:\S+\s)?(?:것|일|점|틈|구석|경우|위험|한계|확인|검증|시험|검토|범위|조각|길|둘|셋|불확실함|판단\S*|제한|문제|이견|질문|항목|알림|의무)|받는\s*위험"
+    r"|(?:넘긴|넘기는|넘길|넘겨\s?(?:둔|준))\s*(?:\S+\s)?(?:것|일|확인|검증|검사|항목|목록)"
+    r"|(?:검증|확인|감독|부모)\s*인계|인계\s*(?:항목|사항)"
+    r"|미(?:확인|검증|실행|해결|완료|결|측정|관측)(?:\s*(?:것|항목|목록|범위|사항))?|(?:\S+지\s*|(?:확인|실행|증명|검증)\s*)못\s*함"
+    r"|(?:\S+\s*)?한계|(?:알려진|발견한|새로\s*생긴)\s*(?:문제|결함|예외|경합)|경고|주의(?:\s*사항)?"
+    r")(?=\s*(?:$|[·/,、;:()（）\[\]—–+&.]|-\s)|[과와]\s|\s+(?:및|and|or)\s)"
+    r"|미해소|\b[1-9]\d*\s*fail(?:ed|ures?|s)?\b|^(?:남음|실패하거나)(?![가-힣])|^open(?=\s*(?:$|[/·,(]))"
+    r"|\b(?:(?<!no )(?<!\d )issues|limits?|limitations?|handed[- ]?over|caveats?|warnings?|unfixed|unverified|unresolved"
+    r"|not\s+(?:yet\s+)?(?:fixed|measured|verified|resolved|done|doing|run|tested|covered)"
+    r"|open\s+(?:items?|questions?|points?|problems?|risks?))\b", re.I)
+# A line of such a section that itself says something is left. A section often opens with what was checked or
+# cleaned up ("확인한 검사와 한계", "정리 · 남은 것"), so these lines go first; none is dropped.
+_LEFT_LINE = re.compile(
+    r"못\s?[가-힣]|(?:확인|검증|실행|재현|측정|시험|해결|고치|돌리|재|보|하)\S*지(?:는|도)?\s*않|미(?:확인|검증|실행|해결|완료|측정|해소|관측)"
+    r"|남(?:는다|습니다|았|아|겨|긴|는|은(?!\s*(?:\S+\s)?프로세스))|한계|모르|모릅|모름|알 수 없|불확실|열림|넘[기긴겨]|해야|필요[하합]"
+    r"|실패|handed[- ]?over|\bnot\b|\bun(?:verified|resolved|known|tested|fixed)\b|\bfail|\bremain|\bpending\b|\blimit", re.I)
+_QUOTED = re.compile(r"`[^`]*`|「[^」]*」")   # code and quotations in a title are what it talks about
+_TITLE_LEAD = re.compile(r"^\W*(?:\d+(?:[.-]\d+)*[.)]?|\([0-9가-힣a-z]\))?\s*")
+
+
+def _names_left_work(title: str) -> bool:
+    """Whether a heading no field claims still names something left undone, unknown or handed over. Its lines are
+    shown as the report wrote them and never judged, so the result line reads the same with or without them."""
+    if re.match(r"\W*[🔴🟡🟢📋]|\W*`[^`]*[/:][^`]*`", title):
+        return False   # a review's own list or one finding of it: its verdict speaks for these
+    plain = _TITLE_LEAD.sub("", _QUOTED.sub(" x ", title[:400].replace("**", "")))   # a title, not a pasted blob
+    return not _NO_BLOCKING_HEADING.search(plain.lower()) and bool(_LEFT_PHRASE.search(plain))
+
+
 def _section_field(title: str, *, numbered: bool) -> str | None:
+    return _judged_field(title) or ("undone" if _names_left_work(title) else None)
+
+
+def _judged_field(title: str) -> str | None:
     number = _NUMBER.match(title)
     lowered = (title[number.end():] if number else title).lower()
     # A finding or historical narrative can mention checks without being the
@@ -1095,6 +1152,7 @@ def report_sections(text: str, *, numbered: bool = False) -> dict[str, list[str]
     sections: dict[str, list[str]] = {}
     current = None
     blocking = False   # the open section is the review's blocking findings
+    titled = False     # the report's own title came: a `# ` before any other heading
     fence = None
     for raw in (text or "").splitlines():
         if raw.lstrip().startswith(('```', '~~~')):
@@ -1106,12 +1164,17 @@ def report_sections(text: str, *, numbered: bool = False) -> dict[str, list[str]
         match = _SECTION.match(raw)
         if match:
             current = _section_field(match["title"].strip(), numbered=numbered)
+            if current == "undone" and not titled and raw.startswith("# "):
+                current = None   # what the whole report is about, not a list of what it left
+            titled = True
             blocking = current == "remaining" and bool(_blocking_heading(match["title"].strip()))
             continue
         bold = _BOLD_FIELD.match(raw)
         if bold:
             label = bold["title"].strip().rstrip(":：")
-            current = _section_field(label, numbered=numbered)
+            field = _section_field(label, numbered=numbered)
+        if bold and (field or current != "undone"):   # else: a bold lead is one more line of that section
+            current = field
             blocking = current == "remaining" and bool(_blocking_heading(label))
             value = bold["value"].strip()
             if current and value and not (blocking and _says_none(value)):
@@ -1126,7 +1189,9 @@ def report_sections(text: str, *, numbered: bool = False) -> dict[str, list[str]
             # Only a two-cell `| label | value |` row is a field; a wider table's first cell is a row
             # name, and its other cells are data (`| 시험·점검 | 12% | 6% |` is not the checks).
             label = re.sub(r"[*:]", "", cells[0]).strip() if len(cells) == 2 else ""
-            field = _section_field(label, numbered=numbered) if label else None
+            field = _judged_field(label) if label else None
+            if not field and current is None and _LEFT_PHRASE.fullmatch(label):
+                field = "undone"   # the whole label says so; one that only holds the words is a table's data
             if field:
                 value = " · ".join(cell for cell in cells[1:] if cell and not re.fullmatch(r"[-: ]+", cell))
                 if value and not (field == "remaining" and _blocking_heading(label) and _says_none(value)):
@@ -1332,9 +1397,9 @@ def _verified_summary(lines, t):
     commands = [line for line in lines if _COMMAND_LINE.search(line.strip())]
     prose = [line for line in lines if line not in commands]
     if not commands:
-        return _joined(lines, MAX_CHECKS_CHARS) or t("completion.no_checks")
+        return _joined(lines, MAX_CHECKS_CHARS)
     if any(_BEFORE_FIX.search(line) for line in commands):
-        return _joined([t("completion.no_checks"), *prose], MAX_CHECKS_CHARS)
+        return _joined([t("completion.command_checks_in_report", count=len(commands)), *prose], MAX_CHECKS_CHARS)
     passed = failures = 0
     for line in commands:
         words = [match.group(0).lower() for match in _COMMAND_RESULT.finditer(_unnegated(line))]
@@ -1426,6 +1491,9 @@ def _failure_kind(line, *, verified=False) -> str | None:
     if _UNSURE_FAILURE.search(rest) and not _STILL_FAILING.search(rest):
         return "check"
     return "failure"
+
+
+_POINTS_BELOW = re.compile(r"\s*\((?:아래|below)\)")   # how a result line refers to the lines under it
 
 
 def _plan_position(route):
@@ -1552,7 +1620,8 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None) -> str:
+                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
+                       seen="", review=None, correction=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1571,6 +1640,15 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
     an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
     the request's own `done` sentence is shown under the intent when the summary has room for it.
+    `seen` (`review_seen.summary_line`) is a review or test unit's line for the commit it looked at, shown
+    right after its verdict.
+    `review` (`dispatch_terminal_commit._review_need`) says whether an independent review is still called
+    for and `correction` is the command that gives this same work a fix. Both take only the room the
+    summary leaves, so neither pushes the artifact path out; what is not known adds no line.
+    A field the report does not state adds no line either; a report that yields neither checks nor a
+    remaining-work section, or whose result points at lines there are none of, is named as one to read.
+    The line of the goal document the request points at goes right under the intent, on top of the
+    summary's cap: every other line is as it would be without it.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1604,6 +1682,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     verdict = report_verdict(text)
     if verdict:
         lines.append(t("completion.verdict", verdict=verdict))
+    if seen:
+        lines.append(seen)
     if isinstance(publication, dict) and publication.get("status") == "pending":
         reason = publication.get("detail") or publication.get("reason") or "-"
         lines.append(t("completion.publication_pending", reason=_line(reason, 160)))
@@ -1614,18 +1694,21 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(cost_line(cost, t))
     degraded = _review_degraded(route_file)
     runtime_rest = _runtime_remaining(route, t, leg_items)
-    if sections:
-        if sections.get("changed"):
-            lines.append(t("completion.changed", items=_joined(sections["changed"])))
-        checks = _verified_summary(sections.get("verified") or [], t)
+    if sections.get("changed"):
+        lines.append(t("completion.changed", items=_joined(sections["changed"])))
+    checks = _verified_summary(sections.get("verified") or [], t)
+    if checks:
         lines.append(t("completion.checks", items=checks))
-        rest = runtime_rest + [line for field in ("remaining", "limits", "follow_up") for line in sections.get(field) or []
-                               if not is_publication_line(line) and not (runtime_rest and _is_none_item(line))]
-        lines.append(t("completion.remaining", items=_joined(rest, MAX_REMAINING_CHARS) or t("completion.no_remaining")))
-    else:
+    judged, undone = ([line for field in fields for line in sections.get(field) or [] if not is_publication_line(line)]
+                      for fields in (("remaining", "limits", "follow_up"), ("undone",)))
+    undone.sort(key=lambda line: not _LEFT_LINE.search(line))
+    rest = _joined(runtime_rest + [line for line in judged + undone if not (runtime_rest and _is_none_item(line))],
+                   MAX_REMAINING_CHARS)
+    if not checks and not judged or not rest and _POINTS_BELOW.search(result):
         lines.append(t("completion.unreadable"))
-        if runtime_rest:
-            lines.append(t("completion.remaining", items=_joined(runtime_rest, MAX_REMAINING_CHARS)))
+    if rest:
+        lines.append(t("completion.remaining", items=rest))
+    next_at = len(lines)
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
     if same_model:
@@ -1646,6 +1729,11 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     artifact = t("completion.artifact", path=primary) if primary else t("completion.no_artifact")
     lines.append(artifact + (" · PR " + " ".join(prs) if prs else ""))
     rendered = "\n".join(line for line in lines if line.strip())
+    for line in (_review_line(review, t), t("completion.correct", command=correction) if correction else ""):
+        if line and len(line) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
+            lines.insert(next_at, line)
+            next_at, tier_at = next_at + 1, tier_at + 1
+            rendered = "\n".join(line for line in lines if line.strip())
     tier_line = _tier_note_line(tier_notes, t, MAX_SUMMARY_CHARS - len(rendered) - 1) if tier_notes else ""
     if tier_line:
         lines.insert(tier_at, tier_line)
@@ -1654,7 +1742,40 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     if asked_done and len(asked_done) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
         lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
         rendered = "\n".join(line for line in lines if line.strip())
-    return rendered[:MAX_SUMMARY_CHARS].rstrip() + "\n" + _results_tables(text)
+    rendered = rendered[:MAX_SUMMARY_CHARS].rstrip()
+    under = goal_line_of(route, t)
+    if under:
+        shown = rendered.split("\n")
+        rendered = "\n".join(shown[:1 + bool(goal)] + [under] + shown[1 + bool(goal):])
+    return rendered + "\n" + _results_tables(text)
+
+
+# Up to this many product lines made at one of these tiers, the tool itself says no independent review is
+# called for (the person's choice, 2026-12-24); a session says so only when it wants another.
+REVIEW_FREE_LINES = 50
+REVIEW_FREE_PROFILES = ("deep", "top")
+
+
+def review_free(review) -> bool:
+    """Whether a change this small, made at one of these tiers, goes without an independent review."""
+    return review["lines"] <= REVIEW_FREE_LINES and review.get("profile") in REVIEW_FREE_PROFILES
+
+
+def _review_line(review, t) -> str:
+    """The one line about an independent review: it passed inside this work, it is not run for a change
+    this small, or there is none yet. Where one already passed on this branch the count is what changed
+    after it (`since_pass`). "" when `review` is None (not known, or nothing to review)."""
+    if not isinstance(review, dict):
+        return ""
+    if review.get("passed"):
+        return t("completion.review_passed")
+    lines, profile = review.get("lines"), review.get("profile")
+    if not isinstance(lines, int) or isinstance(lines, bool):
+        return ""
+    since = "_since_pass" if review.get("since_pass") else ""
+    if review_free(review):
+        return t("completion.review_not_run" + since, count=lines, profile=profile)
+    return t("completion.review_none_yet" + since, count=lines)
 
 
 def _runtime_remaining(route, t, leg_items) -> list:
@@ -1726,7 +1847,7 @@ def completion_line(summary: str, t=None) -> str | None:
         if not name:
             words = lines[0][len(head):].split(" · ")[0].strip()
             name = words if words and words != "-" else ""
-        result = re.sub(r"\s*\((?:아래|below)\)", "", result).strip()
+        result = _POINTS_BELOW.sub("", result).strip()
         if not name or not result:
             return None
         elapsed = cost.split(cost_between, 1)[0].strip()
