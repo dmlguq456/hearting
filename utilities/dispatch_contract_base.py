@@ -1655,6 +1655,15 @@ def row_has_attempt(pipe: str, attempt_id: str) -> bool:
     return metadata.get("attempt_id") == attempt_id
 
 
+def line_may_hold(line: str, value: object) -> bool:
+    """Whether a registry line can carry ``value``, so a scan looking for it need not parse the others.
+
+    A column or a metadata value is a literal part of its line. A value that is not a string rules
+    nothing out (``None`` also matches a row without the key), and every line holds the empty string.
+    """
+    return not isinstance(value, str) or value in line
+
+
 def _cancellation_quiescence_receipt_record(
     metadata: dict[str, str], proof: QuiescenceProof
 ) -> dict[str, object]:

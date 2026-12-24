@@ -3707,6 +3707,11 @@ def _correction_source(route):
         node.get("id") == CORRECTION_NODE and node.get("dispatch_depth") == 2 for node in row.get("nodes") or [])), None)
 
 
+def takes_correction(route) -> bool:
+    """Whether `correct` gives this work another round once its owner closed it PASS (`correct_owner_route`)."""
+    return follow_up_owner_route(route) or _correction_source(route) is not None
+
+
 def _corrections_of(route) -> list:
     """The routes `correct` made from this closed team route; one that closed before anything ran is not counted."""
     from artifact_producer_routes import _closed_unexecuted_continuation, _indexed_route_children

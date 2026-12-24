@@ -164,10 +164,10 @@ class PeerGuidance(unittest.TestCase):
     def test_ordinary_request_guidance(self):
         with language("en"):
             self.assertTrue(peer._ordinary_receiver_guidance().startswith(
-                "Peer request: do the requested work now; an acknowledgement alone is not completion."))
+                "A message from another session. If it asks for work, do that work and reply once with the result;"))
         with language("ko"):
             korean = peer.receiver_guidance("hello", {"harness": "claude", "session_id": "ses-1"})
-        self.assertTrue(korean.startswith("다른 세션의 요청: 요청받은 일을 지금 하세요."), korean)
+        self.assertTrue(korean.startswith("다른 세션이 보낸 글입니다. 일을 부탁하는 글이면 그 일을 하고 결과를 한 번 답하세요"), korean)
 
     def test_request_commands_are_the_same_bytes(self):
         import peer_request

@@ -37,7 +37,7 @@ from dispatch_contract import (
     sealed_launch_home, source_lineage_row_fields, supervisor_lease_path, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
     ensure_terminal_claim_absent, _atomic_registry_replace, close_attempt_row,
     parse_registry_metadata,
-    diagnostic_line,
+    line_may_hold, diagnostic_line,
 )
 import commit_policy
 from dispatch_registry_cache import registry_file_lines
@@ -1083,20 +1083,25 @@ def _retention_main_identity(jobs: Path, args, harness: str):
     if not attempt:
         return None
     try:
-        latest = {}
-        for line in registry_file_lines(jobs):
-            fields = line.split("\t")
-            if len(fields) != 6:
-                continue
-            row = parse_registry_metadata(fields[5])
-            if row.get("attempt_id"):
-                latest[row["attempt_id"]] = row
+        lines = registry_file_lines(jobs)
+
+        def latest(attempt_id):
+            for line in reversed(lines):
+                if not line_may_hold(line, attempt_id):
+                    continue
+                fields = line.split("\t")
+                if len(fields) == 6:
+                    row = parse_registry_metadata(fields[5])
+                    if row.get("attempt_id") == attempt_id:
+                        return row
+            return None
+
         seen = set()
         for _ in range(32):
             if attempt in seen:
                 return None
             seen.add(attempt)
-            row = latest.get(attempt)
+            row = latest(attempt)
             if row is None:
                 return None
             names = ("main_runtime_harness", "main_runtime_pid", "main_runtime_pid_start",

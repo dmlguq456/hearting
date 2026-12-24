@@ -558,9 +558,17 @@
    "en": "{count} commands · {passed} passed · {failed} failed",
    "ko": "명령 {count}개 · 통과 {passed} · 실패 {failed}"
   },
+  "completion.command_checks_in_report": {
+   "en": "{count} commands · results in the report",
+   "ko": "명령 {count}개 · 결과는 보고서에"
+  },
   "completion.command_checks_unmarked": {
    "en": "{count} commands · no pass/fail shown",
    "ko": "명령 {count}개 · 결과 표시 없음"
+  },
+  "completion.correct": {
+   "en": "To fix something: {command} --message-file <file>",
+   "ko": "고칠 것이 나오면: {command} --message-file <글>"
   },
   "completion.corrections_undelivered": {
    "en": "Unapplied correct {count}: no delivery evidence; application is unverified.",
@@ -646,14 +654,6 @@
    "en": "Artifact: none",
    "ko": "산출물: 없음"
   },
-  "completion.no_checks": {
-   "en": "Checks could not be extracted reliably; see the report",
-   "ko": "검증 내역을 확실히 추출하지 못함 · 보고서 확인"
-  },
-  "completion.no_remaining": {
-   "en": "Unverified or remaining work could not be extracted reliably; see the report",
-   "ko": "미검증·남은 일을 확실히 추출하지 못함 · 보고서 확인"
-  },
   "completion.outside_plan_item": {
    "en": "outside the plan: {item}",
    "ko": "계획 밖: {item}"
@@ -714,6 +714,18 @@
    "en": "Finished with failures or unfinished work (below)",
    "ko": "끝남 — 실패·못 한 것 있음(아래)"
   },
+  "completion.review_none_yet": {
+   "en": "Review: none inside this work yet — {count} lines of product code. If needed, run one with --unit qa/code-review",
+   "ko": "검토: 작업 안에는 아직 없음 — 제품 코드 {count}줄. 필요하면 --unit qa/code-review로 한 번"
+  },
+  "completion.review_not_run": {
+   "en": "Review: not run — {count} lines of product code, made at the {profile} tier",
+   "ko": "검토: 하지 않습니다 — 제품 코드 {count}줄, {profile} 등급이 만듦"
+  },
+  "completion.review_passed": {
+   "en": "Review: passed inside this work — do not start another",
+   "ko": "검토: 작업 안에서 통과했습니다 — 다시 띄우지 않습니다"
+  },
   "completion.review_same_model": {
    "en": "Reviewed with the producer's own model: {items}",
    "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
@@ -743,8 +755,8 @@
    "ko": "외 {count}"
   },
   "completion.unreadable": {
-   "en": "Checks / remaining: the report's format differs, so no machine summary — read the report itself",
-   "ko": "검증·남은 것: 보고서 형식이 달라 기계 요약 안 함 — 보고서 본문을 그대로 볼 것"
+   "en": "Checks / remaining: no machine summary — read the report itself",
+   "ko": "검증·남은 것: 기계 요약 안 함 — 보고서 본문을 볼 것"
   },
   "completion.verdict": {
    "en": "Verdict: {verdict}",
@@ -5719,8 +5731,8 @@
    "ko": "\n\n[확인을 마친 원문 끝]"
   },
   "notice.peer.ordinary": {
-   "en": "Peer request: do the requested work now; an acknowledgement alone is not completion. Reply once with the result (notices need no reply). If part must wait, say so in one line and keep working on it in this turn or the registered continuation.",
-   "ko": "다른 세션의 요청: 요청받은 일을 지금 하세요. 받았다는 답만으로는 끝난 것이 아닙니다. 결과를 한 번 답하세요(알림에는 답하지 않아도 됩니다). 일부를 미뤄야 하면 한 줄로 알리고, 이번 턴이나 등록해 둔 후속 작업에서 계속하세요."
+   "en": "A message from another session. If it asks for work, do that work and reply once with the result; an acknowledgement alone is not completion. If it only informs, go on with your own work without replying.",
+   "ko": "다른 세션이 보낸 글입니다. 일을 부탁하는 글이면 그 일을 하고 결과를 한 번 답하세요(받았다는 답만으로는 끝나지 않습니다). 알리기만 하는 글이면 답하지 말고 하던 일을 계속하세요."
   },
   "notice.peer.original_unreadable": {
    "en": "The referenced original could not be verified or read by the trusted receiver. Do not act on this preview; leave the request unprocessed for its existing continuation.",
@@ -6970,6 +6982,10 @@
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
   },
+  "show.cairn.config_no_copy": {
+   "en": "Cairn setting error — {detail} ({path}). Nothing is registered, and no laptop copy is made",
+   "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않고 노트북 복사도 하지 않음"
+  },
   "show.cairn.deferred": {
    "en": "{count} Cairn records or waiting copies could not be read or written now; left as they are and read again at the next `hearting show`",
    "ko": "케언 등록 기록 · 대기 사본 {count}개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
@@ -7029,6 +7045,10 @@
   "show.cairn.field.reason": {
    "en": "reason",
    "ko": "이유 글"
+  },
+  "show.cairn.field.summary": {
+   "en": "what was done",
+   "ko": "한 일"
   },
   "show.cairn.field.title": {
    "en": "title",
@@ -7235,8 +7255,8 @@
    "ko": "입력이 거절됨"
   },
   "show.cairn.why.scratch": {
-   "en": "the source is in a test place (/tmp and the like)",
-   "ko": "원본이 시험 자리(/tmp 등)에 있음"
+   "en": "handed over when pages in temporary folders (/tmp and the like) were not registered; hand it over again to register it",
+   "ko": "임시 폴더(/tmp 등)의 페이지를 등록하지 않던 때에 건넴. 다시 건네면 등록됨"
   },
   "show.cairn.why.source-changed": {
    "en": "the source changed while it was handed over; hand it over again to register the new version",
@@ -7249,6 +7269,10 @@
   "show.cairn.why.too-large": {
    "en": "over 1 GB",
    "ko": "1 GB가 넘음"
+  },
+  "show.cairn.why.unknown-caller": {
+   "en": "this server blocks folders (`blocked_folders`), and which project a page from a temporary folder belongs to is not known; unless that project is blocked, hand it over again from the project's folder to register it",
+   "ko": "이 서버에는 막을 폴더(`blocked_folders`)가 있는데, 임시 폴더의 페이지가 어느 프로젝트의 것인지 알 수 없음. 막히지 않은 프로젝트라면 그 폴더에서 다시 건네면 등록"
   },
   "show.cairn.why.unknown-id": {
    "en": "the file that gave this page its artifact ID (the producer's manifest) cannot be told now, and this server blocks folders (`blocked_folders`); hand it over again once the manifest can be read",
@@ -7301,10 +7325,6 @@
   "show.index.folders": {
    "en": "{count} folders on the laptop",
    "ko": "노트북 폴더 {count}개"
-  },
-  "show.index.hidden": {
-   "en": "{count} test deliveries from /tmp hidden ({names})",
-   "ko": "/tmp 원본 시험 전달 {count}건 숨김 ({names})"
   },
   "show.index.incomplete": {
    "en": "Copy incomplete",
@@ -7537,6 +7557,10 @@
   "show.reason.no-route": {
    "en": "there was no way to send it to the laptop from this server",
    "ko": "이 서버에서 노트북으로 보내는 길이 없음"
+  },
+  "show.reason.not-sent": {
+   "en": "it was not sent to the laptop at that time",
+   "ko": "그때는 보내지 않았음"
   },
   "show.reason.pending": {
    "en": "this hand-over's copy has not been compared yet",

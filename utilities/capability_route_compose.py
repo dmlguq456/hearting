@@ -120,9 +120,10 @@ def _compose_inputs(base_nodes, base_node, kept, find_input=None, alternates=Non
     output the catalog maps an external input to. The input's own name is
     always tried first, so a sealed source replays through `sealed.get`.
     `made` are files earlier nodes of this graph write, a borrowed part's under the names it
-    declares: such a name never means a prior cycle's file, and reaches the node by the
-    hand-on of the stage before it. A plan's extra stage is not counted: its names are only
-    those of the stage it is shaped on.
+    declares: such a name never means a prior cycle's file, so it is dropped here (the
+    `task` fallback below is judged on this list) and the caller appends this graph's own
+    path for it after the hand-ons -- unless a legacy assembly is being replayed. A plan's
+    extra stage is not counted: its names are only those of the stage it is shaped on.
     """
     producers = {}
     for candidate in base_nodes.values():
@@ -336,7 +337,7 @@ def _kept_dependencies(order, declared, kept):
 
 def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, *, preserve_base_dependencies=False,
                             extra_stages=None, group_intensity=None, complete_group_consumers=False,
-                            capability_mode=None):
+                            capability_mode=None, legacy_made=False):
     """Cut the caller's stage subgraph out of the capability's own recipe.
 
     The nodes keep their unit, kind, gate, write scope, profile and permissions;
@@ -357,11 +358,15 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
     its unit, kind and gate and is relocated under `parts/<capability>/<stage>/`
     inside the host's own artifact scope; the name mapping is sealed as
     `part_io`. A graph that names none of these assembles exactly as before.
+
+    `legacy_made` replays the previous assembly for verification only: a declared
+    name an earlier stage made is not appended at this cycle's path.
     """
     if complete_group_consumers and group_intensity is not None and ORDER[group_intensity] >= ORDER["strong"]:
         return _complete_compose_group_consumers(registry, base_recipe, graph_spec, find_input,
             preserve_base_dependencies=preserve_base_dependencies,
-            extra_stages=extra_stages, group_intensity=group_intensity, capability_mode=capability_mode)
+            extra_stages=extra_stages, group_intensity=group_intensity, capability_mode=capability_mode,
+            legacy_made=legacy_made)
     host = base_recipe["capability"]
     base_nodes = {node["id"]: node for node in base_recipe["standard_plus"]["nodes"]}
     # An optional part is offered only in the modes it names (a recipe shared by two modes, such as
@@ -585,6 +590,7 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
                          "catalog": bool(part) or node_id in optional}
     # SD-165 name mapping, sealed as `part_io` (absent on a route that uses no catalog part).
     produced = {}
+    made_names = set()         # originals earlier non-plan stages write (a plan stage is not a maker)
     borrowed_results = set()   # sealed outputs of the borrowed parts placed so far
     for index, node in enumerate(nodes):
         info = meta[node["id"]]
@@ -618,6 +624,17 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
                 verdict = [out for out in review["outputs"] if not TOPO._is_semantic_output(out)]
                 inputs.extend(name for name in dict.fromkeys(reviewed + verdict)
                               if name not in inputs and name not in io.values())
+        if not legacy_made and not node.get("plan_stage"):
+            # A declared name this graph made earlier, still missing after the
+            # hand-ons above, is read at this cycle's own path for it -- appended
+            # last, so shapes that already read it stay byte-identical.
+            for name in source_of[node["id"]].get("inputs") or []:
+                if name in made_names and name in produced:
+                    target = produced[name]
+                    if target not in inputs and target not in io.values():
+                        if target != name:
+                            io[name] = target
+                        inputs.append(target)
         node["inputs"] = inputs
         io.update(info["moved"])
         if io:
@@ -625,6 +642,8 @@ def compose_subgraph_recipe(registry, base_recipe, graph_spec, find_input=None, 
         for original, sealed in zip(info["originals"], node["outputs"]):
             if not TOPO._is_semantic_output(original):
                 produced[original] = sealed
+                if not node.get("plan_stage"):
+                    made_names.add(original)
                 if node.get("part") and not node.get("plan_stage"):
                     borrowed_results.add(sealed)
     declared_groups = [(group, False) for group in base_recipe["standard_plus"].get("parallel_groups") or []]
@@ -823,23 +842,33 @@ def _versioned_subgraph(registry, recipe):
                 for name, source in node["input_sources"].items():
                     sealed.setdefault(name, source)
         auto = meta.get("auto_completed_nodes") or []
-        expected = compose_subgraph_recipe(registry, base, graph, sealed.get if sealed else None,
+
+        def assembled(legacy_made):
+            return compose_subgraph_recipe(registry, base, graph, sealed.get if sealed else None,
                                            extra_stages=meta.get("extra_stages"),
                                            group_intensity=meta.get("group_completion_intensity") or (auto[0]["intensity"] if auto else None),
                                            complete_group_consumers=bool(meta.get("group_completion_intensity")) or any(
                                                row["reason"] != "terminal-anchor" for row in auto),
-                                           preserve_base_dependencies=meta.get("preserve_base_dependencies", False))
-        if expected == recipe:
-            return True
-        # Pre-notice routes already had this identical graph, but did not
-        # record terminal omissions. Preserve their original bytes/profiles.
-        omissions = expected["compose"].get("omitted_parallel_presets", [])
-        remaining = [row for row in omissions if row["reason"] != "terminal-anchor"]
-        if remaining:
-            expected["compose"]["omitted_parallel_presets"] = remaining
-        else:
-            expected["compose"].pop("omitted_parallel_presets", None)
-        return expected == recipe
+                                           preserve_base_dependencies=meta.get("preserve_base_dependencies", False),
+                                           legacy_made=legacy_made)
+
+        def matches(expected):
+            if expected == recipe:
+                return True
+            # Pre-notice routes already had this identical graph, but did not
+            # record terminal omissions. Preserve their original bytes/profiles.
+            omissions = expected["compose"].get("omitted_parallel_presets", [])
+            remaining = [row for row in omissions if row["reason"] != "terminal-anchor"]
+            if remaining:
+                expected["compose"]["omitted_parallel_presets"] = remaining
+            else:
+                expected["compose"].pop("omitted_parallel_presets", None)
+            return expected == recipe
+
+        # A route sealed by the previous assembly (before a declared name this
+        # graph made was appended at this cycle's path) is still the exact
+        # registry-derived subgraph it declares; accept either assembly.
+        return matches(assembled(False)) or matches(assembled(True))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         return False
 
