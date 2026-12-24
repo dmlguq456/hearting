@@ -56,7 +56,7 @@ class Fixture(unittest.TestCase):
                 "XDG_CONFIG_HOME": "xdg-config", "XDG_DATA_HOME": "xdg-data",
                 "HARNESS_STATE_ROOT": "harness-state", "HARNESS_DATA_ROOT": "harness-data",
                 "AGENT_RUNTIME_ROOT": "runtime", "CODEX_HOME": "home/.codex",
-                "CLAUDE_CONFIG_DIR": "home/.claude"}.items():
+                "CLAUDE_CONFIG_DIR": "home/.claude", "AGENT_ARTIFACT_ROOT": "artifacts"}.items():
             os.environ[key] = str(self.root / value)
         (self.root / "jobs.log").touch()
         os.environ["AGENT_DISPATCH_JOBS"] = str(self.root / "jobs.log")

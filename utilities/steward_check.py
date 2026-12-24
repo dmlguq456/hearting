@@ -205,16 +205,18 @@ def _relations() -> list[dict]:
 
 
 def _role_held(harness: str, session_id: str) -> dict:
-    """``{"held", "reason", "successor"}`` from the confirmed role relations (no herdr call)."""
+    """``{"held", "reason", "successor"}`` from the confirmed role relations (no herdr call); a held
+    role also lists ``origins``, the sessions its relations were first chosen in."""
     try:
         relations = _relations()
     except Exception:  # noqa: BLE001 - unknown authority never retires a duty
         return {"held": True, "reason": None, "successor": None}
-    for relation in relations:
-        holder = relation.get("holder") or {}
-        if relation.get("released") is not True and (
-                holder.get("harness"), holder.get("sid")) == (harness, session_id):
-            return {"held": True, "reason": None, "successor": None}
+    held = [relation for relation in relations if relation.get("released") is not True and (
+        (relation.get("holder") or {}).get("harness"),
+        (relation.get("holder") or {}).get("sid")) == (harness, session_id)]
+    if held:
+        return {"held": True, "reason": None, "successor": None,
+                "origins": [(relation.get("origin") or {}).get("sid") for relation in held]}
     for relation in relations:
         origin = relation.get("origin") or {}
         holder = relation.get("holder") or {}
@@ -1934,6 +1936,20 @@ def _changes(previous, current: str):
     return "none" if count == 0 else count
 
 
+def goal_lines(session_ids) -> list[str]:
+    """At most two goal documents the steward's recent launches pointed at, one line each."""
+    try:
+        import goal_line
+        import work_intent
+        goals = goal_line.recent_goals(session_ids)
+        if not goals:
+            return []
+        t = work_intent.ui_translator()
+        return [goal_line.line(goal, root, t) for goal, root in goals]
+    except Exception:  # noqa: BLE001 - the check is the same without them
+        return []
+
+
 def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=None) -> int:
     out = sys.stdout if out is None else out
     now = _now() if now is None else now
@@ -1979,7 +1995,10 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     if line:
         print(line + names, file=out)
     actions = next_actions(seen, waiting_since, now)
+    goals = goal_lines([session_id, *role.get("origins", ())])
     if not targets and not actions:
+        for text in goals:
+            print(text, file=out)
         print("hint=nothing to supervise; tidy finished sessions and release with "
               "peer-steward steward off", file=out)
         return 0
@@ -1997,6 +2016,8 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     waiting = waiting_targets(seen, waiting_since, now) if flagged else []
     if waiting:
         print("waiting=" + ",".join(waiting), file=out)
+    for text in goals:                                    # right above what to do next
+        print(text, file=out)
     for action in actions:
         print(f"next={action}", file=out)
     if actions:
