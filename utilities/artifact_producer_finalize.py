@@ -736,7 +736,7 @@ def _look_at_own_campaign(root: Path, cycle_id: str) -> None:
         record = read_cycle_record(root, cycle_id)
         if record is None or record.get("state") != "open" or record.get("deleted_at"):
             return
-        import artifact_producer_cycle_ops as places  # lazy: it imports this module
+        import artifact_producer_cycle_ops as places  # lazy: only a first close needs it
         if not places._places_hold(root, {record["campaign_id"]}, []):
             places.reconcile_root(root)
     except Exception:  # noqa: BLE001 -- finding a hand-made change never fails the close
