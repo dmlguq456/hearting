@@ -1061,9 +1061,18 @@ def _has_word(title: str, word: str) -> bool:
                      + r"(?=$|[^a-z0-9가-힣]|[과와](?:\s|$))", title) is not None
 
 
+# A heading that says what the work did not do ("못 한 것", "확인하지 못한 것", "남는 한계"). Its lines are
+# shown as the report wrote them and never judged: the result line reads the same with or without them.
+_UNDONE_HEADING = re.compile(
+    r"못\s?(?:한|하는)\s*것|(?:확인|실행)\s*못\s*함|미확인|실패하거나|남는\s*(?:것|한계|위험)"
+    r"|(?:확인하지|실행하지|돌리지|검증하지)\s*(?:못\s?한|못했|않은|못)")
+
+
 def _section_field(title: str, *, numbered: bool) -> str | None:
     number = _NUMBER.match(title)
     lowered = (title[number.end():] if number else title).lower()
+    if _UNDONE_HEADING.match(lowered):
+        return "undone"
     # A finding or historical narrative can mention checks without being the
     # report's checks section. Only a heading that names the field qualifies.
     if re.match(r"(?:실행한|돌린|수행한)\s*것(?:$|[\s(·:—-])", lowered):
@@ -1332,9 +1341,9 @@ def _verified_summary(lines, t):
     commands = [line for line in lines if _COMMAND_LINE.search(line.strip())]
     prose = [line for line in lines if line not in commands]
     if not commands:
-        return _joined(lines, MAX_CHECKS_CHARS) or t("completion.no_checks")
+        return _joined(lines, MAX_CHECKS_CHARS)
     if any(_BEFORE_FIX.search(line) for line in commands):
-        return _joined([t("completion.no_checks"), *prose], MAX_CHECKS_CHARS)
+        return _joined([t("completion.command_checks_in_report", count=len(commands)), *prose], MAX_CHECKS_CHARS)
     passed = failures = 0
     for line in commands:
         words = [match.group(0).lower() for match in _COMMAND_RESULT.finditer(_unnegated(line))]
@@ -1552,7 +1561,8 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None) -> str:
+                       publication=None, owner=None, tier_notes=None, same_model=None, leg_items=None,
+                       review=None, correction=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1571,6 +1581,11 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `leg_items` (`route_plan.route_leg_items`) is what the leg's items files say about its `done_when`;
     an unmet or unconfirmed item and a result the plan left to `later` lead the remaining-work line, and
     the request's own `done` sentence is shown under the intent when the summary has room for it.
+    `review` (`dispatch_terminal_commit._review_need`) says whether an independent review is still called
+    for and `correction` is the command that gives this same work a fix. Both take only the room the
+    summary leaves, so neither pushes the artifact path out; what is not known adds no line.
+    A field the report does not state adds no line either; a report that yields neither checks nor a
+    remaining-work section is named as one to read.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1614,18 +1629,20 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(cost_line(cost, t))
     degraded = _review_degraded(route_file)
     runtime_rest = _runtime_remaining(route, t, leg_items)
-    if sections:
-        if sections.get("changed"):
-            lines.append(t("completion.changed", items=_joined(sections["changed"])))
-        checks = _verified_summary(sections.get("verified") or [], t)
+    if sections.get("changed"):
+        lines.append(t("completion.changed", items=_joined(sections["changed"])))
+    checks = _verified_summary(sections.get("verified") or [], t)
+    if checks:
         lines.append(t("completion.checks", items=checks))
-        rest = runtime_rest + [line for field in ("remaining", "limits", "follow_up") for line in sections.get(field) or []
-                               if not is_publication_line(line) and not (runtime_rest and _is_none_item(line))]
-        lines.append(t("completion.remaining", items=_joined(rest, MAX_REMAINING_CHARS) or t("completion.no_remaining")))
-    else:
+    judged, undone = ([line for field in fields for line in sections.get(field) or [] if not is_publication_line(line)]
+                      for fields in (("remaining", "limits", "follow_up"), ("undone",)))
+    if not checks and not judged:
         lines.append(t("completion.unreadable"))
-        if runtime_rest:
-            lines.append(t("completion.remaining", items=_joined(runtime_rest, MAX_REMAINING_CHARS)))
+    rest = _joined(runtime_rest + [line for line in judged + undone if not (runtime_rest and _is_none_item(line))],
+                   MAX_REMAINING_CHARS)
+    if rest:
+        lines.append(t("completion.remaining", items=rest))
+    next_at = len(lines)
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
     if same_model:
@@ -1646,6 +1663,11 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     artifact = t("completion.artifact", path=primary) if primary else t("completion.no_artifact")
     lines.append(artifact + (" · PR " + " ".join(prs) if prs else ""))
     rendered = "\n".join(line for line in lines if line.strip())
+    for line in (_review_line(review, t), t("completion.correct", command=correction) if correction else ""):
+        if line and len(line) <= MAX_SUMMARY_CHARS - len(rendered) - 1:
+            lines.insert(next_at, line)
+            next_at, tier_at = next_at + 1, tier_at + 1
+            rendered = "\n".join(line for line in lines if line.strip())
     tier_line = _tier_note_line(tier_notes, t, MAX_SUMMARY_CHARS - len(rendered) - 1) if tier_notes else ""
     if tier_line:
         lines.insert(tier_at, tier_line)
@@ -1655,6 +1677,27 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.insert(1 + bool(goal), asked_done)       # right under the head and the intent
         rendered = "\n".join(line for line in lines if line.strip())
     return rendered[:MAX_SUMMARY_CHARS].rstrip() + "\n" + _results_tables(text)
+
+
+# Up to this many product lines made at one of these tiers, the tool itself says no independent review is
+# called for (the person's choice, 2026-12-24); a session says so only when it wants another.
+REVIEW_FREE_LINES = 50
+REVIEW_FREE_PROFILES = ("deep", "top")
+
+
+def _review_line(review, t) -> str:
+    """The one line about an independent review: it passed inside this work, it is not run for a change
+    this small, or there is none yet. "" when `review` is None (not known, or nothing to review)."""
+    if not isinstance(review, dict):
+        return ""
+    if review.get("passed"):
+        return t("completion.review_passed")
+    lines, profile = review.get("lines"), review.get("profile")
+    if not isinstance(lines, int) or isinstance(lines, bool):
+        return ""
+    if lines <= REVIEW_FREE_LINES and profile in REVIEW_FREE_PROFILES:
+        return t("completion.review_not_run", count=lines, profile=profile)
+    return t("completion.review_none_yet", count=lines)
 
 
 def _runtime_remaining(route, t, leg_items) -> list:
