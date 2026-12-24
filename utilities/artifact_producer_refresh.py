@@ -249,8 +249,11 @@ def _refreshed_document(root: Path, record: Mapping[str, Any], document: Mapping
         elif row.get("content_digest") != digest or row.get("byte_size") != size:
             changes["modified"].append(rel)
     removable_set = None if removable is None else set(removable)
+    bundled = tuple(path + "/" for path in _manifest_bundle_directories(document))
     for rel in sorted(declared):
+        # A file in a bundle is not looked for one by one, so a row of its own there says nothing is gone.
         if (rel not in present and rel not in deleted and not _outside_inclusion_rule(rel)
+                and not rel.startswith(bundled)
                 and not any(tree.own(rel) for tree in unsettled)
                 and not _excluded_by_roots(rel, excluded_roots)
                 and (removable_set is None or rel in removable_set)):

@@ -865,8 +865,10 @@ class ResumedBundleReadTests(F.ProducerTestBase):
 class ManyFilesFolderTests(F.ProducerTestBase):
     """A folder whose files would take 2,000 manifest rows is one bundle, whatever its name (§47 D-139)."""
 
-    def opened(self, files, many=10):
-        """An open cycle with a report and `files` (path below artifacts/ -> bytes), closed route and all."""
+    def opened(self, files, many=10, evidence=None):
+        """An open cycle with a report and `files` (path below artifacts/ -> bytes), closed route and all.
+
+        `evidence` is the one of them the route's last step is closed on."""
         patched = mock.patch.object(B, "MANY_ROWS", many)
         patched.start()
         self.addCleanup(patched.stop)
@@ -879,7 +881,13 @@ class ManyFilesFolderTests(F.ProducerTestBase):
         self.cycle_id, self.cycle = result["cycle_id"], Path(result["cycle_dir"])
         for name, data in {"report.md": b"report\n", **files}.items():
             self.write_output(result, name, data)
-        self.close(route, route_file)
+        self.route_ = route
+        if evidence is None:
+            return self.close(route, route_file)
+        (node,) = [node for node in route["nodes"] if node.get("terminal") is True]
+        self.assertEqual(node.get("dispatch_depth", 0), 0)
+        F.R.write_completion_marker(route, node, node["id"], self.cycle / "artifacts" / evidence)
+        F.R.close_route(route, route_file, commit="a" * 40, summary="evidence in the cycle")
 
     @staticmethod
     def flat(folder, count, suffix="png"):
@@ -894,6 +902,9 @@ class ManyFilesFolderTests(F.ProducerTestBase):
     def sealed(self, **kwargs):
         """Close; (paths of the file rows, folders of the bundles), after the sealed files were verified."""
         self.assertEqual(self.finalize(**kwargs)["status"], "sealed")
+        return self.recorded()
+
+    def recorded(self):
         document = self.document()
         self.assertEqual(L.verify_artifact_revisions(document, self.cycle), ())
         bundles = {row["artifact_id"]: row["title"] for row in document["artifacts"] if row["type"] == "directory-bundle"}
@@ -937,6 +948,96 @@ class ManyFilesFolderTests(F.ProducerTestBase):
         self.opened({**self.flat("raw-results", 12), "raw-results/summary.txt": b"what it means"})
         self.assertEqual(self.sealed(primary="artifacts/raw-results/summary.txt"),
                          ({"report.md", "raw-results/summary.txt"}, ["raw-results"]))
+
+    def sealed_on_evidence_in_a_bundle(self):
+        """A closed cycle whose evidence is in the bundle `test_logs`, with a row of its own there."""
+        self.opened({"spec/prd.md": b"# v1\n", **self.flat("test_logs", 2000), "test_logs/test_report.md": b"ok\n"},
+                    many=B.MANY_ROWS, evidence="test_logs/test_report.md")
+        self.listed = {"report.md", "spec/prd.md", "test_logs/test_report.md"}
+        self.assertEqual(self.sealed(), (self.listed, ["test_logs"]))
+
+    def test_a_cycle_with_a_row_in_a_bundle_is_brought_up_to_date_when_it_is_closed_again(self):
+        self.sealed_on_evidence_in_a_bundle()
+        (self.cycle / "artifacts/spec/prd.md").write_bytes(b"# v2\n")
+        answer = self.finalize()
+        self.assertEqual((answer["refreshed"], answer["changes"]["modified"], answer["changes"]["removed"]),
+                         (True, ["artifacts/spec/prd.md"], []))
+        self.assertEqual(self.recorded(), (self.listed, ["test_logs"]))
+
+    def test_a_cycle_with_a_row_in_a_bundle_can_publish_its_corrected_spec(self):
+        self.sealed_on_evidence_in_a_bundle()
+        (self.cycle / "artifacts/spec/prd.md").write_bytes(b"# v2\n")
+        self.assertEqual(P.admit_shared(self.root, cycle_id=self.cycle_id, kind="spec", source="spec", key="many-files",
+                                        allow_new_reference=True)["status"], "admitted")
+        self.assertEqual(self.recorded(), (self.listed, ["test_logs"]))
+
+    def test_a_route_that_continues_a_cycle_with_a_row_in_a_bundle_records_what_it_changed(self):
+        self.sealed_on_evidence_in_a_bundle()
+        follow = F.R.build_continuation_route(self.route_, resume_from_node="inline", requested_boundary="inline",
+                                              reason="follow-up", artifact_root=self.root)
+        follow_file = F.R.canonical_route_path(self.root, follow["route_id"])
+        F.R.publish_continuation_route(follow, self.route_, follow_file)
+        self.assertTrue(F.R.bind_continuation_cycle(self.root, self.route_, follow)["bound"])
+        (self.cycle / "artifacts/report.md").write_bytes(b"corrected by the next route\n")
+        self.close(follow, follow_file)
+        self.assertTrue(self.finalize()["refreshed"])
+        self.assertEqual(self.recorded(), (self.listed, ["test_logs"]))
+        self.assertIn(follow["route_id"], [row["route_id"] for row in self.document()["routes"]])
+
+    def test_a_primary_in_raw_results_does_not_keep_the_cycle_from_being_brought_up_to_date(self):
+        self.opened({**self.flat("raw-results", 3), "raw-results/summary.txt": b"what it means"})
+        self.sealed(primary="artifacts/raw-results/summary.txt")
+        (self.cycle / "artifacts/report.md").write_bytes(b"corrected\n")
+        self.assertTrue(self.finalize()["refreshed"])
+        self.assertEqual(self.recorded(), ({"report.md", "raw-results/summary.txt"}, ["raw-results"]))
+
+    def test_raw_results_in_a_folder_of_many_files_can_be_deleted_after_approval_alone(self):
+        self.opened({**self.flat("dev_logs", 12), **self.flat("dev_logs/x/raw-results", 5, "npz")})
+        rows, bundles = self.sealed()
+        self.assertEqual((rows, bundles), ({"report.md", *self.flat("dev_logs", 12)}, ["dev_logs/x/raw-results"]))
+        self.tree = B.scan_tree(self.cycle, "artifacts/dev_logs/x/raw-results")
+        RetiredTreeRefreshTests.mark(self)
+        shutil.rmtree(self.cycle / "artifacts/dev_logs/x")
+        (retired,) = self.finalize()["changes"]["retired"]
+        self.assertEqual((retired["path"], retired["files"]), ("artifacts/dev_logs/x/raw-results", 5))
+        self.assertEqual(self.recorded()[1], ["dev_logs/x/raw-results"])
+
+    def test_a_cycle_that_would_keep_no_row_lists_the_folder_of_the_primary_it_chooses(self):
+        for files, listed, bundles in (
+                (self.flat("tmp", 12), self.flat("tmp", 12), []),
+                ({**self.flat("dev_logs", 12), "dev_logs/notes.md": b"n", **self.flat("dev_logs/runs", 12)},
+                 {**self.flat("dev_logs", 12), "dev_logs/notes.md": b"n"}, ["dev_logs/runs"]),
+                # Another file keeps a row, so the chosen primary may go into the bundle.
+                ({**self.flat("dev_logs/runs", 12), "dev_logs/runs/notes.md": b"n", "dev_logs/run.log": b"l"},
+                 {"dev_logs/run.log": b"l"}, ["dev_logs/runs"])):
+            with self.subTest(sorted(files)[-1]):
+                self.opened(files)
+                (self.cycle / "artifacts/report.md").unlink()
+                self.assertEqual(self.sealed(), (set(listed), bundles))
+
+    def test_what_a_person_opens_is_a_document_and_a_table_is_not(self):
+        for name, document in (("index.htm", True), ("final.docx", True), ("Slides.PPTX", True),
+                               ("table.xlsx", False), ("table.csv", False)):
+            with self.subTest(name):
+                self.opened({**self.flat("deliver", 12), f"deliver/{name}": b"x"})
+                rows, bundles = self.sealed()
+                self.assertEqual((f"deliver/{name}" in rows, bundles), (document, [] if document else ["deliver"]))
+
+    def test_a_folder_that_goes_away_before_the_lock_does_not_fail_the_close(self):
+        self.opened(self.flat("tmp", 12))
+        real, looks = P._prescan_cycle, []
+
+        def looked(*args, **kwargs):
+            scan = real(*args, **kwargs)
+            looks.append(scan)
+            if len(looks) == 1:
+                self.assertEqual([tree.directory for tree in scan.bundles], ["artifacts/tmp"])
+                shutil.rmtree(self.cycle / "artifacts/tmp")
+            return scan
+
+        with patch_split(P, "_prescan_cycle", side_effect=looked):
+            self.assertEqual(self.sealed(), ({"report.md"}, []))
+        self.assertEqual(len(looks), 2)
 
     def test_a_cycle_of_pictures_alone_keeps_the_ones_a_reader_can_open(self):
         self.opened({**self.flat("pictures", 12), **self.flat("tmp", 12)})

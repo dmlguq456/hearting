@@ -297,11 +297,17 @@ def _observe_marker_directory(directory: Path, path: Path, marker_observations: 
     return observation[0]
 
 
+def _primary_among(rows: Sequence[str]) -> Optional[str]:
+    """The file a close with a row for each of these would choose as its primary."""
+    in_close_order = sorted(rows, key=lambda rel: [(1, part) for part in rel.split("/")[:-1]] + [(0, rel)])
+    return _choose_primary([(rel, None) for rel in in_close_order], None)
+
+
 def _rows_to_keep(rows: Sequence[str], primary: Optional[str]) -> List[str]:
     """The files whose folders are no bundle for the number of their files (§47 D-139): what a reader opens.
 
     That is a document outside the byproduct folders, and the primary: the one the close names, or else the
-    one it would choose.  Kept in a bundle with a row of its own, a document corrected after the close would
+    one it would choose outside those folders.  Kept in a bundle with a row of its own, a document corrected after the close would
     break the bundle's digest.  Publishing a spec reads the rows of `artifacts/spec/` one by one."""
     def aside(rel: str) -> bool:
         return any(map(is_byproduct_folder, rel.split("/")[1:-1]))
@@ -310,8 +316,7 @@ def _rows_to_keep(rows: Sequence[str], primary: Optional[str]) -> List[str]:
             or rel.lower().endswith(DOCUMENT_SUFFIXES) and not aside(rel)]
     if primary:
         return [*kept, primary if primary.startswith("artifacts/") else "artifacts/" + primary]
-    in_close_order = sorted(rows, key=lambda rel: [(1, part) for part in rel.split("/")[:-1]] + [(0, rel)])
-    chosen = _choose_primary([(rel, None) for rel in in_close_order], None)
+    chosen = _primary_among(rows)
     return [*kept, chosen] if chosen and not aside(chosen) else kept
 
 
@@ -326,7 +331,8 @@ def _scan_directory_bundles(directory: Path, *, selected_out: Optional[List[str]
 
     The first close of a cycle gives `kept`, the digests an earlier one read, and a background one `stop`,
     which ends the read as `BUNDLE_READ_STOPPED`.  A folder chosen for the number of its files that cannot
-    be read as one tree is left to the file rows it would have had, so choosing it refuses no close.
+    be read as one tree is left to the file rows it would have had, so choosing it refuses no close.  When no
+    file would have a row, the primary the close would choose keeps its folder listed.
     """
     try:
         def prune(path: Path) -> bool:
@@ -336,11 +342,20 @@ def _scan_directory_bundles(directory: Path, *, selected_out: Optional[List[str]
 
         trees: Dict[str, artifact_directory_bundle.Tree] = {}
         left_out: List[str] = []
+        rows: List[str] = []
+
+        def keep(taken: Sequence[str]) -> List[str]:
+            rows[:] = taken
+            return [*left_out, *_rows_to_keep(taken, primary)]
+
         while True:
             selected = artifact_directory_bundle.select_outermost(
                 Path(directory) / "artifacts", prune_directory=prune,
-                takes_row=lambda rel: not _outside_inclusion_rule(rel),
-                keep_rows=lambda rows: [*left_out, *_rows_to_keep(rows, primary)])
+                takes_row=lambda rel: not _outside_inclusion_rule(rel), keep_rows=keep)
+            covered = tuple(folder + "/" for folder in selected)
+            if rows and all(rel.startswith(covered) for rel in rows):
+                left_out.append(_primary_among(rows))
+                continue
             if selected_out is not None:
                 selected_out[:] = selected
             for rel in selected:
@@ -385,7 +400,7 @@ def _bundle_inventory_holds(directory: Path, tree: artifact_directory_bundle.Tre
         expected.append((leaf.path, "file", tuple(leaf.fingerprint)))
     try:
         actual = artifact_directory_bundle.scan_inventory(directory, tree.directory)
-    except artifact_directory_bundle.DirectoryBundleError:
+    except (artifact_directory_bundle.DirectoryBundleError, OSError):      # OSError: the folder is gone
         return False
     return actual == tuple(sorted(expected, key=lambda row: row[0].encode("utf-8")))
 
@@ -562,11 +577,9 @@ def _publish_bundle_descriptors(root: Path, cycle_id: str, cycle_directory: Path
     folders = [tree.directory for tree in trees]
     for row in list(old_rows):
         # An earlier close that did not finish bundled this folder for the number of its files, and now its
-        # files have rows, or it is in the bundle of a folder above.  The descriptor made then goes, if it is
-        # still the one that was made.
+        # files have rows.  The descriptor made then goes, if it is still the one that was made.
         folder = str(row.get("directory"))
-        if folder not in folders and (folder.rsplit("/", 1)[-1] != "raw-results"
-                                      or any(folder.startswith(above + "/") for above in folders)):
+        if folder not in folders and folder.rsplit("/", 1)[-1] != "raw-results":
             _drop_unused_descriptor(cycle_directory, row)
             old_rows.remove(row)
     if not trees:

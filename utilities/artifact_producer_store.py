@@ -204,7 +204,7 @@ RECORD_SEGMENTS = frozenset({"dev_logs", "test_logs", "evidence", "versions"}) |
 # `checkpoints*` name counts (`is_byproduct_folder`).  `outputs` is not here: readers show what is in it.
 BYPRODUCT_SEGMENTS = RECORD_SEGMENTS | frozenset({
     "raw-results", "checkpoints", "ckpt", "logs", "runs", "stdout", "stderr", "cache", "tmp", "scratch"})
-DOCUMENT_SUFFIXES = (".md", ".html", ".pdf")
+DOCUMENT_SUFFIXES = (".md", ".html", ".htm", ".pdf", ".docx", ".pptx")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 

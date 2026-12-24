@@ -370,12 +370,14 @@ The first close registers any other folder below `artifacts/` the same way when 
 more of its files would each take a manifest row, counted from the innermost folder out;
 a folder below it that is already a bundle counts as one. Hidden and temporary files are
 not counted, and are in the bundle. A folder stays listed file by file while it holds a
-link, a self-excluded directory or a name no bundle can hold, the primary, a file of
-`artifacts/spec/`, or a `.md`, `.html` or `.pdf` document. A document in a byproduct
-folder (`BYPRODUCT_SEGMENTS` in `utilities/artifact_producer_store.py`: `dev_logs/`,
-`test_logs/`, `evidence/`, `logs/`, `runs/`, `checkpoints*/` and the like) does not
-prevent it. A folder that cannot be read as one tree is listed file by file too, so this
-refuses no close. A cycle that is already closed keeps the rows it has.
+link, a self-excluded directory or a name no bundle can hold, a `raw-results` bundle, the
+primary, a file of `artifacts/spec/`, or a document (`.md`, `.html`, `.htm`, `.pdf`,
+`.docx`, `.pptx`). A document in a byproduct folder (`BYPRODUCT_SEGMENTS` in
+`utilities/artifact_producer_store.py`: `dev_logs/`, `test_logs/`, `evidence/`, `logs/`,
+`runs/`, `checkpoints*/` and the like) does not prevent it; nor does a primary there that
+the close picked by itself, as long as some other file keeps a row. A folder that cannot
+be read as one tree is listed file by file too, so this refuses no close. A cycle that
+is already closed keeps the rows it has.
 Compose shows the capability's default bucket as the output folder.
 Payload paths retain valid UTF-8 names, so report images and audio with Korean
 filenames remain in checkpoint and sealed manifests.

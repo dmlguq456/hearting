@@ -294,14 +294,21 @@ class ManyRowsTests(unittest.TestCase):
     def test_a_bundle_below_a_folder_counts_as_one_row_in_it(self):
         with unittest.mock.patch.object(B, "MANY_ROWS", 10):
             self.fill("dev_logs/a/runs", 12)
-            self.fill("dev_logs/b/raw-results", 40)
+            self.fill("dev_logs/b/runs", 40)
             self.fill("dev_logs", 7)
-            self.assertEqual(self.selected(), ("artifacts/dev_logs/a/runs", "artifacts/dev_logs/b/raw-results"))
+            self.assertEqual(self.selected(), ("artifacts/dev_logs/a/runs", "artifacts/dev_logs/b/runs"))
             self.fill("dev_logs/a", 1)                                     # 7 + (1 + the bundle) + the bundle = 10
             self.assertEqual(self.selected(), ("artifacts/dev_logs",))
             # A name that sorts between a folder and what is in it does not hide the nesting.
             self.fill("dev_logs-2/runs", 10)
             self.assertEqual(self.selected(), ("artifacts/dev_logs", "artifacts/dev_logs-2/runs"))
+
+    def test_raw_results_keeps_a_bundle_of_its_own_in_a_folder_of_many_files(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            self.fill("dev_logs", 12)
+            self.fill("dev_logs/x/raw-results", 3)
+            self.fill("dev_logs/y", 12)
+            self.assertEqual(self.selected(), ("artifacts/dev_logs/x/raw-results", "artifacts/dev_logs/y"))
 
     def test_the_payload_root_and_the_place_of_descriptors_are_never_a_bundle(self):
         with unittest.mock.patch.object(B, "MANY_ROWS", 10):

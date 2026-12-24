@@ -183,14 +183,15 @@ def _validate_totals(body: Mapping[str, Any]) -> None:
 def _with_many_rows(rows: Sequence[str], bundles: Iterable[str], apart: Iterable[str]) -> List[str]:
     """`bundles`, and every folder that would still take `MANY_ROWS` rows, counted from the innermost one out.
 
-    A bundle takes one row in the folder above it, and belongs to that folder's tree once that is a bundle too.
-    A folder that holds a path of `apart`, or is one, never is."""
+    A folder found here takes one row in the folder above it, and belongs to that one's tree once it is found too.
+    One that holds a path of `apart` or of `bundles`, or is one, is not: `raw-results` keeps a descriptor of its
+    own, the one an approved deletion names (§47 D-137)."""
     def over(path: str) -> List[str]:
         return [path[:index] for index, char in enumerate(path) if char == "/"]
 
-    closed = {folder for path in apart for folder in (path, *over(path))}
     found = set(bundles)
-    count = Counter(path.rpartition("/")[0] for path in (*rows, *found))
+    closed = {folder for path in (*apart, *found) for folder in (path, *over(path))}
+    count = Counter(path.rpartition("/")[0] for path in rows)
     folders = {folder for path in count for folder in (path, *over(path))}
     for folder in sorted(folders, key=lambda path: path.count("/"), reverse=True):
         many = count[folder] >= MANY_ROWS and folder not in closed
