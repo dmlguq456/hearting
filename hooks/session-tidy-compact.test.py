@@ -237,6 +237,8 @@ class CompactHookTest(unittest.TestCase):
         self.assertEqual(sub.returncode, 2)
         self.assertEqual(sub.stdout, "partial ledger output\n")
 
+    HOOK_LINE = "one line the shared compaction hook printed"
+
     def _opencode_fixture(self, scenario, extra_env=None):
         """Run the real plugin against a fake v1 client; a python3 shim records every helper call."""
         if not shutil.which("node"):
@@ -247,7 +249,7 @@ class CompactHookTest(unittest.TestCase):
         fake_bin.mkdir()
         calls = self.root / f"calls-{scenario}.jsonl"
         instructions = self.root / "instructions.txt"
-        instructions.write_text(st.COMPACT_CARD_INSTRUCTIONS + "\n", encoding="utf-8")
+        instructions.write_text(self.HOOK_LINE + "\n", encoding="utf-8")
         shim = fake_bin / "python3"
         shim.write_text(
             "#!/bin/sh\n"
@@ -415,7 +417,7 @@ console.log(JSON.stringify(result))
         data, hooks = self._opencode_fixture("main")
         # Only what the shared hook prints is appended, to the main session alone (the
         # fixture's stand-in output is the instructions file).
-        self.assertEqual(data["output"], {"context": [st.COMPACT_CARD_INSTRUCTIONS],
+        self.assertEqual(data["output"], {"context": [self.HOOK_LINE],
                                           "prompt": "keep this prompt"})
         self.assertFalse(any(c[0] == "messages" for c in data["calls"]))
         calls = [h for h in hooks if h[0] == "worker-state-hook.py"]
