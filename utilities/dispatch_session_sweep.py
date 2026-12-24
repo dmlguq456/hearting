@@ -188,10 +188,15 @@ def _bounded_receipt_text(record: dict, lang: str | None = None) -> str:
 
 
 def _supervised(record: dict, storage_key: str, jobs, taker: tuple) -> dict:
-    """The mark of a completion ``taker`` gets as the supervisor of the session that held its job, else ``{}``."""
+    """The mark of a completion ``taker`` gets as the supervisor of the session that held its job, or of a run's end
+    notice it gets as the supervisor of the session that started the run, else ``{}``."""
     from dispatch_completion_join import JoinContractError, current_attempt_row
-    from dispatch_seat_handover import supervised_from
-    if jobs is None or storage_key == taker[1] or not is_completion_record(record):
+    from dispatch_seat_handover import supervised_end, supervised_from
+    if storage_key == taker[1]:
+        return {}
+    if not is_completion_record(record):
+        return supervised_end(record, taker)
+    if jobs is None:
         return {}
     try:
         row = current_attempt_row(Path(jobs), record["attempt_ids"][0])
@@ -201,7 +206,7 @@ def _supervised(record: dict, storage_key: str, jobs, taker: tuple) -> dict:
 
 
 def _supervised_line(record: dict, lang: str | None = None) -> str:
-    """Whose completion this was, under the receipt line of one its supervisor gets."""
+    """Whose completion or run's end this was, under the receipt line of one its supervisor gets."""
     from dispatch_seat_handover import SUPERVISED_KEY
     ended = record.get(SUPERVISED_KEY)
     return "\n  " + notice_text.text(
@@ -1705,7 +1710,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             return text
 
     def bound_notice_text(root, record):
-        text = _notice_text(root, record, run_state_cache)
+        text = _notice_text(root, record, run_state_cache) + _supervised_line(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1762,7 +1767,9 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
                 text = bound_notice_text(root, record)
                 markers.extend(line for line in text.splitlines()
                                if line.startswith("HEARTING_RECEIPT_V1 "))
-            notice_lines.append("- " + layout["routine_line"]
+            # Whose they were, once per ended session, under the one line they share.
+            whose = dict.fromkeys(_supervised_line(record, lang) for _root, record in layout["routine"])
+            notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
         if notice_lines:
             blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)

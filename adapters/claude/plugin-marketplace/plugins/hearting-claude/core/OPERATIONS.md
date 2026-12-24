@@ -3850,12 +3850,14 @@ goes to no later session. It also stays where it was while an end cannot be told
 so does one a later session of the seat wrote to an earlier one (the reply that accepts
 a card), a card, a line the runtime types itself, and a letter past the thirty days.
 
-With nobody left in the seat, a waiting letter, a request or its answer, and a finished
-job's completion go once to the one open session that supervises it (12-24,
-`dispatch_seat_handover.seat_supervisor`), under a line that names the session they were
-for; the sender's answer line names the supervisor, and a request takes it as its
-recipient once received. A supervisor that ended counts as the session its own seat went
-on to. With no such supervisor, or more than one, they wait as before.
+With nobody left in the seat, a waiting letter, a request or its answer, a finished
+job's completion, and the end of a run the session started itself (an experiment's final,
+a compute run's end, within the seven days a notice waits) go once to the one open session
+that supervises it (12-24, `dispatch_seat_handover.seat_supervisor`), under a line that
+names the session they were for; the sender's answer line names the supervisor, and a
+request takes it as its recipient once received. A supervisor that ended counts as the
+session its own seat went on to. With no such supervisor, or more than one, they wait as
+before.
 
 Ended means here that the session said so: each harness's end notice leaves one
 `session-end` row, with its reason and the machine's boot, on the session's own ledger. A
@@ -3871,7 +3873,7 @@ launched or only watches the other, and not by a worker that only waits for the 
 that launched it. The supervisor's own words, a discussion's, a notice that a letter is
 late, and a completion past the thirty days or without a time of its own stay where they
 were. What a window was handed stays its own when the first session is opened again. Being
-told gives no authority over the job. A question and a session's own notice go to no
+told gives no authority over the job. A question and a session's other notices go to no
 supervisor.
 
 A finished job's completion closes the same way thirty days after it was

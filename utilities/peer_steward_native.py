@@ -514,7 +514,9 @@ def _holds_back(outcome, root, storage, record, harness, sid) -> bool:
 
 def received_by_a_holder(root, storage, record, jobs) -> bool:
     """Whether this record must not be sent (again): a session that held its job has it. It is settled once that
-    session's model has answered. A notice or a question is looked for in its present recipient's conversation.
+    session's model has answered. A notice or a question is looked for in its present recipient's conversation, and a
+    run's end its supervisor is about to take also where it was before: the session it is kept for and those its seat
+    went on to.
 
     The record is looked for where that session keeps its own, by its harness and not the asking carrier's: a
     receiver, of any harness, may look before the session that handed the route on does. A copy its Codex queue
@@ -522,13 +524,21 @@ def received_by_a_holder(root, storage, record, jobs) -> bool:
     very moment counts as there, and the next look finds it read. What cannot be looked up proves nothing.
     """
     from dispatch_completion_join import JoinContractError, current_attempt_row
-    from dispatch_seat_handover import completion_recipient, job_sessions, record_recipient_binding, supervision_owners
+    from dispatch_seat_handover import (SUPERVISED_KEY, completion_recipient, job_sessions, record_recipient_binding,
+                                        seat_way, supervised_end, supervision_owners)
     from dispatch_session_sweep import _recipient_harness, is_completion_record
     if not is_completion_record(record):
         try:
-            pair = record_recipient_binding(record, storage, jobs=jobs,
-                                            harness=_recipient_harness(record.get("recipient_kind") or "") or "")
-            return pair is not None and pair[0] != "codex" and _has_completion(root, storage, None, record, jobs, *pair)
+            kept = _recipient_harness(record.get("recipient_kind") or "") or ""
+            pair = record_recipient_binding(record, storage, jobs=jobs, harness=kept)
+            if pair is None:
+                return False
+            if pair[0] != "codex" and _has_completion(root, storage, None, record, jobs, *pair):
+                return True
+            taken = supervised_end(record, pair)        # {} unless ``pair`` takes it as a supervisor
+            return bool(taken) and any(
+                _has_completion(root, storage, None, record, jobs, *one)
+                for one in {*(seat_way(storage, kept) or ()), tuple(taken[SUPERVISED_KEY].split(":", 1))})
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             return False
     try:

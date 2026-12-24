@@ -468,6 +468,10 @@ class NoticeWatcher:
                       if queue_socket else "")
             if queue_socket and not target:
                 raise CompletionError("notice-recipient-unavailable")
+            if queue_socket:
+                from dispatch_seat_handover import supervised_end
+                if supervised_end(record, ("codex", target)):
+                    return      # the runner tells a run's supervisor: its text says whose the run was
             retry_context = f"{storage_key}:{claim_epoch}:{target}"
             # Reclaim only after checking the live monotonic deadline.  The
             # old carrier's lease may still be valid, so a fresh watcher must
