@@ -46,6 +46,12 @@ MERGE_MUTATION_COMMANDS = (
 RUNTIME_PERMISSION_CONTEXT_ENV = "AGENT_OWNER_RUNTIME_PERMISSION_CONTEXT"
 # The push `task_publish_commands` grants, read back from a sealed launch's rules.
 _PUBLISH_PUSH = re.compile(r"git push origin HEAD:refs/heads/(\S+)")
+# A launch already takes minutes; a slow disk must not read as "no permission".
+_GIT_READ_SECONDS = 120
+
+
+class GitUnreadable(Exception):
+    """Git did not answer, which is not the same as Git answering "no"."""
 
 
 def worktree_mutating_write_scope(write_scope: str | None) -> bool:
@@ -57,7 +63,12 @@ def worktree_mutating_write_scope(write_scope: str | None) -> bool:
     )
 
 
-def worktree_git_dirs(worktree) -> tuple[Path, Path] | None:
+def _git_said(stderr) -> str:
+    """The first line git left: an exit status alone does not say whether it will happen again."""
+    return next(iter(str(stderr or "").strip().splitlines()), "")[:200]
+
+
+def worktree_git_dirs(worktree, said: list[str] | None = None) -> tuple[Path, Path] | None:
     """Resolve (git-dir, git-common-dir) for a worktree, or None if unprovable."""
     try:
         root = Path(worktree).resolve()
@@ -70,7 +81,9 @@ def worktree_git_dirs(worktree) -> tuple[Path, Path] | None:
             value = Path(result.stdout.strip())
             values.append(value.resolve() if value.is_absolute() else (root / value).resolve())
         return values[0], values[1]
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        if said is not None and (line := _git_said(getattr(exc, "stderr", ""))):
+            said.append(line)
         return None
 
 
@@ -91,14 +104,14 @@ def git_operation(worktree) -> str | None:
     return operation if known else None
 
 
-def git_operation_state(worktree) -> tuple[str | None, bool]:
+def git_operation_state(worktree, said: list[str] | None = None) -> tuple[str | None, bool]:
     """Return the observed operation and whether Git state was readable.
 
     Permission projection must fail closed when Git metadata cannot be read:
     treating an unreadable ``MERGE_HEAD`` as an idle worktree would widen the
     same owner session while its safety state is unknown.
     """
-    dirs = worktree_git_dirs(worktree)
+    dirs = worktree_git_dirs(worktree, said)
     if dirs is None:
         return None, False
     git_dir, _common = dirs
@@ -116,8 +129,10 @@ def git_operation_state(worktree) -> tuple[str | None, bool]:
 
 def runtime_permission_projection(args) -> dict[str, object]:
     """Project shared mutation/publication state for launch and same-session resume."""
-    operation, known = git_operation_state(getattr(args, "worktree", ""))
+    said: list[str] = []
+    operation, known = git_operation_state(getattr(args, "worktree", ""), said)
     unversioned = False
+    unread = ""
     if not known:
         try:
             from dispatch_contract import validated_unversioned_route
@@ -136,18 +151,25 @@ def runtime_permission_projection(args) -> dict[str, object]:
     authorized_commit = (
         getattr(args, "worker_type", None) == "owner" or stage_commit_enabled(args)
     )
-    return {
+    publish_scope = None
+    if not observation_only and not unversioned and getattr(args, "worker_type", None) == "owner":
+        try:
+            publish_scope = task_publish_scope(args)
+        except GitUnreadable as exc:
+            unread = str(exc)
+    projection = {
         "git_operation": operation,
         "git_state_known": known,
         "observation_only": observation_only,
         "may_commit": authorized_commit and not observation_only and not unversioned,
-        "task_publish_scope": (
-            task_publish_scope(args)
-            if not observation_only and not unversioned
-            and getattr(args, "worker_type", None) == "owner"
-            else None
-        ),
+        "task_publish_scope": publish_scope,
     }
+    if unread:
+        projection["git_unread"] = unread
+    if not known and said:
+        # Not compared: a Git directory found by neither reading stays a read-only launch.
+        projection["git_error"] = said[0]
+    return projection
 
 
 def capture_launch_permission_projection(args) -> dict[str, object]:
@@ -192,6 +214,17 @@ def assert_launch_permission_projection(args) -> dict[str, object]:
     current = runtime_permission_projection(args)
     if not isinstance(expected, dict):
         return current
+    unread = expected.get("git_unread") or current.get("git_unread")
+    if not unread and expected.get("git_state_known") != current.get("git_state_known"):
+        said = expected.get("git_error") or current.get("git_error")
+        unread = ": ".join(filter(None, ("git rev-parse --git-dir", said)))
+    if unread:
+        from dispatch_contract import DispatchContractError
+        raise DispatchContractError(
+            "git-state-unreadable",
+            f"could not read git in time ({unread}); nothing is known to have changed, "
+            "so run the same command again child_spawned=0",
+        )
     for axis in ("git_state_known", "git_operation", "observation_only", "may_commit",
                  "task_publish_scope"):
         before, after = expected.get(axis), current.get(axis)
@@ -406,45 +439,50 @@ def task_publish_scope(args) -> dict[str, str] | None:
         output_dir.relative_to(artifact_root_path)
     except ValueError:
         return None
-    try:
-        operation, known = git_operation_state(worktree)
-        if not known or operation is not None:
-            return None
-        branch = getattr(args, "sealed_publish_branch", None)
-        if branch is None:
-            branch = _checked_out_branch(worktree)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
-            return None
-        default_ref = subprocess.run(
-            ["git", "-C", str(worktree), "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-            text=True, capture_output=True, check=False, timeout=5,
-        )
-        base = (default_ref.stdout.strip()[len("origin/"):]
-                if default_ref.returncode == 0 and default_ref.stdout.strip().startswith("origin/")
-                else "main")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", base):
-            return None
-        if branch in {"HEAD", "main", "master", "develop", "trunk", base}:
-            return None
-        origin = subprocess.run(["git", "-C", str(worktree), "remote", "get-url", "origin"],
-                                text=True, capture_output=True, check=True, timeout=5)
-        if not origin.stdout.strip():
-            return None
-    except (OSError, subprocess.SubprocessError, ValueError):
+    said: list[str] = []
+    operation, known = git_operation_state(worktree, said)
+    if not known:
+        raise GitUnreadable(": ".join(["git rev-parse --git-dir", *said]))
+    if operation is not None:
+        return None
+    branch = getattr(args, "sealed_publish_branch", None)
+    if branch is None:
+        branch = _checked_out_branch(worktree)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+        return None
+    default_ref = _git_answer(worktree, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    base = default_ref[len("origin/"):] if default_ref.startswith("origin/") else "main"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", base):
+        return None
+    if branch in {"HEAD", "main", "master", "develop", "trunk", base}:
+        return None
+    if not _git_answer(worktree, "remote", "get-url", "origin"):
         return None
     return {"branch": branch, "base": base, "route_id": str(route["route_id"]),
             "artifact_root": str(artifact_root_path),
             "body_file": str(output_dir / "dev_logs" / "pr-description.md")}
 
 
+def _git_answer(worktree, *command) -> str:
+    """Git's output, or "" where it answers no (exit 1 or 2); otherwise it was not read."""
+    try:
+        result = subprocess.run(["git", "-C", str(worktree), *command], text=True,
+                                capture_output=True, check=False, timeout=_GIT_READ_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitUnreadable(f"git {' '.join(command)}: {type(exc).__name__}") from exc
+    if result.returncode not in (0, 1, 2):
+        line = f"git {' '.join(command)}: exit {result.returncode}"
+        raise GitUnreadable(": ".join(filter(None, (line, _git_said(result.stderr)))))
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def _checked_out_branch(worktree) -> str:
     """The branch whose tip is this worktree's HEAD, or "" for a detached HEAD."""
-    def git(*command):
-        return subprocess.run(["git", "-C", str(worktree), *command],
-                              text=True, capture_output=True, check=True, timeout=5).stdout.strip()
-    symbolic = git("symbolic-ref", "-q", "HEAD")
-    if (not symbolic.startswith("refs/heads/")
-            or git("rev-parse", "--verify", symbolic) != git("rev-parse", "HEAD")):
+    symbolic = _git_answer(worktree, "symbolic-ref", "-q", "HEAD")
+    if not symbolic.startswith("refs/heads/"):
+        return ""
+    head = _git_answer(worktree, "rev-parse", "-q", "--verify", "HEAD")
+    if not head or _git_answer(worktree, "rev-parse", "-q", "--verify", symbolic) != head:
         return ""
     return symbolic[len("refs/heads/"):]
 
