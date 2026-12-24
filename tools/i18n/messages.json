@@ -7338,6 +7338,10 @@
    "en": "Unsorted (provisional)",
    "ko": "분류 전 (임시)"
   },
+  "show.catch_up": {
+   "en": "Earlier pages the laptop had not received, sent now: {count}",
+   "ko": "앞서 맥북에 못 보낸 페이지를 이번에 함께 보냈습니다: {count}건"
+  },
   "show.check": {
    "en": "Server self-check: {ok}/{total} files served (the command's own requests, not the person's)",
    "ko": "서버 자체 확인: 파일 {ok}/{total}개 받아짐 (명령 자신의 요청, 사용자 요청 아님)"
@@ -7353,6 +7357,46 @@
   "show.earlier.head_dry": {
    "en": "{count} earlier hand-overs — dry run: nothing is sent or written",
    "ko": "지난 전달 {count}건 — 예행: 아무것도 보내거나 쓰지 않음"
+  },
+  "show.earlier.laptop.count.failed": {
+   "en": "not sent",
+   "ko": "못 보냄"
+  },
+  "show.earlier.laptop.count.gone": {
+   "en": "source gone",
+   "ko": "원본 없음"
+  },
+  "show.earlier.laptop.count.send": {
+   "en": "to send",
+   "ko": "보낼 것"
+  },
+  "show.earlier.laptop.count.sent": {
+   "en": "sent",
+   "ko": "보냄"
+  },
+  "show.earlier.laptop.failed": {
+   "en": "laptop: still not there",
+   "ko": "맥북: 이번에도 못 보냄"
+  },
+  "show.earlier.laptop.gone": {
+   "en": "laptop: not there, its source is gone or broken",
+   "ko": "맥북: 못 감, 원본이 없거나 깨짐"
+  },
+  "show.earlier.laptop.send": {
+   "en": "laptop: not there, will be sent",
+   "ko": "맥북: 못 감, 보낼 것"
+  },
+  "show.earlier.laptop.sent": {
+   "en": "laptop: sent now",
+   "ko": "맥북: 이번에 보냄"
+  },
+  "show.earlier.laptop.tell": {
+   "en": "laptop: there, Cairn is to be told",
+   "ko": "맥북: 갔음, 케언에 도착을 알릴 것"
+  },
+  "show.earlier.laptop.total": {
+   "en": "Not on the laptop: {count} ({registered} registered on Cairn): {counts}",
+   "ko": "맥북에 못 간 것 {count}건(케언에 등록된 것 {registered}건): {counts}"
   },
   "show.earlier.left": {
    "en": "{count} left: run the same command again to go on with them",
