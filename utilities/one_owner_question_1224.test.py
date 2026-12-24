@@ -119,6 +119,50 @@ class Seats(unittest.TestCase):
         rows = pm.emit_peer_context(endpoint(who), "PostToolUse", native_delivery=True, stream=io.StringIO())
         return [row["ref"] for row in rows or ()]
 
+    def send(self, target, body="a letter", *, resolves=None):
+        """The real send command: ``(exit code, its answer line, what it says on stderr)``."""
+        self.forget()
+        out, err = io.StringIO(), io.StringIO()
+        args = steward.argparse.Namespace(target=target, text=body, body_file=None, body_stdin=False, no_trailer=False,
+                                          ref=[], start_interrupted=False, force=False)
+        found = mock.patch.object(steward, "_resolve_address_name", return_value=(endpoint(resolves or OTHER), None))
+        with found if resolves else contextlib.nullcontext(), \
+             mock.patch.object(steward, "_current_session_identity", return_value=(OTHER[1], OTHER[0])), \
+             mock.patch.object(steward, "_current_shell_binding", return_value=(None, "")), \
+             mock.patch.object(steward, "_prompt_codex_native_owner", return_value=None), \
+             mock.patch.object(steward, "_prompt_codex_owner_conflict", return_value=False), \
+             mock.patch.object(pm, "deliver_pending_codex", return_value={"status": "queued", "reason": "held"}), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = steward.cmd_prompt(args)
+        return code, out.getvalue().strip(), err.getvalue().strip()
+
+    def letters(self):
+        return sorted(path.stem for path in pm._pending_dir().glob("*.json"))
+
+    def runner_pass(self, ref):
+        """One pass of the runner over the letter's duty, with its real close and its real notice to the sender."""
+        import peer_steward_native
+        import session_shell
+        from fleet.collectors import steward as census
+        self.forget()
+        store = peer_obligations.ObligationStore()
+        ends = lambda harness, sid, *_a, **_k: self.liveness(harness, sid)  # noqa: E731
+        with mock.patch.object(steward, "_pass_lifetime", side_effect=ends), \
+             mock.patch.object(peer_steward_native, "native_lifetime", side_effect=ends), \
+             mock.patch.object(census, "session_liveness", side_effect=ends), \
+             mock.patch.object(steward, "_current_shell_binding", return_value=(None, "")), \
+             mock.patch.object(session_shell, "deliver_pending", return_value={"ok": True}), \
+             mock.patch.object(pm, "deliver_pending_codex", return_value={"status": "queued", "reason": "held"}):
+            steward._resume_message_obligation(store.get("message-" + ref), store)
+        duty = store.get("message-" + ref)
+        return duty["state"], (duty["observation"] or {}).get("reason"), store.get("delay-" + ref) is not None
+
+    def after_the_rebuild_takes(self, who):
+        """``takes`` once the runner has rebuilt every list, so that nothing is missing from it only for being unlisted."""
+        self.forget()
+        pm.rebuild_recipient_index(pm._recipient_index_write_root())
+        return self.takes(who)
+
     def receive(self, ref, text, who):
         self.forget()
         self.assertEqual(pm.receive_peer_message(text, endpoint(who)), 0)
@@ -185,24 +229,121 @@ class LetterTest(Seats):
                 steward._resume_message_obligation(duty, store)
             deliver.assert_called_once_with(ref, "claude", "B")
 
-    def test_the_command_that_sends_it_says_it_is_on_its_way(self):
+    def test_a_send_to_an_ended_session_names_the_one_that_gets_it(self):
         for old, new in PAIRS:
             with self.fresh(old=old, new=new):
                 self.hand_on((old, "A"), (new, "B"))
-                out = io.StringIO()
-                args = steward.argparse.Namespace(target=old + ":A", text="a letter", body_file=None, body_stdin=False,
-                                                  no_trailer=False, ref=[], start_interrupted=False, force=False)
-                with mock.patch.object(steward, "_current_session_identity", return_value=(OTHER[1], OTHER[0])), \
-                     mock.patch.object(steward, "_current_shell_binding", return_value=(None, "")), \
-                     mock.patch.object(steward, "_prompt_codex_native_owner", return_value=None), \
-                     mock.patch.object(steward, "_prompt_codex_owner_conflict", return_value=False), \
-                     mock.patch.object(pm, "deliver_pending_codex", return_value={"status": "queued", "reason": "held"}), \
-                     contextlib.redirect_stdout(out):
-                    code = steward.cmd_prompt(args)
-                (path,) = pm._pending_dir().glob("*.json")
-                self.assertEqual((code, out.getvalue().split()[0]), (0, "prompted=queued"), out.getvalue())
-                self.assertIsNotNone(peer_obligations.ObligationStore().get("message-" + path.stem))
-                self.assertEqual(self.takes((new, "B")), [path.stem])
+                code, answer, said = self.send(old + ":A")
+                (ref,) = self.letters()
+                fields = dict(part.split("=", 1) for part in answer.split() if "=" in part)
+                self.assertEqual((code, fields["prompted"], fields["target"], fields["to_harness"], fields["ref"]),
+                                 (0, "queued", new + ":B", new, ref), answer)
+                self.assertIn("delivers ref=%s to %s:B once" % (ref, new), said)
+                self.assertNotIn(old + ":A", answer + said)
+                self.assertIsNotNone(peer_obligations.ObligationStore().get("message-" + ref))
+                self.assertEqual(self.takes((new, "B")), [ref])
+
+    def test_the_same_letter_sent_again_to_the_new_session_is_one_letter(self):
+        for old, new in PAIRS:
+            for first in ("while the old one worked", "after it ended", "to the new one first"):
+                with self.fresh(old=old, new=new, first=first):
+                    if first == "while the old one worked":
+                        self.assertEqual(self.send(old + ":A")[0], 0)
+                    self.hand_on((old, "A"), (new, "B"))
+                    if first == "after it ended":
+                        self.assertEqual(self.send(old + ":A")[0], 0)
+                    sent = self.send(new + ":B")
+                    if first == "to the new one first":
+                        sent = self.send(old + ":A")
+                    (ref,) = self.letters()
+                    self.assertEqual(sent[0], 0, sent)
+                    self.assertIn("ref=" + ref, sent[1])
+                    self.assertEqual(self.takes((new, "B")), [ref])
+
+    def test_a_session_that_ends_while_it_is_written_to_is_answered_for_the_same_way(self):
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                self.hand_on((old, "A"), (new, "B"))
+                look, calls = pm._seat_recipient, []
+
+                def not_yet(row, original, asker, read_context):   # the command's own look came just before the end
+                    calls.append(row)
+                    return original if len(calls) == 1 else look(row, original, asker, read_context)
+                with mock.patch.object(pm, "_seat_recipient", side_effect=not_yet):
+                    code, answer, said = self.send(old + ":A")
+                (ref,) = self.letters()
+                self.assertEqual((code, answer.split()[:2], pm._read_pending(ref)["to"]["session_id"]),
+                                 (0, ["prompted=queued", "target=%s:B" % new], "A"), answer)
+                self.assertIn("to %s:B once" % new, said)
+
+    def test_a_name_another_session_holds_now_is_refused_as_before(self):
+        """The first letter is the seat's; whoever has the name now gets nothing, and the answer says so."""
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                self.assertEqual(self.send("main-window", resolves=(old, "A"))[0], 0)
+                self.hand_on((old, "A"), (new, "B"))
+                (ref,) = self.letters()
+                self.assertEqual(self.send("main-window", resolves=(old, "C"))[:2],
+                                 (5, "prompted=unverified reason=target-identity-changed ref=" + ref))
+                self.assertEqual((self.letters(), self.owner(ref)), ([ref], (new, "B")))
+
+    # --- a letter some window was handed already
+    HANDED = (("codex", "queued", "native-queue-accepted"), ("claude", "queued", "claude-pty-prompt-submitted"),
+              ("claude", "unverified", "hook-context-inflight"), ("opencode", "queued", "context-api-accepted"))
+
+    def handed(self, who, state, receipt):
+        """A letter ``who`` was handed and never confirmed, and its duty."""
+        text, ref = self.write(who, body="handed over %s" % receipt)
+        steward._schedule_message_obligation(pm._read_pending(ref), "%s:%s" % who)
+        claim = {"rpc_claim": {"token": "0" * 32, "pid": 2 ** 22 + 1, "start": "1", "receipt": receipt,
+                               "recipient": {**endpoint(who), "pane_id": None}}} if state == "unverified" else {}
+        pm._save_pending(dict(pm._read_pending(ref), state=state, receipt=receipt, **claim))
+        return text, ref
+
+    def test_a_letter_the_old_window_was_handed_closes_with_it_and_its_sender_is_told(self):
+        """The old window may have read it, so the new one is not sent it a second time."""
+        for harness, state, receipt in self.HANDED:
+            for new in ("claude", "codex", "opencode"):
+                with self.fresh(harness=harness, receipt=receipt, new=new):
+                    old = (harness, "A")
+                    _text, ref = self.handed(old, state, receipt)
+                    self.hand_on(old, (new, "B"))
+                    self.assertEqual(self.owner(ref), old)
+                    self.assertEqual(self.after_the_rebuild_takes((new, "B")), [])
+                    self.assertEqual(self.runner_pass(ref), ("cancelled", "recipient-session-ended", True))
+
+    def test_a_letter_the_new_window_was_handed_is_its_own_until_that_one_ends(self):
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                _text, ref = self.write((old, "A"))
+                steward._schedule_message_obligation(pm._read_pending(ref), old + ":A")
+                self.hand_on((old, "A"), (new, "B"))
+                claim = pm.reserve_pending_herdr(ref, endpoint((new, "B")), receipt="hook-context-inflight")
+                self.assertIsNotNone(pm.begin_pending_write(claim, recipient=endpoint((new, "B"))))
+                pm._save_pending(dict(pm._read_pending(ref), state="queued", rpc_claim=None, receipt="submitted"))
+                self.assertEqual(self.owner(ref), (new, "B"))
+                self.assertEqual(self.runner_pass(ref)[0], "pending")
+                self.over.add("B")
+                self.assertEqual(self.owner(ref), (new, "B"))
+                self.assertEqual(self.runner_pass(ref), ("cancelled", "recipient-session-ended", True))
+
+    def test_a_letter_its_sender_was_told_did_not_arrive_goes_to_no_later_session(self):
+        for old, new in PAIRS:
+            with self.fresh(old=old, new=new):
+                _text, ref = self.write((old, "A"))
+                steward._schedule_message_obligation(pm._read_pending(ref), old + ":A")
+                self.hand_on((old, "A"), (new, "B"))
+                self.over.add("B")                              # nobody left: closed, and its sender told
+                self.assertEqual(self.runner_pass(ref), ("cancelled", "recipient-session-ended", True))
+                self.over.discard("B")                          # opened again
+                self.assertEqual((self.after_the_rebuild_takes((new, "B")), self.owner(ref)), ([], (old, "A")))
+                self.assertEqual(self.send(old + ":A")[0], 0)   # the same words sent again are a new letter
+                (again,) = set(self.letters()) - {ref, *self.notices(ref)}
+                self.assertEqual(self.takes((new, "B")), [again])
+
+    def notices(self, ref):
+        """The rows that told the sender, never a letter of its own."""
+        return [name for name in self.letters() if "delay-notice:" + ref in (pm._read_pending(name).get("refs") or ())]
 
     def test_a_letter_still_waiting_when_the_window_closed_goes_on_too(self):
         with self.fresh():
@@ -211,8 +352,7 @@ class LetterTest(Seats):
             self.assertEqual(self.owner(ref), ("claude", "A"))
             self.over.add("A")
             self.assertEqual(self.owner(ref), ("claude", "B"))
-            pm.rebuild_recipient_index(pm._recipient_index_write_root())
-            self.assertEqual(self.takes(("claude", "B")), [ref])
+            self.assertEqual(self.after_the_rebuild_takes(("claude", "B")), [ref])
         with self.fresh(what="a /clear replaces the conversation, whatever still holds it"):
             _text, ref = self.write(("codex", "A"))
             self.clear(("codex", "A"), "B")

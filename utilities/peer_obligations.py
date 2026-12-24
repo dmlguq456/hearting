@@ -3887,7 +3887,7 @@ class ObligationStore:
                                 if isinstance(watch, dict)] != watch_ids):
                         return record
                 else:
-                    effective = (message or {}).get("bound_to") or original
+                    effective = (message or {}).get("handed_to") or (message or {}).get("bound_to") or original
                 if not isinstance(effective, dict):
                     return record
                 if evidence.get("kind") == "recipient-session-absent":

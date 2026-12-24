@@ -1709,11 +1709,15 @@ def _seat_recipient(row, original, asker, read_context):
     """Who a letter belongs to now: the session it names until that one has ended, then the one its seat went on to
     (``dispatch_seat_handover.session_successor``), or ``original`` while nobody there is left to read it.
 
-    A card, a line Hearting types and a runtime notice name one exact session. What the seat's later sessions wrote
-    to the one before them (the reply that accepts a card) is not for the seat, and a letter past its thirty days is
-    only closed. ``asker`` is the session a listing or a claim asks for: it has not ended, so a letter that names it
-    is its own without a look at the seats, and one that names no earlier session of its seat is not."""
+    Only a letter no window was handed yet goes on: the old window may have read the one it was handed
+    (``handed_to`` names the later session a letter was handed to instead). So does not one its sender was told did
+    not arrive. A card, a line Hearting types and a runtime notice name one exact session. What the seat's later
+    sessions wrote to the one before them (the reply that accepts a card) is not for the seat, and a letter past its
+    thirty days is only closed. ``asker`` is the session a listing or a claim asks for: it has not ended, so a letter
+    that names it is its own without a look at the seats, and one that names no earlier session of its seat is not."""
     from peer_obligations import undeliverable_due
+    if row.get("state") != "pending":
+        return {**row["handed_to"], "name": None} if row.get("handed_to") else original
     if (_same_transfer_session(original, asker) or row.get("handoff") or row.get("no_trailer")
             or row.get("producer_binding") or type(row.get("created")) not in (int, float)
             or undeliverable_due(row["created"])):
@@ -1729,9 +1733,11 @@ def _seat_recipient(row, original, asker, read_context):
             or later(writer) or asker is not None and not later(asker)):
         return original
     try:
+        if row.get("ref") and _message_duties().message_delivery_terminal_strict(row):
+            return original
         sid, harness = handover.session_successor(named, harness=original["harness"], after_end=True,
                                                   read_context=read_context, liveness=liveness)
-    except OSError:
+    except (OSError, ValueError):
         return original
     if not sid or liveness(harness, sid) == "ended":
         return original
@@ -2970,8 +2976,20 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
 _HANDED_OVER_STATES = frozenset(("unverified", "queued"))
 
 
+def _handed_to(row, recipient):
+    """``{"handed_to": session}`` for a letter handed to a later session of the seat than the one it names, else {}."""
+    named = row.get("bound_to") or row["to"]
+    if (not _valid_transfer_endpoint(recipient) or not _valid_transfer_endpoint(named)
+            or _same_transfer_session(recipient, named)
+            or any(str(ref).startswith(("peer-watch:", "peer-request:")) for ref in row.get("refs") or ())
+            or _parked_recipient(named, row.get("created")) is not named):
+        return {}
+    return {"handed_to": {"harness": recipient["harness"], "session_id": recipient["session_id"]}}
+
+
 def _stamp_handover(row):
-    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``).
+    """Keep when this row was first handed to its native I/O (``handed_over_at``, ``time.time()``), and to whom if
+    that is not the session it names (``handed_to``, from the claim it is handed over under).
 
     Every writer of a row goes through ``_save_pending``, so one rule serves them all: the first
     save in ``unverified``/``queued`` stamps it, later saves keep it, and a row returned to
@@ -2982,9 +3000,10 @@ def _stamp_handover(row):
     if state in _HANDED_OVER_STATES:
         if type(stamped) in (int, float) and math.isfinite(stamped):
             return row
-        return dict(row, handed_over_at=time.time())
+        return dict(row, handed_over_at=time.time(),
+                    **_handed_to(row, (row.get("rpc_claim") or {}).get("recipient")))
     if state == "pending" and "handed_over_at" in row:
-        return {key: value for key, value in row.items() if key != "handed_over_at"}
+        return {key: value for key, value in row.items() if key not in ("handed_over_at", "handed_to")}
     return row
 
 
@@ -3857,7 +3876,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             return (target.get("harness") == recipient.get("harness")
                     and target.get("pane_id") == recipient.get("pane_id")
                     and (handoff is None or same_namespace(row)))
-        return (_valid_transfer_endpoint(bound) and _same_transfer_session(bound, recipient)
+        if _valid_transfer_endpoint(bound) and not _same_transfer_session(bound, recipient):
+            # Another session's letter that went on to this one is the letter this one would be.
+            current = pending_delivery_binding(row, asker=recipient) or {}
+            return bool(current.get("parked_from")) and _same_transfer_session(current["recipient"], recipient)
+        return (_valid_transfer_endpoint(bound)
                 or not _unresolved_target(target)
                 and not _unresolved_target(recipient) and _same_transfer_session(bound, recipient))
 
@@ -3916,6 +3939,9 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                         associations = current.get("verified_addresses", [])
                         if association not in associations:
                             _save_pending(dict(current, verified_addresses=[*associations, association]))
+                elif row["state"] == "pending" and not _same_transfer_session(bound, recipient):
+                    # Kept for an earlier session of the seat and listed there: this send is no write.
+                    _update_recipient_index(row, created=False)
                 if prepared is not None:
                     prepared.append(row)
                 return row["text"], row["ref"]
@@ -4519,7 +4545,8 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             if (not isinstance(claim, dict) or type(claim.get("pid")) is not int
                     or process_identity_disposition(claim["pid"], claim.get("start", "")) != "dead"):
                 return {"status": "unverified", "reason": "peer-native-inflight"}
-        claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
+        claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid()),
+                 "recipient": _rpc_claim_recipient(recipient)}
         row = _fix_delay_header(row)
         _save_pending(dict(row, rpc_claim=claim))
         steer = _codex_steer_eligible(row)
@@ -6940,7 +6967,7 @@ def cmd_pending(args):
             print("null")
             return 0
         # A failed/expired callback cannot acknowledge or blindly repeat this claim.
-        claimed = dict(row, state="unverified", receipt="context-api-inflight")
+        claimed = dict(row, state="unverified", receipt="context-api-inflight", **_handed_to(row, recipient))
         _save_pending(claimed)
         print(json.dumps(claimed, ensure_ascii=False))
         return 0

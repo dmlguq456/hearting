@@ -10385,11 +10385,17 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         return _prompt_sealed_unread(args, prepared[-1] if prepared else None,
                                      producer_binding, duty_target, ref=ref)
     pinned = peer_message.pending_delivery_recipient(row)
-    if (pinned is not None and not peer_message._same_transfer_session(pinned, recipient)
-            and not (first_input is not None and peer_message.first_input_process_matches(
-                first_input, peer_message.pending_first_input_process(row)))
-            # The session it names ended or is held elsewhere: it leaves for the one that took it over.
-            and not (peer_message.pending_delivery_binding(row) or {}).get("parked_from")):
+    elsewhere = (pinned is not None and not peer_message._same_transfer_session(pinned, recipient)
+                 and not (first_input is not None and peer_message.first_input_process_matches(
+                     first_input, peer_message.pending_first_input_process(row))))
+    if elsewhere and peer_message._same_transfer_session(
+            (peer_message.pending_delivery_binding(row) or {}).get("parked_from"), recipient):
+        # The very session asked for went on to another one meanwhile: that one takes the letter, by
+        # its own callback or the runner, and the answer names it.
+        harness, sid, binding, pane, native_owner = pinned["harness"], pinned["session_id"], None, None, None
+        duty_target = f"{harness}:{sid}"
+        args = argparse.Namespace(**{**vars(args), "target": duty_target})
+    elif elsewhere:
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:
@@ -10666,6 +10672,15 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
                                from_identity=from_identity, from_name=from_name)
         print("prompted=false reason=target-identity-changed")
         return 5
+    if request is None and expected_recipient is None:
+        # A letter to a session that has ended is written to the one its seat went on to, and the
+        # answer names that one: the sender's next letter then goes to the same session.
+        taker = peer_message._seat_recipient(
+            {"state": "pending", "from": sender_row, "created": time.time(), "handoff": handoff,
+             "producer_binding": producer_binding, "no_trailer": args.no_trailer}, identity, None, None)
+        if taker is not identity:
+            identity, t_harness, t_sid = taker, taker["harness"], taker["session_id"]
+            args = argparse.Namespace(**{**vars(args), "target": f"{t_harness}:{t_sid}"})
     # The pane a first Codex input may use: the addressed window, else the pane
     # the resolved identity carries, else the one live row proving this exact
     # session's window. Codex only; None keeps the pre-proof behaviour.
