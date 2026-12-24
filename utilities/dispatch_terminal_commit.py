@@ -622,7 +622,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
 def _review_need(request, route, owner) -> Optional[dict]:
     """What the close says about an independent review of code this work committed: `{"passed": True}` when the
     route's own implementation reviews passed, else the product `lines` it changed and the recorded tier
-    (`profile`) of the owner that made them alone. None when there is no such commit or a fact cannot be read."""
+    (`profile`) of the owner that made them alone on that tier's own model. None when there is no such commit or a
+    fact cannot be read."""
     try:
         from capability_route_close import outcome_path
         from route_form import one_shot_owner
@@ -636,9 +637,12 @@ def _review_need(request, route, owner) -> Optional[dict]:
             return {"passed": True}
         import deliverables
         lines = deliverables.product_lines(route["source_repository"]["git_common_dir"]["path"], head)
-        alone = not reviews and one_shot_owner(route)
+        owner = owner or {}
+        # A model the person pinned (`--pin owner=<harness>:<model>`) runs under the tier's name without being it.
+        made_at_tier = (not reviews and one_shot_owner(route)
+                        and not str(owner.get("model_source") or "").startswith("pin"))
         return None if lines is None else {
-            "lines": lines, "profile": (owner or {}).get("model_profile") if alone else None}
+            "lines": lines, "profile": owner.get("model_profile") if made_at_tier else None}
     except Exception:  # noqa: BLE001 -- what cannot be read adds no line and never holds the close back
         return None
 

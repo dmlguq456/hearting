@@ -3752,7 +3752,7 @@ class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
             {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review", "dispatch_depth": 2}, REVIEW]
 
     def lines(self, *, nodes=None, lines=42, profile="deep", harness="claude", outcome=(), reviewer=None,
-              reason="", **route):
+              reason="", source=None, **route):
         """The `검토:` and `고칠 것이 나오면:` lines of one sealed summary."""
         route = {"route_id": "rt-1111111111111111", "route_hash": "sha256:" + "1" * 64, "capability": "autopilot-code",
                  "cwd": str(self.root), "artifact_root": str(self.root), "source_commit": self.START,
@@ -3760,7 +3760,7 @@ class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
                  "nodes": self.SOLO if nodes is None else nodes, **route}
         route_file = self.root / "route.json"
         (self.root / "route.outcome.json").write_text(json.dumps({"head_commit": self.HEAD, **dict(outcome)}))
-        rows = [("att-owner", {"worker_type": "owner", "harness": harness, "model_profile": profile,
+        rows = [("att-owner", {"worker_type": "owner", "harness": harness, "model_profile": profile, "model_source": source,
                                "failure_class": "pass", "reconcile_reason": reason})]
         if reviewer is not None:
             rows.append(("att-reviewer", {"worker_type": "review", **reviewer}))
@@ -3792,6 +3792,12 @@ class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
                 self.assertEqual(self.lines(harness=harness, profile="balanced")[0], self.NONE_YET)
         self.assertEqual(self.lines(profile=None)[0], self.NONE_YET)      # no recorded tier claims none
         self.assertIn("제품 코드 218줄", self.lines(lines=218)[0][0])
+
+    def test_a_pinned_model_is_not_called_the_tier_it_runs_under(self):
+        for source in ("pin", "pin+capacity"):
+            self.assertEqual(self.lines(source=source)[0], self.NONE_YET)
+        for source in ("profile", "profile+capacity", "profile+diversity"):
+            self.assertEqual(self.lines(source=source)[0], self.NOT_RUN)
 
     def test_a_review_inside_the_work_counts_only_on_its_own_pass(self):
         closed = {"review_independence": {"impl-review": {"review_independence": "independent",
