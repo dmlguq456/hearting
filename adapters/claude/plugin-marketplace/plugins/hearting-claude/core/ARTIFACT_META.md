@@ -1079,8 +1079,8 @@ no destructive rotation or retention. File names and directory order are **not**
 global sequence; use `at`. Re-publishing an event with the same bytes is harmless (no new
 file), the same `event_id` with other bytes is a conflict.
 
-`history/LATEST.json` = `{"event_id", "at", "count"}`: the last event a publish created, its
-`at`, and the number of event files. It is rewritten (same-directory temp file, fsync,
+`history/LATEST.json` = `{"event_id", "at"}`: the last event a publish created and its `at`.
+It carries no count, because counting would list every event file under the lock. It is rewritten (same-directory temp file, fsync,
 atomic rename) inside the admission lock after a publish created new files, and not at
 all when nothing new was written. It is a convenience signal for a watcher: if that update
 fails the publish still succeeds and the next publish brings it back in step.
