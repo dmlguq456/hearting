@@ -15,6 +15,13 @@ not made: Cairn alone brings files to the laptop. A file that cannot be used
 (a `cli_path` that is not a file included) is one setting-error line: no path
 is guessed, nothing is registered, and what waits is left as it is.
 
+`"laptop_copy": "keep"` in the same file, for either way below, keeps the laptop
+copy over ssh and its one-page list exactly as they are without the file, and
+the registration comes after them: the link lines are printed first and neither
+one's failure stops the other. It counts in every file that reads as a JSON
+object, also one that cannot be used otherwise. Any other value is a setting
+error. On the person's own computer nothing is copied, so it changes nothing.
+
 On a host without a Cairn server the same file names a shared folder instead,
 Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute folder>",
 "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
@@ -241,6 +248,8 @@ def load(path: Path | None = None) -> dict:
         return bad('json')
     except OSError:
         return bad('unreadable')
+    if isinstance(data, dict) and data.get('laptop_copy') == 'keep':
+        out['laptop_copy'] = 'keep'         # said with a setting that is otherwise unusable too
     version = data.get('schema_version') if isinstance(data, dict) else None
     if not isinstance(data, dict) or version != 1 or isinstance(version, bool):
         return bad('schema')
@@ -267,6 +276,8 @@ def load(path: Path | None = None) -> dict:
         way = {'cli_path': data['cli_path'], 'server_root': data['server_root']}
     if not isinstance(synthetic, bool):
         return bad('synthetic', 'synthetic')
+    if 'laptop_copy' in data and 'laptop_copy' not in out:
+        return bad('laptop-copy', 'laptop_copy')
     return {**out, 'state': 'valid', **way, 'synthetic': synthetic}
 
 
@@ -279,6 +290,7 @@ PROBLEMS_EN = {
     'schema': 'needs a JSON object with "schema_version": 1', 'missing': '"{key}" is missing',
     'relative': '"{key}" must be an absolute path', 'cli-missing': '"cli_path" is not a file',
     'synthetic': '"synthetic" must be true or false',
+    'laptop-copy': '"laptop_copy" must be "keep" (or left out)',
     'both': 'names both a Cairn server on this host ("cli_path", "server_root") and an inbox ("inbox_path", "host", '
             '"blocked_folders"); keep one',
     'host': '"host" must be 1 to 40 of a-z, 0-9 and "-"', 'blocked': '"blocked_folders" must be a list of absolute paths',
@@ -291,17 +303,20 @@ def validate_user_config() -> dict:
     if setting['state'] == 'absent':
         return {'status': 'absent', 'ok': True, 'path': setting['path'],
                 'detail': 'optional; without it `hearting show` registers nothing on Cairn'}
+    keep = 'laptop_copy' in setting
     if setting['state'] == 'invalid':
         return {'status': 'invalid', 'ok': False, 'path': setting['path'],
-                'detail': PROBLEMS_EN[setting['problem']].format(key=setting['key']) + '; fix or remove it'}
+                'detail': PROBLEMS_EN[setting['problem']].format(key=setting['key']) + '; fix or remove it'
+                + ('; laptop copy over ssh kept' if keep else '')}
+    copy = 'laptop copy over ssh kept' if keep else 'no laptop copy over ssh'
     if 'inbox_path' in setting:
         look = Inbox(setting).look()
         now = 'not usable now: ' + look['problem'] if 'problem' in look else \
             'an inbox now' + (f"; paused: {look['paused']}" if 'paused' in look else '')
         detail = (f"hands pages to the inbox {setting['inbox_path']} as {setting['host']} ({now}); blocked folders: "
-                  f"{', '.join(setting['blocked_folders']) or 'none'}; no laptop copy over ssh")
+                  f"{', '.join(setting['blocked_folders']) or 'none'}; {copy}")
     else:
-        detail = f"registers through {setting['cli_path']} into {setting['server_root']}; no laptop copy over ssh"
+        detail = f"registers through {setting['cli_path']} into {setting['server_root']}; {copy}"
     return {'status': 'valid', 'ok': True, 'path': setting['path'],
             'detail': detail + ('; synthetic requests' if setting['synthetic'] else '')}
 
@@ -1436,7 +1451,8 @@ class Turn:
         except Exception as exc:  # noqa: BLE001 -- the setting check itself never fails the command
             self.setting = {'path': str(config_path()), 'state': 'invalid', 'problem': 'unreadable', 'key': '',
                             'error': type(exc).__name__}
-        self.on = self.setting['state'] != 'absent'      # set up, even when unusable: no laptop copy over ssh
+        self.on = self.setting['state'] != 'absent'      # set up, even when unusable
+        self.keep = 'laptop_copy' in self.setting        # the laptop copy over ssh goes on beside it
         self.inbox = Inbox(self.setting) if 'inbox_path' in self.setting else None
         self.store = Store(state, self.setting.get('server_root', ''), self.setting.get('host', '')) \
             if self.setting['state'] == 'valid' else None

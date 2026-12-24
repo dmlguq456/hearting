@@ -267,6 +267,8 @@ class WhoMayApplyTest(ListCase):
                 ("a sentence with a path", [self.place(rid, OLD, NEW + " 로 옮김")], {}),
                 ("no new place", [{**self.place(rid), "new_place": None}], {}), ("the same place", [self.place(rid, new=OLD)], {}),
                 ("a folder for what is below it", [self.place(rid, OLD + "/", NEW)], {}),
+                ("a new place below the old one", [self.place(rid, "/a/proj", "/a/proj/archive")], {}),
+                ("a new folder below the old one", [self.place(rid, "a/proj/", "a/proj/archive/")], {}),
                 ("a place that is not stored as written", [self.place(rid, new="/x/token=abcdefghijklmnop")], {}),
                 ("a place and another field", [{**self.place(rid), "search_only": "gone"}], {}),
                 ("a place and a mark on one record", [self.place(rid), self.reach(rid, search_only="gone")], {})):
@@ -528,6 +530,24 @@ class MovedPlaceTest(ListCase):
                              (6, "new-place-too-long"), (7, "inactive"), (8, "pending-protected"), (9, "nonexistent"))])
         now = self.records()
         self.assertEqual({rid for rid in before if now[rid] != before[rid]}, set(rids[1:]))
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.records(), before)
+
+    def test_a_path_that_only_begins_like_the_old_place_is_another_one(self):
+        """The record names the listed place too, so half of it would be right: it is left whole."""
+        old, new = "/a/proj", "/b/new"
+        others = [old + rest for rest in ("+v2/x", "@2024/x", "~bak", "=1", "%20v2", ".백업/x", "정리/x.md", "정리", "에/x",
+                                          "에서만든/x", "도구")]
+        rids = [self.seed("fact", f"{n}번 기록은 {old}/r.md 옆의 {path} 이야기다", scope="project") for n, path in enumerate(others)]
+        ends = ["/sub/r.md", "/", "#둘째-절", ":12", ", 그리고", ".", "에", "에서는", "까지", "은 옮겼다", "이다"]
+        kept = [self.seed("fact", f"{n}번 기록의 자리는 {old}{end}", scope="project") for n, end in enumerate(ends)]
+        before = self.records()
+        got = self.choose("a", *(self.place(rid, old, new) for rid in (*rids, *kept)))
+        self.assertEqual({others[entry["index"]]: entry["reason"] for entry in got["skipped"]},
+                         dict.fromkeys(others, "old-place-unclear"))
+        now = self.records()
+        self.assertEqual([now[rid] for rid in rids], [before[rid] for rid in rids])
+        self.assertEqual([now[rid]["body"] for rid in kept], [f"{n}번 기록의 자리는 {new}{end}" for n, end in enumerate(ends)])
         self.mem("tidy-undo", "a")
         self.assertEqual(self.records(), before)
 
