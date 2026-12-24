@@ -862,5 +862,334 @@ class ResumedBundleReadTests(F.ProducerTestBase):
         self.assert_sealed(answer)
 
 
+class ManyFilesFolderTests(F.ProducerTestBase):
+    """A folder whose files would take 2,000 manifest rows is one bundle, whatever its name (§47 D-139)."""
+
+    def opened(self, files, many=10, evidence=None):
+        """An open cycle with a report and `files` (path below artifacts/ -> bytes), closed route and all.
+
+        `evidence` is the one of them the route's last step is closed on."""
+        patched = mock.patch.object(B, "MANY_ROWS", many)
+        patched.start()
+        self.addCleanup(patched.stop)
+        if not hasattr(self, "cycle"):
+            self.activate()
+        route, route_file = self.route(slug=f"many-files-{getattr(self, 'number', 0)}")
+        self.number = getattr(self, "number", 0) + 1
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct",
+                         campaign_key=f"many-files-{self.number}")
+        self.cycle_id, self.cycle = result["cycle_id"], Path(result["cycle_dir"])
+        for name, data in {"report.md": b"report\n", **files}.items():
+            self.write_output(result, name, data)
+        self.route_ = route
+        if evidence is None:
+            return self.close(route, route_file)
+        (node,) = [node for node in route["nodes"] if node.get("terminal") is True]
+        self.assertEqual(node.get("dispatch_depth", 0), 0)
+        F.R.write_completion_marker(route, node, node["id"], self.cycle / "artifacts" / evidence)
+        F.R.close_route(route, route_file, commit="a" * 40, summary="evidence in the cycle")
+
+    @staticmethod
+    def flat(folder, count, suffix="png"):
+        return {f"{folder}/f{number:05d}.{suffix}": b"%d" % number for number in range(count)}
+
+    def finalize(self, **kwargs):
+        return P.finalize(self.root, cycle_id=self.cycle_id, **kwargs)
+
+    def document(self):
+        return json.loads((self.cycle / "manifest.json").read_text(encoding="utf-8"))
+
+    def sealed(self, **kwargs):
+        """Close; (paths of the file rows, folders of the bundles), after the sealed files were verified."""
+        self.assertEqual(self.finalize(**kwargs)["status"], "sealed")
+        return self.recorded()
+
+    def recorded(self):
+        document = self.document()
+        self.assertEqual(L.verify_artifact_revisions(document, self.cycle), ())
+        bundles = {row["artifact_id"]: row["title"] for row in document["artifacts"] if row["type"] == "directory-bundle"}
+        rows = {row["locator"]["path"][len("artifacts/"):] for row in document["artifact_revisions"]
+                if row["artifact_id"] not in bundles}
+        return rows, sorted(bundles.values())
+
+    def test_a_test_run_of_nine_thousand_files_leaves_a_small_manifest(self):
+        files = {}
+        for name in ("browser-full", "baseline-full", "baseline-full-broken-env"):
+            for number in range(3001):
+                files[f"dev_logs/{name}/runs/r{number % 60:02d}/f{number:05d}.json"] = b"%d" % number
+            files.update({f"dev_logs/{name}/runs/r00/.publication.lock": b"", f"dev_logs/{name}/runs/r01/page.html": b"<p>",
+                          f"dev_logs/{name}/results.tsv": b"a\tb\n", f"dev_logs/{name}/run.log": b"log\n"})
+        self.opened(files, many=B.MANY_ROWS)
+        rows, bundles = self.sealed()
+        self.assertEqual(bundles, sorted({name.partition("/runs/")[0] + "/runs" for name in files if "/runs/" in name}))
+        self.assertEqual(rows, {"report.md", *(name for name in files if "/runs/" not in name)})
+        self.assertLess((self.cycle / "manifest.json").stat().st_size, 100_000)
+
+    def test_a_reader_s_document_keeps_its_folder_listed_and_not_the_pictures_beside_it(self):
+        self.opened({**self.flat("plans", 12), **self.flat("plans/figures", 12), "plans/Guide.PDF": b"%PDF"})
+        rows, bundles = self.sealed()
+        self.assertEqual((rows, bundles), ({"report.md", "plans/Guide.PDF", *self.flat("plans", 12)}, ["plans/figures"]))
+        # In a folder for what tests and runs leave behind, a document keeps nothing out.
+        for folder in ("dev_logs", "x/evidence", "runs", "checkpoints-r3", "x/tmp"):
+            with self.subTest(folder):
+                self.opened({**self.flat(folder, 12), f"{folder}/deep/index.html": b"<p>"})
+                self.assertEqual(self.sealed(), ({"report.md"}, [folder]))
+
+    def test_the_primary_keeps_its_folder_listed_wherever_it_is(self):
+        for folder, below in (("dev_logs", "{cycle}/artifacts/"), ("pictures", "")):
+            with self.subTest(folder):
+                self.opened({**self.flat(folder, 12), f"{folder}/summary.txt": b"what it means"})
+                rows, bundles = self.sealed(primary=f"{below.format(cycle=self.cycle)}{folder}/summary.txt")
+                self.assertEqual((rows, bundles), ({"report.md", f"{folder}/summary.txt", *self.flat(folder, 12)}, []))
+                (self.cycle / f"artifacts/{folder}/summary.txt").write_bytes(b"corrected after the close")
+                self.finalize()
+                self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), ())
+        # raw-results keeps its one bundle, and the primary in it a row of its own.
+        self.opened({**self.flat("raw-results", 12), "raw-results/summary.txt": b"what it means"})
+        self.assertEqual(self.sealed(primary="artifacts/raw-results/summary.txt"),
+                         ({"report.md", "raw-results/summary.txt"}, ["raw-results"]))
+
+    def sealed_on_evidence_in_a_bundle(self):
+        """A closed cycle whose evidence is in the bundle `test_logs`, with a row of its own there."""
+        self.opened({"spec/prd.md": b"# v1\n", **self.flat("test_logs", 2000), "test_logs/test_report.md": b"ok\n"},
+                    many=B.MANY_ROWS, evidence="test_logs/test_report.md")
+        self.listed = {"report.md", "spec/prd.md", "test_logs/test_report.md"}
+        self.assertEqual(self.sealed(), (self.listed, ["test_logs"]))
+
+    def test_a_cycle_with_a_row_in_a_bundle_is_brought_up_to_date_when_it_is_closed_again(self):
+        self.sealed_on_evidence_in_a_bundle()
+        (self.cycle / "artifacts/spec/prd.md").write_bytes(b"# v2\n")
+        answer = self.finalize()
+        self.assertEqual((answer["refreshed"], answer["changes"]["modified"], answer["changes"]["removed"]),
+                         (True, ["artifacts/spec/prd.md"], []))
+        self.assertEqual(self.recorded(), (self.listed, ["test_logs"]))
+
+    def test_a_cycle_with_a_row_in_a_bundle_can_publish_its_corrected_spec(self):
+        self.sealed_on_evidence_in_a_bundle()
+        (self.cycle / "artifacts/spec/prd.md").write_bytes(b"# v2\n")
+        self.assertEqual(P.admit_shared(self.root, cycle_id=self.cycle_id, kind="spec", source="spec", key="many-files",
+                                        allow_new_reference=True)["status"], "admitted")
+        self.assertEqual(self.recorded(), (self.listed, ["test_logs"]))
+
+    def test_a_route_that_continues_a_cycle_with_a_row_in_a_bundle_records_what_it_changed(self):
+        self.sealed_on_evidence_in_a_bundle()
+        follow = F.R.build_continuation_route(self.route_, resume_from_node="inline", requested_boundary="inline",
+                                              reason="follow-up", artifact_root=self.root)
+        follow_file = F.R.canonical_route_path(self.root, follow["route_id"])
+        F.R.publish_continuation_route(follow, self.route_, follow_file)
+        self.assertTrue(F.R.bind_continuation_cycle(self.root, self.route_, follow)["bound"])
+        (self.cycle / "artifacts/report.md").write_bytes(b"corrected by the next route\n")
+        self.close(follow, follow_file)
+        self.assertTrue(self.finalize()["refreshed"])
+        self.assertEqual(self.recorded(), (self.listed, ["test_logs"]))
+        self.assertIn(follow["route_id"], [row["route_id"] for row in self.document()["routes"]])
+
+    def test_a_primary_in_raw_results_does_not_keep_the_cycle_from_being_brought_up_to_date(self):
+        self.opened({**self.flat("raw-results", 3), "raw-results/summary.txt": b"what it means"})
+        self.sealed(primary="artifacts/raw-results/summary.txt")
+        (self.cycle / "artifacts/report.md").write_bytes(b"corrected\n")
+        self.assertTrue(self.finalize()["refreshed"])
+        self.assertEqual(self.recorded(), ({"report.md", "raw-results/summary.txt"}, ["raw-results"]))
+
+    def test_raw_results_in_a_folder_of_many_files_can_be_deleted_after_approval_alone(self):
+        self.opened({**self.flat("dev_logs", 12), **self.flat("dev_logs/x/raw-results", 5, "npz")})
+        rows, bundles = self.sealed()
+        self.assertEqual((rows, bundles), ({"report.md", *self.flat("dev_logs", 12)}, ["dev_logs/x/raw-results"]))
+        self.tree = B.scan_tree(self.cycle, "artifacts/dev_logs/x/raw-results")
+        RetiredTreeRefreshTests.mark(self)
+        shutil.rmtree(self.cycle / "artifacts/dev_logs/x")
+        (retired,) = self.finalize()["changes"]["retired"]
+        self.assertEqual((retired["path"], retired["files"]), ("artifacts/dev_logs/x/raw-results", 5))
+        self.assertEqual(self.recorded()[1], ["dev_logs/x/raw-results"])
+
+    def test_a_cycle_that_would_keep_no_row_lists_the_folder_of_the_primary_it_chooses(self):
+        for files, listed, bundles in (
+                (self.flat("tmp", 12), self.flat("tmp", 12), []),
+                ({**self.flat("dev_logs", 12), "dev_logs/notes.md": b"n", **self.flat("dev_logs/runs", 12)},
+                 {**self.flat("dev_logs", 12), "dev_logs/notes.md": b"n"}, ["dev_logs/runs"]),
+                # Another file keeps a row, so the chosen primary may go into the bundle.
+                ({**self.flat("dev_logs/runs", 12), "dev_logs/runs/notes.md": b"n", "dev_logs/run.log": b"l"},
+                 {"dev_logs/run.log": b"l"}, ["dev_logs/runs"])):
+            with self.subTest(sorted(files)[-1]):
+                self.opened(files)
+                (self.cycle / "artifacts/report.md").unlink()
+                self.assertEqual(self.sealed(), (set(listed), bundles))
+
+    def test_what_a_person_opens_is_a_document_and_a_table_is_not(self):
+        for name, document in (("index.htm", True), ("final.docx", True), ("Slides.PPTX", True),
+                               ("table.xlsx", False), ("table.csv", False)):
+            with self.subTest(name):
+                self.opened({**self.flat("deliver", 12), f"deliver/{name}": b"x"})
+                rows, bundles = self.sealed()
+                self.assertEqual((f"deliver/{name}" in rows, bundles), (document, [] if document else ["deliver"]))
+
+    def test_a_folder_that_goes_away_before_the_lock_does_not_fail_the_close(self):
+        self.opened(self.flat("tmp", 12))
+        real, looks = P._prescan_cycle, []
+
+        def looked(*args, **kwargs):
+            scan = real(*args, **kwargs)
+            looks.append(scan)
+            if len(looks) == 1:
+                self.assertEqual([tree.directory for tree in scan.bundles], ["artifacts/tmp"])
+                shutil.rmtree(self.cycle / "artifacts/tmp")
+            return scan
+
+        with patch_split(P, "_prescan_cycle", side_effect=looked):
+            self.assertEqual(self.sealed(), ({"report.md"}, []))
+        self.assertEqual(len(looks), 2)
+
+    def test_a_cycle_of_pictures_alone_keeps_the_ones_a_reader_can_open(self):
+        self.opened({**self.flat("pictures", 12), **self.flat("tmp", 12)})
+        (self.cycle / "artifacts/report.md").unlink()
+        self.assertEqual(self.sealed(), (set(self.flat("pictures", 12)), ["tmp"]))
+        self.assertEqual([row["title"] for row in self.document()["artifacts"] if row["role"] == "primary"],
+                         ["pictures/f00000.png"])
+
+    def test_rows_of_a_spec_source_stay_rows(self):
+        files = self.flat("spec/part/_internal/versions", 12, "txt")
+        self.opened(files)
+        self.assertEqual(self.sealed(), ({"report.md", *files}, []))
+
+    def test_no_close_is_refused_that_was_not_refused_before(self):
+        def locked(folder):
+            (folder / ".lock").write_bytes(b"x")
+            (folder / ".lock").chmod(0)
+
+        def hidden_name(folder):
+            (folder / ".cache").mkdir()
+            (folder / ".cache" / "bad|name").write_bytes(b"x")
+
+        cases = {"hidden file": (lambda folder: (folder / ".lock").touch(), True),
+                 "bad name in a hidden folder": (hidden_name, False), "link": (lambda folder: (folder / "l").symlink_to("x"), False),
+                 "hidden pipe": (lambda folder: os.mkfifo(folder / ".pipe"), False),
+                 "bad name": (lambda folder: (folder / "bad|name").touch(), None)}
+        if os.geteuid():
+            cases["hidden file nobody may read"] = (locked, False)
+        for name, (put, bundled) in cases.items():
+            for many in (float("inf"), 10):             # as before this rule, and now
+                with self.subTest(name, many=many):
+                    self.opened(self.flat("dev_logs/runs", 12), many=many)
+                    put(self.cycle / "artifacts/dev_logs/runs")
+                    if bundled is None:
+                        with self.assertRaisesRegex(P.ProducerError, "output-invalid: .*bad\\|name"):
+                            self.finalize()
+                        continue
+                    self.assertEqual(self.sealed(), (({"report.md"}, ["dev_logs/runs"]) if bundled and many == 10 else
+                                                     ({"report.md", *self.flat("dev_logs/runs", 12)}, [])))
+
+    def test_a_folder_that_moves_while_it_is_read_is_listed_and_no_file_is_read_twice(self):
+        self.opened(self.flat("dev_logs/runs", 12))
+        (self.cycle / "artifacts/dev_logs/runs/.beat").touch()
+        read, real, real_plain = [], B._hash_fd, M._stream_file_facts
+
+        def hashed(fd, rel):
+            read.append(rel)
+            (self.cycle / "artifacts/dev_logs/runs/.beat").write_text(str(len(read)))
+            return real(fd, rel)
+
+        def plain(path):
+            read.append(Path(path).relative_to(self.cycle).as_posix())
+            return real_plain(path)
+
+        with mock.patch.object(B, "_hash_fd", side_effect=hashed), patch_split(P, "_stream_file_facts", side_effect=plain):
+            self.assertEqual(self.sealed(), ({"report.md", *self.flat("dev_logs/runs", 12)}, []))
+        read = [rel for rel in read if rel.endswith(".png")]
+        self.assertEqual(sorted(read), sorted(set(read)))
+
+    def test_files_that_moved_between_the_read_and_the_lock_are_all_in_the_record(self):
+        self.opened(self.flat("dev_logs/runs", 12))
+        folder = self.cycle / "artifacts/dev_logs/runs"
+        record = P.read_cycle_record(self.root, self.cycle_id)
+        real = B._hash_fd
+
+        def moving(fd, rel):
+            facts = real(fd, rel)
+            (self.cycle / rel).write_bytes(b"moves while it is read again")
+            return facts
+
+        for name, change, hashed, bundles in (
+                ("other bytes", lambda: (folder / "f00003.png").write_bytes(b"other bytes"), real, 1),
+                ("moving on", lambda: (folder / "f00003.png").write_bytes(b"and other bytes"), moving, 0),
+                ("fewer files", lambda: [(folder / f"f0000{number}.png").unlink() for number in range(4)], real, 0)):
+            with self.subTest(name):
+                scan = P._prescan_open_cycle(self.root, record, exclude_hidden=False, budget=None)
+                self.assertEqual([tree.directory for tree in scan.bundles], ["artifacts/dev_logs/runs"])
+                change()
+                with mock.patch.object(B, "_hash_fd", side_effect=hashed):
+                    P._reread_misses(scan, P._prescan_misses(self.cycle, scan, scan.paths))
+                self.assertEqual(P._prescan_misses(self.cycle, scan, scan.paths), [])
+                covered = {f"{tree.directory}/{leaf.path}" for tree in scan.bundles for leaf in tree.leaves}
+                self.assertEqual(len(scan.bundles), bundles)
+                self.assertEqual(covered | {rel for rel, _digest, _size in scan.facts},
+                                 {"artifacts/report.md", *(f"artifacts/dev_logs/runs/{name}" for name in os.listdir(folder))})
+
+    def test_a_refused_close_leaves_no_descriptor_behind_when_the_folder_is_listed_after_all(self):
+        self.opened({**self.flat("dev_logs/runs", 12), **self.flat("dev_logs/x/raw-results", 2)})
+        bundles = self.cycle / B.DESCRIPTOR_DIRECTORY
+        with patch_split(P, "build_manifest", side_effect=P.ProducerError("manifest-invalid", "fixture")):
+            with self.assertRaisesRegex(P.ProducerError, "manifest-invalid"):
+                self.finalize()
+        self.assertEqual(len(os.listdir(bundles)), 2)
+        for number in range(4):
+            (self.cycle / f"artifacts/dev_logs/runs/f0000{number}.png").unlink()
+        self.assertEqual(self.sealed(), ({"report.md", *list(self.flat("dev_logs/runs", 12))[4:]}, ["dev_logs/x/raw-results"]))
+        self.assertEqual(len(os.listdir(bundles)), 1)
+        # The same with no bundle left at all.
+        self.opened(self.flat("dev_logs/runs", 12))
+        with patch_split(P, "build_manifest", side_effect=P.ProducerError("manifest-invalid", "fixture")):
+            with self.assertRaisesRegex(P.ProducerError, "manifest-invalid"):
+                self.finalize()
+        shutil.rmtree(self.cycle / "artifacts/dev_logs")
+        self.assertEqual(self.sealed(), ({"report.md"}, []))
+        self.assertEqual(os.listdir(self.cycle / B.DESCRIPTOR_DIRECTORY), [])
+
+    def test_files_an_open_cycle_had_published_one_by_one_go_into_the_bundle(self):
+        marker = Path(os.environ["AGENT_HOME"]) / P.INTERIM_SUPPORT_MARKER      # the route's release publishes open cycles
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("# fixture\n", encoding="utf-8")
+        self.activate()
+        route, route_file = self.route(slug="many-files-open")
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct",
+                         campaign_key="many-files-open")
+        self.cycle_id, self.cycle = result["cycle_id"], Path(result["cycle_dir"])
+        for name, data in {"report.md": b"report\n", **self.flat("dev_logs/runs", 9, "json")}.items():
+            self.write_output(result, name, data)
+        with mock.patch.object(B, "MANY_ROWS", 10):
+            self.assertEqual(P.checkpoint(self.root, cycle_id=self.cycle_id)["artifact_count"], 10)
+            ledger = json.loads(P.reservation_path(self.root, self.cycle_id).read_text(encoding="utf-8"))["artifacts"]
+            for number in range(9, 12):
+                self.write_output(result, f"dev_logs/runs/f{number:05d}.json", b"later")
+            self.close(route, route_file)
+            self.assertEqual(self.sealed(), ({"report.md"}, ["dev_logs/runs"]))
+        report = next(row for row in self.document()["artifact_revisions"] if row["locator"]["path"] == "artifacts/report.md")
+        self.assertEqual(report["artifact_id"], ledger["artifacts/report.md"]["artifact_id"])
+
+    def test_a_cycle_sealed_with_a_row_for_each_file_stays_as_it_is(self):
+        files = self.flat("dev_logs/runs", 2005)
+        self.opened(files, many=float("inf"))                 # what sealed it did not count
+        self.assertEqual(self.sealed(), ({"report.md", *files}, []))
+        before, rows = (self.cycle / "manifest.json").read_bytes(), self.document()["artifact_revisions"]
+        with mock.patch.object(B, "MANY_ROWS", 2000), mock.patch.dict(os.environ, {P.CHECKPOINT_INTERVAL_ENV: "0"}):
+            self.finalize()
+            self.assertEqual((self.cycle / "manifest.json").read_bytes(), before)
+            (self.cycle / "artifacts/report.md").write_bytes(b"corrected\n")
+            self.finalize()
+            self.assertNotEqual((self.cycle / "manifest.json").read_bytes(), before)
+        after = self.document()["artifact_revisions"]
+        self.assertEqual([row for row in after if "/runs/" in row["locator"]["path"]],
+                         [row for row in rows if "/runs/" in row["locator"]["path"]])
+        self.assertEqual(L.verify_artifact_revisions(self.document(), self.cycle), ())
+
+    def test_a_background_close_reads_such_a_folder_from_where_it_stopped(self):
+        self.opened(self.flat("dev_logs/runs", 12))
+        read, real = [], B._hash_fd
+        with mock.patch.object(B, "_hash_fd", side_effect=lambda fd, rel: read.append(rel) or real(fd, rel)):
+            answers = []
+            while "sealed" not in answers and len(answers) < 9:
+                answers.append(self.finalize(_scan_budget=P.RefreshBudget(float("inf"), 5, float("inf")))["status"])
+        self.assertEqual((answers[0], answers[-1], len(read), len(set(read))), ("deferred", "sealed", 12, 12))
+
+
 if __name__ == "__main__":
     unittest.main()

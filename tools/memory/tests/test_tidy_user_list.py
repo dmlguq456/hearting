@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE))
 from test_tidy_common_rules import (  # noqa: E402
     CommonRuleCase, LATER, MEM, ROOT, SAID, SAID_LATER, STOP, claude)
 import structure  # noqa: E402
+import test_mem_preference_exchange as exchange  # noqa: E402
 
 ANSWER = {"question": "S4:0123abcd", "date": "2026-12-24"}
 MAIN = "창을 닫기 전에 저장한 것을 확인한다."
@@ -27,6 +28,7 @@ FIELD = "실험 표에는 단위를 함께 적는다."
 LOOKUP = "그림 파일의 이름에는 만든 날을 넣는다."
 MARK = "reach:search-only:"
 SAID_ON = "2026-12-02T12:00:00+09:00"
+OLD, NEW = ".agent_reports/plans/2026-08-01_table", "/data/table/.agent_reports/campaigns/2026-09-01_rehoused/plans/2026-08-01_table"
 
 
 def rule(body, *topics, origin="direct", **more):
@@ -46,6 +48,9 @@ class ListCase(CommonRuleCase):
             return {"kind": "reach", "record_id": rid, "basis": structure.record_basis(db, rid), **more}
         finally:
             db.close()
+
+    def place(self, rid, old=OLD, new=NEW):
+        return {**self.reach(rid), "kind": "place", "old_place": old, "new_place": new}
 
     def write(self, batch, *actions, **more):
         file = self.iso.root / f"{batch}.list.json"
@@ -257,7 +262,16 @@ class WhoMayApplyTest(ListCase):
                 ("one record twice", [self.reach(rid, search_only="a"), self.reach(rid, topics=["field:lab"])], {}),
                 ("no change", [self.reach(rid)], {}), ("another type", [self.reach(rid, type="lesson")], {}),
                 ("a sentence for a reason", [self.reach(rid, search_only="이제 안 봄")], {}),
-                ("a record nobody read", [{**self.reach(rid, search_only="a"), "basis": ""}], {})):
+                ("a record nobody read", [{**self.reach(rid, search_only="a"), "basis": ""}], {}),
+                ("a sentence for a place", [self.place(rid, "두 번", "세 번 묻는다")], {}),
+                ("a sentence with a path", [self.place(rid, OLD, NEW + " 로 옮김")], {}),
+                ("no new place", [{**self.place(rid), "new_place": None}], {}), ("the same place", [self.place(rid, new=OLD)], {}),
+                ("a folder for what is below it", [self.place(rid, OLD + "/", NEW)], {}),
+                ("a new place below the old one", [self.place(rid, "/a/proj", "/a/proj/archive")], {}),
+                ("a new folder below the old one", [self.place(rid, "a/proj/", "a/proj/archive/")], {}),
+                ("a place that is not stored as written", [self.place(rid, new="/x/token=abcdefghijklmnop")], {}),
+                ("a place and another field", [{**self.place(rid), "search_only": "gone"}], {}),
+                ("a place and a mark on one record", [self.place(rid), self.reach(rid, search_only="gone")], {})):
             with self.subTest(name):
                 self.refused(self.write("x", *actions, **more))
 
@@ -422,6 +436,211 @@ class LaterWritesTest(ListCase):
         self.mem(*argv)
         self.assertEqual(self.result("a")["status"], "applied")
         self.assertEqual(sum(MARK + "promoted" in row["tags"] for row in self.records().values()), 3)
+
+
+class MovedPlaceTest(ListCase):
+    """A record whose report moved keeps its words and names the new place."""
+
+    def pointers(self):
+        """One record that names the old place in its text, one only in its references, one in its own title."""
+        return [self.seed("fact", f"표 실험의 결론은 {OLD}/report.md에 있다. 첫 열은 날짜다({OLD}).", "--topic", "tables",
+                          "--entity", "표 실험", scope="project"),
+                self.seed("artifact-pointer", "표 실험의 결과를 다시 확인할 때 본다", "--artifact-ref", f"{OLD}/report.md",
+                          "--artifact-ref", "docs/table.md", scope="project"),
+                self.seed("reference", f"설계 글은 `{OLD}/`에 모여 있다", "--headline", f"설계 글 자리 {OLD}", scope="project")]
+
+    def classify(self, *rids):
+        """What a tidy on this machine filed them under: a topic, a part, a look, and a record related to the first."""
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:
+            structure.ensure_tables(con)
+            structure._ensure_part_tables(con)
+            basis = structure.record_basis(con, rids[0])
+            for rid in rids:
+                own = (rid, structure.record_basis(con, rid))
+                con.execute("INSERT INTO structure_inferred VALUES(?,'topic','표','표','earlier','p','structure',?,NULL,'2026-12-01')", own)
+                con.execute("INSERT INTO structure_part VALUES(?,'표','표','earlier','p','structure',?,'2026-12-01')", own)
+                con.execute("INSERT INTO structure_review VALUES(?,'earlier','p','structure',?,'classified','2026-12-01')", own)
+            con.execute("INSERT INTO structure_inferred VALUES(?,'candidate',?,?,'earlier','p','structure',?,?,'2026-12-01')",
+                        (rids[1], rids[0], rids[0], structure.record_basis(con, rids[1]), basis))
+
+    def classified(self, *rids):
+        """How many of those rows still speak of the record as it is now."""
+        with sqlite3.connect(f"file:{self.iso.mem_store / 'memory.db'}?mode=ro", uri=True) as con:
+            found = [structure.inferred_of(con, rid) for rid in rids]
+            return (sum(len(row["topics"]) for row in found), sum(len(row["candidates"]) for row in found),
+                    sum(len(structure.parts_of(con, rid, {"표": "표"})) for rid in rids),
+                    [structure.review_state(con, rid)[0] for rid in rids])
+
+    def searched_as_stored(self):
+        """Records whose search row holds another text than the record."""
+        with sqlite3.connect(f"file:{self.iso.mem_store / 'memory.db'}?mode=ro", uri=True) as con:
+            return con.execute("SELECT id FROM records LEFT JOIN records_fts f USING(id) WHERE f.body IS NOT records.body").fetchall()
+
+    def test_only_the_place_changes_and_one_undo_puts_everything_back(self):
+        rids = self.pointers()
+        bystander = self.seed("fact", f"목록에 없는 기록도 {OLD}를 가리킨다", scope="project")
+        self.classify(*rids)
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:
+            con.execute("UPDATE records SET created='2026-08-01', updated='2026-08-02', last_accessed='2026-08-03'")
+        before, bound = self.everything(), self.classified(*rids)
+        self.assertEqual(bound, (3, 1, 3, ["classified"] * 3))
+        done = self.mem(*self.write("a", *(self.place(rid) for rid in rids)))
+        self.assertIn("가리키는 자리 고침 3", done.stdout)
+        now, got = self.records(), self.result("a")
+        self.assertEqual((got["placed"], got["skipped"]), (rids, []))
+        changed = {rid: {name for name in row if row[name] != now[rid][name]} for rid, row in before[0].items()}
+        self.assertEqual(changed, {rids[0]: {"body", "headline", "entities"}, rids[1]: {"artifact_refs"},
+                                   rids[2]: {"body", "headline", "entities"}, bystander: set()})
+        for rid in rids:                                       # word for word the same but for the place
+            for name in ("body", "headline", "artifact_refs"):
+                self.assertEqual(now[rid][name], before[0][rid][name].replace(OLD, NEW), (rid, name))
+        self.assertEqual(json.loads(now[rids[1]]["artifact_refs"]), [f"{NEW}/report.md", "docs/table.md"])
+        self.assertEqual(self.classified(*rids), bound)        # the same matter keeps its topics and parts
+        self.assertIn(rids[0], self.mem("recall", "rehoused", "--no-touch").stdout)
+        self.assertIn(f"{OLD}/report.md", self.mem("history", rids[0], "--show", "1").stdout)
+        self.assertEqual(self.searched_as_stored(), [])
+        self.assertIn(" 3건", self.mem("tidy-undo", "a").stdout)
+        self.assertEqual(self.everything(), before)
+        self.assertNotIn(rids[0], self.mem("recall", "rehoused", "--no-touch").stdout)
+        self.assertEqual(self.searched_as_stored(), [])
+        self.assertEqual(self.choose("a", *(self.place(rid) for rid in rids))["placed"], rids)   # and once more
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.everything(), before)
+
+    def test_a_record_that_does_not_name_the_place_as_listed_is_left_alone_and_says_why(self):
+        rids = self.pointers()
+        self.mem("reinforce", rids[2])                         # read again, not rewritten: still the listed record
+        longer = self.seed("fact", f"{OLD}와 {OLD}-2/report.md를 함께 본다", scope="project")
+        inner = self.seed("fact", f"/other/{OLD}/report.md는 다른 저장소의 것이다", scope="project")
+        absent = self.seed("fact", "옛 자리를 적지 않은 기록이다", scope="project")
+        cut = self.seed("artifact-pointer", "긴 자리로 옮겨 간 보고서를 가리킨다", "--artifact-ref", OLD, scope="project")
+        gone = self.seed("fact", f"이제 쓰지 않는 기록이다 {OLD}", scope="project")
+        waiting = self.seed("fact", f"아직 답을 기다리는 기록이다 {OLD}", scope="project")
+        actions = [*(self.place(rid) for rid in (*rids, longer, inner, absent)), self.place(cut, new="/" + "long/" * 40 + "x"),
+                   self.place(gone), self.place(waiting), {**self.place(absent), "record_id": "fact_gone_000000"}]
+        self.mem("supersede", gone, "--by", absent)
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:
+            con.execute("UPDATE records SET body=body||' (고침)' WHERE id=?", (rids[0],))
+            con.execute("UPDATE records SET delivery_state='pending' WHERE id=?", (waiting,))
+        before = self.records()
+        got = self.choose("a", *actions)
+        self.assertEqual([(entry["index"], entry["kind"], entry["reason"]) for entry in got["skipped"]],
+                         [(n, "place", why) for n, why in (
+                             (0, "target-changed"), (3, "old-place-unclear"), (4, "old-place-unclear"), (5, "old-place-missing"),
+                             (6, "new-place-too-long"), (7, "inactive"), (8, "pending-protected"), (9, "nonexistent"))])
+        now = self.records()
+        self.assertEqual({rid for rid in before if now[rid] != before[rid]}, set(rids[1:]))
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.records(), before)
+
+    def test_a_path_that_only_begins_like_the_old_place_is_another_one(self):
+        """The record names the listed place too, so half of it would be right: it is left whole."""
+        old, new = "/a/proj", "/b/new"
+        others = [old + rest for rest in ("+v2/x", "@2024/x", "~bak", "=1", "%20v2", ".백업/x", "정리/x.md", "정리", "에/x",
+                                          "에서만든/x", "도구")]
+        rids = [self.seed("fact", f"{n}번 기록은 {old}/r.md 옆의 {path} 이야기다", scope="project") for n, path in enumerate(others)]
+        ends = ["/sub/r.md", "/", "#둘째-절", ":12", ", 그리고", ".", "에", "에서는", "까지", "은 옮겼다", "이다"]
+        kept = [self.seed("fact", f"{n}번 기록의 자리는 {old}{end}", scope="project") for n, end in enumerate(ends)]
+        before = self.records()
+        got = self.choose("a", *(self.place(rid, old, new) for rid in (*rids, *kept)))
+        self.assertEqual({others[entry["index"]]: entry["reason"] for entry in got["skipped"]},
+                         dict.fromkeys(others, "old-place-unclear"))
+        now = self.records()
+        self.assertEqual([now[rid] for rid in rids], [before[rid] for rid in rids])
+        self.assertEqual([now[rid]["body"] for rid in kept], [f"{n}번 기록의 자리는 {new}{end}" for n, end in enumerate(ends)])
+        self.mem("tidy-undo", "a")
+        self.assertEqual(self.records(), before)
+
+    def test_places_marks_and_rules_of_one_list_go_back_together(self):
+        rids = self.pointers()
+        old, shared, _other = self.here_and_there()
+        before = self.everything()
+        got = self.choose("a", *self.full_list(old, shared), *(self.place(rid) for rid in rids))
+        self.assertEqual((len(got["added"]), len(got["reached"]), got["placed"], got["skipped"]), (4, 6, rids, []))
+        self.assertIn("13", self.mem("tidy-undo", "a").stdout)
+        self.assertEqual(self.records("status='active' AND type!='tidy-undo'"), before[0])
+
+    def test_undo_keeps_a_text_written_since_and_takes_the_place_back_from_the_rest(self):
+        rids = self.pointers()
+        before = self.records()
+        self.choose("a", *(self.place(rid) for rid in rids))
+        self.mem("reinforce", rids[0])                          # somebody met it again, and put a mark on it
+        self.choose("b", self.reach(rids[0], search_only="gone"))
+        other = NEW.replace("/data/", "/disk/")
+        self.choose("c", self.place(rids[2], NEW, other))       # the folder moved once more
+        told = self.mem("tidy-undo", "a").stdout
+        self.assertEqual([word in told for word in ("2건", "1건은 그대로")], [True, True], told)
+        now = self.records()
+        self.assertEqual((now[rids[0]]["body"], now[rids[0]]["strength"], json.loads(now[rids[0]]["tags"])),
+                         (before[rids[0]]["body"], 2, [MARK + "gone"]))
+        self.assertEqual(now[rids[1]], before[rids[1]])
+        self.assertEqual(now[rids[2]]["body"], before[rids[2]]["body"].replace(OLD, other))
+        self.mem("tidy-undo", "c")
+        self.assertEqual(self.records()[rids[2]]["body"], before[rids[2]]["body"].replace(OLD, NEW))
+
+    def test_a_list_of_places_or_its_undo_that_stopped_goes_on_with_the_same_command(self):
+        rids = self.pointers()
+        before = self.everything()
+        actions = [self.place(rid) for rid in rids]
+        for name, target in (("before the write", "tidy_apply.Journal.intent"), ("after it", "tidy_apply.Journal.done")):
+            for after in range(3):
+                with self.subTest(name, after=after):
+                    batch = f"cut-{target[-4:]}-{after}"
+                    argv = self.write(batch, *actions)
+                    stop = (f"real, left = {{0}}, [{after}]\ndef stop(*a, **k):\n    left[0] -= 1\n"
+                            "    if left[0] < 0: os._exit(75)\n    return real(*a, **k)\n{0} = stop")
+                    cut = self.iso.run([sys.executable, "-c", STOP, MEM, stop.format(target), *argv], cwd=self.here)
+                    self.assertEqual(cut.returncode, 75, cut.stderr)
+                    self.mem(*argv)
+                    self.assertEqual({entry["reason"] for entry in self.result(batch)["skipped"]} - {"unchanged"}, set())
+                    now = self.records()
+                    self.assertEqual([OLD in now[rid]["body"] + now[rid]["artifact_refs"] for rid in rids], [False] * 3)
+                    cut = self.iso.run([sys.executable, "-c", STOP, MEM, stop.format("tidy_apply._undo_place"), "tidy-undo",
+                                        batch], cwd=self.here)
+                    self.assertEqual(cut.returncode, 75, cut.stderr)
+                    self.mem("tidy-undo", batch)
+                    self.assertEqual(self.everything(), before)
+
+
+class MovedPlaceExchangeTest(exchange.PreferenceExchangeCase):
+
+    def both(self):
+        """The records of the two machines, lists as sets (an exchange may reorder them)."""
+        out = []
+        for name in "ab":
+            with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+                con.row_factory = sqlite3.Row
+                out.append({row["id"]: {key: sorted(json.loads(value or "[]")) if key in ("tags", "links", "entities", "topics", "artifact_refs", "aliases")
+                                        else value for key, value in dict(row).items()} for row in con.execute("SELECT * FROM records")})
+        return out
+
+    def test_the_other_machine_gets_the_new_place_and_the_undo_after_it(self):
+        rids = [self.mem("a", "add", "durable", kind, text, *flags).stdout.split("→ ")[1].split()[0] for kind, text, *flags in (
+            ("fact", f"표 실험의 결론은 {OLD}/report.md에 있다"),
+            ("artifact-pointer", "표 실험을 다시 볼 때 연다", "--artifact-ref", f"{OLD}/report.md", "--artifact-ref", "a.md"))]
+        self.sync("a", "b", "a")
+        start = self.both()
+        self.assertEqual(start[0], start[1])
+        with sqlite3.connect(self.root / "store-a" / "memory.db") as con:
+            actions = [{"kind": "place", "record_id": rid, "basis": structure.record_basis(con, rid), "old_place": OLD,
+                        "new_place": NEW} for rid in rids]
+        file = self.root / "work" / "moved.json"
+        file.write_text(json.dumps({"schema_version": 1, "mode": "user-list", "batch_id": "moved", "answer": ANSWER,
+                                    "actions": actions}, ensure_ascii=False), encoding="utf-8")
+        self.mem("a", "tidy-apply", str(file), "--cwd", str(self.project))
+        self.sync("a", "b", "a")
+        here, there = self.both()
+        self.assertEqual(here, there)
+        self.assertEqual([OLD in json.dumps(here[rid], ensure_ascii=False).replace(NEW, "") for rid in rids], [False, False])
+        self.assertIn(rids[0], self.mem("b", "recall", "rehoused", "--no-touch").stdout)
+        self.mem("b", "reinforce", rids[0])                     # the other machine goes on using it
+        self.sync("b", "a", "b")
+        self.assertIn(": 2 undone", self.mem("a", "tidy-undo", "moved").stdout)
+        self.sync("a", "b", "a")
+        here, there = self.both()
+        self.assertEqual(here, there)
+        self.assertEqual((self.conflicts("a"), self.conflicts("b")), ([], []))
+        self.assertEqual({rid: {**row, "strength": 1} for rid, row in there.items()}, start[1])
 
 
 if __name__ == "__main__":

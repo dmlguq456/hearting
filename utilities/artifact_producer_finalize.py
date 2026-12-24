@@ -186,7 +186,7 @@ def _finalize(
     # (`_prescan` on that second call).
     prescan = _prescan if _last_try else _prescan_cycle(
         root, cycle_id, unless_recorded=expected_binding, include_open=True,
-        exclude_hidden=exclude_hidden, budget=_scan_budget, leave_outside=leave_outside)
+        exclude_hidden=exclude_hidden, budget=_scan_budget, leave_outside=leave_outside, primary=primary)
     if (_outside is None and prescan is not None and prescan.open_cycle and prescan.complete
             and prescan.error is None
             and (not prescan.violations or adopt_root_outputs
@@ -521,7 +521,7 @@ def _finalize(
                 excluded_roots = prescan.excluded_roots
                 marker_read = False
             else:
-                bundle_trees = _scan_directory_bundles(directory)
+                bundle_trees = _scan_directory_bundles(directory, primary=primary)
                 marker_observations, excluded_roots, marker_read = None, None, True
             paths, violations = _output_paths(directory, exclude_hidden=exclude_hidden,
                                               excluded=excluded_hidden,
@@ -723,7 +723,7 @@ def _finalize(
         _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget, _outside=_outside,
         _prescan=_prescan_cycle(root, cycle_id, unless_recorded=expected_binding,
                                 include_open=True, exclude_hidden=exclude_hidden,
-                                budget=_scan_budget, leave_outside=leave_outside))
+                                budget=_scan_budget, leave_outside=leave_outside, primary=primary))
 
 
 def finalize(root: Path, *, cycle_id: str, **kwargs: Any) -> Dict[str, Any]:

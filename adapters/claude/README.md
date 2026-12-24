@@ -32,8 +32,7 @@ Detail lives here and in the core sections it names.
 - Claude hooks realize portable invariants for workflow signals, spec-read
   observations, memory, and design checks. Main-session memory lifecycle does
   not run for workers. Session end never owns destructive worktree cleanup.
-- If the memory prompt hook is unavailable, record `recall` or `skip` with
-  `mem recall-gate`.
+- If the memory prompt hook is unavailable, search memory with `mem recall`.
 - Use `statusline.sh` only for runtime status.
 - Repo-root `skills/` is the canonical Skill authoring tree;
   `tools/sync-entry-skill-layer.py` projects it into `adapters/claude/skills/`
@@ -69,7 +68,7 @@ so that residual runtime input is reported separately from profile masking.
 | interactive owner completion | `hooks/dispatch-owner-rewake.py`; `PostToolUse(Bash)` `asyncRewake` arms from the start receipt or the registry's same-session dispatch-depth-1 owner row — never from command text; `Stop` and `SessionStart` (a reopened conversation) watch every unwatched attempt of the session and wake once for the first due. The arm ledger keeps one waiter per attempt and re-arms after the owner's gate closes (SD-129); supervision wakes return their notice claims to the immediate prompt sweep. It waits outside the model and returns one exact-attempt receipt. |
 | in-turn records | `hooks/peer-message-record.py post-tool` hands the running turn the notices owed to this session (a due check, a report notice) through the shared sweep the prompt carrier uses, and ACKs what it showed. It carries no completion: the `asyncRewake` hook sends it, and `stop` makes up what the transcript does not show received (a turn cut by Esc or an API error runs no `stop`, so the next prompt does). In a registered owner it adds only the owner's queued corrections |
 | steward watch completion | `hooks/peer-steward-rewake.py`; `PostToolUse(Bash)` `asyncRewake` arms only from a same-session `peer-steward.py watch` armed line with `wake=hook`, waits on the watch receipt outside the model, acks it, and returns one exit-2 notice per watch; `hooks/peer-message-record.py prompt` sweeps un-acked receipts at the next prompt if the hook dies |
-| memory candidate exposure | `UserPromptSubmit` runs `hooks/mem-recall-inject.sh`: active current-project/global capsule headlines and IDs only, maximum three / 600 UTF-8 bytes, fail-open. The model decides relevance and reads full records. The bridge publishes the same-turn receipt required by main-session material mutation; explicit `recall-gate` is the fallback |
+| memory candidate exposure | `UserPromptSubmit` runs `hooks/mem-recall-inject.sh`: active current-project/global capsule headlines and IDs only, maximum three / 600 UTF-8 bytes, fail-open. The model decides relevance and reads full records. The bridge publishes a same-turn receipt that no material change waits on; explicit `recall` is the fallback search and `recall-gate` can record the decision |
 | stage-session capacity | `dispatch-headless.py` projects the portable sub-session axes, phase brief, fixed-file fence, and `_internal/state/<attempt_id>.md`. `PreCompact` flushes the ledger, `PostCompact` re-reads it, and the edit hook denies missing/stale/out-of-list state. Sub-sessions carry `stage_authority=0`; only the dispatch-depth-1 owner aggregates the one stage gate. |
 
 ## Runtime Home Projection

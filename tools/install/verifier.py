@@ -4,6 +4,7 @@ Channel drivers define projection, generator-drift, preflight, and bootstrap
 checks. This module provides the shared read-only runner and check builders.
 """
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -107,6 +108,41 @@ def check_herdr_integration(runtime, source_root):
                 "detail": "; ".join(item["detail"] for item in failed)
                 if failed else f"pinned Herdr v{herdr_integration.VERSIONS[runtime]} assets and registrations present"}
     return _check
+
+
+def inotify_warning(proc_root="/proc"):
+    """A warning row when this user holds more than 80% of the inotify instance limit, else None.
+
+    The kernel limits instances per user, so only this user's descriptors are counted.
+    Processes whose descriptors cannot be read are left out, hence "at least". A host
+    without the limit file (no inotify) says nothing.
+    """
+    proc = Path(proc_root)
+    try:
+        limit = int((proc / "sys/fs/inotify/max_user_instances").read_text())
+        processes = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except (OSError, ValueError):
+        return None
+    uid, used = os.getuid(), 0
+    for process in processes:
+        try:
+            if process.stat().st_uid != uid:
+                continue
+            descriptors = list((process / "fd").iterdir())
+        except OSError:  # gone, or not ours to read
+            continue
+        for descriptor in descriptors:
+            try:
+                used += os.readlink(descriptor) == "anon_inode:inotify"
+            except OSError:  # closed meanwhile
+                pass
+    if used * 5 <= limit * 4:
+        return None
+    return {
+        "id": "host.inotify-instances", "ok": True, "warning": True,
+        "detail": f"at least {used} of {limit} inotify instances in use (over 80%): new workers, "
+                  "windows and panels may fail to start; raise fs.inotify.max_user_instances",
+    }
 
 
 def run(runtime, driver):

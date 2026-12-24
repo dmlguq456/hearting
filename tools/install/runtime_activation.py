@@ -3264,7 +3264,7 @@ def _activation_protected_paths(runtime: str, scope: str = "global") -> List[Pat
 
 def _prepare_runtime_config(
     runtime: str, active_root: Path, previous: Optional[dict], scope: str = "global", *,
-    native_locked: bool = False, opencode_config_locked: bool = False,
+    native_locked: bool = False, snapshot_locked: bool = False,
 ) -> List[dict]:
     from native_context import NativeContextError, project_context_window
     if runtime == "claude":
@@ -3351,7 +3351,7 @@ def _prepare_runtime_config(
         result["native_context"] = native
         herdr_hook = herdr_integration.migrate_hook_file(
             paths.runtime_home("codex", scope) / "hooks.json", "codex",
-            source_root=active_root,
+            source_root=active_root, already_locked=snapshot_locked,
         )
         # A user AGENTS.override.md hides the linked AGENTS.md from Codex.
         override = codex_override.apply(paths.runtime_home("codex", scope),
@@ -3373,7 +3373,7 @@ def _prepare_runtime_config(
             })
         return [seeded, registration,
                 herdr_integration.retire_opencode_skill_paths(
-                    paths.runtime_home("opencode", scope), already_locked=opencode_config_locked)]
+                    paths.runtime_home("opencode", scope), already_locked=snapshot_locked)]
     return []
 
 
@@ -4726,7 +4726,7 @@ def activate(
         config_changes = _prepare_runtime_config(runtime, active_root, previous, scope,
                                                  native_locked=True,
                                                  # the whole command's snapshot keeps its files locked
-                                                 opencode_config_locked=bool((transaction_snapshot or {}).get("_locks")))
+                                                 snapshot_locked=bool((transaction_snapshot or {}).get("_locks")))
         for change in config_changes:
             context_report_lines.extend(change.get("report_lines", []))
         previous_managed = (previous or {}).get("managed_config", {})

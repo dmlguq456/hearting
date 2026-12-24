@@ -424,6 +424,38 @@ class SettingAndAnswerTests(unittest.TestCase):
                     self.assertEqual(C.config_path(), want / 'hearting' / 'cairn-register.json')
                     self.assertEqual(C.config_path().parent, D.config_path().parent)
 
+    def test_the_laptop_copy_line_is_keep_or_an_error(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': td}):
+            (Path(td) / 'hearting').mkdir()
+            (Path(td) / 'cli.mjs').write_text('')
+            setting = Path(td) / 'hearting' / 'cairn-register.json'
+            direct = {'schema_version': 1, 'cli_path': f'{td}/cli.mjs', 'server_root': '/srv/cairn'}
+            inbox = {'schema_version': 1, 'inbox_path': f'{td}/inbox', 'host': 'cnn'}
+            for way in (direct, inbox):
+                setting.write_text(json.dumps(way))
+                self.assertNotIn('laptop_copy', C.load())
+                self.assertTrue(C.validate_user_config()['detail'].endswith('; no laptop copy over ssh'))
+                setting.write_text(json.dumps({**way, 'laptop_copy': 'keep'}))
+                self.assertEqual((C.load()['state'], C.load()['laptop_copy']), ('valid', 'keep'))
+                row = C.validate_user_config()
+                self.assertEqual((row['status'], row['ok']), ('valid', True))
+                self.assertTrue(row['detail'].endswith('; laptop copy over ssh kept'), row)
+                for wrong in ('Keep', 'yes', '', True, None, ['keep']):
+                    setting.write_text(json.dumps({**way, 'laptop_copy': wrong}))
+                    got = C.load()
+                    self.assertEqual((got['state'], got['problem'], got['key']), ('invalid', 'laptop-copy', 'laptop_copy'), wrong)
+                    self.assertNotIn('laptop_copy', got)
+                    row = C.validate_user_config()
+                    self.assertEqual((row['status'], row['ok'], row['detail']), (
+                        'invalid', False, '"laptop_copy" must be "keep" (or left out); fix or remove it'))
+            for lang, words in (('en', 'must be "keep"'), ('ko', '"keep"이거나 없어야 함')):
+                with mock.patch.dict(os.environ, {'FLEET_NOW_LANG': lang}):
+                    self.assertIn(words, C.setting_line(C.load(), D._translator()))
+            setting.write_text(json.dumps({**direct, 'cli_path': f'{td}/gone.mjs', 'laptop_copy': 'keep'}))
+            self.assertEqual((C.load()['state'], C.load()['laptop_copy']), ('invalid', 'keep'))
+            self.assertEqual(C.validate_user_config()['detail'],
+                             '"cli_path" is not a file; fix or remove it; laptop copy over ssh kept')
+
     def test_config_status_reads_it_like_show_json(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': td}):
             self.assertEqual(C.validate_user_config()['status'], 'absent')
@@ -2977,6 +3009,224 @@ class DirectWayUnchangedTests(CairnRegisterTests):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.rec()['state'], 'accepted')
         self.assertFalse((self.base / 'flags' / 'touched').exists())
+
+
+class LaptopCopyKeptTests(CairnRegisterTests):
+    """`"laptop_copy": "keep"`: the laptop copy and its list go on as without the setting, and each page is registered."""
+
+    LAPTOP = {'ssh_host': 'laptop', 'dir': '~/agent_delivery'}
+    RECEIVED = 'Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)'
+
+    def setUp(self):
+        super().setUp()
+        self.set_show(laptop=self.LAPTOP)
+
+    def set_way(self, **values):
+        """The switch, registering on this host's own Cairn."""
+        self.set_cairn(**values)
+
+    def answer(self):
+        """What Cairn does by itself before the next command (its own command answers at once)."""
+
+    def set_ssh(self, script: str):
+        (self.bin / 'ssh').write_text(script)
+        (self.bin / 'ssh').chmod(0o755)
+
+    def laptop_list(self) -> str:
+        return (self.laptop_home / 'agent_delivery' / 'index.html').read_text(encoding='utf-8')
+
+    def registered_rid(self) -> str:
+        return self.pointer()['registration_id']
+
+    def first_line(self) -> str:
+        """The registration's line right after a page's first hand-over."""
+        return self.RECEIVED
+
+    @staticmethod
+    def without_cairn(text: str) -> list[str]:
+        return [line for line in text.splitlines() if 'Cairn' not in line]
+
+    def test_a_page_is_copied_and_registered_links_first(self):
+        self.set_way(laptop_copy='keep')
+        out = self.show_page().stdout
+        base = (self.laptop_home / 'agent_delivery').resolve()
+        places = [out.index(text) for text in ('  Link (laptop file): file://', f'  List (laptop): file://{base}/index.html\n',
+                                               '  Laptop: arrival confirmed (', self.first_line())]
+        self.assertEqual(places, sorted(places), out)
+        self.assertNotRegex(out, r'localhost|127\.0\.0\.1')
+        bundle = self.bundle()
+        self.assertEqual((bundle['laptop']['state'], bundle['laptop_current']['version_id']),
+                         ('arrived', bundle['laptop']['version_id']))
+        self.assertIn(f'data-id="{bundle["id"]}"', self.laptop_list())
+        self.assertIn('실용신안 명세서 v1', self.laptop_list())
+        self.answer()
+        status = self.run_show('--status').stdout
+        places = [status.index(text) for text in ('  Link (laptop file): file://', '  Laptop: arrival confirmed (', self.RECEIVED)]
+        self.assertEqual(places, sorted(places), status)
+        self.assertEqual(self.rec()['state'], 'accepted')
+        data = json.loads(self.run_show('--status', '--json').stdout)['bundles'][0]
+        self.assertEqual((data['laptop']['state'], data['states'], data['cairn']['state']), ('arrived', ['arrived'], 'accepted'))
+        self.assertIn('laptop_current', data)
+        handed = self.json_show()
+        self.assertEqual((handed['bundle']['laptop']['state'], handed['laptop_index']['state'], handed['bundle']['cairn']['state']),
+                         ('arrived', 'written', 'accepted'))
+
+    def test_the_laptop_side_reads_as_without_the_setting(self):
+        self.show_page()
+        plain, plain_status = self.show_page().stdout, self.run_show('--status').stdout
+        self.assertEqual(self.without_cairn(plain), plain.splitlines())
+        calls = len(self.ssh_calls())
+        self.show_page()
+        each = len(self.ssh_calls()) - calls
+        self.set_way(laptop_copy='keep')
+        calls = len(self.ssh_calls())
+        kept = self.show_page().stdout
+        self.assertEqual(len(self.ssh_calls()) - calls, each)
+        self.assertEqual(self.without_cairn(kept), plain.splitlines())
+        self.assertIn(self.first_line(), kept)
+        self.answer()
+        self.run_show('--status')       # an inbox's answer is read here, in a group of its own after the page
+        kept_status = self.run_show('--status').stdout
+        self.assertEqual(self.without_cairn(kept_status), plain_status.splitlines())
+        self.assertIn(self.RECEIVED, kept_status)
+        # Without the line, Cairn alone brings files: nothing of the laptop is said or sent.
+        self.set_way()
+        calls = len(self.ssh_calls())
+        for out in (self.show_page().stdout, self.run_show('--status').stdout):
+            self.assertNotIn('laptop file', out)
+            self.assertNotIn('Laptop', out)
+        self.assertEqual(len(self.ssh_calls()), calls)
+
+    def test_a_laptop_out_of_reach_never_stops_the_registration(self):
+        self.set_way(laptop_copy='keep')
+        for script, why in (('#!/bin/sh\nexit 255\n', 'no connection to the laptop'), ('not a program', None)):
+            with self.subTest(why):
+                self.set_ssh(script)
+                page = self.make_page(self.reports / 'research' / f'far-{why is None}', '실용신안 명세서 v1', str(why))
+                out = self.show_page(page).stdout
+                self.assertIn('  No link to open on the laptop — ' + (why or ''), out)
+                self.assertLess(out.index('No link to open'), out.index('Cairn'))
+                self.answer()
+                self.run_show('--status')
+                self.assertEqual(self.rec(page)['state'], 'accepted')
+
+    def test_the_refresh_worker_registers_what_waits_and_copies_nothing(self):
+        self.set_way(laptop_copy='keep')
+        self.hold_back()
+        self.show_page()
+        self.assertEqual(self.rec()['state'], 'pending')
+        calls = self.ssh_calls()
+        self.let_go()
+        probe = 'import sys; sys.path.insert(0, sys.argv[1]); import artifact_entrance as e; e._retry_cairn_registrations()'
+        for _ in range(2):      # an inbox places it in one turn and reads the answer in the next
+            subprocess.run([sys.executable, '-c', probe, str(HERE)], env=self.env, check=True, timeout=60)
+            self.answer()
+        self.assertEqual((self.rec()['state'], self.ssh_calls()), ('accepted', calls))
+
+    def hold_back(self):
+        self.set_modes('error')
+
+    def let_go(self):
+        self.set_modes('stored')
+
+    def test_the_persons_own_computer_has_no_copy_to_keep(self):
+        self.set_way()
+        mac = {'disk': 'py:sys.platform = "darwin"'}
+        self.show_page(**mac)
+        self.answer()
+        self.run_show('--status', **mac)
+        alone = [self.show_page(**mac).stdout, self.run_show('--status', **mac).stdout]
+        self.set_way(laptop_copy='keep')
+        self.assertEqual([self.show_page(**mac).stdout, self.run_show('--status', **mac).stdout], alone)
+        self.assertNotIn('laptop', alone[0].lower())
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_an_unusable_setting_still_copies_and_says_so_once(self):
+        path = self.config / 'hearting' / 'cairn-register.json'
+        for number, (text, words) in enumerate((
+                ({'schema_version': 1, 'cli_path': self.cli, 'laptop_copy': 'keep'}, '"server_root" is missing'),
+                ({'schema_version': 1, 'inbox_path': '/shared', 'laptop_copy': 'keep'}, '"host" must be 1 to 40'),
+                ({'laptop_copy': 'keep'}, 'needs a JSON object'))):
+            with self.subTest(words):
+                self.set_cairn(json.dumps(text))
+                page = self.make_page(self.reports / 'research' / f'page-{number}', f'Page {number}', 'x')
+                out = self.show_page(page).stdout
+                self.assertIn(f'Cairn setting error — {words}', out)
+                self.assertEqual(sum('Cairn' in line for line in out.splitlines()), 1, out)
+                self.assertIn(f'({path}). Nothing is registered', out)
+                self.assertIn('  Link (laptop file): file://', out)
+                self.assertIn('  List (laptop): file://', out)
+                self.assertIn(f'Page {number}', self.laptop_list())
+                status = self.run_show('--status').stdout
+                self.assertIn('Cairn setting error — ', status)
+                self.assertIn('  Laptop: arrival confirmed (', status)
+        # Nothing says to keep it: a file that cannot be read as JSON, or a value that is not `keep`.
+        calls = self.ssh_calls()
+        for text in ('{"laptop_copy": "keep"', json.dumps({'schema_version': 1, 'cli_path': self.cli, 'laptop_copy': 'yes',
+                                                          'server_root': str(self.server_root)})):
+            self.set_cairn(text)
+            out = self.show_page().stdout
+            self.assertIn('Cairn setting error — ', out)
+            self.assertNotIn('laptop file', out)
+        self.assertEqual((self.ssh_calls(), self.calls()), (calls, []))
+
+
+class LaptopCopyKeptWhileCairnFailsTests(LaptopCopyKeptTests):
+    """The other half, on this host's own Cairn: whatever its command does, the page is on the laptop and said so."""
+
+    def test_no_answer_from_cairn_takes_the_copy_or_its_link_back(self):
+        self.set_way(laptop_copy='keep')
+        for mode, line in (('error', 'Cairn registration waiting (v1)'), ('rejected', 'Cairn registration refused (v1)'),
+                           ('hang', 'Cairn registration waiting (v1) — no answer in time')):
+            with self.subTest(mode):
+                self.set_modes(mode)
+                page = self.make_page(self.reports / 'research' / mode, f'Page {mode}', mode)
+                out = self.show_page(page, limit=1.0, sweep=1.0).stdout
+                self.assertLess(out.index('  Link (laptop file): file://'), out.index(line))
+                self.assertEqual(self.bundle(page)['laptop']['state'], 'arrived')
+                self.assertIn(f'Page {mode}', self.laptop_list())
+
+    def test_the_link_is_printed_before_cairn_is_called(self):
+        self.set_way(laptop_copy='keep')
+        self.set_modes('hang')
+        running = self.start_show(str(self.page_dir / 'index.html'))
+        self.addCleanup(running.communicate)
+        self.addCleanup(running.kill)
+        seen = []
+        while not seen or seen[-1] and 'State: ' not in seen[-1]:
+            seen.append(running.stdout.readline())
+        self.assertIsNone(running.poll())
+        self.assertIn('  Link (laptop file): file://', ''.join(seen))
+        self.assertNotIn('Cairn', ''.join(seen))
+
+
+class LaptopCopyKeptInboxTests(LaptopCopyKeptTests):
+    """The same through an inbox: the page waits there, and Cairn's answer is read by the next command."""
+
+    def setUp(self):
+        super().setUp()
+        self.cairn = CairnSide(self, self.base / 'shared')
+        self.cairn.open()
+
+    def set_way(self, **values):
+        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.cairn.root), 'host': 'cnn',
+                                   'synthetic': True, **values}))
+
+    def answer(self):
+        for folder in self.cairn.bundles():
+            self.cairn.take(folder)
+
+    def first_line(self) -> str:
+        return 'Cairn registration waiting (v1) — it is in the Cairn inbox, with no answer yet.'
+
+    def record_file(self, rid: str, server_root=None) -> Path:
+        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{C.inbox_key("cnn")}/{rid}.json'))
+
+    def hold_back(self):
+        (self.cairn.root / 'inbox.json').unlink()
+
+    def let_go(self):
+        self.cairn.open()
 
 
 class InboxSettingTests(unittest.TestCase):

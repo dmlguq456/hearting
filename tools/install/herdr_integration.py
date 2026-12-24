@@ -870,8 +870,12 @@ def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bo
 
 def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
                       source_root: Path | None = None,
-                      remove_existing: bool = True) -> dict:
-    """Migrate an existing harness hook file without following user symlinks."""
+                      remove_existing: bool = True,
+                      already_locked: bool = False) -> dict:
+    """Migrate an existing harness hook file without following user symlinks.
+
+    ``already_locked``: the caller holds this file's target lock, and taking it again would wait forever.
+    """
     path = Path(path)
     result = {"action": f"herdr-{runtime}-session-hook", "dest": str(path), "status": "unchanged"}
     if path.is_symlink():
@@ -902,7 +906,7 @@ def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
         after = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if not changed or after == before:
             return result
-        written = _write_config(path, before, after, dry_run=dry_run)
+        written = _write_config(path, before, after, dry_run=dry_run, already_locked=already_locked)
         receipt = ({"event": "SessionStart", "command": command}
                    if register and not was_registered
                    and written["status"] in {"updated", "planned"}
