@@ -11,12 +11,15 @@
 - ``search`` then a newline and the text to search: for an answer to this session's
   own registered question, that question and the answer; for any other prompt whose
   wrapping says nothing about its subject, the prompt without it (``search_text``);
+- ``sent`` then a newline and the text to search: the same, for a text another session sent
+  (``peer-message.prompt_origin`` proved it); it is offered open work only (``reach.for_sent_text``);
 - ``prompt``: search the prompt as it is (nothing to take off, or nothing else in it).
 
 Which prompts answer a question is ``human_wait_state.answer_recall_query``; this file
 supplies the sealed-transfer provenance (``peer-message.prompt_origin``) and stays cheap
-for the common prompt: with no runtime text and no question file for the session it
-imports nothing else. It reads only; it never acknowledges, completes or writes.
+for the common prompt: with no mark of a sent text and no question file for the session it
+imports nothing else. A text no seal proves is what the person typed. It reads only; it
+never acknowledges, completes or writes.
 """
 from __future__ import annotations
 
@@ -33,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 NOTICE_MARK = "(runtime-from:"
 # The visible form of a sealed runtime notice (``peer-message``): one or more ``↳`` lines.
 NOTICE_LINE = re.compile(r"\A\s*(?:<pasted_content[^>]*>\s*)?↳ ")
+# Every other envelope ``peer-message.prompt_origin`` reads has one of these; it alone judges the text.
+SENT_MARK = re.compile(r"\(peer-from:|<cross-session-message\b|^— ", re.M)
 # Blocks a harness writes for its own background work (``session_tidy.runtime_turn_source``).
 NOTICE_BLOCK = re.compile(r"<(?:task-notification|subagent_notification|subagent|shell|system-reminder)\b")
 # What ``mem.py candidates`` reads of a query, and the longest text read as a runtime notice: a
@@ -130,26 +135,33 @@ def _runtime_blocks_only(prompt: str) -> bool:
 
 
 def decide(harness: str, session_id: str, prompt: str):
-    """``(action, text)`` as ``answer_recall_query`` defines it, ``action`` ``None`` for the prompt."""
+    """``(action, text)`` as ``answer_recall_query`` defines it, ``action`` ``None`` for the prompt and
+    ``"sent"`` for one that another session is proved to have sent."""
     readable = len(prompt) <= MAX_SEARCH_CHARS
     if readable and _runtime_blocks_only(prompt):
         return "skip", ""
     trailer = NOTICE_MARK in prompt
     notice = trailer or bool(NOTICE_LINE.match(prompt))
-    if not notice and not questions_file(harness, session_id).exists():
-        return None, ""
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
+    peer = origin = None
+    if readable and (notice or SENT_MARK.search(prompt)):
+        try:
+            peer = _peer()
+            origin = peer.prompt_origin(prompt, harness, session_id)
+        except Exception:
+            if notice:
+                raise           # it may be a sealed notice; any other text stays what the person typed
+    if origin is None and not notice and not questions_file(harness, session_id).exists():
+        return None, ""
+    if origin is not None and origin.get("kind") == "peer":
+        return "sent", ""
     import human_wait_state as waits
-    origin = None
-    if notice and readable:
-        peer = _peer()
-        origin = peer.prompt_origin(prompt, harness, session_id)
-        if origin is None:
-            parsed = peer.parse_peer_trailer(prompt, {"harness": harness, "session_id": session_id},
-                                             include_ref=True)
-            if isinstance(parsed, dict) and parsed.get("source") == "runtime-completion":
-                return "skip", ""
+    if origin is None and notice and readable:
+        parsed = peer.parse_peer_trailer(prompt, {"harness": harness, "session_id": session_id},
+                                         include_ref=True)
+        if isinstance(parsed, dict) and parsed.get("source") == "runtime-completion":
+            return "skip", ""
     # A notice no seal proves is what the person typed: a secret question may take it.
     action, text = waits.answer_recall_query(harness, session_id, prompt, origin=origin)
     if trailer and origin is None and action == "search":
@@ -158,7 +170,8 @@ def decide(harness: str, session_id: str, prompt: str):
 
 
 def query(harness: str, session_id: str, prompt: str):
-    """What the hook is told: ``skip``, ``undecided`` or ``prompt`` with ``""``, or ``("search", text)``."""
+    """What the hook is told: ``skip``, ``undecided`` or ``prompt`` with ``""``, or ``search`` or ``sent``
+    with the text to search."""
     try:
         action, text = decide(harness, session_id, prompt)
         if action in ("skip", "undecided"):
@@ -167,6 +180,8 @@ def query(harness: str, session_id: str, prompt: str):
     except Exception:
         # The prompt may be a sealed notice, or the answer to a secret question.
         return "undecided", ""
+    if action == "sent":
+        return "sent", text
     return ("search", text) if text != prompt else ("prompt", "")
 
 
@@ -177,7 +192,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     prompt = sys.stdin.buffer.read().decode("utf-8", "replace")
     action, text = query(args.harness, args.session_id, prompt)
-    sys.stdout.write(action + "\n" + (text + "\n" if action == "search" else ""))
+    sys.stdout.write(action + "\n" + (text + "\n" if action in ("search", "sent") else ""))
     return 0
 
 

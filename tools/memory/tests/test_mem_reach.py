@@ -478,6 +478,47 @@ class CandidateTest(ReachCase):
         for record in (*mine[:2], away):
             self.assertNotIn(record, handed)
 
+    def test_a_text_another_session_sent_is_offered_open_work_only(self):
+        events = self.iso.root / "sent-events.jsonl"
+        extra = {"MEM_RECALL_EVENTS": str(events)}
+        work = {"tier": "working", "expires": day(-15)}
+
+        def replaced(by, rtype="unresolved-obligation"):
+            self.put(f"what {by} took over", rtype=rtype, status="superseded", superseded_by=by, **work)
+
+        def dropped():
+            return [json.loads(line)["sent_dropped_count"] for line in events.read_text().splitlines()][-1]
+
+        cases = {                       # headline, type, tier, replaced promise -> offered
+            "a rule": (("gadget rule", "preference", {}, False), False),
+            "open work": (("gadget being built", "decision", work, False), True),
+            "a promise that took over another": (("gadget still owed", "unresolved-obligation", work, True), True),
+            "a choice that closed a promise": (("완료: gadget goes left", "decision", work, True), True),
+            "how a promise ended": (("gadget installed and seen", "project", work, True), False),
+            "an ending whose promise is gone": (("[이행 2026-12-22] gadget", "note", work, False), False),
+            "a noun that starts with the word": (("완료 알림은 gadget 창에 뜬다", "fact", work, False), True)}
+        for name, ((headline, rtype, tier, promise), offered) in cases.items():
+            with self.subTest(name):
+                rid = self.note(headline, rtype=rtype, **tier)
+                if promise:
+                    replaced(rid)
+                self.assertEqual(self.offered("gadget"), [rid])
+                out = self.ok("candidates", "gadget", "--sent", "--session-id", "sent-1", extra=extra).stdout
+                self.assertEqual(rid in out, offered)
+                self.assertEqual(dropped(), 0 if offered else 1)
+                # A line kept from a sent text was not shown: the person's next words still bring it.
+                self.assertEqual(self.offered("gadget", "sent-1", extra), [] if offered else [rid])
+                self.assertEqual(dropped(), 0)
+                self.sql("DELETE FROM records")
+                self.sql("DELETE FROM records_capsule_fts")
+
+    def test_the_places_of_the_dropped_lines_stay_empty(self):
+        for n in range(3):
+            self.note(f"gadget turbine rule {n}", rtype="preference")
+        later = self.note("gadget and a long story about something else entirely", rtype="decision", tier="working")
+        self.assertNotIn(later, self.offered("gadget turbine"))
+        self.assertEqual(self.ok("candidates", "gadget turbine", "--sent").stdout, "")
+
     def test_an_empty_result_still_leaves_its_receipt(self):
         receipts = self.iso.root / "receipts"
         self.note("gadget settings")

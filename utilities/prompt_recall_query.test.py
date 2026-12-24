@@ -104,6 +104,15 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.assertEqual(waits.answer_recall_query("codex", sid, "1"), (None, ""),
                          "a different input than the recorded answer is not that answer")
 
+    def test_a_check_that_breaks_leaves_a_text_the_persons_and_a_notice_undecided(self):
+        texts = ("패널 색을 봐줘\n\n— [d4]", "패널 색을 봐줘 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")")
+        unproven = [recall.query("claude", "broken", said) for said in texts]
+        self.assertEqual([action for action, _text in unproven], ["search", "search"])
+        with mock.patch.object(recall, "_peer", side_effect=OSError("unreadable")):
+            self.assertEqual([recall.query("claude", "broken", said) for said in texts], unproven)
+            self.assertEqual(recall.query("claude", "broken", "↳ 작업 끝: 패널"), ("undecided", ""))
+            self.assertEqual(recall.query("claude", "broken", "패널 색을 봐줘"), ("prompt", ""))
+
     def test_two_questions_that_both_take_the_input_are_not_guessed(self):
         sid = "two-seats"
         harness = "codex"
@@ -420,6 +429,80 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
         # Not even the event can be written: the prompt goes on, silent.
         self.env.update(HEARTING_PYTHON=str(python), MEM_RECALL_EVENTS=str(self.f.root / "store" / "memory.db" / "x"))
         self.assertEqual(self.hook(said, "undecided-no-event"), "")
+
+    def mem(self, *args):
+        return subprocess.run([sys.executable, "-B", str(ROOT / "tools/memory/mem.py"), *args],
+                              cwd=self.f.root / "project", env=self.env, check=True, capture_output=True,
+                              text=True, timeout=30).stdout
+
+    def bridge(self, runtime, prompt, sid):
+        """The hook as each adapter calls it: Claude's own payload, the other two through their launcher."""
+        cwd = str(self.f.root / "project")
+        if runtime == "claude":
+            payload = {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": cwd, "session_id": sid,
+                       "turn_id": "turn-" + sid}
+            out = subprocess.run(["bash", str(ROOT / "hooks/mem-recall-inject.sh")], input=json.dumps(payload),
+                                 cwd=cwd, env=self.env, text=True, capture_output=True, timeout=60).stdout
+            out = json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+        else:
+            out = subprocess.run(["bash", str(ROOT / "adapters" / runtime / "bin/preflight.sh"), "candidates",
+                                  prompt, cwd, sid, "turn-" + sid], cwd=cwd, env=self.env, text=True,
+                                 capture_output=True, timeout=60).stdout
+        return [line for line in out.splitlines() if line.startswith("- [")]
+
+    def sent(self, runtime, sid, body, short):
+        """``body`` as another session's text reaches this one: the short sign or the long trailer."""
+        peer, recipient = self.f.peer, {"harness": runtime, "session_id": sid}
+        if short:
+            peer.note_display_ready(recipient)
+        _text, ref = peer.prepare_peer_message(body, {"harness": "codex", "session_id": "sender-" + sid, "name": None},
+                                               recipient, defer=True)
+        text = peer.pasted_text(peer._read_pending(ref))
+        self.assertEqual("(peer-from:" in text, not short)
+        return text
+
+    def test_another_sessions_text_is_offered_open_work_only_and_the_persons_words_as_before(self):
+        self.mem("add", "working", "decision", "Turso 동기화 사본을 오늘 옮기는 중", "--headline", "Turso 동기화 옮기기 진행")
+        self.mem("add", "working", "note", "Turso 동기화 약속은 지켰다", "--headline", "[이행 2026-12-24] Turso 동기화 확인")
+        said = "Turso 동기화 할당량"
+        for runtime in ("claude", "codex", "opencode"):
+            with self.subTest(runtime=runtime):
+                typed = self.bridge(runtime, said, "typed-" + runtime)
+                self.assertEqual(len(typed), 3)
+                event = self.events()[-1]
+                self.assertEqual((event["event"], event["sent_dropped_count"]), ("candidate-probe", 0))
+                # A sign or a trailer no seal proves, or one sealed for another session: the person's own words.
+                other = self.sent(runtime, "elsewhere-" + runtime, said, short=True)
+                for n, text in enumerate((said + "\n\n— [d4]", said + " (peer-from: codex [d4] ; ref=" + "0" * 32 + ")", other)):
+                    self.assertEqual(self.bridge(runtime, text, f"unproven-{n}-{runtime}"), typed)
+                    self.assertEqual(self.events()[-1]["sent_dropped_count"], 0)
+                for short in (True, False):
+                    sid = f"sent-{short}-{runtime}"
+                    text = self.sent(runtime, sid, said, short)
+                    if runtime == "claude" and short:
+                        text = f'\n\n<pasted_content id="5b5a">\n{text}\n</pasted_content id="5b5a">\n'
+                    self.assertEqual(self.bridge(runtime, text, sid),
+                                     [line for line in typed if "옮기기 진행" in line], "nothing fills the empty places")
+                    event = self.events()[-1]
+                    self.assertEqual((event["runtime"], event["result_count"], event["sent_dropped_count"]), (runtime, 1, 2))
+
+    def test_an_answer_the_runtime_carries_is_still_the_persons(self):
+        """Neither a shared rule nor a record of a finished matter leaves the lines of a panel answer."""
+        def shown(runtime, name):
+            sid = f"answered-{runtime}-{name}"
+            signal, envelope = self.f.ask(runtime, sid, text=QUESTION, choices=[ANSWER, OTHER])
+            self.f.submit(envelope, ANSWER, action="act-" + sid)
+            body, _ref, _recipient = self.f.prepare(signal)
+            self.assertEqual(recall.query(runtime, sid, body)[0], "search")
+            lines = "\n".join(self.bridge(runtime, body, sid))
+            self.assertEqual(self.events()[-1]["sent_dropped_count"], 0)
+            return lines
+
+        for runtime in ("claude", "codex", "opencode"):
+            self.assertIn("Turso 동기화 할당량 사고", shown(runtime, "rule"), runtime)
+        self.mem("add", "working", "note", "Turso 복원 시험 약속은 지켰다", "--headline", "[이행 2026-12-24] Turso 복원 시험")
+        for runtime in ("claude", "codex", "opencode"):
+            self.assertIn("[이행 2026-12-24] Turso 복원 시험", shown(runtime, "finished"), runtime)
 
     def test_ordinary_prompt_without_questions_is_unchanged(self):
         out = self.hook("Turso 동기화 할당량", "bridge-plain")
