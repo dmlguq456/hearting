@@ -25,6 +25,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
+import artifact_producer as PRODUCER  # noqa: E402
 import capability_route_close as CLOSURE  # noqa: E402
 import dispatch_completion_join as JOIN  # noqa: E402
 import dispatch_pending_delivery as PENDING  # noqa: E402
@@ -480,6 +481,77 @@ class ParentCloseTest(ParentReadFixture):
                 self.assert_retired(told)
                 self.assertEqual(len(self.carry("claude")), sends)
                 self.assertEqual(self.carry("claude"), [])
+
+    def seal_first(self, **by):
+        """The parent closed the route and sealed its cycle before the completion was settled."""
+        closed = self.close_first(**by)
+        route = json.loads(Path(self.route_file).read_text())
+        binding = TERMINAL.load_producer_binding(artifact_root=self.artifacts, route_id=route["route_id"],
+                                                 owner_attempt_id=self.attempt).binding
+        PRODUCER.finalize(self.artifacts, cycle_id=binding["cycle_id"], jobs=self.jobs)
+        self.assertEqual(self.sealed(binding), ["already-sealed", "already-sealed"])
+        return closed, binding
+
+    def sealed(self, binding):
+        """What the sealed cycle's own check says, on its live and on its recorded reading."""
+        found = []
+        for check in (PRODUCER.verify_finalized_cycle, PRODUCER.observe_finalized_cycle):
+            try:
+                found.append(check(self.artifacts, cycle_id=binding["cycle_id"], expected_binding=binding)["status"])
+            except PRODUCER.ProducerError as exc:
+                found.append(f"{exc.code}: {exc.detail}")
+        return found
+
+    def test_a_closure_already_sealed_is_never_written_again(self):
+        for harness, kind in KINDS:
+            with self.subTest(parent=kind):
+                self.owner(harness, kind, settled=False)
+                _closed, binding = self.seal_first(closed_by_session=PARENT)
+                path = CLOSURE.outcome_path(self.route_file)
+                before = path.read_bytes()
+                made = JOIN.ensure_completion_record(self.jobs, self.attempt, {})
+                self.assertIsNotNone(made.path, made)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual((self.state().state, self.notices()), ("complete", []))
+                self.assertEqual(self.sealed(binding), ["already-sealed", "already-sealed"])
+                record = self.record()
+                self.assertEqual((record["state"], record["acked_by"]), ("acked", "parent-read:" + PARENT))
+                row = JOIN.exact_attempt_row(self.jobs, self.attempt)
+                self.assertEqual(TERMINAL.settle_owner_completion(self.jobs, row.status, row.metadata).result,
+                                 "completed")
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_a_sealed_closure_an_earlier_release_named_still_settles(self):
+        # rt-302243e3, rt-ff9e412a: v4.130.2 to v4.150.1 added the names after the seal, and the
+        # settlement stopped at `route-closed` over the digest it had moved itself.
+        self.owner("claude", "claude-parent-runtime", settled=False)
+        closed, binding = self.seal_first()
+        row = JOIN.exact_attempt_row(self.jobs, self.attempt)
+        request = TERMINAL._completion_request(self.jobs, row.status, row.metadata)
+        stopped = TERMINAL.settle_terminal_commit(request, TERMINAL.TerminalCommitServices(crash_after="close-after"))
+        self.assertEqual(stopped.detail, "crash-after-close")
+        state = json.loads(TERMINAL._commit_state_path(request).read_text())
+        self.assertEqual(state["state"], "route-closed")
+        path = CLOSURE.outcome_path(self.route_file)
+        named = {**closed, "terminal_commit_id": state["terminal_commit_id"],
+                 "terminal_owner_attempt_id": self.attempt,
+                 "producer_binding_digest": state["producer_binding_digest"],
+                 "terminal_marker_digest": state["terminal_marker_digest"]}
+        for change in ({"summary": "another"}, {"head_commit": "0" * 40}, {"closed_at": "2026-12-23T00:00:00Z"},
+                       {"another": "name"}):
+            with self.subTest(change=change):
+                CLOSURE.atomic_write(path, {**named, **change})
+                self.assertEqual(self.sealed(binding), [
+                    "already-sealed-mismatch: completion-evidence",
+                    "already-sealed-mismatch: historical-completion-evidence"])
+                self.assertIsNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+                self.assertNotEqual(self.state().state, "complete")
+        CLOSURE.atomic_write(path, named)
+        before = path.read_bytes()
+        self.assertEqual(self.sealed(binding), ["already-sealed", "already-sealed"])
+        self.assertIsNotNone(JOIN.ensure_completion_record(self.jobs, self.attempt, {}).path)
+        self.assertEqual(self.state().state, "complete")
+        self.assertEqual(path.read_bytes(), before)
 
     def test_a_close_over_another_executions_result_still_stops_the_settlement(self):
         self.owner("claude", "claude-parent-runtime", settled=False)

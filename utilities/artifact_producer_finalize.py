@@ -987,7 +987,8 @@ def _verify_sealed_cycle_locked(root: Path, record: Mapping[str, Any],
                   if e.get("event_id") == rows[0].get("terminal_evidence_id")]
         payload = {"artifact_root_id": identity.artifact_root_id,
             "route_id": rows[0]["route_id"], "route_hash": rows[0]["route_hash"],
-            "outcome_digest": artifact_lifecycle._sha256_path(outcome_path),
+            "outcome_digest": artifact_lifecycle.sealed_outcome_digest(
+                outcome_path, outcome, (events[0].get("payload") or {}).get("outcome_digest") if events else None),
             "terminal_marker_digest": marker_digest}
         if (document.get("cycle", {}).get("state") != "completed"
                 or rows[0].get("terminal_marker") != marker_digest or len(events) != 1
@@ -1058,7 +1059,7 @@ def observe_finalized_cycle(root: Path, *, cycle_id: str, expected_binding: Mapp
         return _verify_sealed_cycle_locked(root, record, expected_binding,
             expected_manifest_digest=expected_manifest_digest, historical=True)
     # Cache only the immutable historical consistency proof. Review leases
-    # above and the terminal controller's child/process/claim checks remain
+    # above and the terminal controller's child-row/claim checks remain
     # fresh. Missing optional markers/snapshot directories depend on their
     # nearest existing parent so recreation invalidates the proof as well.
     dependencies = [cycle_record_path(root, cycle_id),
