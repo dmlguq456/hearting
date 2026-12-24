@@ -2368,8 +2368,14 @@ def _maybe_spawn_unadmitted(harness, sid, transcript=None, now=None, debounce=DE
     env = dict(os.environ)
     env["AGENT_SESSION_ROLE"] = "worker"
     env["FLEET_TITLE_REFRESH"] = "1"
+    # The helper is Hearting's own follow-up, not the attempt's descendant:
+    # carrying the attempt tag made closure read a live helper as unfinished
+    # work. The attempt name travels under its own env name for the worker
+    # HOME read admission in main(); an inherited tag is dropped either way.
+    env.pop("AGENT_DISPATCH_ATTEMPT_ID", None)
+    env.pop("FLEET_TITLE_ATTEMPT_ID", None)
     if attempt_admission:
-        env["AGENT_DISPATCH_ATTEMPT_ID"] = attempt_admission
+        env["FLEET_TITLE_ATTEMPT_ID"] = attempt_admission
     if worker_home:
         env["HEARTING_WORKER_HOME"] = worker_home
     bounded_anchor = _bounded_data_text(anchor_text, ANCHOR_TEXT_CAP)
@@ -2604,7 +2610,11 @@ def main(argv=None):
     worker_home = os.environ.get("HEARTING_WORKER_HOME")
     if (not _HOME_ADMISSION_ACTIVE
             and _transcript_is_under_worker_home(args.transcript, worker_home)):
-        attempt_id = os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", "")
+        # A spawned helper carries the attempt name under FLEET_TITLE_ATTEMPT_ID
+        # (see _maybe_spawn_unadmitted); a direct invocation inside the worker
+        # still carries the attempt tag itself.
+        attempt_id = (os.environ.get("FLEET_TITLE_ATTEMPT_ID", "")
+                      or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", ""))
         jobs = os.environ.get("AGENT_DISPATCH_JOBS", "")
         if (not re.fullmatch(r"att-[A-Za-z0-9._-]{1,240}", attempt_id)
                 or not jobs):
