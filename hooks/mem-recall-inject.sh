@@ -136,7 +136,7 @@ fi
 # that answers this session's own registered question searches with that question
 # and the answer, sealed by Hearting or typed by the person; a runtime notice that is
 # no answer, and an answer to a secret question, search nothing; any other prompt is
-# searched without its wrapping, and one that another session is proved to have sent is
+# searched without its wrapping, and one that a seal proves another session sent is
 # offered open work only (--sent). The helper only reads; when it fails or cannot tell,
 # nothing is searched, since the prompt may be the answer to a secret question, and
 # mem.py, given no query, notes one candidate-probe-error event.

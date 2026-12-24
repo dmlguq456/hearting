@@ -104,6 +104,46 @@ class AnswerRecallQueryTest(unittest.TestCase):
         self.assertEqual(waits.answer_recall_query("codex", sid, "1"), (None, ""),
                          "a different input than the recorded answer is not that answer")
 
+    def native(self, body):
+        """Claude's own envelope around ``body``, from an address whose session file is there."""
+        config = self.f.root / "claude-config"
+        (config / "sessions").mkdir(parents=True, exist_ok=True)
+        (config / "sessions" / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": "native-sender"}))
+        os.environ["CLAUDE_CONFIG_DIR"] = str(config)       # the fixture puts the environment back
+        text = (f'<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="peer-a">{body}'
+                "</cross-session-message>")
+        self.assertEqual(self.f.peer.prompt_origin(text, "claude", "native")["kind"], "peer", "the sender is named")
+        return text
+
+    def test_claudes_own_envelope_has_no_seal_so_a_whole_one_is_not_a_sent_text(self):
+        for body in ("Turso 동기화", "Turso 동기화\n\n— [d4]", "Turso 동기화 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")"):
+            action, text = recall.query("claude", "native", self.native(body))
+            self.assertEqual((action, text.split()[:2]), ("search", ["Turso", "동기화"]), body)
+
+    def test_an_answer_in_claudes_own_envelope_is_read_as_an_answer(self):
+        self.f.ask("claude", "native-open", text=QUESTION)
+        self.assert_question_search(self.decide("claude", "native-open", self.native(ANSWER)))
+        self.f.ask("claude", "native-secret", text="운영 토큰을 입력하세요", secret=True)
+        for body in ("tok-SECRET-native", "tok-SECRET-native\n\n— [d4]"):
+            self.assertEqual(recall.query("claude", "native-secret", self.native(body)), ("skip", ""), body)
+
+    def test_every_sign_a_sender_can_leave_is_checked_and_an_ordinary_dash_is_not(self):
+        peer = self.f.peer
+        senders = [dict(harness=harness, session_id="s", name=name, server=server, tag=tag)
+                   for harness in ("claude", "codex", "opencode") for name in (None, "감독")
+                   for server, tag in ((None, None), ("b2", "d4"), ("b2", None))]
+        for alias in ("[d4]", "[?]"):
+            with mock.patch.object(peer, "peer_alias", return_value=alias):
+                texts = [f"본문\n\n{peer.display_tail(**sender)}" for sender in senders]
+                texts += [f"본문\n\n{peer.peer_trailer(**sender, transfer_ref='0' * 32)}" for sender in senders]
+            for text in texts:
+                self.assertTrue(peer.looks_like_peer_text(text), text)
+                self.assertTrue(recall.SENT_MARK.search(text), text)
+        with mock.patch.object(recall, "_peer") as seal_reader:
+            for said in ("이렇게 하자\n— 왼쪽만", "정리:\n— [중요] 먼저\n— 다음", "— Codex 말고", self.native("Turso 동기화")):
+                self.assertNotEqual(recall.query("claude", "dashes", said)[0], "sent")
+        seal_reader.assert_not_called()
+
     def test_a_check_that_breaks_leaves_a_text_the_persons_and_a_notice_undecided(self):
         texts = ("패널 색을 봐줘\n\n— [d4]", "패널 색을 봐줘 (peer-from: codex [d4] ; ref=" + "0" * 32 + ")")
         unproven = [recall.query("claude", "broken", said) for said in texts]
@@ -450,15 +490,18 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
                                  capture_output=True, timeout=60).stdout
         return [line for line in out.splitlines() if line.startswith("- [")]
 
-    def sent(self, runtime, sid, body, short):
-        """``body`` as another session's text reaches this one: the short sign or the long trailer."""
+    def sent(self, runtime, sid, body, form):
+        """``body`` as another session's text reaches this one: its sign (a tag, or the harness of a sender
+        without one) or the long trailer."""
         peer, recipient = self.f.peer, {"harness": runtime, "session_id": sid}
-        if short:
+        if form != "trailer":
             peer.note_display_ready(recipient)
-        _text, ref = peer.prepare_peer_message(body, {"harness": "codex", "session_id": "sender-" + sid, "name": None},
-                                               recipient, defer=True)
+        with mock.patch.object(peer, "peer_alias", return_value="[d4]" if form == "tag" else "[?]"):
+            _text, ref = peer.prepare_peer_message(
+                body, {"harness": "codex", "session_id": "sender-" + sid, "name": None}, recipient, defer=True)
         text = peer.pasted_text(peer._read_pending(ref))
-        self.assertEqual("(peer-from:" in text, not short)
+        ending = {"tag": "\n\n— [d4]", "harness": "\n\n— codex", "trailer": ref + ")"}[form]
+        self.assertTrue(text.endswith(ending), text)
         return text
 
     def test_another_sessions_text_is_offered_open_work_only_and_the_persons_words_as_before(self):
@@ -472,14 +515,14 @@ class PromptBridgeEndToEndTest(unittest.TestCase):
                 event = self.events()[-1]
                 self.assertEqual((event["event"], event["sent_dropped_count"]), ("candidate-probe", 0))
                 # A sign or a trailer no seal proves, or one sealed for another session: the person's own words.
-                other = self.sent(runtime, "elsewhere-" + runtime, said, short=True)
+                other = self.sent(runtime, "elsewhere-" + runtime, said, "tag")
                 for n, text in enumerate((said + "\n\n— [d4]", said + " (peer-from: codex [d4] ; ref=" + "0" * 32 + ")", other)):
                     self.assertEqual(self.bridge(runtime, text, f"unproven-{n}-{runtime}"), typed)
                     self.assertEqual(self.events()[-1]["sent_dropped_count"], 0)
-                for short in (True, False):
-                    sid = f"sent-{short}-{runtime}"
-                    text = self.sent(runtime, sid, said, short)
-                    if runtime == "claude" and short:
+                for form in ("tag", "harness", "trailer"):
+                    sid = f"sent-{form}-{runtime}"
+                    text = self.sent(runtime, sid, said, form)
+                    if runtime == "claude" and form == "tag":
                         text = f'\n\n<pasted_content id="5b5a">\n{text}\n</pasted_content id="5b5a">\n'
                     self.assertEqual(self.bridge(runtime, text, sid),
                                      [line for line in typed if "옮기기 진행" in line], "nothing fills the empty places")
