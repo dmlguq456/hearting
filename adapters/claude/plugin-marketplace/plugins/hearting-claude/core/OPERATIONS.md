@@ -3883,7 +3883,9 @@ an address gets none. The message's duty stays open (`cleanup-pending`) until th
 a later pass makes the notice this one could not. No session takes a closed message any more, on whatever harness
 it is opened again; the same text sent again is a new message. Age alone closes
 nothing: a recipient that lives or whose end is unconfirmed, and running work, keep
-their duty.
+their duty. The one completion that closes earlier is one with nothing to deliver: its
+result is still refused seven days after its execution ended (its delivery record is
+written expired with the last refusal).
 Where cancellation applies, it follows an exact
 observation that the original recipient is gone. The cancellation closes that
 delivery attempt; it does not claim receipt or success, and it preserves the

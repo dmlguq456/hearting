@@ -417,7 +417,31 @@ def owner_delivery_admission(jobs: Path, status: str, metadata: dict) -> str:
     return "ready"
 
 
-def materialize_pending_delivery(jobs: Path, row_fields: list[str], *,
+# Refusals that wait for work still running, however long ago its owner ended.
+_RUNNING_WORK_REFUSALS = ("child-not-quiescent", "child-not-terminal")
+
+
+def completion_overdue(row_fields: list[str]) -> bool:
+    """Whether a finished execution ended longer ago than an undelivered notice is kept.
+
+    Its row keeps the launch time, so the last write of its log counts too."""
+    from worker_home_retention import _Row, _ended_ns
+    ended = _ended_ns(_Row("\t".join(row_fields), row_fields))
+    return (ended is not None
+            and time.time_ns() - ended >= pending_delivery.NOTICE_TTL_SECONDS * 1_000_000_000)
+
+
+def completion_retry_over(jobs: Path, row_fields: list[str], metadata: dict) -> bool:
+    """Whether a settlement still refused has nothing left to deliver and is not tried again:
+    the execution ended past the notice TTL and its delivery is over (see
+    `materialize_pending_delivery`) or was never owed. A later explicit finish still settles it."""
+    return (completion_overdue(row_fields)
+            and (metadata.get("delivery_intent") != "1"
+                 or bool(unpersistable_recipient_kind(metadata))
+                 or completion_delivery_finished(jobs, metadata)))
+
+
+def materialize_pending_delivery(jobs: Path, row_fields: list[str], *, refused: str = "",
                                  on_reason=None, previous_reason=None) -> Path | None:
     """Carrier-independent idempotent materializer (SD-111 P2 round 2 C-1).
 
@@ -437,20 +461,32 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str], *,
     intent (nothing to materialize) or its result is not admitted yet. The
     reason for a ``None`` goes to ``on_reason`` and, unless it is the ordinary
     ``no-intent``, to the pending-delivery log (once per ``previous_reason``).
+
+    ``refused`` is the settlement's own refusal of this result. A result refused for any
+    reason but work still running, whose execution ended past the notice TTL, is not tried
+    again: its record is written already expired with that refusal, so every carrier finds
+    the delivery over and nobody is told late.
     """
 
     if len(row_fields) != 6:
         raise JoinContractError("delivery-receipt-invalid")
     metadata = parse_registry_metadata(row_fields[5])
-    if metadata.get("delivery_intent") != "1":
-        _note_materialize_reason(jobs, metadata.get("attempt_id", ""), "no-intent",
-                                 on_reason=on_reason, log=False)
-        return None
-    admission = owner_delivery_admission(jobs, row_fields[1], metadata)
-    if admission != "ready":
-        _note_materialize_reason(jobs, metadata.get("attempt_id", ""), f"admission-{admission}",
+    if not refused:
+        if metadata.get("delivery_intent") != "1":
+            _note_materialize_reason(jobs, metadata.get("attempt_id", ""), "no-intent",
+                                     on_reason=on_reason, log=False)
+            return None
+        admission = owner_delivery_admission(jobs, row_fields[1], metadata)
+        refused = "" if admission == "ready" else f"admission-{admission}"
+    if refused:
+        _note_materialize_reason(jobs, metadata.get("attempt_id", ""), refused,
                                  on_reason=on_reason, previous_reason=previous_reason)
-        return None
+        if (metadata.get("delivery_intent") != "1" or refused.endswith(_RUNNING_WORK_REFUSALS)
+                or unpersistable_recipient_kind(metadata)
+                or not materialize_backstop_due(jobs.resolve(strict=False).parent,
+                                                metadata.get("parent_sid"), metadata.get("delivery_id"))
+                or not completion_overdue(row_fields)):
+            return None
     required = (
         "delivery_id", "delivery_recipient_kind", "delivery_receipt_digest",
         "delivery_receipt_b64", "delivery_row_revision", "attempt_id",
@@ -477,8 +513,10 @@ def materialize_pending_delivery(jobs: Path, row_fields: list[str], *,
         receipt=receipt,
         receipt_digest=metadata["delivery_receipt_digest"],
         row_revisions={metadata["attempt_id"]: metadata["delivery_row_revision"]},
+        undelivered=refused,
     )
-    return pending_delivery.record_path(root, metadata["parent_sid"], record["delivery_id"])
+    return None if refused else pending_delivery.record_path(
+        root, metadata["parent_sid"], record["delivery_id"])
 
 
 def unpersistable_recipient_kind(metadata: dict) -> str:
@@ -553,16 +591,17 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
             materialize_unresolved(jobs, attempt_id)
         if row.metadata.get("workflow_completion") == "runtime-v1":
             from dispatch_terminal_commit import settle_owner_completion
+            refused = ""
             if owner_delivery_admission(jobs, row.status, row.metadata) == "blocked":
-                _note_materialize_reason(jobs, attempt_id, "admission-blocked",
-                                         on_reason=on_reason, previous_reason=previous_reason)
-                return None
-            settlement = settle_owner_completion(jobs, row.status, row.metadata)
-            if settlement is not None and settlement.result != "completed":
-                _note_materialize_reason(
-                    jobs, attempt_id, f"settlement-{settlement.result}:{settlement.reason}",
-                    on_reason=on_reason, previous_reason=previous_reason)
-                return None
+                refused = "admission-blocked"
+            else:
+                settlement = settle_owner_completion(jobs, row.status, row.metadata)
+                if settlement is not None and settlement.result != "completed":
+                    refused = f"settlement-{settlement.result}:{settlement.reason}"
+            if refused:
+                return materialize_pending_delivery(
+                    jobs, row.raw.split("\t"), refused=refused, on_reason=on_reason,
+                    previous_reason=previous_reason)
         if unpersistable_recipient_kind(row.metadata):
             # No record can ever take this kind; skip the claim work the notice
             # would gate and keep the existing refusal trace below.

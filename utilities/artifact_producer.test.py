@@ -7580,8 +7580,9 @@ class TerminalTransactionIntegrationTest(ProducerTestBase):
         owner_meta=dict(attempt_id=owner,worker_type="owner",unit="_kernel/owner",dispatch_depth="1",
             registered_worker="1",harness=harness,owner_route_file=str(route_file),
             owner_route_id=route["route_id"],owner_route_hash=route["route_hash"])
+        launched=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(time.time()-3600))   # a run that just ended
         def row(status,slug,metadata):
-            return f"2026-09-08T00:00:00Z\t{status}\t{route['cwd']}\t{route['cwd']}\t{slug}\t"+",".join(f"{k}={v}" for k,v in metadata.items())+"\n"
+            return f"{launched}\t{status}\t{route['cwd']}\t{route['cwd']}\t{slug}\t"+",".join(f"{k}={v}" for k,v in metadata.items())+"\n"
         jobs.write_text(row("open","owner",owner_meta))
         with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}):
             result=P.begin(self.root,route_file=route_file,capability=capability,intensity="standard",

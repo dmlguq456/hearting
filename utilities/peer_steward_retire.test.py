@@ -6286,6 +6286,38 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(observation["waiting_for"], "admission-pending")
         peer_steward._RETAINED_RECORD_MEMO.clear()
 
+    def test_an_old_refused_completion_ends_its_duty_and_sends_nothing(self):
+        import dispatch_completion_join as join
+        import dispatch_pending_delivery as pending
+        store, duty, aid, sid = self._duty()
+        path = pending.record_path(self.tmp_root, sid, "delivery-native-crash")
+        row = join.current_attempt_row(self.jobs_path, aid).raw.split("\t")
+        row[5] += ",delivery_receipt_b64=" + join.seal_delivery_receipt(
+            pending.read(self.tmp_root, sid, "delivery-native-crash")["receipt"])
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for launched, expected in ((now, ("unknown", "pending")),
+                                   ("2026-01-01T00:00:00Z", ("complete", "expired"))):
+            path.unlink(missing_ok=True)
+            peer_steward._RETAINED_RECORD_MEMO.clear()
+
+            def refuse(jobs, attempt_id, **kwargs):
+                return join.materialize_pending_delivery(
+                    jobs, [launched, *row[1:]],
+                    refused="settlement-recoverable:recovery-unavailable", **kwargs)
+
+            with mock.patch.object(join, "materialize_after_terminal_close", side_effect=refuse), \
+                 mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
+                 mock.patch.object(pending, "claim_ready_batch") as deliver, \
+                 mock.patch.object(peer_steward, "_resume_native_receiving_turn") as receive:
+                peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+            deliver.assert_not_called()
+            receive.assert_not_called()
+            current = store.get(duty["id"])
+            self.assertEqual((current["state"], current.get("delivery")), expected)
+        self.assertEqual(pending.read(self.tmp_root, sid, "delivery-native-crash")["expiry_detail"],
+                         "settlement-recoverable:recovery-unavailable")
+        peer_steward._RETAINED_RECORD_MEMO.clear()
+
     def test_shared_owner_retry_rejects_wrong_digest_recipient_and_revision(self):
         import dispatch_completion_join as join
         import dispatch_pending_delivery as pending

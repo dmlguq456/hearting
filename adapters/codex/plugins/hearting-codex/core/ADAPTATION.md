@@ -884,7 +884,11 @@ inside its existing deadline. The Claude rewake hook stops sooner: once the
 creator has backed off to its longest step and no open notice of that attempt is
 left to announce, the hook ends that attempt's arm without a word, and the duty
 it retained with the resident runner keeps asking and delivers the completion
-when the record exists.
+when the record exists. A result still refused seven days after its execution ended
+(the notice TTL; the last write of its log counts) is asked for no more: that same
+creator writes its record already expired, with the last refusal, and the runner's
+settlement pass leaves it. Nobody is told late, and an explicit finish still settles
+it. A result that waits for work still running stays owed.
 Hooks read the runner-published recipient inbox and public run states instead of
 re-deriving global dispatch state. Missing or inaccessible PID evidence stays
 unknown; no prompt callback, Fleet reader, or exact-attempt request runs an
