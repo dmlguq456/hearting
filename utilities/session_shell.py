@@ -1909,7 +1909,7 @@ def _request_body(peer, ref):
         text = raw.decode("utf-8", "ignore")
     except Exception:
         return ""
-    if len(_REQUEST_BODIES) > 256:
+    if len(_REQUEST_BODIES) > 64:
         _REQUEST_BODIES.clear()
     _REQUEST_BODIES[ref] = text
     return text
@@ -2614,12 +2614,10 @@ def _panel_goals(harness, sid, panel, view, cwd, request_views):
         from fleet.session_tags import assigned_tags
         talk = next((row for row in panel.get("directions") or () if row.get("kind") == "talk"), None)
         said = Path(talk["path"]).read_text(encoding="utf-8", errors="replace") if talk and talk.get("path") else ""
-        peer, received = None, []
-        for request in request_views:
-            ref = _current_revision(request["record"]).get("transfer_ref") if request["side"] == "in" else None
-            if ref:
-                peer = peer or _peer_message()
-                received.append((float(request["record"].get("updated") or 0), _request_body(peer, ref)))
+        # (a closed request's text is not read for the panel: one that closed while this panel stood is still held)
+        received = [(float(request["record"].get("updated") or 0), request["body"]
+                     or _REQUEST_BODIES.get(_current_revision(request["record"]).get("transfer_ref"), ""))
+                    for request in request_views if request["side"] == "in"]
         own = harness + "\0" + sid
         running = {str(row.get("id")) for key, rows in (view.get("route_panels") or {}).items() if key != own
                    for row in rows or () if isinstance(row, dict) and row.get("marker") in ("working", "blocked")}

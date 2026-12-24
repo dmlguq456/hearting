@@ -620,7 +620,8 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   `goal_line.goal_paths`, the first written); else, where the window pointed at one goal alone, under that; else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
   not kept alike by the three runtimes). A window's goals are the ones its launched work and the requests it received pointed at in the last seven
-  days; a document that is gone or cannot be read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
+  days (a closed request only while the panel that saw it open stands: its text is not read again for the panel); a document that is gone or cannot be
+  read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
   Short of rows the headings give way before any box: the empty rows between them, the person's words, the end state's second row, then the other

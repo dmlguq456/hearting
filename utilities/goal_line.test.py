@@ -563,6 +563,28 @@ class PanelGoalsTest(Base):
                 time.sleep(0.01)
             self.assertTrue(self.read(panel))
 
+    def test_the_panel_hands_over_what_it_read(self):
+        """The projection's own values: the open requests' text it holds, what runs in other windows, this folder's artifact root."""
+        import session_shell
+        session_shell.registry_root()
+        running = self.launch(f"목표 글: {self.two}", sid=self.OTHER)
+        view = {"route_panels": {"claude\0" + SID: [{"id": "rt-x", "marker": "working"}],
+                                 "claude\0" + self.OTHER: [{"id": running["route_id"], "marker": "working"}, {"id": "rt-y", "marker": "done"}]},
+                "session_doers": {"claude\0" + self.OTHER: {}}}
+        def request(side, body, ref="tr-1"):
+            return {"side": side, "body": body, "record": {"updated": time.time(), "revisions": [{"state": "current", "transfer_ref": ref}]}}
+        text, panel = f"목표 글: {self.one}", {"routes": [], "shells": [{"name": "ls", "state": "running"}], "directions": []}
+        def read(*requests):
+            return session_shell._panel_goals("claude", SID, panel, view, str(self.repo), requests)
+        with mock.patch.object(G.time, "time", return_value=self.now), mock.patch.object(session_shell, "_REQUEST_BODIES", {"tr-held": text}):
+            goals = read(request("in", text), request("out", f"목표 글: {self.two}"))
+            self.assertEqual((self.names(goals, "mine"), self.names(goals, "others"), goals["others"][0]["run"]), (["GOAL-ONE.md"], ["GOAL-TWO.md"], 1))
+            self.assertEqual(panel["shells"][0]["goal"], goals["mine"][0]["id"])
+            self.assertEqual(self.names(read(request("in", "", "tr-held")), "mine"), ["GOAL-ONE.md"])     # closed, its text still held
+            self.assertEqual(self.names(read(request("in", "", "tr-gone")), "mine"), [])                  # closed: not read for the panel
+        with mock.patch.object(G, "panel_goals", side_effect=RuntimeError):
+            self.assertIsNone(read())
+
     def test_the_popup_reads_the_document_and_its_finished_work(self):
         done, _open = self.launch(f"의도: 끝난 일의 뜻\n목표 글: {self.one}"), self.launch(f"의도: 도는 일\n목표 글: {self.one}")
         lines = self.jobs.read_text(encoding="utf-8").splitlines(keepends=True)
