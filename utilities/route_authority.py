@@ -3444,8 +3444,11 @@ _VERDICT_FIELD = (
     r"verdict: (?P<verdict>PASS|FAIL|BLOCKED)"
     r"(?:(?<=PASS)(?P<verdict_note>[ \t]*[(（—–:][^\n]*\S|[ \t]+-[ \t]+[^\n]*\S))?\n"
 )
+# The report line may be the bare absolute path: a small model that did the work and ended on its report,
+# verdict and blocker left out only the word `artifact:`, and the whole run was thrown away (four times in
+# two weeks, 2026-12). Whether that report exists and is readable is checked after this, as for the named form.
 HANDOFF_RE = re.compile(
-    r"(?:\A|\n)artifact: (?P<artifact>[^\n]+)\n"
+    r"(?:\A|\n)(?:artifact: |(?=/\S+\n))(?P<artifact>[^\n]+)\n"
     + _VERDICT_FIELD
     + r"blocker: (?P<blocker>[^\n]+)"
     + r"(?:" + _TAIL_GAP

@@ -15,7 +15,7 @@ import stat
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import artifact_payload
 import artifact_identity
@@ -28,8 +28,8 @@ import route_lineage
 from artifact_producer_store import (
     _canonical, _digest, _fsync_dir, _json_bytes, _read_json, _reference_path, _rfc3339, _stream_file_facts,
     _walk_cycle_files, _write_atomic, _write_exclusive, ALGORITHM_VERSION, BUCKET_TYPES, cycle_dir,
-    journal_path, MEDIA_TYPES, PRIMARY_CANDIDATES, producer_dir, ProducerError, read_campaign,
-    read_cycle_record, RECORD_SEGMENTS, SHARED_KINDS, STATUS_DOCUMENT_NAMES, SUPPORT_SEGMENTS,
+    DOCUMENT_SUFFIXES, is_byproduct_folder, journal_path, MEDIA_TYPES, PRIMARY_CANDIDATES, producer_dir,
+    ProducerError, read_campaign, read_cycle_record, RECORD_SEGMENTS, SHARED_KINDS, STATUS_DOCUMENT_NAMES, SUPPORT_SEGMENTS,
     USER_DOCUMENT_NAMES,
 )
 
@@ -297,14 +297,42 @@ def _observe_marker_directory(directory: Path, path: Path, marker_observations: 
     return observation[0]
 
 
+def _primary_among(rows: Sequence[str]) -> Optional[str]:
+    """The file a close with a row for each of these would choose as its primary."""
+    in_close_order = sorted(rows, key=lambda rel: [(1, part) for part in rel.split("/")[:-1]] + [(0, rel)])
+    return _choose_primary([(rel, None) for rel in in_close_order], None)
+
+
+def _rows_to_keep(rows: Sequence[str], primary: Optional[str]) -> List[str]:
+    """The files whose folders are no bundle for the number of their files (§47 D-139): what a reader opens.
+
+    That is a document outside the byproduct folders, and the primary: the one the close names, or else the
+    one it would choose outside those folders.  Kept in a bundle with a row of its own, a document corrected after the close would
+    break the bundle's digest.  Publishing a spec reads the rows of `artifacts/spec/` one by one."""
+    def aside(rel: str) -> bool:
+        return any(map(is_byproduct_folder, rel.split("/")[1:-1]))
+
+    kept = [rel for rel in rows if rel.startswith("artifacts/spec/")
+            or rel.lower().endswith(DOCUMENT_SUFFIXES) and not aside(rel)]
+    if primary:
+        return [*kept, primary if primary.startswith("artifacts/") else "artifacts/" + primary]
+    chosen = _primary_among(rows)
+    return [*kept, chosen] if chosen and not aside(chosen) else kept
+
+
 def _scan_directory_bundles(directory: Path, *, selected_out: Optional[List[str]] = None,
                             marker_observations: Optional[Dict[str, Any]] = None,
                             excluded_roots: Optional[List[str]] = None,
-                            excluded: Optional[List[str]] = None) -> List[artifact_directory_bundle.Tree]:
+                            excluded: Optional[List[str]] = None,
+                            stop: Optional[Callable[[int, bool], bool]] = None,
+                            kept: Optional["_KeptDigests"] = None,
+                            primary: Optional[str] = None) -> List[artifact_directory_bundle.Tree]:
     """Select candidate bundles; ordinary collection records excluded symlinks.
 
-    Published descriptor verification uses the bundle reader's strict default
-    selection instead of this candidate policy.
+    The first close of a cycle gives `kept`, the digests an earlier one read, and a background one `stop`,
+    which ends the read as `BUNDLE_READ_STOPPED`.  A folder chosen for the number of its files that cannot
+    be read as one tree is left to the file rows it would have had, so choosing it refuses no close.  When no
+    file would have a row, the primary the close would choose keeps its folder listed.
     """
     try:
         def prune(path: Path) -> bool:
@@ -312,19 +340,42 @@ def _scan_directory_bundles(directory: Path, *, selected_out: Optional[List[str]
                 directory, path, marker_observations if marker_observations is not None else {},
                 excluded_roots if excluded_roots is not None else [], excluded if excluded is not None else [])
 
-        selected = artifact_directory_bundle.select_outermost(
-            Path(directory) / "artifacts", prune_directory=prune)
-        if selected_out is not None:
-            selected_out[:] = selected
-        trees = []
-        for rel in selected:
-            try:
-                trees.append(artifact_directory_bundle.scan_tree(directory, rel))
-            except artifact_directory_bundle.DirectoryBundleError as exc:
-                if exc.code == "tree-empty":
+        trees: Dict[str, artifact_directory_bundle.Tree] = {}
+        left_out: List[str] = []
+        rows: List[str] = []
+
+        def keep(taken: Sequence[str]) -> List[str]:
+            rows[:] = taken
+            return [*left_out, *_rows_to_keep(taken, primary)]
+
+        while True:
+            selected = artifact_directory_bundle.select_outermost(
+                Path(directory) / "artifacts", prune_directory=prune,
+                takes_row=lambda rel: not _outside_inclusion_rule(rel), keep_rows=keep)
+            covered = tuple(folder + "/" for folder in selected)
+            if rows and all(rel.startswith(covered) for rel in rows):
+                left_out.append(_primary_among(rows))
+                continue
+            if selected_out is not None:
+                selected_out[:] = selected
+            for rel in selected:
+                if rel in trees:
                     continue
-                raise ProducerError("directory-bundle-" + exc.code, exc.path or rel) from exc
-        return trees
+                try:
+                    trees[rel] = artifact_directory_bundle.scan_tree(directory, rel, stop=stop, **(
+                        kept.below(rel + "/") if kept is not None else {}))
+                except (artifact_directory_bundle.DirectoryBundleError, OSError) as exc:
+                    code = getattr(exc, "code", None)
+                    if code == "tree-empty":
+                        continue
+                    if code != "tree-read-stopped" and rel.rsplit("/", 1)[-1] != "raw-results":
+                        left_out.append(rel)
+                        break
+                    if code is None:
+                        raise
+                    raise ProducerError("directory-bundle-" + code, exc.path or rel) from exc
+            else:
+                return [trees[rel] for rel in selected if rel in trees]
     except artifact_directory_bundle.DirectoryBundleError as exc:
         raise ProducerError("directory-bundle-" + exc.code, exc.path or str(directory)) from exc
 
@@ -349,7 +400,7 @@ def _bundle_inventory_holds(directory: Path, tree: artifact_directory_bundle.Tre
         expected.append((leaf.path, "file", tuple(leaf.fingerprint)))
     try:
         actual = artifact_directory_bundle.scan_inventory(directory, tree.directory)
-    except artifact_directory_bundle.DirectoryBundleError:
+    except (artifact_directory_bundle.DirectoryBundleError, OSError):      # OSError: the folder is gone
         return False
     return actual == tuple(sorted(expected, key=lambda row: row[0].encode("utf-8")))
 
@@ -504,14 +555,38 @@ def _bundle_locator(directory: str) -> str:
     return f"artifacts/_internal/directory-bundles/nested-{suffix}.json"
 
 
+def _drop_unused_descriptor(cycle_directory: Path, row: Mapping[str, Any]) -> None:
+    locator = row.get("locator")
+    if not isinstance(locator, str) or not locator.startswith("artifacts/_internal/directory-bundles/"):
+        return
+    path = cycle_directory / locator
+    try:
+        os.close(artifact_directory_bundle._open_directory_chain(path.parent))
+        if stat.S_ISREG(os.lstat(path).st_mode) and _stream_file_facts(path)[0] in {
+                row.get("descriptor_digest"), row.get("previous_descriptor_digest")}:
+            path.unlink()
+    except (OSError, ProducerError):
+        pass
+
+
 def _publish_bundle_descriptors(root: Path, cycle_id: str, cycle_directory: Path,
                                 trees: Sequence[artifact_directory_bundle.Tree]):
     """Journal ownership before publishing canonical descriptor bytes."""
     journal = _read_json(journal_path(root, cycle_id)) or {}
     old_rows = [dict(row) for row in journal.get("directory_bundles", []) if isinstance(row, Mapping)]
+    folders = [tree.directory for tree in trees]
+    for row in list(old_rows):
+        # An earlier close that did not finish bundled this folder for the number of its files, and now its
+        # files have rows.  The descriptor made then goes, if it is still the one that was made.
+        folder = str(row.get("directory"))
+        if folder not in folders and folder.rsplit("/", 1)[-1] != "raw-results":
+            _drop_unused_descriptor(cycle_directory, row)
+            old_rows.remove(row)
     if not trees:
         if old_rows:
             raise ProducerError("directory-bundle-owned-tree-missing", cycle_id)
+        if journal.get("directory_bundles"):
+            _write_journal(root, cycle_id, directory_bundles=[])
         return [], {}
     old_by_directory = {row.get("directory"): row for row in old_rows}
     entries = []
@@ -594,6 +669,48 @@ def _publish_bundle_descriptors(root: Path, cycle_id: str, cycle_directory: Path
 
 BACKGROUND_RAW_DATA_BYTES = 64 * 1024 * 1024
 RAW_DATA_KEEP_SECONDS = 30
+BUNDLE_READ_STOPPED = "directory-bundle-tree-read-stopped"
+
+
+class _KeptDigests:
+    """What a cycle's closes have read so far, in its refresh bookkeeping (path -> `[*kept_row, digest]`).
+
+    `known` is what is there now; what this close reads is added every `RAW_DATA_KEEP_SECONDS` and at the
+    end (`keep`), so a close that was put off, refused or killed reads only what is left.  A `budget`
+    is charged for each file read."""
+
+    def __init__(self, root: Path, cycle_id: str, budget: Optional[Any] = None) -> None:
+        import artifact_producer_refresh as refresh
+        self._refresh, self._root, self._cycle_id = refresh, root, cycle_id
+        self.known: Mapping[str, Sequence[Any]] = refresh._read_refresh_state(root, cycle_id).get("files", {})
+        self.fresh: Dict[str, List[Any]] = {}
+        self._budget, self._kept, self._kept_at = budget, 0, time.monotonic()
+
+    def below(self, prefix: str) -> Dict[str, Any]:
+        """`read_tree`'s `known` and `note` for the tree whose files are kept under `prefix`."""
+        def note(leaf: artifact_directory_bundle.Leaf) -> None:
+            self.fresh[prefix + leaf.path] = [*artifact_directory_bundle.kept_row(leaf.fingerprint), leaf.digest]
+            if self._budget is not None:
+                self._budget.hashed_bytes += leaf.size
+                self._budget.hashed_files += 1
+            if time.monotonic() - self._kept_at >= RAW_DATA_KEEP_SECONDS:
+                self.keep()
+
+        return {"known": {path[len(prefix):]: row for path, row in self.known.items() if path.startswith(prefix)},
+                "note": note}
+
+    def keep(self) -> None:
+        if len(self.fresh) == self._kept:
+            return
+        try:
+            state = self._refresh._read_refresh_state(self._root, self._cycle_id)
+            self._refresh._write_refresh_state(self._root, self._cycle_id, cursor=state.get("cursor"),
+                                               files={**state.get("files", {}), **self.fresh},
+                                               observed_at=state.get("observed_at"))
+            self._kept = len(self.fresh)
+        except (OSError, ProducerError):
+            pass
+        self._kept_at = time.monotonic()
 
 
 def _read_outside_raw_data(root: Path, prescan: Any, *,
@@ -603,10 +720,8 @@ def _read_outside_raw_data(root: Path, prescan: Any, *,
     None when it keeps nothing there or no raw data root is set.  A background close reads at most
     `BACKGROUND_RAW_DATA_BYTES`: past that the record says so and the close goes on.  One that has used
     half of the time its `budget` has left is put off (`prescan.complete`), like a close that ran out of
-    time among the cycle's own files.  Digests are kept beside those of the cycle's own files, under
-    `/<path in the folder>`, every `RAW_DATA_KEEP_SECONDS` and at the end, so a close that was put off,
-    refused or killed reads only what is left; each one reads at least one more file."""
-    import artifact_producer_refresh as refresh
+    time among the cycle's own files.  Digests are kept (`_KeptDigests`) beside those of the cycle's own
+    files, under `/<path in the folder>`; each close reads at least one more file."""
     import artifact_request
     import worker_bootstrap
     if worker_bootstrap.raw_data_dir_resolution(root, "")[1] in ("not-configured", "setting-invalid", "overlap"):
@@ -615,43 +730,24 @@ def _read_outside_raw_data(root: Path, prescan: Any, *,
     folder = worker_bootstrap.cycle_raw_data_dir(project, root, prescan.directory)
     if not folder:
         return None
-    now = kept_at = time.monotonic()
+    now = time.monotonic()
     end = budget.deadline() if budget is not None else None
-    size_read, late, fresh = 0, False, {}
+    size_read, late, kept = 0, False, _KeptDigests(root, prescan.cycle_id)
 
     def stop(size: int, to_read: bool) -> bool:
         nonlocal size_read, late
         size_read += size
         if size_read > BACKGROUND_RAW_DATA_BYTES:
             return True
-        late = (to_read and bool(fresh) and end is not None
+        late = (to_read and bool(kept.fresh) and end is not None
                 and time.monotonic() >= now + max(0.0, end - now) / 2)
         return late
 
-    def keep() -> None:
-        nonlocal kept_at
-        try:
-            state = refresh._read_refresh_state(root, prescan.cycle_id)
-            refresh._write_refresh_state(root, prescan.cycle_id, cursor=state.get("cursor"),
-                                         files={**state.get("files", {}), **fresh},
-                                         observed_at=state.get("observed_at"))
-        except (OSError, ProducerError):
-            pass
-        kept_at = time.monotonic()
-
-    def note(leaf: artifact_directory_bundle.Leaf) -> None:
-        fresh["/" + leaf.path] = [*artifact_directory_bundle.kept_row(leaf.fingerprint), leaf.digest]
-        if time.monotonic() - kept_at >= RAW_DATA_KEEP_SECONDS:
-            keep()
-
-    known = refresh._read_refresh_state(root, prescan.cycle_id).get("files", {})
     outside = artifact_directory_bundle.read_outside(
         project.parent, Path(folder).relative_to(project.parent).as_posix(),
         skip=("/".join(artifact_request.EXECUTIONS),),      # an execution cycle records its own
-        stop=stop if budget is not None else None,
-        known={path[1:]: row for path, row in known.items() if path.startswith("/")}, note=note)
-    if fresh:
-        keep()
+        stop=stop if budget is not None else None, **kept.below("/"))
+    kept.keep()
     if late:
         prescan.complete = False
         return None

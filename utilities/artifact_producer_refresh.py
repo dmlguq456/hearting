@@ -56,10 +56,10 @@ from artifact_producer_interim import (
 )
 
 from artifact_producer_manifest import (
-    _browser_profile, _bucket_type, _bundle_inventory_holds, _bundle_tree_fingerprints,
-    _is_cycle_root_support, _media_type, _observe_marker_directory, _output_paths,
-    _outside_inclusion_rule, _payload_inner, _payload_root, _scan_directory_bundles,
-    _with_audience,
+    _browser_profile, _bucket_type, _bundle_inventory_holds, _bundle_tree_fingerprints, _cycle_relative_primary,
+    _is_cycle_root_support, _media_type, _observe_marker_directory, _output_paths, _output_placements,
+    _KeptDigests, _outside_inclusion_rule, _payload_inner, _payload_root, _placed_locator, _scan_directory_bundles,
+    _with_audience, BUNDLE_READ_STOPPED,
 )
 
 from artifact_producer_lease import (
@@ -249,8 +249,11 @@ def _refreshed_document(root: Path, record: Mapping[str, Any], document: Mapping
         elif row.get("content_digest") != digest or row.get("byte_size") != size:
             changes["modified"].append(rel)
     removable_set = None if removable is None else set(removable)
+    bundled = tuple(path + "/" for path in _manifest_bundle_directories(document))
     for rel in sorted(declared):
+        # A file in a bundle is not looked for one by one, so a row of its own there says nothing is gone.
         if (rel not in present and rel not in deleted and not _outside_inclusion_rule(rel)
+                and not rel.startswith(bundled)
                 and not any(tree.own(rel) for tree in unsettled)
                 and not _excluded_by_roots(rel, excluded_roots)
                 and (removable_set is None or rel in removable_set)):
@@ -974,6 +977,7 @@ class _Prescan:
     root: Optional[Path] = None
     cycle_id: Optional[str] = None
     leave_outside: bool = False
+    primary: Optional[str] = None
     retired: List[_RetiredTree] = field(default_factory=list)
 
 
@@ -981,7 +985,7 @@ def _prescan_cycle(root: Path, cycle_id: str, *,
                    unless_recorded: Optional[Mapping[str, Any]] = None,
                    include_open: bool = False, exclude_hidden: bool = False,
                    budget: Optional["RefreshBudget"] = None,
-                   leave_outside: bool = False) -> Optional[_Prescan]:
+                   leave_outside: bool = False, primary: Optional[str] = None) -> Optional[_Prescan]:
     """Walk and hash a cycle's files before any lock is taken (§45 D-124).
 
     An explicit `finalize` or `admit-shared` of a closed cycle compares its files with the manifest;
@@ -996,7 +1000,7 @@ def _prescan_cycle(root: Path, cycle_id: str, *,
             return None
         if record.get("state") == "open":
             return _prescan_open_cycle(root, record, exclude_hidden=exclude_hidden, budget=budget,
-                                       leave_outside=leave_outside) if include_open else None
+                                       leave_outside=leave_outside, primary=primary) if include_open else None
         if record.get("state") != "sealed":
             return None
         manifest_path = _record_cycle_manifest_path(root, record)
@@ -1027,23 +1031,35 @@ def _prescan_cycle(root: Path, cycle_id: str, *,
 
 
 def _prescan_open_cycle(root: Path, record: Mapping[str, Any], *, exclude_hidden: bool,
-                        budget: Optional["RefreshBudget"], leave_outside: bool = False) -> Optional[_Prescan]:
+                        budget: Optional["RefreshBudget"], leave_outside: bool = False,
+                        primary: Optional[str] = None) -> Optional[_Prescan]:
     """The first close's read: list an open cycle, then read each file once, outside every lock.
 
     A file whose fingerprint is the one an earlier look left in the refresh bookkeeping keeps
     that digest.  A file that moves while it is read has no fingerprint here, so the `lstat`
     check under the lock finds it.  A budget is looked at between files, never inside one, and
-    the first file read is always finished."""
+    the first file read is always finished.  The files of a bundle are read the same way, and
+    their digests are kept while they are read, so a close that is killed there is gone on from."""
     cycle_id = record["cycle_id"]
     directory = cycle_dir(root, record["campaign_id"], cycle_id, record)
     if _path_entry_present(directory / "manifest.json"):
         return None  # a close that stopped after its manifest is for recovery to finish
     scan = _Prescan("", [], {}, [], [], open_cycle=True, directory=directory, root=root, cycle_id=cycle_id,
-                    leave_outside=leave_outside)
+                    leave_outside=leave_outside, primary=_placed_locator(
+                        _cycle_relative_primary(primary, directory), _output_placements(root, record)))
+    kept = _KeptDigests(root, cycle_id, budget)
+
+    def spent(_size: int, to_read: bool) -> bool:
+        return to_read and bool(budget.hashed_files) and budget.hash_exhausted()
+
     try:
-        scan.bundles = _scan_directory_bundles(
-            directory, selected_out=scan.bundle_selection, marker_observations=scan.marker_observations,
-            excluded_roots=scan.excluded_roots, excluded=scan.excluded)
+        try:
+            scan.bundles = _scan_directory_bundles(
+                directory, selected_out=scan.bundle_selection, marker_observations=scan.marker_observations,
+                excluded_roots=scan.excluded_roots, excluded=scan.excluded,
+                stop=spent if budget is not None else None, kept=kept, primary=scan.primary)
+        finally:
+            kept.keep()
         for tree in scan.bundles:
             scan.bundle_fingerprints.update(_bundle_tree_fingerprints(tree))
         bundle_dirs = [tree.directory for tree in scan.bundles]
@@ -1052,7 +1068,10 @@ def _prescan_open_cycle(root: Path, record: Mapping[str, Any], *, exclude_hidden
             excluded_symlinks=scan.excluded_symlinks, marker_observations=scan.marker_observations,
             excluded_roots=scan.excluded_roots, skip_directories=bundle_dirs, leave_outside=leave_outside)
     except ProducerError as error:
-        scan.error = error  # raised where the locked close always raised it
+        if error.code == BUNDLE_READ_STOPPED:
+            scan.complete = False
+        else:
+            scan.error = error  # raised where the locked close always raised it
         return scan
     if scan.violations:
         # The close is refused on these names (`output-invalid`, raised where the locked close
@@ -1068,14 +1087,13 @@ def _prescan_open_cycle(root: Path, record: Mapping[str, Any], *, exclude_hidden
              and rel not in owned_paths]
     scan.paths = [rel for rel, _entry in paths]
     scan.paths.extend(scan.bundle_fingerprints)
-    known = _read_refresh_state(root, cycle_id).get("files", {})
     for rel, entry in paths:
         try:
             before = os.lstat(str(entry))
         except OSError:
             continue
         fingerprint = _fingerprint(before)
-        remembered = known.get(rel)
+        remembered = kept.fresh.get(rel) or kept.known.get(rel)     # fresh: its folder was read, and is no bundle
         if remembered is not None and list(remembered[:3]) == fingerprint:
             scan.facts.append((rel, remembered[3], before.st_size))
             scan.fingerprints[rel] = fingerprint
@@ -1107,8 +1125,9 @@ def _keep_prescan_digests(root: Path, cycle_id: str, prescan: _Prescan) -> None:
         state = _read_refresh_state(root, cycle_id)
         files = dict(state.get("files", {}))
         if prescan.directory is not None and _path_entry_present(prescan.directory / "manifest.json"):
-            # Closed: its raw data outside (`/...`, `_read_outside_raw_data`) is not read again.
-            files = {rel: row for rel, row in files.items() if not rel.startswith("/")}
+            # Closed: its raw data outside (`/...`, `_read_outside_raw_data`) and its bundles are not read again.
+            over = ("/", *(tree.directory + "/" for tree in prescan.bundles))
+            files = {rel: row for rel, row in files.items() if not rel.startswith(over)}
         for rel, digest, _size in prescan.facts:
             if rel in prescan.fingerprints:
                 files[rel] = [*prescan.fingerprints[rel], digest]
@@ -1178,7 +1197,8 @@ def _reread_misses(prescan: _Prescan, misses: Sequence[str]) -> None:
             prescan.excluded.clear()
             prescan.bundles = _scan_directory_bundles(
                 directory, selected_out=prescan.bundle_selection, marker_observations=prescan.marker_observations,
-                excluded_roots=prescan.excluded_roots, excluded=prescan.excluded)
+                excluded_roots=prescan.excluded_roots, excluded=prescan.excluded,
+                kept=_KeptDigests(prescan.root, prescan.cycle_id), primary=prescan.primary)
             prescan.bundle_fingerprints = {}
             for tree in prescan.bundles:
                 prescan.bundle_fingerprints.update(_bundle_tree_fingerprints(tree))
@@ -1211,7 +1231,11 @@ def _reread_misses(prescan: _Prescan, misses: Sequence[str]) -> None:
             raise ProducerError("output-changed-while-reading", str(exc)) from exc
     if any(rel in prescan.bundle_fingerprints for rel in misses):
         old_bundle_paths = set(prescan.bundle_fingerprints)
-        prescan.bundles = _scan_directory_bundles(prescan.directory)
+        directories = [tree.directory for tree in prescan.bundles]
+        prescan.bundles = _scan_directory_bundles(
+            directory, kept=_KeptDigests(prescan.root, prescan.cycle_id), primary=prescan.primary)
+        if [tree.directory for tree in prescan.bundles] != directories:
+            return _reread_misses(prescan, ["@bundle-selection"])       # the files of one have rows now
         prescan.bundle_fingerprints = {}
         for tree in prescan.bundles:
             prescan.bundle_fingerprints.update(_bundle_tree_fingerprints(tree))
