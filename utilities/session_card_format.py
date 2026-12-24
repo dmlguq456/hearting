@@ -168,9 +168,9 @@ def merge_card_sections(previous: str, partial: str) -> str:
 
 
 def edit_field(text: str, field_id: str, edit) -> str:
-    """`text` with the first `field_id` section rewritten by `edit(head, value_lines)`, which returns
-    the new lines under `head` or None to leave it. A value written on the heading line counts as the
-    first value line. Every other section keeps its bytes; a card without the field is unchanged."""
+    """`text` with the first `field_id` section rewritten by `edit(value_lines)`, which returns the
+    lines to put under the heading or None to leave it. A value written on the heading line counts as
+    the first value line. Every other section keeps its bytes; a card without the field is unchanged."""
     chunks = split_card_sections(text)
     for at, (key, title, raw) in enumerate(chunks):
         if key != field_id:
