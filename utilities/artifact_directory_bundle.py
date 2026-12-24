@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import stat
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
@@ -33,6 +34,8 @@ RAW_DATA_ROOT = "raw-data-root"
 LOCATION_SCHEMA = "hearting-raw-data-location/v1"
 MAX_RETIRED_BYTES = 8 * 1024 * 1024
 MAX_FILE_LIST_BYTES = 256 * 1024 * 1024
+# A folder whose files would take this many manifest rows is a bundle, whatever its name (§47 D-139).
+MANY_ROWS = 2000
 
 
 class DirectoryBundleError(ValueError):
@@ -177,8 +180,34 @@ def _validate_totals(body: Mapping[str, Any]) -> None:
         raise DirectoryBundleError("descriptor-tree-digest-invalid")
 
 
-def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool] | None = None) -> Tuple[str, ...]:
+def _with_many_rows(rows: Sequence[str], bundles: Iterable[str], apart: Iterable[str]) -> List[str]:
+    """`bundles`, and every folder that would still take `MANY_ROWS` rows, counted from the innermost one out.
+
+    A bundle takes one row in the folder above it, and belongs to that folder's tree once that is a bundle too.
+    A folder that holds a path of `apart`, or is one, never is."""
+    def over(path: str) -> List[str]:
+        return [path[:index] for index, char in enumerate(path) if char == "/"]
+
+    closed = {folder for path in apart for folder in (path, *over(path))}
+    found = set(bundles)
+    count = Counter(path.rpartition("/")[0] for path in (*rows, *found))
+    folders = {folder for path in count for folder in (path, *over(path))}
+    for folder in sorted(folders, key=lambda path: path.count("/"), reverse=True):
+        many = count[folder] >= MANY_ROWS and folder not in closed
+        if many:
+            found = {path for path in found if not path.startswith(folder + "/")} | {folder}
+        count[folder.rpartition("/")[0]] += 1 if many else count[folder]
+    return list(found)
+
+
+def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool] | None = None,
+                     takes_row: Callable[[str], bool] | None = None,
+                     keep_rows: Callable[[Sequence[str]], Iterable[str]] = lambda rows: ()) -> Tuple[str, ...]:
     """Find outermost raw-results directories, optionally applying candidate policy.
+
+    With `takes_row` (would this file get a manifest row of its own?) the folders of `MANY_ROWS` such files
+    are found too, by `_with_many_rows`.  A link, an excluded folder, a special file or a name no bundle can
+    hold keeps the folders above it out, and so do the paths `keep_rows` names when it is shown all the rows.
 
     Candidate collection excludes links without following them. A tree containing
     one stays in ordinary file collection, which records the excluded link.
@@ -194,6 +223,8 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
     if prune_directory is not None and prune_directory(root):
         return ()
     selected: List[str] = []
+    rows_taken: List[str] = []
+    apart: List[str] = [DESCRIPTOR_DIRECTORY]
     stack = [(root, "artifacts")]
 
     def has_excluded_descendant(start: Path) -> bool:
@@ -238,9 +269,11 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
             except OSError as exc:
                 raise DirectoryBundleError("tree-read-failed", child_rel, str(exc)) from exc
             if prune_directory is not None and stat.S_ISLNK(info.st_mode):
+                apart.append(child_rel)
                 continue
             if stat.S_ISDIR(info.st_mode) and prune_directory is not None:
                 if prune_directory(Path(entry.path)):
+                    apart.append(child_rel)
                     continue
             if entry.name == "raw-results":
                 if stat.S_ISDIR(info.st_mode):
@@ -255,6 +288,15 @@ def select_outermost(artifacts: Path, *, prune_directory: Callable[[Path], bool]
                     raise DirectoryBundleError("raw-results-symlink", child_rel)
             if stat.S_ISDIR(info.st_mode):
                 stack.append((Path(entry.path), child_rel))
+            if takes_row is None:
+                continue
+            if (not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                    or not artifact_manifest.validate_locator_path(child_rel).ok):
+                apart.append(child_rel)
+            elif stat.S_ISREG(info.st_mode) and takes_row(child_rel):
+                rows_taken.append(child_rel)
+    if takes_row is not None:
+        selected = _with_many_rows(rows_taken, selected, [*apart, *keep_rows(rows_taken)])
     return tuple(sorted(selected, key=lambda p: p.encode("utf-8")))
 
 

@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import artifact_directory_bundle as B
@@ -259,6 +260,81 @@ class DirectoryBundleTests(unittest.TestCase):
                     "digest_algorithm": B.ALGORITHM}
             results.append((1, 1, 1, len(B.canonical_descriptor_bytes(body))))
         self.assertEqual([x[:3] for x in results], [(1, 1, 1)] * 3)
+
+
+class ManyRowsTests(unittest.TestCase):
+    """Folders bundled for the number of their files, counted from the innermost one out (§47 D-139)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.artifacts = Path(self._tmp.name) / "artifacts"
+        self.artifacts.mkdir()
+
+    def fill(self, folder, count, start=0):
+        (self.artifacts / folder).mkdir(parents=True, exist_ok=True)
+        for number in range(start, start + count):
+            (self.artifacts / folder / f"f{number:05d}.png").touch()
+
+    def selected(self, keep=(), pruned=()):
+        return B.select_outermost(self.artifacts, prune_directory=lambda path: path.name in pruned,
+                                  takes_row=lambda rel: not rel.rsplit("/", 1)[-1].startswith("."),
+                                  keep_rows=lambda rows: keep)
+
+    def test_the_limit_is_two_thousand_rows(self):
+        self.assertEqual(B.MANY_ROWS, 2000)
+        self.fill("dev_logs/runs", 1999)
+        (self.artifacts / "dev_logs/runs/.lock").touch()                  # takes no row and is not counted
+        self.assertEqual(self.selected(), ())
+        self.fill("dev_logs/runs", 1, start=1999)
+        self.assertEqual(self.selected(), ("artifacts/dev_logs/runs",))
+        # Without a rule for rows nothing is counted.
+        self.assertEqual(B.select_outermost(self.artifacts, prune_directory=lambda _path: False), ())
+
+    def test_a_bundle_below_a_folder_counts_as_one_row_in_it(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            self.fill("dev_logs/a/runs", 12)
+            self.fill("dev_logs/b/raw-results", 40)
+            self.fill("dev_logs", 7)
+            self.assertEqual(self.selected(), ("artifacts/dev_logs/a/runs", "artifacts/dev_logs/b/raw-results"))
+            self.fill("dev_logs/a", 1)                                     # 7 + (1 + the bundle) + the bundle = 10
+            self.assertEqual(self.selected(), ("artifacts/dev_logs",))
+            # A name that sorts between a folder and what is in it does not hide the nesting.
+            self.fill("dev_logs-2/runs", 10)
+            self.assertEqual(self.selected(), ("artifacts/dev_logs", "artifacts/dev_logs-2/runs"))
+
+    def test_the_payload_root_and_the_place_of_descriptors_are_never_a_bundle(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            for folder in (".", "_internal", "_internal/directory-bundles"):
+                self.fill(folder, 12)
+            self.assertEqual(self.selected(), ())
+            self.fill("_internal/reviews", 12)
+            self.assertEqual(self.selected(), ("artifacts/_internal/reviews",))
+
+    def test_what_no_bundle_can_hold_keeps_only_the_folders_above_it_out(self):
+        def link(path):
+            path.symlink_to(self.artifacts / "absent")
+
+        cases = {"link": link, "hidden link": lambda path: link(path.with_name(".link")),
+                 "bad name": lambda path: path.with_name("bad|name").touch(),
+                 "bad name in a hidden folder": lambda path: (
+                     path.with_name(".cache").mkdir(), (path.with_name(".cache") / "bad|name").touch()),
+                 "special file": os.mkfifo, "excluded folder": lambda path: path.with_name("self-excluded").mkdir()}
+        for name, put in cases.items():
+            with self.subTest(name), unittest.mock.patch.object(B, "MANY_ROWS", 10):
+                shutil.rmtree(self.artifacts)
+                self.fill("runs", 12)
+                self.fill("runs/inner", 12)
+                self.assertEqual(self.selected(), ("artifacts/runs",))
+                put(self.artifacts / "runs/x")
+                self.assertEqual(self.selected(pruned=("self-excluded",)), ("artifacts/runs/inner",))
+
+    def test_a_file_that_stays_a_row_keeps_only_the_folders_above_it_out(self):
+        with unittest.mock.patch.object(B, "MANY_ROWS", 10):
+            self.fill("plans", 12)
+            self.fill("plans/figures", 12)
+            self.assertEqual(self.selected(keep=["artifacts/plans/f00003.png"]), ("artifacts/plans/figures",))
+            self.assertEqual(self.selected(keep=["artifacts/plans/figures/f00003.png"]), ())
 
 
 class ManyFoldersTests(unittest.TestCase):

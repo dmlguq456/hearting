@@ -365,8 +365,18 @@ directly under the artifact root. Inside a cycle, the first segment below
 exactly the keys of `BUCKET_TYPES` in `utilities/artifact_producer.py`, and
 `artifact_producer.test.py` fails when the two differ. Another first segment (for example `shards/`) is not a
 bucket. A file outside a bucket stays where it was written and carries type
-`file`; nothing moves it. A `raw-results` directory in the payload (a route-declared output or older data; new raw results otherwise go under `raw_data_dir`) and its ancestors also stay at their exact payload paths; first-seal finalize may register a non-empty tree with one directory-bundle descriptor, while `raw-results` is not a bucket. Compose shows the capability's default bucket as the
-output folder.
+`file`; nothing moves it. A `raw-results` directory in the payload (a route-declared output or older data; new raw results otherwise go under `raw_data_dir`) and its ancestors also stay at their exact payload paths; first-seal finalize may register a non-empty tree with one directory-bundle descriptor, while `raw-results` is not a bucket.
+The first close registers any other folder below `artifacts/` the same way when 2,000 or
+more of its files would each take a manifest row, counted from the innermost folder out;
+a folder below it that is already a bundle counts as one. Hidden and temporary files are
+not counted, and are in the bundle. A folder stays listed file by file while it holds a
+link, a self-excluded directory or a name no bundle can hold, the primary, a file of
+`artifacts/spec/`, or a `.md`, `.html` or `.pdf` document. A document in a byproduct
+folder (`BYPRODUCT_SEGMENTS` in `utilities/artifact_producer_store.py`: `dev_logs/`,
+`test_logs/`, `evidence/`, `logs/`, `runs/`, `checkpoints*/` and the like) does not
+prevent it. A folder that cannot be read as one tree is listed file by file too, so this
+refuses no close. A cycle that is already closed keeps the rows it has.
+Compose shows the capability's default bucket as the output folder.
 Payload paths retain valid UTF-8 names, so report images and audio with Korean
 filenames remain in checkpoint and sealed manifests.
 The class is the display intent readers
