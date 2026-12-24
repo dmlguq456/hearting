@@ -475,10 +475,11 @@ class HandedOnWordsTest(CardBase):
         env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")})     # each test its own cards and record
         env.start()
         self.addCleanup(env.stop)
-        producer = mock.patch("human_wait_state._ensure_producer")         # no background refresh outlives a test
-        producer.start()
-        self.addCleanup(producer.stop)
-        self.now = 1_800_000_000.0
+        for patch in (mock.patch("human_wait_state._ensure_producer"),       # no background refresh outlives a test
+                      mock.patch.object(st, "_ago", return_value="방금")):   # two hand-overs may straddle a day's edge
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.now = st.now_epoch() + 86_400
 
     def sid(self, harness):
         return SID.replace("1111", {"claude": "2222", "codex": "3333", "opencode": "4444"}[harness], 1)
