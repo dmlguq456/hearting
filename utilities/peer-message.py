@@ -3879,6 +3879,11 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
                 and (seal == request_seal or (request_retry and isinstance(seal, dict)
                                               and seal.get("role") == "request")))
 
+    def closed_candidate(row):
+        # A booked continue closes on its arrival; its booking, asked again, still gets that ref.
+        return first_input_candidate(row) or (
+            receipt == "session-tidy-continue" and bool(refs) and row.get("refs") == list(refs))
+
     def same_request(row):
         seal = row.get("request")
         if not (request_retry and seal and seal["role"] == "request"
@@ -3992,7 +3997,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         index_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
     def existing():
-        for row in _pending_rows(strict=True, received_match=first_input_candidate,
+        for row in _pending_rows(strict=True, received_match=closed_candidate,
                                  index_seed=index_seed):
             # Nothing carries a closed one any more: the same words sent again are a new message.
             if same_intent(row) and not _closed_undeliverable(row):
@@ -4330,6 +4335,21 @@ def mark_pending_queued(ref, *, receipt="delivery-observed"):
                 or not row.get("rpc_claim")):
             return False
         _save_pending(dict(row, state="queued", rpc_claim=None, receipt=receipt))
+        return True
+
+
+def close_arrived_continue(ref, recipient):
+    """Close the typed session-tidy continue that its own session's prompt hook just saw arrive.
+
+    It carries no trailer, so no receiver names its ref: this arrival is its only receipt. The
+    session wrote it to itself, so nothing is announced. A row not typed yet keeps its carrier."""
+    with pending_lock(ref, wait_until=time.monotonic() + _RECEIVE_LOCK_WAIT_S):
+        row = _read_pending(ref)
+        if (not row or not row.get("no_trailer") or not _same_transfer_session(row["to"], recipient)
+                or row.get("receipt") not in ("claude-pty-prompt-inflight", "claude-pty-continue-submitted")):
+            return False
+        _save_pending(dict(row, state="received", text=None, rpc_claim=None,
+                           receipt="prompt-hook", received_at=time.time()))
         return True
 
 
