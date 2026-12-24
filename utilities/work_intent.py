@@ -425,7 +425,21 @@ _KO_LABELS = {
     "route.intent.original": "원문 \"{original}\"",
     "route.card.split_more": "; 외 {count}개(route·owner 지시문에 전부)",
     "route.intent.more": "; 외 {count}개(route·owner 지시문에 전부)",
+    "goal.line": "목표: {end} (목표 글 {date} 고침 · {path})",
+    "goal.line_premise": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})",
 }
+
+
+def goal_line_of(route, t) -> str:
+    """The one line of the goal document this route's request points at (the first one written), or ""."""
+    try:
+        import goal_line
+        request = route.get("work_request")
+        root = route.get("artifact_root")
+        goals = goal_line.task_goals(original_work_request(request["text"]), root)
+        return goal_line.line(goals[0], root, t) if goals else ""
+    except Exception:  # noqa: BLE001 -- the line is an aid; without it the text is as before
+        return ""
 
 
 def card_lines(route, *, original=None, t=None) -> list[str]:
@@ -442,6 +456,9 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
     if value.get("why"):                                          # alone, it takes the `[의도]` line
         why = label("route.intent.why", why=_line(value["why"], 160))
         lines.append("    " + why if lines else "  " + label("route.intent.line", intent=why))
+    goal = goal_line_of(route, label)
+    if goal:
+        lines.insert(1 if lines else 0, "    " + goal)            # right under the `[의도]` line
     extra = []
     if value.get("scope"):
         extra.append(label("route.intent.scope", scope=_line(value["scope"], 80)))

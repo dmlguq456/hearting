@@ -2749,6 +2749,33 @@ def _lab_block(cwd: str, room: int) -> str:
         return ""
 
 
+def _with_goal_lines(body: str, sid: str) -> str:
+    """Put the goal documents this session's work pointed at first in the original-goal field; a path
+    the writer already put there is not written twice, and the tool's own earlier line is renewed."""
+    def edit(value):
+        import goal_line
+        goals = goal_line.recent_goals([sid])
+        if not goals:
+            return None
+        t, added, value = _ui_translator(), [], list(value)
+        for goal, root in goals:
+            text = goal_line.line(goal, root, t)
+            ending = f"· {goal_line.shown_path(goal['path'], root)})"
+            own = next((at for at, line in enumerate(value)
+                        if line.startswith(("목표: ", "Goal: ")) and line.endswith(ending)), None)
+            if own is not None:
+                value[own] = text
+            elif not any(os.path.basename(goal["path"]) in line for line in value):
+                added.append(text)
+        return added + value
+
+    try:
+        edited = card_format.edit_field(body, "original_goal", edit)
+        return body if edited == body else edited
+    except Exception:  # noqa: BLE001 -- the card is saved as written
+        return body
+
+
 def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
                now: Optional[float] = None, prompt_seq: Optional[int] = None,
                origin: Optional[str] = None, compact_context: Optional[dict] = None) -> dict:
@@ -2781,7 +2808,7 @@ def write_card(seat: Seat, harness: str, sid: str, body: str, *, cwd: str = "",
         compact["source"] = compact.get("transcript") or ""
         body = _compact_body(compact)
     else:
-        body = _normalize_body(body)
+        body = _with_goal_lines(_normalize_body(body), sid)
     summary = session_summary(seat).get((harness, sid))
     previous = read_latest_card(seat)
     generation = int(previous.get("generation", 0)) + 1 if previous else 1

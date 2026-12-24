@@ -167,6 +167,27 @@ def merge_card_sections(previous: str, partial: str) -> str:
     return "\n".join(raw for _key, _title, raw in result)
 
 
+def edit_field(text: str, field_id: str, edit) -> str:
+    """`text` with the first `field_id` section rewritten by `edit(head, value_lines)`, which returns
+    the new lines under `head` or None to leave it. A value written on the heading line counts as the
+    first value line. Every other section keeps its bytes; a card without the field is unchanged."""
+    chunks = split_card_sections(text)
+    for at, (key, title, raw) in enumerate(chunks):
+        if key != field_id:
+            continue
+        head, *rest = raw.split("\n")
+        mark = head.find(title) + len(title)
+        colon = re.match(r"(?:\*\*)?\s*[:：](?:\*\*)?", head[mark:])
+        if colon and head[mark + colon.end():].strip():
+            head, rest = head[:mark + colon.end()], [head[mark + colon.end():].strip(), *rest]
+        lines = edit(rest)
+        if lines is None:
+            return text
+        chunks[at] = (key, title, "\n".join([head, *lines]))
+        return "\n".join(chunk[2] for chunk in chunks)
+    return text
+
+
 def _sections(text: str) -> list[tuple[str, str, str]]:
     rules = policy()
     entries = rules["core"] + rules["preserved"] + rules["legacy"] + rules["modules"]

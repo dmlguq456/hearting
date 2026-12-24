@@ -5554,6 +5554,14 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "goal.line": {
+   "en": "Goal: {end} (goal file changed {date} · {path})",
+   "ko": "목표: {end} (목표 글 {date} 고침 · {path})"
+  },
+  "goal.line_premise": {
+   "en": "Goal: {end} · premise: {premise} (goal file changed {date} · {path})",
+   "ko": "목표: {end} · 전제: {premise} (목표 글 {date} 고침 · {path})"
+  },
   "handoff.say.closed": {
    "en": "This session took over the seat and the old window is closed.",
    "ko": "이 자리를 이어받았고 앞 창은 닫혔습니다."
