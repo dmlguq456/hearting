@@ -2265,9 +2265,10 @@ function peerRowLineage(row) {
   return !!endpoint && typeof endpoint === "object" && endpoint.harness === "opencode"
 }
 
-// Owed peer recipients, enumerated from the pending store itself: every row whose
+// Owed recipients, enumerated from the pending store itself: every row whose
 // parsed recipient is an OpenCode session and
-// whose state is still owed names a candidate, whatever its recency. One candidate
+// whose state is still owed names a candidate, whatever its recency - a peer row,
+// or a courier row for a registered completion (its `to` names the sid). One candidate
 // cache per pending directory lives at module level, shared by every location
 // instance of this process: a pass re-reads a directory only when its mtime changed
 // (a created/removed row bumps it; an in-place state rewrite does not, and a stale
@@ -2307,9 +2308,13 @@ function peerRowCandidates(roots) {
         seen = { mtime, recipient: "", lineage: false, state: "" }
         try {
           const row = JSON.parse(readFileSync(file, "utf8"))
-          const peerText = row?.producer_binding === undefined || row?.producer_binding === null
-          seen.recipient = peerText ? peerRowRecipient(row) : ""
-          seen.lineage = peerText && peerRowLineage(row)
+          // A courier row for a registered completion names its recipient sid in
+          // `to`, exactly like a peer row, so it is a candidate too; every other
+          // producer-bound row (a session-notice answer) stays out.
+          const recipientNamed = row?.producer_binding === undefined || row?.producer_binding === null
+            || row?.producer_binding?.schema === "registered-runtime-completion-v1"
+          seen.recipient = recipientNamed ? peerRowRecipient(row) : ""
+          seen.lineage = recipientNamed && peerRowLineage(row)
           seen.state = typeof row?.state === "string" ? row.state : ""
         } catch { complete = false; continue }
         rearmPeerSeen.set(file, seen)
@@ -2892,11 +2897,12 @@ function createCompletionCarrier(ctx) {
     // CARRIER_REARM_MS, at the owed peer recipients in the pending store (peerRowCandidates).
     // One is armed only when the native read proves it a root, non-worker session of this
     // directory: another window, a child or a worker is never armed, so location instances
-    // cannot arm (and double-send) the same session. Completion records and lineage
-    // successors are deliberately not candidates here - their files name no sid to
-    // enumerate (completion) or are confirmed only by the helper on an armed pass
-    // (lineage) - so those resting sessions are reached by natural arming alone
-    // (created/idle/tool). One pass at a time; the scan itself is the shared cache.
+    // cannot arm (and double-send) the same session. A bare completion record names
+    // no sid to enumerate and stays out, but a completion's courier row does (see
+    // peerRowCandidates), so a resting session owed only a completion still rearms
+    // here. Lineage successors stay out - they are confirmed only by the helper on
+    // an armed pass - and are reached by natural arming alone (created/idle/tool).
+    // One pass at a time; the scan itself is the shared cache.
     async rearmIdleOwed() {
       if (rearming || !rearmTimer || !available()) return
       const origin = carrierOrigin(ctx)
