@@ -189,7 +189,9 @@ def _history_deliver_locked(root: Path, lines: Sequence[Mapping[str, Any]]) -> b
 
     `False` when there is no recorder or it failed: the caller keeps the lines (and
     must not call a change recorded).  A line the recorder rejects as malformed is
-    dropped rather than kept forever: it could never be delivered."""
+    dropped rather than kept forever: it could never be delivered.  A pending copy
+    whose stable ID is already published with other bytes (`event-conflict`) is
+    dropped the same way: the published canonical line stands untouched."""
     if not lines:
         return True
     module = _history_module()
@@ -202,8 +204,15 @@ def _history_deliver_locked(root: Path, lines: Sequence[Mapping[str, Any]]) -> b
                 events.append(module.make_event(**dict(line)))
             except Exception:  # noqa: BLE001
                 continue
-        if events:
-            module.publish_events_locked(root, events)
+        for event in events:
+            try:
+                module.publish_events_locked(root, [event])
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "code", None) != "event-conflict":
+                    return False
+                # The canonical line with this stable ID is already published
+                # (a remade line differs only in `at`/actor): keep it untouched
+                # and drop only this pending copy.
         return True
     except Exception:  # noqa: BLE001 -- the recorder failing never fails the change
         return False

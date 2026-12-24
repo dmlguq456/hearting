@@ -461,6 +461,34 @@ class ArtifactFreedomTest(FreedomBase):
         self.assertEqual(len(self.control_events(first, "INDEX.md")), 1)
         self.next_work(first)
 
+    def test_pending_copy_of_a_published_line_is_dropped_and_the_rest_of_the_bundle_publishes(self):
+        first = self.finished()
+        line = {
+            "kind": "artifact", "target_type": "artifact", "target_id": first["cycle_id"],
+            "target_path": "plans/cycle/REPORT.md", "operation": "update", "field": "content",
+            "before": {"value": None}, "after": {"value": "original"},
+            "reason": "published-copy-test",
+            "transaction_id": P._history_id("htxn", "published-copy"),
+            "event_id": P._history_id("hevt", "published-copy"),
+            "actor_by": "human", "now": 1_700_000_000.0,
+        }
+        canonical = history.make_event(**line)
+        history.publish_events(self.root, [canonical])
+        canonical_path = history.event_path(self.root, canonical)
+        canonical_bytes = canonical_path.read_bytes()
+        # The same stable ID remade later (another `now`, another actor): the pending copy.
+        copy = dict(line, now=line["now"] + 60.0, actor_by="rule")
+        other = dict(line, event_id=P._history_id("hevt", "published-copy-other"),
+                     transaction_id=P._history_id("htxn", "published-copy-other"),
+                     after={"value": "other"}, now=line["now"] + 120.0)
+        record = P.read_cycle_record(self.root, first["cycle_id"])
+        P._write_history_pending(self.root, record, [copy, other])
+        handed = P.deliver_pending_history(self.root)
+        self.assertEqual(handed, 2)
+        self.assertFalse(P.read_cycle_record(self.root, first["cycle_id"]).get("history_pending"))
+        self.assertEqual(canonical_path.read_bytes(), canonical_bytes)
+        self.assertIn(other["event_id"], {row["event_id"] for row in self.events()})
+
 
 class StartPlacesTest(FreedomBase):
     """A start judges the places it uses and walks the root (`reconcile_root`) only when one does not hold.
