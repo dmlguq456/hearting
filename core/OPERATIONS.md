@@ -3837,10 +3837,21 @@ waiting keeps the address it was sent to; the session that takes it is on its re
 What goes on is a waiting letter no window was handed yet (`pending`). One the old window
 was handed without a receipt closes when that session ends, with its sender told at
 once, since it may have been read there; a letter its sender was told did not arrive
-goes to no later session. It also stays where it was while an end cannot be told or
-nobody of that seat is left, and so does one a later session of the seat wrote to an
-earlier one (the reply that accepts a card), a card, a line the runtime types itself,
-and a letter past the thirty days.
+goes to no later session. It also stays where it was while an end cannot be told, and
+so does one a later session of the seat wrote to an earlier one (the reply that accepts
+a card), a card, a line the runtime types itself, and a letter past the thirty days.
+
+With nobody left in the seat, a waiting letter, a request or its answer, and a finished
+job's completion go once to the one open session that supervises it (12-24,
+`dispatch_seat_handover.seat_supervisor`), under a line that names the session they were
+for; the sender's answer line names the supervisor, and a request takes it as its
+recipient once received. A supervisor that ended counts as the session its own seat went
+on to. With no such supervisor, or more than one, they wait as before. Supervision is
+what Fleet reads as such: not between known repositories, nor a worker that only waits
+for the session that launched it. The supervisor's own words, a discussion's, a notice
+that a letter is late, and a completion past the thirty days or without a time of its own
+stay where they were. Being told gives no authority over the job. A question and a
+session's own notice go to no supervisor.
 
 A finished job's completion closes the same way thirty days after it was
 made, once the last confirmed holder the job was handed to has ended too

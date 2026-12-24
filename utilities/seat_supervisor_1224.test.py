@@ -1,0 +1,590 @@
+"""12-24: what was kept for a session that ended with no successor goes to the one open session that supervises it.
+
+``dispatch_seat_handover.seat_supervisor`` is the one rule; a letter, a request and a finished job's completion ask it.
+None, or more than one, open supervisor: it waits as before. The supervision is what Hearting's own grant writes, the
+letters and requests run through the real send, listing, claim and receipt, and the completions through the runner's
+real pass and the sessions' own hooks, in private state roots; only who has ended is a fixture (as in the two suites
+whose fixtures these are).
+"""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
+import importlib.util
+import io
+import json
+import subprocess
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+
+
+def _suite(name):
+    spec = importlib.util.spec_from_file_location("fixtures_" + name, str(HERE / (name + ".test.py")))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+one = _suite("one_owner_question_1224")
+steward, pm, handover, waits, peer_request = one.steward, one.pm, one.handover, one.waits, one.peer_request
+endpoint, PAIRS, OTHER, DAY = one.endpoint, one.PAIRS, one.OTHER, one.DAY
+LINE = "[감독에게 전달 — 원래 %s:%s 앞으로 온 것인데, 그 세션이 끝났고 이은 세션이 없음] (ref %s)\n"
+
+
+def grant(messages, holder, target, source="start"):
+    """The supervision one session takes of another, as ``start``, ``watch`` and the panel write it."""
+    assert messages.mark_steward(holder[0], holder[1], {"harness": target[0], "session_id": target[1], "name": None},
+                                 source, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), source)
+
+
+class Seats(one.Seats):
+    def forget(self):
+        super().forget()
+        getattr(handover, "_SUPERVISION", {}).clear()
+
+    def supervise(self, holder, target, source="start"):
+        grant(pm, holder, target, source)
+        self.forget()
+
+    def ends(self, *who):
+        self.over |= {sid for _harness, sid in who}
+        self.forget()
+
+    def line(self, ref, who):
+        return LINE % (*who, ref[:8])
+
+    def ask(self, sender, target, body="look at it", **options):
+        """The real ``request`` command of ``sender``: ``(exit code, its answer line)``."""
+        import peer_address
+        args = steward.argparse.Namespace(target="there", text=body, body_file=None, body_stdin=False, title=None, rev=None,
+                                          cancel=False, reason=None, route=None, **options)
+        return self.command(steward.cmd_request, args, sender, mock.patch.object(
+            peer_address, "resolve", return_value=(endpoint(target), None)))
+
+    def answer(self, reporter, request, result="done", **options):
+        args = steward.argparse.Namespace(rq=request, rev=None, partial=False, reject=None, result=result, remaining=None,
+                                          artifact=None, file=None, body_file=None, body_stdin=False, **options)
+        return self.command(steward.cmd_report, args, reporter, contextlib.nullcontext())
+
+    def command(self, run, args, who, found):
+        self.forget()
+        out = io.StringIO()
+        with found, mock.patch.object(steward, "_current_session_identity", return_value=(who[1], who[0])), \
+             mock.patch.object(steward, "_current_shell_binding", return_value=(None, "")), \
+             mock.patch.object(steward, "_prompt_codex_native_owner", return_value=None), \
+             mock.patch.object(steward, "_prompt_codex_owner_conflict", return_value=False), \
+             mock.patch.object(pm, "deliver_pending_codex", return_value={"status": "queued", "reason": "held"}), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = run(args)
+        return code, out.getvalue().strip().splitlines()[0]
+
+    def shown(self, ref, who):
+        """The text a carrier puts into ``who``'s window for this letter, from its first claim."""
+        self.forget()
+        claim = pm.reserve_pending_herdr(ref, endpoint(who), receipt="hook-context-inflight")
+        self.assertIsNotNone(claim, "nobody but %s:%s may take it" % who)
+        text = pm.pasted_text(claim)
+        self.assertTrue(pm.release_pending_herdr_claim(claim) is not False)
+        return text
+
+    def reads(self, ref, who):
+        """``who`` is handed it and its hook takes the receipt, header and all."""
+        self.forget()
+        claim = pm.reserve_pending_herdr(ref, endpoint(who), receipt="hook-context-inflight")
+        self.assertIsNotNone(pm.begin_pending_write(claim, recipient=endpoint(who)))
+        self.assertEqual(self.receive(ref, pm.pasted_text(claim), who)["state"], "received")
+
+
+class LetterTest(Seats):
+
+    def test_a_letter_for_an_ended_session_with_no_successor_reaches_its_one_supervisor_once(self):
+        for gone, boss in PAIRS:
+            for written in ("before it ended", "after it"):
+                with self.fresh(gone=gone, boss=boss, written=written):
+                    gone_one, boss_one = (gone, "A"), (boss, "S")
+                    self.supervise(boss_one, gone_one)
+                    if written == "after it":
+                        self.ends(gone_one)
+                    text, ref = self.write(gone_one)
+                    duty = steward._schedule_message_obligation(pm._read_pending(ref), "%s:A" % gone)
+                    self.assertEqual(duty["intent"]["to"]["session_id"], "A")
+                    if written != "after it":
+                        self.assertEqual(self.owner(ref), gone_one, "an open session's letters are its own")
+                        self.ends(gone_one)
+                    self.assertEqual(self.owner(ref), boss_one)
+                    shown = self.shown(ref, boss_one)
+                    self.assertEqual(shown, self.line(ref, gone_one) + text)
+                    self.assertEqual(self.after_the_rebuild_takes(boss_one), [ref])
+                    self.assertEqual(self.receive(ref, shown, boss_one)["state"], "received")
+                    self.assertEqual((self.takes(boss_one), self.owner(ref)), ([], boss_one))
+                    self.assertEqual(pm._read_pending(ref)["to"]["session_id"], "A", "the letter keeps its own address")
+                    duty = one.peer_obligations.ObligationStore().get("message-" + ref)
+                    self.assertEqual((duty["state"], duty["delivery"]), ("complete", "acknowledged"))
+
+    def test_the_sender_is_told_who_gets_it(self):
+        for gone, boss in PAIRS:
+            with self.fresh(gone=gone, boss=boss):
+                self.supervise((boss, "S"), (gone, "A"))
+                self.ends((gone, "A"))
+                code, answer, said = self.send(gone + ":A")
+                (ref,) = self.letters()
+                fields = dict(part.split("=", 1) for part in answer.split() if "=" in part)
+                self.assertEqual((code, fields["prompted"], fields["target"], fields["to_harness"], fields["ref"]),
+                                 (0, "queued", boss + ":S", boss, ref), answer)
+                self.assertIn("delivers ref=%s to %s:S once" % (ref, boss), said)
+                self.assertEqual(self.send(gone + ":A")[1].split("ref=")[1].split()[0], ref, "sent again it is one letter")
+                self.assertEqual((self.letters(), self.takes((boss, "S"))), ([ref], [ref]))
+
+    def test_the_runner_hands_it_over_and_closes_nothing(self):
+        import session_shell
+        with self.fresh():
+            self.supervise(("claude", "S"), ("claude", "A"))
+            _text, ref = self.write(("claude", "A"))
+            duty, store = steward._schedule_message_obligation(pm._read_pending(ref), "claude:A"), one.peer_obligations.ObligationStore()
+            self.ends(("claude", "A"))
+            with mock.patch.object(steward, "_current_shell_binding",
+                                   side_effect=lambda _h, sid: ({"sid": sid}, "") if sid == "S" else (None, "")), \
+                 mock.patch.object(session_shell, "deliver_pending", return_value={"ok": True}) as deliver:
+                steward._resume_message_obligation(duty, store)
+            deliver.assert_called_once_with(ref, "claude", "S")
+            self.assertNotIn(store.get("message-" + ref)["state"], ("complete", "cancelled"))
+
+    def test_a_session_that_ended_since_the_last_look_is_looked_at_again_before_its_letter_closes(self):
+        for boss in (True, False):
+            with self.fresh(supervised=boss):
+                if boss:
+                    self.supervise(("codex", "S"), ("codex", "A"))
+                _text, ref = self.write(("codex", "A"))
+                steward._schedule_message_obligation(pm._read_pending(ref), "codex:A")
+                self.forget()
+                held = one.observation._session_liveness_probe
+                stale = dict(A="live", S="live")
+                with mock.patch.object(one.observation, "_session_liveness_probe", return_value=lambda _h, sid: stale[sid]):
+                    self.assertEqual(self.owner(ref), ("codex", "A"))
+                    kept = dict(pm._MOVED_MEMO), dict(getattr(handover, "_SUPERVISION", {}))
+                self.ends(("codex", "A"))
+                with mock.patch.object(self, "forget"):
+                    pm._MOVED_MEMO.update(kept[0])
+                    getattr(handover, "_SUPERVISION", {}).update(kept[1])
+                    got = self.runner_pass(ref)
+                self.assertIsNotNone(held)
+                self.assertEqual(got[0], "pending" if boss else "cancelled", got)
+
+    # --- when it waits as before
+    def waits_as_before(self, gone=("claude", "A"), **options):
+        """It stays its own, its duty closes and its sender is told: what an ended session's letter did before 12-24."""
+        _text, ref = self.write(gone, **options)
+        steward._schedule_message_obligation(pm._read_pending(ref), "%s:%s" % gone)
+        self.assertEqual(self.owner(ref), gone)
+        self.assertEqual(self.runner_pass(ref), ("cancelled", "recipient-session-ended", True))
+        self.assertEqual(self.owner(ref), gone)
+
+    def test_with_no_supervisor_or_more_than_one_it_waits_as_before(self):
+        for who in PAIRS:
+            gone, a, b = (who[0], "A"), (who[1], "S1"), ("codex", "S2")
+            with self.fresh(who=who, supervisors="none"):
+                self.ends(gone)
+                self.waits_as_before(gone)
+            with self.fresh(who=who, supervisors="two"):
+                self.supervise(a, gone), self.supervise(b, gone)
+                self.ends(gone)
+                self.waits_as_before(gone)
+            with self.fresh(who=who, supervisors="two, one of them ended"):
+                self.supervise(a, gone), self.supervise(b, gone)
+                self.ends(gone, b)
+                self.assertEqual(self.owner(self.write(gone)[1]), a)
+            with self.fresh(who=who, supervisors="one that ended, no successor"):
+                self.supervise(a, gone)
+                self.ends(gone, a)
+                self.waits_as_before(gone)
+
+    def test_a_supervisor_that_let_go_or_whose_end_cannot_be_told_gets_nothing(self):
+        gone, boss = ("claude", "A"), ("claude", "S")
+        with self.fresh(what="it let the role go"):
+            self.supervise(boss, gone)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pm.main(["release", "--harness", "claude", "--session-id", "S"]), 0)
+            self.ends(gone)
+            self.waits_as_before(gone)
+        with self.fresh(what="its end cannot be told"):
+            self.supervise(boss, gone)
+            self.ends(gone)
+            _text, ref = self.write(gone)
+            with mock.patch.object(self, "liveness", side_effect=lambda _h, sid: "ended" if sid == "A" else "unknown"):
+                self.assertEqual(self.owner(ref), gone)
+        with self.fresh(what="and it still counts beside another"):
+            self.supervise(boss, gone), self.supervise(("codex", "S2"), gone)
+            self.ends(gone)
+            _text, ref = self.write(gone)
+            with mock.patch.object(self, "liveness", side_effect=lambda _h, sid: {"A": "ended", "S": "live"}.get(sid, "unknown")):
+                self.assertEqual(self.owner(ref), gone)
+        with self.fresh(what="nor while the ended session's own end cannot be told"):
+            self.supervise(boss, gone)
+            _text, ref = self.write(gone)
+            with mock.patch.object(self, "liveness", side_effect=lambda _h, sid: "live" if sid == "S" else "unknown"):
+                self.assertEqual(self.owner(ref), gone)
+
+    def test_a_supervisor_that_handed_its_seat_on_is_the_session_it_went_to(self):
+        for old, new in PAIRS:
+            for how in ("the role moved too", "only the seat did"):
+                with self.fresh(old=old, new=new, how=how):
+                    gone, before, after = ("claude", "A"), (old, "S"), (new, "S2")
+                    self.supervise(before, gone)
+                    self.hand_on(before, after)
+                    if how == "the role moved too":
+                        self.assertTrue(pm.hand_over_steward(*before, *after))
+                    self.ends(gone)
+                    text, ref = self.write(gone)
+                    self.assertEqual((self.owner(ref), self.shown(ref, after)), (after, self.line(ref, gone) + text))
+                    self.assertEqual(self.after_the_rebuild_takes(after), [ref])
+
+    def test_a_seat_that_went_on_is_nobodys_until_all_of_it_ended(self):
+        with self.fresh():
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.hand_on(("claude", "A"), ("claude", "B"))
+            text, ref = self.write(("claude", "A"))
+            self.assertEqual(self.owner(ref), ("claude", "B"), "its successor comes first")
+            self.assertEqual(self.shown(ref, ("claude", "B")), text, "and gets no line")
+            self.ends(("claude", "B"))
+            self.assertEqual(self.owner(ref), ("claude", "S"))
+            self.assertEqual(self.owner(self.write(("claude", "B"), body="to the last")[1]), ("claude", "S"),
+                             "the supervision names an earlier session of the same seat")
+
+    def test_what_the_supervisor_or_the_seat_itself_wrote_never_comes_back(self):
+        with self.fresh(writer="the supervisor"):
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.ends(("claude", "A"))
+            self.waits_as_before(sender=("claude", "S"))
+        with self.fresh(writer="the session before it in the same seat"):
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.hand_on(("claude", "S"), ("claude", "S2"))
+            self.assertTrue(pm.hand_over_steward("claude", "S", "claude", "S2"))
+            self.ends(("claude", "A"))
+            self.waits_as_before(sender=("claude", "S"))
+        with self.fresh(writer="a later session of the ended seat"):
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.hand_on(("claude", "A"), ("claude", "B"))
+            self.ends(("claude", "B"))
+            _text, ref = self.write(("claude", "A"), sender=("claude", "B"), body="card accepted")
+            self.assertEqual(self.owner(ref), ("claude", "A"))
+
+    def test_a_worker_that_waits_for_the_session_that_launched_it_is_no_supervisor_of_it(self):
+        with self.fresh():
+            self.supervise(("claude", "A"), ("codex", "worker"))
+            self.supervise(("codex", "worker"), ("claude", "A"), "watch")
+            self.ends(("claude", "A"))
+            self.waits_as_before()
+            self.supervise(("claude", "S"), ("claude", "A"))    # the one that launched it is
+            self.assertEqual(self.owner(self.write(("claude", "A"), body="another")[1]), ("claude", "S"))
+
+    def test_a_session_of_another_repository_is_no_supervisor(self):
+        """Fleet's own rule: between known repositories it is communication (``collectors.steward._role_winners``)."""
+        for where, expected in (("mine", "S"), ("theirs", "A"), (None, "S")):
+            with self.fresh(where=where):
+                for name in ("mine", "theirs"):
+                    subprocess.run(["git", "init", "-q", str(self.root / name)], check=True)
+                self.supervise(("claude", "S"), ("claude", "A"), "watch")
+                for sid, folder in (("A", "mine"), ("S", where)):
+                    if folder:
+                        seat = one.tidy.Seat("native", one.tidy._native_session_key("claude", sid))
+                        one.tidy._append_ledger_entry(seat, {"event": "start", "harness": "claude", "sid": sid,
+                                                             "ts": time.time(), "cwd": str(self.root / folder)})
+                self.ends(("claude", "A"))
+                self.assertEqual(self.owner(self.write(("claude", "A"))[1]), ("claude", expected))
+
+    def test_only_a_letter_goes_to_a_supervisor(self):
+        with self.fresh():
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.ends(("claude", "A"))
+            for options in ({"with_trailer": False}, {"age": 31 * DAY}, {"refs": ["delay-notice:" + "0" * 32]}):
+                _text, ref = self.write(("claude", "A"), body=repr(options), **options)
+                self.assertEqual(self.owner(ref), ("claude", "A"), options)
+
+    def test_a_letter_some_window_was_handed_or_that_closed_stays_where_it_was(self):
+        with self.fresh(what="handed to the window that ended"):
+            self.supervise(("claude", "S"), ("claude", "A"))
+            _text, ref = self.write(("claude", "A"))
+            steward._schedule_message_obligation(pm._read_pending(ref), "claude:A")
+            pm._save_pending(dict(pm._read_pending(ref), state="queued", receipt="claude-pty-prompt-submitted"))
+            self.ends(("claude", "A"))
+            self.assertEqual((self.owner(ref), self.after_the_rebuild_takes(("claude", "S"))), (("claude", "A"), []))
+            self.assertEqual(self.runner_pass(ref), ("cancelled", "recipient-session-ended", True))
+        with self.fresh(what="closed, and its sender told, before anybody supervised it"):
+            _text, ref = self.write(("claude", "A"))
+            steward._schedule_message_obligation(pm._read_pending(ref), "claude:A")
+            self.ends(("claude", "A"))
+            self.assertEqual(self.runner_pass(ref), ("cancelled", "recipient-session-ended", True))
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.assertEqual((self.owner(ref), self.after_the_rebuild_takes(("claude", "S"))), (("claude", "A"), []))
+
+    def test_a_session_opened_again_takes_only_what_nobody_was_handed(self):
+        for boss in ("claude", "codex", "opencode"):
+            with self.fresh(boss=boss):
+                self.supervise((boss, "S"), ("claude", "A"))
+                self.ends(("claude", "A"))
+                (_one, handed), (text, waiting) = self.write(("claude", "A")), self.write(("claude", "A"), body="another")
+                self.assertTrue(self.shown(waiting, (boss, "S")).startswith("[감독에게"))
+                claim = pm.reserve_pending_herdr(handed, endpoint((boss, "S")), receipt="hook-context-inflight")
+                self.assertIsNotNone(pm.begin_pending_write(claim, recipient=endpoint((boss, "S"))))
+                self.over.discard("A")
+                self.assertEqual((self.owner(handed), self.owner(waiting)), ((boss, "S"), ("claude", "A")))
+                self.assertEqual(self.shown(waiting, ("claude", "A")), text, "its own letter carries no line")
+
+    def test_a_late_letter_says_both(self):
+        with self.fresh():
+            self.supervise(("claude", "S"), ("claude", "A"))
+            text, ref = self.write(("claude", "A"), age=3600)
+            self.assertRegex(self.shown(ref, ("claude", "A")), r"\A\[지연 전달 [^\n]*\n[^\[]")
+            self.ends(("claude", "A"))
+            shown = self.shown(ref, ("claude", "S"))
+            self.assertRegex(shown, r"\A\[지연 전달 [^\n]*\n\[감독에게 전달 ")
+            self.assertTrue(shown.endswith(self.line(ref, ("claude", "A")) + text))
+            self.reads(ref, ("claude", "S"))
+            import prompt_recall_query
+            self.assertNotIn("전달", prompt_recall_query.text(shown) if hasattr(prompt_recall_query, "text") else "")
+
+    def test_a_question_and_a_sessions_own_notice_stay(self):
+        with self.fresh():
+            self.supervise(("claude", "S"), ("claude", "A"))
+            self.ends(("claude", "A"))
+            self.assertEqual(waits.message_holder({"harness": "claude", "session_id": "A"}), ("claude", "A"))
+            self.assertEqual(handover._notice_recipient_binding(
+                {"kind": "provenance", "harness": "claude", "session_id": "A"}, self.jobs, "claude"), ("claude", "A"))
+
+
+class RequestTest(Seats):
+
+    def sent(self, answer):
+        fields = dict(part.split("=", 1) for part in answer.split() if "=" in part)
+        return fields, peer_request.load(fields["request"])["revisions"][0]["transfer_ref"]
+
+    def test_a_request_reaches_the_supervisor_which_answers_it(self):
+        for gone, boss in PAIRS:
+            for asked in ("before it ended", "after it"):
+                with self.fresh(gone=gone, boss=boss, asked=asked):
+                    gone_one, boss_one, asker = (gone, "A"), (boss, "S"), ("codex", "asker")
+                    self.supervise(boss_one, gone_one)
+                    if asked == "after it":
+                        self.ends(gone_one)
+                    code, answer = self.ask(asker, gone_one)
+                    fields, ref = self.sent(answer)
+                    self.ends(gone_one)
+                    self.assertEqual(code, 0, answer)
+                    if asked == "after it":
+                        self.assertEqual((fields["to"], fields["harness"]), ("[?]" if fields["to"] == "[?]" else "S", boss), answer)
+                    shown = self.shown(ref, boss_one)
+                    self.assertTrue(shown.startswith(self.line(ref, gone_one)), shown)
+                    self.assertEqual((self.owner(ref), self.after_the_rebuild_takes(boss_one)), (boss_one, [ref]))
+                    self.assertEqual(self.receive(ref, shown, boss_one)["state"], "received")
+                    self.assertEqual((self.takes(boss_one), self.owner(ref)), ([], boss_one))
+                    self.over.discard("A")                      # opened again: the request was handed on, once
+                    self.assertEqual((self.owner(ref), self.takes(gone_one)), (boss_one, []))
+                    self.forget()
+                    listed = lambda who: [r["id"] for r in peer_request.session_requests(*who)["in"]]  # noqa: E731
+                    self.assertEqual((listed(boss_one), listed(gone_one)), ([fields["request"]], []))
+                    code, said = self.answer(boss_one, fields["request"])
+                    self.assertEqual((code, said.split()[0]), (0, "report=" + fields["request"]), said)
+                    self.assertEqual(peer_request.load(fields["request"])["state"], "final")
+
+    def test_an_answer_for_an_ended_requester_reaches_its_supervisor(self):
+        for gone, boss in PAIRS:
+            with self.fresh(gone=gone, boss=boss):
+                worker, asker = ("claude", "worker"), (gone, "A")
+                self.supervise((boss, "S"), asker)
+                fields, ref = self.sent(self.ask(asker, worker)[1])
+                self.reads(ref, worker)
+                self.ends(asker)
+                self.assertEqual(self.answer(worker, fields["request"])[0], 0)
+                report = peer_request.load(fields["request"])["reports"][0]["transfer_ref"]
+                shown = self.shown(report, (boss, "S"))
+                self.assertTrue(shown.startswith(self.line(report, asker)), shown)
+                self.assertEqual((self.owner(report), self.after_the_rebuild_takes((boss, "S"))), ((boss, "S"), [report]))
+                self.assertEqual(self.receive(report, shown, (boss, "S"))["state"], "received")
+                self.assertEqual([r["id"] for r in peer_request.session_requests(boss, "S")["out"]], [fields["request"]])
+
+    def test_the_supervisors_own_request_and_a_handed_one_stay(self):
+        with self.fresh(what="its own"):
+            self.supervise(("claude", "S"), ("claude", "A"))
+            fields, ref = self.sent(self.ask(("claude", "S"), ("claude", "A"))[1])
+            self.ends(("claude", "A"))
+            self.assertEqual((self.owner(ref), self.after_the_rebuild_takes(("claude", "S"))), (("claude", "A"), []))
+        with self.fresh(what="one its window was handed"):
+            self.supervise(("claude", "S"), ("claude", "A"))
+            fields, ref = self.sent(self.ask(("codex", "asker"), ("claude", "A"))[1])
+            pm._save_pending(dict(pm._read_pending(ref), state="queued", receipt="claude-pty-prompt-submitted"))
+            self.ends(("claude", "A"))
+            self.assertEqual((self.owner(ref), self.after_the_rebuild_takes(("claude", "S"))), (("claude", "A"), []))
+
+    def test_with_two_supervisors_or_none_it_waits_as_before(self):
+        for bosses in ((), (("claude", "S1"), ("codex", "S2"))):
+            with self.fresh(bosses=len(bosses)):
+                for boss in bosses:
+                    self.supervise(boss, ("claude", "A"))
+                self.ends(("claude", "A"))
+                fields, ref = self.sent(self.ask(("codex", "asker"), ("claude", "A"))[1])
+                self.assertEqual((fields["harness"], self.owner(ref)), ("claude", ("claude", "A")))
+
+
+jobs = _suite("route_handover")
+A, S, S2 = jobs.A, jobs.B, jobs.C
+
+
+class Completion(jobs.Native, jobs.Cases):
+    """A finished job whose parent ``A`` ended: the runner's pass, then the supervisor's own next prompt or idle look."""
+
+    def setUp(self):
+        super().setUp()
+        self.native_setup()
+        self.over = set()
+        for patch in (mock.patch.object(one.observation, "_session_liveness_probe", side_effect=lambda: self.probe),
+                      mock.patch.object(jobs.peer_steward, "_codex_turn_in_progress", return_value=False)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def probe(self, _harness, sid):
+        return "ended" if sid in self.over else "live"
+
+    def forget(self):
+        getattr(jobs.handover, "_SUPERVISION", {}).clear()
+
+    def supervise(self, sid, target=A):
+        grant(jobs.peer_message, (self.sessions[sid], sid), (self.sessions[target], target))
+        self.forget()
+
+    def job(self, name):
+        meta = self.finished(name)
+        jobs.peer_obligations.retain_registered_completion(self.jobs, meta["attempt_id"], A)
+        return meta
+
+    def ended(self, *sids):
+        self.over |= set(sids)
+        self.forget()
+
+    def test_the_runner_tells_the_one_supervisor_once_and_says_whose_it_was(self):
+        for boss in (S, jobs.X, jobs.Y):
+            with self.subTest(boss=self.sessions[boss]):
+                meta = self.job("told-" + self.sessions[boss])
+                self.over.clear()
+                self.supervise(boss)
+                self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
+                self.runner_sends(meta)
+                rows = [row for row in self.sealed() if row["dispatch_notice"]["attempt_id"] == meta["attempt_id"]]
+                self.assertEqual([(row["to"]["harness"], row["to"]["session_id"]) for row in rows], [(self.sessions[boss], boss)])
+                body = jobs.peer_message.read_peer_payload(rows[0]["ref"])["body"] if rows[0].get("body_ref") else rows[0]["text"]
+                self.assertIn("%s:%s" % (self.harness, A), body)
+                self.runner_sends(meta)
+                self.assertEqual(len([row for row in self.sealed() if row["dispatch_notice"]["attempt_id"] == meta["attempt_id"]]), 1)
+                self.assertEqual(self.holder(meta), A, "being told gives no authority over the job")
+
+    def sealed(self):
+        rows = [json.loads(path.read_text()) for path in jobs.peer_message._pending_dir().glob("*.json")]
+        return [row for row in rows if row.get("dispatch_notice")]
+
+    def test_the_supervisors_own_hook_takes_it_too_and_it_is_settled(self):
+        for boss in (S, jobs.X, jobs.Y):
+            if self.sessions[boss] == "codex":
+                continue        # a Codex window takes it from its queue, which the runner fills
+            with self.subTest(boss=self.sessions[boss]):
+                meta = self.job("hook-" + self.sessions[boss])
+                self.over.clear()
+                self.supervise(boss)
+                self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
+                given = self.next(boss)
+                self.assertIn(meta["delivery_id"], given)
+                self.assertIn("%s:%s" % (self.harness, A), given)
+                self.next(boss)
+                self.assertEqual(self.kept(meta), "acked")
+                self.assertEqual((self._runner_wakes(meta), self.next(boss)), ([], ""))
+
+    def test_it_waits_as_before_while_the_parent_is_open_or_nobody_or_two_supervise_it(self):
+        meta = self.job("waits")
+        self.supervise(S)
+        self.assertEqual(self._runner_wakes(meta), [(self.harness, A)], "an open parent is told itself")
+        jobs.pending.release_claim(self.jobs.parent, A, meta["delivery_id"], claim_owner=jobs.pending.read(
+            self.jobs.parent, A, meta["delivery_id"])["claim_owner"]) if self.kept(meta) == "claimed" else None
+        self.supervise(S2)
+        self.ended(A)
+        binding = lambda: jobs.handover.record_recipient_binding(  # noqa: E731
+            jobs.pending.read(self.jobs.parent, A, meta["delivery_id"]), A, harness=self.harness, jobs=self.jobs)
+        self.assertEqual(binding(), (self.harness, A), "two supervise it")
+        self.ended(S2)
+        self.assertEqual(binding(), (self.sessions[S], S))
+        self.ended(S)
+        self.assertEqual(binding(), (self.harness, A), "none is open")
+
+    def test_a_dead_parents_completion_does_not_expire_before_its_supervisor_is_told(self):
+        import dispatch_completion_join as join
+        for supervised in (True, False):
+            with self.subTest(supervised=supervised):
+                meta = self.finished("expiry-%s" % supervised, parent_runtime_pid="999999", parent_runtime_pid_start="1")
+                if supervised:
+                    self.supervise(S)
+                else:
+                    self.ended(S)
+                self.ended(A)
+                record = jobs.pending.read(self.jobs.parent, A, meta["delivery_id"])
+                row = join.current_attempt_row(self.jobs, meta["attempt_id"])
+                with mock.patch.object(join, "process_identity_disposition", return_value="dead"), \
+                        mock.patch.object(jobs.peer_address, "presence", return_value="absent"):
+                    self.assertEqual(join.expire_pending_for_dead_recipient(
+                        self.jobs, row.metadata, record, attempt_id=meta["attempt_id"]), "protected" if supervised else "expired")
+
+    def test_a_completion_older_than_a_letters_thirty_days_stays_where_it_lies(self):
+        """Some lie for months under sessions that ended: installing this sends nobody those."""
+        for made, expected in ((31 * DAY, A), (None, A), (DAY, S)):
+            with self.subTest(made=made):
+                meta = self.job("old-%s" % made)
+                self.supervise(S)
+                self.ended(A)
+                stamp = None if made is None else time.time() - made
+                with mock.patch.object(jobs.pending, "made_at", return_value=stamp):
+                    record = jobs.pending.read(self.jobs.parent, A, meta["delivery_id"])
+                    self.assertEqual((jobs.handover.completion_recipient(meta, self.jobs)[0],
+                                      jobs.handover.record_recipient_binding(record, A, harness=self.harness, jobs=self.jobs)[1]),
+                                     (expected, expected))
+
+    def test_a_running_jobs_questions_and_alerts_stay_with_its_parent(self):
+        meta = self.running("runs", **self.intent("att-runs", True))
+        self.supervise(S)
+        self.ended(A)
+        self.assertEqual(jobs.handover.completion_recipient(meta, self.jobs, status="running"), (A, self.harness))
+
+
+for _name in dir(jobs.Cases):       # its fixtures, not its tests
+    if _name.startswith("test_"):
+        setattr(Completion, _name, None)
+
+
+class ClaudeParentTest(Completion, unittest.TestCase):
+    harness = "claude"
+
+
+class CodexParentTest(Completion, unittest.TestCase):
+    harness = "codex"
+
+    def test_the_courier_that_stops_with_its_parent_leaves_a_supervised_completion_to_the_runner(self):
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised):
+                meta = self.finished("courier-%s" % supervised)
+                if supervised:
+                    self.supervise(S)
+                self.ended(A)
+                args = jobs.argparse.Namespace(jobs=self.jobs, parent_session_id=A, thread_id=A)
+                with mock.patch("dispatch_supervision.materialize"), \
+                        mock.patch.object(jobs.codex_completion, "_observer_ownership_lost", return_value=False), \
+                        mock.patch("dispatch_batch_obligations.courier_open", return_value=True):
+                    jobs.codex_completion._record_parent_session_ended(args, {meta["attempt_id"]}, None)
+                    self.assertEqual(self._runner_wakes(meta), [(self.harness, S)] if supervised else [])
+
+
+class OpenCodeParentTest(Completion, unittest.TestCase):
+    harness = "opencode"
+
+
+if __name__ == "__main__":
+    unittest.main()
