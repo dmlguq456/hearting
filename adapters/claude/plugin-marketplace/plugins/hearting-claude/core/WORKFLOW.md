@@ -23,14 +23,13 @@ simple factual or explanatory answer that requests no new durable artifact, or
 an explicit conversational/no-files constraint, or the tiny-fix path in §0.2.1.
 The tiny-fix path in §0.2.1 records an inline change automatically; explicit `direct` remains an intensity inside an entry route.
 
-Before material work or read-only context recovery proceeds, confirm that the
-current main-session prompt received its bounded capsule candidate probe. The
-probe searches mechanically but does not decide relevance; inspect a candidate's
-full record before applying it and ignore unrelated candidates. If the prompt
-hook is unavailable or failed, record `recall` with one focused query or `skip`
-with a short contextual reason through `mem recall-gate`. Neither path stores the
-raw prompt, classifies it, or prescribes topic categories. Registered route-bound
-workers do not run this main-session lifecycle and remain exempt from its receipt.
+Look at memory first in material work and read-only context recovery. Each
+main-session prompt gets a bounded capsule candidate probe that searches
+mechanically but does not decide relevance; inspect a candidate's full record
+before applying it and ignore unrelated candidates. If the prompt hook is
+unavailable or failed, search with `mem recall` and one focused query. Neither
+stores the raw prompt, classifies it, or prescribes topic categories. Registered
+route-bound workers do not run this main-session lifecycle.
 
 ### 0.1. Read-Only Orientation Before Capability Routing
 
@@ -44,12 +43,11 @@ keyword classifier.
 Read-only orientation invokes no capability and writes no artifact. Recover
 context in this order:
 
-1. Record `recall` at the memory opportunity gate with one targeted query from
-   the task, then search before broad discovery. This is an agent judgment for
-   orientation, not a prompt-keyword classifier. A shortened, ellipsized, or
-   otherwise insufficient hit is only an index: read the full body by record ID
-   before using it as evidence. Record `applied` or `miss` against the gate id
-   after the evidence decision.
+1. Search memory (`mem recall`) with one targeted query from the task before
+   broad discovery. This is an agent judgment for orientation, not a
+   prompt-keyword classifier. A shortened, ellipsized, or otherwise insufficient
+   hit is only an index: read the full body by record ID before using it as
+   evidence.
 2. Use the adapter status surface and `utilities/artifact-root.sh` to resolve
    the project-wide canonical artifact root. In a linked worktree, ignore its
    tracked artifact snapshot and read the primary worktree's canonical root.

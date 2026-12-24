@@ -279,6 +279,22 @@ def render_text(receipt: dict) -> str:
     return f"{receipt['subject']}: {receipt['text']} (required_action={receipt['required_action']})"
 
 
+QUESTION_KEY = "_taken_over_question"
+
+
+def taken_over_question(record: dict, recipient: tuple) -> dict:
+    """``{QUESTION_KEY: words}`` for a courier's view of an answer whose question ``recipient``, the
+    ``(harness, sid)`` about to take it, did not ask; ``{}`` for any other record. A receipt marker the
+    question quotes loses its head: only the delivery's own line is one."""
+    binding = record["receipt"].get("answer_binding")
+    if not binding or (binding["harness"], binding["session_id"]) == tuple(recipient):
+        return {}
+    import human_wait_state as waits
+    from dispatch_recipient_receipt import MARKER_RE
+    asked = waits._read(waits._signal_path(binding)) or {}
+    return {QUESTION_KEY: MARKER_RE.sub(r"\1", waits.question_line(asked.get("question")))}
+
+
 def consumer_text(receipt: dict) -> str:
     """Only the private native payload resolves the answer body; summaries use render_text."""
     receipt = validate(receipt)

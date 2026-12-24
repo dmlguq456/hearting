@@ -49,7 +49,7 @@ import threading
 import contextlib
 import copy
 import datetime
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import importlib.util
 import json
@@ -93,8 +93,9 @@ class LineageGraph:
     seat_unresolved: frozenset
     binding_conflicts: frozenset = frozenset()
     # Seats whose handover snapshot cannot be read (and when it was written), and the sessions one leaves unresolved.
-    unread_seats: object = MappingProxyType({})
-    unread: object = MappingProxyType({})
+    # A factory, not a shared value: Python 3.11 refuses a mappingproxy as a dataclass default.
+    unread_seats: object = field(default_factory=lambda: MappingProxyType({}))
+    unread: object = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _lineage_generation(info):
@@ -1932,6 +1933,25 @@ def _revalidate_snapshot_steward(seat, harness: str, sid: str, payload: dict) ->
     return {"schema": 1, "roles": roles, "watches": watches}
 
 
+def carry_successor_messages(row: dict) -> None:
+    """A recorded move of a session takes its waiting requests and watch results to the new one's list.
+
+    Both ledger appenders (this module's and ``session_tidy._append_ledger_entry``) call this once
+    the row is durable. The list is a derived hint, so a failure never fails the writer; the
+    runner's index rebuild adds what was missed.
+    """
+    try:
+        if row.get("event") not in {"handover", "succession"}:
+            return
+        origin = _st()._handover_origin(row)
+        target = (row.get("harness"), row.get("sid"))
+        if origin is None or origin == target:
+            return
+        _peer_message().carry_listed_rows(origin, target)
+    except Exception:  # noqa: BLE001 - derived observation only
+        return
+
+
 def _append_transition_row(seat, row: dict) -> None:
     """Atomically publish one fsynced transition before any predecessor is retired.
 
@@ -1965,6 +1985,7 @@ def _append_transition_row(seat, row: dict) -> None:
     # canonical row is already committed and must not be reported as an uncommitted hop.
     with contextlib.suppress(Exception):
         st._fold_ledger(seat)
+    carry_successor_messages(row)
 
 
 def _bump_dispatch_edge_generation(jobs=None) -> None:
@@ -2186,6 +2207,25 @@ def _observe_recipient(question, *, metadata, jobs, session, harness, read_conte
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         return RecipientResolution("", "", "unreadable", registered, original_harness,
                                    "handover-unreadable:" + str(exc))
+
+
+def seat_way(session, harness, *, read_context=None):
+    """``((harness, sid), ...)``: this session, then each that took its seat on by a confirmed handover, the last
+    being ``resolve_recipient("provenance")``'s answer; None while the lineage cannot be read."""
+    end = resolve_recipient("provenance", session=session, harness=harness, read_context=read_context)
+    if end.state == "unreadable":
+        return None
+    way = [(harness, session)]
+    if end.state == "confirmed":
+        try:
+            onward = dict(_pass_lineage_graph(read_context).seat_edges)
+        except (OSError, ValueError, TypeError):
+            return None
+        vertex = way[0] if way[0] in onward else ("", session)     # a legacy row names no harness
+        while vertex in onward and len(way) <= len(onward):
+            vertex = onward[vertex]
+            way.append(vertex)
+    return tuple(way)
 
 
 # Who holds each owner row's job now is a pure function of the row and one lineage graph. A graph
@@ -2452,15 +2492,16 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
             source_harness = next((name for name in HARNESSES
                 if parent_completion(name).get("carrier") == record.get("recipient_kind")), None)
             jobs, lineage = session_notice.pending_lineage(record, source_harness, storage_key, jobs)
-            # A message question is addressed to its original native consumer.
-            # Ordinary notices retain their existing proven successor semantics.
+            # A question's answer stays stored under the session that asked and goes to the one
+            # that holds its seat now.
             if "answer_binding" in receipt:
                 answer = receipt["answer_binding"]
                 if (answer["harness"] != source_harness or answer["session_id"] != storage_key
                         or lineage != {"kind": "provenance", "harness": source_harness,
                                        "session_id": storage_key}):
                     return None
-                return source_harness, storage_key
+                import human_wait_state
+                return human_wait_state.message_holder(answer, read_context=read_context)
             return _notice_recipient_binding(lineage, jobs, source_harness, read_context=read_context)
         except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
             return None
@@ -3205,7 +3246,7 @@ def _writer_graph() -> LineageGraph:
 
 def record_retire_handover(predecessor_sid: str, predecessor_harness: str, successor_sid: str,
                            successor_harness: str, *, env=None, jobs=None, now: Optional[float] = None,
-                           successor_seat=None, after=None, again=False) -> Optional[dict]:
+                           successor_seat=None, after=None, again=None) -> Optional[dict]:
     """Record the current holder's transfer to its exact seat successor.
 
     A validated typed acceptance may call this before reply delivery or physical
@@ -3225,8 +3266,9 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
     of the predecessor's last successor once that is confirmed over: the transfer
     goes on from it, so what it had taken over is not left with it. What the
     predecessor itself took up since goes the same way first, one recorded hop at a
-    time. ``again`` does that for a successor that is still there: the person hands
-    the seat on once more. A replay of either moves nothing more.
+    time. ``again`` does that for a successor that is still there: the person handed
+    the seat on once more, and this is when that card was made. One made before the
+    last transfer was recorded went with it, and a replay without it moves nothing more.
     """
     if not predecessor_sid or not successor_sid or predecessor_sid == successor_sid:
         return None
@@ -3242,10 +3284,13 @@ def record_retire_handover(predecessor_sid: str, predecessor_harness: str, succe
                                    key=st._native_session_key(successor_harness, successor_sid))
     jobs = jobs or _default_jobs()
     source, target = (predecessor_harness, predecessor_sid), (successor_harness, successor_sid)
-    if after is not None or again:
+    if after is not None or again is not None:
         held = resolve_recipient("seat-successor", session=predecessor_sid, harness=predecessor_harness)
         end = (held.harness, held.session_id)
-        if held.state == "confirmed" and end in (tuple(after or ()), target if again else ()):
+        once_more = again is not None and again > max(
+            (float(row.get("ts") or 0) for rows in _writer_graph().ledger_rows.values() for row in rows
+             if row.get("source") == "retire" and st._handover_origin(row) == source), default=0.0)
+        if held.state == "confirmed" and end in (tuple(after or ()), target if once_more else ()):
             for key, row in _retire_rows(source, end):
                 _record_retire_row(st._handover_origin(row), (row["harness"], row["sid"]),
                                    _seat_of(key, read_snapshot(key)), jobs, now, end=end)

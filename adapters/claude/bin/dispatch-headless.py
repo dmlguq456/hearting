@@ -1223,7 +1223,6 @@ def main(argv: list[str]) -> int:
     rc = DISPATCH_MAIN.resolve_launch_models(_ADAPTER, args, model_error_fields={"child_spawned": "0"})
     if rc is not None:
         return rc
-    args.resolved_permission_posture = resolve_permission_posture(args)
     try:
         validate_interactive_parent_launch(args)
     except DispatchContractError as exc:
@@ -1274,10 +1273,10 @@ def main(argv: list[str]) -> int:
         # A same-harness owner replacement after a release move keeps its sealed allow list.
         # Anything unreadable keeps the ordinary computation, which admission then judges.
         try:
-            from dispatch_replacement import carried_allowed_tools
+            from dispatch_replacement import carried_allowed_tools, launch_work
             args.carried_allowed_tools = carried_allowed_tools(
                 jobs, args.automatic_retry_of, harness="claude", worker_type=args.worker_type,
-                agent_home=args.agent_home, current_home=ROOT)
+                agent_home=args.agent_home, current_home=ROOT, **launch_work(args))
         except Exception as exc:  # noqa: BLE001 -- never hides a refusal: admission compares as before
             args.carried_allowed_tools = None
             # Same non-fatal stderr line the launcher already uses for a caution: a defect in the
@@ -1287,8 +1286,7 @@ def main(argv: list[str]) -> int:
                 "(the ordinary allow list is computed and admission judges it)",
                 file=sys.stderr,
             )
-        if args.carried_allowed_tools is not None:
-            args.resolved_permission_posture = resolve_permission_posture(args)
+    args.resolved_permission_posture = resolve_permission_posture(args)
     try:
         from review_input import prepare_request as prepare_review_input
         prepare_review_input(args)

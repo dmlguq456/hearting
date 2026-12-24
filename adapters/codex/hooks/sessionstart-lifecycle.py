@@ -112,14 +112,15 @@ def run_preflight(*args: str) -> str:
 
 
 def forget_shown_candidates(payload: dict[str, Any]) -> None:
-    """After compact or clear the model no longer holds what memory showed it.
+    """A cleared conversation no longer holds what memory showed it; a compaction keeps the
+    history, so no line comes twice (D-55).
 
-    The same ``mem.py`` helper the other harnesses call empties this session's
-    candidate display history; every failure is silent.
+    The shared ``mem.py`` helper empties this session's candidate display history; every
+    failure is silent.
     """
     source = nested_string(payload, "source").lower()
     sid = session_id(payload)
-    if source not in {"compact", "clear"} or not sid or not MEM_PY.is_file():
+    if source != "clear" or not sid or not MEM_PY.is_file():
         return
     try:
         subprocess.run(
@@ -202,7 +203,7 @@ def main() -> int:
             # a compact may carry two copies in one request; that duplicate
             # is accepted so no start ever goes without its summary.
             if summary_enabled():
-                parts.append(run_preflight("memory", current_cwd))
+                parts.append(run_preflight("memory", current_cwd, sid))
         emit_context("SessionStart", parts)
     finally:
         if not worker:

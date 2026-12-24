@@ -66,6 +66,7 @@ import dispatch_stage_advance as stage_advance
 import session_supervisor_decisions as DECISIONS
 import dispatch_subsession_advance as subsession_advance
 from route_identity import route_hash as canonical_route_hash, route_id_from_hash
+from route_authority import ANSWER_MARKER_TYPE, answers_launch
 from dispatch_supervisor_terminal import (
     SupervisorTerminal,
     classify_claude_result,
@@ -1022,6 +1023,7 @@ def refresh_owner_runtime_permissions(args) -> None:
         route_hash=context["route_hash"],
         artifact_root=context.get("artifact_root"),
         artifact_output_dir=context.get("artifact_output_dir"),
+        sealed_publish_branch=context.get("sealed_publish_branch"),
         owner_route_binding=None,
     )
     state = commit_policy.runtime_permission_projection(projection_args)
@@ -1080,6 +1082,15 @@ def refresh_owner_runtime_permissions(args) -> None:
         os.environ["OPENCODE_CONFIG_CONTENT"] = config
         return
     raise SupervisorError("owner-runtime-permission-runtime-unsupported")
+
+
+def announce_model_answer(args: argparse.Namespace, value: dict[str, Any]) -> None:
+    """Say once in the attempt log that the model answered: the launcher's early watch ends on it.
+
+    This supervisor keeps the model's own lines to itself until the turn ends."""
+    if not getattr(args, "model_answer_announced", False) and answers_launch(value):
+        args.model_answer_announced = True
+        emit({"type": ANSWER_MARKER_TYPE, "parent_attempt_id": getattr(args, "parent_attempt_id", "")})
 
 
 def run_turn(
@@ -1230,6 +1241,7 @@ def run_turn(
                                     continue
                                 if claude_payload_progress(value, ""):
                                     payload_progress = True
+                                announce_model_answer(args, value)
                                 if value.get("type") == "result":
                                     fallback = value
                                     if result_answers_turn(value):

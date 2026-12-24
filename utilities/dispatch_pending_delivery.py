@@ -730,6 +730,14 @@ def _utc_now() -> str:
         timespec="milliseconds").replace("+00:00", "Z")
 
 
+def made_at(record: dict) -> float | None:
+    """When this record was made (``time.time()``); None for one that predates the stamp."""
+    stamp = (record.get(TIMESTAMP_PROVENANCE_FIELD) or {}).get("record_materialized_at_utc")
+    if stamp is None:
+        return None
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
 def _timestamp_provenance(*, materialized: str | None = None,
                           materialized_source: str | None = None) -> dict:
     return {

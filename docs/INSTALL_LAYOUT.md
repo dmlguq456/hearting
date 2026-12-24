@@ -81,6 +81,10 @@ which seals a fresh epoch, activates the writer fence, and folds the remote
 into the new store. `--dry-run` prints the policy without writing or joining,
 and `harness memory status` reports what is recorded.
 
+An `https://github.com/...` remote works as well on a machine whose git logs in
+there (`gh auth login`, then `gh auth setup-git`). When the remote cannot be reached the join says so and
+exits 1; run the same command again once `git ls-remote <url>` works there.
+
 The store must be empty: a machine that already holds memory needs the
 sealed-seed cutover (`mem migration`) instead, and the join refuses it rather
 than forking that history. The exchange directory must be a private per-host
@@ -241,6 +245,18 @@ harness install claude
   The operation records an original-checksum backup and a transaction journal.
   The legacy plugin generator is an optional distribution artifact and is not
   part of Phase 1 activation.
+- **No signature lines on commits and pull requests:** the Claude settings
+  carry `attribution` = `{"commit": "", "pr": "", "sessionUrl": false}`. It is a
+  default, not an enforced value: activation adds it only when `settings.json`
+  has no `attribution` key, a value the user wrote (any value, including a
+  partial object) stays without a conflict, and uninstall removes it only if
+  activation added it and it is unchanged. A value copied with a fresh
+  `settings.json` therefore stays after uninstall. Every registered Claude
+  worker home gets the same default when it is built; a home already built for a
+  running attempt is not rewritten. Codex has no local switch: its
+  `Co-authored-by` trailer and pull-request line follow the commit attribution
+  setting of the signed-in ChatGPT account (API-key sign-in has none), so turn
+  it off there. The OpenCode CLI adds no signature line of its own.
 - **Hook coexistence semantics** (`runtime_activation.py` merge contract):
   pre-existing user hook entries are preserved verbatim and keep their array
   position; harness entries are appended after them within each event, so on
@@ -522,7 +538,7 @@ harness install opencode
 | OpenCode-native skills/agents/commands | symlink fan-out (`skills/*`, `agents/*.md`, `commands/*.md`; an agent is an activation-owned regular file when the selected `models.conf` differs) | Uses the current official plural discovery paths |
 | guard plugin | V1: `plugins/hearting-guards.js` link; V2: regular `plugins/hearting-guards/index.ts` | One active discovery carrier per generation; the V2 entry directly imports the active bundle's JS module by absolute path |
 | Herdr backend/TUI assets | regular copies at `plugins/herdr-agent-state.js`, `herdr-tui-session.js`, and `herdr-opencode/tui.js` | Herdr reinstall can replace its own files in the runtime home; Hearting update restores current pinned bytes |
-| `opencode.json`/`opencode.jsonc` `skills.paths` | non-destructive merge | Preserves user config; reports conflicts and stops instead of guessing an automatic merge |
+| `opencode.json`/`opencode.jsonc` `skills.paths` | non-destructive merge | Preserves user config; reports conflicts and stops instead of guessing an automatic merge. Install, update and refresh take out only the `<harness root>/opencode_setting/opencode-skills` entries an install before 2026-11-04 wrote into `opencode.json`: they listed every withheld Skill in each session |
 | `opencode.json`/`opencode.jsonc` `instructions[]` | conditional merge | Bootstrap carrier of last resort: added only when the config-home `AGENTS.md` auto-load is missing, and a previously installed entry is dropped once that link exists. User entries are never touched |
 
 The existing bounded version resolver distinguishes V1, V2, and unknown.

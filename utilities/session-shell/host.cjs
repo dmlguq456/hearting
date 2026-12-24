@@ -264,18 +264,25 @@ let keyRevision = -1, keyAt = performance.now();
 // The same revision for the last key that moved `typed`: a key that types nothing (an Esc pressed
 // again over a box the first one emptied) owes no paint of its own.
 let typedRevision = -1;
-// The input frontier after the last byte that may have put a character into the composer (text, a
-// paste, an Enter, a key whose meaning the native decides). Bytes after it are keys and reports that
-// cannot (QUIET_KEY): once they are quiet, an empty composer on screen needs no repaint after them.
-// Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
-// composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
+// The input frontier after the last byte that put a text into the composer: a character, a paste, a
+// key that brings a past prompt or a yank back (`composer-keys.cjs`, BRINGS). The native must paint
+// once after it, since a slow one repaints its old, empty screen first. Every other key (Backspace,
+// Enter, Right, an unknown one) paints nothing over an empty composer: once such keys are quiet, the
+// screen as it stands is read.
 let typed = 0;
-// The draft frontier: as `typed`, but the caret-only keys (CURSOR_KEY, Ctrl-A/E/B/F) do not move
-// it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
-// deciding whether the native owes a repaint (R2 review: one frontier served both before).
+// The frontier after the last key that is neither caret-only (CURSOR_KEY, Ctrl-A/E/B/F) nor quiet
+// (QUIET_KEY): the keys may have opened something over the composer or left a draft in it that does
+// not show (`composerTouched`).
 let edited = 0;
 // What those keys may have left there that an empty-looking box does not show (`composer-keys.cjs`).
-let composer = composerKeys();
+let composer = composerKeys(undefined,stashShown);
+function stashShown(){
+  const buffer=terminal.buffer.active;
+  return harness==='claude'&&Array.from({length:terminal.rows},(_,y)=>buffer.getLine(buffer.viewportY+y)?.translateToString(true)||'').some(line=>line.trimEnd().endsWith('draft stashed'));
+}
+// Why the last reading, which takes a message, does not let the window be closed: `draft` or
+// `draft-unknown`, for a text that may stand there unseen ('' when it does). Read beside `empty` only.
+let unseen = '';
 // The native's caret, for the screen reading that proves such a box empty, and what makes it doubtful.
 // Codex and OpenCode show their caret only where the keys go (an OpenCode dialog takes it or hides
 // it); Claude parks a hidden one in its composer, focused or not.
@@ -297,13 +304,19 @@ let moused = 0;
 // Why the last reading kept the window from taking a message (`status().hold`): what this host
 // knows, for the sender's record (`peer-message` pending row `held`). Empty while it takes one.
 let lastHold = 'unsettled';
-const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'draft','screen-large':'screen-large'};
+// What that reading saw beside the text (`status().saw`, `session_shell._input_readiness`): whether keys
+// came since the last submitted turn, their doubt and where the caret stood; never a typed character.
+let lastSaw = '';
+// The lifecycle event the native was last read at rest after. Claude calls no stop back after a
+// `/compact` (its start hook leaves the state unknown) or a turn a usage limit or an error ended (it
+// stays `working`): what keeps such a window is its input box, not a turn (12-23: it read `busy`).
+let restedAt = -1;
+function resting(){return state==='idle'||state==='unknown'||state==='working'&&restedAt===sequence;}
+const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'input-unknown','screen-large':'screen-large'};
 const QUIET_KEY=/^(?:\x1b|\x1b\[[\d;]*[DEGHPQRSZ]|\x1b\[(?:[1-3567]|1\d|2[0-689]|3[0-4])(?:;\d+)*~|\x1bO[DHP-S]|\x1b\[<[\d;]*[Mm]|\x1b\[[?>=][\d;:$ ]*[@-~]|\x1b\[[\d;]*[nt]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\))$/;
 // Cursor-only keys (2026-12-14 R2): Left/Right/Home/End in CSI, SS3 and
 // xterm ~ forms, plus Ctrl-A/E/B/F bytes below. They move the caret without
-// leaving a draft, so they do not move `edited`; they still move `typed`
-// (Right/End can take a suggestion, so the native paints once after them).
-// Up/Down are history recall (they can put text back) and move both.
+// leaving a draft, so they do not move `edited`.
 const CURSOR_KEY=/^(?:\x1b\[[\d;]*[CDFH]|\x1bO[CDFH]|\x1b\[[1478]~)$/;
 const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // How long the keys must have been quiet before a screen read after them may stand for them: right
@@ -366,11 +379,12 @@ function live() { const row = native && processRow(native.pid); return !!row && 
 function status() {
   const ready=empty && !keyTail && !paste && (!block.focused||block.waitingForReceipt) && !table && !settings && !fleetView;
   // `busy` a turn runs, `form` a native or shell menu/question is open, `draft` text stands in the
-  // composer, `paste` one is under way, `unsettled` keys are not settled yet, `screen-large` the
-  // screen is too large for its input box to be read, `unobserved` the native's rest is not confirmed.
-  const hold=ready&&state==='idle'?'':paste?'paste':state==='blocked'?'form':state!=='idle'?'busy'
+  // composer, `input-unknown` no whole input box shows or the keys go elsewhere (a view or dialog over
+  // it), `paste` one is under way, `unsettled` keys are not settled yet, `screen-large` the screen is
+  // too large for its input box to be read, `unobserved` the native's rest is not confirmed.
+  const hold=ready&&state==='idle'?'':paste?'paste':state==='blocked'?'form':!resting()?'busy'
     :table||settings||fleetView||block.focused&&!block.waitingForReceipt?'form':keyTail?'unsettled':lastHold||'unsettled';
-  return {...identity(),epoch,state,empty:ready,hold,alive:live(),expanded,focused:block.focused||!!table||!!settings||!!fleetView,held_bytes:heldBytes,projection_state:relay||sourceError?"unavailable":"current"};
+  return {...identity(),epoch,state,empty:ready,hold,...(ready&&unseen?{unseen}:{}),...(hold==='draft'||hold==='input-unknown'?{saw:lastSaw}:{}),alive:live(),expanded,focused:block.focused||!!table||!!settings||!!fleetView,held_bytes:heldBytes,projection_state:relay||sourceError?"unavailable":"current"};
 }
 // A courier this window turned away (its `status` asked for a delivery and read a hold, or its
 // `inject` was refused) is owed one wake once the window is free again: a closed popup, Fleet or
@@ -403,8 +417,9 @@ function injectRefusal(req){
     :settings?'settings':fleetView?'fleet':currentDelivery?'delivery':!terminal.modes.bracketedPasteMode?'paste-mode':'';
 }
 function refused(req,word){
-  owe();
   const now=status();
+  // A window only a close has to wait for (`unseen`) takes a message now: its refusal owes no wake.
+  if(!(now.unseen&&req.op==='retire-keys'))owe();
   return {ok:false,reason:'not-idle-empty',not_started:true,refused:word||injectRefusal(req)||'input-changed',
     hold:now.hold||'unobserved',state:now.state,empty:now.empty};
 }
@@ -654,7 +669,11 @@ function panelViewNow(){
 // runs only while the painted panel shows one of them; an idle panel paints
 // nothing between native frames. A spinner turn swaps only its own cells in
 // the cached rows; the blink, a color change, repaints the panel once a second.
-function spinFrame(){return Math.floor(Date.now()/100);}
+// One paint reads the clock once (`paintFrame`, the frame it began at): when a second turned between two of its
+// rows, some blinked a frame after the others, or a whole beat later. The beat is armed from that same frame,
+// so what turned meanwhile is painted next, all of it together.
+let paintFrame=null;
+function spinFrame(){return paintFrame??Math.floor(Date.now()/100);}
 let viewGroups=[],paintedGroups=new Set(),viewSpins=[],paintedSpins=new Set(),viewAnimated=false,panelAnimated=false;
 // Spec rule 47 (d): the moving frame turns on the same beat as the spinner, beside the native area
 // and under it alike. Its line cells (the view's: row, column and glyph) are written as the
@@ -759,18 +778,21 @@ function beating(){return panelAnimated&&activated&&!ended&&!relay&&!succeeding&
 // cells. Nothing changing, nothing wakes.
 function armBeat(){
   if(beatTimer||!beating())return;
-  const now=Date.now();let wait=Infinity;
-  if(panelBlinks)wait=1000-now%1000;
-  if(paintedSpins.size)wait=Math.min(wait,100-now%100);
-  if(paintedMotion)wait=Math.min(wait,Math.max(1,paintedMotion.next(spinFrame())*100-now));
-  if(wait!==Infinity)beatTimer=setTimeout(beatTick,wait);
+  const frame=spinFrame();let next=Infinity;
+  if(panelBlinks)next=(Math.floor(frame/10)+1)*10;
+  if(paintedSpins.size)next=Math.min(next,frame+1);
+  if(paintedMotion)next=Math.min(next,paintedMotion.next(frame));
+  if(next!==Infinity)beatTimer=setTimeout(beatTick,Math.max(1,next*100-Date.now()));
 }
 function beatTick(){
   beatTimer=undefined;if(!beating())return;
-  const phase=Math.floor(Date.now()/1000)%2;
-  if(phase!==beatPhase){beatPhase=phase;if(panelBlinks){rebuildDisplay();armBeat();return;}}
-  spinPaint();
-  armBeat();
+  paintFrame=spinFrame();
+  try{
+    const phase=Math.floor(paintFrame/10)%2;
+    if(phase!==beatPhase){beatPhase=phase;if(panelBlinks){rebuildDisplay();armBeat();return;}}
+    spinPaint();
+    armBeat();
+  }finally{paintFrame=null;}
 }
 // Only the spinner glyphs of a row whose other cells stand as last painted: each written at its
 // own cell with the attributes it stands in (the row as the scratch VT wrote it; Unicode 11 widths).
@@ -883,7 +905,7 @@ function listItems(v,most=3){return (Array.isArray(v?.items)?v.items:[]).filter(
 function listCounts(v){const c=v?.counts;if(!c||typeof c!=='object')return null;const out={};
   for(const name of BACKLOG_KINDS){if(!Number.isInteger(c[name])||c[name]<0)return null;out[name]=c[name];}
   for(const name of BACKLOG_STATES)if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
-  for(const name of ['topics','items'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];
+  for(const name of ['topics','items','installed'])if(Number.isInteger(c[name])&&c[name]>=0)out[name]=c[name];   // (12-23 `installed`: not in the others)
   return out;}
 function listTotal(v,items){return Math.max(items.length,Number.isInteger(v?.total)&&v.total>=0?v.total:0);}
 function statusDoc(){
@@ -2108,6 +2130,7 @@ let paintedCursor='',paintedModes=new Map();
 function repaintWhole(){interruptLatency('transition');last=[];paintedModes.clear();paintedCursor='';}
 function render() {
   frameTimer=undefined;if(ended||!activated||relay||succeeding)return;
+  paintFrame=spinFrame();
   try {
     observeNativeSelection();observeForm();
     const nativeLines=Array.from({length:terminal.rows},(_,i)=>
@@ -2225,7 +2248,7 @@ function render() {
     // Hit-test the panel that was actually painted, not a newer asynchronous layout.
     if(preparedPanelTargets){panelHits=preparedPanelTargets.hits;panelHitsPlacement=preparedPanelTargets.placement;}
     armBeat();checkRelease();
-  } catch { rawRelay(); }
+  } catch { rawRelay(); } finally { paintFrame=null; }
 }
 function lineLength(line){
   if(!line)return 0;
@@ -2255,7 +2278,7 @@ function queueLayout(){
   if(layoutQueued)return;layoutQueued=true;
   setImmediate(()=>{layoutQueued=false;try{applyLayout();}catch{rawRelay();}});
 }
-const block=require('./block-input.cjs')({changed:queueDisplay,cellWidth,hold:()=>empty?'':lastHold,
+const block=require('./block-input.cjs')({changed:queueDisplay,cellWidth,hold:()=>empty||!resting()?'':lastHold,
   answer:async fields=>{const result=await source('answer',fields);queueProjection();return result;},
   action:key=>blockAction(key)});
 let actionLines=[];
@@ -2629,21 +2652,19 @@ async function refreshReadiness() {
   // native input loop. Untouched startup or an exact submitted frontier can be
   // corroborated by the screen/native-idle observation; so can keys the native
   // took without a turn (a local command's menu, an Esc, an erased draft: no
-  // prompt callback follows them) once it has painted after them and the keys
-  // have been quiet for KEY_QUIET_MS. A reading of that newer screen as idle
-  // with an empty composer settles them; a draft or form it shows keeps them
-  // unsettled, and a native that has not painted since its last key, or a
-  // reading within the quiet time (an Enter whose turn has not called back
-  // yet, a slow native's old screen), proves nothing (11-16: a window stayed
-  // undeliverable for hours after `/model`). Keys since the composer was last
-  // seen empty that cannot have typed into it (`typed` has not moved: a lone
-  // Esc, cursor keys, a click, the terminal's own replies) owe no repaint: they
-  // change nothing on screen, so waiting for one waited for the next prompt
-  // (11-16, the same window after an Esc). OpenCode's focus can leave the composer while the
-  // composer still reads empty (a dialog over the transcript, its terminal pane): after a typed
-  // key or a click its reading needs the caret in the composer (`composerCaret`), so its keys
-  // settle as the other harnesses' do (12-22: a window whose draft was cleared by hand could
-  // not be retired until its next turn).
+  // prompt callback follows them) once the keys have been quiet for
+  // KEY_QUIET_MS and it has painted after the last text they put in (`typed`).
+  // A reading of that screen as idle with an empty composer settles them; a
+  // draft or form it shows keeps them unsettled, and a typed text the native has
+  // not painted yet, or a reading within the quiet time (an Enter whose turn has
+  // not called back yet, a slow native's old screen), proves nothing (11-16: a
+  // window stayed undeliverable for hours after `/model`). Any other key (a lone
+  // Esc, a Backspace, an unknown one, a click, the terminal's own replies) owes no
+  // repaint: over an empty composer it paints nothing, so waiting for one waited
+  // for the next prompt (11-16 after an Esc, 12-23 after any key that did
+  // nothing). OpenCode's focus can leave the composer while the composer still
+  // reads empty (a dialog over the transcript, its terminal pane): after a key or
+  // a click its reading needs the caret in the composer (`composerCaret`).
   // NOTE: OpenCode peer rows no longer enter by this screen inject (`deliver_pending` leaves them to
   // the plugin path), so this settle reading is not used by the OpenCode peer path.
   const inputSettled=nativeEpoch===0||(submitted>=0&&submitted===nativeEpoch);
@@ -2657,20 +2678,26 @@ async function refreshReadiness() {
     empty=false;lastHold=currentDelivery?'busy':relay?'unobserved':'unsettled';return '';}
   // A lifecycle event that arrives meanwhile is newer than this observation.
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
+  const heldBefore=lastHold;
   const result=await source('readiness',{screen:screenSnapshot(),state,
-    // Designer A: keys typed after the last submitted turn or the person's
-    // own Enter mean the box may hold a draft the layout read cannot tell from
-    // empty (a draft row that mimics the closing rule); then the caret has to
-    // prove it empty. An Enter that ran a local command (`/model`) starts
-    // no turn, yet it emptied the box all the same. OpenCode's can also have
-    // opened a dialog over it, as a click can: only a turn ends its doubt.
+    // Keys typed after the last submitted turn or the person's own Enter may go
+    // elsewhere than the box on the screen: then the caret has to stand in it
+    // (`_draft_state`). An Enter that ran a local command (`/model`) starts no
+    // turn, yet it emptied the box all the same. OpenCode's can also have opened
+    // a dialog over it, as a click can: only a turn ends its doubt.
     composerTouched:harness==='opencode'?Math.max(edited,moused)>Math.max(submitted,0):edited>Math.max(submitted,lastEnter,0),
     ...composerCaret(),
     ...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
+  restedAt=result.ok===true&&result.idle===true?sequence:-1;
+  unseen=empty&&typeof result.unseen==='string'?result.unseen:'';
+  lastSaw=typeof result.saw==='string'?result.saw:'';
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
-  if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);composer.emptied();if(loneEscape)keyTail='';}
+  if(lastHold!==heldBefore)queueDisplay();   // a sent answer's line says why it waits (`block.sent`)
+  if(empty&&loneEscape)keyTail='';
+  // What a close still has to wait for is not settled by a reading that only a message may trust.
+  if(empty&&!unseen&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);composer.emptied();}
   if(empty&&state!=='idle'){state='idle';queueDisplay();queueProjection();}
   return result.ok===true||result.reason==='screen-large'?'':'unavailable';
 }
@@ -2689,8 +2716,8 @@ function observeInput(data, pickerKeys=false) {
     // Escape that starts no ST, or another control byte, ends it unfinished (as
     // typed) and is read as the key it is: a paste's start, an Enter.
     if(/^\x1b[\]P_]/.test(keyTail)){
-      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;composer.odd();keyTail='\x1b';}
-      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;composer.odd();keyTail='';}
+      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;composer.unknown();keyTail='\x1b';}
+      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;composer.unknown();keyTail='';}
     }
     if(keyTail){
       // An Escape after a lone Escape: that one was its own key.
@@ -2704,22 +2731,22 @@ function observeInput(data, pickerKeys=false) {
       else if(keyTail==='\x1b[3~'){eraseStreak=true;composer.escape(keyTail);keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
       else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){
+        const quiet=QUIET_KEY.test(keyTail);
         if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;
-        else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}
-        else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}
-        else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}
-        composer.escape(keyTail,QUIET_KEY.test(keyTail));keyTail='';
+        else if(!quiet&&!CURSOR_KEY.test(keyTail)){edited=nativeEpoch;eraseStreak=keyTail==='\x1b\x7f';}
+        if(composer.escape(keyTail,quiet))typed=nativeEpoch;
+        keyTail='';
       }
-      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;composer.odd();keyTail='';}
+      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;composer.unknown();keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else if(!paste&&(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')){typed=nativeEpoch;composer.byte(data[offset]);} // Ctrl-A/E/B/F: caret only, never a draft edit
+    else if(!paste&&(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06'))composer.byte(data[offset]); // Ctrl-A/E/B/F: caret only, never a draft edit
     else {
-      typed=edited=nativeEpoch;eraseStreak=c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17';
+      edited=nativeEpoch;eraseStreak=c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17';
       if(!paste&&(c==='\r'||c==='\n'))stoppedAt=0;
       // An Enter took what shows (a turn, a local command, a menu's choice). On blanks alone it does
       // nothing, and Ctrl-J starts a new line in all three: neither empties the composer.
-      if(paste||c!=='\r')composer.byte(data[offset],paste);else if(composer.enter())lastEnter=nativeEpoch;
+      if(paste||c!=='\r'){if(composer.byte(data[offset],paste))typed=nativeEpoch;}else if(composer.enter())lastEnter=nativeEpoch;
     }
     if(paste){typed=edited=nativeEpoch;eraseStreak=false;}
   }
@@ -3355,6 +3382,8 @@ async function request(req) {
       return refused(req,'retire-deadline');
     const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery;
     if(!safe())return refused(req);
+    // Closing the window loses what stands there unseen (a draft Ctrl-S put away); a message does not.
+    if(unseen)return refused(req,'not-empty');
     const keys=Array.isArray(req.keys)?req.keys:[];
     const bytes=[];let valid=keys.length>0;
     for(const k of keys){
@@ -3374,11 +3403,13 @@ async function request(req) {
     return {ok:true,sent:bytes.length};
   }
   const codexFirst=()=>firstInput()&&req.claim?.first_input===true;
-  if(req.op!=='inject'||harness==='codex'&&!codexFirst())return {ok:false,reason:'unsupported-operation',not_started:true};
+  // A booked tidy (`session_tidy_shell`) types a command every harness takes, Codex's too.
+  const tidy=req.claim?.tidy;
+  if(req.op!=='inject'||harness==='codex'&&!codexFirst()&&!tidy)return {ok:false,reason:'unsupported-operation',not_started:true};
   if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
   if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
   if(deliveries.has(req.ref))return {ok:true,duplicate:true,state:deliveries.get(req.ref)};
-  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode&&(harness!=='codex'||codexFirst());
+  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode&&(harness!=='codex'||codexFirst()||!!tidy);
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
   const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state,...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},firstInput());
@@ -3387,7 +3418,9 @@ async function request(req) {
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;composer.emptied();queueDisplay();queueProjection();
+  // A booked /compact is a local command: it starts no turn and sends no turn event, so the window
+  // is not `submitting` for it (as with the person's own Enter).
+  currentDelivery=req.ref;if(tidy!=='compact')state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;composer.sent();queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter
@@ -3796,7 +3829,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;composer=composerKeys(seed.composer??(edited>Math.max(submitted,lastEnter,0)?{}:undefined));cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;composer=composerKeys(seed.composer??(edited>Math.max(submitted,lastEnter,0)?{}:undefined),stashShown);cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;

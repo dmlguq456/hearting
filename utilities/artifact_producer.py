@@ -137,7 +137,7 @@ from artifact_producer_store import (  # noqa: F401
     _earlier_documents, _ensure_dir, _excluded_by_roots, _fallback_blocks, _folder_cycle_id,
     _fsync_dir, _HASH_CHUNK_BYTES, _HISTORICAL_OBSERVATIONS, _HISTORICAL_PROJECTIONS,
     _is_payload_directory, _is_runtime_owned_entry, _is_runtime_owned_top_level, _json_bytes, _KEY_RE, _LayoutScan,
-    _legacy_content_names, _published_cycle_state, _QUIET_HISTORY, _read_json,
+    _legacy_content_names, _published_cycle_state, _QUIET_HISTORY, _read_json, _read_many,
     _record_content_digest, _record_cycle_manifest_path, _reference_path, _rfc3339,
     _rfc3339_precise, _rfc3339_to_epoch, _SEALED_CYCLE_STATES, _stream_file_facts,
     _valid_cycle_state, _walk_cycle_files, _walk_files, _write_atomic, _write_campaign,
@@ -148,7 +148,8 @@ from artifact_producer_store import (  # noqa: F401
     campaign_runtime_record, CANONICAL_ROOTS, CAPABILITY_BUCKETS, classify_campaign_key,
     classify_root, CLOSED_BINDABLE_STATES, COMPAT_OVERRIDE_FIELDS, COMPAT_OVERRIDE_NAME,
     compat_override_path, CONTRACT, cutover_path, cycle_dir, cycle_disposition,
-    cycle_record_closed, cycle_record_path, default_bucket, ENTRANCE_NAMES, ENTRY_CAPABILITIES,
+    cycle_record_closed, cycle_record_path, cycle_records_before_lock, default_bucket, ENTRANCE_NAMES,
+    ENTRY_CAPABILITIES,
     find_campaign_by_key, INACTIVE_FALLBACK_ENV, inactive_fallback_level, INTENSITIES,    INTERNAL_CAPABILITIES, is_active, is_root_document, journal_path, legacy_fallback_state, LEGACY_TOP_LEVEL,
     LEGACY_WRITE_HINT, list_cycle_records, MEDIA_TYPES, OK, PRIMARY_CANDIDATES, producer_dir,
     PRODUCER_REL, ProducerError, PROVISIONAL_SEAL_WARNING, read_campaign,
@@ -205,6 +206,7 @@ from artifact_producer_manifest import (  # noqa: F401
     _is_cycle_root_support, _is_record_locator, _is_support_locator, _media_type,
     _observe_marker_directory, _output_paths, _output_placements, _outside_inclusion_rule,
     _payload_inner, _payload_root, _placed_locator, _publish_bundle_descriptors,
+    _read_outside_raw_data, _with_raw_data_record,
     _resolve_shared_pin, _scan_directory_bundles, _shared_pin_reference_path,
     _shared_pin_revision_path, _STATUS_RANK, _status_rank, _TEMPORARY_FILE_SUFFIXES,
     _unmanifestable_reason, _with_audience, artifact_audience, build_manifest,
@@ -1152,21 +1154,25 @@ def _list_campaign_summaries(root: Path, *, active_only: bool,
     """
     root = Path(root)
     rows: List[Dict[str, Any]] = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
+
+    def read(entry: Path):
         try:
             record, _ = artifact_campaign.read_json(root, entry / "campaign.json")
         except artifact_campaign.CampaignError:
-            continue
+            return None
         if not isinstance(record.get("campaign_id"), str):
-            continue
+            return None
         try:
             folded = artifact_campaign.campaign_state(root, entry / "campaign.json", record)
-            state = folded.state
-            projection_pending = folded.projection_pending
-            state_error = None
+            return entry, record, folded.state, folded.projection_pending, None
         except artifact_campaign.CampaignError as exc:
-            state, state_error = "invalid", exc.code
-            projection_pending = False
+            return entry, record, "invalid", False, exc.code
+
+    # Each campaign is read from its own files; several wait for the file server at once.
+    for found in _read_many(read, list(artifact_locator.iter_campaign_dirs(root))):
+        if found is None:
+            continue
+        entry, record, state, projection_pending, state_error = found
         if active_only and state != "active":
             continue
         cycles = record.get("cycles")
@@ -1737,8 +1743,12 @@ def _begin_cycle_record(root: Path, **kwargs: Any) -> Dict[str, Any]:
             if needed.reopen_event:
                 reopen_event = (needed.campaign["campaign_id"], needed.reopen_event)
             try:
+                # Asked again because another start joined this campaign during the scan: that scan
+                # is kept and only what changed since is read (a full scan when it cannot be shown).
+                same = prepared is not None and prepared[0]["campaign_id"] == needed.campaign["campaign_id"]
                 update = artifact_locator.prepare_index_update(
-                    root, [needed.campaign["campaign_id"]], hand_over=True)
+                    root, [needed.campaign["campaign_id"]], hand_over=True,
+                    prior=prepared[2].scans if same else None)
             except (OSError, artifact_locator.LocatorError):
                 # A concurrent writer may have been between its record and
                 # publication while the unlocked scan was reading. Wait for

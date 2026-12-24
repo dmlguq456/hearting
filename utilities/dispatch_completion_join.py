@@ -494,6 +494,18 @@ def unpersistable_recipient_kind(metadata: dict) -> str:
     return kind
 
 
+def _wake_obligation_runner(jobs: Path) -> None:
+    """Tell a resting obligation runner that a completion record is there: for a parent with no
+    carrier of its own left (OpenCode, a Claude whose hook is gone) the runner carries it."""
+    try:
+        from peer_obligations import ObligationStore
+        from shared_readiness import wake_runner
+        wake_runner(ObligationStore(jobs.resolve(strict=False).parent,
+                                    allow_state_root_creation=False).root)
+    except Exception:  # noqa: BLE001 - a wake only hastens; the runner's next pass finds the record
+        pass
+
+
 def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
                                      on_reason=None, previous_reason=None) -> Path | None:
     """SD-111 shared helper: turn a closed row's sealed delivery intent into
@@ -571,6 +583,7 @@ def materialize_after_terminal_close(jobs: Path, attempt_id: str, *,
                                             previous_reason=previous_reason)
         if path is not None:
             _ack_parent_closed(jobs, row)
+            _wake_obligation_runner(jobs)
         return path
     except (JoinContractError, pending_delivery.PendingDeliveryError, OSError, ImportError) as exc:
         sys.stderr.write(
@@ -916,9 +929,30 @@ def expire_pending_for_replaced_recipient(
         runtime_binding=tuple(runtime_binding))
 
 
+def expire_pending_for_ended_successor(
+    jobs: Path, owner_metadata: dict[str, str], record: dict, *, attempt_id: str,
+    successor: tuple[str, str],
+) -> str:
+    """Expire one exact pending delivery whose job moved to a session that ended too.
+
+    After a handover the launch-time process says nothing about who receives the
+    result. ``successor`` is the ``(harness, session id)`` the caller read as the
+    current recipient: it must still be the end of the confirmed lineage, and the
+    session itself must have ended. The same exact row and record checks as the
+    dead-recipient rule apply; the caller owns how old the delivery must be.
+
+    Returns expired, pending (the session's end is unconfirmed), protected
+    (another successor or identity changed), or skipped (incomplete/unreadable).
+    """
+    return _expire_exact_pending(
+        jobs, owner_metadata, record, attempt_id=attempt_id,
+        reason="recipient-session-gone", disposition_wanted="dead", successor=tuple(successor))
+
+
 def _expire_exact_pending(
     jobs: Path, owner_metadata: dict[str, str], record: dict, *, attempt_id: str,
     reason: str, disposition_wanted: str, runtime_binding: tuple[str, str, str] | None = None,
+    successor: tuple[str, str] | None = None,
 ) -> str:
     if not isinstance(owner_metadata, dict) or not isinstance(record, dict):
         return "skipped"
@@ -936,15 +970,14 @@ def _expire_exact_pending(
             or pending_delivery.recipient_digest(recipient_key) != record.get("recipient_digest")
             or record.get("state") not in {"pending", "claimed", "sent-ambiguous"}):
         return "skipped"
+    holder = recipient_key if successor is None else successor[1]
     raw_pid = owner_metadata.get("parent_runtime_pid", "")
     pid_start = owner_metadata.get("parent_runtime_pid_start", "")
     try:
-        if not raw_pid or not pid_start:
-            return "skipped"
-        pid = int(raw_pid)
-        if pid <= 0:
-            return "skipped"
+        pid = int(raw_pid) if raw_pid and pid_start else 0
     except (TypeError, ValueError):
+        pid = 0
+    if successor is None and pid <= 0:
         return "skipped"
     if runtime_binding is not None and not is_recorded_parent_runtime(owner_metadata, runtime_binding):
         return "pending"
@@ -959,7 +992,7 @@ def _expire_exact_pending(
         if any(metadata.get(key, "") != owner_metadata.get(key, "")
                for key in _DEAD_RECIPIENT_ROW_FIELDS):
             return None
-        if effective_parent(metadata, jobs) != recipient_key:
+        if effective_parent(metadata, jobs) != holder:
             return None
         return current
 
@@ -969,12 +1002,17 @@ def _expire_exact_pending(
         return "protected"
     if current is None:
         return "protected"
-    try:
-        disposition = process_identity_disposition(pid, pid_start)
-    except (ValueError, OSError):
-        return "pending"
-    if disposition != disposition_wanted:
-        return "pending"
+    if successor is not None:
+        from peer_steward_native import native_lifetime
+        if native_lifetime(*successor) != "ended":
+            return "pending"
+    else:
+        try:
+            disposition = process_identity_disposition(pid, pid_start)
+        except (ValueError, OSError):
+            return "pending"
+        if disposition != disposition_wanted:
+            return "pending"
 
     root = jobs.resolve(strict=False).parent
     try:
@@ -991,7 +1029,7 @@ def _expire_exact_pending(
     # Close both observation races: the attempt and its effective parent must
     # still be the same exact row after liveness and record rereads.
     try:
-        with lineage_effect_lock(owner_metadata, jobs, recipient_key) as current_owner:
+        with lineage_effect_lock(owner_metadata, jobs, holder) as current_owner:
             if not current_owner or exact_current_row() is None:
                 return "protected"
             # Recheck the exact record after acquiring the seat writer lock;
@@ -1007,8 +1045,9 @@ def _expire_exact_pending(
             if disposition_wanted == "dead":
                 from peer_address import presence
 
-                parent_harness = _registered_parent_harness(owner_metadata)
-                if presence(parent_harness, recipient_key) != "absent":
+                parent_harness = (_registered_parent_harness(owner_metadata) if successor is None
+                                  else successor[0])
+                if presence(parent_harness, holder) != "absent":
                     return "pending"
             expired = pending_delivery.expire_if_due(
                 root, recipient_key, delivery_id,

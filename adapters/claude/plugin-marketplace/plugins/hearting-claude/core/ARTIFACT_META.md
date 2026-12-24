@@ -79,7 +79,8 @@ of an entry is optional; the writer adds fields as they become known.
   keeps folding underneath it. The writer is the official
   `set --presentation-kind archive_bundle` (a person or an agent may record the
   classification evidence in the existing optional `--reason`; the background
-  model judgement never creates it); readers
+  model judgement never creates it), and `set --presentation-kind none` takes the
+  mark off again: the field and its source go, and history keeps one `delete` line. Readers
   skip an invalid mark without repairing it.
 
 ```json
@@ -470,7 +471,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   blanks folded to one; the first spelling written is the name shown. A job written under a campaign
   with no `###` heading above it stands in `No topic`; a campaign may keep that form and gain topics
   later. Jobs without a topic stay accessible on the board and in the document.
-- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일). A readable file with only ungrouped jobs has zero named topics.
+- **Backlog count.** In conversation, reports and UI summaries, the backlog count means the number of distinct named topics with open work. Adding or closing one job within a still-open topic keeps that count. A new topic increases it, and closing its last job decreases it. Report a job count separately as items (할 일), and the installed jobs not seen working yet as a third number beside them, in neither. A readable file with only ungrouped jobs has zero named topics.
 - **Topic identity.** A topic is its campaign heading and its folded name together: the same name under
   the same campaign is one topic however many times it is written, and the same name under another
   campaign is another topic (the board joins the campaign's name where it shows two of them together).
@@ -493,8 +494,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **`state:` line.** `discuss` (the direction is to be settled together; there is no concrete
   question to put yet), `ready` (the next step is written down; starting it follows the normal
   flow) or `waiting` (it waits on something that can be named: an earlier job, an environment, a
-  time). Confirming an installed fix on a real event, or the condition that would reopen a folded job, is not
-  `waiting`: close the job and write it in the `closed:` text (seen again, it returns by Recurrence). No line, another value or two different values is no state (shown `—`). Once a concrete
+  time). No line, another value or two different values is no state (shown `—`). Once a concrete
   choice or confirmation needs the person's answer, it is not put here:
   register it as a question, which stands on the question screens (the status document does not
   list it).
@@ -509,22 +509,18 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   holds a decision waiting on the person. No new state, field or check carries this.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
-- **A correction the person asked for** (12-22, artifact-path-contract U11a). When a fix or a recurrence
-  prevention outlives the conversation, its job can carry what counts as done and the registered work that
-  carries it, so a later session looks at the result, not at the promise:
-  - `verify: <criterion>` and `route: <route id> · linked <UTC time>`, newest last — by
-    `hearting run backlog add … --verify '<criterion>' --route <id>`, or later by
-    `hearting run backlog link '<title prefix>' <route id> [--verify '<criterion>']`. Work that takes over links its own route.
-  - `correction: <words> · at <UTC time>`, the person saying it again — by
-    `hearting run backlog note '<title prefix>' '<words>' --correction`, or by `add` with the same exact title: where
-    that correction is open once, in any campaign or topic, its `--note`, criterion and route join that job.
-  - `hearting run backlog evidence '<title prefix>'` prints these lines and the result: `confirmed` when the
-    route linked last itself completed (its own `cycle.completed` or `route.terminal.recorded` in a sealed, completed
-    producer cycle) after it was linked and after the last `correction:`, else `not confirmed` with the reason. A
-    promise, a memory written, an answer received or an earlier completion is no confirmation.
-
-  None of this holds a job back: `close` closes it as any other and writes that result after the decision on the
-  `closed:` line. A job without `verify:` is as before, and nothing reads free text, complaints or apologies to open one.
+- **What the person said is done when it is seen working where they met it** (12-23, artifact-path-contract U11a), not
+  when it is installed. It holds for a job whose first `source:` names the person, or that has a `correction:` line.
+  - `close` never refuses: it keeps such a job in place under one `installed: YYYY-MM-DD <what was done>` line, shows the
+    person's words and what to do once it is seen; `close … --seen '<what was seen, and where>'` closes it at once. After
+    eight days the next write moves the ones not said again to `backlog-closed.md`.
+  - Said again, that job opens again with what was done then as its note: by `note '<title prefix>' '<their words>'
+    --correction`, or by `add` with its exact title. `add` shows up to three installed jobs a new one may be. New work
+    that takes the job on (`link`) opens it the same way.
+  - `correction: <words> · at <UTC time>` is the person's words alone (`--correction`, or an `add` whose `--source` names
+    them); a session's own remark is a `note:`.
+  - A job may carry `verify: <what counts as done>` and `route: <route id> · linked <UTC time>`, newest last (`add
+    --verify --route`, or `link '<title prefix>' <route id> [--verify …]`). That the work ended confirms nothing.
 - **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop
   work, and 3 to the rest, without lowering a priority the person set. Order is by positive whole
   number, 1 first (`priority: 1`), then by newest `date:` (no date
@@ -585,8 +581,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   open file; when the last job of a topic leaves, its `###` heading leaves too. A new closing always
   appends to `backlog-closed.md` only: the older
   `backlog-closed-*.md` files (such as `backlog-closed-1127.md`) and their `판정:` lines are read-only
-  history, and nothing is appended to or rewritten in them. The session that judges a fix merged or
-  installed, or decides to fold a job, closes it in that same turn.
+  history, and nothing is appended to or rewritten in them.
 - **Recurrence.** A request that is the same result again: find its topic by name in the open file
   first, then in `backlog-closed.md` and the older `backlog-closed-*.md` files (a text search is enough;
   no ID is needed). A closed topic is opened again with the same words as a `###` heading, and the new
@@ -599,9 +594,9 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Readers.** The panel's BACKLOG part, its board and the entrance only read it. It is written by
   `hearting run backlog add` (one job in this form, `utilities/backlog.py`) or by hand, which needs only this rule.
 - **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
-  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>']`
-  (the block moves to `backlog-closed.md` with its `closed:` line), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
-  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), and `link` and `evidence` for a correction (above). All share `add`'s lock,
+  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>'] [--seen '<what was seen>']`
+  (the block moves to `backlog-closed.md` with its `closed:` line, or stays as `installed:`, above), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
+  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), and `link` (above). All share `add`'s lock,
   `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
@@ -638,15 +633,25 @@ runtime. It checks the folder, registers it with the person's preview server,
 fetches the served files, copies the folder to the laptop when one is
 configured, and prints:
 
-- `http://localhost:<port>/<name>-<code>/<page>`, for the office PC through VS
-  Code port forwarding and for the server's own screen;
-- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived;
+- `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
+  line saying there is no link to open on the laptop and why (with Cairn set up,
+  its registration line instead, or after these when its setting keeps the
+  laptop copy);
 - `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
 
-`hearting show --status [<id | name | path>]` prints the same later; a browser
+When Hearting runs on the person's own computer (macOS or Windows) there is no
+laptop to copy to: the preview server's `http://localhost:<port>/...` address is
+printed as the link, by `show` and `--status`, and `hearting view` and
+`hearting open` print their viewer address the same way. With Cairn set up the
+lines are the same on every platform.
+
+`hearting show --status [<id | name | path>]` prints the same later, and on a
+server alone prints the preview server's `http://localhost:<port>/<name>-<code>/<page>`: that
+address opens on the server's own screen only, not on the person's laptop, and
+is never handed to the person as a link (`--json` keeps it in `url`). A browser
 request appears there once the person opens the page. These lines are output
 only: nothing waits for them and nothing refuses work because of them.
 
@@ -878,13 +883,77 @@ its work says so even when an earlier attempt of the same version was refused
 (only received stays received); a folder that cannot be listed is never taken as empty,
 and a missing or broken record is rebuilt from its waiting copy's request
 when one is there, never made anew. Nothing on the
-Cairn side fails `hearting show` or `--status`: the links and the rest of the
+Cairn side fails `hearting show` or `--status`: the page's lines and the rest of the
 output always come. A received one's copy goes at once, refused copies after
 seven days (only while no command holds the registration) and half-made ones
 after one; records stay, and what still waits is never tidied. Received on
 the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
+**Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
+on a host with a Cairn server or with the inbox below, leaves the laptop copy
+and its one-page list exactly as they are without the file, and each hand-over
+is registered besides. The page is copied first and its link lines are printed
+before Cairn is called; the registration's line follows, in `--status` too. A
+laptop that cannot be reached does not stop the registration, and a refused,
+slow or failed registration does not hold back the copy or its link. The
+refresh worker tries waiting registrations only, never a laptop copy. The line
+counts whenever the file reads as a JSON object, so a file that is unusable for
+another reason still copies to the laptop beside its setting-error line; a file
+that is not JSON says nothing, and any value but `"keep"` is itself a setting
+error. On the person's own computer nothing is copied over ssh, so the line
+changes nothing there. `harness config status` names a wrong value, and with
+`--verbose` says whether the copy is kept. A Hearting release from before this
+line ignores it and stops the copy, so update the host first.
+**On a host without a Cairn server** the same file names a shared folder
+instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
+folder>", "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
+["<absolute folder>", ...]}` (`blocked_folders` is empty when left out; both
+ways in one file is a setting error). No path is built in: moving the inbox is
+a new `inbox_path`, and what waits follows. Everything above holds except the
+call: the waiting copy is placed as `incoming/<host>/<registration ID>/` with
+an envelope (`hearting-inbox.json`: inbox, host, attempt, time, the sha256 of
+the request and manifest), written whole in a dot folder beside it, synced and
+renamed, and the command returns at once with the registration waiting. The
+next `hearting show`, `--status` or refresh worker reads
+`results/<host>/<registration ID>.json`, whose exit code and answer mean what
+the command's do; one for another attempt or request is never used. A bundle
+still there is never written over, and one gone without a usable answer is
+placed again (not within two minutes of placing it, since a shared folder shows
+files late). Nothing is placed when `inbox.json` is missing or of another
+schema, or does not accept `plain`. Its `paused` is Cairn's reason why answers
+are late, maybe for one bundle only: pages are placed all the same, and the
+waiting line shows it until it is lifted. When
+the real path of any file to send is under a blocked folder, or of any metadata
+file the request has words or IDs from (a campaign's `meta.json`, a cycle's
+`.cycle.json` and manifest, `root-identity.json`), nothing is placed and the
+line says so; a request that never left is made anew once those files are
+elsewhere. A page's artifact ID never changes for this: with folders to block,
+one the producer's manifest gave goes only when the file it was read from is
+known, now or from an earlier registration's record, and is not under a blocked
+folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
+not taken back and not placed again: its answer is still read, and its line
+says the folder was blocked afterwards. A copy or a hard link of a blocked file
+is not recognised. `hearting show` prints the page's lines before it touches the
+inbox. One command waits ten seconds in all for the shared folder, whatever it
+does there (`--json`, `--status`, the refresh worker and `harness config
+status` too); then the registration waits, the line says the shared folder does
+not answer, and the next command tries again. When the time runs out while a
+bundle is being written and the folder answered within the last quarter of that
+wait, the line says instead that it is being placed in the background, is
+recorded when done and shows in `hearting show --status`. The calls run in a child process,
+since one on a network folder that does not answer cannot be interrupted. A
+placement cut off so goes on by itself when the folder answers again; until it
+ends it keeps the registration's lock, so no command places the same one beside
+it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
+link followed, absolute paths left out of what is shown. Only Cairn clears the
+inbox; Hearting removes only a dot folder it could not finish. Since several
+hosts share one Cairn, through an inbox only, the host's name is part of the
+registration ID, of the version label in the request (`v2 · <host>`; the
+record and the output keep `v2`), and of an artifact ID made from a path alone
+(a page outside every artifact root, or below one without an identity); a page
+below a root with an identity, or listed by the producer, is one artifact on
+every host.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.
@@ -1043,7 +1112,9 @@ Keys, in this order: `schema_version`, `contract`, `event_id`, `transaction_id`,
   close/reopen is `update` of `state` with plain state names; a delete is `operation=delete`,
   `field=state`, `before.value` = `{manifest_digest: sha256:…|null, path}`, `after.value` null.
   A file added, changed, or deleted after a close stays `kind=artifact`, `target.type=artifact`,
-  `field` = the file's relative path, `before`/`after` = digest and size.
+  `field` = the file's relative path, `before`/`after` = digest and size. A raw folder that left by its
+  marker (`<name>.retired.json`) is one line for the whole folder: `delete`, or `move` with the new place
+  below the raw data root in `after.value.moved_to`.
 - `operation` = `add` | `update` | `move` | `delete`. `field` is a field path
   (`campaign.title`, `cycles.<cycle_id>.summary`, `branches.CMD`, `groups.<group_id>`) or,
   for a file, its root-relative path.
@@ -1078,7 +1149,7 @@ selector; a short ID or alias works when it names one owner.
 | Subcommand | Meaning |
 |---|---|
 | `show --campaign ID [--cycle ID]` / `show --project` | Values, sources, aliases. |
-| `set --campaign ID [--cycle ID] [--title] [--summary] [--branches A,B] [--kinds 학습,…] [--short-id ID] [--presentation-kind archive_bundle] [--by human\|agent] [--reason] [--session] [--dry-run]` | Change the given fields; each changed field is one history line. `--presentation-kind` is campaign-only (refused with `--cycle`) and official marks only. |
+| `set --campaign ID [--cycle ID] [--title] [--summary] [--branches A,B] [--kinds 학습,…] [--short-id ID] [--presentation-kind archive_bundle\|none] [--by human\|agent] [--reason] [--session] [--dry-run]` | Change the given fields; each changed field is one history line. `--presentation-kind` is campaign-only (refused with `--cycle`) and official marks only; `none` takes the mark off. |
 | `set --project --display-name TEXT` | Project display name. |
 | `release --campaign ID [--cycle ID] --field F … [--dry-run]` | Hand a field back to the model; the value stays. |
 | `branches list` / `add --code --label [--note]` / `import --input FILE` / `rename --code OLD [--new-code NEW] [--label] [--note]` / `merge --from OLD --into DEST` / `remove --code CODE` | Vocabulary. `import` takes `{"branches":[…]}` once, adds only, and is a no-op on rerun. A rename or merge rewrites every tag and, for a changed representative, the IDs. `remove` takes only unused codes; `ETC` cannot be renamed, merged away, or removed. |

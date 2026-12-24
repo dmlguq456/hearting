@@ -2139,6 +2139,49 @@ class NativeContextLifecycleTest(unittest.TestCase):
                          {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "800000", "USER_FLAG": "keep"})
 
 
+class ClaudeAttributionDefaultTest(unittest.TestCase):
+    """No signature line by default: added when absent, never over a user's own value."""
+
+    OFF = {"commit": "", "pr": "", "sessionUrl": False}
+
+    def _lifecycle(self, seed):
+        """Return settings.json after install, after update and after uninstall."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with fixture_env.patched_environment(root / "fixture", REPO_ROOT):
+                home = activation.paths.runtime_home("claude")
+                home.mkdir(parents=True, exist_ok=True)
+                config = home / "settings.json"
+                if seed is not None:
+                    config.write_text(json.dumps(seed), encoding="utf-8")
+
+                def read():
+                    return json.loads(config.read_text(encoding="utf-8"))
+
+                activation.activate("claude", "linked", str(REPO_ROOT))
+                installed = read()
+                activation.refresh("claude")
+                updated = read()
+                _, conflicts = activation._claude_settings_health(REPO_ROOT)
+                self.assertNotIn("attribution", conflicts)
+                activation.deactivate("claude")
+                return installed, updated, read()
+
+    def test_install_adds_the_default_and_uninstall_takes_it_back(self):
+        for seed in (None, {"userOption": "keep"}):
+            with self.subTest(seed=seed):
+                installed, updated, removed = self._lifecycle(seed)
+                self.assertEqual(installed["attribution"], self.OFF)
+                self.assertEqual(updated["attribution"], self.OFF)
+                self.assertNotIn("attribution", removed)
+
+    def test_a_user_value_stays_through_install_update_and_uninstall(self):
+        for value in ({"commit": "mine", "pr": "mine"}, {"pr": ""}, False, dict(self.OFF)):
+            with self.subTest(value=value):
+                for settings in self._lifecycle({"attribution": value}):
+                    self.assertEqual(settings["attribution"], value)
+
+
 class RuntimeActivationConflictPreflightTest(unittest.TestCase):
     def test_codex_conflict_refuses_before_capture(self):
         with tempfile.TemporaryDirectory() as temporary:

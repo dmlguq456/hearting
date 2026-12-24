@@ -140,7 +140,8 @@ SURFACES = (
     {
         "id": "cairn-register",
         "title": "Cairn registration of handed pages (hearting show)",
-        "seeded_by": "user (optional JSON with cli_path and server_root; never created by install)",
+        "seeded_by": "user (optional JSON with cli_path and server_root, or inbox_path and host on a host without "
+                     "Cairn; \"laptop_copy\": \"keep\" keeps the laptop copy beside it; never created by install)",
         "when_absent": "`hearting show` registers nothing on Cairn and copies to the laptop as before",
         "validate": _cairn_register_config,
     },

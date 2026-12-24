@@ -15,6 +15,8 @@ while a task is in progress, so when a queued turn started just before the keys
 the helper waits for that turn's end and types it again (``compact_preempted``).
 Runtime compaction never creates another card request or booking. An existing
 legacy compact-origin booking is cancelled without resuming its retired flow.
+A session with no Herdr or tmux pane that runs inside the Hearting shell books the
+same way and the shell types it (``session_tidy_shell``).
 Memory tidying runs independently of the foreground command.
 
 Test command injection is restricted to HEARTING_TIDY_TEST_ROOT as before.
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -197,6 +200,14 @@ def reservation_path(seat_key: str) -> Path:
     return clear_dir() / f"{seat_key}.json"
 
 
+def booking_seat(seat: "st.Seat") -> "st.Seat":
+    """The seat a booking is filed under. A project seat is shared by every session of a folder,
+    so a booking there (a shell window with no pane) is the session's own."""
+    if getattr(seat, "kind", "") != "project":
+        return seat
+    return dataclasses.replace(seat, key=st.seat_state_key(seat))
+
+
 def read_reservation(seat_key: str) -> Optional[dict]:
     data = st.read_json(reservation_path(seat_key))
     if isinstance(data, dict) and data.get("schema") == SCHEMA and data.get("nonce") and data.get("seat"):
@@ -329,6 +340,7 @@ def _remove_reservation(seat_key: str) -> None:
 
 def cancel(seat: "st.Seat") -> None:
     """Cancel a booking. Automatic event identities remain tombstoned against hook replay."""
+    seat = booking_seat(seat)
     with st.seat_lock(seat.key):
         req = read_reservation(seat.key)
         if req and req.get("origin") in ("compact", "idle") and (req.get("compact") or req.get("event_identity")):
@@ -368,6 +380,7 @@ def cancel_booking(seat: "st.Seat") -> str:
     harness, sid = st.session_identity(seat)
     frontier = st.real_prompt_frontier(seat, harness, sid) if harness and sid else None
     user_seq = int((frontier or {}).get("sequence", 0) or 0)
+    seat = booking_seat(seat)
     initial = read_reservation(seat.key)
     if not initial:
         return "cancel=none"
@@ -404,10 +417,11 @@ def _cancel_locked(req: dict, harness: str, sid: str, user_seq: int) -> str:
     if held.get("transfer_ref"):
         words = "cancel=continue handed=native"         # its peer row is bound
     elif held.get("state") == "sending":
-        # A claim: the private connection writes with no peer row; a pane steward may already
+        # A claim: the private connection (or the shell window) writes with no peer row; a pane steward may already
         # have prepared the row it is about to bind (``bind_continue_transfer`` then fails and
         # the row stays with its carrier, as before).
-        native = (req.get("seat") or {}).get("kind") == "native"
+        native = ((req.get("seat") or {}).get("kind") == "native"
+                  or req.get("transport") == "shell" and req.get("harness") == "claude")
         words = "cancel=continue continue=sending" if native else "cancel=continue handed=native"
     else:
         words = "cancel=continue"       # pending with no ref: no row yet, and none is prepared now
@@ -481,6 +495,7 @@ def _ensure_helper(seat_key: str, nonce: str, *, lock_wait: Optional[float] = No
 
 def reconcile_pending(seat: "st.Seat", *, lock_wait: float = 0.2) -> bool:
     """Let an ordinary lifecycle hook restart a missing helper for a durable booking."""
+    seat = booking_seat(seat)
     req = read_reservation(seat.key)
     if not req or req.get("status") != "reserved":
         return False
@@ -1000,7 +1015,7 @@ def observe_prompt_locked(seat: "st.Seat", harness: str, sid: str, prompt: str, 
     """Classify exact claimed prompts even after their booking has ended."""
     if not prompt:
         return False
-    req = read_reservation(seat.key)
+    req = read_reservation(booking_seat(seat).key)
     claim = st.matching_tidy_claim(seat, harness, sid, prompt, sequence)
     if claim:
         claim_id = str(claim.get("claim_id") or "")
@@ -1136,7 +1151,7 @@ def note_real_prompt_locked(seat: "st.Seat", harness: str, sid: str, sequence: i
     """Invalidate a pending idle request or rearm only after a real successor prompt."""
     st.mark_prompt_source(seat, harness, sid, sequence, "real")
     st.record_real_prompt(seat, harness, sid, sequence, now)
-    req = read_reservation(seat.key)
+    req = read_reservation(booking_seat(seat).key)
     if not req:
         return
     compact = req.get("compact") if isinstance(req.get("compact"), dict) else {}
@@ -1370,10 +1385,11 @@ def schedule_for_enqueue(seat: "st.Seat", harness: str, sid: str, cwd: str, *, o
     ``clear=scheduled continue=off``  ``--no-continue``: compacted, nothing typed after it;
     ``clear=off``            ``--no-clear``: a pending booking is cancelled too;
     ``clear=skipped reason`` a prompt was submitted after the card: nothing is booked;
-    ``clear=manual hint=/compact``  outside herdr/tmux (no provable pane): the user types it.
+    ``clear=manual hint=/compact``  no provable herdr/tmux pane and no Hearting shell window:
+                             the user types it.
     (The ``clear=`` word and ``--no-clear`` keep their names for callers; no booking clears.)
     """
-    seat = st.session_seat(seat, harness, sid)
+    seat = booking_seat(st.session_seat(seat, harness, sid))
     now = st.now_epoch() if now is None else now
     hint = COMPACT_COMMAND
     if opt_out:
@@ -1407,12 +1423,15 @@ def schedule_for_enqueue(seat: "st.Seat", harness: str, sid: str, cwd: str, *, o
                     "tail_start_id", "compaction_part_id", "boundary_offset")
                    if compact_context.get(key) is not None}
     native = seat.kind == "native" and seat.native and harness == "claude"
+    shell = False
     if not native and (seat.kind != "pane" or not seat.pane or harness not in st.HARNESSES
                        or pane_command(seat.pane) is None):
         if compact:
             return "clear=skipped reason=outside-herdr"
-        cancel(seat)
-        return f"clear=manual hint={hint}"
+        shell = _in_shell(harness, sid)
+        if not shell:
+            cancel(seat)
+            return f"clear=manual hint={hint}"
     with _booking_lock(seat, wait=lock_wait):
         reason = _clear_lineage_reason(harness, sid)
         if reason:
@@ -1487,7 +1506,9 @@ def schedule_for_enqueue(seat: "st.Seat", harness: str, sid: str, cwd: str, *, o
                 # The session stays, so running work needs no handover snapshot.
                 "clear_command": "compact",
                 "snapshot_state": "deferred" if compact else "not-applicable"}
-            if seat.kind == "pane":
+            if shell:
+                booking["transport"] = "shell"
+            elif seat.kind == "pane":
                 booking["herdr_transport"] = {"socket_path": str(seat.socket_path or "")}
             if compact:
                 identity = operation_id or compact.get("identity")
@@ -1500,6 +1521,15 @@ def schedule_for_enqueue(seat: "st.Seat", harness: str, sid: str, cwd: str, *, o
     if not started:
         return f"clear=pending reason={start_reason}"
     return "clear=scheduled continue=off" if (no_continue or inherit_stop) else "clear=scheduled"
+
+
+def _in_shell(harness: str, sid: str) -> bool:
+    """Exactly one live Hearting shell window is attached to this session."""
+    try:
+        import session_shell
+        return session_shell.exact_binding(harness, sid)[0] is not None
+    except Exception:  # noqa: BLE001 - an optional reader never blocks the manual answer
+        return False
 
 
 def observe_runtime_status(sid: str, status: str, *, observed_at=None, cwd: str = "") -> bool:
@@ -1596,16 +1626,18 @@ def compact_preempted(req: dict) -> bool:
     helper's last look and its keys.  The thread's own rollout then shows a turn's input
     row after the claim's offset before any compaction row; a compaction the keys did
     start comes first, and a turn queued behind it comes after it.  Only a Codex pane on
-    tmux is read; anything unreadable is not preempted, so the existing wait stands.
+    tmux or a shell window is read; anything unreadable is not preempted, so the existing
+    wait stands.
     """
     claim = req.get("clear_claim") if isinstance(req.get("clear_claim"), dict) else {}
     seat = req.get("seat") if isinstance(req.get("seat"), dict) else {}
+    shell = req.get("transport") == "shell"
     if (req.get("harness") != "codex" or claim.get("command") != "compact"
-            or claim.get("state") != "sending" or seat.get("kind") != "pane"):
+            or claim.get("state") != "sending" or not shell and seat.get("kind") != "pane"):
         return False
     try:
         from terminal_surface import is_tmux_pane
-        if not is_tmux_pane(str(seat.get("pane") or "")):
+        if not shell and not is_tmux_pane(str(seat.get("pane") or "")):
             return False
     except Exception:  # noqa: BLE001 - an optional reader never changes the wait
         return False
@@ -1653,6 +1685,19 @@ def release_unsent_compact(seat_key: str, nonce: str, claim: dict) -> bool:
             "dropped": int(typed.get("dropped", 0) or 0) + 1, "released": st.now_epoch()}
         req.pop("clear_claim", None)
         req.pop("clear_command", None)
+        _write_reservation(req)
+        return True
+
+
+def release_refused_compact(seat_key: str, nonce: str, claim: dict) -> bool:
+    """Return a claim the shell host refused before any key reached the native; nothing was
+    typed, so the booking stands as before it."""
+    with st.seat_lock(seat_key):
+        req = read_reservation(seat_key)
+        if (not req or req.get("nonce") != nonce or req.get("status") != "reserved"
+                or req.get("clear_claim") != claim or (claim or {}).get("state") != "sending"):
+            return False
+        req.pop("clear_claim", None)
         _write_reservation(req)
         return True
 
@@ -2833,6 +2878,9 @@ def run_helper(seat_key: str, nonce: str, *, wait: Optional[Callable[[str, int],
         if (booked.get("seat") or {}).get("kind") == "native":
             from session_tidy_native import wait_idle
             state = wait_idle(booked["seat"].get("native"), booked["sid"], int(remaining * 1000))
+        elif booked.get("transport") == "shell":
+            import session_tidy_shell
+            state = session_tidy_shell.wait_idle(booked["harness"], booked["sid"], int(remaining * 1000))
         else:
             state = wait(pane, int(remaining * 1000))
         if state not in ("idle", "done"):
@@ -2876,7 +2924,7 @@ def run_helper(seat_key: str, nonce: str, *, wait: Optional[Callable[[str, int],
         # The shell's own screen passes when the person closes it. Only a tidy somebody asked
         # for waits it out; a rest-time booking keeps its one look here.
         screen_wait.add("shell-editor-open")
-        if (req.get("seat") or {}).get("kind") == "pane":
+        if req.get("transport") == "shell" or (req.get("seat") or {}).get("kind") == "pane":
             # An unreadable pane look returns before acquiring the compact claim.
             screen_wait.add("screen-unknown")
     screen_doubt, doubt_looks = "", 0   # keep the last screen doubt for the notice

@@ -586,7 +586,9 @@ class TakenBackTest(WatchBase):
         later, got, gave = self.takes_up("later"), self.takes_up("got", parent="other"), self.takes_up("gave")
         self.assign(got, "other", "predecessor")
         self.assign(gave, "predecessor", "other")
-        self.assertEqual(self.keeps_open(), ["registered-process-live"] * 2)
+        self.assertEqual(self.holders(meta), ["successor" if accepted else "predecessor"])
+        self.assertEqual(sorted(self.keeps_open()), ["registered-process-live"] * 2
+                         + ([] if accepted else ["registered-process-unknown"]))
         self.hand_off_to_a_second()
         line, row = self.accept(sid="second", pane="w1:p3")
         self.assertIn("retire=reserved", line)
@@ -609,6 +611,85 @@ class TakenBackTest(WatchBase):
                          (["second"] * 3 + ["other", "second"], []))
         self.assertFalse(self.handover.lineage_graph().binding_conflicts)
         self.assertEqual([argv[-3:] for argv in self.finish(row)[0]], [["rename", "w1:p3", "backlog"]])
+
+
+class OpenQuestionTest(TakenBackTest):
+    """A question the old window has open through the real ``handoff``: its own until that window has ended (12-23)."""
+    locals().update({n: None for n in dir(TakenBackTest) if n.startswith("test_")})
+
+    def ask(self, text="Which one?"):
+        import human_wait_state as waits
+        seat = self.tidy.session_seat(self.tidy._pane_seat_of("w1:p1"), self.old, "predecessor")
+        with mock.patch.object(waits, "_request_producer"):
+            asked = waits.register_message(self.old, "predecessor", seat, text, choices=("this", "that"),
+                                           sequence=self.tidy.read_prompt_seq(seat), cwd=str(self.tmp_root))
+        self.assertTrue(str(waits._questions_path(self.old, "predecessor")).startswith(str(self.tmp_root)))
+        return asked
+
+    def holder(self, asked, over=()):
+        import human_wait_state as waits
+        return waits.message_holder(asked, liveness=lambda _h, sid: "ended" if sid in over else "live")[1]
+
+    def test_a_card_sent_and_then_accepted_moves_it_when_the_window_closes(self):
+        self.seat("claude", "claude")
+        asked = self.ask()
+        self.assertEqual(self.hand_off()[0], 0)
+        self.assertEqual(self.holder(asked), "predecessor")                       # not accepted yet
+        _line, row = self.accept(waits="draft")
+        self.assertEqual([self.holder(q) for q in (asked, self.ask("A later one?"))], ["predecessor"] * 2)
+        sent, _duty = self.retire_pass(self.store.get(row["acceptance"]["retire_id"]))
+        self.assertEqual((sent, self.keeps_open()), (["w1:p1"], []))              # the question holds nothing open
+        self.assertEqual(self.holder(asked, over={"predecessor"}), "successor")
+
+    def test_a_refused_card_leaves_it_with_the_window_that_stays(self):
+        self.seat("claude", "claude")
+        asked = self.ask()
+        refuse = lambda *a, **k: print("prompted=false reason=draft target=w1:p2") or 5  # noqa: E731
+        with mock.patch.object(self.steward, "cmd_prompt", side_effect=refuse):
+            self.assertEqual(self.hand_off()[0], 5)
+        self.assertEqual(self.holder(asked), "predecessor")
+
+    def test_a_handoff_with_no_card_hands_nothing_on(self):
+        self.seat("claude", "codex")
+        meta, asked = self._register_job(), self.ask()
+        code, lines, _err = self._run(["handoff", "w1:p2"])
+        self.assertEqual((code, "reason=no-card" in lines[-1], self._pending_handoffs()), (1, True, []), lines)
+        self.assertEqual((self.holders(meta), self.holder(asked, over={"predecessor"})), (["predecessor"], "predecessor"))
+        self._write_source_card("card", prompt_seq=0)                             # with one, all goes as before
+        self.assertEqual(self._run(["handoff", "w1:p2"])[0], 0)
+        self.assertEqual(self.holders(meta), ["predecessor"])                     # sent, not accepted yet
+        self.accept("codex")
+        self.assertEqual(self.holders(meta), ["successor"])
+
+    def test_a_card_not_accepted_leaves_the_question_answerable_through_a_clear_and_a_close(self):
+        import human_wait_state as waits
+        self.seat("claude", "claude")
+        asked = self.ask()
+        refuse = lambda *a, **k: print("prompted=false reason=draft target=w1:p2") or 5  # noqa: E731
+        for send in (refuse, self._fake_prompt):
+            with self.subTest(refused=send is refuse), mock.patch.object(self.steward, "cmd_prompt", side_effect=send):
+                self._run(["handoff", "--text", "진행 중: 카드"])
+                self.assertEqual(self.holder(asked, over={"predecessor"}), "predecessor",
+                                 "nobody took it, also once the old window is closed")
+        self.assertEqual(len(self._pending_handoffs()), 1)
+        self.tidy._append_ledger_entry(self.tidy._pane_seat_of("w1:p1"), {   # the row a confirmed /clear leaves
+            "event": "succession", "source": "tidy-clear", "harness": "claude", "from": "predecessor",
+            "sid": "cleared", "ts": time.time()})
+        self.assertEqual((waits.message_way(asked), self.holder(asked)),
+                         ((("claude", "predecessor"), ("claude", "cleared")), "cleared"))
+        self.assertEqual(self.answered(asked), (0, "questions: %s submitted" % asked["id"]))
+
+    def answered(self, asked):
+        """The person's own ``hearting run questions answer``, from a shell."""
+        import questions
+        from fleet import process_identity
+        out = io.StringIO()
+        with mock.patch("dispatch_parent_completion.interactive_parent_identity", return_value=("", "")), \
+             mock.patch.object(self.tidy, "resolve_seat", return_value=None), \
+             mock.patch.object(process_identity, "current_launch_context", return_value=None), \
+             contextlib.redirect_stdout(out):
+            code = questions.main(["answer", asked["id"], "--choice", "1"])
+        return code, out.getvalue().strip()
 
 
 class RouteDesk(routes.Cases):
@@ -756,7 +837,7 @@ class RunningRoute(without_its_tests(routes.Cases)):
         later, got, gave, back = self.team("later"), self.team("got", parent=D), self.team("gave"), self.team("back", parent=B)
         self.hand(A, "rt-got", who=D), self.hand(D, "rt-gave"), self.hand(A, "rt-back", who=B)  # the real ``request --route``
         self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [B, A, A, D, A])
-        for _ in range(2):  # the send and the acceptance both record it
+        for _ in range(2):  # the acceptance and its replay
             retire(C, "w1:pC", after=(h, B))
         self.assertEqual([self.holder(meta) for meta in (mine, later, got, gave, back)], [C, C, C, D, C])
         self.assertFalse(routes.handover.lineage_graph().binding_conflicts)

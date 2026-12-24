@@ -236,6 +236,9 @@ class SentLineTest(unittest.TestCase):
         from fleet.config import ui_text
         words = ui_text("peer.delivery.hold_screen_large")
         self.assertIn(words, "".join(text for text, _style in sent_answer_line(["A"], wait="screen-large")))
+        for wait, key in (("draft", "hold_draft"), ("input-unknown", "hold_input_unknown")):   # 12-23
+            self.assertIn(ui_text("peer.delivery." + key),
+                          "".join(text for text, _style in sent_answer_line(["A"], wait=wait)))
         self.assertIn(ui_text("peer.delivery.hold_old_shell_large"),
                       "".join(text for text, _style in sent_answer_line(["A"], wait="old-shell-large")))
         code = r"""
@@ -243,8 +246,9 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]);
 let hold='screen-large';
 const block=create({changed(){},answer:async()=>({state:'submitted'}),action(){},hold:()=>hold});
 const sent={id:'sent',revision:'r0',answerable:false,request_state:'submitted',sent:['A'],questions:[{id:'q',question:'Q',choices:['A']}]};
-block.update([sent],'',{labels:{hold_screen_large:'TOO-LARGE'}});
-assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q) · TOO-LARGE']);
+block.update([sent],'',{labels:{hold_screen_large:'TOO-LARGE',hold_draft:'TEXT-STANDS',hold_input_unknown:'NOT-READ'}});
+for(const [why,word] of [['screen-large',' · TOO-LARGE'],['draft',' · TEXT-STANDS'],['input-unknown',' · NOT-READ'],['unsettled',''],['form','']]){
+  hold=why;assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q)'+word]);}
 hold='';assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q)']);
 """
         import subprocess

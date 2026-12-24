@@ -3,7 +3,8 @@
 Directory entries supply names and inodes without one NAS stat/read per record.
 The listing and checksum bind a compact key -> filename projection. Selected
 records are always read and classified afresh; the projection is never evidence.
-An unavailable projection uses the same scan and opportunistically repairs it.
+A listing that moved on costs only the new and replaced names. An unavailable or
+contradicted projection reads every record and opportunistically repairs it.
 """
 from __future__ import annotations
 
@@ -108,11 +109,43 @@ def _save(path, listing, groups):
                 pass
 
 
+def _read(directory, keys, listing, held, classify, read_json):
+    """Return ``(rows, groups, complete)``, or None when a read contradicts ``held``.
+
+    An entry ``held`` lists under the same name and inode keeps its
+    classification unread unless ``keys`` select it.
+    """
+    unchanged = set() if held is None else {
+        name for name, inode in listing.items() if held["listing"].get(name) == inode}
+    groups = {}
+    for key, members in (held["groups"].items() if unchanged else ()):
+        kept = [name for name in members if name in unchanged]
+        if kept:
+            groups[key] = kept
+    selected = {name for key in keys for name in groups.get(key, [])}
+    rows, complete = [], True
+    for name in sorted((set(listing) - unchanged) | selected):
+        value = read_json(directory / name)
+        if value is None:
+            complete = False
+        actual = set(classify(name, value))
+        if name in unchanged:
+            if actual != {key for key, members in held["groups"].items() if name in members}:
+                return None
+        else:
+            for key in actual:
+                groups.setdefault(key, []).append(name)
+        if keys & actual:
+            rows.append(value)
+    return rows, {key: sorted(members) for key, members in groups.items()}, complete
+
+
 def select(directory, keys, *, kind, classify, read_json, ignored=()):
     """Read records whose current classification intersects ``keys``.
 
-    A concurrent publication invalidates the listing binding. Rebuild once,
-    without a retry loop or an obligation on the caller.
+    A concurrent publication invalidates the listing binding. Only new, replaced
+    and selected records are read then; a missing, broken or contradicted index
+    reads every record. There is no retry loop or obligation on the caller.
     """
     directory = Path(directory)
     keys = set(keys)
@@ -120,30 +153,17 @@ def select(directory, keys, *, kind, classify, read_json, ignored=()):
     path = _path(directory, kind)
     held = _load(path)
     if held is not None and held["listing"] == before:
-        names = sorted({name for key in keys for name in held["groups"].get(key, [])})
-        rows = []
-        valid = True
-        for name in names:
-            value = read_json(directory / name)
-            actual = set(classify(name, value))
-            expected = {key for key, members in held["groups"].items() if name in members}
-            if actual != expected:
-                valid = False
-                break
-            rows.append(value)
-        if valid and _listing(directory, ignored) == before:
-            return rows
+        found = _read(directory, keys, before, held, classify, read_json)
+        if found is None:
+            held = None
+        elif _listing(directory, ignored) == before:
+            return found[0]
         before = _listing(directory, ignored)
-    groups, rows, complete = {}, [], True
-    for name in sorted(before):
-        value = read_json(directory / name)
-        if value is None:
-            complete = False
-        actual = set(classify(name, value))
-        for key in actual:
-            groups.setdefault(key, []).append(name)
-        if keys & actual:
-            rows.append(value)
+    found = _read(directory, keys, before, held, classify, read_json)
+    if found is None:
+        before = _listing(directory, ignored)
+        found = _read(directory, keys, before, None, classify, read_json)
+    rows, groups, complete = found
     if complete and _listing(directory, ignored) == before:
         _save(path, before, groups)
     return rows

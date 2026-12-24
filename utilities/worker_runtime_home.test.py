@@ -804,6 +804,24 @@ class WorkerHomes(unittest.TestCase):
         self.assertIn('--strict-mcp-config', claude_worker_arguments(env))
         self.assertNotIn('--bare', claude_worker_arguments(env))
 
+    def test_claude_worker_signs_no_commit_or_pull_request_unless_the_user_chose_to(self):
+        self.env['CLAUDE_CONFIG_DIR'] = str(self.source)
+        off = {'commit': '', 'pr': '', 'sessionUrl': False}
+        cases = (('no-settings', None, off), ('unset', {'env': {}}, off),
+                 ('chosen', {'attribution': {'commit': 'mine'}}, {'commit': 'mine'}),
+                 ('switched-off', {'attribution': False}, False))
+        for name, settings, expected in cases:
+            with self.subTest(name=name):
+                user_settings = self.source / 'settings.json'
+                if settings is not None:
+                    user_settings.write_text(json.dumps(settings))
+                before = user_settings.read_bytes() if settings is not None else None
+                env = prepare_worker_home(ROOT, 'claude', 'stage', 'attribution-' + name, env=self.env)
+                home = Path(env['CLAUDE_CONFIG_DIR'])
+                self.assertEqual(json.loads((home / 'settings.json').read_text())['attribution'], expected)
+                if settings is not None:
+                    self.assertEqual(user_settings.read_bytes(), before)
+
     def test_claude_oauth_account_projection_uses_native_global_config_path(self):
         cli_home = self.base / 'cli-home'
         user_config = cli_home / '.claude'

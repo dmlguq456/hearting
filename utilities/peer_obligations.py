@@ -55,6 +55,14 @@ _MESSAGE_RECEIVER_PROVENANCE = "validated-peer-ref-receiver-v1"
 _LEGACY_PENDING_RECEIPT_PROVENANCE = "validated-legacy-pending-receipt-v1"
 _OBLIGATION_RETENTION_NS = 14 * 86400 * 1_000_000_000
 _READINESS_RETENTION_NS = 86400 * 1_000_000_000
+# How long a duty nobody is left to take stays open, from its acceptance; then the runner
+# closes it as not delivered. One of these reasons on a closed duty says this rule closed it.
+_UNDELIVERABLE_NS = 30 * 86400 * 1_000_000_000
+UNDELIVERABLE_REASONS = frozenset({
+    "recipient-never-found",           # a message whose address never became a session
+    "recipient-ended-with-successor",  # a message to an ended session; its successor is not sent it
+    "successor-session-ended",         # a completion whose job's last confirmed holder ended too
+})
 _RETENTION_DUE_NS = 300 * 1_000_000_000
 # Stat-only re-checks a rebuild makes before it calls the record set settled.
 _REBUILD_SETTLE_ROUNDS = 3
@@ -137,6 +145,12 @@ def _with_current_message_watch_binding(message, binding, action, failure):
 
 class ObligationError(ValueError):
     pass
+
+
+def undeliverable_due(since) -> bool:
+    """Whether what was made at ``since`` (``time.time()``) may close once nobody is left to take it."""
+    return (type(since) in (int, float)
+            and time.time_ns() - since * 1e9 >= _UNDELIVERABLE_NS)
 
 
 def _code_root() -> Path:
@@ -938,16 +952,9 @@ def _write_runner_control(lock_fd: int, payload: bytes) -> None:
 
 
 def peer_state_root() -> Path:
-    # Lazy import keeps the shared store independent of peer-message's CLI load.
-    import importlib.util
-
-    path = Path(__file__).with_name("peer-message.py")
-    spec = importlib.util.spec_from_file_location("_peer_obligations_message", path)
-    if spec is None or spec.loader is None:
-        raise ObligationError("peer-state-root-unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return Path(module.peer_state_root()).resolve()
+    # Lazy import keeps the shared store independent of peer-message's CLI load. The module is
+    # loaded once: a store built per waiting message loaded it again each time (48 ms, 12-24).
+    return Path(_delivery_peer_module().peer_state_root()).resolve()
 
 
 def state_root_identity(path: str | Path) -> tuple[int, int] | None:
@@ -979,6 +986,24 @@ def obligations_root(root: str | Path | None = None) -> Path:
     if directory.exists() and directory.is_symlink():
         raise ObligationError("peer-obligations-root-symlink")
     return directory
+
+
+def closed_as_undeliverable(duty) -> bool:
+    """Whether the runner closed this duty because nobody was left to take what it carries.
+
+    A message's duty then stays open (``cleanup-pending``) until its sender has been told."""
+    observation = (duty or {}).get("observation")
+    reason = observation.get("reason") if isinstance(observation, dict) else None
+    return isinstance(reason, str) and reason in UNDELIVERABLE_REASONS
+
+
+def closed_undeliverable(ref: str, state_root: str | Path) -> dict | None:
+    """The duty of a message closed as undeliverable, else None. One read; a damaged record closed nothing."""
+    try:
+        duty = _read_record(obligations_root(state_root) / (_safe_id("message-" + ref) + ".json"))
+    except (OSError, ValueError):
+        return None
+    return duty if closed_as_undeliverable(duty) else None
 
 
 RUNNER_DUTY_DIRECTORY = "runner-duties"
@@ -1450,13 +1475,15 @@ def retain_registered_notice(jobs, record):
 
 
 def _delivery_peer_module():
-    spec = importlib.util.spec_from_file_location(
-        "_peer_obligations_session_notice", Path(__file__).with_name("peer-message.py"))
-    module = sys.modules.get(spec.name)
-    if module is None:
+    name, path = "_peer_obligations_session_notice", Path(__file__).with_name("peer-message.py")
+    module = sys.modules.get(name)
+    if getattr(module, "__file__", None) != str(path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ObligationError("peer-state-root-unavailable")
         module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
+        sys.modules[name] = module  # Only once whole: another thread never reads a half-loaded one.
     return module
 
 
@@ -1497,6 +1524,33 @@ def retain_ordinary_notice(jobs, record):
     if Path(record.get("_root", jobs.parent)).resolve(strict=False) != jobs.parent:
         return False
     return session_notice.retain_pending(jobs, record)
+
+
+def _copy_unanswered(message, record, storage) -> bool:
+    """Whether the receiving model has not replied to this received copy yet: its turn is starting, or died on an API
+    error. The receiver's hook proves only that the copy was put in. The record then stays as it is; the next look, by
+    any carrier, closes it once a reply follows. A person's answer, a Codex turn (its own duty follows that), a copy
+    the conversation holds in a form its receipt cannot be read from, and a conversation that cannot be read settle on
+    the receipt, as nothing could tell their next carrier that they are there."""
+    from dispatch_recipient_receipt import conversation_evidence, identity_binding, IDENTITY_KEY
+    recipient = message.get("to") or {}
+    if (recipient.get("harness") not in {"claude", "opencode"} or message.get("body_ref")
+            or "answer_binding" in (record.get("receipt") or {})):
+        return False
+    try:
+        evidence = conversation_evidence(recipient["harness"], recipient["session_id"], record, storage)
+        binding = (record["delivery_id"], identity_binding(record[IDENTITY_KEY]))
+        if evidence is None or binding in evidence["bindings"]:
+            return False
+        if binding in evidence["unanswered"] or recipient["harness"] != "claude":
+            return binding in evidence["unanswered"]
+        # Claude Code writes the prompt after its hooks, so a copy received a moment ago is not in the transcript yet.
+        from datetime import datetime
+        replied_at = evidence["replied_at"]
+        return not replied_at or datetime.fromisoformat(
+            replied_at.replace("Z", "+00:00")).timestamp() < float(message["received_at"])
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
 
 
 def _ordinary_notice_target(identity, carrier, *, read_context=None):
@@ -1627,6 +1681,8 @@ def acknowledge_ordinary_notice_delivery(message, *, roots=None):
         matched = True
         settled = record
         if record.get("state") in pending_delivery.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 settled = pending_delivery.ack_received(
                     root, storage, delivery_id, expected_identity=identity,
@@ -1710,11 +1766,13 @@ def _registered_delivery_bindings(message, roots=None, *, received_only=False,
                 if isinstance(item, dict)}):
         return
     try:
-        row = (current_attempt_row(jobs, binding["attempt_id"]) if read_context is None else
-               current_attempt_row(jobs, binding["attempt_id"], read_context=read_context))
         storage, delivery_id = binding["storage_recipient"], binding["delivery_id"]
         record = pending.read(root, storage, delivery_id)
-        if (row is None or not record or record.get("delivery_id") != delivery_id
+        if not record:
+            return  # Retired: the whole registry is not opened to say so.
+        row = (current_attempt_row(jobs, binding["attempt_id"]) if read_context is None else
+               current_attempt_row(jobs, binding["attempt_id"], read_context=read_context))
+        if (row is None or record.get("delivery_id") != delivery_id
                 or row.attempt_id not in record.get("attempt_ids", [])
                 or record.get("recipient_kind") != binding.get("carrier")
                 or record.get("recipient_digest") != pending.recipient_digest(storage)
@@ -1904,7 +1962,7 @@ def _session_notice_delivery_bindings(message, roots=None, *, received_only=Fals
                 try:
                     import human_wait_state as waits
                     answer = record["receipt"]["answer_binding"]
-                    if any(recipient.get(key) != answer[key] for key in ("harness", "session_id")):
+                    if not waits.answer_reached_holder(answer, recipient):
                         continue
                     # Even a copied notice key/marker is not a human answer.
                     expected = session_notice.consumer_text(record["receipt"])
@@ -2119,11 +2177,11 @@ def received_registered_ack(jobs, record, recipient_sid) -> bool:
 
 
 def acknowledge_registered_delivery(message, *, roots=None):
-    """Settle only a delivery proven by this exact recipient-side peer receipt.
+    """Settle only a delivery proven by this exact recipient-side peer receipt and a model reply after it.
 
     Return true when the receipt is bound to the current delivery, even if the
-    queue write needs a later retry. Callers use that fact to avoid preparing a
-    duplicate transfer while preserving the open delivery for recovery.
+    queue write needs a later retry or no reply follows it yet. Callers use that fact to
+    avoid preparing a duplicate transfer while preserving the open delivery for recovery.
     """
     if message.get("state") != "received":
         return False
@@ -2137,6 +2195,8 @@ def acknowledge_registered_delivery(message, *, roots=None):
         matched = True
         settled = record
         if record["state"] in pending.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 from dispatch_recipient_receipt import IDENTITY_KEY
                 identity = record[IDENTITY_KEY]
@@ -2167,6 +2227,8 @@ def acknowledge_session_notice_delivery(message, *, roots=None):
             message, roots, received_only=True):
         matched = True
         if record.get("state") in pending.OPEN_STATES:
+            if _copy_unanswered(message, record, storage):
+                continue
             try:
                 from dispatch_recipient_receipt import IDENTITY_KEY
                 identity = record[IDENTITY_KEY]
@@ -2596,7 +2658,8 @@ class ObligationStore:
     def get(self, duty_id: str) -> dict | None:
         return _read_record(self._record_path(duty_id))
 
-    def message_delivery_terminal(self, message: dict, *, active_recipient=None) -> bool:
+    def message_delivery_terminal(self, message: dict, states=("complete", "cancelled"),
+                                  *, active_recipient=None) -> bool:
         """Read the exact message duty, which may have settled without a receipt.
 
         Compatibility bool: an unreadable duty record reads as not terminal.
@@ -2604,11 +2667,12 @@ class ObligationStore:
         message_delivery_terminal_strict instead.
         """
         try:
-            return self.message_delivery_terminal_strict(message, active_recipient=active_recipient)
+            return self.message_delivery_terminal_strict(message, states, active_recipient=active_recipient)
         except (OSError, ValueError):
             return False
 
-    def message_delivery_terminal_strict(self, message: dict, *, active_recipient=None) -> bool:
+    def message_delivery_terminal_strict(self, message: dict, states=("complete", "cancelled"),
+                                         *, active_recipient=None) -> bool:
         """Exact-duty terminal check that raises on an unreadable duty record.
 
         A genuinely missing duty (get returns None) is False (deliverable); only
@@ -2621,7 +2685,7 @@ class ObligationStore:
         duty_id = "message-" + message["ref"]
         record = self.get(duty_id)
         return (record is not None and record.get("id") == duty_id
-                and record.get("state") in {"complete", "cancelled"}
+                and record.get("state") in states
                 and record["intent"].get("kind") == "message"
                 and _message_intent_matches_transfer(record, message)
                 and not (message.get("state") == "pending"
@@ -3835,8 +3899,12 @@ class ObligationStore:
                     return record
                 if evidence.get("server") != (identity.get("server") or "default"):
                     return record
-                if evidence.get("kind") not in {"recipient-session-absent", "recipient-session-ended",
-                                                   "first-input-process-dead", "request-withdrawn"}:
+                kind = evidence.get("kind")
+                if kind not in {"recipient-session-absent", "recipient-session-ended",
+                                "first-input-process-dead", "request-withdrawn",
+                                "recipient-never-found", "recipient-ended-with-successor"}:
+                    return record
+                if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record.get("accepted_at")):
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")
@@ -3861,7 +3929,10 @@ class ObligationStore:
                             or evidence.get("session_id") != effective.get("session_id")
                             or evidence.get("harness") != effective.get("harness")):
                         return record
-                elif evidence.get("kind") == "recipient-session-ended":
+                elif kind == "recipient-never-found":
+                    if effective.get("session_id") is not None:
+                        return record
+                elif kind in {"recipient-session-ended", "recipient-ended-with-successor"}:
                     if (evidence.get("harness") != effective.get("harness")
                             or evidence.get("session_id") != effective.get("session_id")
                             or evidence.get("lifetime") != "ended"):
@@ -3878,7 +3949,7 @@ class ObligationStore:
                         graph = handover.lineage_graph()
                         _successor, disposition = handover._chain_end(
                             graph, effective.get("harness"), effective.get("session_id"))
-                        if disposition != "self":
+                        if disposition != ("self" if kind == "recipient-session-ended" else "successor"):
                             return record
                     except Exception:
                         return record
@@ -3904,9 +3975,12 @@ class ObligationStore:
                     "reason": evidence["kind"],
                     "terminal_evidence": dict(evidence),
                 })
-                record["state"] = "cancelled"
+                # Nobody hands an undeliverable message over from here on, but its sender has still
+                # to be told: its duty ends after that, so that a later pass can take the telling up.
+                owed = kind in UNDELIVERABLE_REASONS
+                record["state"] = "cleanup-pending" if owed else "cancelled"
                 record["delivery"] = "failed"
-                record["cleanup"] = "complete"
+                record["cleanup"] = "pending" if owed else "complete"
                 record["observation"] = updated_observation
                 record["revision"] = int(record.get("revision", 0)) + 1
                 record["updated_at"] = time.time()

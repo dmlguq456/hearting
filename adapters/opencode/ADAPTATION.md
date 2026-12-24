@@ -205,9 +205,8 @@ When changing the plugin:
 The plugin covers prompt lifecycle context, spec
 read observations, and design post-write console checks. Memory has no idle
 or session-end step (D-82, D-78: no automatic distiller); `mem.py` exchanges in
-the background after writes and stale reads. `session.compacted` empties the
-session's candidate display history through `mem.py _seen-reset`; a new
-session ID starts empty on its own.
+the background after writes and stale reads. A compaction keeps the session's
+candidate display history; a new session ID starts empty on its own.
 
 ### OpenCode V2 server plugin
 
@@ -266,7 +265,7 @@ native `read` tool; a successful marker command is not evidence of its contents.
 | `PostToolUse[Read]` spec-read marker | plugin `tool.execute.after` on `read` → `preflight read` | full — auto enforced |
 | `PostToolUse[Edit|apply_patch]` spec sync nudge | plugin `tool.execute.after` passes native input to shared `hooks/spec-sync-nudge.sh --format text`; V1 appends to tool output and V2 appends a native `event.result.content` text part for main and worker sessions, preserving existing parts and metadata | full — automatic, fail-open; fixture-verified, live V2 model delivery unobserved |
 | `PostToolUse` design post-write | plugin `tool.execute.after` → `preflight design` | full — auto enforced |
-| `SessionStart`-equivalent memory inject | plugin `experimental.chat.system.transform` → `memory`, computed once per session and re-emitted on every model call | full — auto injected, persists for the whole session |
+| `SessionStart`-equivalent memory inject | plugin `experimental.chat.system.transform` → `memory`, computed once per session, again after a compaction, and re-emitted on every model call | full — auto injected, persists for the whole session |
 | `UserPromptSubmit` capsule candidates / routing-contract signal / briefing | plugin `chat.message` → prompt/turn capture, then `experimental.chat.system.transform` → `candidates` / `prompt-signal` / `briefing`, computed once per user turn and re-emitted on every model call of that turn | full — candidate output is active current-project/global capsule-only, maximum three / 600 UTF-8 bytes; the prompt is held in plugin memory only (never written) and dropped at `session.deleted` |
 | `SessionEnd` memory sync | none — `session.idle` keeps summary, pane, heartbeat and the cycle checkpoint observation only (D-82); `mem.py` exchanges after writes and reads | n/a — no session-end memory step on any adapter |
 | `Stop` cycle checkpoint (`open-cycle-checkpoint.py`) | plugin `session.idle` → detached `utilities/artifact_checkpoint_trigger.py turn-end --harness opencode` with `{sessionID}` on stdin and the session's own environment (a worker's `AGENT_ARTIFACT_ROOT`/`AGENT_ARTIFACT_CYCLE_ID` included); main and worker both run it; `AGENT_ARTIFACT_CHECKPOINT=off` starts nothing | full — same launcher, interval and checkpoint child as Claude and Codex Stop (§45 D-124); no hook trust or user config is changed |
@@ -334,7 +333,7 @@ same meanings with no extra process or input:
 
 | Claude carrier | OpenCode realization |
 |---|---|
-| completion receipt, human-gate and supervision notice wake (`asyncRewake` exit 2) | `opencode-turn` completion carrier: at `session.idle` and every 5 s while idle it asks the shared sweep (`dispatch_session_sweep.py recipients/deliver/settle`) for records owed to the exact session, starts the next turn with the shared `delivery_context` text, and acks once that exact text is in the native user history |
+| completion receipt, human-gate and supervision notice wake (`asyncRewake` exit 2) | `opencode-turn` completion carrier: at `session.idle` and every 5 s while idle it asks the shared sweep (`dispatch_session_sweep.py recipients/deliver/settle`) for records owed to the exact session, starts the next turn with the shared `delivery_context` text, and acks once that exact text is in the native user history with a model reply after it |
 | steward periodic check and other `session_notice` records | the same carrier (a notice is an SD-111 record of kind `opencode-turn`) |
 | idle peer report | idle courier: reserve, begin-write, one native prompt, then queued against the one persisted user message and received at the next idle pass |
 | report during work (`PostToolUse` `additionalContext`) | `tool.execute.after` appends `peer-message.py context --event PostToolUse --native-delivery` (an asynchronous child) to a completed tool result; the shared writer records the receipt after the flush; an error-status tool does not run it, and an open question or permission keeps bodies pending |
@@ -478,8 +477,8 @@ Harness-specific status signals need OpenCode-native realization:
 |---|---|
 | design post-write verification | Run `adapters/opencode/bin/preflight.sh design <file>` after design HTML writes |
 | routing-contract signal | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh prompt-signal [cwd] [session-id]`; no statusline assumption |
-| memory inject | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh memory [cwd]` once per session and re-emits that cached block on every model call; run it manually when plugins are unavailable |
-| memory candidate exposure / recall | The plugin captures the current user prompt in memory, runs `preflight.sh candidates <prompt> <cwd> <session-id> [turn-id]` once for that turn, and re-emits the result on every model call of the turn; the prompt is never written to disk and is dropped at `session.deleted`. It injects only bounded active capsule headlines/IDs and publishes the same-turn receipt; it does not inspect bodies or classify relevance. The model reads relevant records in full. Explicit `recall` provides deeper search and `recall-gate` recovers an unavailable probe. |
+| memory inject | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh memory [cwd] [session-id]` once per session, again after a compaction, and re-emits that cached block on every model call; run it manually when plugins are unavailable |
+| memory candidate exposure / recall | The plugin captures the current user prompt in memory, runs `preflight.sh candidates <prompt> <cwd> <session-id> [turn-id]` once for that turn, and re-emits the result on every model call of the turn; the prompt is never written to disk and is dropped at `session.deleted`. It injects only bounded active capsule headlines/IDs and publishes the same-turn receipt; it does not inspect bodies or classify relevance. The model reads relevant records in full. Explicit `recall` provides deeper search, including when the probe is unavailable; `recall-gate` can record that decision. |
 | oncall briefing | OpenCode plugin system transform runs `adapters/opencode/bin/preflight.sh briefing [cwd]`; run it manually when plugins are unavailable |
 | loop guidance | Run `adapters/opencode/bin/preflight.sh loop-info <oncall|note|study|drill|runtime-watch>` before following loop guides; OpenCode reports manual contracts, missing implementations, and drill auto-run restrictions without executing loop scripts. The `note` loop and note semantics are application-owned; the harness exposes only the optional app-neutral `artifact-sink` port |
 | worklog state signal | Run `adapters/opencode/bin/preflight.sh worklog [cwd]` to inspect configured `<agent-notes-root>` / `<worklog-board-app>` paths read-only before OpenCode updates notes or diagnoses board state |
@@ -601,7 +600,9 @@ clean exit within the window whose log tail matches a limit/auth `DEATH_PATTERN`
 closes its own `jobs.log` row to `done,note=dead-<reason>[,reset=<x>]`, writes
 `usage-reset.opencode` under the canonical dispatch state root (the
 registry's parent directory, SD-112 §13.33.2 — never a release-relative path;
-SD-16 cache), and surfaces `early_death=`/`row_closed=`. It
+SD-16 cache), and surfaces `early_death=`/`row_closed=`. The window ends early once
+the log shows the model answering: a `text`, `reasoning` or `tool_use` part (`step_start`
+precedes the answer), or a supervised owner's `dispatch.supervisor.model-response` line. It
 also adds a `jobs_lock` flock so the SD-15 row-rewrite and concurrent appends cannot interleave.
 No retry — detection/closure/surfacing only.
 

@@ -292,21 +292,61 @@ _KEEP_EXISTING = (
 )
 
 
-def maker_owner_prompt(route) -> str:
+# The units, besides every ``dev/*``, that plan, make or code-review work and so carry the person's decisions.
+_DECISION_UNITS = ("plan/plan-author", "design/maker", "qa/code-review")
+
+
+def user_decisions_prompt(worktree) -> str:
+    """Where the person's earlier decisions are and the one rule on them, naming every `USER-DECISIONS.md` Git
+    tracks under the work folder. Reads the index only, never the working tree. No file, no Git or any failure
+    is ``""``: the first instruction stays as it was and the launch goes on."""
+    if not worktree:
+        return ""
+    try:
+        import artifact_context
+        done = subprocess.run(["git", "-C", str(worktree), "ls-files", "-z", "--", ":(glob)**/USER-DECISIONS.md"],
+                              capture_output=True, env=artifact_context._readonly_git_env(), timeout=3, check=False)
+        if done.returncode != 0:
+            return ""
+        names = dict.fromkeys(name for name in done.stdout.split(b"\0") if name)   # a conflicted file is listed per stage
+        paths = [f"`{Path(worktree) / name.decode('utf-8')}`" for name in names]
+    except Exception:
+        return ""
+    if not paths:
+        return ""
+    return (f"The user's earlier decisions are recorded in {', '.join(paths)}. Read the lines that cover what you "
+            "touch. Where the task text you were given (work request, released task context, corrections or "
+            "Assignment) differs from a decision there, keep the decision and name the mismatch in your report; "
+            "where that text quotes the user's own newer words, follow those words. The same holds for the expected "
+            "values of tests that guard a decision.\n\n")
+
+
+def worker_decisions_prompt(args) -> str:
+    """`user_decisions_prompt` for a stage or unit worker that plans, makes or code-reviews; ``""`` for any other.
+    An owner that makes the work gets it through `maker_owner_prompt`."""
+    unit = getattr(args, "unit", None) or ""
+    if getattr(args, "worker_type", None) == "owner" or not (unit in _DECISION_UNITS or unit.startswith("dev/")):
+        return ""
+    return user_decisions_prompt(getattr(args, "worktree", None))
+
+
+def maker_owner_prompt(route, worktree=None) -> str:
     """For an owner that makes the route's work itself (it has no unit text): keep what exists, then the
-    fundamentals of the route's field, the lines a unit gets. ``""`` for a team route's owner, whose
-    stages carry them. Text only."""
+    fundamentals of the route's field, the lines a unit gets, then the person's recorded decisions
+    (`user_decisions_prompt`). ``""`` for a team route's owner, whose stages carry them. Text only."""
     if not one_shot_owner(route):
         return ""
+    decisions = user_decisions_prompt(worktree)
+    over = ", except over the user's earlier decisions, in the paragraph below this list" if decisions else ""
     lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
-             "grant no permission; the Assignment wins any conflict. A decision only a person can make goes on "
+             f"grant no permission; the Assignment wins any conflict{over}. A decision only a person can make goes on "
              "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]
     field = _sealed_field(route)
     fundamentals = field_fundamentals(_REPO_ROOT, field)
     if fundamentals:
         lines += [f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):",
                   *(f"- {line}" for line in fundamentals)]
-    return "\n".join(lines) + "\n\n"
+    return "\n".join(lines) + "\n\n" + decisions
 
 
 @functools.lru_cache(maxsize=1)
@@ -540,6 +580,24 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
+def raw_data_project_dir(artifact_root, setting: str) -> Path:
+    """`<raw_data_root>/<project>`, links resolved; whether it is there or usable is not asked."""
+    project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
+    return Path(os.path.realpath(setting)) / project.name
+
+
+def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
+    """Where one cycle's raw data belongs: the cycle's own path below the artifact root, below `raw_data_dir`.
+
+    An execution cycle (`.../_internal/executions/<cycle>`) follows the same rule. Nothing is looked
+    up or created below `raw_data_dir`; "" without one, or for a folder outside the artifact root."""
+    try:
+        inner = Path(os.path.realpath(cycle_dir)).relative_to(os.path.realpath(artifact_root))
+    except (OSError, TypeError, ValueError):
+        return ""
+    return str(Path(raw_data_dir) / inner) if raw_data_dir and inner.parts else ""
+
+
 def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
     """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
 
@@ -564,7 +622,7 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
             return fallback, "project-folder-unusable"
-        candidate = root / project.name
+        candidate = raw_data_project_dir(artifact_root, setting)
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
             return fallback, "project-folder-unusable"
@@ -690,19 +748,30 @@ def artifact_context_prompt(environ) -> str:
         return ""
     runtime = values.get("AGENT_RUNTIME_DIR", "")
     raw = environ.get("AGENT_RAW_DATA_DIR", "")
+    separate = raw not in ("", runtime)
+    # Whole paths, ready to copy: below the raw data root the cycle's folder is the one its first close
+    # reads (§47 D-138); without a root it is the same path below the runtime dir, so no two cycles share one.
+    folder = cycle_raw_data_dir(raw or runtime, environ.get("AGENT_ARTIFACT_ROOT", ""),
+                                values["AGENT_ARTIFACT_CYCLE_DIR"] or Path(output).parent)
     if not runtime:
         runtime_line = ""
-    elif not raw or raw == runtime:
+    elif not separate:
         # No separate raw place: say so, with the launcher's reason when it gave one.
         source = environ.get("AGENT_RAW_DATA_SOURCE", "")
-        why = f": {source}" if source else ""
+        why = f"no raw_data_dir: {source}" if source else "no raw_data_dir"
+        place = (f"external checkouts under runtime_dir; raw results under {folder} (this cycle's folder); "
+                 f"checkpoints under {runtime}/experiments/<slug>/runs/<run>/ckpt/ ({why}; the close lists no raw "
+                 "files here, so write their paths in run.json)" if folder
+                 else f"external checkouts, checkpoints, raw results under runtime_dir ({why})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts, checkpoints, raw results under runtime_dir "
-                        f"(no raw_data_dir{why}); keep reports and provenance in artifacts.\n")
+                        f"- Put environments, caches, {place}; keep reports and provenance in artifacts.\n")
     else:
+        place = (f"raw results under {folder} (this cycle's folder in raw_data_dir); checkpoints under "
+                 f"{raw}/experiments/<slug>/runs/<run>/ckpt/" if folder
+                 else f"checkpoints and raw results under raw_data_dir ({raw})")
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         "- Put environments, caches, external checkouts under runtime_dir; "
-                        f"checkpoints and raw results under raw_data_dir ({raw}); reports and summaries in artifacts.\n")
+                        f"{place}; reports and summaries in artifacts.\n")
     return (f"- artifact_cycle_id: {values['AGENT_ARTIFACT_CYCLE_ID']}\n"
             f"- artifact_output_dir: {output}\n"
             f"{runtime_line}"
@@ -1302,6 +1371,18 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
             + " If it does not block, return your final handoff. You cannot review your own work or close "
             "this review yourself: do not run `complete --inline` for it, and do not report PASS without the "
             "review. Do not start the review before your work is committed.\n\n")
+
+
+def one_shot_review_pin_prompt(route) -> str:
+    """For the same owner, when its review's tool is pinned: how the parent moves the pin. Owners told not to use
+    that tool ended BLOCKED asking for a review to be opened elsewhere, not knowing the route could go on."""
+    from route_authority import move_pin_command, sealed_pin_harness
+    harness = sealed_pin_harness(route, worker_type="review")
+    if not harness:
+        return ""
+    return (f"The review is pinned to {harness}. If you are told not to use {harness}, end `BLOCKED` with this on the "
+            f"blocker line: the parent session moves the pin with `{move_pin_command(route, 'review')}` and corrects "
+            "this same route, which then starts the review.\n\n")
 
 
 def route_start_command(route_file, node_id: str, *, jobs=None, reviewed_evidence=None) -> str:
@@ -2057,7 +2138,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         return ""
     try:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        maker = maker_owner_prompt(route)
+        maker = maker_owner_prompt(route, getattr(args, "worktree", None) or route.get("cwd"))
         import dispatch_stage_advance
         from route_lineage import begins_own_cycle
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
@@ -2068,7 +2149,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         if not stages and not transactions:
             return maker
         if one_shot_review_route(route):
-            review = one_shot_review_prompt(route, route_file)
+            review = one_shot_review_prompt(route, route_file) + one_shot_review_pin_prompt(route)
             if "one-shot" in transactions:
                 return _spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review + maker
             return review + maker
@@ -2946,7 +3027,7 @@ def assignment_prompt(args, task: str, environ) -> str:
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     pass
             steps = owner_route_steps_prompt(args, environ)
-            return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
+            return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
                     f"{plan_prompt}{owner_scope}{steps}{owner_gate_prompt(args)}"
                     f"{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
@@ -2963,7 +3044,7 @@ def assignment_prompt(args, task: str, environ) -> str:
         steps = owner_route_steps_prompt(args, environ)
         plan_leg = plan_leg_prompt(route, getattr(args, 'route_node', None),
                                    getattr(args, 'report_file', None))
-        return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
+        return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
                 f"{assignment_hint(route, getattr(args, 'route_node', None))}"
                 f"{plan_leg}"
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
@@ -3309,7 +3390,12 @@ def _contract_read_prompt(args, harness: str) -> str:
         line = (f"- Read only the exposed {args.assigned_contract} Skill, named artifacts, and selected specialization. "
                 "General Claude custom subagents may still inherit project CLAUDE.md; do not manually load a full harness bootstrap.\n")
     else:
-        line = (f"- Read only the assigned {args.assigned_contract} Skill/mode and named artifact inputs. "
+        # By absolute path: OpenCode's native skill list withholds the stage and entry skills, and its
+        # file reader expands no variable.
+        skill = _REPO_ROOT / "adapters" / "opencode" / "skills" / args.assigned_contract / "SKILL.md"
+        assigned = (f"`{skill}` (open the file; the skill tool does not list it)" if skill.is_file()
+                    else f"the assigned {args.assigned_contract} Skill/mode")
+        line = (f"- Read only {assigned} and named artifact inputs. "
                 "Project instruction auto-load is not treated as physically masked; do not manually load a full harness bootstrap.\n")
     return line + _report_reference_line(args)
 
@@ -3418,19 +3504,22 @@ def _query_tokens(task: str, worktree: str | None) -> str:
 
 
 def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: float = 3.0,
-                            environ=None, labels=()) -> str:
+                            environ=None, labels=(), turn="") -> str:
     """Bounded read-only preference bodies through ``mem bootstrap-context``; failure is ``""``.
 
-    ``labels`` are exact capsule labels (``unit:<family/name>``, ``field:<id>``): records
-    tagged with one come first, declared query groups fill the rest, one record once.
+    ``labels`` are exact capsule labels (``unit:<family/name>``, ``field:<id>``) and ``turn`` the piece of
+    work. The user's records for everyone and the latest shared rules come without either; records tagged
+    with a label follow the first, declared query groups fill the rest, one record once.
     """
     q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
-    if not (q1 or labels) or not worktree:
+    if not worktree:
         return ""
     mem = Path(root or _REPO_ROOT) / "tools" / "memory" / "mem.py"
     cmd = [sys.executable, str(mem), "bootstrap-context", "--cwd", str(worktree)]
     for label in labels:
         cmd += ["--topic", label]
+    if turn:
+        cmd.append(f"--turn={turn}")
     if q1:
         cmd += ["--query", q1]
         q2 = _query_tokens(task, worktree)
@@ -3453,7 +3542,11 @@ BOOTSTRAP_SECTION_HEAD = "Unit bootstrap material (runtime-supplied, read-only r
 _BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's task):")
 _MEMORY_HEAD = ("# Saved preferences (bodies, read-only reference; prior user preferences "
                 "and decisions, not overriding the assignment)")
-_MEMORY_TITLE_LEAD = "# Also matching, title and ID only"
+_MEMORY_TITLE_LEADS = ("# Also matching, title and ID only", "# The user's latest shared rules, title and ID only")
+# This unit writes down what one conversation said: a saved rule beside it could be written again as just said.
+_MEMORY_WRITING_UNIT = "ops/session-tidy-memory"
+_LATEST_WHY = "matched: latest"
+_TITLE_BASELINE = "0" * 64   # no text has this digest: a title says nothing about the body behind it
 _MEMORY_COUNT = re.compile(r"^\(\+\d+ more matching records not listed\)$")
 _BOOTSTRAP_TAIL = "- If format guidance and your inputs disagree:"
 _DELIVERED_HEAD = re.compile(
@@ -3479,17 +3572,18 @@ _WHY_SEP = " · matched: "
 
 
 def _delivered_line(line: str):
-    """``(form, id, why)`` of one current-format record or title line, else None. The reason is the
-    renderer's own tail: the last `` · matched: ``, so a title that carries those words stays a title."""
+    """``(form, id, why, title)`` of one current-format record or title line, else None (``title``: None for
+    a body). The reason is the renderer's own tail: the last `` · matched: ``, so a title that carries those
+    words stays a title."""
     head, title = _DELIVERED_HEAD.match(line), line.startswith("- [") and _DELIVERED_TITLE.match(line)
     at = line.rfind(_WHY_SEP)
     if at < 0:
         return None
     why = line[at + 3:]
     if head and head.group("why"):
-        return "body", head.group("id"), why
+        return "body", head.group("id"), why, None
     if title:
-        return "title", title.group("id"), why
+        return "title", title.group("id"), why, line[title.end("id"):at].strip()
     return None
 
 
@@ -3497,7 +3591,7 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None, request: st
     """What one stored worker prompt's saved-preferences block carried, for the attempt that owns it.
 
     Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
-    ``why`` and, for a body, ``body`` (the text as delivered). ``evidence``:
+    ``why`` and ``body``, the text as delivered (a title line's is its title). ``evidence``:
 
     - ``current``: the block the assembly closed with this attempt's id (``# End of saved preferences for
       attempt <id>``), read exactly. The id exists only once the launch has begun, so no task text can carry
@@ -3524,12 +3618,12 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None, request: st
         for line in lines[start + 1:end]:
             found = _delivered_line(line)
             if found:
-                current = {"id": found[1], "form": found[0], "why": found[2], "body": None}
+                current = {"id": found[1], "form": found[0], "why": found[2], "body": found[3]}
                 records.append(current)
                 current = current if found[0] == "body" else None
             elif line.startswith("  ") and current is not None:
                 current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
-            elif line.startswith(_MEMORY_TITLE_LEAD) or _MEMORY_COUNT.match(line):
+            elif line.startswith(_MEMORY_TITLE_LEADS) or _MEMORY_COUNT.match(line):
                 current = None
             else:   # the assembly writes nothing else here
                 return {"evidence": "none", "records": []}
@@ -3820,17 +3914,20 @@ def memory_predecessor(meta):
 
 
 def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
-    """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
+    """``({id: body digest}, {id: title})`` of what the session still holds: the bodies, and the latest shared
+    rules it knows by title alone, each as it was last told. Walks the retained chain newest first. A missing
+    ID in a footer may have been hidden then, or be a title: a footer carries body digests only, so a title is
+    read where it was given."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_registry_cache import registry_read_scope
     from unit_continue import session_id_of
 
-    baselines, seen, lineage = {}, {attempt_id}, None
+    baselines, titles, bodies, told, seen, lineage = {}, {}, set(), [], {attempt_id}, None
     session_id = None
     with registry_read_scope():
         while previous:
             if previous in seen or not _ATTEMPT_ID_RE.fullmatch(previous):
-                return {}
+                return {}, {}
             seen.add(previous)
             try:
                 row = exact_attempt_row(jobs, previous)
@@ -3838,15 +3935,15 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                 break
             meta = row.metadata
             if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
-                return {}
+                return {}, {}
             worker_type = meta.get("worker_type")
             if owner_field_only and (worker_type != "owner" or meta.get("dispatch_depth") != "1"):
-                return {}
+                return {}, {}
             binding = (meta.get("owner_route_id") or meta.get("route_id"),
                        meta.get("owner_route_hash") or meta.get("route_hash"),
                        meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
             if lineage is not None and lineage != binding:
-                return {}
+                return {}, {}
             lineage = binding
             data, kept, _mtime = read_kept_input(jobs, meta, slug=row.slug)
             if data is None:
@@ -3863,8 +3960,14 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
             if judged["delivered_evidence"] == "current":
                 for record in judged["records"]:
                     rid, body = record["id"], record["body"]
-                    if (record["form"] == "body" and body is not None and "=" not in rid
-                            and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
+                    if body is None or "=" in rid:
+                        continue
+                    if record["form"] == "title":
+                        if record["why"].startswith(_LATEST_WHY):
+                            titles[rid] = body
+                        continue
+                    bodies.add(rid)
+                    if not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX):
                         baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
                 break
             if (judged["state"] != "resumed" or judged["delivered_evidence"] != "none"
@@ -3872,8 +3975,19 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                 break
             for rid, digest in judged["carried"].items():
                 baselines.setdefault(rid, digest)
+            told += reversed(judged["changes"])
             previous = memory_predecessor(meta)
-    return {rid: digest for rid, digest in baselines.items() if digest is not None}
+    # Oldest notice first: a title told again, or a record in its place, is what the session knows now. Told
+    # in full it is a body from then on, whatever was known of it, and its digest is in that footer.
+    for change in reversed(told):
+        target = change["to"] or change["id"]
+        by_title = titles.pop(change["id"], None) is not None or target in titles
+        if not change["title_only"]:
+            bodies.add(target)
+            titles.pop(target, None)
+        elif by_title and target not in bodies:
+            titles[target] = change["text"]
+    return ({rid: digest for rid, digest in baselines.items() if digest is not None and rid not in titles}, titles)
 
 
 def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree, owner_field_only=False) -> str:
@@ -3889,13 +4003,20 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree,
         jobs, worktree = Path(jobs), Path(worktree or ".").resolve(strict=True)
         if not worktree.is_dir() or not mem.DB.is_file():
             return ""
-        baselines = _retained_memory_baselines(jobs, prev_attempt_id, attempt_id, worktree, owner_field_only, mem)
-        if not baselines:
+        baselines, titles = _retained_memory_baselines(jobs, prev_attempt_id, attempt_id, worktree,
+                                                       owner_field_only, mem)
+        if not (baselines or titles):
             return ""
         project = mem.project_key(worktree)
-        refs = [{"id": rid, "body_sha256": digest} for rid, digest in baselines.items()]
+        refs = [{"id": rid, "body_sha256": digest}
+                for rid, digest in {**baselines, **dict.fromkeys(titles, _TITLE_BASELINE)}.items()]
         visible, changes = mem.reference_view(refs, project=project, labels=labels,
                                               owner_field_only=owner_field_only)
+        # Of a rule known by title alone, only another title or a record in its place is news. The title
+        # was told by a first prompt or by a notice, each with its own length.
+        same = {rid for rid, title in titles.items() if rid in visible
+                and title in (visible[rid]["headline"], mem.bootstrap_title(visible[rid]["headline"]))}
+        changes = [change for change in changes if "to" in change or change["id"] not in same]
         lines, reported = [], {}
         for change, line in mem.reference_change_lines(changes):
             lines.append(line)
@@ -4016,7 +4137,8 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                 recipient = "no longer qualifies for this recipient"
             elif labels is None or not project:
                 recipient = "recipient qualification unknown"
-            elif (scope == "global" or origin == project) and _mem.bootstrap_qualifies(topics, labels, project):
+            elif ((scope == "global" or origin in _mem.project_names(project))
+                  and _mem.bootstrap_qualifies(topics, labels, project)):
                 recipient = "still qualifies for this recipient"
             else:
                 recipient = "no longer qualifies for this recipient"
@@ -4068,13 +4190,21 @@ def _work_style_labels(args) -> tuple[str, ...]:
         return ()
 
 
+def _work_turn(args) -> str:
+    """The piece of work this worker belongs to: its route, else its own attempt. Workers of one route are
+    given the same share when more records match than a prompt holds."""
+    route = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
+    return Path(route).stem if route else str(getattr(args, "attempt_id", None) or "")
+
+
 def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None) -> str:
     """Read-only material attached while a worker's prompt is assembled, or ``""``.
 
-    Two sources, both runtime-supplied and read-only: records the user tagged with this node's
-    unit label or the route's field label ("work style", every unit, no declaration), and what a
-    unit declared in its ``bootstrap:`` frontmatter. Neither is automatic memory injection and a
-    worker never writes memory. Nothing found, or any failure, drops the material, never the launch.
+    Two sources, both runtime-supplied and read-only: the user's saved rules (for everyone, tagged with
+    this node's unit label or the route's field label, and the latest shared ones; every worker, no
+    declaration), and what a unit declared in its ``bootstrap:`` frontmatter. Neither is automatic memory
+    injection and a worker never writes memory; the unit whose output becomes memory gets none. Nothing
+    found, or any failure, drops the material, never the launch.
     """
     try:
         root = Path(root or _REPO_ROOT)
@@ -4085,9 +4215,9 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
             gate = getattr(args, "completion_gate", None)
             if decl.get("gates") and gate not in decl["gates"]:
                 decl = {}
-        labels = _work_style_labels(args)
-        if not decl and not labels:
+        if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
             return ""
+        labels = _work_style_labels(args)
         gate = getattr(args, "completion_gate", None)
         lines = []
         if decl.get("exemplar") in BOOTSTRAP_EXEMPLAR_KINDS:
@@ -4100,23 +4230,16 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                     "Take every fact only from your assigned inputs.\n"
                     "  For HTML, skim the structure; do not load embedded media.\n")
         memory = _bootstrap_memory_block(decl.get("memory", ()), task, getattr(args, "worktree", None),
-                                         root=root, environ=environ, labels=labels)
+                                         root=root, environ=environ, labels=labels, turn=_work_turn(args))
         if memory:
-            if labels and decl:
-                head = ("Your user's working style and saved preferences from memory (after this turn's "
-                        "instruction and the project's conventions, before the unit's defaults; those tagged "
-                        "for this unit or field come first; ")
-            elif labels:
-                head = ("Your user's working style for this work, from records tagged with its unit or field "
-                        "(after this turn's instruction and the project's conventions, before the unit's defaults; ")
-            else:
-                head = "Saved preferences from memory ("
             attempt = str(getattr(args, "attempt_id", None) or "")
             # The closing line names the attempt this block was assembled for: the status readback takes
             # only a block it closes, so a copy quoted in a task can never pass for the delivered one.
             close = f"{_MEMORY_CLOSE}{attempt}\n" if _ATTEMPT_ID_RE.match(attempt) else ""
-            lines.append(f"- {head}reference only; apply only what fits your assignment; "
-                         "do not write, curate, or sync memory):\n" + memory + "\n" + close)
+            lines.append("- Your user's saved rules and working style, from memory (after this turn's instruction "
+                         "and the project's conventions, before the unit's defaults; reference only; apply only "
+                         "what fits your assignment; do not write, curate, or sync memory):\n"
+                         + memory + "\n" + close)
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "

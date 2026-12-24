@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -851,10 +852,11 @@ def migrate_hook_data(data: dict, runtime: str, *, register: bool = True,
     return changed
 
 
-def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bool) -> dict:
+def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bool,
+                  already_locked: bool = False) -> dict:
     if dry_run:
         return {"status": "planned", "changed": before != after}
-    with safe_fs.TargetLock(path):
+    with nullcontext() if already_locked else safe_fs.TargetLock(path):
         expected = safe_fs.capture_state(path, include_payload=True)
         if before is not None and (expected.kind != "file" or expected.payload != before):
             return {"status": "changed-during-migration", "changed": False}
@@ -868,8 +870,12 @@ def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bo
 
 def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
                       source_root: Path | None = None,
-                      remove_existing: bool = True) -> dict:
-    """Migrate an existing harness hook file without following user symlinks."""
+                      remove_existing: bool = True,
+                      already_locked: bool = False) -> dict:
+    """Migrate an existing harness hook file without following user symlinks.
+
+    ``already_locked``: the caller holds this file's target lock, and taking it again would wait forever.
+    """
     path = Path(path)
     result = {"action": f"herdr-{runtime}-session-hook", "dest": str(path), "status": "unchanged"}
     if path.is_symlink():
@@ -900,7 +906,7 @@ def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
         after = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if not changed or after == before:
             return result
-        written = _write_config(path, before, after, dry_run=dry_run)
+        written = _write_config(path, before, after, dry_run=dry_run, already_locked=already_locked)
         receipt = ({"event": "SessionStart", "command": command}
                    if register and not was_registered
                    and written["status"] in {"updated", "planned"}
@@ -1104,6 +1110,66 @@ def migrate_opencode_configs(home: Path, source_root: Path, *, dry_run: bool = F
                                 "status": "blocked", "detail": str(exc), "changed": False})
     return {"kind": "herdr-opencode-registration", "actions": actions,
             "managed_config": {"files": receipts}}
+
+
+_OPENCODE_SKILLS_SOURCE = ("opencode_setting", "opencode-skills")
+
+
+def _legacy_opencode_skill_path(value: Any) -> bool:
+    """A ``skills.paths`` entry the installer itself wrote until 2026-11-04.
+
+    It wrote one spelling, ``<harness root>/opencode_setting/opencode-skills``. The root is Hearting's when it
+    still holds the harness manifest, or when it is a managed release folder (which an update may have
+    removed). Anything else, a removed checkout included, is not known to be ours and stays.
+    """
+    import distribution
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    path = Path(value)
+    if path.parts[-2:] != _OPENCODE_SKILLS_SOURCE:
+        return False
+    root = path.parent.parent
+    return (root / "harness-manifest.json").is_file() or root.parent == distribution.data_root() / "releases"
+
+
+def retire_opencode_skill_paths(home: Path, *, dry_run: bool = False, already_locked: bool = False) -> dict:
+    """Drop the installer's own former ``skills.paths`` entries from ``opencode.json``.
+
+    They list every Hearting skill, the withheld ones included, in each OpenCode session; the skills meant
+    to be listed are projected under ``<home>/skills``, which OpenCode reads by itself. Only those entries go:
+    every other byte of the user's file stays, and a file that cannot be edited that way is left as it is.
+    ``already_locked``: the caller holds this file's target lock, and taking it again would wait forever.
+    """
+    target = Path(home) / "opencode.json"
+    result = {"kind": "opencode-skill-paths-retired", "action": "retire-skill-paths", "dest": str(target),
+              "status": "unchanged", "removed": []}
+    if target.is_symlink() or not target.is_file():
+        return result
+    try:
+        before = target.read_bytes()
+        text = before.decode("utf-8")
+        skills = parse_jsonc(text).get("skills")
+        # V1 keeps the list under `skills.paths`; V2 writes `skills` itself as the list.
+        values = skills.get("paths") if isinstance(skills, dict) else skills
+        removed = [value for value in values if _legacy_opencode_skill_path(value)] if isinstance(values, list) else []
+        if not removed:
+            return result
+        start, end, key = 0, len(text), "skills"
+        if isinstance(skills, dict):
+            start, end = next((start, end) for name, start, end in _root_properties(text)[2] if name == "skills")
+            key = "paths"
+        edited = edit_plugin_list(text[start:end], key=key, remove=tuple(removed))
+        opened, closed = next((opened, closed) for name, opened, closed in _root_properties(edited)[2] if name == key)
+        if not edited[opened + 1:closed - 1].strip():
+            edited = edited[:opened] + "[]" + edited[closed:]   # no blank lines where the only entries stood
+        after = text[:start] + edited + text[end:]
+        outcome = _write_config(target, before, after.encode("utf-8"), dry_run=dry_run, already_locked=already_locked)
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, StopIteration, safe_fs.SafetyError) as exc:
+        return {**result, "status": "preserved", "detail": str(exc)}
+    if outcome["status"] in {"updated", "planned"}:
+        line = f"OpenCode config: removed {len(removed)} skill path(s): {', '.join(removed)}"
+        result.update(removed=removed, detail=line, report_lines=[line])
+    return {**result, "status": outcome["status"]}
 
 
 def remove_opencode_configs(home: Path, record: dict, *, dry_run: bool = False) -> list[str]:

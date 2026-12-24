@@ -322,6 +322,106 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
 
+    def seed_skill_paths(self, text):
+        """The user's config with this text; OLD and GONE are the two entries an older install wrote."""
+        checkout = self.root / "checkout"
+        checkout.mkdir(exist_ok=True)
+        (checkout / "harness-manifest.json").write_text("{}")
+        data = Path(self.driver.paths.xdg_data_home()) / "hearting"
+        self.old = str(checkout / "opencode_setting/opencode-skills")
+        self.gone = str(data / "releases/v3.20.21/opencode_setting/opencode-skills")
+        config = self.home / "opencode.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(text.replace("OLD", self.old).replace("GONE", self.gone), encoding="utf-8")
+        return config
+
+    # Uneven spacing, a user path on each side, and other keys: all of it must come through as it was.
+    SKILL_PATHS = ('{ "permission":  {"bash": "ask"},\n  "skills": {"note": "한글", "paths": [ "/home/me/team-skills",'
+                   ' "OLD", "GONE", "/x/opencode_setting/opencode-skills" ] },\n\t"instructions": []}\n')
+
+    def test_activation_takes_out_only_the_two_skill_paths_an_older_install_wrote(self):
+        import runtime_activation
+        config = self.seed_skill_paths(self.SKILL_PATHS)
+        config.chmod(0o640)
+        report = runtime_activation.activate("opencode", "packaged", str(self.source))
+        self.assertIn(f"OpenCode config: removed 2 skill path(s): {self.old}, {self.gone}", report["report_lines"])
+        after = config.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(after)["skills"]["paths"],
+                         ["/home/me/team-skills", "/x/opencode_setting/opencode-skills"])
+        # Everything but the two entries (and the comma and space each stood with) is the same text.
+        squeeze = lambda text: text.replace(" ", "")  # noqa: E731
+        expected = (self.SKILL_PATHS.replace(' "OLD",', "").replace(' "GONE",', ""))
+        self.assertEqual(squeeze(after), squeeze(expected))
+        for kept in ('{ "permission":  {"bash": "ask"},\n', '"note": "한글"', '\n\t"instructions": []}\n'):
+            self.assertIn(kept, after)
+        self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+        stamp = config.stat().st_mtime_ns
+        again = runtime_activation.refresh("opencode")
+        self.assertFalse(any("skill path(s)" in line for line in again["report_lines"]))
+        self.assertEqual((config.read_text(encoding="utf-8"), config.stat().st_mtime_ns), (after, stamp))
+
+    def test_a_failed_activation_puts_the_config_back(self):
+        import runtime_activation
+        config = self.seed_skill_paths(self.SKILL_PATHS)
+        before, retire, seen = config.read_bytes(), runtime_activation.herdr_integration.retire_opencode_skill_paths, []
+
+        def retire_then_fail(home, **kwargs):
+            seen.append(retire(home, **kwargs)["status"])
+            raise runtime_activation.ActivationError("stopped after the edit")
+
+        with mock.patch.object(runtime_activation.herdr_integration, "retire_opencode_skill_paths", retire_then_fail):
+            with self.assertRaises(runtime_activation.ActivationError):
+                runtime_activation.activate("opencode", "packaged", str(self.source))
+        self.assertEqual((seen, config.read_bytes()), (["updated"], before))
+
+    def test_undoing_the_whole_command_puts_the_config_back_too(self):
+        # `runtime activate` captures first and restores when a later step of the same command fails.
+        import runtime_activation
+        config = self.seed_skill_paths(self.SKILL_PATHS)
+        before = config.read_bytes()
+        snapshot = runtime_activation.capture_runtime_state("opencode", str(self.source))
+        runtime_activation.activate("opencode", "packaged", str(self.source), transaction_snapshot=snapshot)
+        self.assertNotEqual(config.read_bytes(), before)
+        runtime_activation.seal_runtime_state(snapshot)
+        runtime_activation.restore_runtime_state(snapshot)
+        runtime_activation.discard_runtime_state(snapshot)
+        self.assertEqual(config.read_bytes(), before)
+        self.assertFalse((self.home / "AGENTS.md").exists())
+
+    def test_a_config_without_the_old_skill_paths_is_not_touched(self):
+        import herdr_integration
+        for text in ('{"skills": {"paths": ["/home/me/team-skills", "relative/opencode_setting/opencode-skills",'
+                     ' "/gone-checkout/opencode_setting/opencode-skills"]}}', '{"skills": "mine"}', '{"skills": ["/a"]}',
+                     '{"skills": {}}', '{}', '[]', 'not json'):
+            with self.subTest(text=text):
+                config = self.seed_skill_paths(text)
+                report = herdr_integration.retire_opencode_skill_paths(self.home)
+                self.assertEqual(report["removed"], [])
+                self.assertEqual(config.read_text(encoding="utf-8"), text)
+        config = self.seed_skill_paths('{"skills": {"paths": ["OLD"]}}')
+        target = self.root / "dotfiles.json"
+        config.rename(target)
+        config.symlink_to(target)
+        before = target.read_bytes()
+        self.assertEqual(herdr_integration.retire_opencode_skill_paths(self.home)["status"], "unchanged")
+        self.assertEqual((config.is_symlink(), target.read_bytes()), (True, before))
+
+    def test_the_copy_install_takes_them_out_in_both_config_shapes(self):
+        for text in ('{"skills": {"paths": ["OLD", "/home/me/team-skills", "GONE"]}, "snapshots": false}',
+                     '{"skills": ["GONE", "OLD", "/home/me/team-skills"], "snapshots": false}'):
+            with self.subTest(text=text):
+                config = self.seed_skill_paths(text)
+                before = config.read_bytes()
+                planned = [row for row in self.driver.install(dry_run=True)["actions"]
+                           if row.get("action") == "retire-skill-paths"]
+                self.assertEqual([row["status"] for row in planned], ["planned"])
+                self.assertEqual(config.read_bytes(), before)
+                self.assertFalse(self.driver.install()["blocked"])
+                data = json.loads(config.read_text())
+                paths = data["skills"]["paths"] if isinstance(data["skills"], dict) else data["skills"]
+                self.assertEqual(paths, ["/home/me/team-skills", self.driver._skills_path()])
+                self.assertIs(data["snapshots"], False)
+
     def test_legacy_v2_dry_run_render_update_noop_and_manifest_uninstall(self):
         self.assertFalse(self.driver.install(dry_run=True)["blocked"])
         self.assertFalse(self.package.exists())

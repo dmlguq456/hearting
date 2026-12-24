@@ -7,9 +7,11 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import os
+import select
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import (
     canonical_bytes,
@@ -49,6 +51,79 @@ class BareGitExchangeTest(unittest.TestCase):
             record_id=record_id,
             body=body,
         )
+
+    def _login_exchange(self, remote, helpers, **environ):
+        """An exchange beside a person's git settings; their helper scripts run through its own commands."""
+        config = self.root / "gitconfig"
+        config.write_text('[core]\n\thooksPath = /nowhere\n'
+                          '[url "file:///nowhere/"]\n\tinsteadOf = https://example.invalid/\n' + helpers,
+                          encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1",
+                                               "XDG_CONFIG_HOME": "/kept", **environ})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        exchange = new_exchange(self.root / "exchange-login.git", remote, REF)
+        exchange._prepare()
+        return exchange
+
+    def _helper(self, name, body):
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+        return f"\thelper = !{path}\n"
+
+    def _fill(self, exchange, **how):
+        answer = exchange._run("credential", "fill", check=False,
+                               input_bytes=b"protocol=https\nhost=example.invalid\n\n", **how)
+        return answer.stdout.decode().splitlines()
+
+    REMOTE = "https://example.invalid/owner/repo.git"
+
+    def test_an_https_remote_logs_in_as_the_persons_own_git_does(self):
+        silent = self._helper("silent", "exit 0")
+        knows = self._helper("knows", '[ "$1" = get ] && echo username=me && echo "password=from-$XDG_CONFIG_HOME"')
+        for helpers in ("[credential]\n" + knows + silent,              # the first of two knows it
+                        '[credential]\n' + knows + '[credential "https://example.invalid"]\n' + silent,
+                        "[credential]\n" + silent + '[credential "https://example.invalid"]\n\thelper =\n' + knows):
+            with self.subTest(helpers=helpers):
+                exchange = self._login_exchange(self.REMOTE, helpers)
+                answer = self._fill(exchange)
+                self.assertIn("username=me", answer)
+                self.assertIn("password=from-/kept", answer)
+                command, env = exchange._command_env(("fetch",))
+                self.assertNotIn("helper", " ".join(command))
+                self.assertNotIn("nowhere", " ".join([*command, *env.values()]))
+
+    def test_a_helper_reads_its_own_settings_there(self):
+        store = self._helper("store", 'echo username=me; echo "password=$(git config credential.credentialStore)"')
+        exchange = self._login_exchange(self.REMOTE, "[credential]\n\tcredentialStore = plain\n" + store)
+        self.assertIn("password=plain", self._fill(exchange))
+
+    def test_other_remotes_and_an_askpass_take_nothing_over(self):
+        knows = "[credential]\n" + self._helper("knows", "echo username=me; echo password=x")
+        askpass = self.root / "askpass"
+        askpass.write_text("#!/bin/sh\necho asked\n")
+        askpass.chmod(0o755)
+        for remote, environ in ((str(self.remote), {}), ("git@example.invalid:owner/repo.git", {}),
+                                (self.REMOTE, {"MEM_SYNC_GIT_ASKPASS": str(askpass)})):
+            with self.subTest(remote=remote, environ=environ):
+                exchange = self._login_exchange(remote, knows, **environ)
+                self.assertNotIn("username=me", self._fill(exchange))
+                self.assertNotIn("GIT_CONFIG_COUNT", exchange._command_env(("fetch",))[1])
+
+    def test_a_helper_that_does_not_answer_ends_with_the_command(self):
+        pipe = self.root / "alive"
+        os.mkfifo(pipe)
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        exchange = self._login_exchange(self.REMOTE, "[credential]\n" + self._helper(
+            "stuck", f"exec 9>{pipe}; echo up >&9; sleep 60"))
+        with self.assertRaisesRegex(Exception, "timed out after 5 seconds"):
+            self._fill(exchange, timeout=5)
+        os.set_blocking(reader, True)
+        self.assertEqual(os.read(reader, 8), b"up\n")
+        self.assertTrue(select.select([reader], [], [], 10)[0], "the helper still holds its pipe")
+        self.assertEqual(os.read(reader, 8), b"")
 
     def test_two_writers_form_immutable_union_with_fast_forward_tips(self):
         op_a = self._op(REPLICA_A, "record-a", "alpha")
@@ -98,6 +173,24 @@ class BareGitExchangeTest(unittest.TestCase):
         published = exchange.publish_operations(operations)
         self.assertEqual(set(published.confirmed), {op["op_id"] for op in operations})
         self.assertEqual(len(calls), 2)
+
+    def test_a_push_writes_only_what_the_remote_does_not_have(self):
+        # The union is the whole history: one git per operation cost a slow device every push race.
+        held = [make_operation(replica_id=f"{number + 1:032x}", counter=1, record_id=f"record-held-{number}",
+                               body=f"held {number}") for number in range(40)]
+        tip = commit_bare_tree(self.remote, {operation_path(op["op_id"]): ("100644", canonical_bytes(op)) for op in held},
+                               message="held")
+        git(self.remote, "update-ref", REF, tip)
+        exchange = new_exchange(self.root / "new-only.git", self.remote, REF)
+        calls, original_run = [], exchange._run
+        exchange._run = lambda *args, **how: calls.append(args[0]) or original_run(*args, **how)
+        new = self._op(REPLICA_A, "record-new", "new")
+        self.assertEqual(exchange.publish_operations([new]).confirmed, (new["op_id"],))
+        self.assertEqual(calls.count("hash-object"), 1)
+        self.assertLessEqual(calls.count("mktree"), 10)   # five depths, for the rendered commit and the union
+        self.assertEqual(set(git(self.remote, "ls-tree", "-r", "--name-only", REF).split()),
+                         {operation_path(op["op_id"]) for op in [*held, new]})
+        git(self.remote, "fsck", "--strict")
 
     def test_retry_integration_tip_preserves_prior_committed_ancestry(self):
         import git_exchange_v2

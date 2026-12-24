@@ -18,7 +18,11 @@ removed. Each delivery's state is in `<dir>/.hearting-delivery/<id>/
 delivery.json` (format `hearting-delivery/v1`, read by other programs on the
 laptop).
 
-The command prints the links and, per environment, what is known: a browser
+On a server the command prints the link that opens on the laptop (or that there
+is none, and why; the server's loopback address only under ``--status``, since
+it opens on the server's own screen). On the person's own computer (macOS or
+Windows) that loopback address is the link and nothing is copied over ssh. It
+also prints, per environment, what is known: a browser
 request recorded by the server (the command's own checks are marked and never
 count), files verified on the laptop, or handed over and not yet confirmed.
 ``hearting show --status`` answers the same later. This is output only: no
@@ -29,8 +33,10 @@ Each laptop copy also rewrites the laptop folder's one-page list
 another hand-over wrote it meanwhile); a list that cannot be written is one
 output line and never fails the hand-over. With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
-on this host's Cairn server instead of copying it to the laptop
-(``cairn_register.py``); without that file nothing here changes.
+on this host's Cairn server, or hands it to Cairn's shared inbox on a host
+without one, instead of copying it to the laptop, or after copying it there
+when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
+that file nothing here changes.
 """
 from __future__ import annotations
 
@@ -572,7 +578,7 @@ def _fix_artifact(record: dict, bundles: dict, source: str, entry: str) -> None:
     record['first_artifacts'] = {**_obj(record.get('first_artifacts')), path: first}
 
 
-def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
+def page_artifact(bundle: dict, entry_sha256: str | None = None, host: str = '', read: list | None = None) -> dict:
     """The page's artifact for this hand-over, under the ID fixed when the page was first handed over.
 
     `register` fixes the ID for the page's entry path the first time (`show_…`
@@ -584,8 +590,15 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
     (the ID itself when that is already the producer's) with the producer's
     other facts; it never changes the ID. A record without the fixed ID (lost
     with this command's state folder) gives `artifact_ref` as it reads now.
+
+    `host` is given only for a hand-over through an inbox several hosts share:
+    an ID made from the path alone (`_path_only_id`) then carries the host's
+    name, so the same path on two hosts is two artifacts. An ID from the root's
+    identity or the producer names the same page on every host and stays.
+    With `read`, it collects the files read for this, and `listed` is the ID
+    the producer's manifest gives the page now, when it gives one.
     """
-    ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256)
+    ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256, read)
     first = _obj(_obj(bundle.get('first_artifacts')).get(posixpath.join(bundle['source'], bundle['entry'])))
     out = dict(ref)
     if first.get('artifact_id'):
@@ -593,6 +606,10 @@ def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
     producer = ref['artifact_id'] if ref.get('kind') == 'producer' else first.get('producer_artifact_id')
     if isinstance(producer, str) and producer:
         out['producer_artifact_id'] = producer
+    if host and out['artifact_id'] == _path_only_id(posixpath.join(bundle['source'], bundle['entry'])):
+        out['artifact_id'] = _id_hash(f"host:{host}\n{out['artifact_id']}")
+    if read is not None and ref.get('kind') == 'producer':
+        out['listed'] = ref['artifact_id']
     return {k: v for k, v in out.items() if v}
 
 
@@ -1069,22 +1086,39 @@ def _below_root(path: str) -> tuple[Path, list[str], str] | None:
     return Path('/'.join(parts[:idx + 1])), parts[idx + 1:], parts[idx - 1]
 
 
-def _producer_manifest(root: Path, below: list[str]) -> dict | None:
+def _producer_manifest(root: Path, below: list[str], read: list | None = None) -> dict | None:
     """The cycle's sealed manifest, or the producer's open one while the cycle runs."""
     if len(below) < 5 or below[0] != 'campaigns' or below[3] != 'artifacts':
         return None
     cycle = root / below[0] / below[1] / below[2]
     if (cycle / 'manifest.json').is_file():
+        index_page.note_read(read, cycle / 'manifest.json')
         return json.loads((cycle / 'manifest.json').read_text(encoding='utf-8'))
+    index_page.note_read(read, cycle / '.cycle.json')
     cycle_id = _obj(json.loads((cycle / '.cycle.json').read_text(encoding='utf-8'))).get('cycle_id')
     if isinstance(cycle_id, str) and re.fullmatch(r'cyc_[0-9a-f]+', cycle_id):
         open_manifest = root / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests' / f'{cycle_id}.json'
         if open_manifest.is_file():
+            index_page.note_read(read, open_manifest)
             return json.loads(open_manifest.read_text(encoding='utf-8'))
     return None
 
 
-def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> dict:
+def _path_only_id(path: str) -> str:
+    """The ID a page gets from its path alone: below an artifact root without an identity, or outside every root."""
+    found = _below_root(path)
+    if found is None:
+        return _id_hash('host-path\n' + path)
+    _, below, project = found
+    return _id_hash('project:' + project + '\n' + '/'.join(below))
+
+
+def _root_identity(root: Path, read: list | None = None):
+    index_page.note_read(read, root / artifact_identity.ADMISSION_REL / 'root-identity.json')
+    return artifact_identity.read_root_identity(root)
+
+
+def artifact_ref(source: str, entry: str, entry_sha256: str | None = None, read: list | None = None) -> dict:
     """What was handed over, named the same on every device (never a laptop path or a local address).
 
     A page the producer's cycle manifest lists (sealed, or open while the cycle
@@ -1096,11 +1130,11 @@ def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> di
     path = posixpath.join(source, entry)
     found = _below_root(path)
     if found is None:
-        return {'artifact_id': _id_hash('host-path\n' + path), 'kind': 'host-path', 'locator': path}
-    root, below, project = found
+        return {'artifact_id': _path_only_id(path), 'kind': 'host-path', 'locator': path}
+    root, below, _ = found
     locator = '/'.join(below[3:])
     with contextlib.suppress(Exception):     # an unreadable manifest falls back to the path below the root
-        manifest = _producer_manifest(root, below)
+        manifest = _producer_manifest(root, below, read)
         revisions = [r for r in _obj(manifest).get('artifact_revisions') or []
                      if isinstance(r, dict) and _obj(r.get('locator')).get('path') == locator and r.get('artifact_id')]
         if revisions:
@@ -1113,17 +1147,17 @@ def artifact_ref(source: str, entry: str, entry_sha256: str | None = None) -> di
             return {k: v for k, v in ref.items() if v}
     identity = None
     with contextlib.suppress(Exception):
-        identity = artifact_identity.read_root_identity(root)
-    key = identity.artifact_root_id if identity else 'project:' + project
-    return {'artifact_id': _id_hash(key + '\n' + '/'.join(below)), 'kind': 'root-path', 'locator': '/'.join(below)}
+        identity = _root_identity(root, read)
+    artifact_id = _id_hash(identity.artifact_root_id + '\n' + '/'.join(below)) if identity else _path_only_id(path)
+    return {'artifact_id': artifact_id, 'kind': 'root-path', 'locator': '/'.join(below)}
 
 
-def provenance(source: str, entry: str, entry_sha256: str | None, about: dict) -> dict:
+def provenance(source: str, entry: str, entry_sha256: str | None, about: dict, read: list | None = None) -> dict:
     """Optional fields: the original's root, path and hash, a display name, and the work it belongs to.
 
     `hearting show` sends the files as they are, so the original's hash is
     the entry file's hash in the sent copy; a field that cannot be known is
-    left out.
+    left out. `read` collects the files the fields are read from.
     """
     out: dict = {}
     path = posixpath.join(source, entry)
@@ -1134,11 +1168,12 @@ def provenance(source: str, entry: str, entry_sha256: str | None, about: dict) -
         root, below, _ = found
         original['path'] = '/'.join(below)
         with contextlib.suppress(Exception):
-            identity = artifact_identity.read_root_identity(root)
+            identity = _root_identity(root, read)
             if identity:
                 original.update(root_id=identity.artifact_root_id, repository_id=identity.repository_id)
         if len(below) >= 3 and below[0] == 'campaigns':
             with contextlib.suppress(Exception):
+                index_page.note_read(read, root / below[0] / below[1] / below[2] / '.cycle.json')
                 binding = _obj(json.loads((root / below[0] / below[1] / below[2] / '.cycle.json').read_text(encoding='utf-8')))
                 work.update(campaign_id=binding.get('campaign_id'), cycle_id=binding.get('cycle_id'))
     else:
@@ -2036,20 +2071,37 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
-def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None) -> dict:
+def _cairn_alone(cairn) -> bool:
+    """Whether Cairn alone brings files to the laptop: set up, and the laptop copy over ssh not kept.
+
+    On the person's own computer there is no such copy to keep.
+    """
+    return bool(cairn and cairn.on and not (cairn.keep and not viewer.own_computer()))
+
+
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None,
+             registered: bool = True, server_url: bool = False) -> dict:
     """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
+
+    On the person's own computer (`viewer.own_computer`) the preview server's
+    loopback address is their link and no laptop line applies. On a server the
+    only link offered for this page is one that opens on the person's laptop;
+    with none, a line says so and why, and the loopback address, which opens on
+    the server's own screen only, is printed by `--status` alone (`server_url`),
+    named as that. `report['url']` keeps it for programs.
 
     With Cairn set up (`cairn`, this command's `cairn_register.Turn`), Cairn
     alone brings files to the laptop: no laptop line or link is given, and the
-    registration's state is read from its record.
+    registration's state is read from its record (left out while not `registered` yet).
+    With the laptop copy kept beside it, both are given, the laptop's first.
     """
     browser = browser_seen(rows, bundle)
-    on = bool(cairn and cairn.on)
-    laptop = None if on else bundle.get('laptop')
+    on, alone = bool(cairn and cairn.on), _cairn_alone(cairn)
+    laptop = None if alone else bundle.get('laptop')
     if laptop and laptop.get('t', 0) < bundle.get('updated', 0):
         # A copy of earlier content (an older record): this hand-over's copy is unconfirmed.
         laptop = {'state': 'missing', 'reason': 'pending', 't': bundle.get('updated', 0)}
-    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) and not on else None
+    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) and not alone else None
     states = []
     if browser:
         states.append('opened')
@@ -2061,15 +2113,23 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'url': f'http://localhost:{port}' + _url_path(bundle, bundle['entry']),
         'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
         # absent: the laptop never said; null: it said nothing whole opens there
-        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not on else {}),
-        **({'cairn': cairn.info(bundle)} if on else {}),
+        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not alone else {}),
+        **({'cairn': cairn.info(bundle)} if on and registered else {}),
         'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
         'source_present': os.path.isdir(bundle['source']),
     }
     lines = [t('show.bundle', name=bundle['name'], id=bundle['id'], files=bundle['files'], size=_size(bundle['bytes']))]
-    lines.append('  ' + t('show.link.server', url=report['url']))
-    if laptop and laptop.get('url'):
-        lines.append('  ' + t('show.link.laptop', url=laptop['url']))
+    here = viewer.own_computer() and not on     # with Cairn set up, the lines are the same everywhere
+    if here:
+        lines.append('  ' + t('show.link.own', url=report['url']))
+    else:
+        if laptop and laptop.get('url'):
+            lines.append('  ' + t('show.link.laptop', url=laptop['url']))
+        elif not alone:     # with Cairn alone, its own line says how the page reaches the laptop
+            none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
+            lines.append('  ' + t(none, reason=_no_link_reason(laptop, t)))
+        if server_url:
+            lines.append('  ' + t('show.link.server', url=report['url']))
     if index and index.get('state') == 'written':
         lines.append('  ' + t('show.link.index', url=index['url']))
     elif index:
@@ -2084,7 +2144,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         lines.append('  ' + t('show.browser.seen', when=when, platform=_platform(browser.get('ua', ''))))
     else:
         lines.append('  ' + t('show.browser.none'))
-    if laptop:
+    if laptop and not here:     # an older record's copy says nothing on the person's own computer
         if laptop.get('state') == 'arrived':
             lines.append('  ' + t('show.laptop.arrived', files=laptop['matched'], size=_size(laptop['bytes'])))
             if isinstance(laptop.get('sent'), int) and laptop['sent'] < laptop['matched']:
@@ -2096,30 +2156,37 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             lines.append('  ' + t('show.laptop.mismatch', matched=laptop['matched'], total=laptop['expected']))
             if laptop.get('extra'):
                 lines.append('  ' + t('show.laptop.extra', count=laptop['extra']))
-        else:
-            try:
-                because = t('show.reason.' + laptop.get('reason', 'unreachable'))
-            except KeyError:    # a reason this version no longer gives (a record left by another one)
-                because = t('show.reason.copy-failed')
-            lines.append('  ' + t('show.laptop.missing', reason=because))
         if laptop.get('left_out'):
             names = ', '.join(laptop['left_out'][:5]) + (', …' if len(laptop['left_out']) > 5 else '')
             lines.append('  ' + t('show.laptop.left_out', count=len(laptop['left_out']), names=names))
         # The new copy has not been checked there: only the copy checked before opens.
         if laptop.get('state') != 'arrived' and current and current.get('url'):
             lines.append('  ' + t('show.laptop.kept', url=current['url']))
-    if on:
+    if on and registered:
         lines += ['  ' + text for text in cairn.page_lines(bundle)]
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
     report['text'] = lines
     return report
 
 
+def _no_link_reason(laptop: dict | None, t) -> str:
+    """Why this hand-over has no link that opens on the laptop."""
+    if not laptop:
+        return t('show.reason.no-route')
+    if laptop.get('state') == 'mismatch':
+        return t('show.reason.edited' if laptop.get('device_changes') else 'show.reason.mismatch')
+    try:
+        return t('show.reason.' + laptop.get('reason', 'unreachable'))
+    except KeyError:    # a reason this version no longer gives (a record left by another one)
+        return t('show.reason.copy-failed')
+
+
 _size = index_page.size_text
 
 
-def _server_line(server: dict, t) -> list[str]:
-    lines = [t('show.server', port=server['port'], pid=server.get('pid') or '?')]
+def _server_line(server: dict, t, *, address: bool = False) -> list[str]:
+    """What happened to the preview server; its loopback address only for `--status` (`address`)."""
+    lines = [t('show.server', port=server['port'], pid=server.get('pid') or '?')] if address else []
     if server.get('moved_from'):
         lines.append(t('show.port_moved', old=server['moved_from'], new=server['port'], config=config_path()))
     elif server.get('revived'):
@@ -2132,7 +2199,7 @@ def _server_line(server: dict, t) -> list[str]:
 def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = None) -> int:
     t = _translator()
     config = read_config()
-    cairn = cairn_register.Turn(state_dir(), t)      # set up (even when unusable): no laptop copy over ssh
+    cairn = cairn_register.Turn(state_dir(), t)
     root, entry, from_page = resolve_target(target)
     if name is not None and not NAME_RE.fullmatch(name):
         raise ShowError(f'--name {name!r}: use English letters, digits, ".", "_" or "-" (up to 64)')
@@ -2143,12 +2210,13 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             print('  ' + line, file=sys.stderr)
         return 3
     state = state_dir()
+    # On the person's own computer there is nothing to copy to: the preview address opens for them.
+    # With Cairn set up (even when unusable) there is no laptop copy over ssh, unless its setting keeps it.
+    laptop = None if _cairn_alone(cairn) or viewer.own_computer() else config.get('laptop')
     with _locked(state):
-        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')) and not cairn.on,
-                          asked=asked)
+        bundle = register(state, root, entry, name, files, from_page, laptop=bool(laptop), asked=asked)
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
-    laptop = None if cairn.on else config.get('laptop')
     index = None
     if laptop:
         def page(folders, laptop_dir, outcome):
@@ -2160,7 +2228,7 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
                                     lang=_language())
         try:
             result = copy_to_laptop(laptop, bundle, root, files, index=page)
-        except OSError:     # the copy could not even start: one line, and the links above still stand
+        except OSError:     # the copy could not even start: one line, and the hand-over still stands
             result = {'state': 'missing', 'reason': 'launch'}
         index = result.pop('index', None)
         result.setdefault('t', time.time())
@@ -2187,8 +2255,16 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
+    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched. So are a kept
+    # laptop copy's, whichever way it registers: a slow or stopped registration never holds its link back.
+    links_first = not as_json and (cairn.inbox is not None or cairn.store is not None and not _cairn_alone(cairn))
+    if links_first:
+        report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn,
+                          registered=False)
+        print('\n'.join(_server_line(server, t) + report['text']), flush=True)
     cairn.hand_over(bundle, root, files, asked, sys.modules[__name__])
-    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
+    if not links_first:
+        report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
     if as_json:
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
@@ -2196,7 +2272,11 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
                           **cairn.json()},
                          ensure_ascii=False, indent=1))
     else:
-        print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
+        if links_first:
+            for text in cairn.page_lines(bundle):
+                print('  ' + text)
+        else:
+            print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
         # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
@@ -2224,12 +2304,12 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
             raise ShowError(f'{ref}: no page handed over under that id, name or path')
     bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
     rows = read_log(state)
-    reports = [describe(b, server['port'], rows, t, cairn=cairn) for b in bundles]
+    reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True) for b in bundles]
     if as_json:
         print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
                           **cairn.json()}, ensure_ascii=False, indent=1))
         return 0
-    lines = _server_line(server, t) + cairn.head_lines()
+    lines = _server_line(server, t, address=True) + cairn.head_lines()
     for report in reports:
         lines += report['text']
     if not reports:

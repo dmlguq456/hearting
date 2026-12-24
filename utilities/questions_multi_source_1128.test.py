@@ -41,6 +41,11 @@ def _run(*argv):
     return code, out.getvalue(), err.getvalue()
 
 
+def _others_are_live():
+    """The other sessions of a case are running ones: the fixture has no process of theirs to show it."""
+    return mock.patch("human_gate_observation._session_liveness_probe", return_value=lambda *owner: "live")
+
+
 class SeveralQuestionsTest(unittest.TestCase):
     def setUp(self):
         from fixtures.message_questions import MessageQuestionFixture
@@ -176,7 +181,8 @@ class SeveralQuestionsTest(unittest.TestCase):
             self.f.consume(b, wire)
             self.assertEqual(json.loads(_run("close", b["id"], "--json")[1])["state"], "answered")
             other, _ = self.f.ask(sid="another-session", text="Not yours")
-            code, _out, err = _run("close", other["id"])
+            with _others_are_live():
+                code, _out, err = _run("close", other["id"])
             self.assertEqual((code, err.strip()), (2, "questions: question-not-in-this-session"))
         self.assertEqual(self.source(other)["lifecycle"], "open")
 
@@ -203,10 +209,11 @@ class SeveralQuestionsTest(unittest.TestCase):
 
         by_session, by_person = ask(asker, "Ownerless, a session closes it"), ask(asker, "Ownerless, a person does")
         other = {"CODEX_THREAD_ID": "0100000f-0000-7000-8000-000000000043"}
-        refused = (2, "", "questions: question-not-in-this-session")
+        refused = (2, "", "questions: question-owner-unverified (cannot tell whether the asking session "
+                          "has ended; try again shortly)")
         # The asker is not proved ended: nobody else closes its question.
         self.assertEqual(close(by_session["id"], **other), refused)
-        self.assertEqual(close(by_session["id"]), (2, "", "questions: question-caller-unknown"))
+        self.assertEqual(close(by_session["id"]), refused)
         end(asker)
         # A worker still cannot.
         self.assertEqual(close(by_session["id"], AGENT_DISPATCH_CHILD="1", **other),
@@ -480,8 +487,9 @@ console.log(JSON.stringify([block.summary().count,block.references().length,(lin
                         self.assertEqual(_run("ask", "C?")[0], 0)
                         self.assertIn(raw, [p.read_bytes() for p in
                                             path.parent.glob(path.name + ".broken-*")])
-                        for argv in (("close", b["id"]), ("close", other["id"])):
-                            self.assertEqual(_run(*argv)[::2], (2, "questions: question-not-in-this-session\n"))
+                        with _others_are_live():
+                            for argv in (("close", b["id"]), ("close", other["id"])):
+                                self.assertEqual(_run(*argv)[::2], (2, "questions: question-not-in-this-session\n"))
                 self.assertEqual(self.source(other)["lifecycle"], "open")
         path.write_bytes(kept)
         self.assertEqual(self.open_ids(), sorted([a["id"], b["id"]]))

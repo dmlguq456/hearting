@@ -523,7 +523,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     }
     const said=shown.join(', ').replace(/\s+/g,' ').trim();
     // This window's own reading keeps it from taking the answer: say so, in the words its messages carry.
-    const why=hold()==='screen-large'?text('hold_screen_large',''):'';
+    const why=text('hold_'+hold().replace(/-/g,'_'),'');
     return [span(text('sent','✓ answer sent'),'lvl_g'),...(said?[span(' · '),span(said,'loc_repo')]:[]),
       ...(why?[span(' · '),span(why,'dim')]:[])];
   }

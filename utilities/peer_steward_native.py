@@ -458,40 +458,27 @@ def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
 
 def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
                                           recipient_sid, record) -> bool:
-    """Reuse only the exact Claude transcript bound to the registered cwd.
+    """Reuse only the exact Claude transcript bound to the registered cwd (``row`` is None for a notice).
 
     The record is addressed to its registered parent (`storage_recipient`). When
     the effective recipient moved on (a `/clear` or resume gave a new SID) the
     registered parent's own transcript is still the place its exact receipt
     marker lives, so it is read too; a result the parent already took is not
-    delivered a second time to its successor.
+    delivered a second time to its successor. One the parent's model never answered
+    holds the record only while that conversation is still its recipient.
     """
-    cwd = str(row.metadata.get("parent_cwd") or "")
+    metadata = row.metadata if row is not None else {}
+    cwd = str(metadata.get("parent_cwd") or "")
     sessions = [recipient_sid]
     if storage_recipient and storage_recipient != recipient_sid:
         from dispatch_seat_handover import _registered_parent_harness
-        if _registered_parent_harness(row.metadata) == "claude":
+        if _registered_parent_harness(metadata) == "claude":
             sessions.append(storage_recipient)
-    runtime_home = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
     try:
-        from claude_project_dir import resolve_session_transcript
         from dispatch_recipient_receipt import (
-            claude_transcript_evidence, legacy_claude_receipt_bindings,
-            settle_native_receipt,
-        )
+            conversation_evidence, legacy_claude_receipt_bindings, settle_native_receipt)
         for session_id in sessions:
-            transcript, reason = resolve_session_transcript(
-                session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home) if os.path.isabs(cwd) else (None, None)
-            if transcript is None and reason is None:
-                # The transcript stays in the folder the session started in; a route it launched
-                # from a worktree names that worktree instead.
-                from tidy_transcripts import locate_transcript
-                transcript = locate_transcript("claude", session_id)
-            if transcript is None:
-                continue
-            evidence = claude_transcript_evidence(
-                transcript_path=transcript, session_id=session_id,
-                runtime_home=runtime_home)
+            evidence = conversation_evidence("claude", session_id, record, storage_recipient, cwd=cwd)
             if evidence is not None:
                 from dispatch_session_sweep import addressed_records
                 candidates, _count = addressed_records(
@@ -506,15 +493,28 @@ def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,
             outcome = settle_native_receipt(
                 root, storage_recipient, "claude", session_id, record, evidence,
                 acked_by=f"native-receipt:claude:{session_id}")
-            if outcome.get("received"):
+            if _holds_back(outcome, root, storage_recipient, record, "claude", session_id):
                 return True
         return False
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
 
 
+def _holds_back(outcome, root, storage, record, harness, sid) -> bool:
+    """Whether this look at ``sid``'s conversation keeps the record from being sent: its model has answered it, or
+    it is there unanswered and that session is still the one to read it. After a hand-off the receiver reads it."""
+    from dispatch_recipient_receipt import UNANSWERED, WAITING
+    if not outcome.get("received") or outcome.get("reason") not in {UNANSWERED, WAITING}:
+        return bool(outcome.get("received"))
+    from dispatch_seat_handover import record_recipient_binding
+    from dispatch_session_sweep import record_jobs
+    return record_recipient_binding(record, storage, harness=harness,
+                                    jobs=record_jobs(Path(root), record)) == (harness, sid)
+
+
 def received_by_a_holder(root, storage, record, jobs) -> bool:
-    """Whether this completion must not be sent (again): a session that held its job has it. It is then settled.
+    """Whether this record must not be sent (again): a session that held its job has it. It is settled once that
+    session's model has answered. A notice or a question is looked for in its present recipient's conversation.
 
     The record is looked for where that session keeps its own, by its harness and not the asking carrier's: a
     receiver, of any harness, may look before the session that handed the route on does. A copy its Codex queue
@@ -522,10 +522,17 @@ def received_by_a_holder(root, storage, record, jobs) -> bool:
     very moment counts as there, and the next look finds it read. What cannot be looked up proves nothing.
     """
     from dispatch_completion_join import JoinContractError, current_attempt_row
-    from dispatch_seat_handover import _effective, job_sessions
-    from dispatch_session_sweep import is_completion_record
+    from dispatch_seat_handover import _effective, job_sessions, record_recipient_binding
+    from dispatch_session_sweep import _recipient_harness, is_completion_record
+    if not is_completion_record(record):
+        try:
+            pair = record_recipient_binding(record, storage, jobs=jobs,
+                                            harness=_recipient_harness(record.get("recipient_kind") or "") or "")
+            return pair is not None and pair[0] != "codex" and _has_completion(root, storage, None, record, jobs, *pair)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            return False
     try:
-        row = current_attempt_row(Path(jobs), record["attempt_ids"][0]) if is_completion_record(record) else None
+        row = current_attempt_row(Path(jobs), record["attempt_ids"][0])
     except JoinContractError:
         row = None
     if row is None:
@@ -547,27 +554,22 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
     import codex_queue_delivery
     import dispatch_pending_delivery as pending
     from dispatch_recipient_receipt import (
-        MARKER_RE, SOURCE_BY_HARNESS, delivered_in, receipt_marker, settle_native_receipt)
+        MARKER_RE, SOURCE_BY_HARNESS, conversation_evidence, delivered_in, receipt_marker, settle_native_receipt)
     from dispatch_seat_handover import record_recipient_binding
     from peer_obligations import ObligationStore
     if harness == "claude":
         return _settle_claude_native_dispatch_receipt(root, storage, row, sid, record)
-    if harness == "opencode":
-        from attempt_view import normalize_opencode_db_row
-        from opencode_runtime import read_session_parts
-        stored = read_session_parts(sid)
-        texts = [event["part"].get("text") or "" for part in stored["parts"]
-                 for event in normalize_opencode_db_row(part, stored["generation"]) if event["type"] == "user"]
-    elif harness == "codex":
+    if harness == "codex":
         from codex_queue_dispatch import resolve_queue_socket
         socket = resolve_queue_socket()
         texts = codex_queue_delivery.received_texts(socket, sid, record["delivery_id"])
+        evidence = {"harness": harness, "session_id": sid, "source": SOURCE_BY_HARNESS[harness],
+                    "bindings": delivered_in(texts, record, storage)}
     else:
-        return False
-    evidence = {"harness": harness, "session_id": sid, "source": SOURCE_BY_HARNESS[harness],
-                "bindings": delivered_in(texts, record, storage)}
-    if settle_native_receipt(root, storage, harness, sid, record, evidence,
-                             acked_by=f"native-receipt:{harness}:{sid}")["received"]:
+        evidence = conversation_evidence(harness, sid, record, storage)
+    outcome = settle_native_receipt(root, storage, harness, sid, record, evidence,
+                                    acked_by=f"native-receipt:{harness}:{sid}")
+    if _holds_back(outcome, root, storage, record, harness, sid):
         return True
     if harness != "codex":
         return False

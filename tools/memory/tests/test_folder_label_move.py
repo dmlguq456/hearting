@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -54,8 +55,8 @@ class LabelledFolders:
         for name in names or self.folders:
             (self.folders[name] / MARK).write_text(text + "\n", encoding="utf-8")
 
-    def _add(self, name, body, **options):
-        return self._written_id(self._ok(name, "add", "durable", "decision", body, "--headline", body, **options))
+    def _add(self, name, body, *args, **options):
+        return self._written_id(self._ok(name, "add", "durable", "decision", body, "--headline", body, *args, **options))
 
     def _sees(self, name, rid, word, **options):
         return rid in self._ok(name, "recall", word, **options).stdout
@@ -200,17 +201,94 @@ class FolderLabelMoveTest(LabelledFolders, unittest.TestCase):
         git(folder, "init")
         self.assertEqual(self._keys(folder), ["id:" + LABEL] * 2)
         git(folder, "remote", "add", "origin", "https://example.invalid/team/talk.git")
-        self.assertFalse(self._sees("a", old_id, "orchid"))
+        self.assertTrue(self._sees("a", old_id, "orchid"))      # read under the label (test_folder_label_address.py)
+        self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {"id:" + LABEL})
         receipt = self._move()
         self.assertEqual([(item["from"], item["record_count"]) for item in receipt["migrations"]],
                          [("id:" + LABEL, 2)])
         self.assertEqual(receipt["to"], "git:example.invalid/team/talk")
+        self.assertEqual({self._names()[rid] for rid in (old_id, sub_id)}, {receipt["to"]})
         for rid in (old_id, sub_id):
             self.assertTrue(self._sees("a", rid, "orchid"))
         self._ok("a", "reinforce", sub_id)
         self._add("a", "orchid catering is ordered for forty people")
         self._exchange()
         self.assertEqual(self._records("a"), self._records("b"))
+
+    def _address(self, folder, name="talk"):
+        git(folder, "init")
+        git(folder, "remote", "add", "origin", f"https://example.invalid/team/{name}.git")
+        return f"git:example.invalid/team/{name}"
+
+    def _raw(self, body, folder):
+        """A record as releases before this one stored `--cwd-origin <path>`: under the path itself."""
+        script = ("import sys\nsys.path.insert(0,sys.argv[1])\nimport mem\n"
+                  "print(mem.write_record('durable','project','decision',sys.argv[2],cwd_origin=sys.argv[3],quiet=True))")
+        result = subprocess.run([sys.executable, "-c", script, str(fixtures.MEMORY_DIR), body, str(folder)], cwd=self.root,
+                                env=self._environment("a"), text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip().splitlines()[-1]
+
+    def test_path_names_reach_the_address_of_an_unlabelled_repository(self):
+        folder = self.folders["a"]
+        top_id = self._add("a", "orchid budget was approved for the talk")
+        sub_id = self._add("a", "orchid venue changed to the second hall", cwd=folder / "2026.12")
+        raw_id = self._raw("orchid was stored under the path as written", folder)
+        other = self._add("a", "orchid belongs to another folder entirely", cwd=self.root / "cloud")
+        address = self._address(folder)
+        self.assertFalse(self._sees("a", top_id, "orchid"))
+        plan = self._ok("a", "reattribute", "--folder").stdout
+        for old in (folder, path_name(folder), path_name(folder / "2026.12")):
+            self.assertIn(f"planned: 1 records from {old}", plan)
+        self.assertNotIn(path_name(self.root / "cloud") + " ", plan)
+        result = self._ok("a", "reattribute", "--folder", "--apply").stdout
+        self.assertIn("applied: 3 records from id:address-", result)
+        undo = re.search(r"undo: mem reattribute --undo (.*)", result).group(1).split()
+        self.assertEqual(len(undo), 1)                    # the way back ends at the name between the two moves
+        self.assertEqual(self._move()["state"], "no-op")
+        for rid in (top_id, sub_id, raw_id):
+            self.assertTrue(self._sees("a", rid, "orchid"))
+            self.assertEqual(self._names()[rid], address)
+        self.assertFalse(self._sees("a", other, "orchid"))
+        self._ok("a", "reinforce", top_id)
+        self._exchange()
+        self.assertEqual(self._records("a"), self._records("b"))
+
+    def test_the_way_back_from_an_address_can_be_taken_and_repeated(self):
+        folder = self.folders["a"]
+        rid = self._add("a", "orchid budget was approved for the talk")
+        address = self._address(folder)
+        last = self._move()["migrations"][-1]
+        self.assertEqual((last["to"], last["record_count"]), (address, 1))
+        self._ok("a", "reattribute", "--undo", last["migration_id"])
+        self.assertEqual(self._names()[rid], last["from"])
+        self.assertEqual([item["from"] for item in self._move()["migrations"]], [last["from"]])
+        self.assertTrue(self._sees("a", rid, "orchid"))
+        self._exchange()
+        self.assertEqual(self._records("a"), self._records("b"))
+
+    def test_a_copy_that_gains_an_address_leaves_the_memories_with_the_original(self):
+        folder, copy = self.folders["a"], self.root / "copy of the talk"
+        self._label(LABEL, "a")
+        rid = self._add("a", "orchid budget was approved for the talk")
+        shutil.copytree(folder, copy)
+        self._address(copy)
+        self._ok("a", "recall", "orchid", cwd=copy)
+        self._add("a", "orchid catering is ordered for the copy", cwd=copy)
+        self._ok("a", "sync", "--json", remote=True, cwd=copy)
+        self.assertEqual(self._names()[rid], "id:" + LABEL)
+        self.assertTrue(self._sees("a", rid, "orchid"))
+
+    def test_a_folder_named_by_its_path_is_stored_for_its_project(self):
+        self._label(LABEL, "a")
+        repo = self.root / "repo"
+        repo.mkdir()
+        address = self._address(repo, "tool")
+        gone = self.root / "gone folder"
+        for value, name in ((self.folders["a"] / "2026.12", "id:" + LABEL), (repo, address), (gone, path_name(gone)),
+                            ("./repo", address), ("..", path_name(self.root.parent)), ("id:some-label", "id:some-label")):
+            rid = self._add("a", f"orchid note for {name} by {value}", "--cwd-origin", str(value), cwd=self.root)
+            self.assertEqual(self._names()[rid], name)
 
     def test_command_arguments_that_do_not_belong_together_are_refused(self):
         for args in ((), ("some-id", "--folder"), ("some-id", "--apply"), ("--undo", "0" * 64, "--from", "-x")):

@@ -13,6 +13,7 @@ ROOT=P.parent.parent
 sys.path.insert(0,str(P.parent))
 sys.path.insert(0,str(ROOT/"tools"))
 from fixture_processes import reap, unique_attempt_id  # noqa: E402
+from fixtures.host_scan import scan_only  # noqa: E402
 import dispatch_contract as D
 import dispatch_contract_process as PROC
 from replica_batch_contract import build_manifest
@@ -2345,6 +2346,8 @@ class DispatchContractTest(unittest.TestCase):
      self.assertEqual((meta["pid"],meta["pid_start"]),
                       (str(proc.pid),identity["pid_start"]))
      self.assertEqual(meta["owner_identity_lineage"],"99999999:100")
+     # The first leader's row named no user namespace, so its descendants may live in another one.
+     self.assertEqual(meta["launch_user_ns"],"")
      self.assertEqual(meta["launch_claimed"],"1")
      self.assertEqual(meta["summary_owner"],"dispatch-v1")
      self.assertEqual(D.attempt_identity_lineage(meta),
@@ -2401,7 +2404,8 @@ class DispatchContractTest(unittest.TestCase):
  def test_concurrent_respawn_claims_publish_one_new_identity(self):
   with tempfile.TemporaryDirectory() as td:
    jobs=Path(td)/"jobs.log";attempt="att-owner-respawn-race"
-   jobs.write_text(self._respawn_owner_row(jobs,attempt)+"\n")
+   here=os.readlink("/proc/self/ns/user")
+   jobs.write_text(self._respawn_owner_row(jobs,attempt)+f",launch_user_ns={here}\n")
    children=[];results=[];errors=[]
    def spawn(gate_fd):
     child=subprocess.Popen(
@@ -2430,6 +2434,7 @@ class DispatchContractTest(unittest.TestCase):
     self.assertEqual(len(errors),1)
     meta=D.parse_registry_metadata(jobs.read_text().splitlines()[0].split("\t",5)[5])
     self.assertEqual(meta["owner_identity_lineage"],"99999999:100")
+    self.assertEqual(meta["launch_user_ns"],here)   # both leaders ran in this one
    finally:
     for child in children:
      if child.poll() is None:child.kill()
@@ -2504,6 +2509,7 @@ class DispatchContractTest(unittest.TestCase):
     meta=D.parse_registry_metadata(jobs.read_text().splitlines()[1].split("\t")[5])
     self.assertEqual(D._recorded_launch_cgroup(meta),("/x/session-1.scope","cgroup:[9]"))
     self.assertEqual(meta["launch_cgroup_ns"],"cgroup:[9]")
+    self.assertEqual(meta["launch_user_ns"],os.readlink("/proc/self/ns/user"))
    finally:
     for proc in (child,parent):
      if proc is not None and proc.poll() is None:proc.kill()
@@ -3803,6 +3809,19 @@ class DispatchContractTest(unittest.TestCase):
   with controlled_process_scope(jobs):
    D.completion_marker_gate(str(path),"execute","start",Path(td),jobs,
                             registry_lines=lines,attempt_id=attempt)
+
+ # A launch asks this gate several times and the registry holds other routes' rows by the ten
+ # thousand: only rows carrying the route's id are parsed.
+ def test_sibling_gate_parses_only_the_routes_own_rows(self):
+  import dispatch_contract_gates as gates
+  lines=["2026-08-07T00:00:00Z\tdone\t/repo\t/wt\texecute\t"
+         f"route_id=rt-other-{n},route_node=execute,attempt_id=att-other-{n}" for n in range(500)]
+  lines.append("2026-08-07T00:00:00Z\topen\t/repo\t/wt\texecute\t"
+               "route_id=rt-sibling-gate,route_node=plan,attempt_id=att-own-plan")
+  with mock.patch.object(gates,"parse_registry_metadata",wraps=gates.parse_registry_metadata) as parse:
+   gates._sibling_attempt_gate({"route_id":"rt-sibling-gate"},"execute",Path("/unused"),
+                               registry_lines=lines,attempt_id="att-own-new")
+  self.assertEqual(parse.call_count,1)
 
  # A-P2. A sibling attempt whose row was closed by a false death verdict, but
  # whose tagged descendant is still running, stops the launch before any spawn.
@@ -5643,11 +5662,8 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
                   attempt_id=unique_attempt_id("att-younger-ancestor"),launch_lifecycle="detached")
   proc.terminate();proc.wait(timeout=5)
   self.other=unique_attempt_id("att-other-task")
-  self.own=set()     # this test's processes, all that a scan here finds: a shared host runs other tasks' denied ones
-  listed=Path.iterdir
-  patcher=mock.patch.object(Path,"iterdir",lambda path:(
-   entry for entry in listed(path) if str(path)!="/proc" or not entry.name.isdigit() or int(entry.name) in self.own))
-  patcher.start();self.addCleanup(patcher.stop)
+  self.own=set()     # this test's processes
+  scan_only(self,self.own)
   time.sleep(0.05)   # every chain below is born at a later clock tick than this attempt
 
  @contextlib.contextmanager
@@ -5924,22 +5940,18 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
   self.assertLessEqual(set(unnamed),set(found),found)
 
 
-class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
- """A same-UID process whose environment cannot be read is outside the attempt when it runs in a
- systemd service unit disjoint from the cgroup recorded at launch; anything else stays unverifiable."""
-
- LAUNCH="/user.slice/user-1000.slice/session-7.scope"
- NS="cgroup:[4026531835]"
- DBUS="/user.slice/user-1000.slice/user@1000.service/dbus.service"
+class DeniedLateProcess(unittest.TestCase):
+ """An ended attempt beside one same-UID process born after it whose environment cannot be read."""
 
  def setUp(self):
   proc=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],start_new_session=True)
   self.plain=dict(D.process_launch_identity(proc.pid),pgid=str(proc.pid),
                   attempt_id=unique_attempt_id("att-launch-cgroup"),launch_lifecycle="detached")
   proc.terminate();proc.wait(timeout=5)
-  self.recorded=dict(self.plain,**D.launch_cgroup_values(self.LAUNCH,self.NS))
   self.late=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])
   self.addCleanup(self.late.wait,5);self.addCleanup(self.late.terminate)
+  self.own={self.late.pid}
+  scan_only(self,self.own)
 
  def denied(self):
   real=Path.read_bytes
@@ -5950,17 +5962,17 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
    return real(path)
   return mock.patch.object(Path,"read_bytes",read_bytes)
 
- def cgroup(self,path):
+ def shown(self,name,content):
+  """What `/proc/<late>/<name>` reads as: a text, or an error to raise."""
   real=Path.read_text
-  target=f"/proc/{self.late.pid}/cgroup"
+  target=f"/proc/{self.late.pid}/{name}"
   def read_text(p,*args,**kwargs):
    if str(p)==target:
-    return f"0::{path}\n"
+    if isinstance(content,Exception):
+     raise content
+    return content
    return real(p,*args,**kwargs)
   return mock.patch.object(Path,"read_text",read_text)
-
- def same_ns(self,namespace=None):
-  return patch_split(D,"process_cgroup_namespace_identity",return_value=namespace or self.NS)
 
  def probes(self,metadata):
   """Single-shot and batch answers for the same row."""
@@ -5974,6 +5986,25 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
   probe=self.probes(metadata)
   self.assertEqual((probe.state,probe.reason),
                    ("unverifiable",f"procfs-environ:{self.late.pid}:same-uid-unobservable"))
+
+
+class LaunchCgroupDeniedEnvironTest(DeniedLateProcess):
+ """A same-UID process whose environment cannot be read is outside the attempt when it runs in a
+ systemd service unit disjoint from the cgroup recorded at launch; anything else stays unverifiable."""
+
+ LAUNCH="/user.slice/user-1000.slice/session-7.scope"
+ NS="cgroup:[4026531835]"
+ DBUS="/user.slice/user-1000.slice/user@1000.service/dbus.service"
+
+ def setUp(self):
+  super().setUp()
+  self.recorded=dict(self.plain,**D.launch_cgroup_values(self.LAUNCH,self.NS))
+
+ def cgroup(self,path):
+  return self.shown("cgroup",f"0::{path}\n")
+
+ def same_ns(self,namespace=None):
+  return patch_split(D,"process_cgroup_namespace_identity",return_value=namespace or self.NS)
 
  def test_a_denied_process_inside_the_launch_cgroup_stays_unverifiable(self):
   for path in (self.LAUNCH,self.LAUNCH+"/sub"):
@@ -6015,6 +6046,7 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
  def test_a_readable_tag_still_wins_over_a_service_cgroup(self):
   with ready_tagged_process(self,self.recorded["attempt_id"]) as tagged, \
        self.denied(),self.cgroup(self.DBUS),self.same_ns():
+   self.own.add(tagged.pid)
    verdict=D.attempt_process_quiescence(self.recorded,terminal_receipt=True)
    self.assertEqual((verdict.state,verdict.reason,verdict.pid),("live","attempt-descendant-live",tagged.pid))
 
@@ -6036,6 +6068,53 @@ class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
   self.assertGreater(len(reads),1)
   self.assertEqual((probe.state,probe.reason),
                    ("unverifiable",f"procfs-environ:{self.late.pid}:same-uid-unobservable"))
+
+
+class LaunchUserNamespaceDeniedEnvironTest(DeniedLateProcess):
+ """A same-UID process whose environment cannot be read is outside the attempt when it lives outside
+ the user namespace the attempt was launched in, and only if this observer is in that same one. `quiescence_lineage_fact.test.py` U1-U3 runs it under a real bwrap."""
+
+ HERE="user:[4026533507]"
+ OUTSIDE="         0 4294967295 4294967295\n"   # the initial namespace, read from one that maps one id
+
+ def setUp(self):
+  super().setUp()
+  self.recorded=dict(self.plain,launch_user_ns=self.HERE)
+
+ def uid_map(self,text):
+  return self.shown("uid_map",text)
+
+ def observer_in(self,namespace):
+  return patch_split(D,"process_user_namespace_identity",return_value=namespace)
+
+ def test_a_process_outside_the_namespace_of_launch_and_observer_is_not_a_descendant(self):
+  for text in (self.OUTSIDE,"0 1000 1\n1 4294967295 65536\n"):
+   with self.subTest(uid_map=text),self.denied(),self.uid_map(text),self.observer_in(self.HERE):
+    self.assertEqual(self.probes(self.recorded).state,"empty")
+    self.assertEqual(D.attempt_process_quiescence(self.recorded,terminal_receipt=True).state,"quiescent")
+
+ def test_a_launch_recorded_elsewhere_or_nowhere_keeps_todays_answer(self):
+  with self.denied(),self.uid_map(self.OUTSIDE):
+   with self.observer_in(self.HERE):
+    self.unverifiable(self.plain)
+    self.unverifiable(dict(self.recorded,launch_user_ns=""))
+    self.unverifiable(dict(self.recorded,launch_user_ns="user:[4026531837]"))
+   with self.observer_in(""):   # an observer that cannot name its own namespace
+    self.unverifiable(dict(self.recorded,launch_user_ns=""))
+    self.unverifiable(self.recorded)
+
+ def test_a_process_that_may_be_inside_stays_unverifiable(self):
+  for text in ("1000 1000 1\n","0 1000 1\n","","malformed\n",PermissionError(errno.EACCES,"denied"),
+               FileNotFoundError(errno.ENOENT,"gone")):
+   with self.subTest(uid_map=text),self.denied(),self.uid_map(text),self.observer_in(self.HERE):
+    self.unverifiable(self.recorded)
+
+ def test_a_readable_tag_still_wins(self):
+  with ready_tagged_process(self,self.recorded["attempt_id"]) as tagged, \
+       self.denied(),self.uid_map(self.OUTSIDE),self.observer_in(self.HERE):
+   self.own.add(tagged.pid)
+   verdict=D.attempt_process_quiescence(self.recorded,terminal_receipt=True)
+   self.assertEqual((verdict.state,verdict.reason,verdict.pid),("live","attempt-descendant-live",tagged.pid))
 
 
 class CancellationReceiptWedgeTest(unittest.TestCase):

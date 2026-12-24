@@ -157,7 +157,8 @@ Manual and idle tidy end the same way: one native `/compact` in the same session
 for Claude, Codex and OpenCode alike. No tidy types `/clear` or `/new`, so the
 session id, its Fleet number, its supervisor role, its native background agents
 and its pending completion notices stay where they are, and the earlier
-conversation stays visible above the compaction. Inside herdr or tmux, `enqueue`
+conversation stays visible above the compaction. Inside herdr or tmux, or in any
+terminal when the session runs inside the Hearting session shell, `enqueue`
 also books that compaction for the calling window (`utilities/session_tidy_clear.py`,
 a detached helper that never waits for the memory tidy): once the turn has ended
 and the window is idle, `utilities/peer-steward.py clear` types `/compact` once,
@@ -166,7 +167,13 @@ notifications do not count), no form is open and the input box reads as empty.
 The compaction counts as confirmed only from that session's own native history
 after the claim (Claude's `compact_boundary` row, Codex's `compacted` row, or the
 session's PostCompact/compaction ledger row); a screen label or transport ACK is
-not evidence. The PostCompact of a booked compaction writes no card and queues
+not evidence. A window with no Herdr or tmux pane is typed by the shell itself
+(`utilities/session_tidy_shell.py`): the same request that types a peer message,
+accepted only while the native rests with an empty box and no unsettled key, with a
+draft put away counting as a draft. The shell reads the text from the booking, and a
+request it refuses types nothing, so the booking is looked at again. Claude's
+continue goes in the same way; Codex and OpenCode keep their own carriers. Rest-time
+(idle) booking still needs a pane or an exact-native seat. The PostCompact of a booked compaction writes no card and queues
 no second memory tidy. A panel host that gives no answer to the screen request
 (`shell-no-answer`, as while it is replaced) is asked again for about a minute (12 looks, 5 seconds
 apart) before the booking ends with that reason; a host that is gone for good answers the same, so the
@@ -175,7 +182,7 @@ While the shell's own screen holds the keys (`shell-editor-open`: settings, the 
 or a question), a manual booking waits inside its expiry and asks every 15 seconds; `/compact`
 goes in once the screen closes, under the same checks, and a screen that outlasts the booking
 ends it with the one result line naming that screen.
-A manual pane booking uses the same retry when the screen cannot be read
+A manual pane or shell booking uses the same retry when the screen cannot be read
 (`screen-unknown`), rechecking the booking and screen at each attempt. When an
 exact-native seat outside the Hearting shell cannot read its screen, the result
 line says the seat is outside the shell. After a confirmed compaction a manual booking asks
@@ -221,8 +228,8 @@ its claim, the row stays with its carrier and the result line says it cannot be
 taken back and may arrive with the next turn. A continue claim that wrote
 nothing ends `released` in the ledger, even after a cancel or a newer booking,
 and a later settle keeps it so, so the person's own `이어서해` counts as their
-prompt. Outside herdr or tmux the session prints the manual `/compact`
-command. A handoff compacts only the calling window, never the target, and that
+prompt. With no herdr or tmux pane and no Hearting shell window the session prints
+the manual `/compact` command. A handoff compacts only the calling window, never the target, and that
 window does not continue from a card marked as handed off; failed delivery
 preserves the card for normal continuation.
 
@@ -335,7 +342,7 @@ composer and no open form, leaving its cell and name to the successor. The
 successor replies with its accept command's `say=` line, which says why an old
 window is still open; it closes by itself once that clears. If work arrives
 first, run the same command again: the same successor gets the newer card, or a
-new one starts if its window was closed. A failed start or a successor closed
+new one starts if its window was closed or refused the card. A failed start or a successor closed
 first leaves this session open. `--from <세션> --kind <하네스>` does the same for
 a session a supervisor or user names.
 
@@ -359,14 +366,18 @@ The stored card is the complete merged card either way.
 The memory worker of a tidy also links new and changed records to existing
 topics and related records, and classifies up to 20 unclassified records of the
 last 21 days, oldest first (memory-system D-90). Topics and candidate links the
-worker infers stay in this machine's local classification table of memory.db;
+worker infers stay in this machine's local classification tables of memory.db,
+and so do the parts it files records under where the user listed the project's
+parts (`tools/memory/README.md`, "Parts of a project");
 records, exchange and delivery do not change, and `mem tidy-undo <batch>
 --classification-only` removes one batch's classification alone. Older
 unclassified records are classified only on an explicit
 `hearting run session_tidy structure` (memory-system D-91): `--dry-run` shows
 the count, `--batches N`/`--batch-size N` (at most 40) set the scope, `--list`
 shows this project's batches with their undo commands, and a worker session is
-refused. Each batch prints one line with `mem tidy-undo <batch>`.
+refused. Each batch prints one line with `mem tidy-undo <batch>`. With a list of
+parts, the records without a topic come first and get both; the others then get
+their part alone.
 
 ### Card Format
 
@@ -437,7 +448,7 @@ continues to apply. Old nine-section cards remain readable, including `관련`,
 The 2,400-byte injection remains a preview with its full-card location and uses
 complete lines too; this changes neither its event nor idle scheduling/compaction.
 
-Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, replays the existing logical record, and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
+Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, records the logical transfer (a replay reuses that record), and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged.
 
 The same-seat snapshot carries already valid steward evidence and unresolved exact watch
 references separately from registered bindings, including when the binding list is empty.
@@ -529,12 +540,12 @@ Only a valid current typed cross-seat handoff receives the existing explicit
 read-and-accept command. It is not user approval and does not change registered
 completion identity; mere delivery never accepts the handoff.
 
-Logical handoff records the explicitly requested transfer by the current holder — run by that session itself or by a supervisor or user that names it with `--from` — independently of card delivery, explicit receiver acceptance and physical retirement. A missing card or pane does not discard that relation. Never send empty context or infer acceptance from delivery. Retire waits for preserved context and an exact physical lifetime; native acceptance may succeed with `retire=deferred`. `--from` selects an observed live session as the source; the sealed sender is that observed session, and the actual executor is recorded only as informational `relayed_by`. `--harness` selects the source caller; the shared target resolver determines the receiver harness.
+The transfer the current holder explicitly requested — run by that session itself or by a supervisor or user that names it with `--from` — is recorded when the receiver explicitly accepts the card, independently of physical retirement. A card that is refused, not delivered or not accepted yet has handed nothing on: the holder keeps its seat, its running work and their completions. A missing pane does not hold the record back. Never send empty context or infer acceptance from delivery. Retire waits for preserved context and an exact physical lifetime; native acceptance may succeed with `retire=deferred`. `--from` selects an observed live session as the source; the sealed sender is that observed session, and the actual executor is recorded only as informational `relayed_by`. `--harness` selects the source caller; the shared target resolver determines the receiver harness.
 
 Current recipient interpretation uses the shared qualified ledger graph, including
 logical-session and physical-seat rows. Exact job bindings take precedence; only
-confirmed tidy edges advance a holder without another binding. Card delivery,
-explicit acceptance and physical retirement remain separate from this logical
+confirmed tidy edges advance a holder without another binding. Card delivery
+and physical retirement remain separate from this logical
 record. An unreadable graph waits with the existing controller and preserves
 the original storage and receipt identities.
 

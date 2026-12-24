@@ -6,6 +6,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import datetime
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from helpers import MEMORY_DIR, git, init_bare, load_module
 
@@ -1014,6 +1016,77 @@ assert calls[0] >= 2, calls
     def test_explicit_sync_expires_only_what_the_peers_left(self):
         self._check_expiry_follows_the_peers("mem.sync(json_output=True)", 0)
 
+    # A release that deletes every expired working record, also one an older record was replaced by.
+    BEFORE_KEEPING = "setattr(mem, '_kept_replacements', lambda con: set())"
+
+    def _on_day(self, name, offset, *calls):
+        """``calls`` on the day ``offset`` days after the working records of this test expire."""
+        date = (datetime.date.today() + datetime.timedelta(days=21 + offset)).isoformat()
+        return self._after_expiry(name, f"[setattr(mem, 'today', lambda: {date!r}), {', '.join(calls)}][-1]")
+
+    def _replaced_by_a_working_record(self):
+        ids = []
+        for tier in ("durable", "working"):
+            added = self._mem("a", "add", tier, "lesson", f"{tier} wording of one plan")
+            self.assertEqual(added.returncode, 0, added.stderr)
+            ids.append(self._written_id(added))
+        self.assertEqual(self._mem("a", "supersede", ids[0], "--by", ids[1]).returncode, 0)
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+        return ids
+
+    def _assert_chain_kept(self, ids):
+        for name in "ab":
+            connection = sqlite3.connect(self.stores[name] / "memory.db")
+            try:
+                self.assertEqual(connection.execute(
+                    "SELECT id,tier,status,superseded_by FROM records ORDER BY tier,status DESC").fetchall(),
+                    [(ids[0], "durable", "superseded", ids[1]), (ids[1], "durable", "active", None)], name)
+                self.assertEqual(connection.execute(
+                    "SELECT COUNT(*) FROM sync_conflicts WHERE resolved_by IS NULL").fetchone()[0], 0)
+            finally:
+                connection.close()
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_a_kept_replacement_reaches_an_older_release_before_it_expires(self):
+        ids = self._replaced_by_a_working_record()
+        self.assertEqual(self._on_day("a", -1, self.EXPIRING), [True, None])
+        self.assertEqual(self._on_day("b", 1, self.BEFORE_KEEPING, self.EXPIRING), [True, None])
+        self.assertEqual(self._on_day("a", 2, self.EXPIRING), [True, None])
+        self._assert_chain_kept(ids)
+        self.assertEqual(self._blocked_results("a") + self._blocked_results("b"), [])
+
+    def test_an_older_release_that_deleted_it_unreached_does_not_take_it_away(self):
+        ids = self._replaced_by_a_working_record()
+        self.assertEqual(self._on_day("a", -1, self.EXPIRING), [True, None])
+        remote, self.remote = self.remote, self.root / "missing-remote.git"
+        try:
+            self._on_day("b", 1, self.BEFORE_KEEPING, self.EXPIRING)
+        finally:
+            self.remote = remote
+        self.assertEqual([row[0] for row in self._rows("b")], [ids[0]])
+        for name in "bab":
+            self._on_day(name, 2, self.BEFORE_KEEPING if name == "b" else "None", self.EXPIRING)
+        self._assert_chain_kept(ids)
+        # The voided deletion is reported until the next change of that record, which settles it.
+        self.assertEqual(self._blocked_results("a"), ["blocked"])
+        self.assertEqual(self._mem("a", "reinforce", ids[1]).returncode, 0)
+        for name in "ab":
+            self.assertEqual(self._sync(name)["status"], "remote-confirmed")
+            self.assertEqual(self._blocked_results(name), ["blocked-resolved"])
+
+    def test_two_devices_that_keep_it_on_different_days_agree(self):
+        ids = self._replaced_by_a_working_record()
+        remote, self.remote = self.remote, self.root / "missing-remote.git"
+        try:
+            self._on_day("a", -2, self.EXPIRING)
+            self._on_day("b", 0, self.EXPIRING)
+        finally:
+            self.remote = remote
+        for name in "aba":
+            self.assertEqual(self._on_day(name, 1, self.EXPIRING), [True, None])
+        self._assert_chain_kept(ids)
+
     def _check_overlap_settles(self):
         for name in "ba":
             self.assertEqual(self._after_expiry(name, self.EXPIRING), [True, None])
@@ -1048,6 +1121,16 @@ assert calls[0] >= 2, calls
         self.assertEqual((status["reason"], status["exit_code"]), ("local-phase-failed", 2))
         self.assertEqual(status["phases"]["lifecycle"], "failed")
         self.assertEqual(status["phases"]["remote-push"], "not-reached")
+
+    def test_a_join_counts_unread_operations_as_not_received(self):
+        # A newer device's operations this release cannot read were "joined (ok)" beside a missing memory.
+        mem = load_module("mem")
+        folded = {"phases": {"remote-fold": "ok"}, "quarantine_ids": [], "deferred_ids": []}
+        for status, received in (({}, True), ({"reason": "blocked-operations"}, True), ({"phases": {}}, False),
+                                 ({"quarantine_ids": ["a" * 64]}, False), ({"deferred_ids": ["b" * 64]}, False)):
+            with self.subTest(status=status), mock.patch.object(mem, "_sync_locked", return_value=1), \
+                    mock.patch.object(mem, "_LAST_SYNC_STATUS", {**folded, **status}):
+                self.assertIs(mem._join_exchange()["received"], received)
 
     def _assert_access_dates_follow_the_fold(self, name):
         mem, protocol = load_module("mem"), load_module("protocol_v2")
@@ -1247,6 +1330,24 @@ assert calls[0] >= 2, calls
             self.assertEqual(self._sync(name)["status"], "remote-confirmed")
             self.assertEqual([row[0] for row in self._rows(name)], sorted((received, written)))
         self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_a_write_during_the_readiness_check_does_not_refuse_the_exchange(self):
+        self._written_id(self._mem("a", "add", "durable", "lesson", "held before the check"))
+        checked = subprocess.run(
+            [sys.executable, "-c",
+             f"import subprocess, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem, protocol_v2, sync_v2\n"
+             "fold = protocol_v2.fold_operations\n"
+             "def busy(operations):\n"
+             f"    subprocess.run([sys.executable, {str(MEMORY_DIR / 'mem.py')!r}, 'add', 'durable', 'lesson',\n"
+             "                    'written while the check folds'], check=True, stdout=subprocess.DEVNULL)\n"
+             "    return fold(operations)\n"
+             "protocol_v2.fold_operations = busy\n"
+             "con = mem.get_con()\n"
+             "print(sync_v2.remote_readiness(con)['reason'], con.in_transaction)\n"],
+            cwd=self.project, env=self._environment("a", remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(checked.stdout.split(), ["None", "False"], checked.stderr)
+        self.assertEqual(len(self._rows("a")), 2)
 
     def test_supersede_merge_delete_and_restore_converge(self):
         source = self._mem(

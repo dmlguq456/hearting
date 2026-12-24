@@ -242,7 +242,10 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-_READERS = 8  # they wait for the file server: more of them only raise the machine's load
+# They wait for the file server. Opens a second there (2026-12-24): 13,700 with 8, 24,000 with 16,
+# 36,700 with 32, and 29,900 with 64, where another process's open takes three times as long.
+# 16, so that two scans at once stay at 32.
+_READERS = 16
 
 
 def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
@@ -1030,13 +1033,37 @@ def _artifact_index_observation(root: Path, *, cycle_id: str | None = None,
         routes_valid=observed.routes_valid if route_key is not None else True)
 
 
-def list_cycle_records(root: Path, *, route_ids=None) -> List[Dict[str, Any]]:
+def cycle_records_before_lock(root: Path) -> Dict[str, Tuple[int, Dict[str, Any]]]:
+    """Every cycle record with the inode its name had, for `list_cycle_records(prior=...)`.
+
+    Read before the admission lock is taken: a root holds thousands of these files."""
+    directory = producer_dir(root) / "cycles"
+    held = {}
+    for name, inode in directory_record_index._listing(directory, ()).items():
+        value = _read_json(directory / name)
+        if value is not None:
+            held[name] = (inode, value)
+    return held
+
+
+def list_cycle_records(root: Path, *, route_ids=None, prior=None) -> List[Dict[str, Any]]:
+    """`prior` (`cycle_records_before_lock`) keeps a record whose name still has its inode.
+
+    A record is replaced whole, never rewritten in place, so one listing of the directory
+    tells which names to read again."""
     directory = producer_dir(root) / "cycles"
     rows: List[Dict[str, Any]] = []
     if route_ids is not None:
         route_ids = set(route_ids)
         rows = directory_record_index.select(directory, route_ids, kind="cycle-routes",
                                               classify=directory_record_index.cycle_keys, read_json=_read_json)
+    elif prior is not None:
+        for name, inode in sorted(directory_record_index._listing(directory, ()).items()):
+            seen, value = prior.get(name, (None, None))
+            if seen != inode:
+                value = _read_json(directory / name)
+            if value is not None:
+                rows.append(value)
     else:
         for entry in sorted(directory.iterdir(), key=lambda p: p.name) if directory.is_dir() else []:
             if entry.suffix == ".json" and entry.name != ".cycle-routes-index.json":
@@ -1110,8 +1137,8 @@ def _campaigns_by_key(root: Path, key: str) -> List[Dict[str, Any]]:
     if not campaigns.is_dir():
         return []
     rows = []
-    for entry in artifact_locator.iter_campaign_dirs(root):
-        record = _read_json(entry / "campaign.json")
+    entries = list(artifact_locator.iter_campaign_dirs(root))
+    for entry, record in zip(entries, _read_many(lambda item: _read_json(item / "campaign.json"), entries)):
         if record and record.get("key") == key:
             folded = artifact_campaign.fold_campaign(root, entry / "campaign.json", record)
             folded["_campaign_path"] = str(entry / "campaign.json")
@@ -1286,6 +1313,29 @@ def _read_pass_entry(name: str, factory):
     return scope[name]
 
 
+def _campaign_folders(root: Path, campaigns: Path, campaign_id: str) -> List[Path]:
+    """Every folder in ``campaigns/`` whose ``campaign.json`` names ``campaign_id`` now.
+
+    A folder stays closed only when the index lists it for another campaign, and only while the folder
+    the index lists for this one proves itself; otherwise every folder is read. One the index does not
+    list (new, renamed, copied) is always read, so a second folder with this id is still seen."""
+    with os.scandir(campaigns) as entries:
+        folders = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+    def naming_it(names: Iterable[str]) -> List[Path]:
+        return [campaigns / name for name in names
+                if (_read_json(campaigns / name / "campaign.json") or {}).get("campaign_id") == campaign_id]
+
+    listed = artifact_locator.indexed_campaign_folders(root)
+    own = listed.pop(campaign_id, None)
+    if own in folders:
+        others = set(listed.values()) - {own}
+        matches = naming_it(name for name in folders if name not in others)
+        if campaigns / own in matches:
+            return matches
+    return naming_it(folders)
+
+
 def _record_cycle_manifest_path(root: Path, record: Mapping[str, Any], *,
                                 missing_if_reused: bool = False) -> Optional[Path]:
     """Resolve the manifest; a no-lineage caller may treat another cycle as absent."""
@@ -1305,12 +1355,7 @@ def _record_cycle_manifest_path(root: Path, record: Mapping[str, Any], *,
         raise ProducerError("sealed-cycle-state-unknown", exc.detail or exc.code) from exc
     matches = []
     if campaigns.is_dir() and not campaigns.is_symlink():
-        for candidate in campaigns.iterdir():
-            if candidate.is_symlink() or not candidate.is_dir():
-                continue
-            campaign = _read_json(candidate / "campaign.json")
-            if campaign is not None and campaign.get("campaign_id") == campaign_id:
-                matches.append(candidate)
+        matches = _campaign_folders(root, campaigns, campaign_id)
     if len(matches) != 1:
         raise ProducerError(
             "sealed-cycle-state-unknown",

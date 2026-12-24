@@ -6749,7 +6749,9 @@ class NativeDispatchReceiptTest(unittest.TestCase):
             transcript.write_text(json.dumps({
                 "type": "user", "sessionId": sid, "summary": "Stop hook feedback",
                 "message": {"content": receipt_token},
-            }) + "\n", encoding="utf-8")
+            }) + "\n" + json.dumps({
+                "type": "assistant", "sessionId": sid, "message": {"id": "msg-1", "content": [
+                    {"type": "text", "text": "Read."}]}}) + "\n", encoding="utf-8")
             row = SimpleNamespace(metadata={"parent_cwd": str(cwd)})
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(runtime_home)}):
                 received = peer_steward._settle_claude_native_dispatch_receipt(
@@ -6936,8 +6938,11 @@ class RegisteredParentReceiptAfterSuccessorTest(unittest.TestCase):
         return event
 
     def _write(self, sid, *events):
+        """``sid``'s transcript: ``events``, then its model's reply."""
+        reply = {"type": "assistant", "sessionId": sid,
+                 "message": {"id": "msg-last", "content": [{"type": "text", "text": "Read."}]}}
         (self.project / f"{sid}.jsonl").write_text(
-            "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            "".join(json.dumps(e) + "\n" for e in (*events, reply)), encoding="utf-8")
 
     def _settle(self, row=None):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.runtime_home)}):
@@ -8755,72 +8760,81 @@ class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
             self.jobs_path.parent, row.metadata["parent_sid"], record["delivery_id"])
         self.assertEqual(retained["state"], "pending")
 
+    def _job_handed_over_twice(self, fixture):
+        """A finished job whose dead launch-time parent was followed by two confirmed sessions."""
+        import dispatch_completion_join as join
+        import dispatch_pending_delivery as pending
+        from harness_capabilities import parent_completion
+
+        fixture.meta.update({
+            "parent_runtime_pid": "999999991",
+            "parent_runtime_pid_start": "123456789",
+        })
+        fixture.write_jobs()
+        fixture.replay()  # Original A handed to the real first successor B.
+        first = fixture.handover.effective_parent(fixture.meta, fixture.jobs_path)
+        self.assertEqual(first, fixture.SUCCESSOR)
+        second = "claude-second-successor"
+        second_seat = fixture.tidy._pane_seat_of("w1:pThird")
+        fixture.handover.record_retire_handover(
+            first, fixture.SUCCESSOR_HARNESS, second, "claude",
+            jobs=fixture.jobs_path, successor_seat=second_seat)
+        self.assertEqual(fixture.handover.effective_parent(fixture.meta, fixture.jobs_path), second)
+
+        carrier = parent_completion("opencode")["carrier"]
+        delivery_id = "delivery-" + "d" * 32
+        revision = "revision-d3-live-successor"
+        receipt = {
+            "schema_version": 2, "state": "delivered",
+            "job_registry": str(fixture.jobs_path),
+            "parent_attempt_id": "att-selected",
+            "delivery_classification": "attention",
+            "children": [{
+                "attempt_id": "att-selected", "status": "done",
+                "readiness": "ready", "reason": "terminal-failure-or-unclosed",
+                "required_action": "inspect-done-failure",
+                "harness": "opencode", "delivery_classification": "attention",
+            }],
+        }
+        digest = pending._canonical_receipt_digest(receipt)
+        metadata = {
+            **fixture.meta,
+            "parent_completion_delivery": carrier,
+            "delivery_intent": "1",
+            "delivery_id": delivery_id,
+            "delivery_receipt_digest": digest,
+            "delivery_row_revision": revision,
+            "delivery_recipient_kind": carrier,
+            "delivery_receipt_b64": join.seal_delivery_receipt(receipt),
+        }
+        fixture.rows[2] = ("done", metadata)
+        fixture.write_jobs()
+        pending.create(
+            fixture.jobs_path.parent, recipient_kind=carrier, recipient_key=fixture.PARENT,
+            delivery_id=delivery_id, session_generation="", session_generation_supported="0",
+            attempt_ids=["att-selected"], parent_attempt_id="att-selected",
+            route_id=fixture.route["route_id"], route_node="_owner",
+            receipt=receipt, receipt_digest=digest, row_revisions={"att-selected": revision},
+        )
+        identity = {
+            "jobs": str(fixture.jobs_path), "attempt_id": "att-selected",
+            "harness": "opencode", "session_id": fixture.PARENT, "server": "default",
+        }
+        store = peer_steward.peer_obligations.ObligationStore()
+        duty_id = peer_steward.peer_obligations.stable_duty_id("registered-batch", identity)
+        duty = store.create(duty_id, "registered-batch", identity, {"carrier": carrier})
+        return store, duty, second, carrier, delivery_id
+
     def test_live_second_successor_receives_despite_dead_original(self):
         import dispatch_completion_join as join
         import dispatch_pending_delivery as pending
         import dispatch_supervision as supervision
-        from harness_capabilities import parent_completion
 
         fixture = ClosedParentNativeHandoverTest()
         fixture.setUp()
         try:
-            fixture.meta.update({
-                "parent_runtime_pid": "999999991",
-                "parent_runtime_pid_start": "123456789",
-            })
-            fixture.write_jobs()
-            fixture.replay()  # Original A handed to the real first successor B.
-            first = fixture.handover.effective_parent(fixture.meta, fixture.jobs_path)
-            self.assertEqual(first, fixture.SUCCESSOR)
-            second = "claude-second-successor"
-            second_seat = fixture.tidy._pane_seat_of("w1:pThird")
-            fixture.handover.record_retire_handover(
-                first, fixture.SUCCESSOR_HARNESS, second, "claude",
-                jobs=fixture.jobs_path, successor_seat=second_seat)
-            self.assertEqual(fixture.handover.effective_parent(fixture.meta, fixture.jobs_path), second)
-
-            carrier = parent_completion("opencode")["carrier"]
-            delivery_id = "delivery-" + "d" * 32
-            revision = "revision-d3-live-successor"
-            receipt = {
-                "schema_version": 2, "state": "delivered",
-                "job_registry": str(fixture.jobs_path),
-                "parent_attempt_id": "att-selected",
-                "delivery_classification": "attention",
-                "children": [{
-                    "attempt_id": "att-selected", "status": "done",
-                    "readiness": "ready", "reason": "terminal-failure-or-unclosed",
-                    "required_action": "inspect-done-failure",
-                    "harness": "opencode", "delivery_classification": "attention",
-                }],
-            }
-            digest = pending._canonical_receipt_digest(receipt)
-            metadata = {
-                **fixture.meta,
-                "parent_completion_delivery": carrier,
-                "delivery_intent": "1",
-                "delivery_id": delivery_id,
-                "delivery_receipt_digest": digest,
-                "delivery_row_revision": revision,
-                "delivery_recipient_kind": carrier,
-                "delivery_receipt_b64": join.seal_delivery_receipt(receipt),
-            }
-            fixture.rows[2] = ("done", metadata)
-            fixture.write_jobs()
-            pending.create(
-                fixture.jobs_path.parent, recipient_kind=carrier, recipient_key=fixture.PARENT,
-                delivery_id=delivery_id, session_generation="", session_generation_supported="0",
-                attempt_ids=["att-selected"], parent_attempt_id="att-selected",
-                route_id=fixture.route["route_id"], route_node="_owner",
-                receipt=receipt, receipt_digest=digest, row_revisions={"att-selected": revision},
-            )
-            identity = {
-                "jobs": str(fixture.jobs_path), "attempt_id": "att-selected",
-                "harness": "opencode", "session_id": fixture.PARENT, "server": "default",
-            }
-            store = peer_steward.peer_obligations.ObligationStore()
-            duty_id = peer_steward.peer_obligations.stable_duty_id("registered-batch", identity)
-            duty = store.create(duty_id, "registered-batch", identity, {"carrier": carrier})
+            store, duty, second, carrier, delivery_id = self._job_handed_over_twice(fixture)
+            duty_id = duty["id"]
             sent = []
 
             def courier(args, *, expected_recipient, on_prepared, producer_binding):
@@ -8879,6 +8893,86 @@ class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(fixture.handover.effective_parent(fixture.meta, fixture.jobs_path), second)
         finally:
             fixture.doCleanups()
+
+    def _open_for(self, store, duty_id, days):
+        record = store.get(duty_id)
+        record["accepted_at"] -= days * 86400
+        store._write_record(store._record_path(duty_id), record)
+        return store.get(duty_id)
+
+    def test_a_completion_expires_thirty_days_after_its_last_holder_ended_too(self):
+        import dispatch_pending_delivery as pending
+        import peer_address
+        import peer_steward_native
+
+        fixture = ClosedParentNativeHandoverTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        store, duty, second, carrier, delivery_id = self._job_handed_over_twice(fixture)
+        identity = {**duty["intent"]["identity"], "session_id": second, "harness": "claude"}
+        # The session that took the job over left its own duty for the same completion.
+        sibling = store.create(peer_steward.peer_obligations.stable_duty_id("registered-batch", identity),
+                               "registered-batch", {**identity, "harness": "opencode"}, {"carrier": carrier})
+        registry = fixture.jobs_path.read_bytes()
+        done, metadata = fixture.rows[2]
+
+        def resume(current, *, lifetimes=("ended", "ended"), presence="absent"):
+            with mock.patch.object(peer_steward_native, "native_lifetime", side_effect=lifetimes) as asked, \
+                 mock.patch.object(peer_address, "presence", return_value=presence), \
+                 mock.patch.object(peer_steward, "cmd_prompt", side_effect=AssertionError("sent")), \
+                 mock.patch.object(peer_steward, "_current_shell_binding", return_value=(None, "attachment-missing")):
+                self._resume_with_agents(current, store)
+            if asked.called:
+                self.assertEqual(asked.call_args.args, ("claude", second))
+            return store.get(current["id"])
+
+        def record():
+            return pending.read(fixture.jobs_path.parent, fixture.PARENT, delivery_id)
+
+        def assert_open(kept):
+            self.assertIn(kept["state"], {"pending", "unknown"})
+            self.assertEqual(record()["state"], "pending")
+
+        def completed(days):
+            made = peer_steward.datetime.datetime.now(peer_steward.datetime.timezone.utc) \
+                - peer_steward.datetime.timedelta(days=days)
+            path = pending.record_path(fixture.jobs_path.parent, fixture.PARENT, delivery_id)
+            with pending._record_reference_lock(path) as value:
+                value["timestamp_provenance"]["record_materialized_at_utc"] = made.isoformat(timespec="milliseconds")
+                pending._write_unlocked(path, value)
+            self.assertAlmostEqual(pending.made_at(record()), made.timestamp(), delta=1)
+
+        with self.subTest("a job of forty days that ended just now"):
+            assert_open(resume(self._open_for(store, duty["id"], 40)))
+        with self.subTest("twenty-nine days"):
+            completed(29)
+            assert_open(resume(store.get(duty["id"])))
+        completed(31)
+        old = store.get(duty["id"])
+        for name, session in (("its end is unknown", {"lifetimes": ("unknown",)}),
+                              ("it is alive", {"lifetimes": ("live",), "presence": "present"}),
+                              ("it is back since the pass read it", {"lifetimes": ("ended", "live")})):
+            with self.subTest(name):
+                assert_open(resume(old, **session))
+        with self.subTest("the job still runs"):
+            fixture.rows[2] = ("running", metadata)
+            fixture.write_jobs()
+            assert_open(resume(old))
+            fixture.rows[2] = (done, metadata)
+            fixture.write_jobs()
+
+        closed = resume(store.get(duty["id"]))
+        self.assertEqual((closed["state"], closed["delivery"], closed["cleanup"], closed["observation"]["reason"]),
+                         ("complete", "expired", "complete", "successor-session-ended"))
+        self.assertIsNone(closed["result"])
+        expired = record()
+        self.assertEqual((expired["state"], expired["expiry_reason"], expired["acked_at_ns"]),
+                         ("expired", "recipient-session-gone", None))
+        self.assertTrue(expired["receipt"])
+        self.assertEqual(fixture.jobs_path.read_bytes(), registry)
+        follower = resume(sibling)
+        self.assertEqual((follower["state"], follower["delivery"], follower["observation"]["reason"]),
+                         ("complete", "expired", "successor-session-ended"))
 
     def test_malformed_or_foreign_outcome_remains_pending(self):
         import dispatch_completion_join as join

@@ -460,6 +460,12 @@ def is_herdr_pane_address(target):
     return is_pane_address(target) and _TMUX_PANE.fullmatch(target) is None
 
 
+def nobody_at(identity, reason):
+    """Whether a ``resolve`` answer says no one session holds the address. A session there whose
+    id is not seen yet, or sessions that could not be read, are not that answer."""
+    return identity is None and bool(reason) and not reason.endswith(("-unavailable", "-session-unresolved"))
+
+
 def resolve(target, *, server=None, environ=None, namespace=None, unselected=False, started=None,
             sessions=None):
     """``(identity, reason)``: identity is ``{harness, session_id[, pane]}`` or None.

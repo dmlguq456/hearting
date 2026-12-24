@@ -105,6 +105,10 @@ claude mcp add design --scope user -- node ~/.claude/tools/design-mcp/server.js
 cd ~/.claude/tools/design-mcp && npm run smoke
 ```
 
+The install and every update prepare the packages and the browser it needs
+(`tools/design-mcp/README.md`); never run `npm install` in this path, which is a
+sealed release.
+
 Portable capability specs refer to this as the runtime design harness. The
 Claude adapter owns the concrete MCP command, `~/.claude/tools/design-mcp`
 runtime path, and any Claude-specific preview/screenshot/console wiring.
@@ -116,9 +120,9 @@ It emits `hookSpecificOutput.additionalContext` only for bounded active
 current-project/global capsule headline-and-ID candidates (maximum three and
 600 UTF-8 bytes), never record bodies. The bridge is fail-open but publishes
 a same-turn recall-opportunity receipt on a successful probe, including a valid
-zero-hit probe. Main-session material mutation requires that receipt; the
-explicit `recall-gate` path recovers a missing or failed hook. Registered
-workers stay silent. Candidate relevance and full-record adoption remain model
+zero-hit probe. No material change waits on that receipt; when the hook is
+missing or failed, `recall` searches and `recall-gate` can record the decision.
+Registered workers stay silent. Candidate relevance and full-record adoption remain model
 judgments.
 
 There is no automatic distiller (D-78). Claude's built-in file memory is
@@ -129,7 +133,8 @@ keeps only the Fleet and herdr state hooks, and an install removes the managed
 SessionEnd and `mem sync` hooks stay). Memory exchanges in the background after
 writes and stale reads (`tools/memory/README.md`). `SessionStart` runs
 `mem.py inject --hook`, which also reads the hook JSON on stdin: `source` of
-`compact` or `clear` empties that session's candidate display history. Hook
+`clear` empties that session's candidate display history (a compaction keeps
+it), and the summary's own lines are then counted as shown. Hook
 registration lives in `adapters/claude/settings.json`, with concrete hook
 scripts under `adapters/claude/hooks/`. `MEM_DISTILL=1` is now only an actor
 label in `mem.py` and a Fleet/peer classification; no hook tests it.

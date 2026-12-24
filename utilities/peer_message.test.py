@@ -5075,7 +5075,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertIn("source_state=idle", line)
         self.assertIn("card=current", line)
         self.assertIn("transcript=none", line)
-        self.assertIn("lineage=recorded", line)
+        self.assertIn("lineage=at-accept", line)
         self.assertIn("prompted=true", line)
 
         rows = self._pending_handoffs()
@@ -5097,6 +5097,12 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(context["relayed_by"],
                          {"harness": "claude", "session_id": "supervisor"})
 
+        self.assertEqual((self._lineage_rows("w1:p2"), self.handover.effective_parent(meta, self.jobs_path)),
+                         ([], "predecessor"), "a card that was sent has handed nothing on")
+        accepted, code = self.runner.accept_handoff(
+            row["ref"], (self.tidy._pane_seat_of("w1:p2"), "codex", "successor"))
+        self.assertEqual(code, 0, accepted)
+        self.assertIn("retire=reserved", accepted)
         ledger = self._lineage_rows("w1:p2")
         self.assertEqual(len(ledger), 1)
         self.assertEqual(ledger[0]["from"], {"harness": "claude", "sid": "predecessor"})
@@ -5107,10 +5113,6 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
                          ("successor", "codex", "confirmed"))
         self.assertEqual(self.handover.effective_parent(meta, self.jobs_path), "successor")
 
-        accepted, code = self.runner.accept_handoff(
-            row["ref"], (self.tidy._pane_seat_of("w1:p2"), "codex", "successor"))
-        self.assertEqual(code, 0, accepted)
-        self.assertIn("retire=reserved", accepted)
         acceptance = peer_message._read_pending(row["ref"])["acceptance"]
         duty = self.store.get(acceptance["retire_id"])
         self.assertEqual(duty["intent"]["identity"]["pane"], "w1:p1")
@@ -5126,7 +5128,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(code, 0, (lines, stderr))
         self.assertEqual(self.start_calls, [])
         self.assertTrue(lines[-1].startswith("started=existing pane=w1:p2"), lines[-1])
-        self.assertIn("lineage=recorded", lines[-1])
+        self.assertIn("lineage=at-accept", lines[-1])
         row = self._pending_handoffs()[0]
         self.assertEqual((row["from"]["harness"], row["from"]["session_id"]),
                          ("claude", "predecessor"))
@@ -5143,7 +5145,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(code, 0, (lines, stderr))
         self.assertIn("card=composed", lines[-1])
         self.assertIn("transcript=attached", lines[-1])
-        self.assertIn("lineage=recorded", lines[-1])
+        self.assertIn("lineage=at-accept", lines[-1])
         self.assertEqual(self.bodies[0].splitlines()[0],
                          "이전 대화: claude predeces · 원문 /short/source.jsonl")
         row = self._pending_handoffs()[0]
@@ -5448,7 +5450,12 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
                         ["handoff", "--from", p_pane, "--kind", s_harness])
                 self.assertEqual(code, 0, (lines, stderr))
                 self.assertIn(f"source={p_harness}:{p_sid[:8]}", lines[-1])
-                self.assertIn("lineage=recorded", lines[-1])
+                self.assertIn("lineage=at-accept", lines[-1])
+                self.assertEqual(self._lineage_rows(s_pane), [])
+                row, = [r for r in self._pending_handoffs() if r["from"]["session_id"] == p_sid]
+                accepted, code = self.runner.accept_handoff(
+                    row["ref"], (self.tidy._pane_seat_of(s_pane), s_harness, s_sid))
+                self.assertEqual(code, 0, accepted)
                 ledger = self._lineage_rows(s_pane)
                 self.assertEqual(len(ledger), 1)
                 self.assertEqual(ledger[0]["from"], {"harness": p_harness, "sid": p_sid})

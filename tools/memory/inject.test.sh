@@ -13,13 +13,12 @@ hearting_test_isolate
 #   T3   lifecycle() equivalence: dup-flag group count == near_dup_groups count (mandatory)
 #   T4   no near-dups → inject does NOT contain 정리 신호
 #   T5   cap: > max_groups near-dup groups → at most 5 near-dup lines in section
-#   T6   capacity line: durable > soft_ceiling(80) → line present;  == 80 → absent
-#   T7   expiring-soon working: today+2d → line present;  today+10d → absent
+#   T6/T7  81 durable records and a working record near expiry → no line about either
 #   T8   regression: working/durable/profile blocks still present (QA ③)
 #   T9   empty store → inject emits nothing
 #   T10  inject --hook with cleanup section → valid JSON + additionalContext contains 정리 신호
 #   T11  scope coherence: global durable near-dups excluded (project-scoped, matches inject body)
-#   T12  default budget: SessionStart context stays ≤2000 chars and ≤15 bullet lines
+#   T12  default budget: SessionStart context stays ≤2000 chars and ≤20 bullet lines
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -186,90 +185,29 @@ neardup_count="$(echo "$inject_out_t5" | grep -c '^\- near-dup' || echo 0)"
 
 rm -rf "$STORE_T5"
 
-# ── T6: capacity line boundary (durable > 80 → present; == 80 → absent) ─────────────────────────
-echo "== T6: capacity line boundary =="
+# ── T6/T7: a count nobody acts on is no signal (records over a ceiling, working records near expiry) ──
+echo "== T6/T7: no capacity line, no near-expiry line =="
 
 STORE_T6="$(mktemp -d)"; export MEM_STORE="$STORE_T6"
-
-# Seed 81 distinct durable records (>80 → capacity line must appear)
-# Each body is unique so write-dedup doesn't merge them
-for i in $(seq 1 81); do
-  python3 "$MEM" add durable thread "capacity test record number ${i} unique body abcdef ghijkl mnopqr" >/dev/null 2>&1
-done
-python3 "$MEM" index --rebuild >/dev/null 2>&1
-
-inject_out_t6a="$(python3 "$MEM" inject 2>/dev/null)"
-echo "$inject_out_t6a" | grep -q "durable.*>.*soft ceiling" \
-  && ok "T6a: durable 81 > soft-ceiling 80 → capacity line present" \
-  || bad "T6a: capacity line missing when durable=81 (output snippet: $(echo "$inject_out_t6a" | grep -i 'durable\|capacity\|ceiling' | head -3))"
-
-# Now seed exactly 80 (reset the store, add exactly 80 unique records)
-rm -rf "$STORE_T6"; STORE_T6="$(mktemp -d)"; export MEM_STORE="$STORE_T6"
-for i in $(seq 1 80); do
-  python3 "$MEM" add durable thread "boundary test record number ${i} unique body pqrst uvwxyz abcde" >/dev/null 2>&1
-done
-python3 "$MEM" index --rebuild >/dev/null 2>&1
-
-inject_out_t6b="$(python3 "$MEM" inject 2>/dev/null)"
-echo "$inject_out_t6b" | grep -q "durable.*>.*soft ceiling" \
-  && bad "T6b: capacity line present when durable==80 (strict > boundary failure)" \
-  || ok "T6b: capacity line absent when durable==80 (strict > boundary correct)"
-
+python3 - "$ROOT/tools/memory" <<'PY' >/dev/null 2>&1
+import datetime, sys
+sys.path.insert(0, sys.argv[1])
+import mem
+for n in range(81):
+    mem.write_record("durable", "project", "thread", f"capacity test record number {n} unique body abcdef ghijkl", quiet=True)
+rid = mem.write_record("working", "project", "thread", "working record that expires in two days", quiet=True)
+con = mem.get_con()
+con.execute("UPDATE records SET expires=? WHERE id=?", ((datetime.date.today() + datetime.timedelta(days=2)).isoformat(), rid))
+con.commit()
+PY
+inject_out_t6="$(python3 "$MEM" inject 2>/dev/null)"
+echo "$inject_out_t6" | grep -q "expires in two days" \
+  && ok "T6: the summary of a store with 81 durable records is there" \
+  || bad "T6: summary missing (output: $(echo "$inject_out_t6" | head -5))"
+echo "$inject_out_t6" | grep -qi "soft ceiling\|near expiry\|Cleanup signals" \
+  && bad "T6/T7: a signal line without an action is back: $(echo "$inject_out_t6" | grep -i 'ceiling\|expiry\|Cleanup')" \
+  || ok "T6/T7: no capacity line and no near-expiry line"
 rm -rf "$STORE_T6"
-
-# ── T7: expiring-soon working line boundary ───────────────────────────────────────────────────────
-echo "== T7: expiring-soon working line boundary =="
-
-STORE_T7="$(mktemp -d)"; export MEM_STORE="$STORE_T7"
-
-# (a) Seed a working record with expires = today+2d → 만료 임박 line must appear
-# working tier add sets expires = today+21d by default. To set today+2d, use sqlite directly.
-python3 "$MEM" add working thread "working record that will expire soon for test purposes here" >/dev/null 2>&1
-
-# Get the newly added record id and update its expires to today+2d
-EXPIRES_2D="$(python3 -c "import datetime; print((datetime.date.today()+datetime.timedelta(days=2)).isoformat())")"
-python3 -c "
-import sqlite3, os
-db = os.path.join(os.environ['MEM_STORE'], 'memory.db')
-con = sqlite3.connect(db)
-con.execute(\"UPDATE records SET expires=? WHERE tier='working'\", ('$EXPIRES_2D',))
-con.commit()
-con.close()
-print('updated expires to $EXPIRES_2D')
-" >/dev/null 2>&1
-
-# Also need a durable record so inject() doesn't early-return (work+dur+prof check)
-python3 "$MEM" add durable thread "durable anchor record to prevent early return in inject test T7a" >/dev/null 2>&1
-python3 "$MEM" index --rebuild >/dev/null 2>&1
-
-inject_out_t7a="$(python3 "$MEM" inject 2>/dev/null)"
-echo "$inject_out_t7a" | grep -q "working record(s) near expiry" \
-  && ok "T7a: expires=today+2d → 만료 임박 working line present" \
-  || bad "T7a: 만료 임박 line missing for today+2d (output: $inject_out_t7a)"
-
-# (b) Seed a working record with expires = today+10d → 만료 임박 line must NOT appear
-rm -rf "$STORE_T7"; STORE_T7="$(mktemp -d)"; export MEM_STORE="$STORE_T7"
-python3 "$MEM" add working thread "working record that expires far in the future no urgency here" >/dev/null 2>&1
-
-EXPIRES_10D="$(python3 -c "import datetime; print((datetime.date.today()+datetime.timedelta(days=10)).isoformat())")"
-python3 -c "
-import sqlite3, os
-db = os.path.join(os.environ['MEM_STORE'], 'memory.db')
-con = sqlite3.connect(db)
-con.execute(\"UPDATE records SET expires=? WHERE tier='working'\", ('$EXPIRES_10D',))
-con.commit()
-con.close()
-" >/dev/null 2>&1
-
-python3 "$MEM" add durable thread "durable anchor record to prevent early return in inject test T7b" >/dev/null 2>&1
-python3 "$MEM" index --rebuild >/dev/null 2>&1
-
-inject_out_t7b="$(python3 "$MEM" inject 2>/dev/null)"
-echo "$inject_out_t7b" | grep -q "working record(s) near expiry" \
-  && bad "T7b: 만료 임박 line present when expires=today+10d (threshold is ≤3d)" \
-  || ok "T7b: 만료 임박 line absent for expires=today+10d (correct)"
-
-rm -rf "$STORE_T7"
 
 # ── T8: regression — working/durable blocks emitted, retired profile section absent (QA ③) ──
 echo "== T8: regression — working/durable blocks present, no profile section =="
@@ -392,7 +330,7 @@ echo "$inject_out_t11" | grep -q "Durable memory.*this project" \
 rm -rf "$STORE_T11"
 
 # ── T12: default budget — SessionStart context remains compact by default ──────────────────────
-echo "== T12: default inject budget ≤2000 chars and ≤15 bullet lines =="
+echo "== T12: default inject budget ≤2000 chars and ≤20 bullet lines =="
 
 STORE_T12="$(mktemp -d)"; export MEM_STORE="$STORE_T12"
 for i in $(seq 1 30); do
@@ -412,8 +350,8 @@ bullets_t12="$(printf '%s\n' "$inject_out_t12" | grep -c '^- ' || echo 0)"
   && ok "T12a: default inject output chars ≤2000 (got $chars_t12)" \
   || bad "T12a: default inject output too large ($chars_t12 chars)"
 
-[ "$bullets_t12" -le 15 ] \
-  && ok "T12b: default inject bullet lines ≤15 (got $bullets_t12)" \
+[ "$bullets_t12" -le 20 ] \
+  && ok "T12b: default inject bullet lines ≤20 (got $bullets_t12)" \
   || bad "T12b: default inject bullet line cap exceeded ($bullets_t12)"
 
 printf '%s' "$inject_out_t12" | grep -q "omitted by session-start cap" \

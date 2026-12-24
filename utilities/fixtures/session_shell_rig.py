@@ -154,7 +154,12 @@ def service(argv,line):
             if not chunk:break
             data+=chunk
     return json.loads(data or b'{}').get('stdout','')
+def tidy_hook(event,payload,*more):
+    # ``ARI_NATIVE_TIDY_HOOKS``: the session-tidy hook Claude runs for a prompt and after a compaction.
+    run([os.path.join(root,'utilities','session_tidy.py'),'hook','--harness',harness,'--event',event,
+         '--session-id',sid,'--cwd',os.getcwd(),*more],'',json.dumps(payload))
 def take(line):
+    if harness=='claude' and os.environ.get('ARI_NATIVE_TIDY_HOOKS'):tidy_hook('prompt',{'prompt':line})
     if harness=='claude':
         # Claude's UserPromptSubmit order: the session sweep, then the peer-message recorder.
         payload=json.dumps({'session_id':sid,'cwd':os.getcwd(),'prompt':line,'hook_event_name':'UserPromptSubmit'})
@@ -226,16 +231,24 @@ while True:
             # Any other cursor key, a focus or mouse report or a terminal reply changes nothing on
             # screen: taken, never painted.
             buffer=buffer[key.end():];continue
+        # Alt+letter, and below a control byte that means nothing here or a Backspace with nothing left
+        # of it: taken and never painted, as the real three do over an empty composer (measured 12-23).
+        if re.match(r'\x1b[a-zA-NQ-Z]',buffer):buffer=buffer[2:];continue
         char,buffer=buffer[0],buffer[1:]
         home=char=='\x01'
         if home:paint(draft);continue
         if char=='\x13':   # Claude's Ctrl-S puts the draft away, and gives it back to an empty composer
-            stashed,draft=(draft,'') if draft else ('',stashed);paint(draft);continue
+            if draft or stashed:
+                if not draft:time.sleep(float(os.environ.get('ARI_NATIVE_BACK_LAG','0')))   # a native that paints it late
+                stashed,draft=(draft,'') if draft else ('',stashed);paint(draft)
+            continue
+        if char<' ' and char not in '\r\n' or char=='\x7f' and not draft:continue
         if char=='\x7f':draft=draft[:-1];paint(draft);continue
         if char!='\r':
             if mode=='lag' and warmed:
                 paint(draft);time.sleep(float(os.environ.get('ARI_NATIVE_LAG','1.5')))
             draft+=char if char>=' ' or char=='\n' else '';paint(draft);continue
+        if stashed and not draft:continue   # an Enter over an empty box sends nothing, so gives nothing back
         line,draft,stashed=draft,stashed,''   # the person's own Enter gives a put-away draft back
         history.append(line)
         if line=='bgtask':
@@ -245,6 +258,12 @@ while True:
         if mode=='slow' and line.startswith('slow'):
             note(taken=line);paint()
             while not os.path.exists(os.environ['ARI_NATIVE_GATE']):time.sleep(0.05)
+        if line=='/compact':   # Claude starts the session anew (its start hook); no turn, no stop callback
+            last='COMPACTED';paint(draft);event('start');note(local=line)
+            if os.environ.get('ARI_NATIVE_TIDY_HOOKS'):tidy_hook('compact',{'summary':'compacted'},'--phase','after')
+            continue
+        if line=='limit':   # a turn a usage limit ended: its prompt callback came, no stop callback does
+            event('prompt');last='LIMIT_REACHED';paint(draft);record('idle');note(local=line);continue
         if line.startswith('/') and harness!='opencode' or line.startswith('/models'):
             if os.environ.get('ARI_CODEX_MODEL'):last=line
             menu=True;record('waiting','dialog open');note(local=line);paint();continue

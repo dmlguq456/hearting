@@ -24,7 +24,8 @@ from typing import Callable
 import dispatch_contract as DC
 from artifact_receipt import _write_once
 from dispatch_attempt_policy import SAME_PROVIDER_REFUSAL, content_refusal
-from dispatch_registry_cache import demand_replacement_rows, registry_lines, registry_view
+from dispatch_registry_cache import (demand_replacement_rows, registry_file_lines, registry_lines,
+                                     registry_view)
 import route_authority
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -396,21 +397,79 @@ def launch_input(jobs, aid, meta):
 _CARRY_CHAIN_LIMIT = 64
 
 
-def _sealed_claude_owner(jobs, rows, attempt):
-    """The sealed input of a Claude owner attempt, or ``None`` when it is not provably one."""
+def _sealed_owner(jobs, rows, attempt):
+    """The sealed input of an owner attempt, or ``None`` when it is not provably one."""
     if attempt not in rows:
         return None
     _fields, meta = rows[attempt]
     if meta.get('worker_type') != 'owner':
         return None
     try:
-        sealed = launch_input(jobs, attempt, meta)
+        return launch_input(jobs, attempt, meta)
     except DC.DispatchContractError:
         return None
-    return sealed if sealed.get('harness') == 'claude' else None
 
 
-def carried_allowed_tools(jobs, retry_of, *, harness, worker_type, agent_home, current_home=None):
+def _sealed_claude_owner(jobs, rows, attempt):
+    sealed = _sealed_owner(jobs, rows, attempt)
+    return sealed if sealed is not None and sealed.get('harness') == 'claude' else None
+
+
+def launch_work(args):
+    """The worktree and route a launch works on, as ``_same_owner_work`` compares them."""
+    route = getattr(args, 'owner_route_binding', None) or args
+    return {'worktree': args.worktree,
+            'route': {key: getattr(route, key, None) for key in ('route_id', 'route_hash')}}
+
+
+def _same_owner_work(jobs, attempt, sealed, *, worktree, route):
+    """Whether the launch takes over work this owner really had: its worktree and its route.
+
+    The caller names the predecessor itself, so a seal of other work hands it nothing. An owner
+    that moved to a continuation route is replaced on that route, and its own move is on record
+    (``current_owner_route``); a route that only names the owner's as its source proves none."""
+    route_id = route.get('route_id')
+    if not route_id or sealed.get('worktree') != str(Path(worktree).resolve()):
+        return False
+    if (sealed.get('owner_route_id') or sealed.get('route_id')) == route_id:
+        return True
+    from owner_route_binding import current_owner_route
+    try:
+        current, _status = current_owner_route(jobs, owner_attempt_id=attempt)
+    except (OSError, ValueError):
+        return False
+    return current is not None and (current.route_id, current.route_hash) == (route_id, route.get('route_hash'))
+
+
+def sealed_publish_branch(jobs, attempt, *, worktree, route):
+    """The branch an owner attempt's sealed rules let it publish, "" when they publish nothing.
+
+    ``worktree`` and ``route`` are the launch that names the attempt (``launch_work``).
+    ``None`` when no seal answers: not provably an owner of the same work, a Codex seal, whose
+    sandbox grants name no branch, or one taken while a Git operation withheld every commit and
+    push."""
+    import commit_policy
+    sealed = _sealed_owner(jobs, _rows(registry_text(jobs)), attempt)
+    if sealed is None or not _same_owner_work(jobs, attempt, sealed, worktree=worktree, route=route):
+        return None
+    applied = sealed.get('applied_permissions') or {}
+    if (applied.get('commit_policy') or {}).get('may_commit') is False:
+        return None
+    if sealed.get('harness') == 'claude':
+        tools = (applied.get('claude') or {}).get('allowed_tools')
+        commands = None if tools is None else [
+            rule[len('Bash('):-1] for rule in tools if rule.startswith('Bash(') and rule.endswith(')')]
+    elif sealed.get('harness') == 'opencode' and applied.get('opencode_permission') is not None:
+        import opencode_runtime
+        commands = [pattern for pattern, effect in opencode_runtime.opencode_permission_rules_for_action(
+            applied['opencode_permission'], 'bash') or () if effect == 'allow']
+    else:
+        commands = None
+    return None if commands is None else commit_policy.published_branch(commands)
+
+
+def carried_allowed_tools(jobs, retry_of, *, harness, worker_type, agent_home, worktree, route,
+                          current_home=None):
     """The sealed Claude allow list an owner replacement keeps after a release move.
 
     A replacement owner of the same harness is held to the permissions its predecessor was
@@ -422,16 +481,17 @@ def carried_allowed_tools(jobs, retry_of, *, harness, worker_type, agent_home, c
     link's), this returns the predecessor's sealed list with the spellings of its release
     moved to ``agent_home``: no rule is added and none is removed, so nothing a release grants
     later reaches the replacement. ``None`` leaves the ordinary launch computation in place:
-    no predecessor, a stage or other harness, a sealed input that does not prove itself, a
-    lineage that stayed on one release (a branch change there keeps being refused), or a list
-    that names no path in its release (one sealed while a Git operation was in progress),
-    which has nothing to move."""
+    no predecessor, a stage or other harness, a sealed input that does not prove itself or is of
+    other work than this launch's ``worktree`` and ``route`` (``_same_owner_work``), a
+    lineage that stayed on one release (which computes the same list again, for the branch
+    ``sealed_publish_branch`` names), or a list that names no path in its release (one sealed
+    while a Git operation was in progress), which has nothing to move."""
     if not retry_of or worker_type != 'owner' or harness != 'claude':
         return None
     current = os.path.realpath(str(ROOT if current_home is None else current_home))
     rows = _rows(registry_text(jobs))
     previous = _sealed_claude_owner(jobs, rows, retry_of)
-    if previous is None:
+    if previous is None or not _same_owner_work(jobs, retry_of, previous, worktree=worktree, route=route):
         return None
     claude = (previous.get('applied_permissions') or {}).get('claude')
     tools = claude.get('allowed_tools') if isinstance(claude, dict) else None
@@ -1124,7 +1184,7 @@ def owner_parked_gate(jobs, aid, *, lines=None):
     Never raises; every unproven condition answers None.
     """
     try:
-        rows = _rows(lines if lines is not None else Path(jobs).read_text().splitlines())
+        rows = _rows(lines if lines is not None else registry_file_lines(jobs, errors="strict"))
         fields, meta = rows[aid]
         blocked = meta.get('note') == 'dead-worker-blocked'
         proposal = (not blocked and DC.verdict_pass(meta) and meta.get('workflow_completion') == 'runtime-v1')

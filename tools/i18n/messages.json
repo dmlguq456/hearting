@@ -410,6 +410,10 @@
    "en": "unknown",
    "ko": "모름"
   },
+  "backlog.closed.unsaid": {
+   "en": "not said again in {days} days",
+   "ko": "{days}일 동안 다시 말씀 없음"
+  },
   "backlog.notice.ambiguous": {
    "en": "this title does not select a single item; close it manually in {path}",
    "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
@@ -434,17 +438,9 @@
    "en": "PR #{pr}",
    "ko": "PR #{pr}을"
   },
-  "backlog.notice.pr_text": {
-   "en": "PR #{pr} merged",
-   "ko": "PR #{pr} 병합"
-  },
   "backlog.notice.route_ref": {
    "en": "route {route}",
    "ko": "{route} route를"
-  },
-  "backlog.notice.route_text": {
-   "en": "{route} completed",
-   "ko": "{route} 완료"
   },
   "board.run.added": {
    "en": "Added · {part}",
@@ -1402,6 +1398,46 @@
    "en": "↳ Work done: {name} — {result}",
    "ko": "↳ 작업 끝: {name} — {result}"
   },
+  "design_tools.fetching": {
+   "en": "design tools (page preview and screenshots): downloading what they need. This can take a few minutes on a slow network.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기)에 필요한 파일을 받는 중입니다. 느린 망에서는 몇 분 걸릴 수 있습니다."
+  },
+  "design_tools.gap_browser_download": {
+   "en": "design tools (page preview and screenshots) off — the headless browser could not be downloaded{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — headless 브라우저를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_browser_libraries": {
+   "en": "design tools (page preview and screenshots) off — the browser does not start; system libraries are missing{detail}. Install them, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 브라우저가 뜨지 않습니다. 빠진 시스템 라이브러리{detail}를 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_browser_start": {
+   "en": "design tools (page preview and screenshots) off — the browser does not start{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 브라우저가 뜨지 않습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_checkout": {
+   "en": "design tools (page preview and screenshots) off — this checkout lacks their packages or browser{detail}. Run `npm ci` and `npx playwright install chromium --only-shell` there.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 이 저장소 폴더에 패키지나 브라우저가 없습니다{detail}. 그 폴더에서 `npm ci`와 `npx playwright install chromium --only-shell`을 실행하세요."
+  },
+  "design_tools.gap_node": {
+   "en": "design tools (page preview and screenshots) off — Node 20.9.0 or newer is missing{detail}. Install it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — Node가 없습니다{detail}. Node 20.9.0 이상을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_npm": {
+   "en": "design tools (page preview and screenshots) off — npm is missing{detail}. Install it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — npm이 없습니다{detail}. npm을 설치한 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_opted_out": {
+   "en": "design tools (page preview and screenshots) off — HARNESS_NO_NODE_INSTALL=1 is set, so their preparation is skipped{detail}. Remove it, then run `hearting update`.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — HARNESS_NO_NODE_INSTALL=1이 있어 준비를 건너뜁니다{detail}. 이 변수를 지운 뒤 `hearting update`를 실행하세요."
+  },
+  "design_tools.gap_packages": {
+   "en": "design tools (page preview and screenshots) off — their packages could not be installed{detail}. Run `hearting update` to try again.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 패키지를 받지 못했습니다{detail}. `hearting update`로 다시 해 볼 수 있습니다."
+  },
+  "design_tools.gap_unfinished": {
+   "en": "design tools (page preview and screenshots) off — they are not prepared yet{detail}. The next `hearting update` goes on with it.",
+   "ko": "design 도구(화면 미리보기 · 화면 찍기) 꺼짐 — 준비가 아직 끝나지 않았습니다{detail}. 다음 `hearting update`가 이어서 합니다."
+  },
   "direction.default_means": {
    "en": "Start in the direction both legs agreed on",
    "ko": "두 갈래가 함께 낸 방향대로 시작합니다"
@@ -1909,6 +1945,10 @@
   "entrance.backlog_discuss": {
    "en": "Discuss {discuss}",
    "ko": "Discuss {discuss}"
+  },
+  "entrance.backlog_installed": {
+   "en": "{count} installed, not seen working yet",
+   "ko": "설치함 · 아직 못 봄 {count}"
   },
   "entrance.backlog_items": {
    "en": "{count} items",
@@ -5586,6 +5626,14 @@
    "en": "Results land in each project's `.agent_reports/`; open its `README.md` or run `hearting reports`.",
    "ko": "결과는 각 프로젝트의 `.agent_reports/`에 쌓입니다. 그 안의 `README.md`를 열거나 `hearting reports`를 실행하세요."
   },
+  "memory_join.unfinished": {
+   "en": "the shared memory did not arrive whole ({reason}). Run the same command again; `mem doctor` says more.",
+   "ko": "공유 기억을 다 받지 못했습니다({reason}). 같은 명령을 다시 실행하세요. 자세한 것은 `mem doctor`가 말합니다."
+  },
+  "memory_join.unreached": {
+   "en": "could not reach the shared memory from this device: {remote}. Make `git ls-remote {remote}` work here (https: `gh auth login`, then `gh auth setup-git`; ssh: this device's key on GitHub), then run the same command again.",
+   "ko": "이 기기에서 공유 기억({remote})에 닿지 못했습니다. `git ls-remote {remote}`가 되게 한 뒤(https면 `gh auth login`과 `gh auth setup-git`, ssh면 GitHub에 이 기기의 키 등록) 같은 명령을 다시 실행하세요."
+  },
   "notice.followup.finished": {
    "en": "Owner finished; no harvest. Close per §0.5.",
    "ko": "owner가 끝났습니다. harvest는 하지 않습니다. §0.5대로 마무리하세요."
@@ -5718,6 +5766,18 @@
    "en": "Answer first in part with `{partial}` (a final answer comes after the opener's follow-up) or `{reject}`.",
    "ko": "먼저 `{partial}`로 부분 답을 하거나(최종 답은 논의를 연 쪽의 후속 질문 뒤에 합니다) `{reject}`를 쓰세요."
   },
+  "notice.peer.undelivered": {
+   "en": "[notice] These peer messages you sent could not be delivered within 30 days. They are closed and will not be sent again:\n{messages}",
+   "ko": "[알림] 보내신 아래 글은 30일 안에 전하지 못해 닫았습니다. 다시 보내지 않습니다:\n{messages}"
+  },
+  "notice.peer.undelivered_nobody": {
+   "en": "no session was found at that address",
+   "ko": "받을 세션을 찾지 못했습니다"
+  },
+  "notice.peer.undelivered_successor": {
+   "en": "that session ended, and the session that followed it was not sent this",
+   "ko": "받을 세션이 끝났고, 뒤를 이은 세션에는 보내지 않았습니다"
+  },
   "notice.peer.update": {
    "en": "Peer request {request_id} update (read only; nothing to answer). Details: `{show}`",
    "ko": "Peer request {request_id} 소식입니다(읽기만 하면 되고 답할 것은 없습니다). 자세히: `{show}`"
@@ -5758,6 +5818,86 @@
    "en": "{count} runs",
    "ko": "run {count}건"
   },
+  "notice.servers.carried": {
+   "en": "sent: {server} holds the message and delivers it once that session can take input. Nothing to resend (ref={ref})",
+   "ko": "보냈습니다: {server}이(가) 글을 받아 두었고, 그 세션이 입력을 받을 수 있게 되면 전달합니다. 다시 보낼 것 없음 (ref={ref})"
+  },
+  "notice.servers.connection_lost": {
+   "en": "the connection broke off",
+   "ko": "연결이 중간에 끊김"
+  },
+  "notice.servers.delivery_given_up": {
+   "en": "that session ended before it took this message, so its delivery was given up; change the text to send a new one",
+   "ko": "그 세션이 이 글을 받기 전에 끝나 전달을 그만둠. 새로 보내려면 글을 조금 바꾸세요"
+  },
+  "notice.servers.hearting_too_old": {
+   "en": "its Hearting does not take messages from other servers yet",
+   "ko": "그 서버의 하팅이 아직 다른 서버의 글을 받지 못하는 판"
+  },
+  "notice.servers.no_hearting_there": {
+   "en": "Hearting is not installed there",
+   "ko": "그 서버에 하팅이 없음"
+  },
+  "notice.servers.no_such_session": {
+   "en": "no session has that address there",
+   "ko": "그 이름의 세션이 없음"
+  },
+  "notice.servers.no_way_back": {
+   "en": "note: no way back - {server} cannot reach this server ({why}); a reply or a non-delivery notice from there will not arrive",
+   "ko": "알림: 돌아오는 길이 닫혀 있음 - {server}에서 이 서버로 닿지 않습니다({why}). 답도, 전달 안 됨 알림도 돌아오지 못합니다"
+  },
+  "notice.servers.not_asked": {
+   "en": "note: found on {server}; not asked: {others}",
+   "ko": "알림: {server}에서 찾음. 묻지 못한 서버: {others}"
+  },
+  "notice.servers.not_sent": {
+   "en": "not sent: {server} - {why}",
+   "ko": "닿지 않음, 보내지 않았습니다: {server} - {why}"
+  },
+  "notice.servers.nowhere": {
+   "en": "note: not on this server; other servers: {others}",
+   "ko": "알림: 이 서버에 없음. 다른 서버: {others}"
+  },
+  "notice.servers.server_answer_unreadable": {
+   "en": "its answer could not be read",
+   "ko": "그 서버의 답을 읽지 못함"
+  },
+  "notice.servers.server_no_answer": {
+   "en": "no answer in time",
+   "ko": "시간 안에 답이 없음"
+  },
+  "notice.servers.server_not_registered": {
+   "en": "that server is not registered",
+   "ko": "등록되지 않은 서버"
+  },
+  "notice.servers.server_unreachable": {
+   "en": "that server is off or cannot be reached",
+   "ko": "서버가 꺼졌거나 연결되지 않음"
+  },
+  "notice.servers.several": {
+   "en": "not sent: {target} is on more than one server. Send again to one of:\n{choices}",
+   "ko": "보내지 않았습니다: {target}이(가) 여러 서버에 있습니다. 아래에서 하나를 골라 다시 보내세요:\n{choices}"
+  },
+  "notice.servers.ssh_host_key_unknown": {
+   "en": "its ssh host key is not known",
+   "ko": "ssh 호스트 키를 모름"
+  },
+  "notice.servers.ssh_not_open": {
+   "en": "ssh to it is not open",
+   "ko": "ssh 길이 안 열림"
+  },
+  "notice.servers.taken": {
+   "en": "arrived: that session on {server} has taken ref={ref}",
+   "ko": "도착했습니다: {server}의 그 세션이 이미 받았습니다 (ref={ref})"
+  },
+  "notice.servers.target_session_ended": {
+   "en": "that session has ended there",
+   "ko": "그 세션은 그 서버에서 끝남"
+  },
+  "notice.servers.unknown": {
+   "en": "not confirmed: {server} - {why}. Run the same command again: if the message did arrive, it does not go in twice",
+   "ko": "확인 안 됨: {server} - {why}. 같은 명령을 그대로 다시 실행하세요. 글이 이미 도착했더라도 두 번 들어가지 않습니다"
+  },
   "open.ambiguous": {
    "en": "Several artifacts match; add more words to narrow it.",
    "ko": "여러 문서가 맞습니다. 낱말을 더 넣어 좁혀 주세요."
@@ -5769,10 +5909,6 @@
   "open.not_found": {
    "en": "No artifact matches {query}.",
    "ko": "\"{query}\"에 해당하는 산출물이 없습니다."
-  },
-  "open.viewer": {
-   "en": "Viewer: {url}",
-   "ko": "뷰어: {url}"
   },
   "owner.changed": {
    "en": "Owner changed: requested {requested} → {actual} — {reason}",
@@ -5841,6 +5977,10 @@
   "peer.delivery.hold_form": {
    "en": "a menu or question is open · it goes in once that closes",
    "ko": "메뉴·질문 창 열림 · 닫으면 받음"
+  },
+  "peer.delivery.hold_input_unknown": {
+   "en": "its input box does not show whole, or its keys go elsewhere · it goes in once the menu or view open in that window is closed",
+   "ko": "입력창이 다 보이지 않거나 키가 다른 곳으로 감 · 그 창에 열린 메뉴나 화면을 닫으면 받음"
   },
   "peer.delivery.hold_old_shell_large": {
    "en": "this window's older shell cannot read so large a screen · it goes in once the window is made smaller once or reopened",
@@ -6814,6 +6954,10 @@
    "en": "Please choose one of the options.",
    "ko": "시안 가운데 하나를 골라 주세요."
   },
+  "show.cairn.blocked_since": {
+   "en": "a folder of it was blocked after it was placed (`blocked_folders`); what was placed is not taken back",
+   "ko": "놓은 뒤에 막을 폴더가 됨(`blocked_folders`). 놓은 것은 거둬들이지 않음"
+  },
   "show.cairn.config": {
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
@@ -6849,6 +6993,10 @@
   "show.cairn.earlier.pending": {
    "en": "still waiting: {reason}. Tried again at the next `hearting show`",
    "ko": "아직 대기: {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.placing": {
+   "en": "still waiting: {reason}",
+   "ko": "아직 대기: {reason}"
   },
   "show.cairn.earlier.refused": {
    "en": "refused: {reason}. {note}",
@@ -6898,13 +7046,33 @@
    "en": "Cairn registration waiting{which} — {reason}. Tried again at the next `hearting show`",
    "ko": "케언 등록 대기{which} — {reason}. 다음 `hearting show` 때 다시 시도"
   },
+  "show.cairn.placing": {
+   "en": "Cairn registration waiting{which} — {reason}",
+   "ko": "케언 등록 대기{which} — {reason}"
+  },
+  "show.cairn.problem.blocked": {
+   "en": "\"blocked_folders\" must be a list of absolute paths",
+   "ko": "\"blocked_folders\"는 절대 경로의 목록이어야 함"
+  },
+  "show.cairn.problem.both": {
+   "en": "it names both a Cairn server on this host (\"cli_path\", \"server_root\") and an inbox (\"inbox_path\", \"host\", \"blocked_folders\"); keep one",
+   "ko": "이 서버의 케언(\"cli_path\", \"server_root\")과 접수함(\"inbox_path\", \"host\", \"blocked_folders\")이 함께 적혀 있음. 하나만 남겨야 함"
+  },
   "show.cairn.problem.cli-missing": {
    "en": "\"cli_path\" is not a file",
    "ko": "\"cli_path\"가 파일이 아님"
   },
+  "show.cairn.problem.host": {
+   "en": "\"host\" must be 1 to 40 of a-z, 0-9 and \"-\"",
+   "ko": "\"host\"는 a-z, 0-9, \"-\"로 1~40자여야 함"
+  },
   "show.cairn.problem.json": {
    "en": "not valid JSON",
    "ko": "JSON으로 읽을 수 없음"
+  },
+  "show.cairn.problem.laptop-copy": {
+   "en": "\"laptop_copy\" must be \"keep\" (or left out)",
+   "ko": "\"laptop_copy\"는 \"keep\"이거나 없어야 함"
   },
   "show.cairn.problem.missing": {
    "en": "\"{key}\" is missing",
@@ -6943,12 +7111,12 @@
    "ko": "케언 등록 거절{which} — {detail} {note} ({reason})"
   },
   "show.cairn.skipped": {
-   "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",
-   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개(위 주소에서는 그대로 열림)"
+   "en": "Not sent to Cairn: {count} files the entry page does not reach",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개"
   },
   "show.cairn.skipped_one": {
-   "en": "Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)",
-   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개(위 주소에서는 그대로 열림)"
+   "en": "Not sent to Cairn: 1 file the entry page does not reach",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개"
   },
   "show.cairn.stale": {
    "en": "The page's last hand-over is not noted here, so the line above is from the hand-over before it; hand the page over again to see the current one",
@@ -6961,6 +7129,10 @@
   "show.cairn.which": {
    "en": " ({label})",
    "ko": "({label})"
+  },
+  "show.cairn.why.blocked-folder": {
+   "en": "a file of it is under a folder this server's setting does not send from (`blocked_folders`)",
+   "ko": "이 서버의 설정이 내보내지 않는 폴더(`blocked_folders`) 아래의 파일이 들어 있음"
   },
   "show.cairn.why.busy": {
    "en": "the Cairn server is busy",
@@ -6993,6 +7165,46 @@
   "show.cairn.why.held": {
    "en": "another command is sending the same registration",
    "ko": "다른 명령이 같은 등록을 보내는 중"
+  },
+  "show.cairn.why.inbox-missing": {
+   "en": "the set folder holds no Cairn inbox now (no `inbox.json`)",
+   "ko": "설정한 폴더에 지금 케언 접수함이 없음(`inbox.json` 없음)"
+  },
+  "show.cairn.why.inbox-no-plain": {
+   "en": "the Cairn inbox does not take plain bundles",
+   "ko": "케언 접수함이 `plain` 묶음을 받지 않음"
+  },
+  "show.cairn.why.inbox-other": {
+   "en": "the `inbox.json` in the set folder is not a Cairn inbox's",
+   "ko": "설정한 폴더의 `inbox.json`이 케언 접수함의 것이 아님"
+  },
+  "show.cairn.why.inbox-paused": {
+   "en": "it is in the Cairn inbox, with no answer yet; Cairn says: {detail}",
+   "ko": "케언 접수함에 놓았고 아직 답이 없음(케언이 적은 까닭: {detail})"
+  },
+  "show.cairn.why.inbox-placing": {
+   "en": "being placed in the Cairn inbox: it goes on in the background and is recorded when done; see `hearting show --status`",
+   "ko": "케언 접수함에 놓는 중 — 뒤에서 이어 놓고 있고, 끝나면 기록에 남음. `hearting show --status`에서 확인"
+  },
+  "show.cairn.why.inbox-stalled": {
+   "en": "not placed in the Cairn inbox yet: the shared folder does not answer",
+   "ko": "케언 접수함에 아직 못 놓음 — 공유 폴더가 답하지 않음"
+  },
+  "show.cairn.why.inbox-unread": {
+   "en": "it was placed in the Cairn inbox, and the shared folder does not answer, so the answer is not read yet",
+   "ko": "케언 접수함에 놓았으나 공유 폴더가 답하지 않아 답을 아직 못 읽음"
+  },
+  "show.cairn.why.inbox-unreadable": {
+   "en": "the Cairn inbox could not be read",
+   "ko": "케언 접수함을 읽지 못함"
+  },
+  "show.cairn.why.inbox-waiting": {
+   "en": "it is in the Cairn inbox, with no answer yet",
+   "ko": "케언 접수함에 놓았고 아직 답이 없음"
+  },
+  "show.cairn.why.inbox-write": {
+   "en": "the Cairn inbox could not be written",
+   "ko": "케언 접수함에 쓰지 못함"
   },
   "show.cairn.why.launch": {
    "en": "the registration command could not be started",
@@ -7029,6 +7241,10 @@
   "show.cairn.why.too-large": {
    "en": "over 1 GB",
    "ko": "1 GB가 넘음"
+  },
+  "show.cairn.why.unknown-id": {
+   "en": "the file that gave this page its artifact ID (the producer's manifest) cannot be told now, and this server blocks folders (`blocked_folders`); hand it over again once the manifest can be read",
+   "ko": "이 페이지의 자료 ID를 준 파일(산출물 목록)을 지금 확인할 수 없고 이 서버에는 막을 폴더(`blocked_folders`)가 있음. 목록이 읽히게 된 뒤 다시 건네면 등록"
   },
   "show.cairn.why.unreadable": {
    "en": "the answer could not be read",
@@ -7214,10 +7430,6 @@
    "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
    "ko": "노트북: 복사 불완전 (파일 {matched}/{total}개 일치) — 같은 명령을 다시 실행하세요"
   },
-  "show.laptop.missing": {
-   "en": "Laptop: not delivered ({reason})",
-   "ko": "노트북: 미도착 ({reason})"
-  },
   "show.laptop.resumed": {
    "en": "Laptop: {sent} of {total} files sent; the rest were already there and verified",
    "ko": "노트북: 파일 {total}개 중 {sent}개만 보냄 — 나머지는 이미 있어 확인함"
@@ -7230,13 +7442,29 @@
    "en": "Link (laptop file): {url}",
    "ko": "링크(노트북 파일): {url}"
   },
+  "show.link.none": {
+   "en": "No link to open on the laptop — {reason}",
+   "ko": "노트북에서 열 링크 없음 — {reason}"
+  },
+  "show.link.none_new": {
+   "en": "No link to open this version on the laptop — {reason}",
+   "ko": "이번 판을 노트북에서 열 링크 없음 — {reason}"
+  },
+  "show.link.own": {
+   "en": "Link: {url}",
+   "ko": "링크: {url}"
+  },
   "show.link.server": {
-   "en": "Link (office PC through VS Code, server screen): {url}",
-   "ko": "링크(사무실 PC · 서버 화면): {url}"
+   "en": "Opens on the server screen only (not on the laptop): {url}",
+   "ko": "서버 화면에서만 열림(노트북에서는 열리지 않음): {url}"
+  },
+  "show.link.server_note": {
+   "en": "Do not give that address to the person as a link; to hand them a page, run `hearting show <file|folder>`.",
+   "ko": "위 주소는 사용자에게 링크로 건네지 마세요. 페이지를 건네려면 `hearting show <파일|폴더>`를 쓰세요."
   },
   "show.next": {
-   "en": "Give the person the links above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
-   "ko": "위 링크를 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
+   "en": "Give the person the lines above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
+   "ko": "위 줄을 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
   },
   "show.none": {
    "en": "No page has been handed over yet.",
@@ -7278,6 +7506,10 @@
    "en": "the copy stopped",
    "ko": "복사가 중간에 멈춤"
   },
+  "show.reason.edited": {
+   "en": "files there differ from what was sent",
+   "ko": "노트북의 파일이 보낸 것과 다름"
+  },
   "show.reason.entry-name": {
    "en": "the entry page's name holds a backslash, which cannot be opened here; rename it",
    "ko": "진입 파일 이름에 역슬래시가 있어 여기서 열 수 없음 — 이름을 바꾸세요"
@@ -7286,9 +7518,17 @@
    "en": "the copy could not be started on this computer",
    "ko": "이 컴퓨터에서 복사를 시작하지 못함"
   },
+  "show.reason.mismatch": {
+   "en": "the copy is incomplete",
+   "ko": "복사 불완전"
+  },
   "show.reason.name-taken": {
    "en": "the laptop folder name is used by other files; pass another --name",
    "ko": "노트북에 같은 이름의 다른 폴더가 있음 — 다른 --name을 주세요"
+  },
+  "show.reason.no-route": {
+   "en": "there was no way to send it to the laptop from this server",
+   "ko": "이 서버에서 노트북으로 보내는 길이 없음"
   },
   "show.reason.pending": {
    "en": "this hand-over's copy has not been compared yet",
@@ -7398,6 +7638,10 @@
    "en": "classified {count}",
    "ko": "분류 {count}"
   },
+  "tidy.apply.common": {
+   "en": "for all projects {count}",
+   "ko": "모든 프로젝트 공통 {count}"
+  },
   "tidy.apply.conflicts": {
    "en": "suspected conflicts {count}",
    "ko": "충돌 의심 {count}"
@@ -7421,6 +7665,18 @@
   "tidy.apply.partial": {
    "en": "partly applied ({count} done)",
    "ko": "부분 적용 {count}건"
+  },
+  "tidy.apply.parts": {
+   "en": "parts {count}",
+   "ko": "부분 {count}"
+  },
+  "tidy.apply.placed": {
+   "en": "places corrected {count}",
+   "ko": "가리키는 자리 고침 {count}"
+  },
+  "tidy.apply.reached": {
+   "en": "reach changed {count}",
+   "ko": "닿을 곳 바뀜 {count}"
   },
   "tidy.apply.reinforced": {
    "en": "reinforced {count}",
@@ -7946,6 +8202,10 @@
    "en": "record {record} is gone",
    "ko": "{record} 기록이 없어졌습니다"
   },
+  "tidy.undo.kept": {
+   "en": "{count} changed since and stay as they are",
+   "ko": "그 뒤 바뀐 {count}건은 그대로 두었습니다"
+  },
   "tidy.undo.no_marker": {
    "en": "could not create the undo marker",
    "ko": "되돌림 표식을 만들지 못했습니다"
@@ -7993,10 +8253,6 @@
   "viewer.raw": {
    "en": "View raw",
    "ko": "원문 보기"
-  },
-  "viewer.start": {
-   "en": "Artifact viewer: {url}",
-   "ko": "산출물 뷰어: {url}"
   },
   "viewer.too_large": {
    "en": "This document is too large to render.",

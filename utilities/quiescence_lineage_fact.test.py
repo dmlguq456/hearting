@@ -20,11 +20,20 @@ The follow-up (2026-12-02) keeps that last act light and bounded: the import wai
 and the registry lock is only tried briefly (`lock_tries`); a busy lock leaves no fact and the
 governor ends as it did before the fact existed. Scenes W1-W6 fix that and the reader's
 narrowing conditions one by one.
+
+A worker that leaves a helper behind has no such fact. When its terminal server runs under
+`bwrap`, every process of the account outside that user namespace is unreadable, and one of
+them alone used to hold the end back for good (2026-12-23). Scenes U1-U3 run this file again
+inside a real `bwrap` beside such a process: the end follows, while an attempt launched outside
+and an unreadable child of the attempt itself still wait. Scene U4 starts an experiment inside
+beside a Hearting tmux server that a login outside started: it must stay where it can be seen.
+Scene U5 starts one in a sandbox with a pid namespace of its own, where a server would end with it.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import fcntl
+import importlib.util
 import json
 import shutil
 import signal
@@ -45,6 +54,7 @@ import dispatch_contract_process as PROCESS  # noqa: E402
 import dispatch_contract_registry as REGISTRY  # noqa: E402
 import dispatch_replacement as REPLACEMENT  # noqa: E402
 import foreground_activity as ACTIVITY  # noqa: E402
+import gpu_leases as GPU  # noqa: E402
 import route_authority as AUTHORITY  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -185,6 +195,19 @@ raise SystemExit(g.main())
 LOCK_HOLDER = ("import fcntl,pathlib,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f.fileno(),fcntl.LOCK_EX);"
                " pathlib.Path(sys.argv[2]).write_text('1'); time.sleep(5.0);"
                " pathlib.Path(sys.argv[3]).write_text(repr(time.monotonic()))")
+# The real watcher, with the host's refusals held out as in the in-process scans (U1).
+WATCH = r'''
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+import dispatch_contract_process as P
+real, own = P._tag_access_observation, set(sys.argv[2].split(","))
+P._tag_access_observation = lambda entry, start="": real(entry, start) if entry.name in own else ("", "")
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+# A launcher that ends at once; it prints the server its run went to (U5).
+LAUNCH = ("import json, sys; sys.path.insert(0, sys.argv[1]); import gpu_leases as G;"
+          " print(json.dumps(G.launch_compute(json.loads(sys.argv[2]), G.serialized_payload_source())['tmux_transport']))")
 
 
 def row_text(metadata, status="done"):
@@ -299,7 +322,7 @@ class LineageFactTest(unittest.TestCase):
         self.owned.append((governor.pid, identity["pid_start"]))
         self.addCleanup(lambda: governor.poll() is None and governor.kill() or governor.wait(10))
         self.own_pid(directory, "job.pid")
-        metadata = {**identity, "attempt_id": attempt, "launch_lifecycle": "detached", "launch_started": "1",
+        metadata = {**identity, **D.process_launch_cgroup(governor.pid), "attempt_id": attempt, "launch_lifecycle": "detached", "launch_started": "1",
                     "worker_type": worker_type, "route_id": "rt-lineage-fact", "route_node": "plan",
                     "note": "completed-supervisor"}
         self.append_row(metadata, status)
@@ -644,6 +667,192 @@ class LineageFactTest(unittest.TestCase):
         code, _tail, meta, directory, _fields = self.run_once("bwrap-ended")
         self.assertEqual(code, 0)
         self.assertEqual(self.fact(meta), self.leader(meta))
+
+    # -- U1-U3: judged from a user namespace of its own, beside a process outside it -------------
+    def sandbox(self, *options):
+        """The command prefix of a sandbox in a new user namespace, once this host proved to run it."""
+        sandbox = ["bwrap", "--unshare-user", "--dev-bind", "/", "/", *options, "--die-with-parent", "--"]
+        probe = shutil.which("bwrap") and subprocess.run([*sandbox, "true"], capture_output=True, timeout=20)
+        if not probe or probe.returncode != 0:
+            if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":   # the CI job that installs bwrap runs it
+                self.fail(f"bwrap is required for this scene: {probe and probe.stderr!r}")
+            self.skipTest("bwrap is absent or refused here (unprivileged user namespaces)")
+        return sandbox
+
+    def sandboxed(self, scene, meta=None):
+        """Run one `inside_*` scene of this file in a new user namespace; a process of this account
+        that stays outside it is born when the scene asks for one (`outside_process`)."""
+        sandbox = self.sandbox()
+        shared = self.base / "outside"
+        shared.mkdir()
+        (shared / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        with open(shared / "scene.out", "w", encoding="utf-8") as out:
+            inside = subprocess.Popen([*sandbox, sys.executable, __file__, f"LineageFactTest.{scene}"],
+                                      env={**os.environ, "QLF_OUTSIDE": str(shared)}, stdout=out, stderr=out)
+        self.addCleanup(lambda: inside.poll() is None and inside.kill() or inside.wait(10))
+        while inside.poll() is None and not (shared / "wanted").exists():
+            time.sleep(0.01)
+        outside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+        self.addCleanup(lambda: outside.poll() is None and outside.kill() or outside.wait(10))
+        (shared / "outside.tmp").write_text(str(outside.pid))
+        (shared / "outside.tmp").replace(shared / "outside.pid")
+        code = inside.wait(timeout=120)
+        text = (shared / "scene.out").read_text(encoding="utf-8")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("skipped", text)
+        print("".join(line for line in text.splitlines(True) if line.startswith("U")), end="", flush=True)
+
+    def required(self, command):
+        if not shutil.which(command):
+            if os.environ.get("HEARTING_REQUIRE_PIDNS") == "1":
+                self.fail(f"{command} is required for this scene")
+            self.skipTest(f"{command} is absent here")
+
+    def outside_process(self):
+        shared = Path(os.environ["QLF_OUTSIDE"])
+        (shared / "wanted").touch()
+        return self.own_pid(shared, "outside.pid", unreadable=True)
+
+    def test_a_user_namespace_u1_an_ended_worker_does_not_wait_for_a_process_outside(self):
+        self.sandboxed("inside_an_ended_worker")
+
+    def inside_an_ended_worker(self):
+        governor, directory, attempt = self.start("untagged")
+        outside, outside_start = self.outside_process()
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        self.own_pid(directory, "leak.pid")
+        _fields, meta = self.row(attempt)
+        self.assertIsNone(self.fact(meta))       # it left a helper, so no fact places the denial outside
+        read = self.verdicts(meta)
+        print(f"U1 launched and judged inside: {read}", flush=True)
+        self.assertEqual((read["verdict"][0], read["batch"][0], read["tags"], read["readiness"][0]),
+                         ("quiescent", "quiescent", "empty", "ready"))
+        self.assertEqual(meta["launch_user_ns"], os.readlink("/proc/self/ns/user"))
+        # A row written before the namespace was recorded keeps its wait.
+        old = self.verdicts({key: value for key, value in meta.items() if key != "launch_user_ns"})
+        self.assertEqual(old["verdict"], ("unverifiable", REASON, f"blocker_pid={outside}"))
+        self.assertEqual(old["batch"], old["verdict"])
+        env = {key: value for key, value in self.environment(attempt).items() if key != "AGENT_DISPATCH_ATTEMPT_ID"}
+        watcher = subprocess.run(
+            [sys.executable, "-c", WATCH, str(HERE), str(outside), str(WATCHER), "--jobs", str(self.jobs),
+             "--attempt-id", attempt, "--pid", meta["pid"], "--pid-start", meta["pid_start"], "--pgid", meta["pgid"],
+             "--interval", "0.02"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(watcher.returncode, 0, watcher.stderr)
+        self.assertTrue(alive(outside, outside_start))
+        self.assertEqual(self.row(attempt)[1].get("launch_outcome"), "governed-process-group-drained")
+
+    def test_a_user_namespace_u2_an_attempt_launched_outside_still_waits_when_judged_inside(self):
+        code, _tail, meta, directory, _fields = self.run_once("untagged")
+        self.own_pid(directory, "leak.pid")
+        self.assertEqual((code, self.fact(meta)), (0, None))
+        self.assertEqual(self.verdicts(meta)["verdict"][0], "quiescent")
+        self.sandboxed("inside_a_foreign_launch", meta)
+
+    def inside_a_foreign_launch(self):
+        meta = json.loads((Path(os.environ["QLF_OUTSIDE"]) / "meta.json").read_text(encoding="utf-8"))
+        outside, _start = self.outside_process()
+        self.assertNotEqual(meta.get("launch_user_ns"), os.readlink("/proc/self/ns/user"))
+        read = self.verdicts(meta)
+        print(f"U2 launched outside, judged inside: {read}", flush=True)
+        self.assertEqual(read["verdict"], ("unverifiable", REASON, f"blocker_pid={outside}"))
+        self.assertEqual(read["batch"], read["verdict"])
+
+    def test_a_user_namespace_u3_an_unreadable_child_of_the_attempt_still_waits(self):
+        self.sandboxed("inside_an_unreadable_child")
+
+    def inside_an_unreadable_child(self):
+        governor, directory, attempt = self.start("tagged-nodump")
+        self.outside_process()
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        leak, leak_start = self.own_pid(directory, "leak.pid", unreadable=True)
+        _fields, meta = self.row(attempt)
+        read = self.verdicts(meta)
+        print(f"U3 its own unreadable child lives: {read}", flush=True)
+        # The child alone: the process outside is not counted beside it (`+1`).
+        self.assertEqual(read["verdict"], ("unverifiable", REASON, f"blocker_pid={leak}"))
+        self.assertEqual(read["batch"], read["verdict"])
+        (directory / "stop-leak").touch()
+        deadline = time.monotonic() + 10
+        while alive(leak, leak_start) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.verdicts(meta)["verdict"][0], "quiescent")
+
+    def server_outside(self):
+        """Hearting's shared tmux server as a login outside started it, with an experiment of its own:
+        (its recorded transport, the launch options for its state root, a tmux client, `compute-hosts`' liveness)."""
+        self.required("tmux")
+        sockets = Path(tempfile.mkdtemp(prefix="qlf-tmux-", dir="/tmp"))   # a socket path is short
+        self.addCleanup(shutil.rmtree, sockets, True)
+        env = {key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}}
+        env["TMUX_TMPDIR"] = str(sockets)
+        patched = mock.patch.dict(os.environ, env, clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+        state = self.base / "gpu" / "gpu-leases.json"
+        state.parent.mkdir()
+        shared = GPU.tmux_server_name(state)
+
+        def tmux(server, *args):
+            return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, timeout=10)
+
+        def stop_servers():
+            for socket in sockets.glob("tmux-*/*"):
+                tmux(socket.name, "kill-server")
+        self.addCleanup(stop_servers)
+        self.assertEqual(tmux(shared, "-f", "/dev/null", "new-session", "-d", "-s", "earlier", "sleep 120").returncode, 0)
+        spec = importlib.util.spec_from_file_location("compute_hosts", HERE / "compute-hosts.py")
+        hosts = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hosts)
+        launch = {"state_path": str(state), "observation": {"gpus": []}, "requested": "", "task": "fixture",
+                  "run_id": "fixture-experiment", "run_dir": str(self.base / "run-dir"), "cwd": str(self.base),
+                  "inner": "__HEARTING_GPU_SETUP__ && sleep 120"}
+        return ({"kind": "hearting-tmux-v1", "server": shared}, launch, tmux,
+                lambda run_id, transport: hosts._tmux_session_alive({"ssh_host": "local"}, run_id, transport=transport))
+
+    def test_a_user_namespace_u4_an_experiment_started_inside_stays_where_its_watcher_sees_it(self):
+        earlier, launch, tmux, alive_on = self.server_outside()
+        self.sandboxed("inside_an_experiment", launch)
+        shown = json.loads((self.base / "outside" / "experiment.json").read_text(encoding="utf-8"))
+        # Outside, the commands that follow a run find both by the server each one recorded.
+        run_id = launch["run_id"]
+        self.assertNotEqual(shown["transport"], earlier)
+        self.assertTrue(alive_on(run_id, shown["transport"]))
+        self.assertTrue(alive_on("earlier", earlier))
+        self.assertEqual(self.verdicts(shown["meta"])["verdict"][:2], ("live", "attempt-descendant-live"))
+        self.assertEqual(tmux(shown["transport"]["server"], "kill-session", "-t", run_id).returncode, 0)
+        self.assertFalse(alive_on(run_id, shown["transport"]))
+        self.assertTrue(alive_on("earlier", earlier))
+
+    def test_a_user_namespace_u5_an_experiment_outlives_a_sandbox_a_server_would_end_with(self):
+        earlier, launch, _tmux, alive_on = self.server_outside()
+        for number, (name, options) in enumerate((("the /proc of outside", ()), ("a /proc of its own", ("--proc", "/proc")))):
+            with self.subTest(name):
+                launch.update(run_id=f"fixture-{number}", run_dir=str(self.base / f"run-dir-{number}"))
+                ended = subprocess.run([*self.sandbox("--unshare-pid", *options), sys.executable, "-c", LAUNCH, str(HERE),
+                                        json.dumps(launch)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(ended.returncode, 0, ended.stderr)
+                went, runs = json.loads(ended.stdout), alive_on(launch["run_id"], json.loads(ended.stdout))
+                print(f"U5 own pid namespace, {name}: shared server {went == earlier}, "
+                      f"runs after the sandbox ended {runs}", flush=True)
+                self.assertEqual((went, runs), (earlier, True))
+
+    def inside_an_experiment(self):
+        shared = Path(os.environ["QLF_OUTSIDE"])
+        launch = json.loads((shared / "meta.json").read_text(encoding="utf-8"))
+        governor, directory, attempt = self.start("untagged")
+        self.outside_process()
+        started = GPU.launch_compute(
+            {**launch, "tmux_environment": {"AGENT_DISPATCH_ATTEMPT_ID": attempt}}, GPU.serialized_payload_source())
+        self.assertEqual(self.finish(governor, directory)[0], 0)
+        self.own_pid(directory, "leak.pid")
+        _fields, meta = self.row(attempt)
+        read = self.verdicts(meta)
+        print(f"U4 its experiment runs: {read['verdict'][:2]} on {started['tmux_transport']['server']}", flush=True)
+        self.assertEqual(read["verdict"][:2], ("live", "attempt-descendant-live"))
+        self.assertEqual(read["batch"][:2], read["verdict"][:2])
+        (shared / "experiment.json").write_text(
+            json.dumps({"meta": meta, "transport": started["tmux_transport"]}), encoding="utf-8")
 
     # -- W1, W2: the registry lock is only tried briefly; a free one still takes the fact ----------
     def test_w1_w2_a_busy_registry_lock_leaves_no_fact_and_the_end_as_today(self):

@@ -309,16 +309,21 @@ def load_mem(case):
     return module
 
 
+# The summary marks its own lines as shown (test_mem_reach.py); a start that shows none of these
+# records leaves only the reset to see.
+NO_LINES = {"MEM_INJECT_MAX_DURABLE": "0"}
+
+
 class ResetSignalTest(SeenTestCase):
 
     def start(self, source, session, **extra):
         payload = json.dumps({"hook_event_name": "SessionStart", "source": source,
                               "session_id": session})
-        result = self.mem("inject", "--hook", stdin=payload, **extra)
+        result = self.mem("inject", "--hook", stdin=payload, env=NO_LINES, **extra)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_claude_compact_and_clear_empty_the_history_but_resume_and_startup_do_not(self):
-        for source, forgets in (("compact", True), ("clear", True),
+    def test_only_a_claude_clear_empties_the_history(self):
+        for source, forgets in (("compact", False), ("clear", True),
                                 ("resume", False), ("startup", False)):
             with self.subTest(source=source):
                 session = self.sid(source)
@@ -330,7 +335,7 @@ class ResetSignalTest(SeenTestCase):
     def test_a_signal_for_another_session_leaves_this_history_alone(self):
         session = self.sid("mine")
         self.candidates(session)
-        self.start("compact", self.sid("other"))
+        self.start("clear", self.sid("other"))
         self.assertEqual(self.candidates(session), "")
 
     def test_inject_hook_without_stdin_never_waits_for_it(self):
@@ -368,9 +373,9 @@ class ResetSignalTest(SeenTestCase):
         self.assertIn(str(MEM), command)
         session = self.sid("real-command")
         self.candidates(session)
-        payload = json.dumps({"source": "compact", "session_id": session})
+        payload = json.dumps({"source": "clear", "session_id": session})
         result = subprocess.run(["sh", "-c", command], input=payload, text=True,
-                                cwd=self.project, env=self.environment(), timeout=60,
+                                cwd=self.project, env=self.environment(**NO_LINES), timeout=60,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(ids_in(self.candidates(session))), 3)
@@ -384,8 +389,8 @@ class ResetSignalTest(SeenTestCase):
         for placeholder in ("memory-prompt-hook", "codex-hook", ""):
             self.assertEqual(self.mem("_seen-reset", "--session-id", placeholder).returncode, 0)
 
-    def test_codex_session_start_compact_and_clear_call_the_same_helper(self):
-        for source, forgets in (("compact", True), ("clear", True),
+    def test_only_a_codex_clear_empties_the_history(self):
+        for source, forgets in (("compact", False), ("clear", True),
                                 ("startup", False), ("resume", False)):
             with self.subTest(source=source):
                 session = self.sid(source)
@@ -394,13 +399,13 @@ class ResetSignalTest(SeenTestCase):
                                       "session_id": session, "cwd": str(self.project)})
                 result = subprocess.run(
                     [sys.executable, str(CODEX_START)], input=payload, text=True,
-                    env=self.environment(), cwd=self.project, timeout=60,
+                    env=self.environment(**NO_LINES), cwd=self.project, timeout=60,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(ids_in(self.candidates(session))), 3 if forgets else 0)
         worker = self.sid("worker")
         self.candidates(worker)
-        payload = json.dumps({"source": "compact", "session_id": worker,
+        payload = json.dumps({"source": "clear", "session_id": worker,
                               "cwd": str(self.project)})
         subprocess.run([sys.executable, str(CODEX_START)], input=payload, text=True,
                        env=self.environment(AGENT_SESSION_ROLE="worker"), cwd=self.project,
@@ -408,11 +413,9 @@ class ResetSignalTest(SeenTestCase):
         self.assertEqual(self.candidates(worker), "", "a worker session does not reset")
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
-    def test_opencode_session_compacted_calls_the_same_helper(self):
+    def test_an_opencode_compaction_keeps_the_history(self):
         session = self.sid("oc")
-        other = self.sid("oc-other")
         self.candidates(session)
-        self.candidates(other)
         script = f"""
 process.env.AGENT_HOME = {json.dumps(str(ROOT))}
 const mod = await import({json.dumps(str(OPENCODE_PLUGIN))})
@@ -429,8 +432,7 @@ await plugin.event({{ event: {{ type: "session.compacted", properties: {{ sessio
             env=self.environment(), text=True, timeout=60,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(ids_in(self.candidates(session))), 3)
-        self.assertEqual(self.candidates(other), "", "only the compacted session resets")
+        self.assertEqual(self.candidates(session), "", "a compaction shows nothing twice")
 
 
 class ShortBodyTest(SeenTestCase):

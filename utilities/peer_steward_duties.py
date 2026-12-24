@@ -431,7 +431,8 @@ def _publish_run_states(store, notice_duties):
     import resource_run_registry as registry
     from resource_progress import read_public_run_record
 
-    rows, _diagnostics = registry.scan()
+    # Only the noticed runs: normalizing a run reads its route and records.
+    rows, _diagnostics = registry.scan(keep=lambda run: run.get("run_id") in run_ids)
     runs = {}
     for row in rows:
         run_id = row.get("run_id")
@@ -1144,6 +1145,7 @@ class _ComposerBox(typing.NamedTuple):
     rows: int                       # rows a draft can stand in; an empty box has one
     first: tuple[int, int]          # (column, row) of its first cell
     placeholder: str = ""           # `faint`: no typed text looks so; `alike`: typed text can
+    put_away: bool = False          # Claude says over the box that its Ctrl-S put a draft away
 
 
 def _composer_box(harness, lines):
@@ -1174,11 +1176,10 @@ def _composer_box(harness, lines):
                 break
             text.append(plain.strip())
             rows += 1
-        # Ctrl-S puts a draft away and shows an empty box; Claude says so over it until the
-        # person's own next Enter gives it back (a background task's turn does not).
-        if any(_plain(cells).rstrip().endswith(_CLAUDE_PUT_AWAY) for cells in lines[max(0, top - 3):top]):
-            text.append(_CLAUDE_PUT_AWAY)
-        return _ComposerBox("".join(text), closed, rows, first, placeholder)
+        # Ctrl-S puts a draft away and shows an empty box; Claude says so over it until an Enter
+        # that sends a text gives it back (a background task's turn does not).
+        put_away = any(_plain(cells).rstrip().endswith(_CLAUDE_PUT_AWAY) for cells in lines[max(0, top - 3):top])
+        return _ComposerBox("".join(text), closed, rows, first, placeholder, put_away)
     if harness == "opencode":
         end = next((i for i in range(len(lines) - 1, -1, -1) if _plain(lines[i]).lstrip().startswith("\u2503")), None)
         if end is None:
@@ -1202,44 +1203,49 @@ def _composer_box(harness, lines):
     return None
 
 
-def _draft_state(harness, lines, *, touched=False, caret=None, doubt=""):
+def _draft_state(harness, lines, *, message=False, touched=False, caret=None, doubt=""):
     """`empty` | `nonempty` | `unknown` for the input box of one harness's visible screen.
 
     Anything that shows in the box besides the harness's own placeholder is a draft, whatever the
     keys and the caret say; a box whose ends are not both there is `unknown` -- never `empty`
-    (clearing over a draft destroys it).
+    (clearing over a draft destroys it). ``touched``: a shell host saw keys after the last submitted
+    turn; then they have to go to that box, so ``caret`` (column, row) has to stand in it.
 
-    What is left looks empty, and so does a draft of blanks. A shell host tells them apart.
-    ``touched``: keys were typed after the last submitted turn (designer A 2026-12-14); then the
-    screen has to prove the box empty: a faint placeholder, or ``caret`` (column, row) on its first
-    cell, since it stands after everything typed. ``doubt`` is why the caret may stand before a text
-    instead (`session-shell/composer-keys.cjs`): `moved` over a text that shows, `blanks` that would
-    not, or `odd`, a key whose effect is unknown. With ``touched`` and no caret (an older host, a
-    caret elsewhere) nothing is proved."""
+    What is left looks empty, and ``message`` (something typed in and sent) takes it so: nothing that
+    does not show is lost by that. Blanks go in with it, and Claude puts a draft its Ctrl-S put away
+    back into the box after that Enter (measured 12-23 on Claude 2.1.356). Closing the window loses
+    both, so without ``message`` they are looked for: Claude's own note, blanks before the caret, and
+    after ``touched`` keys a faint placeholder or the caret on the first cell, since it stands after
+    everything typed. ``doubt`` is why it may stand before a text instead
+    (`session-shell/composer-keys.cjs`): `moved` over a text that shows, `blanks` that would not, or
+    `kept`, a draft put away (only Claude's Ctrl-S does). With ``touched`` and no caret (an older
+    host) nothing is proved."""
     box = _composer_box(harness, lines)
     if box is None:
         return "unknown"
     column, row = caret or (None, None)
-    if box.text or row == box.first[1] and column != box.first[0]:
-        return "nonempty"               # a text, or blanks before the caret
-    if not box.whole or doubt == "odd":
+    inside = row == box.first[1]
+    blanks = inside and column != box.first[0]
+    if box.text or box.put_away and not message or blanks and not (message and box.whole):
+        return "nonempty"
+    if not box.whole or doubt == "kept" and harness == "claude" and not message:
         return "unknown"
     if box.rows > 1:
-        return "nonempty"               # rows of nothing are a draft's own line breaks
-    if not touched:
+        return "nonempty"               # rows of nothing are a draft's own line breaks, or its end
+    if not touched or message and inside:
         return "empty"
-    if (column, row) == box.first and (box.placeholder == "faint" or not doubt
-                                       or doubt == "moved" and not box.placeholder):
+    if not message and inside and (box.placeholder == "faint" or not doubt
+                                   or doubt == "moved" and not box.placeholder):
         return "empty"
     return "unknown"
 
 
-def _screen_ready(harness, lines, *, touched=False, caret=None, doubt=""):
+def _screen_ready(harness, lines, *, message=False, touched=False, caret=None, doubt=""):
     """None when the visible screen shows no selection/permission form and an empty input box,
-    else the reason (`form-open`, `draft`, `draft-unknown`); the last three as in `_draft_state`."""
+    else the reason (`form-open`, `draft`, `draft-unknown`); the last four as in `_draft_state`."""
     if _blocking_screen(harness, lines):
         return "form-open"
-    draft = _draft_state(harness, lines, touched=touched, caret=caret, doubt=doubt)
+    draft = _draft_state(harness, lines, message=message, touched=touched, caret=caret, doubt=doubt)
     if draft == "nonempty":
         return "draft"
     if draft != "empty":

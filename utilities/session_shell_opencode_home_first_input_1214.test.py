@@ -94,11 +94,12 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
         rig.wait(lambda: self.row(ref).get("state") == "received", "the native's own receipt never bound it")
         self.assertEqual(self.row(ref)["bound_to"], {"harness": "opencode", "session_id": HOME_SID, "pane_id": PANE})
         rig.wait(lambda: session_shell.exact_binding("opencode", HOME_SID)[0], "the seat never took its session")
-        # Taken once, and a later pass types nothing again.
-        self.assertEqual(sum("HOME-FIRST-INPUT" in row["prompt"] for row in rig.prompts()), 1)
+        # Taken once, and a later pass types nothing again. The native notes a prompt after its receipt
+        # and its session's start hook, so the seat can have its session a moment before the note.
+        rig.wait(lambda: self.entered(rig, "HOME-FIRST-INPUT"), "the native never took the first input as a turn")
         self.assertFalse(session_shell.deliver_pending(ref, "opencode", None).get("ok"))
         time.sleep(0.5)
-        self.assertEqual(sum("HOME-FIRST-INPUT" in row["prompt"] for row in rig.prompts()), 1)
+        self.assertEqual(self.entered(rig, "HOME-FIRST-INPUT"), 1)
 
     def test_new_leaves_the_home_composer_readable_and_so_does_a_click_that_leaves_it_the_caret(self):
         rig = self.home()
@@ -113,7 +114,9 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
         # Any other reader of the seat (a retire, the host's own hand-over) still reads no input there.
         self.assertEqual(self.home_status(courier=False).get("empty"), False)
         rig.type(CLICK)
-        self.assertEqual((lambda status: (status.get("empty"), status.get("hold")))(self.home_status()), (False, "unsettled"))
+        # Through the terminal, so a status asked right after it can reach the host first.
+        rig.wait(lambda: (lambda status: (status.get("empty"), status.get("hold")))(self.home_status()) == (False, "unsettled"),
+                 "the click never left the home composer unsettled")
         rig.wait(lambda: self.home_status().get("empty") is True, "the clicked home composer never read empty", timeout=12)
         rig.type("draft")
         time.sleep(QUIET + 1.0)

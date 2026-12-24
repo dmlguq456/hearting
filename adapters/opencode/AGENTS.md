@@ -1,12 +1,5 @@
 # AGENTS.md — OpenCode Adapter Bootstrap
 
-This is an OpenCode adapter router, auto-loaded as `AGENTS.md` from the global
-OpenCode config home. It is deliberately not also listed in the
-`opencode.json(c)` `instructions` array: that would deliver the same bootstrap
-twice (`core/ADAPTATION.md §6.1`). Hierarchy:
-`core/capabilities/roles -> {Claude, Codex, OpenCode}`; adapters are siblings;
-edit portable sources first.
-
 The harness root is the active `AGENT_HOME` (shared `utilities/agent-home.sh`
 fallback), including an explicitly activated checkout; never guess another
 checkout from cwd or earlier tasks. `preflight.sh` is not on PATH: it means
@@ -26,15 +19,13 @@ harness root above. Read documents only as needed.
 - Stay inside the user's intent and the existing flow. When neither the
   request nor its context shows what it is for and that would change the
   result, ask first (one or two questions). Otherwise ask only for genuinely
-  non-obvious or destructive choices, and use structured input only when the
-  choice changes the goal, architecture, UX, large scope, destructive work,
-  or an external-system outcome. In an active "do X" flow, continue low-risk
-  reversible work autonomously, with its implied validation, records, commit,
-  and push. If structured input is unavailable, ask one concise ordinary
-  question; a helper never owns user input or approvals.
+  non-obvious, destructive or external-facing choices; a helper never owns user
+  input or approvals. In an active "do X" flow, continue low-risk reversible
+  work autonomously, with its implied validation, records, commit, and push.
 - Do not build your own waiting: no sleep or poll loops, background watchers,
   or self-scheduled wake-ups for work the runtime tracks.
-  Experiments: notices bring failures, warnings, new results; the LAB board shows progress; steward check is periodic; `hearting run experiment_catalog status` is a one-time view, `leaderboard` the results table to paste as printed.
+  Experiments: `hearting run experiment_catalog status` is a one-time view,
+  `leaderboard` the results table to paste as printed.
 - Native subagents and registered headless worker dispatch are separate
   surfaces; a restriction on one never silently extends to the other. Preserve
   model role, intensity, dispatch depth, tests, safety, and validation on
@@ -70,10 +61,9 @@ Keep code and document results at their stated project path (default cwd)
 from the first draft; `utilities/artifact-root.sh` resolves the artifact root
 for plans, reviews, versions and target references.
 
-Use the receipt's `runtime` command prefixes. `hearting run <utility>` uses
-`AGENT_HOME`, else the installed release. Flags are hints; honor a shape the
-person or a frame already chose, using `--shape team --capability
-<kind> --graph <stage,…>` for person-named stages (§0.2.1).
+Flags are hints; honor a shape the person or a frame already chose, using
+`--shape team --capability <kind> --graph <stage,…>` for person-named stages
+(§0.2.1).
 Leave the harness out (the runtime leans by kind of work) unless the person
 named one (`--owner`, `--pin`); independent review needs another model, not
 another harness.
@@ -81,9 +71,9 @@ Before unapproved material work, present the §0.4 intent card (진행 / 수정 
 중단). Peer requests need only compose's `[경로]` line and scope, except for
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
 (`general/explore`); a short check or lookup adds `--ephemeral` (no record,
-§0.2.1). Claude/Codex start native subagent calls this way when sure. Fix an
-error here when it names the line; otherwise run `--unit qa/root-cause` before
-reading; fix by its report: small here, else `--shape solo --field code`.
+§0.2.1). Fix an error here when it names the line; otherwise run `--unit
+qa/root-cause` before reading; fix by its report: small here, else `--shape
+solo --field code`.
 
 When the person's words set a direction, not a task, offer once, in one line
 (「논의로 열까요?」); no answer is a no. Only on a yes or their request:
@@ -91,21 +81,16 @@ When the person's words set a direction, not a task, offer once, in one line
 
 ## Following the runtime
 
-Do the next action the command or hook prints, in order:
+A receipt's `required_action` and `next_step` come first, e.g. presenting a
+registered question. Then do what the printed `next:` line says, or
+`parent_next=` where output has only that. `end-turn`: end the turn with no
+wait, poll, re-run, or recap; the runtime wakes you. `bounded-wait`: run
+`parent_next_command` once. The receipt's other commands are handles, not
+orders. Work closed PASS takes a follow-up in scope through its
+`correction_command --message-file <file>`.
 
-1. `required_action` and `next_step`: do what they say first, e.g.
-   presenting a registered question.
-2. Then `parent_next`. `end-turn`: end the turn with no wait, poll, re-run,
-   or recap; the runtime wakes you. `bounded-wait`: run `parent_next_command`
-   once.
-3. `resume_command`, `correction_command` and `close_command` are handles,
-   not orders: run `resume_command` when woken or told to, answer a BLOCKED
-   owner with `correction_command --message-file <file>` (on a route closed
-   PASS it hands the same work a follow-up in scope), and run `close_command`
-   to accept the result or stop.
-
-No directive in view: read the printed `receipt_file`; a missing directive is
-  not `end-turn`, so keep launch output unfiltered.
+Neither in view: read the printed `receipt_file`; a missing directive is not
+`end-turn`, so keep launch output unfiltered.
 
 To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
@@ -116,37 +101,29 @@ For open design/direction questions with context-sharing peers, or if asked:
 
 ## Finishing work (Tracked-Workflow Continuation)
 
-Process exit is not workflow completion (`core/WORKFLOW.md §0.6`): a workflow
-is done only when every terminal node holds its completion gate. Keep
-unfinished work here or in its registered continuation. A receipt, queue
-entry or ACK is not execution. When a result arrives, review it and follow
-through as approved. Close material work with the §0.5 contract: result in one or two sentences,
+Process exit is not completion (§0.6). Keep unfinished work here or in its
+registered continuation. A receipt, queue entry or ACK is not execution. When a
+result arrives, review it and follow through as approved.
+Close material work with the §0.5 contract: result in one or two sentences,
 open failures, unfinished work, limits, unknowns, at most one decision, a
 record pointer; keep requested output.
 
 ## Memory and context
 
-Memory candidates in a main prompt (headline and ID): ignore unrelated ones;
-read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact, and after
-a large task. Asked for a handoff (「인계」) with no receiver, run
-`hearting run session_tidy handoff` once; never ask about closing the old
-window.
+Read a pending obligation in full first. Context filling, before compact, and
+after a large task: the `session-tidy` Skill. Asked for a handoff (「인계」) with
+no receiver: `hearting run session_tidy handoff` once; never ask about closing
+the old window.
 
 ## Where to look
 
-- Layers, harness root, artifact root: `core/CORE.md`
-- Routing §0.2, entry card §0.4, report §0.5, completion §0.6: `core/WORKFLOW.md`
-- Intensity, QA, model roles, artifacts, Skills: `core/CONVENTIONS.md`
-- Git, worktrees, dispatch, receipts §5.10a, frame questions §5.10b, continuation §5.12, other sessions §5.14: `core/OPERATIONS.md`
-- Memory: `core/MEMORY.md`
-- Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
+- §0.x `core/WORKFLOW.md`, §5.x `core/OPERATIONS.md`; `core/CORE.md`,
+  `core/CONVENTIONS.md`, `core/MEMORY.md`, `capabilities/README.md`,
+  `roles/README.md`, `roles/MODES.md`; adapter `README.md`, `ADAPTATION.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
 - Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; done: `hearting run backlog close`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
-- Runtime commands, edge cases: adapter `README.md`, `ADAPTATION.md`
 
-Linked worktrees use the primary checkout's canonical artifact root.
 For runtime-surface or parity changes, check current
 official documentation, then the local realization and its fallback; never
 infer support from another adapter.
@@ -173,9 +150,9 @@ Portable behavior contract = `roles/response-policy.md`.
   which and why; usage is a one-line fact, not a stop. Ask only what only the
   person can decide, once and self-contained: choices, differences,
   recommendation and why, what waits unanswered.
-- **Pages** — hand an HTML page with `hearting show <page|folder>` and pass on
-  its links and state line as printed; no hand-made `http.server`, network
-  address, or bare server path.
+- **Pages** — hand an HTML page with `hearting show <page|folder>`, pass on its
+  link/no-link and state lines as printed; no hand-made `http.server`, network
+  address, unprinted `localhost`/`127.0.0.1` link, or bare server path.
 - Verify before asserting, follow conventions, match promises with same-turn action.
 <!-- END generated from core/fragments/bootstrap-body.md -->
 
@@ -187,17 +164,10 @@ Portable behavior contract = `roles/response-policy.md`.
   named `tool_contract`, `tool_contract_check`, `runtime_surface`, and `fallback`.
   Before claiming a tool works, run its check; exit 69 means unavailable, so
   use the reported fallback or keep the adapter row partial.
-- Every question, including the §0.4 card (진행(권장) /
-  수정 / 중단), is registered with `hearting run questions ask`; give pickable answers as `--choice` options (2+, one recommended); a text card is
-  the fallback.
+- Register every question to the person, including the §0.4 card (진행(권장) /
+  수정 / 중단), with `hearting run questions ask`: pickable answers as `--choice`
+  options (2+, one recommended); plain text is the fallback.
 - If the hearting guard plugin is unavailable or untrusted, run the guards
-  explicitly (README Session Command Reference).
-- While this session is idle, the hearting plugin hands it the completion
-  records owed to it as its next turn, so a launch receipt says `end-turn`; a
-  server without that carrier gets `bounded-wait`.
+  explicitly (`adapters/opencode/README.md`, Session Command Reference).
 - Before delegating to a native subagent, check it against its
   `opencode_setting/opencode-agents` file and the runtime's current agent list.
-- If the memory prompt hook is unavailable, record `recall` or `skip` with
-  `preflight.sh recall-gate <cwd> ...`.
-- Command surface, tool checks, native projections, edge cases:
-  `adapters/opencode/README.md` (Session Command Reference).

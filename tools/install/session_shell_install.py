@@ -4,6 +4,7 @@ Only our private launcher directory and one exact profile block are owned here.
 First global installs seed the default; updates preserve an absent policy.
 """
 from __future__ import annotations
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 
 import codex_launcher
 import paths
@@ -197,33 +199,96 @@ def panel_gap():
     return "not_ready" if npm else "npm"
 
 
+class BuildFailed(ValueError):
+    """A package build that ended wrong; ``output`` is what its failed step printed."""
+
+    def __init__(self, message, output):
+        super().__init__(message)
+        self.output = output
+
+
+# Outlives the installer. Each line it reads is the process group of the step under way, or empty
+# once that step is over. When the pipe closes, however its holder ended, it ends a step still
+# under way (its download runs in a child, so the whole group) and removes the folder.
+# destructive-ok: reason=remove one preparation's private folder; boundary=the folder private_folder made for this process
+KEEPER = """trap '' HUP INT TERM
+group=
+while read -r line; do group=$line; done
+if [ "$group" ]; then kill -TERM "-$group"; sleep 1; kill -KILL "-$group"; fi
+rm -rf -- "$1"
+"""
+
+
+@contextlib.contextmanager
+def private_folder(parent=None):
+    """``(folder, run)``: a folder for one preparation and what runs its steps.
+
+    Neither outlives the block: not after an error or a deadline, and not after Ctrl-C, a
+    closed terminal or a kill, which can leave this process no time to clean up itself.
+    ``run`` gives a step's ``(exit code, output)``.
+    """
+    folder = tempfile.mkdtemp(prefix=".prepare-", dir=parent)
+    keeper = subprocess.Popen(["sh", "-c", KEEPER, "sh", folder], stdin=subprocess.PIPE, text=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def run(argv, *, cwd, env=None, timeout=None):
+        with tempfile.TemporaryFile() as said:
+            step = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=said,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            print(step.pid, file=keeper.stdin, flush=True)
+            code = step.wait(timeout=timeout)
+            print(file=keeper.stdin, flush=True)
+            said.seek(0)
+            return code, said.read().decode("utf-8", "replace")
+
+    try:
+        yield Path(folder), run
+    finally:
+        keeper.communicate()
+
+
+def build_packages(source, target, *, node, npm, env, probe, failed, whole, timeout=None, ready=None):
+    """Install ``source``'s lock file and publish it as ``target`` once ``node <probe>`` loads it.
+
+    Build away from the published cache. A failed build cannot replace a
+    working runtime and there is no build/network operation in the launcher.
+    ``timeout`` is for the whole build. ``whole(target)`` tells a set another
+    preparation published first, which is used as it is, from an emptied folder.
+    """
+    end = None if timeout is None else time.monotonic() + timeout
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with private_folder(target.parent) as (folder, run):
+        stage = folder / "new"
+        stage.mkdir(mode=0o700)
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(source / name, stage / name)
+        for step in ([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], [node, *probe]):
+            left = None if end is None else max(0, end - time.monotonic())
+            code, output = run(step, cwd=stage, env=env, timeout=left)
+            if code:
+                raise BuildFailed(failed, output)
+        if ready is not None:
+            (stage / "ready.json").write_text(json.dumps(ready))
+        # destructive-ok: reason=publish the prepared runtime assets; boundary=one private staging directory and its content-keyed cache destination
+        try:
+            os.rename(stage, target)
+        except OSError:
+            if whole(target):
+                return
+            # destructive-ok: reason=replace an emptied asset folder; boundary=its content-keyed cache destination, moved into the private folder
+            os.rename(target, folder / "old")
+            os.rename(stage, target)
+
+
 def prepare_assets(*, dry_run=False, timeout=None):
     node, npm, env = _runtime(_finder())
     if not node or not npm:
         raise RuntimeUnavailable("session shell runtime unavailable; native launchers remain in use")
     target = _entry().asset_root(node)
-    if _ready(target):
-        return target
-    if dry_run:
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Build away from the published cache. A failed build cannot replace a
-    # working runtime and there is no build/network operation in the launcher.
-    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent) as directory:
-        stage = Path(directory)
-        for name in ("package.json", "package-lock.json"):
-            shutil.copyfile(_source() / name, stage / name)
-        result = subprocess.run([npm, "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=stage, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
-        if result.returncode:
-            raise ValueError("session shell asset build failed; native launchers remain in use")
-        subprocess.run([node, "-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
-                       cwd=stage, check=True, stdout=subprocess.DEVNULL)
-        (stage / "ready.json").write_text(json.dumps({"key": target.name}))
-        if target.exists():
-            raise ValueError("incomplete session shell asset directory preserved")
-        # destructive-ok: reason=publish the prepared runtime assets; boundary=one private staging directory and its absent content-keyed cache destination
-        os.rename(stage, target)
+    if not _ready(target) and not dry_run:
+        build_packages(_source(), target, node=node, npm=npm, env=env, timeout=timeout, ready={"key": target.name},
+                       whole=_ready, probe=["-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
+                       failed="session shell asset build failed; native launchers remain in use")
     return target
 
 

@@ -20,6 +20,7 @@ import importlib.util
 import io
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -184,12 +185,23 @@ class ClaudePromptSweepTest(FixtureHome):
         self.transcript = project / f"{self.SID}.jsonl"
         self.transcript.touch()
 
-    def taken(self, reason: str) -> None:
-        # What Claude Code writes when the conversation carries a Stop block reason.
+    def wrote(self, *events) -> None:
         with self.transcript.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({
-                "type": "user", "isMeta": True, "sessionId": self.SID,
-                "message": {"role": "user", "content": "Stop hook feedback:\n" + reason}}) + "\n")
+            for event in events:
+                handle.write(json.dumps({"sessionId": self.SID, "timestamp": datetime.now(timezone.utc).isoformat(
+                    timespec="milliseconds").replace("+00:00", "Z"), **event}) + "\n")
+
+    def replied(self) -> None:
+        self.replies = getattr(self, "replies", 0) + 1
+        self.wrote({"type": "assistant", "message": {"id": f"msg-{self.replies}", "role": "assistant",
+                                                     "content": [{"type": "text", "text": "ok"}]}})
+
+    def taken(self, reason: str, *, replied: bool = True) -> None:
+        # What Claude Code writes when the conversation carries a Stop block reason, and the model's reply to it.
+        self.wrote({"type": "user", "isMeta": True,
+                    "message": {"role": "user", "content": "Stop hook feedback:\n" + reason}})
+        if replied:
+            self.replied()
 
     def hook(self, script: str, payload: dict, *args: str):
         payload = {"session_id": self.SID, "transcript_path": str(self.transcript),
@@ -200,10 +212,21 @@ class ClaudePromptSweepTest(FixtureHome):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def post_tool(self) -> None:
-        self.hook("peer-message-record.py", {"hook_event_name": "PostToolUse",
-                                             "tool_name": "Bash",
-                                             "tool_input": {"command": "true"}}, "post-tool")
+    def post_tool(self) -> str:
+        """What the hook adds after a tool; then the transcript has that context."""
+        stdout = self.hook("peer-message-record.py", {"hook_event_name": "PostToolUse",
+                                                      "tool_name": "Bash",
+                                                      "tool_input": {"command": "true"}}, "post-tool")
+        context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"] if stdout.strip() else ""
+        if context:
+            self.wrote({"type": "attachment", "attachment": {
+                "type": "hook_additional_context", "hookEvent": "PostToolUse", "content": [context]}})
+        return context
+
+    def died(self) -> None:
+        self.wrote({"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429,
+                    "message": {"role": "assistant", "model": "<synthetic>",
+                                "content": [{"type": "text", "text": "You've hit your limit"}]}})
 
     def notify(self, count: int):
         import session_notice
@@ -218,10 +241,15 @@ class ClaudePromptSweepTest(FixtureHome):
         return tails
 
     def prompt(self) -> str:
+        """What the prompt hook adds; then the transcript has the prompt, that context and the model's reply."""
         stdout = self.hook("dispatch-session-sweep.py", {"hook_event_name": "UserPromptSubmit"})
-        if not stdout.strip():
-            return ""
-        return json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+        self.wrote({"type": "user", "message": {"role": "user", "content": "go on"}})
+        context = json.loads(stdout)["hookSpecificOutput"]["additionalContext"] if stdout.strip() else ""
+        if context:
+            self.wrote({"type": "attachment", "attachment": {
+                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [context]}})
+        self.replied()
+        return context
 
     def test_twenty_notices_reach_the_model_over_several_prompts_none_acked_unseen(self):
         import dispatch_pending_delivery as pending
@@ -259,6 +287,52 @@ class ClaudePromptSweepTest(FixtureHome):
         import dispatch_pending_delivery as pending
         return {pending.read(self.root, self.SID, did)["state"] for _tail, did in shown}
 
+    def test_a_notice_a_tool_boundary_showed_is_acked_by_the_reply_not_by_the_showing(self):
+        """12-23: the call after that tool can meet the usage limit as well as any other."""
+        shown = self.notify(1)
+        self.assertIn(shown[0][0], self.post_tool())
+        self.assertEqual(self.states(shown), {"sent-ambiguous"})
+        self.died()
+        self.assertEqual((self.post_tool(), self.prompt()), ("", ""))   # in the conversation: not shown again
+        self.assertEqual((self.post_tool(), self.states(shown)), ("", {"acked"}))
+
+    def test_the_second_notification_of_a_turn_does_not_show_again_what_the_first_ones_hook_showed(self):
+        # The turn takes both, and the hook of the second may run before the transcript has the first one's context.
+        shown = self.notify(1)
+        take = lambda name: self.hook("dispatch-session-sweep.py", {  # noqa: E731
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": f"<task-notification>\n<summary>Background command {name} done</summary>\n</task-notification>"})
+        self.assertIn(shown[0][0], take("one"))
+        self.assertEqual(take("two"), "")
+        self.assertEqual(self.states(shown), {"sent-ambiguous"})
+        self.assertEqual((self.prompt(), self.prompt()), ("", ""))   # on its way still, for all the transcript shows
+        self.assertIn(shown[0][0], self.prompt())   # two turns passed without it: it was dropped
+
+    def test_a_stop_proves_the_reply_the_transcript_does_not_hold_yet(self):
+        # Claude Code may write the turn's last message after its Stop hooks ran.
+        shown = self.notify(1)
+        self.assertIn(shown[0][0], self.post_tool())
+        out = self.hook("peer-message-record.py", {"hook_event_name": "Stop", "stop_hook_active": False,
+                                                   "last_assistant_message": "ok"}, "stop")
+        self.assertNotIn(shown[0][0], out)
+        self.assertEqual(self.states(shown), {"acked"})
+
+    def test_without_a_transcript_to_read_what_was_shown_is_acked_at_once(self):
+        """Nothing could show the reply later, so waiting for one would only show the notice again."""
+        self.transcript.unlink()
+        self.wrote = lambda *events: None
+        for show in (self.prompt, self.post_tool):
+            with self.subTest(show.__name__):
+                shown = self.notify_one(show.__name__)
+                self.assertIn(shown[0][0], show())
+                self.assertEqual(self.states(shown), {"acked"})
+                self.assertEqual((self.prompt(), self.post_tool()), ("", ""))
+
+    def notify_one(self, name):
+        import session_notice
+        record = session_notice.notify("claude", self.SID, key=name, subject=name, text=f"ONLY-{name}")
+        return [(f"ONLY-{name}", record["delivery_id"])]
+
     def test_a_stop_block_the_native_cap_overrode_is_not_acked_and_the_next_prompt_shows_it(self):
         # RV-PR1477-R2 P2: Claude Code overrides the block past its consecutive-Stop cap
         # and ends the turn, so no further hook call comes. Printed is not read.
@@ -268,6 +342,7 @@ class ClaudePromptSweepTest(FixtureHome):
         again = self.prompt()                  # the person's next prompt
         for tail, _did in shown:
             self.assertIn(tail, again)         # shown again, not lost
+        self.post_tool()                       # that prompt's turn reaches its first tool
         self.assertEqual(self.states(shown), {"acked"})
 
     def test_a_capped_block_the_transcript_kept_is_acked_at_the_next_prompt_not_shown_again(self):
@@ -276,9 +351,11 @@ class ClaudePromptSweepTest(FixtureHome):
         first = self.prompt()
         reason = self.stop(active=False)
         shown = self.held(tails, reason, first)
-        self.taken(reason)
+        self.taken(reason, replied=False)      # the turn ended there
         again = self.prompt()
         self.assertFalse(any(tail in again for tail, _did in shown))
+        self.assertEqual(self.states(shown), {"sent-ambiguous"})   # until the model reads it, with this prompt
+        self.post_tool()
         self.assertEqual(self.states(shown), {"acked"})
 
     def test_a_stop_block_is_acked_when_the_transcript_holds_it(self):
@@ -304,6 +381,7 @@ class ClaudePromptSweepTest(FixtureHome):
         again = self.prompt()                  # a new prompt owes them again
         for tail, _did in shown:
             self.assertIn(tail, again)
+        self.post_tool()
         self.assertEqual(self.states(shown), {"acked"})
 
     def test_a_tool_call_after_a_stop_block_acks_only_what_the_transcript_holds(self):

@@ -30,7 +30,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 
 # Before the package imports below: under load their time counts toward the
@@ -79,11 +79,12 @@ import sync_v2
 # Re-exported so every name this module defined before the split stays an
 # attribute of `mem` (callers, older releases and tests use them).
 from mem_base import (  # noqa: F401
+    _AddressName, _NAMES_SQL, _names_json, project_names, _repository_label,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _assistant_text, _candidate_body_enabled, _candidate_body_text,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
-    _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
+    _beside_a_project, _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _doctor_check,
     _emit_folder_move, _emit_reattribute_result, _enc_cwd_folders, _ENTITY_PATTERNS, _env_int,
     _event_cwd, _exchange_clean_reason,
@@ -91,12 +92,12 @@ from mem_base import (  # noqa: F401
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
     _extract_entities, _first_line, _folder_label, _folder_label_above, _fts_available, _git_rc,
     _git_run, _github_repository,
-    _graveyard_prepare, _has_cjk, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
+    _graveyard_prepare, _has_cjk, _holds_a_project, _hook_stdin_payload, _ingest_remote_objects, _inject_block,
     _KO_PARTICLES, _lineage_access_times, _logical_project_namespace, _merge_entities,
-    _meta_to_params, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
+    _meta_to_params, _never_named_place, _migrate_v10, _migrate_v2, _migrate_v3_apply, _migrate_v4, _migrate_v5,
     _migrate_v6_apply, _migrate_v8, _migrate_v9, _norm_remote, _normalize_capsule_list,
     _normalize_explicit_entity_candidate, _normalize_headline, _opencode_first_str,
-    _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _pending_backfill,
+    _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _path_names_fit, _pending_backfill,
     _PROBE_PROGRESS_STEPS, _recall_receipt_key, _recall_turn_digest,
     _record_state, _render_candidate_block, _render_candidate_context, _annotate_candidate_block,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
@@ -108,7 +109,7 @@ from mem_base import (  # noqa: F401
     _repository_rekey_status, _repository_rename_evidence, _repository_rename_evidence_status,
     _repository_settled_state, _repository_state_is_rekey, _repository_undo_refusal,
     _resolved_blocked_map, _row_to_meta,
-    _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
+    _seed_folder_label, _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
     RECOVERY_RECORD_TYPE, _recovery_fence_sql,
@@ -122,15 +123,14 @@ from mem_base import (  # noqa: F401
     CANDIDATE_MAX_FTS_TERMS, CANDIDATE_MAX_QUERY_CHARS, CANDIDATE_MAX_RESULTS,
     CANDIDATE_MAX_UTF8_BYTES, CANDIDATE_PROBE_BUDGET_SECONDS, CANDIDATE_SEEN_LOCK_WAIT_SECONDS,
     CANDIDATE_SEEN_MAX_IDS, CANDIDATE_SEEN_SESSIONLESS, CANDIDATE_SEEN_TTL_SECONDS,
-    CAPSULE_LIST_FIELDS, DELIVERY_STATES, DOCTOR_DURABLE_SOFT_CEILING,
+    CAPSULE_LIST_FIELDS, DELIVERY_STATES,
     DOCTOR_WORKING_BLOAT_CEILING, enc_cwd, EXCHANGE_MAX_RUNS, EXCHANGE_NOTICE_REPEAT_SECONDS,
     EXCHANGE_READ_INTERVAL_SECONDS, EXCHANGE_RECEIVE_RETRY_SECONDS, EXCHANGE_RUN_LOCK,
     EXCHANGE_SCHEDULE_LOCK, EXCHANGE_SCOPE_START_SECONDS, EXCHANGE_SPAWN_GRACE_SECONDS,
     EXCHANGE_STALE_DAYS,
     EXCHANGE_STATE_FILE,
     EXCHANGE_WINDOW_SECONDS, find_by_source, FM_ORDER, INJECT_DEFAULT_CLEANUP_LINES,
-    INJECT_DEFAULT_MAX_BULLETS, INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_MAX_DURABLE,
-    INJECT_DEFAULT_MAX_WORKING, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
+    INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
     norm_body, parse_record, quality_ok, RECALL_RECEIPT_MAX_AGE_SECONDS,
     RECALL_RECEIPT_SCHEMA, RECORD_COLS, RECORD_STATUSES, sanitize, SCHEMA_VERSION, SCOPES,
     SECRET_PAT, serialize_record, slugify, SOURCE_HISTORY_LOCK_WAIT_SECONDS,
@@ -253,22 +253,63 @@ def _artifact_reader():
     return _ARTIFACT_READER or None
 
 
-def _session_id_from_env():
-    """This session's native id (`utilities/session_identity`), or "" when unknown.
+_SESSION_IDENTITY = None
 
-    Resolved like `_artifact_reader`; a missing resolver degrades to "", never raises.
-    """
+
+def _session_identity():
+    """`utilities/session_identity`, resolved like `_artifact_reader`; None when it is missing."""
+    global _SESSION_IDENTITY
+    if _SESSION_IDENTITY is not None:  # asked once per entity: resolve the file once
+        return _SESSION_IDENTITY or None
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
         if not (base / "session_identity.py").is_file():
             continue
         if str(base) not in sys.path:
             sys.path.insert(0, str(base))
         try:
-            from session_identity import session_label
-            return session_label(default="")
+            import session_identity
+            _SESSION_IDENTITY = session_identity
         except Exception:
-            return ""
-    return ""
+            _SESSION_IDENTITY = False
+        return _SESSION_IDENTITY or None
+    _SESSION_IDENTITY = False
+    return None
+
+
+def _session_id_from_env():
+    """This session's native id, or "" when unknown; never raises."""
+    try:
+        return _session_identity().session_label(default="")
+    except Exception:
+        return ""
+
+
+# Records that are one session's promise: the writing session is kept among their entities.
+_OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
+
+
+def _current_maker():
+    """The entity naming this command's session, or "" when unknown; never raises."""
+    try:
+        return _session_identity().current_maker_entity()
+    except Exception:
+        return ""
+
+
+def is_maker_entity(item):
+    identity = _session_identity()
+    return bool(identity) and identity.is_maker_entity(item)
+
+
+def _with_maker(entities, held, writer=""):
+    """``entities`` naming the record's writer: the one it already names (``held``), else ``writer``.
+    A list already at its limit stays as it is: naming the writer would drop its last item."""
+    if any(map(is_maker_entity, entities)):
+        return entities
+    maker = [item for item in held if is_maker_entity(item)][:1] or ([writer] if writer else [])
+    if not maker or len(_normalize_capsule_list(entities + maker)) <= len(entities):
+        return entities
+    return _normalize_capsule_list(maker + entities)
 
 def _work_labels(tier, rtype, links=()):
     """The field/unit labels of the session's one current route, for a work-style record (D-82).
@@ -598,22 +639,59 @@ def project_key(cwd=None, seed=False):
 
     Prefer normalized origin, the label on the canonical common root, outside
     git the closest label at or above cwd, and finally the encoded path.
+    ``seed`` belongs to a write only: a project without a label may get one.
     """
     cwd = Path(cwd) if cwd else Path.cwd()
     # ① remote
     remote = _git_out(["remote", "get-url", "origin"], cwd)
     nk = _norm_remote(remote) if remote else ""
     if nk:
-        return "git:" + nk
+        key = _AddressName("git:" + nk)
+        key.label = _repository_label(cwd)      # read together with it (``project_names``)
+        return key
     # ② label on the repository root (no-remote git case)
     root = _git_root(cwd)
     if root is not None:
         val = _folder_label(root) or (seed and _seed_marker(root / ".claude-project-id"))
         return "id:" + val if val else "root:" + enc_cwd(root)
-    # ③ outside git: a label a person put on this folder or one above it; never
-    # seeded here. Without one, the bare encoded cwd with no prefix.
-    val = _folder_label_above(cwd)
+    # ③ outside git: the label of this folder or the closest one above it.
+    # Without one, the bare encoded cwd with no prefix.
+    val = _folder_label_above(cwd, (lambda folder: _name_new_folder(folder, cwd)) if seed else None)
     return "id:" + val if val else enc_cwd(cwd)
+
+
+def _folder_project(value):
+    """The project a caller named with ``value``: a folder's path stands for that folder's project.
+
+    Stored as written, a path would be a name that no session looks under.
+    """
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        if not value.startswith("."):
+            return value
+        path = Path(os.path.abspath(path))
+    return project_key(path, seed=True) if path.is_dir() else enc_cwd(path)
+
+
+def _name_new_folder(folder, cwd):
+    """Label ``folder`` as its first memory is written, or '' to keep its path name.
+
+    A label holds for everything below it and hides what is stored under the
+    path name. So only a folder next to a project gets one, and any doubt (an
+    error too) leaves it to a person.
+    """
+    if _never_named_place(folder, HOME, (STORE, AGENT_HOME)) or not _beside_a_project(folder):
+        return ""
+    con = get_con()         # as the write itself will: a first store is made, a refused one names nothing
+    try:
+        names = [row[0] for row in con.execute(
+            "SELECT cwd_origin FROM records WHERE scope='project' "
+            "UNION SELECT project_key FROM sync_conflicts WHERE resolved_by IS NULL")]
+    finally:
+        con.close()
+    if _path_names_fit(names, folder, cwd) or _holds_a_project(folder):
+        return ""
+    return _seed_folder_label(folder)
 
 
 def _git_root(cwd):
@@ -699,8 +777,19 @@ def _sync_capsule_row(con, rid):
         con.execute(
             "INSERT INTO records_capsule_fts(id,headline,aliases,entities,topics,artifact_refs,canonical_id) "
             "VALUES(?,?,?,?,?,?,?)",
-            (rid, headline or "", " ".join(aliases_v), " ".join(entities_v),
+            (rid, headline or "", " ".join(aliases_v),
+             " ".join(e for e in entities_v if not is_maker_entity(e)),  # who wrote it is not what it is about
              " ".join(topics_v), " ".join(artifact_refs_v), canonical_id or rid))
+
+
+def _sync_body_row(con, rid, body):
+    """Rebuild one record's body search rows after its text was edited in place."""
+    if _FTS_OK:
+        con.execute("DELETE FROM records_fts WHERE id=?", (rid,))
+        con.execute("INSERT INTO records_fts(id, body) VALUES(?,?)", (rid, body))
+    if _CJK_OK:
+        con.execute("DELETE FROM records_cjk WHERE id=?", (rid,))
+        con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)", (rid, _cjk_shadow_text(body)))
 
 
 def _rebuild_capsules(con):
@@ -1248,13 +1337,16 @@ def db_iter_records(con=None, where=None, params=()):
 
 
 def find_dup(tier, scope, body, cwd_origin, con=None):
-    """Match full bodies within the write scope, ignoring whitespace variation."""
+    """Match full bodies within the write scope, ignoring whitespace variation.
+
+    A text the project already reads (``project_names``) is not stored a second time. ``find_by_source``
+    keeps to the one name: a source key brings new words, which belong under the name of the write."""
     words = body.split()
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
     if scope == "project":
-        where += " AND cwd_origin=?"
-        params.append(cwd_origin)
+        where += f" AND {_NAMES_SQL}"
+        params.append(_names_json(cwd_origin))
     for meta, b in db_iter_records(con, where, params):
         if b.split() == words:
             return meta["id"]
@@ -1654,7 +1746,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
                  record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
-                 retry_guard=True, report=None):
+                 retry_guard=True, report=None, maker=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1672,9 +1764,13 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     earlier state, or an older body of the active record of the same ``source``, writes nothing and prints
     one line; ``report["status"]`` then says ``historical-retry``/``stale-retry``. Explicit restores
     (``history --restore``, tidy undo and re-apply) pass ``retry_guard=False``.
+    ``maker`` names the writing session of an obligation record (``session_identity.maker_entity``):
+    a new record, or a replaced body naming none, keeps it among its entities; a record that
+    already names a writer keeps that one.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
+    maker = maker if rtype in _OBLIGATION_TYPES else None
     ok, why = quality_ok(body)
     if not ok:
         if not quiet:
@@ -1686,7 +1782,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     # reserved namespace before validation so quoted/overlong extracted text
     # cannot consume capacity or reject an otherwise valid write.
     _extracted = [item for item in _extracted
-                  if not (isinstance(item, str) and item.startswith("apid:"))]
+                  if not (isinstance(item, str) and item.startswith("apid:")) and not is_maker_entity(item)]
     _validate_apid_state(list(entities or []) + list(_extracted), artifact_refs)
     if not quiet and not any((headline, aliases, entities, topics, artifact_refs)) and not _extracted:
         sys.stderr.write("[capsule] no capsule fields; add --headline/--alias/--entity/--topic "
@@ -1701,7 +1797,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         if guard is not None and guard(con):
             con.rollback()
             return None
-        def refresh_capsule(rid, *, body_replaced=False):
+        def refresh_capsule(rid, *, body_replaced=False, writer=None):
             current = con.execute(
                 "SELECT headline,aliases,entities,topics,artifact_refs FROM records WHERE id=?",
                 (rid,)).fetchone()
@@ -1720,7 +1816,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     lacking = _merge_auto_topics(had, auto_topics)[len(had):]
                     normalized = _normalize_capsule_list(_merge_auto_topics(normalized, lacking))
                 if idx == 1:  # entities slot: merge in deterministic extraction
-                    normalized = _merge_entities(normalized, _extracted)
+                    normalized = _with_maker(_merge_entities(normalized, _extracted),
+                                             _normalize_capsule_list(old), writer)
                 values.append(json.dumps(normalized, ensure_ascii=False))
             _validate_apid_state(json.loads(values[1]), json.loads(values[3]))
             if headline is not None or body_replaced:
@@ -1803,7 +1900,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                             (existing, _cjk_shadow_text(body)))
             if upsert is None or replaced:  # a kept body keeps its capsule as well
-                refresh_capsule(existing, body_replaced=True)
+                refresh_capsule(existing, body_replaced=True, writer=maker if replaced else None)
             operation = _capture_v2_operation(
                 con, "put", post_ids=[existing],
                 reason="tidy-undo-update" if journal_action == "tidy-undo" else "source-upsert"
@@ -1909,7 +2006,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             "injection_flag": 1 if "injection-pattern" in flags else 0,
             "delivery_state": requested_delivery,
             "headline": _normalize_headline(headline, body),
-            "aliases": aliases or [], "entities": _merge_entities(entities, _extracted), "topics": _merge_auto_topics(topics, auto_topics),
+            "aliases": aliases or [], "entities": _with_maker(_merge_entities(entities, _extracted), (), maker),
+            "topics": _merge_auto_topics(topics, auto_topics),
             "artifact_refs": artifact_refs or [], "status": "active",
             "canonical_id": sid, "superseded_by": None, "capsule_version": 1,
         }
@@ -2034,7 +2132,7 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
                            quiet=quiet, **kwargs)
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
-        cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
+        cwd_origin = project_key(Path.cwd(), seed=quality_ok(body)[0]) if scope == "project" else "global"
     # Only a named route contributes its resolved labels to the key. Ambient
     # labels are for delivery and are merged with the stored topics by write_record.
     if any(item.startswith("route:") for item in links):
@@ -2185,7 +2283,7 @@ def _state_visible(state, project, all_projects=False):
     if not isinstance(state, dict) or state.get("injection_flag") not in (0, None, False):
         return False
     return bool(all_projects or state.get("scope") == "global"
-                or (project is not None and state.get("cwd_origin") == project))
+                or (project is not None and state.get("cwd_origin") in project_names(project)))
 
 
 def _verified_prior_state(con, rid, op_id=None):
@@ -2398,7 +2496,7 @@ def record_evidence(ids, *, project, history_limit=5, together=()):
         for kept in reversed(histories[rid]):
             if len(history) >= history_limit:
                 break
-            if not (kept.get("scope") == "global" or kept.get("cwd_origin") == project):
+            if not (kept.get("scope") == "global" or kept.get("cwd_origin") in project_names(project)):
                 continue
             text = kept.get("prev_body")
             if not isinstance(text, str):
@@ -2538,7 +2636,7 @@ def _visibility_clause(alias="r", all_projects=False, include_superseded=False):
         clean += f" AND {prefix}status='active'"
     if all_projects:
         return clean, []
-    return f"{clean} AND ({prefix}scope='global' OR {prefix}cwd_origin=?)", [project_key(Path.cwd())]
+    return f"{clean} AND ({prefix}scope='global' OR {prefix}{_NAMES_SQL})", [_names_json(project_key(Path.cwd()))]
 
 
 def _touch_records(ids):
@@ -2729,7 +2827,7 @@ def _seen_sweep(now, keep=None):
 
 
 def _seen_reset(session_id):
-    """Forget what this session was shown (compact/clear). Returns files removed."""
+    """Forget what this session was shown (``/clear``). Returns files removed."""
     sid = _seen_session(session_id)
     if not sid:
         return 0
@@ -2752,7 +2850,7 @@ def _seen_reset(session_id):
 
 
 def _seen_reset_main(argv):
-    """Hidden ``_seen-reset --session-id ID``: the one reset all three harnesses call."""
+    """Hidden ``_seen-reset --session-id ID``: the reset a bridge calls on ``/clear``."""
     sid = ""
     if "--session-id" in argv:
         try:
@@ -2787,11 +2885,11 @@ def _apply_candidate_receipt_main():
 
 
 def _seen_reset_from_hook_payload(payload):
-    """SessionStart ``source`` compact/clear empties that session's history."""
+    """SessionStart ``source`` clear empties that session's history; a compaction keeps it (D-55)."""
     if not isinstance(payload, dict):
         return
     source = payload.get("source")
-    if not isinstance(source, str) or source.strip().lower() not in ("compact", "clear"):
+    if not isinstance(source, str) or source.strip().lower() != "clear":
         return
     for key in ("session_id", "sessionID", "thread_id", "threadID"):
         sid = payload.get(key)
@@ -2852,9 +2950,14 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                deadline=None, project=None):
     """Expose capsule-only lexical indexes; a session sees each record once.
 
-    The ranked top ``limit`` is chosen exactly as before; the ones this session
-    was already shown are then dropped and their places stay empty. Bodies are
-    neither read nor touched unless MEM_CANDIDATE_BODY=1.
+    Of the ranked top ``limit``, those that carry too little of the prompt
+    (``reach.PROMPT_OVERLAP``) and those this session was already shown are
+    dropped and their places stay empty. Bodies are neither read nor touched
+    unless MEM_CANDIDATE_BODY=1.
+
+    A ``query`` of None searches nothing: the bridge could not tell what to
+    search, and the ``candidate-probe-error`` event, without a query digest, is
+    the only trace.
 
     ``deadline`` (``_probe_clock()`` value) bounds the git and FTS reads of a
     hook probe; past it nothing is shown and no record counts as seen.
@@ -2869,19 +2972,18 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                    else _bounded_project_key(Path.cwd(), deadline))
         if project is None:
             return []
-    query_hash = hashlib.sha256((query or "").encode()).hexdigest()
+    query_hash = "" if query is None else hashlib.sha256(query.encode()).hexdigest()
     deferred = [] if (hook and _candidate_defer_requested()) else None
     limit = max(1, min(int(limit), CANDIDATE_MAX_RESULTS))
     max_bytes = max(1, min(int(max_bytes), CANDIDATE_MAX_UTF8_BYTES))
     rows = []
-    scores = []
+    weak = 0
     lead_body = ""
     notes = {}
-    probe_ok = True
+    probe_ok = query is not None
     want_body = _candidate_body_enabled()
-    terms = _tokenize_query((query or "")[:CANDIDATE_MAX_QUERY_CHARS])[
-        :CANDIDATE_MAX_FTS_TERMS
-    ]
+    import reach
+    terms = reach.prompt_terms(_this_module(), (query or "")[:CANDIDATE_MAX_QUERY_CHARS])
     if deadline is not None and _probe_clock() >= deadline:
         return []
     if DB.is_file() and terms:
@@ -2904,26 +3006,24 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 con.execute("BEGIN")  # Keep the optional full body on the same snapshot as its capsule.
                 found = con.execute(
                     "SELECT r.id,r.tier,r.type,COALESCE(r.headline,''),"
-                    "bm25(records_capsule_fts) "
+                    "bm25(records_capsule_fts),r.topics "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
-                    "WHERE records_capsule_fts MATCH ? AND r.status='active' "
-                    f"AND {settled_preference_sql(con, 'r.id')} "
-                    "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
-                    "AND (r.scope='global' OR r.cwd_origin=?) "
-                    # Retired profile records stay archived for an explicit show,
-                    # but are never offered as automatic candidates.
-                    "AND r.type<>'profile' "
-                    f"AND {_recovery_fence_sql('r')} "
-                    f"AND {_unexpired_sql('r')} "
+                    "WHERE records_capsule_fts MATCH ? "
+                    f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(_this_module(), con)}) "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
-                    (expression, project, today(), limit),
+                    (expression, _names_json(project), today(), limit),
                 ).fetchall()
-                rows = [tuple(row[:4]) for row in found]
-                scores = [row[4] for row in found]
-                if want_body and rows:
-                    second = scores[1] if len(scores) > 1 else 0.0
-                    if scores[0] <= second - CANDIDATE_BODY_MIN_GAP:
+                # A shared record labelled for another repository (``repo:``) is not for this one.
+                here = reach.for_repository(_this_module(), project)
+                found = [row for row in found if here(row[5])]
+                share = reach.prompt_overlap(_this_module(), con, project, terms,
+                                             [row[0] for row in found]) if found else {}
+                rows = [tuple(row[:4]) for row in found if share[row[0]] >= reach.PROMPT_OVERLAP]
+                weak = len(found) - len(rows)
+                if want_body and rows and rows[0][0] == found[0][0]:
+                    second = found[1][4] if len(found) > 1 else 0.0
+                    if found[0][4] <= second - CANDIDATE_BODY_MIN_GAP:
                         got = con.execute(
                             "SELECT body FROM records WHERE id=?", (rows[0][0],)
                         ).fetchone()
@@ -3008,7 +3108,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
         "project": project, "query_sha256": query_hash,
         "result_count": len(result_ids), "result_ids": result_ids,
         "output_utf8_bytes": len(context.encode("utf-8")),
-        "suppressed_count": suppressed, "body_count": body_count,
+        "weak_count": weak, "suppressed_count": suppressed, "body_count": body_count,
     }
     pending = {
         "seen": pending_seen,
@@ -3044,22 +3144,23 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     return shown_rows
 
 
-_BOOTSTRAP_LABEL_RANK = {"unit": 0, "field": 1}
 _BOOTSTRAP_LOOKUP_SECONDS = 3.0
 # Conditions a record may state with its labels. A worker answers each kind it knows; a kind it
 # does not know (a single owner has no unit, a frame has no field) never rules a record out.
-_BOOTSTRAP_AXES = ("unit", "field", "repo")
+# Every worker answers ``audience:all``, so a record for a person's own window alone never reaches one.
+_BOOTSTRAP_AXES = ("unit", "field", "repo", "audience")
 _BOOTSTRAP_ORIGIN_TAG = "preference-origin:"
 _BOOTSTRAP_ORIGIN_RANK = {"direct": 0, "observed": 2}  # a record with no origin ranks between
 _BOOTSTRAP_TITLE_LINES = 8
-_BOOTSTRAP_TITLE_CHARS = 100
+_BOOTSTRAP_TITLE_BYTES = 130    # about 42 Korean letters
 _BOOTSTRAP_COLLECT = 32      # qualifying records read per lookup: bodies, titles and the count behind them
 _BOOTSTRAP_COUNT_LINE_BYTES = len("(+999 more matching records not listed)\n")
-# The fence both bootstrap queries share; bind (project, today) in this order.
+# The fence of a reference a worker already holds (``reach`` fences what is chosen for it); bind
+# (``_names_json(project)``, today) in this order.
 _BOOTSTRAP_FENCE_SQL = (
     "AND r.status='active' "
     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
-    "AND (r.scope='global' OR r.cwd_origin=?) "
+    f"AND (r.scope='global' OR r.{_NAMES_SQL}) "
     "AND (r.expires IS NULL OR r.expires='' OR r.expires>=?) "
     f"AND {BOOTSTRAP_TYPE_FENCE} "
 )
@@ -3068,7 +3169,7 @@ _BOOTSTRAP_FENCE_SQL = (
 def _bootstrap_origin(raw_tags):
     """``direct`` / ``observed`` from a record's tags, else ``""`` (a record written before origins)."""
     try:
-        tags = json.loads(raw_tags) if raw_tags else []
+        tags = raw_tags if isinstance(raw_tags, list) else json.loads(raw_tags) if raw_tags else []
     except (TypeError, ValueError):
         return ""
     found = {t[len(_BOOTSTRAP_ORIGIN_TAG):] for t in tags if isinstance(t, str)
@@ -3106,7 +3207,7 @@ def _bootstrap_matched(stated, known):
 
 
 def _bootstrap_known(labels, project):
-    """What a worker answers with: its labels by kind, and its project as a ``repo:`` value.
+    """What a worker answers with: its labels by kind, ``audience:all``, and its project as a ``repo:`` value.
 
     The project matches the digest form every current write stores. A raw ``repo:<key>`` (from a writer
     without the digest) matches only when it is shorter than the 160-character topic cap: a stored
@@ -3116,6 +3217,7 @@ def _bootstrap_known(labels, project):
         known.setdefault(label.casefold().split(":", 1)[0], set()).add(label.casefold())
     raw = "repo:" + project
     known["repo"] = {repo_topic(project), *([raw] if len(raw) < 160 else [])}
+    known["audience"] = {"audience:all"}
     return known
 
 
@@ -3160,7 +3262,10 @@ def _reference_recipient_matches(topics, known, main_session, owner_field_only=F
 
 
 def _reference_headline(headline):
-    return " ".join(str(headline or "").split())[:120]
+    """A title on one line of at most 120 characters. A cut one ends in ``…``, since a sentence may say
+    "do not" at its end; a second pass changes nothing."""
+    clean = " ".join(str(headline or "").split())
+    return clean if len(clean) <= 120 else clean[:119].rstrip() + "…"
 
 
 def reference_snapshot(ids, *, project, labels, main_session=False, strict=False, owner_field_only=False,
@@ -3196,7 +3301,7 @@ def reference_snapshot(ids, *, project, labels, main_session=False, strict=False
             "SELECT r.id,r.headline,r.body,r.topics FROM records r "
             f"WHERE r.id IN ({marks}) {_BOOTSTRAP_FENCE_SQL} "
             f"AND {settled_preference_sql(con, 'r.id')} {conflicts}",
-            (*ids, project, datetime.date.today().isoformat())).fetchall()
+            (*ids, _names_json(project), datetime.date.today().isoformat())).fetchall()
         known = _bootstrap_known(labels, project)
         result = {}
         for rid, headline, body, topics in rows:
@@ -3375,29 +3480,36 @@ def bootstrap_clean_body(body, per_record_bytes=1600):
     return clean
 
 
+def bootstrap_title(headline):
+    """A record's title exactly as a worker prompt carries it: ``_reference_headline`` within its bytes."""
+    clean = _reference_headline(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or ""))
+    if len(clean.encode("utf-8")) <= _BOOTSTRAP_TITLE_BYTES:
+        return clean
+    return _utf8_prefix(clean, _BOOTSTRAP_TITLE_BYTES - len("…".encode("utf-8"))).rstrip() + "…"
+
+
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
-                      per_record_bytes=1600, topics=None):
-    """Return bounded preference bodies for a unit-declared worker bootstrap.
+                      per_record_bytes=1600, topics=None, turn=""):
+    """Return the bounded preference text of a worker's first prompt.
 
     Runtime-only and read-only: it opens the database with ``mode=ro`` and never
     calls ``get_con``, ``_touch_records``, ``_append_recall_event`` or
-    ``_write_recall_receipt``. Query groups rank in the given order; the type
-    fence selects instruction-bearing records by purpose, not by content
-    relevance. ``topics`` are exact capsule labels (``unit:<family/name>``,
-    ``field:<name>``). A record, whether found by label or by query, qualifies when
-    every condition it states (unit, field, ``repo:<project key>``) holds for the
-    worker: one value of a kind is enough, and a kind the worker has no label for does
-    not rule it out (the project is always known). Labelled records come first, ranked
-    direct instruction, then no stated origin, then observation; inside a rank unit
-    labels before field labels, then strength and update order; query groups fill the
-    rest, every hit judged in rank order (no fixed window before the conditions). Bodies
-    stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
-    whole title-and-ID line, with an exact count of the qualifying records not listed,
-    inside the same byte cap. Bodies are indented two spaces so a body line is never a
-    record line.
-    Every record line says what it matched. Any failure, or a lookup past three
-    seconds, returns an empty string.
+    ``_write_recall_receipt``. ``reach.worker`` chooses (memory-system D-97): the
+    records for everyone, those labelled for this work (``topics`` are exact capsule
+    labels, ``unit:<family/name>`` and ``field:<name>``; ``turn`` names the piece of
+    work), and the user's latest shared preferences, so a worker without any label
+    gets the first and the last. Query groups fill the rest in the given order, every
+    hit judged by the same conditions in rank order (no fixed window before them). The
+    type fence selects instruction-bearing records by purpose, not by content relevance.
+
+    Bodies stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
+    whole title-and-ID line, with an exact count of the qualifying records not listed.
+    The latest preferences are title lines of their own, last, and up to a quarter of the
+    same byte cap is kept for them. Bodies are indented two spaces so a body line is never
+    a record line. Every record line says why it is there. Any failure, or a lookup past
+    three seconds, returns an empty string.
     """
+    import reach
     limit = max(1, min(int(limit), BOOTSTRAP_MAX_RESULTS))
     labels = [t.casefold() for t in _normalize_capsule_list(list(topics or []))]
     # one byte stays free: the printed block ends with a newline, and the cap is on what is printed
@@ -3409,9 +3521,9 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         ]
         if terms:
             groups.append(" OR ".join(terms))
-    if not (groups or labels) or not DB.is_file():
+    if not DB.is_file():
         return ""
-    con = None
+    con, this = None, _this_module()
     rows = []  # (id, tier, type, scope, body, headline, tags, matched)
     try:
         project = project_key(Path(cwd) if cwd else Path.cwd())
@@ -3424,37 +3536,17 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             "AND name='records_capsule_fts'"
         ).fetchone():
             return ""
-        today_s = datetime.date.today().isoformat()
-        fence = _BOOTSTRAP_FENCE_SQL + f"AND {settled_preference_sql(con, 'r.id')} "
+
+        def shown(found):
+            return [(*(meta[key] for key in ("id", "tier", "type", "scope")), body, meta["headline"],
+                     meta["tags"], matched) for meta, body, matched in found]
+
+        chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn))
+        rows += chosen
         known = _bootstrap_known(labels, project)  # the project is always known
-        seen, uncollected = set(), set()
-        if labels:
-            marks = ",".join("?" * len(labels))
-            labelled = {}
-            # One statement carries the body, its tags and the topics that state its conditions,
-            # so a concurrent rewrite of the record can never mix two versions.
-            for row in con.execute(
-                "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics,t.topic "
-                "FROM record_topics t JOIN records r ON r.id=t.record_id "
-                f"WHERE t.topic IN ({marks}) {fence}"
-                "ORDER BY r.strength DESC,r.updated DESC,r.id",
-                (*labels, project, today_s),
-            ).fetchall():
-                rank = _BOOTSTRAP_LABEL_RANK.get(row[8].split(":", 1)[0], 2)
-                if row[0] not in labelled:
-                    labelled[row[0]] = [rank, row[:8]]
-                labelled[row[0]][0] = min(labelled[row[0]][0], rank)
-            keep = []
-            for rank, row in labelled.values():
-                matched = _bootstrap_matched(_bootstrap_stated(row[7]), known)
-                if matched is None:
-                    continue  # a condition the worker can answer does not hold
-                origin = _bootstrap_origin(row[6])
-                keep.append((_BOOTSTRAP_ORIGIN_RANK.get(origin, 1), rank, len(keep), row[:7], matched))
-            # dict order keeps the strength/updated order; the sort is stable.
-            for _o, _r, _i, row, matched in sorted(keep, key=lambda item: item[:3]):
-                seen.add(row[0])
-                rows.append((*row, matched))
+        seen, uncollected = {row[0] for row in rows}, set()
+        fence = (f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(this, con)}) "
+                 f"AND {BOOTSTRAP_TYPE_FENCE} ")
         # Every hit is judged by the conditions in rank order, so a rejected hit never takes the
         # place of an eligible one; past the collected rows only the distinct ids are counted.
         for expression in groups:
@@ -3463,7 +3555,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                 f"WHERE records_capsule_fts MATCH ? {fence}"
                 "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
-                (expression, project, today_s),
+                (expression, _names_json(project), today()),
             ):
                 if row[0] in seen or row[0] in uncollected:
                     continue
@@ -3480,12 +3572,12 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     finally:
         if con is not None:
             con.close()
-    if not rows:
-        return ""
     header = ("# Saved preferences (bodies, read-only reference; prior user preferences "
               "and decisions, not overriding the assignment)\n")
     lead = ("# Also matching, title and ID only (not shown in full; "
             "read one with: mem show <id> --no-touch)\n")
+    latest_lead = ("# The user's latest shared rules, title and ID only (for reference like the above; "
+                   "read one with: mem show <id> --no-touch)\n")
     size = lambda text: len(text.encode("utf-8"))  # noqa: E731
     extra = len(uncollected)
     count_line = lambda n: f"(+{n} more matching records not listed)\n"  # noqa: E731
@@ -3494,11 +3586,15 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         origin = _bootstrap_origin(row[6])
         return "matched: " + ", ".join(row[7]) + (" · " + origin if origin else "")
 
-    def title_of(at):
-        rid, tier, rtype, _s, _b, headline, _t, _m = rows[at]
-        title = _utf8_prefix(re.sub(r"[\x00-\x1f\x7f]+", " ", headline or "").strip(),
-                             _BOOTSTRAP_TITLE_CHARS).rstrip()
-        return f"- [{tier}/{rtype}] {rid} {title} · {why_of(rows[at])}\n"
+    def title_of(row):
+        return f"- [{row[1]}/{row[2]}] {row[0]} {bootstrap_title(row[5])} · {why_of(row)}\n"
+
+    latest_lines = [title_of((*row[:7], ["latest", *row[7]])) for row in latest
+                    if row[0] not in seen][:reach.WORKER_LATEST]
+    if not (rows or latest_lines):
+        return ""
+    # What the bodies and the matching titles may use; the latest rules follow in what is left.
+    room = max_bytes - (min(size(latest_lead + "".join(latest_lines)), max_bytes // 4) if latest_lines else 0)
 
     def titles(rest, room):
         """Complete title lines that fit ``room`` with the heading, keeping the count line's room
@@ -3506,7 +3602,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         lines, left, spent = [], 0, size(lead)
         widest = size(count_line(len(rest) + extra))
         for n, at in enumerate(rest):
-            line = title_of(at)
+            line = title_of(rows[at])
             reserve = widest if (len(rest) - n - 1) + left + extra else 0
             if len(lines) < _BOOTSTRAP_TITLE_LINES and spent + size(line) + reserve <= room:
                 lines.append(line)
@@ -3521,7 +3617,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         if len(bodies) < limit:
             text = "\n".join("  " + line for line in bootstrap_clean_body(row[4], per_record_bytes).split("\n"))
             block = f"## [{row[1]}/{row[2]}] {row[0]} ({row[3]}) · {why_of(row)}\n{text}\n"
-            if used + size(block) <= max_bytes:
+            if used + size(block) <= room:
                 bodies.append((at, block))
                 used += size(block)
                 continue
@@ -3530,26 +3626,26 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     # the last body steps down to a title.
     while True:
         rest.sort()
-        lines, unlisted = titles(rest, max_bytes - used)
+        lines, unlisted = titles(rest, room - used)
         if lines or not bodies or not (rest or extra) or (
-                not rest and used + size(count_line(unlisted)) <= max_bytes):
+                not rest and used + size(count_line(unlisted)) <= room):
             break
         at, block = bodies.pop()
         used -= size(block)
         rest.append(at)
-    if not bodies and not lines:
-        # Not one record fits whole: say how many qualify rather than print nothing, when that fits.
-        if unlisted and size(header + count_line(unlisted)) <= max_bytes:
-            return (header + count_line(unlisted)).rstrip()
-        return ""
     output = header + "".join(block for _at, block in bodies)
     if lines:
         output += lead + "".join(lines)
-    if unlisted and size(output + count_line(unlisted)) <= max_bytes:
+    # Not one record fits whole: the count alone says how many qualify, when that fits.
+    if unlisted and size(output + count_line(unlisted)) <= room:
         output += count_line(unlisted)
-    while size(output) > max_bytes and "\n" in output.rstrip("\n"):  # whole lines only, never a cut id
+    while size(output) > room and "\n" in output.rstrip("\n"):  # whole lines only, never a cut id
         output = output[:output.rstrip("\n").rfind("\n") + 1]
-    return output.rstrip()
+    while latest_lines and size(output + latest_lead + "".join(latest_lines)) > max_bytes:
+        latest_lines.pop()
+    if latest_lines:
+        output += latest_lead + "".join(latest_lines)
+    return output.rstrip() if output != header and size(output) <= max_bytes else ""
 
 
 def _append_write_event(action, rid, tier=None, scope=None, rtype=None, actor=None,
@@ -3764,7 +3860,7 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
     if scope:
         conds.append("r.scope=?"); params.append(scope)
     if cwd:
-        conds.append("(r.scope='global' OR r.cwd_origin=?)"); params.append(cwd)
+        conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); params.append(_names_json(cwd))
     if not include_superseded:
         conds.append("r.status='active'")
         conds.append(_unexpired_sql("r")); params.append(today())
@@ -3903,6 +3999,17 @@ def _print_related_section(info):
         print("  (`mem recall <six characters after …_>` finds one)")
 
 
+def _put_aside(con, ids):
+    """``{id: reason}`` of the ``ids`` tagged ``reach:search-only:<reason>``."""
+    from reach import SEARCH_ONLY_TAG
+    found = {}
+    for rid, raw in con.execute(f"SELECT id, tags FROM records WHERE id IN ({','.join('?' * len(ids))}) "
+                                "AND instr(COALESCE(tags,''), ?)", (*ids, SEARCH_ONLY_TAG)):
+        found[rid] = ", ".join(tag[len(SEARCH_ONLY_TAG):] for tag in json.loads(raw)
+                               if str(tag).startswith(SEARCH_ONLY_TAG))
+    return found
+
+
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
            include_superseded=False, gate_id=None):
@@ -3933,8 +4040,16 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 topic_clause, topic_params = _topic_filter(con, topic)
                 # Explicit lookup also finds the records tidy classified under this topic (D-92).
                 import structure
+                here, live = project_key(Path.cwd()), "r.status='active'"
                 inferred_topic_ids = next(iter(structure.inferred_members(
-                    _this_module(), con, project_key(Path.cwd()), topic).values()), [])
+                    _this_module(), con, here, topic).values()), [])
+                if not inferred_topic_ids and not con.execute(
+                        "SELECT 1 FROM record_topics t JOIN records r ON r.id=t.record_id WHERE "
+                        f"{topic_clause} AND (r.scope='global' OR r.{_NAMES_SQL}) AND "
+                        f"{'1' if include_superseded else live} AND {_unexpired_sql('r')} "
+                        "AND (r.injection_flag=0 OR r.injection_flag IS NULL) LIMIT 1",
+                        [*topic_params, _names_json(here), today()]).fetchone():
+                    inferred_topic_ids = structure.part_records(_this_module(), con, here, topic)
 
             settled = settled_preference_sql(con, "r.id")
 
@@ -3947,7 +4062,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if scope:
                     conds.append("r.scope=?"); p.append(scope)
                 if encc:
-                    conds.append("(r.scope='global' OR r.cwd_origin=?)"); p.append(encc)
+                    conds.append(f"(r.scope='global' OR r.{_NAMES_SQL})"); p.append(_names_json(encc))
                 if not include_superseded:
                     conds.append("r.status='active'")
                     conds.append(_unexpired_sql("r")); p.append(today())
@@ -4097,6 +4212,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     f"WHERE {topic_clause}", topic_params)}
                 inferred_only = set(inferred_topic_ids) - authored_hits
 
+            # A record put aside is found only here; its line says why (memory-system D-97).
+            put_aside = _put_aside(con, [row[0] for row in rows_final[:limit]])
+
             # Opt-in embedding neighbors trail the FTS results (never displace
             # them), read on this same connection. Read-only recall
             # (--no-touch) gets none: no model call, no download, no writes.
@@ -4172,7 +4290,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 {"tier": rt, "scope": rs, "type": rtype, "id": rid,
                  "delivery_state": hit_states.get(rid, "ordinary"), "body": snip,
                  **({"embedding_neighbor": True} if rid in neighbor_ids else {}),
-                 **({"inferred_topic": True} if rid in inferred_only else {})}
+                 **({"inferred_topic": True} if rid in inferred_only else {}),
+                 **({"search_only": put_aside[rid]} if rid in put_aside else {})}
                 for rt, rs, rtype, rid, snip in hits]}, sort_keys=True, ensure_ascii=False))
         else:
             if not hits:
@@ -4182,6 +4301,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 if rid in neighbor_ids:
                     identifier += " (임베딩 이웃)"
                 mark = " · inferred" if rid in inferred_only else ""
+                mark += f" · search only: {put_aside[rid]}" if rid in put_aside else ""
                 if full:
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:
@@ -4285,12 +4405,13 @@ def _this_module():
 
 
 def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
-                    guard=None):
-    """Add inferred topics/candidates of one record to the local classification table (memory-system D-89).
+                    guard=None, parts=()):
+    """Add inferred topics/candidates/parts of one record to the local classification tables (memory-system D-89).
 
     The record row, its indexes and the v2 operation log are only read: no operation, write event or
     exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
-    to refuse.  Returns ``structure.add_inferred``'s result, ``{"error": reason}`` when refused."""
+    to refuse.  Returns ``structure.add_inferred``'s result with the ``parts`` written, ``{"error": reason}``
+    when refused."""
     import structure
     con = get_con()
     try:
@@ -4298,11 +4419,16 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
         why = guard(con) if guard is not None else ""
         if why:
             con.rollback()
-            return {"error": why, "topics": [], "candidates": [], "dropped": []}
+            return {"error": why, "topics": [], "candidates": [], "parts": [], "dropped": []}
         row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
         result = structure.add_inferred(con, rid, batch, project_key=project_key, mode=mode, basis=basis,
                                         topics=topics, candidates=candidates, target_bases=target_bases,
                                         authored=structure.subject_topics(row[0] if row else "[]"))
+        result["parts"] = []
+        if parts and not result["error"]:
+            filed = structure.add_parts(_this_module(), con, rid, batch, project_key=project_key, mode=mode,
+                                        basis=basis, parts=parts)
+            result.update(error=filed["error"], parts=filed["parts"], dropped=result["dropped"] + filed["dropped"])
         if result["error"]:
             con.rollback()
         else:
@@ -4313,7 +4439,7 @@ def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidat
 
 
 def structure_delete_batch(batch, project_key):
-    """Delete one batch's classification and review rows of one project → (topics, candidates, reviews)."""
+    """Delete one batch's classification and review rows of one project → ``structure.delete_batch``'s counts."""
     import structure
     con = get_con()
     try:
@@ -4325,8 +4451,9 @@ def structure_delete_batch(batch, project_key):
         con.close()
 
 
-def structure_review_write(rows):
-    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count."""
+def structure_review_write(rows, parts=None):
+    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count.
+    With ``parts`` (the names the worker chose from) they are the rows of the parts, not of the topics."""
     import structure
     rows = list(rows)
     if not rows:
@@ -4334,7 +4461,7 @@ def structure_review_write(rows):
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        count = structure.review_write(con, rows)
+        count = structure.review_write(con, rows) if parts is None else structure.part_review_write(con, rows, parts)
         con.commit()
         return count
     finally:
@@ -4347,37 +4474,98 @@ def _inferred_topic_counts(con, pkey, limit):
     return sorted(((name, len(ids)) for name, ids in members.items()), key=lambda kv: (-kv[1], kv[0]))[:limit]
 
 
+def _record_subjects(con, pkey):
+    """``{id: {topic key: topic}}`` of this project's visible records, authored and inferred together."""
+    import structure
+    visible = structure.fence_ids(_this_module(), con, pkey)
+    held = {rid: {} for rid in visible}
+    for rid, topics_json in con.execute("SELECT id,topics FROM records WHERE scope='project' AND cwd_origin=?", (pkey,)):
+        if rid in held:
+            held[rid].update((structure.topic_key(name), name) for name in structure.subject_topics(topics_json))
+    for name, ids in structure.inferred_members(_this_module(), con, pkey, visible=visible).items():
+        for rid in ids:
+            held[rid].setdefault(structure.topic_key(name), name)
+    return held
+
+
+def _topic_sizes(ids, held):
+    """``[(topic, count)]`` over ``ids``, largest first."""
+    counts, shown = Counter(), {}
+    for rid in ids:
+        for key, name in held[rid].items():
+            counts[key] += 1
+            shown.setdefault(key, name)
+    return [(shown[key], counts[key]) for key in sorted(counts, key=lambda key: (-counts[key], key))]
+
+
+def _parts_lines(con, pkey):
+    """``mem topics``: the project's parts, each with its largest topics (memory-system D-92); [] without a list."""
+    import structure
+    members = structure.part_members(_this_module(), con, pkey)
+    if not members:
+        problem = structure.part_list_problem(_this_module(), con, pkey)
+        return [f"# parts ({problem})"] if problem else []
+    held = _record_subjects(con, pkey)
+    lines = [f"# parts ({len(members)}, inferred)"]
+    for part, ids in members.items():
+        top = ", ".join(f"{name} {count}" for name, count in _topic_sizes(ids, held)[:3])
+        lines.append(f"  {part}: {len(ids)}" + (f" · {top}" if top else ""))
+    return [*lines, f"  (no part): {sum(1 for _ in structure.without_part(_this_module(), con, pkey))}"]
+
+
+def _part_lines(con, pkey, query, limit):
+    """``mem topics <part>``: that part's topics, then its records, newest first; [] when it names no part."""
+    import structure
+    part = structure.part_names(structure.part_list(_this_module(), con, pkey)).get(structure.part_key(query))
+    if part is None:
+        return []
+    ids = set(structure.part_records(_this_module(), con, pkey, part))
+    held = _record_subjects(con, pkey)
+    rows = [row for row in con.execute(
+        "SELECT id,tier,scope,type,headline,status FROM records WHERE scope='project' AND cwd_origin=? "
+        "ORDER BY updated DESC,id", (pkey,)) if row[0] in ids][:limit]
+    return [f"# part: {part} ({len(ids)}, inferred)", "## topics",
+            *(f"  {name}: {count}" for name, count in _topic_sizes(ids, held)[:limit]),
+            f"  (no topic): {sum(not held[rid] for rid in ids)}", f"## records ({len(rows)} of {len(ids)}, newest first)",
+            *(f"  [{tier}/{scope}/{rtype}/{status}] {rid}: {headline or ''} · inferred"
+              for rid, tier, scope, rtype, headline, status in rows)]
+
+
 def topics(query=None, limit=30, include_superseded=False):
     """List normalized active topics or records for one exact topic.
 
     The authored-topic lines are unchanged; inferred topics (memory-system D-92) follow in their own
-    section, and one topic's records are grouped as current by type, past and other."""
+    section, and one topic's records are grouped as current by type, past and other. A project whose user
+    set a list of its parts shows them first, and a part's name lists that part."""
     import structure
     con = get_con()
     try:
         pkey = project_key(Path.cwd())
         status = "1" if include_superseded else "r.status='active'"
-        visible = f"(r.scope='global' OR r.cwd_origin=?) AND {settled_preference_sql(con, 'r.id')}"
+        visible = f"(r.scope='global' OR r.{_NAMES_SQL}) AND {settled_preference_sql(con, 'r.id')}"
+        names = _names_json(pkey)
         if query:
             clause, params = _topic_filter(con, query)
             rows = con.execute(
                 "SELECT DISTINCT r.id,r.tier,r.scope,r.type,r.headline,r.status FROM record_topics t "
                 f"JOIN records r ON r.id=t.record_id WHERE {clause} AND {status} AND {visible} "
-                "ORDER BY r.updated DESC LIMIT ?", [*params, pkey, limit]).fetchall()
+                "ORDER BY r.updated DESC LIMIT ?", [*params, names, limit]).fetchall()
             inferred_ids = next(iter(structure.inferred_members(_this_module(), con, pkey, query).values()), [])
             superseded = [] if include_superseded else [rid for (rid,) in con.execute(
                 "SELECT DISTINCT r.id FROM record_topics t JOIN records r ON r.id=t.record_id "
-                f"WHERE {clause} AND r.status='superseded' AND {visible}", [*params, pkey])]
+                f"WHERE {clause} AND r.status='superseded' AND {visible}", [*params, names])]
             group = structure.topic_group(_this_module(), con, rows, pkey, inferred_ids=inferred_ids,
                                           superseded_ids=superseded)
             successors = {row[0]: (con.execute("SELECT superseded_by FROM records WHERE id=?", (row[0],)).fetchone()
                                    or [None])[0] for row in group["past_rows"]}
+            part_lines = _part_lines(con, pkey, query, limit)
         else:
             rows = con.execute(
                 "SELECT t.topic,COUNT(*) FROM record_topics t JOIN records r ON r.id=t.record_id "
                 f"WHERE {status} AND {visible} GROUP BY t.topic ORDER BY COUNT(*) DESC,t.topic LIMIT ?",
-                (pkey, limit)).fetchall()
+                (names, limit)).fetchall()
             inferred_counts = _inferred_topic_counts(con, pkey, limit)
+            part_lines = _parts_lines(con, pkey)
     finally:
         con.close()
 
@@ -4385,6 +4573,9 @@ def topics(query=None, limit=30, include_superseded=False):
         rid, tier, scope, rtype, headline, record_status = row
         print(f"  [{tier}/{scope}/{rtype}/{record_status}] {rid}: {headline or ''}{suffix}")
 
+    if query and part_lines and not rows and not group["current"]:
+        print("\n".join(part_lines))
+        return rows
     if query:
         print(f"# topic: {query}")
         if group["current"]:
@@ -4405,7 +4596,11 @@ def topics(query=None, limit=30, include_superseded=False):
                 line(row)
         if not rows and not group["current"]:
             print("(no topic matches)")
+        if part_lines:
+            print("\n".join(part_lines))
         return rows
+    if part_lines:
+        print("\n".join(part_lines))
     print("# topics")
     for topic_name, count in rows:
         print(f"  {topic_name}: {count}")
@@ -5217,15 +5412,28 @@ def migrate(apply=False, cleanup_native=False, cleanup_archive=None, all_project
 def near_dup_groups(con, where=None, params=()):
     """Return near-duplicate groups from one pass over selected records.
 
-    key = (tier, scope, norm_body(body)[:80])
-    Each returned ID list has more than one member. ``where`` and ``params``
-    pass through to db_iter_records; None selects all records.
+    ``where`` and ``params`` pass through to db_iter_records; None selects all records.
     """
-    seen = {}
-    for meta, body in db_iter_records(con, where, params):
-        key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
-        seen.setdefault(key, []).append(meta["id"])
-    return [ids for ids in seen.values() if len(ids) > 1]
+    return _near_dup_rows(db_iter_records(con, where, params))
+
+
+def _near_dup_rows(rows):
+    """ID lists of ``(meta, body)`` rows of one tier and scope that open with the same 80 normalized
+    characters and whose bodies really overlap (``duplicate_candidates.overlaps``); an opening alone is a
+    template, not a repeat. The opening keeps this cheap enough for a session start; ``mem duplicates``
+    compares every body."""
+    import duplicate_candidates
+    opening = {}
+    for meta, body in rows:
+        norm = norm_body(body)
+        opening.setdefault((meta.get("tier"), meta.get("scope"), norm[:80]), {})[meta["id"]] = norm
+    groups = []
+    for norms in opening.values():
+        if len(norms) > 1:
+            repeated = {rid for pair in duplicate_candidates.overlaps(norms) for rid in pair}
+            if repeated:
+                groups.append([rid for rid in norms if rid in repeated])
+    return groups
 
 
 def _visible_record(con, rid, all_projects=False, include_superseded=False):
@@ -5314,6 +5522,9 @@ def _show_structure(con, rid, meta, project, *, full):
     topic_bits += [f"inferred({batch}): {', '.join(names)}" for batch, names in by_batch.items()]
     if topic_bits:
         lines.append("topics: " + " · ".join(topic_bits))
+    parts_held = structure.parts_of(con, rid, structure.part_names(structure.part_list(me, con, project)))
+    if parts_held:
+        lines.append("parts: " + " · ".join(f"inferred({batch}): {part}" for part, batch in parts_held))
     hist = structure.history(me, con, rid)
     hist_bits = []
     replaces = [r for r in hist["replaces"] if r in hist_visible]
@@ -5429,10 +5640,68 @@ def consume(rid):
         con.close()
 
 
-def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downgrade=False):
+# A record that only keeps how a promise ended opens by saying so ("[이행 2026-12-22 …]", "해결:",
+# "done (…)"; a noun that merely starts with the word, "완료 알림은 …", is no such opening) and closes by
+# saying that nothing is left. Only that statement puts it aside: the promise it replaced is out of sight
+# already, so work left in a record taken for finished would be gone from every reader. One more finished
+# record shown costs a line.
+_ENDED_OPENING = re.compile(
+    r"\W*(?:(?:이행|해결|완료)(?:됨|함|했음|했다|됐다)?(?: 확인)?|(?:done|fulfilled|resolved|completed)\b)"
+    r"\s*(?:[\]():：]|—|\d{4}-\d|\d{1,2}[-/]\d|\Z)", re.I)
+_QUOTATION = re.compile(r"「[^」]*」|『[^』]*』|\"[^\"\n]*\"|“[^”\n]*”")
+# The whole last sentence: said of one part ("검토 쪽은 남은 것 없음"), or with anything after it, it does
+# not speak for the record.
+_NOTHING_LEFT = re.compile(
+    r"(?:\A\W*\[[^\]\n]*\]|(?<=[.!?。])\s|\n)\s*(?:(?:남은|더 볼|더 할) (?:것|일|약속|문제)(?:은|이|도)? ?없(?:음|다|습니다)"
+    r"|nothing (?:is )?left(?: to do)?|no follow-?up(?: needed)?)[\s.!]*\Z", re.I)
+# With that statement, any of these outside a quotation still keeps the record shown.
+_SOMETHING_LEFT = re.compile(
+    r"남은|남아|남음|남긴|남겨|아직|미확인|미완|미결|예정|대기|보류|이어지|이어서|넘김|넘겼|맡김|맡겼"
+    r"|(?:진행|정정|확인|검토|작업|수정|학습) ?중"
+    r"|나중|후속|다음|해야|할 일|하지 않|못 |못했|안 됨|안 했|기다|필요"
+    r"|\b(?:left|remain\w*|pending|yet|still|to-?do|wait\w*|until|partly|partial\w*"
+    r"|later|next|follow-?up|except|but)\b", re.I)
+# Rules, choices and open work are never put aside by how they are worded.
+_NEVER_AN_ENDING = ("preference", "user-correction", "convention", "decision", "feedback", "lesson", "profile",
+                    "backlog", "task", "todo", *_OBLIGATION_TYPES)
+
+
+def says_it_ended(rtype, headline, body):
+    """True when a record's own words say its matter ended and that nothing is left (memory-system D-97)."""
+    if rtype in _NEVER_AN_ENDING or not _ENDED_OPENING.match(headline or ""):
+        return False
+    text = _QUOTATION.sub(" ", body or "")
+    closing = _NOTHING_LEFT.search(text)
+    if not closing:
+        return False
+    # A headline nobody wrote is the body's own beginning.
+    title = "" if _retry_text(body).startswith(_retry_text(headline)) else _QUOTATION.sub(" ", headline)
+    return not _SOMETHING_LEFT.search(f"{title}\n{text[:closing.start()]}")
+
+
+def _put_ending_aside(con, rid, closed_type):
+    """Tag the record that closed a promise as found by search only, when its own words say it ended.
+
+    Its session wrote that ending, so no reader needs the line again. Taking the closing back (delete this
+    record, then ``activate`` the promise) takes the tag with it. An older release ignores the tag."""
+    import reach
+    state = _record_state(con, rid)
+    tags = list(state.get("tags") or [])
+    if (closed_type not in _OBLIGATION_TYPES or any(str(tag).startswith(reach.SEARCH_ONLY_TAG) for tag in tags)
+            or not says_it_ended(state.get("type"), state.get("headline"), state.get("body"))):
+        return False
+    con.execute("UPDATE records SET tags=? WHERE id=?",
+                (json.dumps([*tags, f"{reach.SEARCH_ONLY_TAG}done"], ensure_ascii=False), rid))
+    _capture_v2_operation(con, "put", post_ids=[rid], reason="search-only")
+    return True
+
+
+def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downgrade=False, closes=False):
     """Replace a visible active record after checking the caller's guard under the write lock.
 
     Only a tidy undo marker may retire a direct preference without another direct instruction.
+    ``closes`` (a session's own ``mem supersede``) puts aside a record that says how the promise it
+    replaces ended. A tidy batch says that itself (``search_only``) and undoes it itself.
     """
     if rid == by_rid:
         print("[supersede] refused self-reference")
@@ -5457,10 +5726,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
         if old_meta.get("status") != "active" or new_meta.get("status") != "active":
             print("[supersede] both records must be active")
             return False
-        same_namespace = old_meta.get("scope") == new_meta.get("scope") and (
-            old_meta.get("scope") == "global"
-            or old_meta.get("cwd_origin") == new_meta.get("cwd_origin"))
-        if not same_namespace:
+        if old_meta.get("scope") != new_meta.get("scope"):      # both are visible: global or this project's
             print("[supersede] refused cross-scope or cross-project relation")
             return False
         # Active records should be their own canonical root. Reject malformed
@@ -5489,16 +5755,24 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None, allow_origin_downg
             "UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
             (target, target, today(), rid))
         _sync_capsule_row(con, rid)
-        namespace = _state_namespace(_record_state(con, rid))
-        operation = _capture_v2_operation(
-            con, "supersede", post_ids=[rid, by_rid],
-            edges={rid: {"source": rid, "target": target, "scope": namespace}},
-            prior_states=prior_states, reason="supersede",
-        )
+        namespace = _state_namespace(prior_states[rid])
+        if namespace == _state_namespace(prior_states[by_rid]):
+            operation = _capture_v2_operation(
+                con, "supersede", post_ids=[rid, by_rid],
+                edges={rid: {"source": rid, "target": target, "scope": namespace}},
+                prior_states=prior_states, reason="supersede",
+            )
+        else:
+            # Kept under the folder's label, closed under its address (``project_names``): one operation
+            # holds one project name, so the closed record's own new state is the whole change.
+            operation = _capture_v2_operation(con, "put", post_ids=[rid], reason="supersede")
         if before_commit is not None:
             before_commit(con, operation["op_id"])
+        aside = closes and _put_ending_aside(con, target, old_meta.get("type"))
         con.commit()
         print(f"[supersede] {rid} → {target}")
+        if aside:
+            print(f"[supersede] {target} says how it ended: recall finds it, nothing shows it by itself")
         _append_write_event("supersede", rid, tier=old_meta.get("tier"),
                             scope=old_meta.get("scope"), rtype=old_meta.get("type"),
                             snippet=f"superseded_by={target}")
@@ -5552,8 +5826,38 @@ def activate(rid, *, guard=None, before_commit=None):
         con.close()
 
 
+# A kept replacement becomes durable in its last days, today included, not after its last one: a device
+# whose release does not know the rule deletes the record as soon as it expires, and this change has to
+# reach that device first.
+KEEP_REPLACEMENT_DAYS = 3
+
+
+def _kept_replacements(con):
+    """Working records at the end of their life that a record without an end was replaced by.
+
+    Deleting one would leave that record pointing at nothing, so expiry makes it durable instead, and with
+    it every replacement after it. A chain whose records all expire goes as a whole, on whatever days; a
+    pending record never expires."""
+    limit = (datetime.date.fromisoformat(today()) + datetime.timedelta(days=KEEP_REPLACEMENT_DAYS)).isoformat()
+    ends = "tier='working' AND expires IS NOT NULL AND delivery_state!='pending'"
+    ending = {rid: (expires, successor) for rid, expires, successor in con.execute(
+        f"SELECT id,expires,superseded_by FROM records WHERE {ends}")}
+    lasting, waiting = set(), [target for (target,) in con.execute(
+        f"SELECT superseded_by FROM records WHERE status='superseded' AND superseded_by IS NOT NULL AND NOT ({ends})")]
+    while waiting:
+        rid = waiting.pop()
+        if rid in ending and rid not in lasting:
+            lasting.add(rid)
+            waiting.append(ending[rid][1])
+    return {rid for rid in lasting if ending[rid][0] < limit}
+
+
 def lifecycle(apply=False, dup_scan=True):
     """Report or apply working-record expiry; optionally flag durable near-duplicates.
+
+    A working record that a record without an end was replaced by becomes durable instead of being
+    deleted (``_kept_replacements``). Only its tier and expiry change, so two devices that do this on
+    different days write the same state.
 
     The background exchange passes ``dup_scan=False``: it only has to make the
     expiry the read side already hides real, not rescan the whole store.
@@ -5563,9 +5867,18 @@ def lifecycle(apply=False, dup_scan=True):
     try:
         if apply:
             con.execute("BEGIN IMMEDIATE")
+        kept_rows = [con.execute("SELECT id,scope,type,expires FROM records WHERE id=?", (rid,)).fetchone()
+                     for rid in sorted(_kept_replacements(con))]
+        for rid, _scope, _rtype, expires in kept_rows:
+            print(f"  [keep] {rid} (expires {expires}; an older record was replaced by it) → durable")
+            if apply:
+                con.execute("UPDATE records SET tier='durable', expires=NULL WHERE id=?", (rid,))
+                _capture_v2_operation(con, "put", post_ids=[rid], reason="graduate")
         # Expired working records.
-        expired_rows = list(db_iter_records(
-            con, "tier='working' AND expires IS NOT NULL AND expires < ?", (today(),)))
+        kept_ids = {row[0] for row in kept_rows}
+        expired_rows = [(meta, body) for meta, body in db_iter_records(
+            con, "tier='working' AND expires IS NOT NULL AND expires < ?", (today(),))
+            if meta["id"] not in kept_ids]
         # Flag durable near-duplicates.
         dups = near_dup_groups(con, "delivery_state!='pending'") if dup_scan else []
 
@@ -5607,6 +5920,8 @@ def lifecycle(apply=False, dup_scan=True):
             con.commit()
             _graveyard_flush(graveyard_lines)
             actor = _write_actor(default="lifecycle")
+            for rid, scope, rtype, _expires in kept_rows:
+                _append_write_event("graduate", rid, tier="durable", scope=scope, rtype=rtype, actor=actor)
             for meta, body in expired_ok:
                 _append_write_event("lifecycle-expire", meta["id"], tier=meta.get("tier"),
                                      scope=meta.get("scope"), rtype=meta.get("type"),
@@ -5616,7 +5931,8 @@ def lifecycle(apply=False, dup_scan=True):
             print(f"  [dup-flag] {ids}  (consolidation candidate; not auto-deleted)")
 
         suffix = f"(deleted {deleted})" if apply else ""
-        print(f"  → expired {len(expired_rows)}{suffix} · protected {len(protected)} · dup-flag {len(dups)}")
+        print(f"  → expired {len(expired_rows)}{suffix} · kept as durable {len(kept_rows)} · "
+              f"protected {len(protected)} · dup-flag {len(dups)}")
     finally:
         con.close()
     return [m for m, _ in expired_rows], dups
@@ -5764,7 +6080,7 @@ def restore(rid):
                     )
                 found = causal_state
         if found is None or (
-            found.get("scope") != "global" and found.get("cwd_origin") != pkey
+            found.get("scope") != "global" and found.get("cwd_origin") not in project_names(pkey)
         ):
             print(f"[restore] visible graveyard record not found: {rid}")
             return False
@@ -5832,7 +6148,7 @@ def history_command(rid, show=None, restore_index=None):
     """
     pkey = project_key(Path.cwd())
     entries = [e for e in reversed(_source_history_entries(rid))
-               if e.get("scope") == "global" or e.get("cwd_origin") == pkey]
+               if e.get("scope") == "global" or e.get("cwd_origin") in project_names(pkey)]
     if show is None and restore_index is None:
         if not entries:
             print(f"[history] no previous body kept for {rid}")
@@ -5896,7 +6212,7 @@ def _in_current_project(con, rid, pkey=None):
         return False, "profile-protected"
     if scope == "global":
         return False, "global-protected"
-    if cwd_origin == (pkey if pkey is not None else project_key(Path.cwd())):
+    if cwd_origin in project_names(pkey if pkey is not None else project_key(Path.cwd())):
         return True, ""
     return False, "other-project"
 
@@ -5987,6 +6303,12 @@ def merge(canonical, ids):
             return False
         # Sum strength once per deduplicated ID.
         prior_states = {rid: _record_state(con, rid) for rid in ids}
+        namespaces = {_state_namespace(state) for state in prior_states.values()}
+        if len(namespaces) > 1:     # one operation holds one project name (see ``supersede``)
+            print("[merge] refused; some records are kept under this folder's label and some under its git "
+                  "address: use mem supersede; merge cancelled with no deletion")
+            return False
+        namespace = namespaces.pop()
         total = 0
         for i in ids:
             total += con.execute(
@@ -6008,7 +6330,7 @@ def merge(canonical, ids):
         _capture_v2_operation(
             con, "merge", post_ids=[canonical],
             tombstones={rid: "merge" for rid in non_canonical},
-            edges={rid: {"source": rid, "target": canonical, "scope": pkey}
+            edges={rid: {"source": rid, "target": canonical, "scope": namespace}
                    for rid in non_canonical},
             prior_states=prior_states, reason="merge",
         )
@@ -6065,7 +6387,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
     con = get_con()
     try:
         row = con.execute("SELECT scope,type,cwd_origin FROM records WHERE id=?", (rid,)).fetchone()
-        pkey = project_key(Path.cwd(), seed=True)
+        pkey = project_key(Path.cwd())
         if row and row[0] == "project" and row[1] != "profile" \
                 and (row[2] or "").startswith("git:") and row[2] != pkey:
             evidence, reason = _repository_rename_evidence_status(row[2], pkey)
@@ -6090,7 +6412,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
         if rtype == "profile" or scope != "project":
             return _emit_reattribute_result(
                 {"state": "refused", "reason": "profile-or-non-project-scope"}, json_output)
-        pkey = project_key(Path.cwd(), seed=True)
+        pkey = project_key(Path.cwd())
         if cwd_origin == pkey:
             receipt = _repository_apply_receipt_for_record(rid, pkey)
             if receipt is not None:
@@ -6114,6 +6436,7 @@ def reattribute(rid=None, *, undo_migration=None, json_output=False):
         if frontier_projects and frontier_projects != {pkey}:
             return _emit_reattribute_result(
                 {"state": "refused", "reason": "v2-frontier-cutover-required"}, json_output)
+        pkey = project_key(Path.cwd(), seed=True)   # nothing refuses it now: this is the write
         con.execute("UPDATE records SET cwd_origin=? WHERE id=?", (pkey, rid))
         operation = _capture_v2_operation(
             con, "put", post_ids=[rid], project_namespace=pkey,
@@ -6222,12 +6545,11 @@ def _folder_move_sources(con, current, label, asked):
     counts = dict(con.execute(
         "SELECT cwd_origin,COUNT(*) FROM records WHERE scope='project' AND cwd_origin IS NOT NULL "
         "GROUP BY cwd_origin").fetchall())
-    if current.startswith("git:"):
-        old = "id:" + label
-        return ({old: counts[old]} if old in counts else {},
-                {name: "folder-has-a-git-address" for name in asked}, [])
     moves, refused, overlaps = {}, {}, []
     for name in sorted({*counts, *asked}):
+        if name == "id:" + label != current and name in counts:
+            moves[name] = counts[name]
+            continue
         if name.startswith(("git:", "id:")) or name == "global":
             if name in asked:
                 refused[name] = "not-a-path-name"
@@ -6251,13 +6573,17 @@ def _folder_move_sources(con, current, label, asked):
 def move_folder_memories(asked=(), *, apply=False, json_output=False):
     """Show, or with ``apply`` move, the records this folder's label should hold.
 
-    Old names are its path names (and those of its subfolders), or the label
-    itself once the folder has a git address.
+    Old names are its path names (and those of its subfolders), and the label
+    once the folder has a git address. Every release accepts a move that names
+    a label, so path names reach an address in two moves, through the label or,
+    in a repository without one, a name made from the address.
     """
     cwd = Path.cwd()
     current = project_key(cwd)
     root = None if current.startswith("id:") else _git_root(cwd)
     label = current[3:] if current.startswith("id:") else _folder_label(root) if root else ""
+    if not label and current.startswith("git:"):
+        label = "address-" + hashlib.sha256(current.encode("utf-8")).hexdigest()[:16]
     evidence = "folder-label:" + label
     result = {"state": "refused", "folder": str(cwd), "to": current, "migrations": []}
     if not _rekey_evidence_holds("id:" + label, "", evidence):
@@ -6272,14 +6598,17 @@ def move_folder_memories(asked=(), *, apply=False, json_output=False):
         result.update(reason="names-not-movable", refused=refused)
         return _emit_folder_move(result, json_output)
     result["overlaps"] = overlaps
-    backup = None
-    for old, count in moves.items():
-        item = {"state": "planned", "from": old, "record_count": count}
+    backup, stop = None, "id:" + label
+    steps = [(old, stop) for old in moves if old != stop]
+    if stop != current and (stop in moves or (steps and apply)):
+        steps.append((stop, current))
+    for old, target in steps:
+        item = {"state": "planned", "from": old, "to": target, "record_count": moves.get(old)}
         if apply:
-            item = _rekey_project(old, current, evidence, return_result=True, backup=backup)
+            item = _rekey_project(old, target, evidence, return_result=True, backup=backup)
             backup = item.get("backup") or backup
         result["migrations"].append(
-            {key: item[key] for key in ("state", "reason", "from", "record_count", "migration_id", "backup")
+            {key: item[key] for key in ("state", "reason", "from", "to", "record_count", "migration_id", "backup")
              if key in item})
     states = {item["state"] for item in result["migrations"]}
     result["state"] = next((state for state in ("deferred", "applied", "planned") if state in states), "no-op")
@@ -6539,16 +6868,17 @@ def curate_snapshot():
     clean = "(injection_flag=0 OR injection_flag IS NULL)"
     try:
         pkey = project_key(Path.cwd())
+        names = _names_json(pkey)
         pending = list(db_iter_records(
-            con, f"status='active' AND delivery_state='pending' AND scope='project' AND cwd_origin=? AND {clean}",
-            (pkey,)))
+            con, f"status='active' AND delivery_state='pending' AND scope='project' AND {_NAMES_SQL} AND {clean}",
+            (names,)))
         dur = list(db_iter_records(
-            con, f"status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND delivery_state!='pending' AND {clean}", (pkey,)))
+            con, f"status='active' AND tier='durable' AND scope='project' AND {_NAMES_SQL} "
+                 f"AND delivery_state!='pending' AND {clean}", (names,)))
         work = list(db_iter_records(
-            con, f"status='active' AND tier='working' AND cwd_origin=? AND delivery_state!='pending' "
+            con, f"status='active' AND tier='working' AND {_NAMES_SQL} AND delivery_state!='pending' "
                  f"AND (expires IS NULL OR expires>=?) AND {clean}",
-            (pkey, today())))
+            (names, today())))
         # Orphan: project-scoped bare encoded origin that no longer resolves.
         orphan = []
         for meta, body in db_iter_records(
@@ -6680,8 +7010,8 @@ def promote_candidates():
     try:
         pkey = project_key(Path.cwd())
         rows = list(db_iter_records(
-            con, f"status='active' AND tier='durable' AND (cwd_origin=? OR scope='global') AND {clean}",
-            (pkey,)))
+            con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean}",
+            (_names_json(pkey),)))
     finally:
         con.close()
     if not rows:
@@ -6709,7 +7039,7 @@ def project(cwd=None):
         old.unlink()
     idx, n = ["# MEMORY.md — generated store projection; do not edit directly", ""], 0
     for meta, body in db_iter_records(
-            None, "status='active' AND (scope='global' OR cwd_origin=?)", (pkey,)):
+            None, f"status='active' AND (scope='global' OR {_NAMES_SQL})", (_names_json(pkey),)):
         (proj / f"{meta['id']}.md").write_text(
             serialize_record(meta, body), encoding="utf-8")
         idx.append(f"- [{meta['id']}](_projection/{meta['id']}.md) "
@@ -7418,8 +7748,8 @@ def _browse_cooc(con, db_rows):
     settled = settled_preference_sql(con, "r.id")
     eligible = {rid for rid, in con.execute(
         "SELECT r.id FROM records r WHERE r.status='active' "
-        f"AND (r.scope='global' OR r.cwd_origin=?) AND {settled}",
-        (project_key(Path.cwd()),))}
+        f"AND (r.scope='global' OR r.{_NAMES_SQL}) AND {settled}",
+        (_names_json(project_key(Path.cwd())),))}
     by_id = {r["id"]: r for r in db_rows if r.get("id") in eligible}
     indexed = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_topics'"
@@ -7437,7 +7767,7 @@ def _browse_cooc(con, db_rows):
     with_topic = with_entity = 0
     for rid, record in by_id.items():
         topics = topics_of.get(rid, ())
-        entities = _normalize_capsule_list(record.get("entities"))
+        entities = [e for e in _normalize_capsule_list(record.get("entities")) if not is_maker_entity(e)]
         if topics:
             with_topic += 1
         if entities:
@@ -7493,8 +7823,8 @@ def _same_topic_notice(topics, cwd_origin):
             for name in names:
                 for (rid,) in con.execute(
                         "SELECT r.id FROM record_topics t JOIN records r ON r.id=t.record_id WHERE t.topic=? "
-                        "AND r.status='active' AND r.scope='project' AND r.cwd_origin=? ORDER BY r.updated DESC LIMIT 3",
-                        (name.strip().casefold(), project)):
+                        f"AND r.status='active' AND r.scope='project' AND r.{_NAMES_SQL} ORDER BY r.updated DESC LIMIT 3",
+                        (name.strip().casefold(), _names_json(project))):
                     if rid not in found:
                         found.append(rid)
         finally:
@@ -7576,6 +7906,11 @@ def structure_command(args):
                   f"failed {c['unclassifiedFailed']})")
         print(f"[structure] batches {s['inferredBatches']} · topic groups {s['subjectTopicGroups']} "
               f"(2+ records {s['groupsWithTwoPlus']}, several types {s['groupsMultiType']}, with past {s['groupsWithPast']})")
+        if s["parts"]:
+            print(f"[structure] parts {s['parts']} · records with a part {s['projectActive']['withPart']} of "
+                  f"{s['projectActive']['count']} · largest {s['largestPart']} · without one: to offer "
+                  f"{s['withoutPart'].get('toOffer', 0)}, none fits {s['withoutPart'].get('unclassified', 0)}, "
+                  f"skipped {s['withoutPart'].get('skipped', 0)}, failed {s['withoutPart'].get('failed', 0)}")
         return 0
     if args.structure_cmd == "select":
         limit = max(1, min(int(args.limit), 200))
@@ -7587,10 +7922,13 @@ def structure_command(args):
     if not rows:
         print("(no classification batches in this project)")
         return 0
-    for batch, mode, topics_n, candidates_n, reviews_n, first in rows:
+    for row in rows:
+        batch = row["batch"]
         undo = f"mem tidy-undo {batch}" + (f" (classification only: mem tidy-undo {batch} --classification-only)"
-                                           if mode == "conversation" else "")
-        print(f"{batch} [{mode}] topics {topics_n} · candidates {candidates_n} · reviewed {reviews_n} · {first} — {undo}")
+                                           if row["mode"] == "conversation" else "")
+        parts_n = f"parts {row['parts']} · " if row["parts"] else ""
+        print(f"{batch} [{row['mode']}] topics {row['topics']} · candidates {row['candidates']} · {parts_n}"
+              f"reviewed {row['reviews']} · {row['first']} — {undo}")
     return 0
 
 
@@ -7641,6 +7979,8 @@ def browse(out=None):
         for column in _BROWSE_LIST_COLUMNS:
             if isinstance(row.get(column), str):
                 row[column] = _browse_meta(row[column])
+        if isinstance(row.get("entities"), list):
+            row["entities"] = [item for item in row["entities"] if not is_maker_entity(item)]
         if isinstance(row.get("links"), list):
             # A related: link shows only while its target passes the current-read fence (D-92).
             row["links"] = [item for item in row["links"] if not (
@@ -7971,6 +8311,8 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
         for name, value in (("aliases", aliases), ("entities", entities),
                             ("topics", topics), ("artifact_refs", artifact_refs)):
             if value is not None:
+                if name == "entities":
+                    value = _with_maker(list(value), state.get(name) or ())
                 state[name] = sorted(set(value))
         _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
         _materialize_fold_state(con, rid, state)
@@ -8363,17 +8705,6 @@ def doctor(json_output=False):
                           f"{len(stale_pending)} records (oldest {oldest_created}, "
                           f"no auto-expiry): {entries}{more}")
 
-        # Durable soft-ceiling excess by project.
-        over = con.execute(
-            "SELECT cwd_origin, COUNT(*) c FROM records WHERE tier='durable' AND scope='project' "
-            "GROUP BY cwd_origin HAVING c > ?", (DOCTOR_DURABLE_SOFT_CEILING,)).fetchall()
-        if not over:
-            _doctor_check(results, "durable-ceiling", "OK",
-                          f"at or below soft ceiling {DOCTOR_DURABLE_SOFT_CEILING}")
-        else:
-            _doctor_check(results, "durable-ceiling", "WARN",
-                          "; ".join(f"{c}={n}" for c, n in over))
-
         # Graveyard-to-DB parity; live graveyard IDs warrant restore review.
         alive_ids = {r[0] for r in con.execute("SELECT id FROM records").fetchall()}
     finally:
@@ -8498,55 +8829,16 @@ def register_postit(path):
 
 
 # ---------- inject helpers ----------
-def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
-    """Return read-only cleanup-candidate lines using an existing connection.
+def inject_cleanup_candidates(con, encc, max_groups=5):
+    """Read-only cleanup lines, each naming the records to act on: durable near-duplicates of this project,
+    to be read with ``mem show`` and, when they say the same, replaced with ``mem supersede``.
 
-    Surface durable near-duplicates, durable capacity excess, and working records
-    nearing expiry.
-    """
-    lines = []
-
-    # 1. Project-scoped durable near-duplicate groups in one pass.
-    dup_where = ("status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')}")
-    dup_params = (encc,)
-    seen = {}
-    excerpts = {}  # ID to first-line excerpt; no re-query.
-    for meta, body in db_iter_records(con, dup_where, dup_params):
-        mid = meta["id"]
-        key = (meta.get("tier"), meta.get("scope"), norm_body(body)[:80])
-        seen.setdefault(key, []).append(mid)
-        if mid not in excerpts:
-            excerpts[mid] = _first_line(body)[:80]
-    dup_groups = [ids for ids in seen.values() if len(ids) > 1]
-    for ids in dup_groups[:max_groups]:
-        snip = excerpts.get(ids[0], "")
-        lines.append(f"- near-dup {ids}: {snip}")
-
-    # 2. Project-scoped durable capacity excess.
-    count_row = con.execute(
-        "SELECT COUNT(*) FROM records "
-        "WHERE status='active' AND tier='durable' AND scope='project' AND cwd_origin=?",
-        (encc,)
-    ).fetchone()
-    dur_count = count_row[0] if count_row else 0
-    if dur_count > soft_ceiling:
-        lines.append(f"- durable {dur_count} > soft ceiling {soft_ceiling}; consider consolidation")
-
-    # 3. Working records expiring within the next three days.
-    today_str = today()
-    deadline = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()
-    soon_row = con.execute(
-        "SELECT COUNT(*) FROM records "
-        "WHERE status='active' AND tier='working' AND cwd_origin=? "
-        "AND expires IS NOT NULL AND expires > ? AND expires <= ?",
-        (encc, today_str, deadline)
-    ).fetchone()
-    soon_count = soon_row[0] if soon_row else 0
-    if soon_count > 0:
-        lines.append(f"- {soon_count} working record(s) near expiry; review graduation or extension")
-
-    return lines
+    A count nobody acts on is no line here. The lines carry a record's words, so they read behind the fence
+    of every other line a session start shows."""
+    import reach
+    rows = list(reach._rows(_this_module(), con, encc, "tier='durable' AND scope='project'"))
+    bodies = {meta["id"]: body for meta, body in rows}
+    return [f"- near-dup {ids}: {_first_line(bodies[ids[0]])[:80]}" for ids in _near_dup_rows(rows)[:max_groups]]
 
 
 SESSION_START_REPEAT_SECONDS = 120
@@ -8625,8 +8917,76 @@ def _inject_shared_topics(project, ids):
             con.close()
 
 
-def inject(max_working=None, max_durable=None, hook=False, payload=None):
-    """Build the SessionStart memory block and optional hook JSON wrapper."""
+def _inject_seen(session_id, project, ids):
+    """Count the summary's lines as shown to this session, so a prompt candidate does not repeat them.
+
+    The candidate history is advisory: with no real session, or on any failure, nothing is kept."""
+    sid = _seen_session(session_id)
+    if not sid or not ids or not project or not _candidate_dedup_enabled():
+        return
+    try:
+        digest, name = _seen_names(sid, project)
+        with _seen_lock(name) as held:
+            if held:
+                now = time.time()
+                state = _seen_load(name, now)
+                state["ids"].update((rid, now) for rid in ids)
+                _seen_save(name, digest, project, state, now)
+    except Exception:
+        pass
+
+
+def _inject_entries(chosen, signals, signal_count, *, always_chars, snippet_chars):
+    """``(lines, where the notes go)`` of the summary: what is always shown, then open work, then rules."""
+    import structure
+    entries = []
+
+    def section(title, rows, label=lambda meta: "", chars=snippet_chars, more=0):
+        if not rows and not more:
+            return
+        _append_inject_line(entries, title)
+        for meta, body in rows:
+            rid = meta["id"]
+            # A waiting delivery already names its whole id; other lines end with its last six characters.
+            pending = f"[pending:{rid}] " if meta.get("delivery_state") == "pending" else ""
+            handle = "" if pending else structure.short_handle(rid)
+            text = f"- {pending}{label(meta)}{_first_line(body)[:chars]}"
+            _append_inject_line(entries, f"{text} {handle}".rstrip(), rid)
+        if more:
+            _append_inject_line(entries, f"(+{more} more always-shown records not listed)")
+        _append_inject_line(entries, "")
+
+    def rule_label(meta):
+        marks = [name for name, holds in (("all projects", meta.get("scope") == "global"),
+                                          ("observed", _origin_of(meta.get("tags")) == "observed")) if holds]
+        return f"[{' · '.join(marks)}] " if marks else ""
+
+    _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
+    _append_inject_line(entries, "")
+    section("## Always shown", chosen["always"], chars=always_chars, more=chosen["always_more"])
+    section("## Working memory (this project; expires automatically)", chosen["work"])
+    section("## The user's latest rules", chosen["shared"] + chosen["local"], rule_label)
+    section("## Durable memory — this project", chosen["other"], lambda meta: f"[{meta.get('type')}] ")
+    notes_at = len(entries)
+    # Informational cleanup signals; housekeeping is a manual pass (D-80).
+    if signals:
+        for line in ("## 🧹 Cleanup signals (manual cleanup pass)",
+                     *(line[:snippet_chars + 40] for line in signals), ""):
+            _append_inject_line(entries, line)
+    left_out = {**chosen["left_out"], "cleanup": signal_count - len(signals)}
+    omitted = [f"{name} {count}" for name, count in left_out.items() if count]
+    if omitted:
+        _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
+        _append_inject_line(entries, "")
+    _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` "
+                                 "(store and session FTS; a line's last six characters find it)")
+    return entries, notes_at
+
+
+def inject(max_working=None, max_durable=None, hook=False, payload=None, session_id=None):
+    """Build the SessionStart memory block and optional hook JSON wrapper.
+
+    ``reach.start`` chooses the records (memory-system D-97); this lays them out within the budget."""
     payload = payload if isinstance(payload, dict) else {}
 
     def emit(block):
@@ -8642,105 +9002,48 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     if not DB.exists():
         return
 
+    import reach
+    max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
+    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", reach.START_LINES, 1)
+    if max_working is None:
+        max_working = _env_int("MEM_INJECT_MAX_WORKING", reach.START_WORK, 0)
+    if max_durable is None:
+        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", reach.START_DURABLE, 0)
+    cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
+    snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
+
     con = get_con()
     try:
         encc = project_key(Path.cwd())
-        work = list(db_iter_records(
-            con, "status='active' AND tier='working' AND cwd_origin=? "
-                 f"AND {_unexpired_sql('')}"
-                 " AND (injection_flag=0 OR injection_flag IS NULL)",
-            (encc, today())))
-        dur  = list(db_iter_records(
-            con, "status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql(con, 'id')} "
-                 f"AND {_unexpired_sql('')}"
-                 " AND (injection_flag=0 OR injection_flag IS NULL)",
-            (encc, today())))
+        chosen = reach.start(_this_module(), con, encc, lines=max_bullets, work=max_working,
+                             durable=max_durable)
         # Collect cleanup candidates while the connection remains open.
         cleanup_lines = inject_cleanup_candidates(con, encc)
         stale = _exchange_stale_line(con)
         if stale:
             cleanup_lines.insert(0, "⚠️ " + stale)
-        # Count cwd-scoped injection-flagged working and durable records.
-        flagged_cnt = con.execute(
-            "SELECT COUNT(*) FROM records "
-            "WHERE status='active' AND (tier='working' OR (tier='durable' AND scope='project'))"
-            " AND cwd_origin=? AND injection_flag=1",
-            (encc,)
-        ).fetchone()[0]
     finally:
         con.close()
 
-    if not (work or dur):
+    if not any(chosen[part] for part in reach.START_PARTS) and not any(chosen["left_out"].values()):
         return
 
-    max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
-    max_bullets = _env_int("MEM_INJECT_MAX_BULLETS", INJECT_DEFAULT_MAX_BULLETS, 1)
-    if max_working is None:
-        max_working = _env_int("MEM_INJECT_MAX_WORKING", INJECT_DEFAULT_MAX_WORKING, 0)
-    if max_durable is None:
-        max_durable = _env_int("MEM_INJECT_MAX_DURABLE", INJECT_DEFAULT_MAX_DURABLE, 0)
-    cleanup_limit = _env_int("MEM_INJECT_CLEANUP_LINES", INJECT_DEFAULT_CLEANUP_LINES, 0)
-    snippet_chars = _env_int("MEM_INJECT_SNIPPET_CHARS", INJECT_DEFAULT_SNIPPET_CHARS, 40)
-
-    entries = []
-    _append_inject_line(entries, "# 🧠 Unified memory (session-start summary)")
-    _append_inject_line(entries, "")
-    # Injection budget keeps top-K by descending strength and update time.
-    bullet_count = 0
-    omitted = []
-    if work:
-        _append_inject_line(entries, "## Working memory (this project; expires automatically)")
-        shown = 0
-        for m, b in sorted(work, key=lambda x: (x[0].get("strength") or 1, x[0].get("updated", "")),
-                           reverse=True)[:max_working]:
-            if bullet_count >= max_bullets:
-                break
-            pending = f"[pending:{m['id']}] " if m.get("delivery_state") == "pending" else ""
-            _append_inject_line(entries, f"- {pending}{_first_line(b)[:snippet_chars]}", m["id"])
-            bullet_count += 1
-            shown += 1
-        if len(work) > shown:
-            omitted.append(f"working {len(work) - shown}")
-        _append_inject_line(entries, "")
-    if dur:
-        _append_inject_line(entries, "## Durable memory — this project")
-        shown = 0
-        for m, b in sorted(dur, key=lambda x: (x[0].get("strength") or 1, x[0].get("updated", "")),
-                           reverse=True)[:max_durable]:
-            if bullet_count >= max_bullets:
-                break
-            pending = f"[pending:{m['id']}] " if m.get("delivery_state") == "pending" else ""
-            _append_inject_line(
-                entries, f"- {pending}[{m.get('type')}] {_first_line(b)[:snippet_chars]}", m["id"])
-            bullet_count += 1
-            shown += 1
-        if len(dur) > shown:
-            omitted.append(f"durable {len(dur) - shown}")
-        _append_inject_line(entries, "")
-    notes_at = len(entries)
-    # Informational cleanup signals; housekeeping is a manual pass (D-80).
-    if cleanup_lines:
-        _append_inject_line(entries, "## 🧹 Cleanup signals (manual cleanup pass)")
-        shown = 0
-        for line in cleanup_lines[:cleanup_limit]:
-            if line.startswith("- ") and bullet_count >= max_bullets:
-                break
-            _append_inject_line(entries, line[:snippet_chars + 40])
-            if line.startswith("- "):
-                bullet_count += 1
-            shown += 1
-        if len(cleanup_lines) > shown:
-            omitted.append(f"cleanup {len(cleanup_lines) - shown}")
-        _append_inject_line(entries, "")
-    # Surface only the count of masked injection-flagged records.
-    if flagged_cnt > 0:
-        _append_inject_line(entries, f"⚠️ injection-flagged {flagged_cnt} (excluded from recall/inject; inspect false positives)")
-        _append_inject_line(entries, "")
-    if omitted:
-        _append_inject_line(entries, f"(omitted by session-start cap: {', '.join(omitted)}; use recall for details)")
-        _append_inject_line(entries, "")
-    _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` (store and session FTS)")
+    # The housekeeping signals give way first, then the lines get shorter, the always-shown ones last: a
+    # record line is dropped only when even the shortest lines do not fit.
+    free = max_bullets - sum(len(chosen[part]) for part in reach.START_PARTS)
+    signals = []
+    for line in cleanup_lines[:cleanup_limit]:
+        if line.startswith("- ") and free <= sum(kept.startswith("- ") for kept in signals):
+            break
+        signals.append(line)
+    alerts = [line for line in signals if not line.startswith("- ")]
+    widths = range(snippet_chars, 39, -5)
+    for kept, full, width in [(signals, snippet_chars, snippet_chars),
+                              *((alerts, snippet_chars, n) for n in widths), *((alerts, n, widths[-1]) for n in widths)]:
+        entries, notes_at = _inject_entries(chosen, kept, len(cleanup_lines),
+                                            always_chars=full, snippet_chars=width)
+        if max_chars <= 0 or len("\n".join(line for line, _ in entries)) <= max_chars:
+            break
 
     block, emitted_ids = _inject_block(entries, max_chars)
     if emitted_ids and block == "\n".join(line for line, _ in entries):
@@ -8756,7 +9059,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
                 block = trial
                 break
 
-    # Update last_accessed for emitted project records as a fail-open cold-decay signal.
+    # Update last_accessed for emitted records as a fail-open cold-decay signal.
     if emitted_ids:
         con2 = None
         try:
@@ -8776,6 +9079,10 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
             "runtime": os.environ.get("MEM_RECALL_RUNTIME", "unknown"),
             "injected_ids": emitted_ids,
         })
+        # A repeat this hook leaves out is still in the session's context, so it counts as shown too.
+        sid = next((payload[key] for key in ("session_id", "sessionID", "thread_id", "threadID")
+                    if isinstance(payload.get(key), str) and payload[key]), "")
+        _inject_seen(sid or session_id or os.environ.get("MEM_SID") or _session_id_from_env(), encc, emitted_ids)
 
     emit(block)
 
@@ -10178,8 +10485,11 @@ def _migration_join(args):
             "required_action": "repair-input-and-retry"},
             json_output=args.json_output)
     if already:
-        return _migration_emit({**plan, "reason": "already-joined"},
-                               json_output=args.json_output)
+        result = {**plan, "reason": "already-joined"}
+        if args.apply and args.sync:
+            # The first exchange may have failed (no login yet): the same command is how it is tried again.
+            result.update(_join_exchange())
+        return _migration_emit(result, json_output=args.json_output)
     if not args.apply:
         return _migration_emit({**plan, "reason": "dry-run"},
                                json_output=args.json_output)
@@ -10208,11 +10518,24 @@ def _migration_join(args):
               "v2_only": bool(final["v2_only"]),
               "remote_allowed": bool(final["remote_allowed"])}
     if args.sync:
-        # An applying migration leaf already holds the sync process lock, so
-        # entering it again would report the caller's own lock as contention.
-        exit_code = _sync_locked(json_output=False)
-        result["sync_exit_code"] = int(exit_code or 0)
+        result.update(_join_exchange())
     return _migration_emit(result, json_output=args.json_output)
+
+
+def _join_exchange():
+    """The exchange a join ends with, why it did not finish, and whether the shared memory came in.
+
+    An exchange can end unfinished with all of it here: a refused push, an old conflict."""
+    # An applying migration leaf already holds the sync process lock, so
+    # entering it again would report the caller's own lock as contention.
+    exit_code = int(_sync_locked(json_output=False) or 0)
+    status = _LAST_SYNC_STATUS or {}
+    if not exit_code:
+        return {"sync_exit_code": 0, "received": True}
+    reason = status.get("reason") or status.get("status")
+    return {"sync_exit_code": exit_code, "sync_reason": reason,
+            "received": (status.get("phases") or {}).get("remote-fold") == "ok"
+                        and not status.get("deferred_ids") and not status.get("quarantine_ids")}
 
 
 def _migration_current(module, epoch, *, writable=False, store=None):
@@ -11340,7 +11663,7 @@ def _migration_command_locked(args):
                     "SELECT manifest_bytes FROM sync_migration_seals "
                     "WHERE epoch_id=? AND seal_kind='evidence'", (args.epoch,)
                 ).fetchone()
-                local_envelopes = _sync_envelopes(read)
+                local_envelopes = [protocol_v2.canonical_loads(raw) for raw in _sync_envelopes(read)]
                 artifacts = sync_v2.migration_artifacts(read, args.epoch)
                 required_artifacts = {"snapshot", "snapshot-seed", "delta-seed",
                     "fence", "delta", "no-tail", "evidence", "equality",
@@ -11916,7 +12239,7 @@ def _cli_main():
     a.add_argument("--scope", choices=SCOPES, default="project")
     a.add_argument("--tags", default="")
     a.add_argument("--links", default="")
-    a.add_argument("--cwd-origin")
+    a.add_argument("--cwd-origin", metavar="FOLDER", help="Store it for the project of this folder, not of the current one")
     a.add_argument("--source", default=None)
     a.add_argument("--headline")
     a.add_argument("--alias", action="append", default=None)
@@ -11946,7 +12269,8 @@ def _cli_main():
                    help="Include historical superseded records")
 
     ca = sub.add_parser("candidates", help="Expose bounded active capsule indexes")
-    ca.add_argument("query")
+    ca.add_argument("query", nargs="?",
+                    help="what to search; none: the bridge could not tell, which is noted as a probe error")
     ca.add_argument("--limit", type=_recall_limit, default=CANDIDATE_MAX_RESULTS)
     ca.add_argument("--max-bytes", type=int, default=CANDIDATE_MAX_UTF8_BYTES)
     ca.add_argument("--runtime")
@@ -11955,10 +12279,12 @@ def _cli_main():
     ca.add_argument("--hook", action="store_true", help="UserPromptSubmit additionalContext JSON")
 
     bc = sub.add_parser("bootstrap-context",
-                        help="Runtime-only read-only preference bodies for declared unit bootstrap")
+                        help="Runtime-only read-only preference text for a worker's first prompt")
     bc.add_argument("--query", action="append", default=[])
     bc.add_argument("--topic", action="append", default=[],
                     help="Exact capsule label such as unit:<family/name> or field:<name>")
+    bc.add_argument("--turn", default="",
+                    help="The piece of work (its route); another one gets another share when many records match")
     bc.add_argument("--cwd")
     bc.add_argument("--limit", type=int, default=4)
     bc.add_argument("--max-bytes", type=int, default=6144)
@@ -12135,6 +12461,7 @@ def _cli_main():
 
     ij = sub.add_parser("inject", help="Build the SessionStart injection block")
     ij.add_argument("--hook", action="store_true", help="SessionStart additionalContext JSON")
+    ij.add_argument("--session-id", help="The session shown the block; its lines are then not offered again as candidates")
 
     rp = sub.add_parser("register-postit", help="Register a post-it.md path")
     rp.add_argument("path")
@@ -12234,6 +12561,8 @@ def _cli_main():
             # evidence:/approval: link is not ground from here (the origin tag then
             # drops in write_preference and the write stays unkeyed).
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
+        if args.cwd_origin:
+            args.cwd_origin = _folder_project(args.cwd_origin)
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
                       auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",
@@ -12245,10 +12574,11 @@ def _cli_main():
                              session_evidence=main_evidence,
                              **common)
         else:
-            write_record(args.tier, args.scope, args.type, args.body, source=args.source, **common)
+            write_record(args.tier, args.scope, args.type, args.body, source=args.source,
+                         maker=_current_maker(), **common)
     elif args.cmd == "note":
         write_record("working", "project", args.type, args.body,
-                     requires_consume=args.requires_consume, journal_action="note")
+                     requires_consume=args.requires_consume, journal_action="note", maker=_current_maker())
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic:
             ap.error("recall needs a query, or --topic without one")
@@ -12272,7 +12602,7 @@ def _cli_main():
     elif args.cmd == "bootstrap-context":
         try:
             out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
-                                    max_bytes=args.max_bytes, topics=args.topic)
+                                    max_bytes=args.max_bytes, topics=args.topic, turn=args.turn)
         except Exception:
             out = ""
         if out:
@@ -12302,7 +12632,7 @@ def _cli_main():
     elif args.cmd == "consume":
         sys.exit(0 if consume(args.id) else 1)
     elif args.cmd == "supersede":
-        sys.exit(0 if supersede(args.id, args.by_id) else 1)
+        sys.exit(0 if supersede(args.id, args.by_id, closes=True) else 1)
     elif args.cmd == "activate":
         sys.exit(0 if activate(args.id) else 1)
     elif args.cmd == "recovery-records":
@@ -12391,11 +12721,10 @@ def _cli_main():
     elif args.cmd == "inject":
         hook_payload = {}
         if args.hook:
-            # SessionStart hands its JSON to stdin; compact/clear mean the
-            # model's context lost what the display history says it saw.
+            # SessionStart hands its JSON to stdin; clear starts the conversation over.
             hook_payload = _hook_stdin_payload()
             _seen_reset_from_hook_payload(hook_payload)
-        inject(hook=args.hook, payload=hook_payload)
+        inject(hook=args.hook, payload=hook_payload, session_id=args.session_id)
     elif args.cmd == "register-postit":
         register_postit(args.path)
     elif args.cmd == "export":

@@ -126,7 +126,7 @@ jobs:
       - name: Install PID namespace fixture
         if: steps.scope.outputs.full_tests == 'true'
         run: |
-          bash tools/release/install-ci-fixtures.sh bubblewrap
+          bash tools/release/install-ci-fixtures.sh bubblewrap tmux
           # GitHub Ubuntu runners confine unprivileged user namespaces via
           # AppArmor, so bwrap dies with "setting up uid map: Permission
           # denied" before the suite starts.
@@ -139,7 +139,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           python3 utilities/dispatch_namespace_e2e.test.py -v
-          python3 utilities/quiescence_lineage_fact.test.py -v -k test_a_pid_namespace
+          python3 utilities/quiescence_lineage_fact.test.py -v -k test_a_pid_namespace -k test_a_user_namespace
 
       - name: Run pinned native Codex permission-profile tests
         if: steps.scope.outputs.full_tests == 'true'

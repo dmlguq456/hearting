@@ -2008,6 +2008,67 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(peer._read_pending(ref)["state"], "pending")
         self.assertTrue(all(pending.read(self.root, sid, r["delivery_id"])["state"] == "acked" for r in records))
 
+    def test_a_notice_whose_turn_died_unread_holds_back_no_other_and_moves_with_the_session(self):
+        """The shell typed a notice in and the turn died before the model replied. It is not typed there again, the
+        session's next notice still goes, and a session that took over is given the unread one too."""
+        import dispatch_pending_delivery as pending
+        import session_tidy as tidy
+        from types import SimpleNamespace
+        peer = peer_steward.peer_message
+        os.environ["AGENT_PEER_LEDGER_ROOT"] = str(self.root)
+        home = self.root / "claude-home"
+        self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}))
+        (home / "projects" / "p").mkdir(parents=True)
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                ref, recipient, records, duties = self.notice_transfer("claude", suffix=f"-dead-{moved}")
+                sid, did = recipient["session_id"], records[0]["delivery_id"]
+                holder = f"after-{sid}" if moved else sid
+                transcript = home / "projects" / "p" / f"{sid}.jsonl"
+                transcript.touch()
+                pending.mark_sent_ambiguous(self.root, sid, did, claim_owner=records[0]["claim_owner"])
+                self.store.update(duties[0]["id"], observation={"transfer_ref": ref})
+                text = peer._read_pending(ref)["text"]
+                self.assertEqual(peer.receive_peer_message(text, recipient), 0)
+                self.assertEqual(pending.read(self.root, sid, did)["state"], "sent-ambiguous")
+                said = lambda kind, content, **more: json.dumps({  # noqa: E731
+                    "type": kind, "sessionId": sid, "message": {"content": content}, **more}) + "\n"
+                transcript.write_text(said("user", text) + said("assistant", "limit", isApiErrorMessage=True))
+                path = pending.record_path(self.root, sid, did)
+                raw = json.loads(path.read_text()); raw["claim_deadline_ns"] = time.monotonic_ns() - 1
+                path.write_text(json.dumps(raw))
+                with mock.patch.object(obligations, "ensure_normal_runner", return_value=False):
+                    later = _legacy_notice("claude", sid, key=f"later:{sid}", subject="done", text="next", jobs=self.jobs)
+                if moved:
+                    tidy._append_ledger_entry(tidy.Seat("pane", "dead-turn"),
+                        dict(event="succession", source="tidy-clear", harness="claude", sid=holder,
+                             **{"from": {"harness": "claude", "sid": sid}}, ts=1))
+                sent = []
+                def courier(args, *, expected_recipient, on_prepared, producer_binding):
+                    self.assertEqual(expected_recipient, ("claude", holder))
+                    sent.extend(row["delivery_id"] for row in producer_binding["records"])
+                    _wire, new_ref = peer.prepare_peer_message(Path(args.body_file).read_text(),
+                        {"harness": "runtime", "session_id": None, "name": "Hearting runtime"},
+                        {"harness": "claude", "session_id": holder}, defer=True, refs=args.ref,
+                        producer_binding=producer_binding)
+                    on_prepared(new_ref)
+                    return 0
+                agents = {"result": {"agents": [{"agent": "claude", "pane_id": "w1:pDead",
+                          "agent_session": {"value": holder}}]}}
+                mine = lambda: [duty for duty in self.store.list(kinds={"session-notice"})  # noqa: E731
+                                if duty["intent"]["identity"]["storage_sid"] == sid]
+                with mock.patch.object(peer_steward.subprocess, "run", return_value=SimpleNamespace(
+                        returncode=0, stdout=json.dumps(agents))), \
+                     mock.patch.object(peer_steward, "_resolve_target", return_value=("claude", holder)), \
+                     mock.patch.object(peer_steward, "cmd_prompt", side_effect=courier):
+                    peer_steward._resume_session_notice_obligations(mine(), self.store)
+                    self.assertEqual(sorted(sent), sorted([later["delivery_id"], *([did] if moved else [])]))
+                    if not moved:
+                        with transcript.open("a") as handle:
+                            handle.write(said("assistant", "read"))
+                        peer_steward._resume_session_notice_obligations(mine(), self.store)
+                        self.assertEqual((pending.read(self.root, sid, did)["state"], len(sent)), ("acked", 1))
+
     def test_prepared_retarget_holds_group_for_changed_owner_fence_identity_or_live_lease(self):
         import dispatch_pending_delivery as pending
         import session_tidy as tidy
@@ -2739,7 +2800,8 @@ class ObligationStoreTest(unittest.TestCase):
 
         An answer notice completes (answer preserved in the record) only when the
         recipient's native end is confirmed and its lineage has no successor; any
-        unknown end, or a successor, keeps the duty pending as ``recipient-unavailable``.
+        unknown end, or a successor, keeps the duty pending as ``recipient-unavailable``
+        (a lineage that cannot be read as that).
         The same pass still goes on to the live group behind the settled one.
         """
         import peer_address
@@ -2751,7 +2813,7 @@ class ObligationStoreTest(unittest.TestCase):
         cases = (("ended", "self", "complete", "recipient-session-ended-answer-preserved"),
                  ("unknown", "self", "pending", "recipient-unavailable"),
                  ("ended", "successor", "pending", "recipient-unavailable"),
-                 ("ended", "unresolved", "pending", "recipient-unavailable"))
+                 ("ended", "unresolved", "pending", "recipient-lineage-unavailable"))
         for lifetime, disposition, state, reason in cases:
             with self.subTest(lifetime=lifetime, disposition=disposition):
                 case_root = self.root / f"answer-gone-{lifetime}-{disposition}"
@@ -2824,10 +2886,11 @@ class ObligationStoreTest(unittest.TestCase):
                          mock.patch.object(peer_steward_native, "native_lifetime",
                                            return_value=lifetime), \
                          mock.patch.object(
-                             handover, "_chain_end",
-                             side_effect=lambda _g, _h, sid: (
-                                 (sid, "self") if sid == "sid-z-live"
-                                 else ("sid-next", disposition))), \
+                             handover, "seat_way",
+                             side_effect=lambda sid, harness, **_k: (
+                                 ((harness, sid),) if sid == "sid-z-live" else
+                                 {"self": ((harness, sid),), "unresolved": None,
+                                  "successor": ((harness, sid), (harness, "sid-next"))}[disposition])), \
                          mock.patch.object(peer_steward, "_resolve_target",
                                            return_value=("claude", "sid-z-live", "current")), \
                          mock.patch.object(peer_steward.peer_message, "_read_pending",

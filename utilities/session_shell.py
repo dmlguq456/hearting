@@ -703,7 +703,7 @@ RESTING_STATES = frozenset({"idle", "unused", "stale"})
 
 
 def answer_delivery_wait(harness: str, sid: str, state: str | None = None) -> str:
-    """``old-shell`` | ``no-shell`` | ``""``: what a sent answer to this session waits for.
+    """``old-shell`` | ``no-shell`` | a `held` word | ``""``: what a sent answer to this session waits for.
 
     ``state`` is the session's Fleet state; only a resting one waits on the person."""
     if (state not in RESTING_STATES or harness not in ("claude", "opencode")
@@ -713,20 +713,22 @@ def answer_delivery_wait(harness: str, sid: str, state: str | None = None) -> st
     if binding is None:
         return ANSWER_WAIT_NO_SHELL if harness == "claude" and reason == "attachment-unavailable" else ""
     # The courier's last reading of this window, kept on its waiting messages (``held``): a size the
-    # window cannot read is the cause, whatever release it runs.
-    held = _size_held(harness, sid)
-    if held:
+    # window cannot read is the cause, whatever release it runs. An older host's `draft` may be no text
+    # at all (12-23), so there the release is named.
+    held = _held_word(harness, sid)
+    if held in (HOLD_SCREEN_LARGE, HOLD_OLD_SHELL_LARGE):
         return held
-    return ANSWER_WAIT_OLD_SHELL if release_behind(binding) else ""
+    return ANSWER_WAIT_OLD_SHELL if release_behind(binding) else held
 
 
-def _size_held(harness, sid):
-    """The size word a message still waiting for this session was last held on, else ``""``."""
+def _held_word(harness, sid):
+    """What only the person ends, that a message still waiting for this session was last held on, else ``""``."""
     try:
         rows = _peer_message()._pending_rows(recipient={"harness": harness, "session_id": sid})
         for row in rows:
             held = str(((row or {}).get("held") or {}).get("reason") or "")
-            if (row or {}).get("state") == "pending" and held in (HOLD_SCREEN_LARGE, HOLD_OLD_SHELL_LARGE):
+            if (row or {}).get("state") == "pending" and held in (HOLD_SCREEN_LARGE, HOLD_OLD_SHELL_LARGE,
+                                                                  "draft", "input-unknown"):
                 return held
     except Exception:  # noqa: BLE001 - an unreadable store names no cause
         pass
@@ -1067,8 +1069,11 @@ def _old_host_screen_large(binding):
 
 def _held_detail(step, answer):
     """What a refusal of this window read (``held`` beside its hold word): the step that refused
-    (``status`` or ``inject``), the host's ``state`` and ``empty``, and an inject's own refusal."""
+    (``status`` or ``inject``), the host's ``state`` and ``empty``, what its reading of the input box
+    had beside the text (``saw``), and an inject's own refusal."""
     detail = {"step": step}
+    if isinstance(answer.get("saw"), str) and 0 < len(answer["saw"]) <= 32:
+        detail["saw"] = answer["saw"]
     if isinstance(answer.get("state"), str) and len(answer["state"]) <= 16:
         detail["state"] = answer["state"]
     if isinstance(answer.get("empty"), bool):
@@ -2214,8 +2219,9 @@ def block_labels(editor: int) -> dict:
         "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
         # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
         "multi_choose", "multi_choose_on")}
-    # A sent answer this window has not taken because its screen is too large to read (host `lastHold`).
-    labels["hold_screen_large"] = ui_text("peer.delivery.hold_screen_large")
+    # Why this window has not taken a sent answer yet, by its host's last reading (`lastHold`).
+    for hold in ("screen_large", "draft", "input_unknown"):
+        labels["hold_" + hold] = ui_text("peer.delivery.hold_" + hold)
     # 11-28: each waiting question's row leads with the folded strip's word (`◑답 대기`, `◑ to answer`).
     from fleet.session_line import answer_wait_word
     labels["waiting"] = answer_wait_word()
@@ -3780,8 +3786,11 @@ def _drawn_answer(drawn, colors, no_color, most=None, **extra):
 
 
 def _input_readiness(binding, request):
-    """Use the ordinary form/draft judgment on this PTY's parsed native cells."""
-    from peer_steward_duties import _screen_ready
+    """Use the ordinary form/draft judgment on this PTY's parsed native cells.
+
+    ``ready`` is a message's answer. ``unseen`` is there only when closing the window would not have
+    the same one (`peer_steward_duties._draft_state`): what may stand in the box without showing."""
+    from peer_steward_duties import _composer_box, _screen_ready
     lines, why = screen_lines(request.get("screen"))
     if lines is None:
         return {"ok": False, "reason": why}
@@ -3789,8 +3798,19 @@ def _input_readiness(binding, request):
     caret, doubt = request.get("caret"), request.get("caretDoubt")
     if not (isinstance(caret, list) and len(caret) == 2 and all(type(n) is int for n in caret)):
         caret = None
-    reason = _screen_ready(binding["harness"], lines, touched=request.get("composerTouched") is True, caret=caret,
-                           doubt=doubt if isinstance(doubt, str) else "")
+    seen = {"touched": request.get("composerTouched") is True, "caret": caret,
+            "doubt": doubt if isinstance(doubt, str) else ""}
+    reason = _screen_ready(binding["harness"], lines, message=True, **seen)
+    more = {}
+    if reason is None and (unseen := _screen_ready(binding["harness"], lines, **seen)):
+        more["unseen"] = unseen
+    elif reason in ("draft", "draft-unknown"):
+        # What the judgment had beside the text, kept with a waiting message (`held.saw`).
+        box = _composer_box(binding["harness"], lines)
+        first = box.first if box else (None, None)
+        where = ("none" if caret is None else "first" if tuple(caret) == first
+                 else "row" if caret[1] == first[1] else "away")
+        more["saw"] = f"{'touched' if seen['touched'] else 'untouched'} {seen['doubt'][:8] or '-'} caret-{where}"
     idle = request.get("state") == "idle" or codex_startup and request.get("state") == "unknown"
     if binding["harness"] == "claude":
         from fleet import session_registry
@@ -3804,7 +3824,7 @@ def _input_readiness(binding, request):
                     and record.get("sessionId") == binding["sid"]
                     and (record.get("status") in ("idle", "shell") or _busy_from_before_the_stop(record, request)))
     return {"ok": True, "idle": idle, "ready": idle and reason is None and valid_binding(binding),
-            "reason": reason or (None if idle else "native-idle-unobserved")}
+            "reason": reason or (None if idle else "native-idle-unobserved"), **more}
 
 
 def _busy_from_before_the_stop(record, request):
@@ -3981,9 +4001,13 @@ def _backend_operation(request: dict) -> dict:
         readiness = _input_readiness(binding, request)
         if not readiness.get("ready"):
             return {"ok": False, "reason": readiness.get("reason") or "not-idle-empty"}
+        claim = request.get("claim")
+        if isinstance(claim, dict) and claim.get("tidy"):
+            # A booked tidy, not a peer row: the text comes from the booking itself.
+            import session_tidy_shell
+            return session_tidy_shell.payload(binding, claim, unseen=bool(readiness.get("unseen")))
         peer = _peer_message()
         row = peer._read_pending(request.get("ref"))
-        claim = request.get("claim")
         # A window's first input (`_deliver_first_input`): this seat is still the home route, and
         # its native is the process the row was sealed for (same pid and birth).
         proof = peer.pending_first_input_process(row) if row else None

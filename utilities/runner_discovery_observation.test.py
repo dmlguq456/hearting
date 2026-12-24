@@ -760,9 +760,42 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
             steward.peer_message._save_pending(dict(row, state=state))
         return self.duty("message-" + ref, "message", {"ref": ref})["id"]
 
+    def completion(self, name, parent_harness, *, closed=False):
+        """A registered duty over one real registry row; ``self.close(name)`` ends its attempt."""
+        from harness_capabilities import parent_completion
+        attempt, carrier = "att-" + name, parent_completion(parent_harness)["carrier"]
+        metadata = {
+            "attempt_schema_version": "2", "dispatch_depth": "1", "transport": "headless",
+            "execution_surface": "registered-headless", "registered_worker": "1",
+            "fallback_hop": "same-harness-headless", "attempt_id": attempt,
+            "parent_attempt_id": "att-parent", "worker_type": "stage", "harness": "codex",
+            "parent_sid": "sid-parent-" + name, "parent_harness": parent_harness,
+            "parent_completion_delivery": carrier, "route_id": "rt-" + "a" * 16,
+            "route_hash": "sha256:" + "a" * 64, "route_node": "execute",
+            "artifact_root": str(self.tmp_root / "artifacts")}
+        with self.jobs_path.open("a", encoding="utf-8") as jobs:
+            jobs.write(f"2026-12-23T00:00:00Z\topen\t{self.tmp_root}\t{self.tmp_root}\texecute\t"
+                       + ",".join(f"{key}={value}" for key, value in metadata.items()) + "\n")
+        if closed:
+            self.close(name)
+        return steward.peer_obligations.ObligationStore(self.tmp_root).create(
+            "registered-batch-" + name, "registered-batch",
+            {"jobs": str(self.jobs_path), "attempt_id": attempt, "harness": parent_harness,
+             "session_id": "sid-parent-" + name, "server": "default"}, {"carrier": carrier})["id"]
+
+    def close(self, name):
+        """What every close of an attempt does: the terminal row, then its completion record."""
+        import dispatch_completion_join as join
+        import dispatch_contract as contract
+        self.assertTrue(contract.close_attempt_row(self.jobs_path, "att-" + name, "fixture-complete"))
+        self.assertIsNotNone(join.materialize_after_terminal_close(self.jobs_path, "att-" + name))
+
     def run_loop(self, *, took, on_rest, during_pass=None, on_duty=None, watch_waits=False,
-                 rest_cap=4.0):
-        """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is."""
+                 watched=None, rest_cap=4.0):
+        """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is.
+
+        ``watched``: the native agent every armed watch reads; its publishing and waiting are
+        then the real ones."""
         clock = SimpleNamespace(offset=0.0)
         real_select = steward.select.select
 
@@ -814,9 +847,12 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 mock.patch.object(steward, "_publish_run_states"),
                 mock.patch.object(steward, "_resume_session_notice_obligations", side_effect=notices),
                 mock.patch.object(steward, "_reconcile_external_obligations"),
-                mock.patch.object(steward, "_watch_readiness_pending", return_value=watch_waits),
-                mock.patch.object(steward, "_publish_watch_readiness",
-                                  side_effect=lambda *_a, **_kw: self.published.append(len(self.passes))),
+                *((mock.patch.object(steward, "native_agent",
+                                     side_effect=lambda *_a, **_kw: {"result": {"agent": dict(watched)}}),)
+                  if watched else
+                  (mock.patch.object(steward, "_watch_readiness_pending", return_value=watch_waits),
+                   mock.patch.object(steward, "_publish_watch_readiness",
+                                     side_effect=lambda *_a, **_kw: self.published.append(len(self.passes))))),
                 mock.patch.object(steward, "_runner_maintenance_pass", side_effect=maintain),
             ):
                 stack.enter_context(patch)
@@ -899,6 +935,60 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 self.run_loop(took=took, on_rest=self.stop_after(0), watch_waits=watch_waits)
                 self.assertGreaterEqual(self.rests[0], expected)
                 self.assertLess(self.rests[0], expected + 5.0)
+
+    def test_a_watch_result_a_wake_loads_ends_the_rest_as_soon_as_one_a_pass_loads(self):
+        start = str(steward.process_start_ticks(os.getpid()))
+        namespace = os.readlink("/proc/self/ns/pid")
+        arm = {"watch_id": "w" * 24, "observer_protocol": 3, "server": "default", "target": "sid-target",
+               "initial_state": "working", "until": [],
+               "steward": {"harness": "claude", "session_id": "sid-steward", "project": "p"},
+               "agent": {"harness": "claude", "session_id": "sid-target", "pane": "w1:p9",
+                         "pid": os.getpid(), "pid_start": start, "pid_namespace": namespace}}
+        paths = steward._watch_paths(arm["watch_id"], steward._watch_root())
+        self.assertTrue(paths.arm.is_relative_to(self.tmp_root))
+        steward._write_json_atomic(paths.arm, arm)
+        target = {"agent": "claude", "agent_session": {"value": "sid-target"}, "pane_id": "w1:p9",
+                  "pid": os.getpid(), "pid_start": start, "pid_namespace": namespace,
+                  "agent_status": "working"}
+
+        def on_rest(number, _timeout):
+            if number == 3:
+                raise self.Stop
+            target["agent_status"] = "idle"  # its turn ends while the runner rests
+            self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
+
+        self.run_loop(took=40.0, on_rest=on_rest, watched=target)
+        native = steward._read_json(paths.observation)["native_wait"]
+        self.assertEqual((native["state"], native["agent_state"], paths.receipt.exists()),
+                         ("result", "idle", False))
+        self.assertEqual(self.rests[0], 30.0)
+        self.assertLessEqual(self.rests[1], 5.0)
+        self.assertLess(self.rests[2], self.rests[1], "a later wake does not start the five seconds again")
+
+    def test_a_completion_recorded_while_the_runner_rests_runs_within_a_second(self):
+        # OpenCode parents, and Claude ones whose hook is gone, have no other carrier.
+        ended = self.completion("ended", "opencode")
+        running = self.completion("running", "opencode")
+        asked = self.completion("asked", "claude", closed=True)
+        made, seen = [], []
+
+        def on_rest(number, _timeout):
+            if number > 1:
+                raise self.Stop
+            self.assertEqual({ended, running, asked} - set(self.ran), set(), "the pass ran all three")
+            self.ran.clear()
+            self.close("ended")
+            made.append(time.monotonic())
+
+        def on_duty(ran, at):
+            if made and ran == ended:
+                seen.append(at)
+
+        self.run_loop(took=40.0, on_rest=on_rest, on_duty=on_duty)
+        self.assertEqual(self.ran, [ended], "only the attempt that ended since the pass")
+        self.assertLess(seen[0] - made[0], 1.0)
+        self.assertEqual(len(self.passes), 1)
+        self.assertGreater(self.rests[1], 28.0)
 
     def test_after_a_short_pass_a_wake_starts_the_next_pass(self):
         def on_rest(number, _timeout):

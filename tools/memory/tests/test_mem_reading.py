@@ -4,7 +4,8 @@ classification already made, on lines they already chose, and never select, rank
 a record.
 
 Every command runs in ``tidy_isolation`` with synthetic records only.  The release before the
-change (``OLD_COMMIT``) is the reference for "the old lines are unchanged".
+change (``OLD_COMMIT``) is the reference for "the old lines are unchanged"; the SessionStart lines
+themselves changed later (D-97), so their reference is the same store without a classification.
 """
 
 from __future__ import annotations
@@ -139,9 +140,17 @@ class SessionStartNotesTest(ReadingCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    def plain(self, extra=None):
+        """The same store's summary with no classification at all: the reference its notes add to."""
+        self.sql(f"ALTER TABLE {structure.INFERRED_TABLE} RENAME TO set_aside")
+        try:
+            return self.inject(self.mem, extra)
+        finally:
+            self.sql("ALTER TABLE set_aside RENAME TO " + structure.INFERRED_TABLE)
+
     def test_shared_inferred_topic_is_named_once_after_the_shown_lines(self):
         self.approved_case()
-        before = self.inject(self.old)
+        before = self.plain()
         old_event = self.events("session-inject")[-1]["injected_ids"]
         after = self.inject(self.mem)
         new_event = self.events("session-inject")[-1]["injected_ids"]
@@ -154,26 +163,24 @@ class SessionStartNotesTest(ReadingCase):
         self.assertNotIn("mem ", "\n".join(lines[at:at + 3]))
 
     def test_notes_do_not_count_against_the_bullet_limit(self):
-        work = [self.seed(f"Working note {n} on the build matrix.", tier="working") for n in range(8)]
+        # Seven, not eight: open work leaves a line free, so other durable records are shown too (D-97).
+        work = [self.seed(f"Working note {n} on the build matrix.", tier="working") for n in range(7)]
         durable = [self.seed(f"Durable rule {n} for the release train.") for n in range(4)]
-        # Two cleanup signals: a durable near-duplicate pair and a working record near expiry.
+        # A cleanup signal, one more bullet: a durable near-duplicate pair.
         twin = self.seed("Durable rule twin for the release train (written apart).")
         self.sql("UPDATE records SET body=? WHERE id=?", ("Durable rule 0 for the release train.", twin))
-        # Use the same local date as inject, with room for the test to cross midnight.
-        self.sql("UPDATE records SET expires=date(?, '+2 days') WHERE id=?", (mem_base.today(), work[0]))
         # Four durable lines are shown of five; three of them hold the topic, so two or three share it.
         self.classify_many({**{rid: ["build-matrix"] for rid in work[:3]},
                             **{rid: ["release-train"] for rid in durable[1:4]}})
         extra = {"MEM_INJECT_MAX_CHARS": "100000"}
-        before = self.inject(self.old, extra)
+        before = self.plain(extra)
         after = self.inject(self.mem, extra)
         self.assertNotIn("Some session-start memory was omitted", after)
         bullets_old = [line for line in before.splitlines() if line.startswith("- ")]
         bullets_new = [line for line in after.splitlines() if line.startswith("- ")]
         self.assertEqual(bullets_new, bullets_old)
-        self.assertLessEqual(len(bullets_new), 15)
-        self.assertGreaterEqual(len([b for b in bullets_new if "near-dup" in b or "near expiry" in b]), 2,
-                                after)
+        self.assertLessEqual(len(bullets_new), 20)
+        self.assertEqual(len([b for b in bullets_new if "near-dup" in b]), 1, after)
         notes = [line for line in after.splitlines()[after.splitlines().index(INJECT_HEAD) + 1:]
                  if line.startswith("  ") and line.endswith("of the lines above")]
         self.assertEqual(len(notes), 2, after)
@@ -184,7 +191,7 @@ class SessionStartNotesTest(ReadingCase):
         r1 = self.seed(R1_BODY, "--headline", R1_TITLE)
         self.seed(R2_BODY)
         self.classify_many({r1: [TOPIC]})
-        self.assertEqual(self.inject(self.mem), self.inject(self.old))
+        self.assertEqual(self.inject(self.mem), self.plain())
 
     def test_later_authored_topic_no_longer_counts_as_shared_inference(self):
         r1, r2, _ = self.approved_case()
@@ -198,7 +205,7 @@ class SessionStartNotesTest(ReadingCase):
         extra = {"MEM_INJECT_MAX_DURABLE": "1"}
         after = self.inject(self.mem, extra)
         self.assertNotIn(INJECT_HEAD, after)
-        self.assertEqual(after, self.inject(self.old, extra))
+        self.assertEqual(after, self.plain(extra))
 
     def test_no_room_drops_the_note_first(self):
         r1 = self.seed("Release notes list every changed command, its new flags, its removed flags and the "
@@ -208,19 +215,19 @@ class SessionStartNotesTest(ReadingCase):
         self.seed("Release checks run the whole suite twice, once on the oldest supported interpreter and once "
                   "on the newest, before a tag is pushed to the shared remote.")
         self.classify_many({r1: ["release-notes"], r2: ["release-notes"]})
-        full = self.inject(self.old, {"MEM_INJECT_MAX_CHARS": "100000"}).rstrip("\n")
+        full = self.plain({"MEM_INJECT_MAX_CHARS": "100000"}).rstrip("\n")
         note = f"{INJECT_HEAD}\n  release-notes: 2 of the lines above\n"
         self.assertGreater(len(full) + len(note), 400)
         self.assertGreaterEqual(len(full), 400)
-        snug = str(len(full) + len(note) - 1)   # the old block fits, the note does not
+        snug = str(len(full) + len(note) - 1)   # the plain block fits, the note does not
         self.assertEqual(self.inject(self.mem, {"MEM_INJECT_MAX_CHARS": snug}),
-                         self.inject(self.old, {"MEM_INJECT_MAX_CHARS": snug}))
+                         self.plain({"MEM_INJECT_MAX_CHARS": snug}))
         roomy = str(len(full) + len(note) + 1)
         self.assertIn(INJECT_HEAD, self.inject(self.mem, {"MEM_INJECT_MAX_CHARS": roomy}))
-        cut = str(len(full) - 1)                # the old block is already cut
+        cut = str(len(full) - 1)                # the plain block is already cut
         after = self.inject(self.mem, {"MEM_INJECT_MAX_CHARS": cut})
         self.assertNotIn(INJECT_HEAD, after)
-        self.assertEqual(after, self.inject(self.old, {"MEM_INJECT_MAX_CHARS": cut}))
+        self.assertEqual(after, self.plain({"MEM_INJECT_MAX_CHARS": cut}))
 
     def test_fenced_stale_and_undone_classification_add_nothing(self):
         r1, r2, _r3 = self.approved_case()
@@ -250,13 +257,13 @@ class SessionStartNotesTest(ReadingCase):
         for batch in batches:
             self.ok("tidy-undo", batch, "--classification-only")
         self.assertNotIn(INJECT_HEAD, self.inject(self.mem))
-        self.assertEqual(self.inject(self.mem), self.inject(self.old))
+        self.assertEqual(self.inject(self.mem), self.plain())
         self.assertTrue(r1)
 
     def test_unreadable_classification_keeps_the_summary(self):
         self.approved_case()
         self.damage_classification()
-        self.assertEqual(self.inject(self.mem), self.inject(self.old))
+        self.assertEqual(self.inject(self.mem), self.plain())
 
     def test_hook_json_carries_the_same_block(self):
         self.approved_case()

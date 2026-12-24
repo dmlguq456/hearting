@@ -40,6 +40,7 @@ from dispatch_contract import (
     diagnostic_line,
 )
 import commit_policy
+from dispatch_registry_cache import registry_file_lines
 import dispatch_parent_completion as parent_completion
 from dispatch_mode_contract import DispatchModeContractError, validate_route_mode_axes
 from execution_access import receipt_fragment as execution_access_receipt_fragment
@@ -416,9 +417,9 @@ def annotate_job_row(jobs: Path, slug: str, worktree: str, extra_kv: str, attemp
     if not jobs.is_file():
         return False
     with jobs_lock(jobs):
-        lines = jobs.read_text(encoding="utf-8").splitlines(keepends=True)
+        lines = registry_file_lines(jobs, errors="strict")
         for i, line in enumerate(lines):
-            parts = line.rstrip("\n").split("\t")
+            parts = line.split("\t")
             if len(parts) < 6:
                 continue
             ts, status, repo, wt, row_slug, pipe = parts[:6]
@@ -429,9 +430,9 @@ def annotate_job_row(jobs: Path, slug: str, worktree: str, extra_kv: str, attemp
                 continue
             if attempt_id and f"attempt_id={attempt_id}" not in pipe.split(","):
                 continue
-            lines[i] = f"{ts}\t{status}\t{repo}\t{wt}\t{row_slug}\t{pipe},{extra_kv}\n"
+            lines[i] = f"{ts}\t{status}\t{repo}\t{wt}\t{row_slug}\t{pipe},{extra_kv}"
             # Lock-free readers (join, owner input) must never see a truncated registry.
-            _atomic_registry_replace(jobs, "".join(lines).splitlines())
+            _atomic_registry_replace(jobs, lines)
             return True
     return False
 
@@ -543,6 +544,9 @@ def watch_early_death(
     anchored live capacity line interrupts the exact process group for failover.
     A failed exit whose attempt log ends on the native usage-limit result is capacity
     too, even past the short-line scan. Otherwise returns None. Polls in 0.5s steps.
+
+    The window ends early once the log shows the model answering: the launch is past
+    the deaths it looks for, and a later one is judged by the reap watch and liveness.
     """
     if watch_secs <= 0:
         return None
@@ -551,10 +555,10 @@ def watch_early_death(
         if proc.poll() is not None:
             break
         try:
-            live_tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            live_log = log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            live_tail = ""
-        live_death = scan_anchored_death(live_tail)
+            live_log = ""
+        live_death = scan_anchored_death(live_log[-4000:])
         if live_death and live_death[0] == "capacity":
             try:
                 os.killpg(proc.pid, signal.SIGINT)
@@ -562,6 +566,8 @@ def watch_early_death(
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass
             return live_death
+        if route_authority.model_answered(live_log) and proc.poll() is None:
+            return None  # an exited child is judged below, answer or not
         time.sleep(0.5)
     if proc.poll() is None:
         return None  # still alive past the watch window — not an early death
@@ -1078,7 +1084,7 @@ def _retention_main_identity(jobs: Path, args, harness: str):
         return None
     try:
         latest = {}
-        for line in Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in registry_file_lines(jobs):
             fields = line.split("\t")
             if len(fields) != 6:
                 continue

@@ -222,6 +222,7 @@ class WorkerBootstrapTest(unittest.TestCase):
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit),
                                                "AGENT_RAW_DATA_DIR": "/raw/proj"})
+            # Outside any artifact root there is no cycle folder to name.
             self.assertIn("- Put environments, caches, external checkouts under runtime_dir; "
                           "checkpoints and raw results under raw_data_dir (/raw/proj); "
                           "reports and summaries in artifacts.\n", prompt)
@@ -1843,6 +1844,22 @@ class OwnerRouteStepsPromptTest(unittest.TestCase):
             self.assertNotIn("Route steps", stage)
         self.assertEqual(len(set(owners)), 1)
 
+    def test_an_opencode_stage_reads_its_skill_as_a_file_the_skill_list_withholds(self):
+        gates = json.loads((ROOT / "capabilities/topologies.json").read_text())["completion_gate_contracts"].values()
+        contracts = {Path(row["contract"]).stem for row in gates
+                     if isinstance(row, dict) and row.get("kind") == "capability-doc" and row.get("contract")}
+        contracts |= {"code-plan", "code-execute", "code-test", "code-report", "autopilot-spec", "autopilot-lab"}
+        for contract in sorted(contracts):
+            args = SimpleNamespace(worker_type="stage", assigned_contract=contract, completion_gate=None)
+            line = W.contract_read_prompt(args, "opencode")
+            path = Path(line.split("`")[1])
+            self.assertTrue(path.is_absolute() and path.is_file(), line)
+            self.assertEqual(path, ROOT / "adapters/opencode/skills" / contract / "SKILL.md")
+            self.assertIn("named artifact inputs", line)
+        # A contract with no Skill file keeps the general wording instead of naming a file that is not there.
+        args = SimpleNamespace(worker_type="stage", assigned_contract="no-such-contract", completion_gate=None)
+        self.assertIn("Read only the assigned no-such-contract Skill/mode", W.contract_read_prompt(args, "opencode"))
+
     def test_a_space_in_the_route_path_is_quoted(self):
         command = W.route_start_command("/a b/route.json", "plan")
         self.assertIn("'/a b/route.json'", command)
@@ -2525,28 +2542,48 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             cmds, section = self._cmds(args)
             self.assertEqual(len(cmds), 1)
             self.assertEqual(section, "")
-        with mock.patch("subprocess.run") as run, mock.patch.object(W, "_deliverable_exemplars") as scan:
+        with mock.patch("subprocess.run") as run:
             root = _fake_unit_root(self.tmp, "")
-            for args in (self._args(unit=None), self._args(unit="_kernel/owner", worker_type="owner"),
-                         self._args(unit=None, worker_type="stage")):
+            for args in (self._args(worker_type=None), self._args(worktree=None),
+                         self._args(unit="ops/session-tidy-memory", worker_type="support")):
                 self.assertEqual(W.unit_bootstrap_prompt(args, "t", {}, root=root), "")
         run.assert_not_called()
-        scan.assert_not_called()
+
+    def test_a_worker_without_any_label_still_asks_for_the_shared_rules(self):
+        body = "# The user's latest shared rules, title and ID only (x)\n- [durable/preference] i t · matched: latest\n"
+        for args in (self._args(unit=None), self._args(unit="_kernel/owner", worker_type="owner"),
+                     self._args(unit=None, worker_type="stage")):
+            cmds, section = self._cmds(args, body)
+            self.assertEqual((len(cmds), self._labels(cmds[0])), (1, []))
+            self.assertNotIn("--query", cmds[0])
+            self.assertIn("latest shared rules", section)
+
+    def test_workers_of_one_route_ask_with_the_same_turn(self):
+        def turn(**kw):
+            cmds, _ = self._cmds(self._args(**kw))
+            return [part for part in cmds[0] if part.startswith("--turn=")]
+        route = self._route()
+        stem = "--turn=" + Path(route).stem
+        self.assertEqual(turn(route_file=route), [stem])
+        self.assertEqual(turn(route_file=route, unit="qa/code-review", worker_type="review", attempt_id="att-2"), [stem])
+        bound = SimpleNamespace(route_file=route)
+        self.assertEqual(turn(owner_route_binding=bound, worker_type="owner", unit=None), [stem])
+        self.assertEqual(turn(attempt_id="att-3"), ["--turn=att-3"])
+        self.assertEqual(turn(), [])
 
     def test_every_unit_asks_for_its_unit_and_field_labels(self):
         body = "## [durable/preference] id1 (global)\nshort review comments\n"
         for worker_type, unit in (("stage", "editorial/report"), ("review", "qa/code-review"),
-                                  ("support", "ops/session-tidy-memory"), ("frame", None)):
+                                  ("support", "general/explore"), ("frame", None)):
             args = self._args(unit=unit, worker_type=worker_type, route_file=self._route())
             cmds, section = self._cmds(args, body)
             want = ["unit:" + (unit or "plan/frame"), "field:code"]
             self.assertEqual(self._labels(cmds[0]), want)
             self.assertNotIn("--query", cmds[0])
             self.assertIn("short review comments", section)
-            self.assertIn("Your user's working style for this work, from records tagged with its unit or field ("
-                          "after this turn's instruction and the project's conventions, before the unit's defaults; "
-                          "reference only; apply only what fits your assignment; "
-                          "do not write, curate, or sync memory):\n", section)
+            self.assertIn("Your user's saved rules and working style, from memory (after this turn's instruction and the "
+                          "project's conventions, before the unit's defaults; reference only; apply only what fits "
+                          "your assignment; do not write, curate, or sync memory):\n", section)
             self.assertEqual(section.count("working style"), 1)
             self.assertNotIn("come first", section)
             self.assertNotIn("format follows", section)
@@ -2565,7 +2602,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             cmds, _ = self._cmds(self._args(route_file=route))
             self.assertEqual(self._labels(cmds[0]), ["unit:editorial/report"], route)
         cmds, _ = self._cmds(self._args(unit=None, worker_type="owner", route_file=str(broken)))
-        self.assertEqual(cmds, [])
+        self.assertEqual(self._labels(cmds[0]), [])
 
     def test_a_declared_unit_root_still_gives_frame_and_one_shot_owner_no_query_group(self):
         root = _fake_unit_root(self.tmp, "bootstrap:\n  memory: [report-format]\n")
@@ -2583,7 +2620,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             self.assertNotIn("format follows", section)
             self.assertNotIn("come first", section)
 
-    def test_one_shot_owner_gets_the_field_label_and_a_conductor_none(self):
+    def test_one_shot_owner_asks_with_the_field_label_and_a_conductor_with_none(self):
         one_shot = self._route(nodes=[{"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}])
         args = self._args(unit="_kernel/owner", worker_type="owner", route_file=one_shot)
         cmds, section = self._cmds(args, "## [durable/preference] i (global)\nb\n")
@@ -2591,7 +2628,7 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
         self.assertIn("Unit bootstrap material", section)
         for route_file in (self._route(), None):
             cmds, section = self._cmds(self._args(unit=None, worker_type="owner", route_file=route_file))
-            self.assertEqual((cmds, section), ([], ""))
+            self.assertEqual((len(cmds), self._labels(cmds[0]), section), (1, [], ""))
 
     def test_declared_and_labelled_records_share_one_call(self):
         root = _fake_unit_root(self.tmp, "bootstrap:\n  memory: [report-format]\n")
@@ -2602,10 +2639,9 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
         self.assertEqual(cmds[0].count("--query"), 2)
         self.assertEqual(section.count("## [durable/preference] i"), 1)
         self.assertIn("format follows", section)
-        self.assertIn("Your user's working style and saved preferences from memory (after this turn's "
-                      "instruction and the project's conventions, before the unit's defaults; those tagged for "
-                      "this unit or field come first; reference only; apply only what fits your assignment; "
-                      "do not write, curate, or sync memory):\n", section)
+        self.assertIn("Your user's saved rules and working style, from memory (after this turn's instruction and the "
+                      "project's conventions, before the unit's defaults; reference only; apply only what fits "
+                      "your assignment; do not write, curate, or sync memory):\n", section)
 
     def test_failures_and_no_records_leave_the_prompt_unchanged(self):
         root = _fake_unit_root(self.tmp, "")

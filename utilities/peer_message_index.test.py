@@ -12,8 +12,13 @@ every live agent. These tests pin:
   scans, full scans) keeps the existing full scan;
 * partial, corrupt and stale indexes are never current;
 * the one-shot write hook keeps an existing session index current (its
-  received and sent lists) and never refreshes one past a write it did not
-  observe;
+  received and sent lists), starts an uncertified one for a recipient that has
+  none, and never refreshes one past a write it did not observe;
+* a message boundary reads its session's list and no other row, however many
+  writes the list has not seen; a row whose list write never ran reaches it
+  after the runner's next rebuild, also past a row that cannot be read;
+* a recorded move of a session lists for the new one only the rows that follow
+  it (`MovedSessionBoundaryTest` in `peer_request.test.py` holds the arrivals);
 * `retry_receiver_idle` reuses the caller's `may_report` answer and loads the
   steward module once;
 * the real Stop hook reports the header with one `may_report` call, one
@@ -197,6 +202,18 @@ class IndexTestCase(unittest.TestCase):
         return peer_message.recipient_index_path(
             self.dispatch_root, recipient["harness"], recipient["session_id"])
 
+    def certified(self, recipient=None, root=None):
+        """Whether this session's index may stand in for the full scan."""
+        recipient = recipient or self.recipient
+        return peer_message.read_recipient_index(
+            root or self.dispatch_root, recipient["harness"], recipient["session_id"]).complete
+
+    def listed(self, recipient=None):
+        """The refs a message boundary reads for this session."""
+        recipient = recipient or self.recipient
+        return [entry["ref"] for entry in peer_message.read_recipient_index(
+            self.dispatch_root, recipient["harness"], recipient["session_id"], candidates=True)]
+
     def scan(self, **kwargs):
         return list(peer_message.pending_messages(kwargs.pop("recipient", self.recipient)))
 
@@ -206,7 +223,7 @@ class RecipientIndexTest(IndexTestCase):
         _text, first = self.pending("first")
         _text, second = self.pending("second")
         self.received_history(30)
-        self.assertFalse(self.index_path().exists())
+        self.assertFalse(self.certified())
         full = peer_message.pending_messages(self.recipient)
         self.assertEqual([row["ref"] for row in full], sorted([first, second]))
 
@@ -320,9 +337,15 @@ class RecipientIndexTest(IndexTestCase):
         self.assertEqual([row["ref"] for row in peer_message.pending_messages(self.recipient)],
                          [first])
 
-    def test_write_hook_does_not_create_an_index(self):
-        _text, _ref = self.pending()
-        self.assertFalse(self.index_path().exists())
+    def test_a_write_starts_an_uncertified_list_for_both_of_its_sessions(self):
+        _text, ref = self.pending()
+        self.assertFalse(self.certified())
+        self.assertFalse(self.certified(self.sender))
+        self.assertEqual(self.listed(), [ref])
+        self.assertEqual([entry["ref"] for entry in peer_message.read_recipient_index(
+            self.dispatch_root, "codex", "index-sender", sent=True, candidates=True).sent], [ref])
+        peer_message._save_pending(dict(peer_message._read_pending(ref), state="received"))
+        self.assertEqual(self.listed(), [])
 
     def test_implicit_publish_never_leaves_the_pending_rows_tree(self):
         peer_root = self.tmp_root / "split-peer"
@@ -365,9 +388,9 @@ class RecipientIndexTest(IndexTestCase):
             published = (explicit / "peer-messages" / "index" / "codex"
                          / "index-recipient.json")
             self.assertTrue(published.exists())
-            self.assertEqual(list((peer_root / "peer-messages" / "index").glob("**/*.json")), [])
-            self.assertTrue(peer_message.read_recipient_index(
-                explicit, "codex", "index-recipient").complete)
+            # The rows' own tree holds only the list the write started there.
+            self.assertFalse(self.certified(root=peer_root))
+            self.assertTrue(self.certified(root=explicit))
 
     def test_a_new_row_for_another_recipient_retires_a_bound_index(self):
         _text, mine = self.pending("mine")
@@ -383,11 +406,11 @@ class RecipientIndexTest(IndexTestCase):
         self.assertTrue(peer_message.read_recipient_index(
             self.dispatch_root, "codex", "index-recipient").complete)
 
-    def test_budget_and_unreadable_rows_publish_nothing(self):
+    def test_budget_and_unreadable_rows_certify_nothing(self):
         _text, _ref = self.pending()
         result = peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=0.0)
         self.assertFalse(result["complete"])
-        self.assertFalse(self.index_path().exists())
+        self.assertFalse(self.certified())
 
         if os.geteuid() != 0:
             locked = peer_message._pending_dir() / ("a" * 32 + ".json")
@@ -397,7 +420,7 @@ class RecipientIndexTest(IndexTestCase):
                 result = peer_message.rebuild_recipient_index(self.dispatch_root,
                                                               time_budget_s=5.0)
                 self.assertFalse(result["complete"])
-                self.assertFalse(self.index_path().exists())
+                self.assertFalse(self.certified())
             finally:
                 locked.chmod(0o600)
 
@@ -449,7 +472,8 @@ class RecipientIndexTest(IndexTestCase):
         self.assertIsNotNone(peer_message.bind_unresolved_pending_recipient(bound, self.recipient))
 
         peer_message.rebuild_recipient_index(self.dispatch_root, resume=resume)
-        self.assertFalse(self.index_path().exists())
+        self.assertFalse(self.certified())
+        self.assertIn(bound, self.listed())
         self.assertIn(bound, [row["ref"] for row in self.scan()])
 
 
@@ -798,7 +822,7 @@ class BusyClaudeHookTest(IndexTestCase):
         self.assertIn("known just as discovery ends", out.getvalue())
         self.assertEqual(peer_message._read_pending(ref)["state"], "received")
 
-    def test_hook_finds_rebound_rows_and_falls_back_if_index_update_was_interrupted(self):
+    def test_hook_finds_rebound_rows_and_a_row_missing_from_the_list_waits_for_the_rebuild(self):
         _, first = self.pending("already indexed", recipient=self.target)
         self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=5)["complete"])
         _, rebound = peer_message.prepare_peer_message(
@@ -809,6 +833,9 @@ class BusyClaudeHookTest(IndexTestCase):
         self.assertEqual([entry["ref"] for entry in shown], [first, rebound])
         with mock.patch.object(peer_message, "_update_recipient_index"):
             _, unindexed = self.pending("saved before the index could update", recipient=self.target)
+        self.assertIsNone(peer_message.emit_peer_context(
+            self.target, "PostToolUse", native_delivery=True, stream=io.StringIO()))
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=30)["complete"])
         shown = peer_message.emit_peer_context(self.target, "PostToolUse", native_delivery=True, stream=io.StringIO())
         self.assertEqual([entry["ref"] for entry in shown], [unindexed])
         self.assertEqual(peer_message._read_pending(unindexed)["state"], "received")
@@ -840,6 +867,425 @@ class BusyClaudeHookTest(IndexTestCase):
         self.assertEqual([entry["ref"] for entry in shown], [first, second])
 
 
+class SupervisorWindowBoundaryTest(IndexTestCase):
+    """A window that keeps working takes a new message at its next tool boundary (12-24).
+
+    The shape is a supervisor's: delay notices whose message has long arrived, many messages it
+    sent to other windows, and one new message for it. None of 89 messages reached that window
+    between its tools, although it ran 103 tools in 40 minutes: each boundary spent its whole
+    budget on rows with nothing left to do, and the new message is the newest of them all."""
+
+    target = {"harness": "claude", "session_id": "supervisor-window"}
+    ENDED, SENT = 30, 50
+    # What one step cost on that window's records: following another window's row to its session
+    # without a shared reading, loading this module again for a duty store, one durable row write.
+    FOLLOW_S, RELOAD_S, WRITE_S = 0.030, 0.048, 0.0005
+
+    def setUp(self):
+        super().setUp()
+        import peer_obligations
+        self.duties = peer_obligations.ObligationStore()
+
+    def delay_notice(self, number, *, recipient=None):
+        original = "%032x" % (0xde1a << 32 | number)
+        return peer_message.prepare_peer_message(
+            "[notice] Your peer message ref %s is still pending delivery." % original,
+            self.sender, recipient or self.target, defer=True, receipt="sender-delay-notice",
+            refs=["delay-notice:" + original, original])[1]
+
+    def end_duty(self, ref, *, state="complete", reason="delay-original-settled"):
+        """End the message's own delivery duty without a delivery, as the runner does."""
+        row = peer_message._read_pending(ref)
+        duty = self.duties.create("message-" + ref, "message", {"server": "default"}, {
+            "ref": ref, "body_digest": row["body_sha256"], "refs": row["refs"],
+            "from": row["from"], "to": row["to"]})
+        self.duties.update_message_checkpoint(
+            duty["id"], expected_revision=duty["revision"], state=state,
+            delivery="not-required" if state == "complete" else "failed", cleanup="complete",
+            observation={"ref": ref, "reason": reason})
+        self.assertTrue(self.duties.message_delivery_terminal(row))
+
+    def sent_away(self, number):
+        """A request this window sent to another one: its receiver is read through the lineage."""
+        return peer_message.prepare_peer_message(
+            f"to another window {number}", self.target, {"harness": "claude", "session_id": f"window-{number}"},
+            defer=True, refs=["peer-request:rq-%06x:1:request" % number])[1]
+
+    def rebuild(self):
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=60)["complete"])
+
+    def supervisor_rows(self, recipient=None):
+        """The rows end after the runner's last index pass: only a boundary can find that out."""
+        ended = [self.delay_notice(number, recipient=recipient) for number in range(self.ENDED)]
+        sent = [self.sent_away(number) for number in range(self.SENT)]
+        self.rebuild()
+        for ref in ended:
+            self.end_duty(ref)
+        return ended, sent, self.pending("the new message", recipient=recipient or self.target)[1]
+
+    @contextlib.contextmanager
+    def measured_costs(self):
+        """Boundary time counted from the steps it takes, not from this machine's load."""
+        import importlib.machinery
+        import peer_request
+        spent = SimpleNamespace(seconds=0.0)
+        follow, save = peer_request.follow, peer_message._save_pending
+        load = importlib.machinery.SourceFileLoader.exec_module
+
+        def charged_follow(endpoint, *, read_context=None):
+            spent.seconds += 0 if read_context is not None else self.FOLLOW_S
+            return follow(endpoint, read_context=read_context)
+
+        def charged_save(*args, **kwargs):
+            spent.seconds += self.WRITE_S
+            return save(*args, **kwargs)
+
+        def charged_load(loader, module):
+            spent.seconds += self.RELOAD_S if loader.path.endswith("peer-message.py") else 0
+            return load(loader, module)
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: spent.seconds})
+        with mock.patch.object(peer_request, "follow", charged_follow), \
+                mock.patch.object(peer_message, "_save_pending", charged_save), \
+                mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", charged_load), \
+                mock.patch.object(peer_message, "time", clock):
+            yield spent
+
+    def boundary(self, recipient=None, *, deadline=None):
+        out = io.StringIO()
+        shown = peer_message.emit_peer_context(recipient or self.target, "PostToolUse", native_delivery=True,
+                                               stream=out, deadline=deadline)
+        return [row["ref"] for row in shown or ()], out.getvalue()
+
+    def ended_entries(self, recipient=None):
+        recipient = recipient or self.target
+        entries = json.loads(self.index_path(recipient).read_text(encoding="utf-8"))["rows"]
+        return {entry["ref"] for entry in entries if entry.get("ended")}
+
+    def test_one_tool_boundary_carries_a_new_message_past_ended_and_sent_rows(self):
+        # Each boundary's own budget: the hook's, and the OpenCode plugin's `context` child's.
+        for harness, budget in (("claude", 2.5), ("opencode", peer_message._CONTEXT_CLI_BUDGET_S)):
+            with self.subTest(harness=harness):
+                recipient = {"harness": harness, "session_id": harness + "-supervisor-window"}
+                ended, _sent, new = self.supervisor_rows(recipient)
+                before = {ref: peer_message._pending_path(ref).read_bytes() for ref in ended}
+                with self.measured_costs() as spent:
+                    shown, text = self.boundary(recipient, deadline=budget)
+                print(f"supervisor window boundary ({harness}): {spent.seconds:.3f}s of its measured steps")
+                self.assertEqual(shown, [new])
+                self.assertIn("the new message", text)
+                self.assertEqual(peer_message._read_pending(new)["receipt"], "exact-peer-ref")
+                self.assertLess(spent.seconds, budget / 4)
+                # An ended row is no receipt: it is passed by, never rewritten as received.
+                self.assertEqual({ref: peer_message._pending_path(ref).read_bytes() for ref in ended}, before)
+                for ref in ended:
+                    self.duties._record_path("message-" + ref).unlink()
+                    peer_message._pending_path(ref).unlink()
+
+    def test_an_ended_row_leaves_the_candidates_once_a_boundary_has_passed_it(self):
+        cases = [("claude", [self.target]), ("opencode", [{"harness": "opencode", "session_id": "oc-window"}]),
+                 ("codex", [{"harness": "codex", "session_id": "cx-window"}])]
+        for harness, (recipient,) in cases:
+            with self.subTest(harness=harness):
+                ended = {self.delay_notice(100 + number, recipient=recipient) for number in range(4)}
+                self.rebuild()
+                self.assertEqual(self.ended_entries(recipient), set())
+                for ref in ended:
+                    self.end_duty(ref)
+                with mock.patch.object(peer_message, "deliver_pending_codex") as sent_to_codex:
+                    self.assertEqual(self.boundary(recipient), ([], ""))
+                    self.assertEqual(self.ended_entries(recipient), ended)
+                    with _PendingRowOpens() as meter:
+                        self.assertEqual(self.boundary(recipient), ([], ""))
+                self.assertEqual(meter.names, [])
+                sent_to_codex.assert_not_called()
+
+    def test_the_runners_index_pass_marks_what_was_already_over(self):
+        ended, sent = self.delay_notice(1), self.sent_away(1)
+        own = self.delay_notice(2, recipient=self.sender)  # over for its recipient, sent by the same session
+        for ref in (ended, own):
+            self.end_duty(ref)
+        live = self.pending("still wanted", recipient=self.target)[1]
+        self.rebuild()
+        self.assertEqual(self.ended_entries(), {ended})
+        payload = json.loads(self.index_path(self.sender).read_text(encoding="utf-8"))
+        self.assertEqual([entry["ref"] for entry in payload["rows"] if entry.get("ended")], [own])
+        self.assertFalse(any(entry.get("ended") for entry in payload["sent"]), "the sender's list keeps its rows")
+        with _PendingRowOpens() as meter:
+            self.assertEqual(self.boundary()[0], [live])
+        self.assertNotIn(ended + ".json", meter.names)
+        self.assertIn(sent + ".json", meter.names)
+
+    def test_a_row_written_after_its_mark_is_looked_at_again(self):
+        for number, interrupted in enumerate((False, True)):
+            with self.subTest(index_write_interrupted=interrupted):
+                ref = self.delay_notice(number)
+                self.end_duty(ref)
+                self.assertEqual(self.boundary()[0], [])
+                self.assertIn(ref, self.ended_entries())
+                self.duties._record_path("message-" + ref).unlink()  # nothing says it is over any more
+                guard = (mock.patch.object(peer_message, "_update_recipient_index") if interrupted
+                         else contextlib.nullcontext())
+                with guard, peer_message.pending_lock(ref):
+                    peer_message._save_pending(dict(peer_message._read_pending(ref), receipt="written-again"))
+                self.assertEqual(self.boundary()[0], [ref])
+
+    def test_what_it_sent_is_read_after_the_claims_in_the_time_left(self):
+        _ended, sent, new = self.supervisor_rows()
+        late = sent[0]
+        with peer_message.pending_lock(late):
+            peer_message._save_pending(dict(peer_message._read_pending(late), created=time.time() - 7200))
+        steps = []
+        read, reserve = peer_message._read_pending, peer_message.reserve_pending_herdr
+
+        def reading(ref, **kwargs):
+            steps.extend(["sent"] if ref in sent else [])
+            return read(ref, **kwargs)
+
+        def reserving(*args, **kwargs):
+            steps.append("claim")
+            return reserve(*args, **kwargs)
+
+        with mock.patch.object(peer_message, "_read_pending", reading), \
+                mock.patch.object(peer_message, "reserve_pending_herdr", reserving):
+            shown, text = self.boundary()
+        self.assertEqual(shown, [new])
+        self.assertEqual(steps[:2], ["claim", "sent"])
+        self.assertEqual(steps.count("claim"), 1)
+        self.assertIn(f"ref {late[:8]}", text)
+        self.assertIn("1시간 이상 전달 미확인", text)
+
+    def test_no_time_left_after_the_claims_keeps_the_late_notice_for_the_next_boundary(self):
+        late = self.sent_away(1)
+        with peer_message.pending_lock(late):
+            peer_message._save_pending(dict(peer_message._read_pending(late), created=time.time() - 7200))
+        new = self.pending("the new message", recipient=self.target)[1]
+        self.rebuild()
+        reserve = peer_message.reserve_pending_herdr
+        with self.measured_costs() as spent:
+            def slow_claim(*args, **kwargs):
+                claimed = reserve(*args, **kwargs)
+                spent.seconds = 2.5
+                return claimed
+
+            with mock.patch.object(peer_message, "reserve_pending_herdr", slow_claim):
+                shown, text = self.boundary(deadline=2.5)
+        self.assertEqual(shown, [new])
+        self.assertNotIn("1시간 이상 전달 미확인", text)
+        self.assertNotIn("sender_notice_at", peer_message._read_pending(late))
+        self.assertIn(f"ref {late[:8]}", self.boundary()[1])
+
+    def test_ended_rows_between_one_senders_messages_keep_their_order(self):
+        first = self.pending("first", recipient=self.target)[1]
+        for number in range(3):
+            self.end_duty(self.delay_notice(number))
+        second = self.pending("second", recipient=self.target)[1]
+        self.assertEqual(self.boundary()[0], [first, second])
+        self.assertEqual(self.boundary(), ([], ""))
+
+    def test_ended_rows_hold_none_of_a_codex_callbacks_three_places(self):
+        recipient = {"harness": "codex", "session_id": "cx-window"}
+        for number in range(3):
+            self.end_duty(self.delay_notice(number, recipient=recipient))
+        withdrawn = [self.pending(f"withdrawn {number}", recipient=recipient)[1] for number in range(3)]
+        # Its session had ended and was opened again: the queue still takes this one, as before.
+        reopened = self.pending("cancelled while the session was closed", recipient=recipient)[1]
+        self.end_duty(reopened, state="cancelled", reason="recipient-session-ended")
+        new = self.pending("the new message", recipient=recipient)[1]
+        with mock.patch.object(peer_message, "_request_withdrawn", lambda row: row["ref"] in withdrawn), \
+                mock.patch.object(peer_message, "deliver_pending_codex") as deliver:
+            peer_message.retry_pending_codex(recipient)
+        self.assertEqual({call.args[0] for call in deliver.call_args_list}, {reopened, new})
+
+    def test_a_duty_store_per_row_loads_this_module_once(self):
+        import importlib.machinery
+        import peer_obligations
+        load, loaded = importlib.machinery.SourceFileLoader.exec_module, []
+
+        def counted(loader, module):
+            loaded.append(Path(loader.path).name)
+            return load(loader, module)
+
+        with mock.patch.dict(sys.modules), \
+                mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", counted):
+            sys.modules.pop("_peer_obligations_session_notice", None)
+            roots = {peer_obligations.ObligationStore().state_root for _ in range(5)}
+        self.assertEqual(roots, {self.dispatch_root.resolve()})
+        self.assertEqual(loaded.count("peer-message.py"), 1)
+
+
+class BoundaryReadsOnlyItsListTest(IndexTestCase):
+    """A window with no new message reads no history at its boundaries (12-24).
+
+    Any write anywhere made every window's index stale, and a boundary with nothing to hand over
+    then opened every retained row until its time ran out, at each tool again."""
+
+    HISTORY = 5000
+    TOOL = {"native_delivery": True}
+
+    def boundaries(self):
+        """Each message boundary of the three harnesses, without its deadline so that only the
+        rows it chooses to read bound it."""
+        def emit(event, **keywords):
+            def run(recipient):
+                return [row["ref"] for row in peer_message.emit_peer_context(
+                    recipient, event, stream=io.StringIO(), **keywords) or ()]
+            return run
+
+        def codex_prompt(recipient):
+            with mock.patch.object(peer_message, "deliver_pending_codex") as deliver:
+                peer_message.retry_pending_codex(recipient)
+            return [call.args[0] for call in deliver.call_args_list]
+
+        def opencode_idle(recipient):
+            with mock.patch.object(sys, "stdout", io.StringIO()) as out:
+                peer_message.cmd_pending(SimpleNamespace(
+                    to_harness=recipient["harness"], to_session_id=recipient["session_id"]))
+            return [row["ref"] for row in json.loads(out.getvalue())]
+
+        def codex_tool(recipient):
+            with mock.patch.object(peer_message, "deliver_pending_codex") as deliver:
+                peer_message.emit_peer_context(recipient, "PostToolUse", stream=io.StringIO())
+            return [call.args[0] for call in deliver.call_args_list]
+
+        return (("claude", "tool", emit("PostToolUse", **self.TOOL)),
+                ("claude", "prompt", emit("UserPromptSubmit", **self.TOOL)),
+                ("opencode", "tool", emit("PostToolUse", **self.TOOL)),
+                ("opencode", "idle", opencode_idle),
+                ("codex", "tool", codex_tool),
+                ("codex", "prompt", codex_prompt))
+
+    def test_a_stale_or_missing_index_with_nothing_to_hand_over_opens_no_history(self):
+        self.received_history(self.HISTORY)
+        cases = []
+        for harness, name, boundary in self.boundaries():
+            # One window that has had a message, one that never got any.
+            had = {"harness": harness, "session_id": f"{harness}-{name}-had"}
+            _text, old = self.pending("already read", recipient=had)
+            peer_message._save_pending(dict(peer_message._read_pending(old), state="received"))
+            never = {"harness": harness, "session_id": f"{harness}-{name}-never"}
+            cases.append((harness, name, boundary, had, never))
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=120)["complete"])
+        self.pending("to another window", recipient={"harness": "codex", "session_id": "elsewhere"})
+        for harness, name, boundary, had, never in cases:
+            for recipient in (had, never):
+                with self.subTest(harness=harness, boundary=name, window=recipient["session_id"]):
+                    self.assertFalse(self.certified(recipient))
+                    with _PendingRowOpens() as opens:
+                        self.assertEqual(boundary(recipient), [])
+                    self.assertEqual(opens.names, [])
+
+    def test_a_new_message_still_arrives_at_the_next_boundary(self):
+        self.received_history(self.HISTORY)
+        for harness, name, boundary in self.boundaries():
+            with self.subTest(harness=harness, boundary=name):
+                recipient = {"harness": harness, "session_id": f"{harness}-{name}-window"}
+                _text, ref = self.pending("the new message", recipient=recipient)
+                self.pending("to another window",
+                             recipient={"harness": "codex", "session_id": f"after-{harness}-{name}"})
+                with _PendingRowOpens() as opens:
+                    self.assertEqual(boundary(recipient), [ref])
+                self.assertEqual(set(opens.names), {ref + ".json"})
+
+    def test_a_row_its_write_could_not_list_arrives_after_the_runners_rebuild(self):
+        for harness, name, boundary in self.boundaries():
+            with self.subTest(harness=harness, boundary=name):
+                recipient = {"harness": harness, "session_id": f"{harness}-{name}-window"}
+                with mock.patch.object(peer_message, "_update_recipient_index"):
+                    _text, ref = self.pending("never listed", recipient=recipient)
+                self.assertEqual(boundary(recipient), [])
+                self.assertTrue(peer_message.rebuild_recipient_index(
+                    self.dispatch_root, time_budget_s=120)["complete"])
+                self.assertEqual(boundary(recipient), [ref])
+
+    def test_a_window_written_to_during_the_rebuild_still_gets_the_missed_row(self):
+        with mock.patch.object(peer_message.secrets, "token_hex", return_value="0" * 32), \
+                mock.patch.object(peer_message, "_update_recipient_index"):
+            _text, missed = self.pending("never listed")
+        with mock.patch.object(peer_message.secrets, "token_hex", return_value="1" * 32):
+            _text, gone = self.pending("received during the walk")
+        elapsed, raw_read = 0.0, peer_message._raw_pending_row
+
+        def slow(path):
+            nonlocal elapsed
+            elapsed += 0.4  # the walk's slice ends after both rows were read
+            return raw_read(path)
+
+        self.received_history(1, start=1 << 100)
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed})
+        with mock.patch.object(peer_message, "_raw_pending_row", slow), \
+                mock.patch.object(peer_message, "time", clock):
+            first = peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=0.7)
+        self.assertEqual(first["scanned"], 2)
+        peer_message._save_pending(dict(peer_message._read_pending(gone), state="received"))
+        _text, later = self.pending("written during the walk")
+        peer_message.rebuild_recipient_index(self.dispatch_root, resume=first["resume"])
+        self.assertFalse(self.certified())
+        self.assertEqual(sorted(self.listed()), sorted([missed, later]))
+
+    def test_one_unreadable_row_does_not_hold_back_the_rows_the_rebuild_can_read(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads every file")
+        locked = peer_message._pending_dir() / ("a" * 32 + ".json")
+        for harness, name, boundary in self.boundaries():
+            with self.subTest(harness=harness, boundary=name):
+                recipient = {"harness": harness, "session_id": f"{harness}-{name}-window"}
+                with mock.patch.object(peer_message, "_update_recipient_index"):
+                    _text, ref = self.pending("never listed", recipient=recipient)
+                locked.write_text("{}", encoding="utf-8")
+                locked.chmod(0)
+                try:
+                    walk = peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=120)
+                    self.assertFalse(walk["complete"])
+                    self.assertFalse(self.certified(recipient))
+                    self.assertEqual(self.listed(recipient), [ref])
+                    self.assertEqual(boundary(recipient), [ref])
+                finally:
+                    locked.chmod(0o600)
+                    locked.unlink()
+
+    def test_a_large_list_left_by_the_predecessor_costs_the_new_window_nothing(self):
+        """A recorded move carries only the rows that follow the session; its plain messages stay
+        with the id they name (the largest real list holds 456)."""
+        import dispatch_seat_handover as handover
+        import session_tidy as tidy
+
+        old, new = ({"harness": "claude", "session_id": sid} for sid in ("big-window", "next-window"))
+        _text, ref = peer_message.prepare_peer_message(
+            "a question", self.sender, old, defer=True, refs=["peer-request:rq-000000:1:request"])
+        _text, plain = self.pending("plain", recipient=old)
+        row = peer_message._read_pending(plain)
+        for number in range(1, 456):  # the same waiting message under further refs
+            peer_message._save_pending(dict(row, ref=f"{(1 << 64) + number:032x}"))
+        self.received_history(self.HISTORY)
+        self.assertEqual(len(self.listed(old)), 457)
+        self.assertIsNotNone(handover.record_retire_handover(
+            old["session_id"], "claude", new["session_id"], "claude",
+            successor_seat=tidy.Seat("pane", "next-seat")))
+        self.assertEqual(self.listed(new), [ref])
+        with _PendingRowOpens() as opens:
+            shown = peer_message.emit_peer_context(new, "PostToolUse", native_delivery=True,
+                                                   stream=io.StringIO())
+        self.assertEqual([row["ref"] for row in shown], [ref])
+        self.assertEqual(set(opens.names), {ref + ".json"})
+        self.assertTrue(peer_message._pending_path(f"{(1 << 64) + 455:032x}").exists())
+
+    def test_a_background_session_reads_what_its_window_was_still_addressed(self):
+        window = {"harness": "claude", "session_id": "held-window"}
+        held = {"harness": "claude", "session_id": "background-session"}
+        self.received_history(self.HISTORY)
+        _text, ref = self.pending("sent to the window", recipient=window)  # listed under the old id
+        links = {"successor": {window["session_id"]: {"session_id": held["session_id"], "started_at": 0}},
+                 "origin": {held["session_id"]: {"viewer_sid": window["session_id"]}}}
+        with mock.patch.object(peer_message, "_parked_link",
+                               side_effect=lambda key, sid: links[key].get(sid)), \
+                _PendingRowOpens() as opens:
+            shown = peer_message.emit_peer_context(
+                held, "PostToolUse", native_delivery=True, stream=io.StringIO())
+        self.assertEqual([row["ref"] for row in shown], [ref])
+        self.assertEqual(set(opens.names), {ref + ".json"})
+
+
 class BoundedScanTest(IndexTestCase):
     """What a hook boundary may read: rows naming its endpoints, until its deadline."""
 
@@ -863,7 +1309,7 @@ class BoundedScanTest(IndexTestCase):
                 recipient=self.recipient, deadline=time.monotonic() - 1))
         self.assertEqual(rows, [])
         self.assertLess(meter.calls, 5, meter.calls)
-        self.assertFalse(self.index_path().exists())
+        self.assertFalse(self.certified())
         # The row is untouched, so the next unbounded read still finds it.
         self.assertEqual([row["ref"] for row in peer_message.pending_messages(self.recipient)],
                          [ref])
@@ -906,7 +1352,7 @@ class BoundedScanTest(IndexTestCase):
         self.assertEqual(sorted(row["ref"] for row in peer_message.pending_messages(self.recipient)),
                          sorted([first, second]))
 
-    def test_a_row_rebound_to_this_recipient_retires_its_index(self):
+    def test_a_row_rebound_to_this_recipient_leaves_its_index_uncertified(self):
         _text, mine = self.pending("mine")
         _text, moved = self.pending("moved", recipient=self.other)
         self.assertEqual([row["ref"] for row in peer_message.pending_messages(self.recipient)],
@@ -917,7 +1363,8 @@ class BoundedScanTest(IndexTestCase):
                                return_value=dict(self.recipient)):
             with peer_message.pending_lock(moved):
                 peer_message._save_pending(dict(row, receipt="rebound"))
-        self.assertFalse(self.index_path().exists())
+        self.assertFalse(self.certified())
+        self.assertEqual(sorted(self.listed()), sorted([mine, moved]))
 
     def test_the_update_waits_for_the_index_lock_like_every_installed_release(self):
         _text, first = self.pending()
@@ -953,12 +1400,12 @@ class BoundedScanTest(IndexTestCase):
             rows = peer_message.pending_messages(self.recipient)
             self.assertLess(time.monotonic() - started, 2.0)
             self.assertEqual([row["ref"] for row in rows], [ref])
-            self.assertFalse(path.exists())
+            self.assertFalse(self.certified())
         finally:
             os.close(fd)
         # Once the lock is free the same read publishes it.
         peer_message.pending_messages(self.recipient)
-        self.assertTrue(path.exists())
+        self.assertTrue(self.certified())
 
 
 class StopHeaderTest(IndexTestCase):

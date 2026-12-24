@@ -4,6 +4,10 @@
 This module keeps receipt observation separate from receipt settlement. It
 creates no durable seen state: each carrier re-reads its own native source and
 uses ``ack_received`` to settle the exact record when the source proves receipt.
+
+A receipt is proof once a reply of that conversation's model follows it. One that is
+in the conversation with no reply after it yet (the turn is starting, or died on an
+API error) is ``unanswered``: no carrier sends it there again and none closes it.
 """
 
 from __future__ import annotations
@@ -21,6 +25,10 @@ import dispatch_pending_delivery as pending
 MARKER_RE = re.compile(r"HEARTING_RECEIPT_V1\s+(delivery-[A-Za-z0-9._-]{1,128})\s+([0-9a-f]{64})")
 # One complete marker line, the form every carrier appends (Codex queue recovery's fullmatch).
 MARKER_LINE_RE = re.compile(r"HEARTING_RECEIPT_V1 (delivery-[A-Za-z0-9._-]{1,128}) ([0-9a-f]{64})")
+_RUNTIME_COPY_END_RE = re.compile(
+    r"\n\(runtime-from: [^\n]*; ref=[0-9a-f]{32}\)\s*(?:</pasted_content[^>\n]*>\s*)?\Z")
+# What Claude Code writes for a command it runs itself (`/compact`, `!ls`): no prompt a turn takes.
+_OWN_COMMAND_RE = re.compile(r"\s*<(?:command|local-command|bash)-")
 OPENCODE_MARKER_LINE_RE = re.compile(
     r"(?m)^HEARTING_RECEIPT_V1 (delivery-[A-Za-z0-9._-]{1,128}) ([0-9a-f]{64})$"
 )
@@ -46,6 +54,13 @@ LEGACY_COMPLETION_RE = re.compile(
 # Added to a carrier's in-memory copy only: the stored immutable identity
 # behind a view whose receipt the carrier projected (e.g. a settled parent close).
 IDENTITY_KEY = "_immutable_identity"
+# ``settle_native_receipt``'s reasons for a receipt no model reply follows yet: in the conversation, or in a prompt
+# on its way there (``_waits_with_its_prompt``), which no turn has been given.
+UNANSWERED, WAITING = "native-receipt-unanswered", "native-receipt-waits-with-its-prompt"
+# The send source of what a Claude prompt hook added to a prompt (``_waits_with_its_prompt``).
+PROMPT_SEND_SOURCE = "prompt-context-rendered"
+# The hooks whose added context carries records. ``SessionStart`` only shows what the next prompt carries.
+_CARRYING_HOOKS = frozenset({"UserPromptSubmit", "PostToolUse", "PostToolUseFailure"})
 SOURCE_BY_HARNESS = {
     "claude": "claude-transcript",
     "codex": "codex-native-queue",
@@ -212,6 +227,22 @@ def without_answer_text(text: str, records) -> str:
     return text
 
 
+def _delivery_part(text: Any) -> str:
+    """``text`` from the first line a Hearting delivery opens at, or ``""``. A hook's context may hold a peer
+    message above the delivery, and a pasted copy the runtime's paste wrapper."""
+    if not isinstance(text, str) or "HEARTING_RECEIPT_V1" not in text:
+        return ""
+    lines = "\n" + text
+    starts = [at for at in (lines.find("\n" + head) for head in _delivery_heads()) if at >= 0]
+    return text[min(starts):] if starts else ""
+
+
+def _typed_copy(text: Any) -> str:
+    """The delivery a Hearting shell typed into the window: whole, and ending on the runner's own trailer."""
+    part = _delivery_part(text)
+    return part if _RUNTIME_COPY_END_RE.search(part) else ""
+
+
 def _text_content(value: Any) -> str:
     if isinstance(value, str):
         return value
@@ -222,12 +253,14 @@ def _text_content(value: Any) -> str:
     return ""
 
 
+def _markers(texts: list[str]) -> list[tuple[str, str]]:
+    return sorted({(match.group(1), match.group(2)) for text in texts for match in MARKER_RE.finditer(text)})
+
+
 def _evidence(harness: str, session_id: str, source: str,
               texts: list[str]) -> dict[str, Any]:
-    bindings = sorted({(match.group(1), match.group(2))
-                       for text in texts for match in MARKER_RE.finditer(text)})
     return {"harness": harness, "session_id": session_id, "source": source,
-            "bindings": bindings, "legacy_texts": list(texts)}
+            "bindings": _markers(texts), "legacy_texts": list(texts)}
 
 
 def _native_notification(value: Any) -> bool:
@@ -278,17 +311,44 @@ def _claude_turn_running(events: list, session_id: str) -> bool:
     return False
 
 
+def _claude_reply_id(event: Any, session_id: str) -> str | None:
+    """The response a main-conversation ``assistant`` event is a piece of; ``None`` for anything else, the error or
+    notice Claude Code writes in a reply's place included (``isApiErrorMessage``, model ``<synthetic>``)."""
+    if (not isinstance(event, dict) or event.get("type") != "assistant" or event.get("isSidechain") is True
+            or event.get("isApiErrorMessage") is True
+            or event.get("sessionId", event.get("session_id")) != session_id):
+        return None
+    message = event.get("message") if isinstance(event.get("message"), dict) else {}
+    return None if message.get("model") == "<synthetic>" else str(message.get("id") or id(event))
+
+
 def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | None:
-    """Accept only this session's native user feedback transcript events.
+    """Accept only this session's native transcript events that hold what Hearting put there.
 
     A Stop-hook notification that arrived while the model was working is attached
     to the running turn as a ``queued_command`` record instead of a user event;
-    that record is the same native receipt.
+    that record is the same native receipt. So are the context a prompt or tool hook
+    added (``hook_additional_context``) and the copy a Hearting shell typed, at rest or while a turn ran.
+
+    ``bindings`` are the receipts a later model reply follows, ``unanswered`` those none
+    follows yet. A piece of a response that had begun before the receipt is no reply to it
+    (a tool hook's context lands between two pieces of one response). ``replied_at`` is when
+    the last response began and ``passed_at`` when the newest prompt before the last turn was taken, as the
+    transcript has them.
     """
     if not isinstance(session_id, str) or not session_id or not isinstance(events, list):
         return None
-    texts = []
+    texts, waiting, replies, replied_at = [], [], set(), None
+    passed_at, prompted_at, turn_over = "", "", True
     for event in events:
+        turn_over = turn_over or isinstance(event, dict) and event.get("type") == "assistant" and not event.get("isSidechain")
+        reply = _claude_reply_id(event, session_id)
+        if reply is not None:
+            if reply not in replies:
+                replies.add(reply)
+                texts += waiting
+                waiting, replied_at = [], event.get("timestamp")
+            continue
         if (isinstance(event, dict) and event.get("type") == "attachment"
                 and event.get("sessionId", event.get("session_id")) == session_id):
             attachment = event.get("attachment")
@@ -297,7 +357,13 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
                     and _native_notification(attachment.get("origin"))):
                 head = _stop_feedback_head(attachment.get("prompt"))
                 if head:
-                    texts.append(head)
+                    waiting.append(head)
+            elif isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+                waiting += filter(None, [_typed_copy(_text_content(attachment.get("prompt")))])
+            elif (isinstance(attachment, dict) and attachment.get("type") == "hook_additional_context"
+                    and attachment.get("hookEvent") in _CARRYING_HOOKS):
+                content = attachment.get("content")
+                waiting += filter(None, map(_delivery_part, content if isinstance(content, list) else [content]))
             continue
         if not isinstance(event, dict) or event.get("type") != "user":
             continue
@@ -306,6 +372,10 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else event.get("content")
         text = _text_content(content)
+        if text and not (event.get("isMeta") or event.get("isCompactSummary") or _OWN_COMMAND_RE.match(text)):
+            if turn_over:   # prompts written one after another were taken together
+                passed_at, turn_over = prompted_at, False
+            prompted_at = max(prompted_at, str(event.get("timestamp") or ""))
         legacy_feedback = event.get("summary") == "Stop hook feedback"
         # A Stop `block` reason Claude Code put in the conversation: the meta
         # user message it continues with, or keeps in history past its cap.
@@ -321,23 +391,34 @@ def claude_feedback_evidence(events: Any, session_id: str) -> dict[str, Any] | N
             # in another notification's result).
             text = _stop_feedback_head(text)
         elif not (legacy_feedback or stop_feedback):
-            continue
+            text = _typed_copy(text)
         if text:
-            texts.append(text)
-    return {**_evidence("claude", session_id, "claude-transcript", texts),
+            waiting.append(text)
+    # Marker-free feedback of older releases is matched by its text alone, wherever it stands.
+    return {**_evidence("claude", session_id, "claude-transcript", texts + waiting),
+            "bindings": _markers(texts), "unanswered": _markers(waiting), "replied_at": replied_at,
+            "passed_at": passed_at,
             "turn_running": _claude_turn_running(events, session_id)}
 
 
-def claude_prompt_bindings(prompt: Any) -> list[tuple[str, str]]:
-    """Receipts in the prompt Claude Code is submitting for a Stop-hook notification turn.
+def claude_prompt_bindings(prompt: Any, session_id: str = "") -> list[tuple[str, str]]:
+    """Receipts in the prompt Claude Code is submitting: a Stop-hook notification's turn, or the copy a Hearting
+    shell typed (its one-line window form stands for the text sealed with it).
 
-    When a notification wakes a resting session, its text is the turn's prompt: the
-    prompt hooks run with it before the transcript holds the user event, and the model
-    reads it in the same request as their context.
+    The prompt hooks run with that text before the transcript holds the user event, and the
+    model reads it in the same request as their context.
     """
-    if not isinstance(prompt, str) or not prompt.lstrip().startswith("<task-notification>"):
+    if not isinstance(prompt, str):
         return []
-    return _stop_feedback_bindings(prompt)
+    if prompt.lstrip().startswith("<task-notification>"):
+        return _stop_feedback_bindings(prompt)
+    if "\u21b3 " in prompt[:300] and "HEARTING_RECEIPT_V1" not in prompt:
+        try:
+            from peer_obligations import _delivery_peer_module
+            prompt = _delivery_peer_module().expand_display_text(prompt, {"harness": "claude", "session_id": session_id})
+        except Exception:  # noqa: BLE001 - it stays the person's prompt
+            return []
+    return _markers([_typed_copy(prompt)])
 
 
 def claude_transcript_evidence(*, transcript_path: str | Path, session_id: str,
@@ -382,6 +463,51 @@ def claude_transcript_evidence(*, transcript_path: str | Path, session_id: str,
         return None
 
 
+def _opencode_user_texts(session_id: str) -> tuple[list[str], list[str]] | None:
+    """This OpenCode session's user texts from its own store: those a model reply follows, and those none does yet.
+    ``None`` when the store cannot be read. A reply is something the model wrote (text, reasoning, a tool call); a turn
+    that ended in an API error leaves an assistant row with none."""
+    from attempt_view import normalize_opencode_db_row
+    from opencode_runtime import read_session_parts
+    stored = read_session_parts(session_id)
+    if stored.get("state") != "observed":
+        return None
+    answered, waiting = [], []
+    for part in stored["parts"]:
+        for event in normalize_opencode_db_row(part, stored["generation"]):
+            if event["type"] == "user":
+                waiting.append((event["part"].get("text") or "", part.get("created")))
+            elif event["type"] == "tool_use" or event["type"] in {"text", "reasoning"} and event["part"].get("text"):
+                # A V1 part belongs to a message; one begun before the user's text is no reply to it.
+                made = part.get("created")
+                after = [item for item in waiting if None in (made, item[1]) or made >= item[1]]
+                answered += [text for text, _made in after]
+                waiting = [item for item in waiting if item not in after]
+    return answered, [text for text, _made in waiting]
+
+
+def conversation_evidence(harness: str, session_id: str, record: dict, storage_recipient: str, *,
+                          cwd: str = "") -> dict[str, Any] | None:
+    """What a session's own stored conversation says of ``record``; ``None`` when it cannot be read.
+
+    ``cwd`` is the folder its registry row names; the transcript stays in the folder the session
+    started in, so a route launched from a worktree is looked up by the session id instead."""
+    if harness == "claude":
+        from claude_project_dir import resolve_session_transcript
+        runtime_home = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+        transcript, reason = resolve_session_transcript(
+            session_id, cwd, expected_cwd=cwd, runtime_home=runtime_home) if os.path.isabs(cwd) else (None, None)
+        if transcript is None and reason is None:
+            from tidy_transcripts import locate_transcript
+            transcript = locate_transcript("claude", session_id)
+        return None if transcript is None else claude_transcript_evidence(
+            transcript_path=transcript, session_id=session_id, runtime_home=runtime_home)
+    texts = _opencode_user_texts(session_id) if harness == "opencode" else None
+    return None if texts is None else {
+        "harness": harness, "session_id": session_id, "source": SOURCE_BY_HARNESS[harness],
+        **{key: delivered_in(part, record, storage_recipient) for key, part in zip(("bindings", "unanswered"), texts)}}
+
+
 def opencode_messages_evidence(messages: Any, session_id: str,
                                expected_messages: Any = None) -> dict[str, Any] | None:
     """Translate only an exact expected carrier body in this session's native history.
@@ -389,6 +515,9 @@ def opencode_messages_evidence(messages: Any, session_id: str,
     A marker is a correlation label, so its presence in arbitrary user text is
     not receipt evidence. Callers provide the exact body they handed to the
     native carrier and the identities that body was meant to carry.
+
+    A body the handed rows show no model reply after is looked up in the session's own store
+    (OpenCode 2 hands over its user messages alone); a store that cannot be read withholds nothing.
     """
     if not isinstance(session_id, str) or not session_id or not isinstance(messages, list):
         return None
@@ -407,22 +536,34 @@ def opencode_messages_evidence(messages: Any, session_id: str,
                         and isinstance(pair[0], str) and isinstance(pair[1], str)
                         and (pair[0], pair[1]) in exact_lines):
                     expected.setdefault(text, set()).add((pair[0], pair[1]))
-    texts, bindings = [], set()
+    texts, answered, waiting, failed = [], [], [], False
     for row in messages:
         if not isinstance(row, dict):
             continue
         info = row.get("info")
-        if (not isinstance(info, dict) or info.get("sessionID") != session_id
-                or info.get("role") != "user"):
+        if not isinstance(info, dict) or info.get("sessionID") != session_id:
+            continue
+        if info.get("role") == "assistant":
+            replied = any(isinstance(part, dict) and (part.get("type") == "tool" or part.get("type") in {
+                "text", "reasoning"} and part.get("text")) for part in row.get("parts") or ())
+            failed = bool(info.get("error")) and not replied
+            if replied:
+                answered, waiting = answered + waiting, []
+        if info.get("role") != "user":
             continue
         message = row.get("message")
         text = (_text_content(message.get("content")) if isinstance(message, dict)
                 else _text_content(row.get("parts")))
         if text in expected:
             texts.append(text)
-            bindings.update(expected[text])
+            waiting.append(text)
+    if waiting and not failed:
+        stored = _opencode_user_texts(session_id)
+        answered += [text for text in waiting if stored is None or text not in stored[1]]
+        waiting = [text for text in waiting if text not in answered]
+    bindings, unanswered = (sorted({pair for text in part for pair in expected[text]}) for part in (answered, waiting))
     return {"harness": "opencode", "session_id": session_id,
-            "source": "opencode-session-messages", "bindings": sorted(bindings),
+            "source": "opencode-session-messages", "bindings": bindings, "unanswered": unanswered,
             "legacy_texts": texts}
 
 
@@ -640,6 +781,20 @@ def release_unsubmitted_claim(root, storage, record, claim_owner, session, **kwa
         return None
 
 
+def _waits_with_its_prompt(record: dict, evidence: dict) -> bool:
+    """Whether this conversation's prompt hook put the record into a prompt that is not written yet.
+
+    Claude Code runs that hook when a prompt is typed, or for one after another of those that waited together, and
+    writes the prompts and what the hooks added only when it takes them: at a tool's end, or with the next turn
+    (12-23: up to 25 minutes later). Until then the record is as good as there. A later prompt may pass the waiting
+    one by a turn (6 of 11,690), and it is written in that turn or at its end: a second later turn without it shows
+    that its prompt was dropped."""
+    timeline = record.get(pending.TIMESTAMP_PROVENANCE_FIELD) or {}
+    return (record.get("state") == "sent-ambiguous" and timeline.get("last_send_source") == PROMPT_SEND_SOURCE
+            and str(timeline.get("last_send_event_id")).startswith(str(evidence.get("session_id")) + ":")
+            and evidence.get("passed_at", "~") <= str(timeline.get("last_send_at_utc")))
+
+
 def settle_native_receipt(root: str | Path, storage_recipient: str,
                           receiving_harness: str, receiving_session: str,
                           record: dict, evidence: dict | None, *,
@@ -648,7 +803,8 @@ def settle_native_receipt(root: str | Path, storage_recipient: str,
 
     A write failure after exact receipt verification returns ``received=True``
     and ``settled=False`` so another carrier suppresses its send and a later
-    natural pass can retry only the CAS. Identity changes remain unrecognized.
+    natural pass can retry only the CAS. A receipt no model reply follows yet
+    returns the same, for the same reasons. Identity changes remain unrecognized.
     """
     result = {"received": False, "settled": False, "reason": "native-receipt-absent"}
     delivery_id = record.get("delivery_id") if isinstance(record, dict) else None
@@ -670,6 +826,10 @@ def settle_native_receipt(root: str | Path, storage_recipient: str,
         bindings = evidence.get("bindings")
         expected_binding = (delivery_id, hashlib.sha256(_canonical(identity)).hexdigest())
         if not isinstance(bindings, (list, tuple, set)) or expected_binding not in bindings:
+            if expected_binding in (evidence.get("unanswered") or ()):
+                result.update(received=True, reason=UNANSWERED)
+            elif _waits_with_its_prompt(record, evidence):
+                result.update(received=True, reason=WAITING)
             return result
         current = pending.read(Path(root), storage_recipient, delivery_id)
         if current is None or pending.received_ack_identity(

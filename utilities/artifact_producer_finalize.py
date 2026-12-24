@@ -59,8 +59,8 @@ from artifact_producer_interim import (
 
 from artifact_producer_manifest import (
     _bundle_exact_evidence_facts, _cycle_relative_primary, _output_paths, _output_placements,
-    _placed_locator, _publish_bundle_descriptors, _root_report_candidates,
-    _root_report_collisions, _scan_directory_bundles, build_manifest, output_invalid_detail,
+    _placed_locator, _publish_bundle_descriptors, _read_outside_raw_data, _root_report_candidates,
+    _root_report_collisions, _scan_directory_bundles, _with_raw_data_record, build_manifest, output_invalid_detail,
 )
 
 from artifact_producer_lease import (
@@ -105,6 +105,19 @@ def _raw_data_warning(facts: Iterable[Any], bundle_trees: Iterable[Any]) -> Opti
     return artifact_raw_audit.warning_line(files, total, largest, largest_bytes)
 
 
+def _campaign_scan_before_lock(root: Path, cycle_id: str, prescan: Optional[_Prescan]):
+    """The open cycle's campaign read for the close's index update before the admission lock, or
+    None (not a first close, or the read could not be made): never a refusal -- a read in the
+    middle of another write is read again, and judged, under the lock."""
+    if prescan is None or not prescan.open_cycle:
+        return None
+    try:
+        record = read_cycle_record(root, cycle_id)
+        return artifact_locator.scan_before_lock(root, record["campaign_id"]) if record else None
+    except Exception:  # noqa: BLE001 -- the locked read raises what there is to raise
+        return None
+
+
 def _finalize(
     root: Path,
     *,
@@ -131,6 +144,7 @@ def _finalize(
     _prescan: Optional[_Prescan] = None,
     _last_try: bool = False,
     _scan_budget: Optional["RefreshBudget"] = None,
+    _outside: Optional[artifact_directory_bundle.Outside] = None,
 ) -> Dict[str, Any]:
     """`lock_timeout` bounds the lock waits (default: the refresh, admission and
     checkpoint defaults); a background sweep passes 0 so a held lock defers it.
@@ -173,6 +187,13 @@ def _finalize(
     prescan = _prescan if _last_try else _prescan_cycle(
         root, cycle_id, unless_recorded=expected_binding, include_open=True,
         exclude_hidden=exclude_hidden, budget=_scan_budget, leave_outside=leave_outside)
+    if (_outside is None and prescan is not None and prescan.open_cycle and prescan.complete
+            and prescan.error is None
+            and (not prescan.violations or adopt_root_outputs
+                 or state == "completed" and _root_report_candidates(prescan.directory))):
+        # Raw data the cycle keeps outside the artifact root (§47 D-138), read once, here, for a close
+        # that its own files do not already refuse; the second call of a stale scan is handed it.
+        _outside = _read_outside_raw_data(root, prescan, budget=_scan_budget)
     lock_fd = _admission_lock_fd
     interim_guard = contextlib.ExitStack()
     sweep_unresolved: List[Dict[str, Any]] = []
@@ -234,9 +255,18 @@ def _finalize(
                 return {"status": "deferred", "reason": "files-changed-during-read", "cycle_id": cycle_id}
             if misses:
                 _reread_misses(prescan, misses)
+        if lock_fd is None and lock_timeout is not None:
+            # A caller with its own wait limit (the background sweep, a cancel) learns that the lock
+            # is held here, not after the reads below, which grow with the root.
+            artifact_admission._release_lock(root, artifact_admission._acquire_lock(root, lock_timeout, now=now))
         # The root sweep's look at every open cycle is taken before the lock (§45 D-124); under
         # it only the cycles that look has work for, and this one, are read again.
         open_candidates = _recovery_open_candidates(root, cycle_id) if _recovery_scope == "root" else None
+        # So are the two reads that grow with the root -- every finish slot, and every cycle of
+        # this campaign; under the lock only what may have changed since is read again.
+        import inline_finish
+        settled_slots = inline_finish.settled_slots(root, cycle_id)
+        campaign_scan = _campaign_scan_before_lock(root, cycle_id, prescan)
         if lock_fd is None:
             lock_fd = artifact_admission._acquire_lock(
                 root, artifact_admission.LOCK_TIMEOUT_DEFAULT if lock_timeout is None else lock_timeout, now=now)
@@ -245,8 +275,7 @@ def _finalize(
             # The admission mutex is held. Check the actual route's verified
             # lineage, including valid continuations of the begin route.
             _inline_producer_binding_check(root, cycle_id, expected_binding)
-        import inline_finish
-        finish = inline_finish.pending_for_cycle(root, cycle_id)
+        finish = inline_finish.pending_for_cycle(root, cycle_id, settled=settled_slots)
         if finish and finish.get("state") != "finished":
             permitted = (
                 isinstance(expected_binding, Mapping)
@@ -409,7 +438,7 @@ def _finalize(
             # so the binding write just made is not clobbered back to stale.
             record = read_cycle_record(root, cycle_id)
         prepared_index = artifact_locator.prepare_index_update(
-            root, [record["campaign_id"]], hand_over=True)
+            root, [record["campaign_id"]], hand_over=True, prior=campaign_scan)
         adopted_root_outputs: List[str] = []
         if adopt_root_outputs and state != "abandoned":
             raise ProducerError("root-output-adoption-requires-abandoned")
@@ -521,6 +550,9 @@ def _finalize(
                 facts.append((rel, digest_value, size))
         bundle_facts, bundle_metadata = _publish_bundle_descriptors(root, cycle_id, directory, bundle_trees)
         facts.extend(bundle_facts)
+        raw_data_record = None
+        if _outside is not None and (facts or _outside.listing):
+            facts, raw_data_record = _with_raw_data_record(directory, _outside, facts)
         if not facts:
             # D-9: no durable output, no lineage. Unchanged except that an
             # abandoned empty cycle also carries its sealed abandon_reason
@@ -644,6 +676,8 @@ def _finalize(
         }
         if root_report_moves:
             sealed_result["root_report_moves"] = root_report_moves
+        if raw_data_record:
+            sealed_result["raw_data_record"] = raw_data_record
         raw_warning = _raw_data_warning(facts, bundle_trees)
         if raw_warning:
             sealed_result["raw_data_warning"] = raw_warning   # advice only: the seal is never blocked
@@ -686,7 +720,7 @@ def _finalize(
         force_abandon_ignoring_lease=force_abandon_ignoring_lease, support_locators=support_locators,
         expected_binding=expected_binding, jobs=jobs, lock_timeout=lock_timeout,
         exclude_symlinks=exclude_symlinks, leave_outside=leave_outside,
-        _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget,
+        _recovery_scope=_recovery_scope, _last_try=True, _scan_budget=_scan_budget, _outside=_outside,
         _prescan=_prescan_cycle(root, cycle_id, unless_recorded=expected_binding,
                                 include_open=True, exclude_hidden=exclude_hidden,
                                 budget=_scan_budget, leave_outside=leave_outside))

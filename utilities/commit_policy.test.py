@@ -205,6 +205,22 @@ class CommitPolicyTest(unittest.TestCase):
         self.assertIn(f"gh pr create --base main --head fx --body-file {output_dir}/dev_logs/pr-description.md",
                       commands)
         self.assertFalse(any("force" in command for command in commands))
+        # A replacement owner publishes the branch its predecessor was sealed with, whatever a
+        # worker left checked out, and nothing when that seal published nothing.
+        linked = ["git", "-C", str(self.linked), "checkout", "-q"]
+        for moved in (["-b", "moved"], ["--detach"]):
+            subprocess.run([*linked, *moved], check=True)
+            with self.subTest(moved=moved):
+                for sealed, expected in (("fx", scope), ("", None), ("main", None)):
+                    self.assertEqual(commit_policy.task_publish_scope(argparse.Namespace(
+                        **vars(args), sealed_publish_branch=sealed)), expected)
+                current = commit_policy.task_publish_scope(args)
+                self.assertEqual(current and current["branch"], None if moved == ["--detach"] else "moved")
+        subprocess.run([*linked, "fx"], check=True)
+        self.assertEqual(commit_policy.published_branch(commands), "fx")
+        self.assertEqual(commit_policy.published_branch(["git status"]), "")
+        self.assertIsNone(commit_policy.published_branch(
+            [*commands, "git push origin HEAD:refs/heads/other"]))
         context = {"route_file": str(route_file), "route_id": route["route_id"],
                    "route_hash": route["route_hash"], "worktree": str(self.linked),
                    "capability": "autopilot-code", "artifact_root": route["artifact_root"]}
