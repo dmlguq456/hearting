@@ -3858,8 +3858,9 @@ Ended means here that the session said so: each harness's end notice leaves one
 `session-end` row, with its reason and the machine's boot, on the session's own ledger. A
 process that is gone is no such word. After a reboot, a window not opened again yet keeps
 what waits for it, and an end of an earlier boot counts only for a reason a person gives
-(`prompt_input_exit`, `logout`, `resume`, `session.deleted`). A session used since, or open
-in any window (Codex before its first turn too), has not ended. A supervisor that is only
+(`prompt_input_exit`, `logout`, `session.deleted`). A session left by `/resume` in a window
+that stays open leaves no row: it has not ended, and neither has one used since, or open
+in any window (Codex before its first turn too). A supervisor that is only
 gone still counts as one.
 
 Supervision is what Fleet reads as such: in one known repository, by a session that

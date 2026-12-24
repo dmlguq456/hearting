@@ -8112,8 +8112,9 @@ def observe_steward_end(harness, session_id, *, reason):
             or reason in {"clear", "cleared", "compact", "compaction"}):
         return
     try:
-        import session_tidy
-        session_tidy.record_session_end(harness, session_id, reason, _steward_process_context()["boot_id"])
+        if reason != "resume":  # its window is still open, on another conversation
+            import session_tidy
+            session_tidy.record_session_end(harness, session_id, reason, _steward_process_context()["boot_id"])
     except Exception:
         pass  # Unwritten, its end is not known; nothing goes to a supervisor by it.
     try:

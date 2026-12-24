@@ -2443,7 +2443,7 @@ def _own_rows(look, harness: str, session: str) -> list:
 
 
 # The reasons a machine that goes down does not give: somebody ended the session.
-_ENDED_BY_HAND = frozenset({"prompt_input_exit", "logout", "resume", "session.deleted"})
+_ENDED_BY_HAND = frozenset({"prompt_input_exit", "logout", "session.deleted"})
 
 
 def _said_it_ended(look, harness: str, session: str) -> bool:

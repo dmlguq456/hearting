@@ -310,6 +310,19 @@ class LetterTest(Seats):
                     self.assertEqual(self.owner(self.write(("claude", "A"))[1]),
                                      ("claude", "S" if by_hand or boot == "this" else "A"))
 
+    def test_a_session_left_by_resume_in_its_open_window_has_not_ended(self):
+        """``/resume`` shows another conversation in the same window: no window closed, and it is there on return."""
+        gone, boss = ("claude", "A"), ("claude", "S")
+        with self.fresh():
+            self.supervise(boss, gone)
+            _text, ref = self.write(gone)
+            subprocess.run([sys.executable, str(HERE.parent / "hooks/fleet-interaction-state.py"), "clear"], text=True, check=True,
+                           input=json.dumps({"session_id": gone[1], "hook_event_name": "SessionEnd", "reason": "resume"}))
+            self.goes(gone)
+            self.assertEqual((self.owner(ref), self.after_the_rebuild_takes(boss)), (gone, []))
+            self.over.discard("A")
+            self.assertEqual(self.after_the_rebuild_takes(gone), [ref])
+
     def test_an_ended_session_opened_again_has_not_ended(self):
         gone, boss = ("codex", "01000000-0000-7000-8000-00000000000a"), ("claude", "S")
         with self.fresh(what="it was used since, though no process shows it"):
