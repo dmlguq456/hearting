@@ -59,6 +59,7 @@ class ReadTest(Repository):
         cases = {
             f"PR #12(`fix`, head `{first}`). 앞 검토 head {base}. 기준 main {base}": self.first,
             f"새 head: {first}, 커밋 {second}": self.first,
+            f"지금 head는 {first}, 커밋 {second}": self.first,
             f"커밋 `{first}`만 본다": self.first,
             f"commit {first} on top of {base}": self.first,
             f"기준 {base} → 최종 {second} 차이": self.second,            # the folder's own tip, named
@@ -172,9 +173,10 @@ class LastPassedTest(LaterReadTest):
         self.review(1, self.base)                              # a review of main itself is not one of the branch
         self.assertIsNone(self.last())
         self.review(2, self.first)
-        self.review(3, self.second, verdict="changes requested")
         self.review(4, self.second, unit="qa/test")
         self.assertEqual(self.last(), {"commit": self.first, "later": 1, "route_id": "rt-" + "2" * 16, "attempt_id": "att-2"})
+        self.review(3, self.second, verdict="changes requested")
+        self.assertIsNone(self.last())                         # the newest one found something to fix
         self.review(5, self.second)
         self.assertEqual((self.last()["commit"], self.last()["later"]), (self.second, 0))
         self.assertEqual(self.last(head="main", base=None)["commit"], self.base)

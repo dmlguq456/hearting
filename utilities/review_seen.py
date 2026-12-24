@@ -25,7 +25,7 @@ REVIEWS_READ = 40     # newest finished reviews `last_passed` opens
 
 _HEX = r"(?<![0-9A-Za-z/_.@-])(?=[a-f]*[0-9])([0-9a-f]{7,40})(?![0-9A-Za-z_/-])"
 _NAMED = re.compile(_HEX)
-_HEAD = re.compile(r"\bhead\b[^0-9A-Za-z\n]{0,12}" + _HEX, re.I)
+_HEAD = re.compile(r"\bhead(?![0-9A-Za-z_])[^0-9A-Za-z\n]{0,12}" + _HEX, re.I)
 _COMMIT = re.compile(r"(?:커밋|\bcommit\b)[^0-9A-Za-z\n]{0,12}" + _HEX, re.I)
 _PR = re.compile(r"\bPR\s*#\d+")
 # The verdict line a request asks the report to open on names the reviewed head once more.
@@ -151,7 +151,8 @@ def summary_line(route, jobs, attempt_id, t):
 
 
 def last_passed(jobs, artifact_root, cwd, head, base=None):
-    """`{"commit", "later", "route_id", "attempt_id"}` of the newest review that passed on this branch, or None.
+    """`{"commit", "later", "route_id", "attempt_id"}` of the newest review of this branch when it passed, or
+    None: also when a later one found something to fix, whatever passed before it.
 
     The branch is `head`'s own line of commits (without `base`'s, when given); `later` is how many of them
     came after the seen one. Only the newest finished reviews in the registry are opened, never the folder."""
@@ -179,7 +180,10 @@ def last_passed(jobs, artifact_root, cwd, head, base=None):
             report = json.loads((slot / "owner-envelope.json").read_text(encoding="utf-8")).get("primary_path")
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if closed_review_kind(report) == "merge":
+        kind = closed_review_kind(report)
+        if kind == "merge":
             return {"commit": seen["commit"], "later": chain.index(seen["commit"]),
                     "route_id": route["route_id"], "attempt_id": meta["attempt_id"]}
+        if kind:
+            return None
     return None
