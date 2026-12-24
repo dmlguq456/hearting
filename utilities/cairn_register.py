@@ -1583,28 +1583,45 @@ class Turn:
                   rid=record['registration_id'], artifact_id=record['artifact_id'], version_id=record['version_id'],
                   attention_id=record.get('attention_id'))
 
-    def arrive(self, bundle: dict, seconds: float = ARRIVAL_SECONDS) -> str | None:
-        """Tell Cairn that the laptop now has a page its registration says it did not get.
+    def unheard(self, bundle: dict) -> dict | None:
+        """The received registration that says the laptop did not get what `bundle` shows it has; None without one.
 
-        Only the received registration of the page's last hand-over
-        (`standing`), once: its record notes the answer. `told`, `refused`,
-        `waiting` (no answer: off or busy), `due` in a dry run, or None when
-        there is nothing to tell. Never fails the command.
+        Only of this very hand-over: the page's note names the same `order`. A
+        page handed again while its earlier content was copied has a newer
+        registration, and that one is not what arrived.
         """
         laptop = bundle.get('laptop')
         if self.store is None or self.inbox is not None or not isinstance(laptop, dict) \
                 or laptop.get('state') != 'arrived':
             return None
         try:
-            record = self.standing(bundle)
+            pointer = self.store.pointer(bundle['token'])
+            order = int(bundle.get('order') or float(bundle.get('updated') or 0) * 1_000_000)     # as `register` does
+            if not pointer or pointer.get('root') != self.store.key or not pointer.get('registration_id') \
+                    or _order(pointer) != order:
+                return None
+            record = self.store.read(pointer['artifact_id'], pointer['registration_id'])
             if not record or record['state'] != 'accepted' or record.get('arrival_told'):
                 return None
             handed = json.loads(record['request']).get('handed') or {}
-            if (handed.get('laptop') or {}).get('state') != 'missing':
-                return None
-            if self.store.dry:
-                return 'due'
-            rid = record['registration_id']
+            return record if (handed.get('laptop') or {}).get('state') == 'missing' else None
+        except Exception:  # noqa: BLE001 -- what cannot be read now is told by a later command
+            return None
+
+    def arrive(self, bundle: dict, seconds: float = ARRIVAL_SECONDS) -> str | None:
+        """Tell Cairn that the laptop now has a page its registration says it did not get (`unheard`).
+
+        Once: the record notes the answer. `told`, `refused` (noted too, so it
+        goes after the others), `waiting` (no answer: off or busy), `due` in a
+        dry run, or None when there is nothing to tell. Never fails the command.
+        """
+        record = self.unheard(bundle)
+        if record is None:
+            return None
+        if self.store.dry:
+            return 'due'
+        try:
+            laptop, rid = bundle['laptop'], record['registration_id']
             request = self.store.base / 'arrival' / f'{rid}.json'
             _write_private(request, _dump({'schema': ARRIVAL_SCHEMA, 'registration_id': rid, 'laptop': {
                 'state': 'arrived', **({'version_id': laptop['version_id']} if laptop.get('version_id') else {}),
@@ -1614,8 +1631,12 @@ class Turn:
             finally:
                 with contextlib.suppress(OSError):
                     request.unlink()
+            if result['state'] == 'fix':
+                with contextlib.suppress(Exception):
+                    self.store.write({**record, 'arrival_refused': _utc()})
+                return 'refused'
             if result['state'] != 'accepted':
-                return 'refused' if result['state'] == 'fix' else 'waiting'
+                return 'waiting'
             self.store.write({**record, 'arrival_told': _utc()})
             return 'told'
         except Exception:  # noqa: BLE001 -- a notice never fails a hand-over; a later command tells it

@@ -33,8 +33,9 @@ Each laptop copy also rewrites the laptop folder's one-page list
 another hand-over wrote it meanwhile); a list that cannot be written is one
 output line and never fails the hand-over. Once a copy arrived, the pages an
 earlier hand-over could not get there follow from the files there now, within
-CATCH_UP_SECONDS, and one line counts them; Cairn is told of each arrival its
-registration does not know. With
+CATCH_UP_SECONDS (one that does not fit that time is left to ``--earlier``), and
+one line counts them; Cairn is told of each arrival its registration does not
+know. With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
 on this host's Cairn server, or hands it to Cairn's shared inbox on a host
 without one, instead of copying it to the laptop, or after copying it there
@@ -1330,16 +1331,19 @@ def _put_list(list_path: str) -> str:
             'else echo @@index-failed; fi; }')
 
 
-def _list_again(laptop: dict, base_dir: str, marker: str, nonce: str, make) -> str:
+def _list_again(laptop: dict, base_dir: str, marker: str, nonce: str, make, deadline: float | None = None) -> str:
     """Another hand-over wrote the list after this one read it: read the folder again, make the page with
-    `make(folders)` and write it over the list just read. 'ok', or why it stays unwritten."""
+    `make(folders)` and write it over the list just read. 'ok', or why it stays unwritten. No call runs past
+    `deadline` (`time.monotonic`), when one is given."""
+    def seconds() -> float:
+        return CHOOSE_SECONDS if deadline is None else max(0.0, min(CHOOSE_SECONDS, deadline - time.monotonic()))
     q = shlex.quote
     list_path = q(posixpath.join(base_dir, 'index.html'))
     read = (f'base={q(base_dir)}; ' + HASHER + LIST_ID + f'; printf "@@listed\\t%s\\n" "$(lid {list_path})"; '
             + index_page.LISTING)
     try:
         for _ in range(LIST_ROUNDS):
-            text = _remote_listing(laptop, read, timeout=CHOOSE_SECONDS)[0].decode('utf-8', 'replace')
+            text = _remote_listing(laptop, read, timeout=seconds())[0].decode('utf-8', 'replace')
             listed = next((line.partition('\t')[2] for line in text.split('\n') if line.startswith('@@listed\t')), None)
             folders, complete = index_page.parse_listing(text)
             if listed is None or not complete:
@@ -1352,7 +1356,7 @@ def _list_again(laptop: dict, base_dir: str, marker: str, nonce: str, make) -> s
                      f'wk="$(pwd -P)/$store/.wk-{nonce}"; mkdir -p "$wk" || exit 1; was={q(listed)}; '
                      + HASHER + PUT + '; ' + LIST_ID + '; ' + _put_list(list_path)
                      + '; cat > "$wk/index.html" && put_list; rm -rf "${wk:?}"')
-            done = _remote(laptop, write, data=page.encode('utf-8'), timeout=CHOOSE_SECONDS)
+            done = _remote(laptop, write, data=page.encode('utf-8'), timeout=seconds())
             said = done.stdout.decode('utf-8', 'replace').split()
             if said != ['@@index-stale']:
                 return {'@@index-ok': 'ok', '@@index-taken': 'taken'}.get(said[-1] if said else '', 'failed')
@@ -1757,8 +1761,9 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     again and the page made again from the records here (`_list_again`, two
     more calls), so neither row is lost. An `index.html` this command did not
     write is left alone. The outcome is `result['index']`; it never changes the
-    copy's own state. With `seconds`, the choosing call and the transfer are
-    stopped when that time is up (`timeout`); the next send continues there.
+    copy's own state. With `seconds`, the choosing call, the transfer and the
+    list written again are stopped when that time is up (a cut transfer is
+    `timeout`); the next send continues there.
     """
     deadline = None if seconds is None else time.monotonic() + seconds
     choose_seconds = CHOOSE_SECONDS if seconds is None else min(CHOOSE_SECONDS, seconds)
@@ -2035,7 +2040,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
                 # linked by the name path when the alias points at what opens, as the laptop does for its pages
                 return page.replace(f'href="{STORE}/{marker}/v/{pick_key}/', f'href="{name}/') if pick_aliased else page
 
-            placed = _list_again(laptop, base_dir, marker, nonce, again)
+            placed = _list_again(laptop, base_dir, marker, nonce, again, deadline)
         index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
                        else {'state': 'unwritten', 'reason': placed})
     if process.returncode == 5:
@@ -2260,6 +2265,13 @@ def _copy_and_keep(state: Path, laptop: dict, bundle: dict, root: Path, files: d
             stored = _obj(record.get('laptop'))
             mine = int(bundle.get('order') or 0)
             newer = int(record.get('order') or 0) > mine        # handed over again since
+            if seconds is not None and result.get('reason') == 'timeout':       # cut off by the catch-up's limit
+                # A try that had the whole limit left no fewer files to send: the page does not fit in it.
+                if stored.get('whole_limit') and stored.get('version_id') == result.get('version_id') \
+                        and result.get('sent', 0) >= stored.get('sent', 0):
+                    result['stuck'] = True
+                elif seconds >= CATCH_UP_SECONDS - CATCH_UP_LEAST:
+                    result['whole_limit'] = True
             _settle_current(record, result)
             same = bool(stored.get('version_id')) and stored.get('version_id') == result.get('version_id')
             if same and stored.get('state') == 'arrived' and result.get('state') != 'arrived':
@@ -2318,21 +2330,28 @@ def _catch_up(state: Path, laptop: dict, cairn, current: str, t) -> int:
     """After this hand-over's copy arrived: send what the laptop missed, and tell Cairn what it does not know.
 
     The pages tried least recently go first, all within CATCH_UP_SECONDS; the
-    rest goes at a later hand-over. It ends when the laptop stops answering,
-    and no more notices go once Cairn does not answer. Returns the pages sent.
+    rest goes at a later hand-over, except a page that does not fit that time
+    (`stuck`, see `_copy_and_keep`). It ends when the laptop stops answering,
+    and no more notices go once Cairn does not answer or refuses one. Returns
+    the pages sent.
     """
     deadline, quiet, sent, asked = time.monotonic() + CATCH_UP_SECONDS, False, 0, set()
 
-    def tell(bundle):
+    def tell(bundle, refused_too=False):
         nonlocal quiet
         left = deadline - time.monotonic()
-        if not quiet and bundle and bundle['token'] not in asked and left >= 1:
-            asked.add(bundle['token'])      # once in one command, also when refused
-            quiet = cairn.arrive(bundle, min(left, cairn_register.ARRIVAL_SECONDS)) == 'waiting'
+        if quiet or not bundle or bundle['token'] in asked or left < 1:
+            return
+        record = cairn.unheard(bundle)
+        if not record or record.get('arrival_refused') and not refused_too:      # refused before: after the rest
+            return
+        asked.add(bundle['token'])
+        quiet = cairn.arrive(bundle, min(left, cairn_register.ARRIVAL_SECONDS)) in ('waiting', 'refused')
 
     handed = _handed(state, None)
     tell(next((b for b in handed if b['token'] == current), None))      # handed again just now: this page first
-    for owed in sorted(filter(_owed, handed), key=lambda b: _obj(b['laptop']).get('t', 0)):
+    owed_now = [b for b in handed if _owed(b) and not b['laptop'].get('stuck')]        # stuck: `--earlier` sends it
+    for owed in sorted(owed_now, key=lambda b: b['laptop'].get('t', 0)):
         left = deadline - time.monotonic()
         if left < CATCH_UP_LEAST:
             break
@@ -2342,8 +2361,9 @@ def _catch_up(state: Path, laptop: dict, cairn, current: str, t) -> int:
         if came == 'sent':
             sent += 1
             tell(bundle)
-    for bundle in _handed(state, None):     # arrived before and Cairn not told: it was off or refused then
-        tell(bundle)
+    # Arrived before and Cairn not told (it was off or refused then): those never refused first.
+    for bundle in sorted(_handed(state, None), key=lambda b: (cairn.unheard(b) or {}).get('arrival_refused', '')):
+        tell(bundle, refused_too=True)
     return sent
 
 
@@ -2483,19 +2503,23 @@ def _changed_since(bundle: dict, root: Path, files: dict[str, int], sent: str) -
     return known != sent and known != content_manifest(root, copied)['version_id']
 
 
-def _earlier_row(bundle: dict, cairn) -> tuple[dict, object]:
+def _earlier_row(bundle: dict, cairn, was: dict | None = None) -> tuple[dict, object]:
     """What a past hand-over comes to, and the call that registers it (None when nothing goes). Reads only.
 
     `bundle` gets what a hand-over has today and its record may lack: its place
     among the page's hand-overs, and title, project and what was done, read now
     by the rule of every hand-over (`index_page.about`); what that does not tell
-    stays unknown.
+    stays unknown. `was` is the record before this run copied it to the laptop:
+    whether the source changed is told by what went then, not by the copy just
+    made, while it is still the same hand-over.
     """
     source, entry = bundle['source'], bundle['entry']
     asked, laptop = _obj(bundle.get('asked')), _obj(bundle.get('laptop'))
     bundle['order'] = int(bundle.get('order') or float(bundle.get('updated') or 0) * 1_000_000)
+    handed = was if was and was.get('updated') == bundle.get('updated') else bundle
     row = {'id': bundle['id'], 'name': bundle['name'], 'handed_at': _utc(bundle['updated']), 'project': None,
-           'temporary': index_page.is_scratch(os.path.join(source, entry)), 'hashed': bool(laptop.get('version_id'))}
+           'temporary': index_page.is_scratch(os.path.join(source, entry)),
+           'hashed': bool(_obj(handed.get('laptop')).get('version_id'))}
 
     def stays(reason: str, **more):
         return {**row, 'verdict': 'not-sent', 'reason': reason, **more}, None
@@ -2519,7 +2543,7 @@ def _earlier_row(bundle: dict, cairn) -> tuple[dict, object]:
             return {**row, 'verdict': 'registered'}, None
         if seen.get('reason'):
             return stays(seen['reason'])
-        changed = _changed_since(bundle, root, files, seen['version_id'])
+        changed = _changed_since(handed, root, files, seen['version_id'])
     except ShowError:       # more than MAX_FILES files
         return stays('too-large')
     except cairn_register.Deferred as exc:
@@ -2530,7 +2554,7 @@ def _earlier_row(bundle: dict, cairn) -> tuple[dict, object]:
             lambda: cairn.hand_over(bundle, root, files, asked, show, sweep=False, earlier=True, source_changed=changed))
 
 
-def _earlier_now(state: Path, token: str, cairn) -> tuple[dict, dict, object]:
+def _earlier_now(state: Path, token: str, cairn, was: dict | None = None) -> tuple[dict, dict, object]:
     """One listed page as its records stand at this moment: the record, then as `_earlier_row`.
 
     Read again for each page right before it goes: sending them all takes
@@ -2543,7 +2567,7 @@ def _earlier_now(state: Path, token: str, cairn) -> tuple[dict, dict, object]:
     place = next((i for i, bundle in enumerate(bundles) if bundle['token'] == token), None)
     if place is None:
         raise ShowError(f"{state / 'bundles.json'} cannot be read now; run the same command again")
-    row, send = _earlier_row(bundles[place], cairn)
+    row, send = _earlier_row(bundles[place], cairn, was)
     if row['verdict'] in SENDS:
         for later in bundles[:place:-1]:
             if _same_page(later) == _same_page(bundles[place]):
@@ -2604,11 +2628,12 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
     except ShowError as exc:        # registering does not need this file: said, and the rest goes on
         say(str(exc))
     for token in listed:
+        was = next((b for b in _handed(state, None) if b['token'] == token), None)     # as handed, before a copy
         came = _send_late(state, token, laptop, t, send=not dry and not away)[0]      # first: a request then says so
         away = away or came == 'away'
         if came == 'away' or came == 'send' and not dry:
             came = 'failed'
-        bundle, row, send = _earlier_now(state, token, cairn)
+        bundle, row, send = _earlier_now(state, token, cairn, was)
         rows.append(row)
         if came:
             row['laptop'] = came
