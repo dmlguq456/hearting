@@ -676,11 +676,7 @@ class ShowTests(unittest.TestCase):
         self.assertIn('href="AX_delivery/">Open folder</a>', page)        # listed, never touched
         self.assertEqual([p.name for p in foreign.iterdir()], ['deck.pdf'])
         bundle = report['bundle']
-        if D.index_page.is_scratch(str(self.page)):      # a /tmp source is a test hand-over: hidden, named below
-            self.assertNotIn(f'data-id="{bundle["id"]}"', page)
-            self.assertIn('test deliveries from /tmp hidden (analysis)', page)
-        else:
-            self.assertIn(f'data-id="{bundle["id"]}"', page)
+        self.assertIn(f'data-id="{bundle["id"]}"', page)                 # wherever the page was made, /tmp included
         record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
         self.assertEqual(record['about']['title'], None)                 # the fixture page has no <title>
         self.assertNotIn('index', record['laptop'])
@@ -749,12 +745,9 @@ class ShowTests(unittest.TestCase):
         other = self.make_bundle(self.base / 'work' / 'other')
         held = self.base / 'held'
         held.mkdir()
-        # these fixtures may live in /tmp, which the list hides: show their rows
-        shown = ('import sys; sys.path.insert(0, sys.argv.pop(1)); import delivery_index, page_delivery; '
-                 'delivery_index.build.__kwdefaults__["scratch"] = (); sys.exit(page_delivery.main())')
         # the first hand-over has made its list (without the second page) and waits before the laptop writes it
         first = subprocess.Popen(
-            [sys.executable, '-c', shown, str(HERE), str(self.page), '--name', 'first', '--json'], cwd=self.base,
+            [sys.executable, str(TOOL), str(self.page), '--name', 'first', '--json'], cwd=self.base,
             env={**self.env, 'FAKE_SSH_RECV_FROM': 'mkdir "$wk"\n',
                  'FAKE_SSH_RECV_TO': f'touch {held}/at; while [ ! -e {held}/go ]; do sleep 0.1; done; mkdir "$wk"\n'},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1838,15 +1831,14 @@ class ShowTests(unittest.TestCase):
 
     # -- what opens is as new as what the laptop had seen; every end sweeps; traces; the first artifact ID ----------
     def row_of(self, rid):
-        """This page's row in the laptop list another hand-over writes now (from this computer's records; a /tmp
-        fixture listed like real work)."""
+        """This page's row in the laptop list another hand-over writes now (from this computer's records)."""
         registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
         base = self.laptop_home / 'agent_delivery'
         listing = subprocess.run(['sh', '-c', f'base={shlex.quote(str(base))}' + D.index_page.LISTING],
                                  capture_output=True, text=True, timeout=30).stdout
         folders, _ = D.index_page.parse_listing(listing)
         with mock.patch.dict(os.environ, self.env):
-            page = D.index_page.build(registry, folders, base=str(base), now=time.time(), t=D._translator(), scratch=())
+            page = D.index_page.build(registry, folders, base=str(base), now=time.time(), t=D._translator())
         start = page.index(f'data-id="{rid}"')
         return page[start:min(i for i in (page.find('<div class="row', start), page.find('</section>', start)) if i > 0)]
 
@@ -2296,7 +2288,7 @@ class ShowTests(unittest.TestCase):
                                  capture_output=True, text=True, timeout=30).stdout
         folders, _ = D.index_page.parse_listing(listing)
         with mock.patch.dict(os.environ, self.env):
-            page = D.index_page.build(registry, folders, base=str(base), now=time.time(), t=D._translator(), scratch=())
+            page = D.index_page.build(registry, folders, base=str(base), now=time.time(), t=D._translator())
         start = page.index(f'data-id="{rid}"')
         row = page[start:min(i for i in (page.find('<div class="row', start), page.find('</section>', start)) if i > 0)]
         self.assertNotIn('href=', row)
@@ -2505,9 +2497,8 @@ class ShowTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {**self.env, **({'FAKE_SSH_MODE': mode} if mode else {})}):
                 t = D._translator()
 
-                def index(folders, base, outcome):      # scratch=(): this /tmp fixture is listed like real work
-                    return D.index_page.build({'tok': {**bundle, **outcome}}, folders, base=base, now=time.time(),
-                                              t=t, scratch=())
+                def index(folders, base, outcome):
+                    return D.index_page.build({'tok': {**bundle, **outcome}}, folders, base=base, now=time.time(), t=t)
                 result = D.copy_to_laptop(laptop, bundle, self.page, files, index=index)
             self.assertEqual(result.get('index', {}).get('state'), 'written', result)
             page = listed.read_text(encoding='utf-8')

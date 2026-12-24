@@ -345,7 +345,7 @@ requested tests. An optional second look is a short check that keeps no record (
 | One reversible local completion unit in the current Git worktree, including a small feature with its tests and README | read → edit → check → reply | automatic record; no start/finish round trip |
 | Explicit direct source change needing preparation | `compose --start --shape direct --field <field> --prompt-file <task>` | isolated worktree, inline node, dispatch depth 0 |
 | One reversible local completion unit already made in place | `compose --shape direct --field <field>` | records the in-place change as an inline node |
-| New work whose direction is clear | `compose --start --shape solo\|team --field <field> [--capability <kind>] --prompt-file <task>` | opened directly; a sign may add the one advice line below |
+| New work whose direction is clear | `compose --start --shape solo\|team --field <field> [--capability <kind>] --prompt-file <task>` | opened directly |
 | Other new work (more than one reading is plausible) | `compose --start --prompt-file <task>` | framed; frame proposes the smallest route and the existing interview confirms it |
 
 Handing one read-only job, or collecting material into its own folder (`material/*`), to another worker opens that unit as a route of its own, with no owner
@@ -446,27 +446,15 @@ scope. Use the decided shape explicitly; a person-named
 stage list uses `--shape team --capability <kind> --graph <stage,…>`.
 An approved role a sealed team route has no slot for (another `unit_choices` unit) opens this way from that node on with `--parent-cycle`; the `correct` receipt prints the filled command as `new_role_route` (OPERATIONS §5.10a).
 
-**Direction advice.** Where the request shows a sign that settling the direction
-first is worth it — a protected path (`core/`, `capabilities/`, `roles/`,
-`spec/`, a PRD), two or more adapters, or a spec or ship kind — the `[경로]` card of a `solo` or `team` route adds
-one line, `방향 잡기 권함: <reason>` (`Direction check advised: <reason>` in
-English), and the receipt's stderr one machine line, `frame_advice=<reason>`.
-It is advice only: nothing blocks, no input is required, and the route is open
-whether or not the session follows it; `--explain` shows the line before the
-route starts. These are the signs the frame width
-already reads (`route_plan.frame_signals`); a unit route, `direct`, a framed
-route and a route made from a proposal get no advice.
-For design or research, an existing project file named in the request also
-brings `result-path` advice regardless of frame width. When the request asks the
+For design or research, the `[경로]` card adds one line when the request names an
+existing project file, and the receipt's stderr one machine line, `result-path=<path>`. When the request asks the
 result to replace existing project files, open the route with `--replace <path>`
 for each; the completion receipt then prints the apply task for exactly those files.
 
 **Screen first.** Development that changes what the person sees (layout,
 color, wording, the order of lines) shows a mockup before it opens, and opens
 from the mockup the person chose. The opening session judges whether the screen
-changes. When the request plainly names a screen change and no chosen mockup
-arrives with it, the development route's card adds one advice line saying so —
-advice only: the judgment stays with the opening session and nothing is blocked.
+changes, and nothing is blocked.
 A small fix handled inline (one line of screen
 wording, read→edit→check→reply) is not covered by this default. A change in one or two places: the opening
 session draws one mockup (one HTML page) itself. A larger change: open a design
@@ -1294,12 +1282,17 @@ counted as `unknown`, and one whose started turn or step left no count makes
 the total `at least`; the line shows token counts, not a share of a plan), the
 owner harness and model that ran when they differ from the requested owner, what
 changed, what was checked, what stayed
-unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), nodes closed without an independent review, and the
+unverified or remains (led by the plan's `later` results, on every leg's summary, and the unmet or unconfirmed `done_when` items read from the items files of the owner report and the verification stage (`qa/test`), where an item the file leaves out or marks `unknown`, or a malformed file, is unconfirmed), for committed code whether an independent review is still called for (passed inside the
+work; not run, up to 50 product lines made on the deep or top tier's own model; otherwise none yet, with the count; after a
+review that passed on the same branch, only the lines changed since it), the
+command that gives this same work a fix, nodes closed without an independent review, and the
 artifact path, in the shared UI-text catalog's language (English by default,
 Korean when declared). Section meaning, rather than ordinal numbers, capability
 or filename, determines its summary field. Mixed or unknown headings stay
-unclassified and linked to the report; missing extracted checks or remaining
-work mean unknown, not absent. Existing report formats remain valid. The Claude
+unclassified and linked to the report; a field the report does not state adds no
+line, which means unknown, not absent. A section whose title names something left undone,
+unknown or handed over (`재지 못한 것`, `정리 · 남은 것`, `Not verified`) is shown without
+changing the result, and a result that points at lines below with none there says to read the report. Existing report formats remain valid. The Claude
 wake receipt, Codex queue item, and OpenCode carrier preserve this text for
 agent context and record keeping; it does not change the short first-close
 contract above.

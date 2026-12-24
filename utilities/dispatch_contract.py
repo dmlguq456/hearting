@@ -122,7 +122,7 @@ from dispatch_contract_base import (  # noqa: F401
     REVIEW_OUTPUT_BINDING_SCHEMA_VERSION, REVIEW_POST_CLAIM_METADATA_KEYS,
     ReviewAdmissionCleanup, ReviewHolderDisposition, ROUTE_IDENTITY_METADATA_KEYS,
     review_input_producer_id, route_state_next_action, ROUTE_STATE_REFUSAL_REASONS,
-    row_has_attempt, row_is_subsession,
+    line_may_hold, row_has_attempt, row_is_subsession,
     sealed_launch_home, SealedForegroundOutcome, SESSION_CHAIN_ID_RE,
     SOURCE_LINEAGE_ROW_FIELD_KEYS, source_lineage_row_fields, STANDARD_PLUS_INTENSITIES,
     SUBSESSION_ID_RE, SUPERVISOR_LEASE_KIND, SUPERVISOR_LEASE_NONCE_RE,
@@ -368,6 +368,8 @@ def ensure_terminal_claim_absent(jobs: str | Path, route_id: str,
     # caller's jobs lock instead of probing a child-named fence that cannot exist.
     identities = {owner_attempt_id}
     for line in registry_file_lines(jobs, errors="strict"):
+        if not line_may_hold(line, owner_attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -460,9 +462,10 @@ def _commit_launch_preparation(jobs, fresh, prepared, *, parent_binding, preclai
     index, current_fields, current_meta = _launch_row(
         fresh, metadata["attempt_id"], reason=f"attempt-{phase}-row-not-unique")
     _launch_local_fences(jobs, current_meta, routes)
+    parsed = _RegistryParse()  # the two readings share almost every row
     if (_launch_row_value(current_fields) != _launch_row_value(fields)
-            or not _dependencies_kept(jobs, _launch_dependencies(lines, fields, (preclaim,), reads),
-                                      _launch_dependencies(fresh, fields, (preclaim,), reads))):
+            or not _dependencies_kept(jobs, _launch_dependencies(lines, fields, (preclaim,), reads, parsed),
+                                      _launch_dependencies(fresh, fields, (preclaim,), reads, parsed))):
         raise DispatchContractError(f"attempt-{phase}-identity-changed", metadata["attempt_id"])
     if parent_binding is not None:
         # A parent can exit while we wait for jobs.lock even when its row is
@@ -802,7 +805,7 @@ def claim_attempt_row(
         row, replacement = replacement_row(jobs, lines, row)
         fields = row.split("\t")
         metadata = parse_registry_metadata(fields[5])
-        existing = [list(entry[0]) for entry in parsed.rows(lines)
+        existing = [list(entry[0]) for entry in parsed.naming(lines, attempt_id)
                     if entry is not None and entry[1].get("attempt_id") == attempt_id]
         from review_input import validate_launch
         if mutation_precheck is not None:
@@ -864,13 +867,14 @@ def _commit_attempt_row(
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         lines = registry_file_lines(jobs)
-        rows = parsed.rows(lines)
+        # Every look below names what it wants, so only rows carrying that text are parsed.
+        own_rows = parsed.naming(lines, attempt_id)
         # Arbitrary external callbacks have already run. Pin their input and
         # the prepared lineage, then run only fresh local census/fence checks.
         _launch_local_fences(jobs, row_metadata, cancellation_routes, registration=True)
         # A terminal writer or a legacy launcher may win during preparation.
         # Preserve idempotent False for that exact work, including close races.
-        for entry in rows:
+        for entry in own_rows:
             if entry is not None and entry[1].get("attempt_id") == attempt_id:
                 fields, metadata = entry
                 if (_immutable_attempt_identity(fields) == _immutable_attempt_identity(row_fields)
@@ -889,14 +893,14 @@ def _commit_attempt_row(
         # consumes markers. Recheck the same conflict policy at actual claim,
         # including an observation arriving after the coordinator's preview.
         if launch and row_metadata.get("session_chain_id"):
-            for entry in rows:
+            for entry in parsed.naming(lines, row_metadata["session_chain_id"]):
                 if entry is None:
                     continue
                 prior = entry[1]
                 if (prior.get("session_chain_id") == row_metadata["session_chain_id"]
                         and terminal_conflict_pending(prior)):
                     raise DispatchContractError("terminal-evidence-conflict", prior.get("attempt_id", ""))
-        for index, entry in enumerate(rows):
+        for index, entry in enumerate(own_rows):
             if entry is not None and entry[1].get("attempt_id") == attempt_id:
                 fields, metadata = list(entry[0]), entry[1]
                 validate_attempt_metadata(metadata)
@@ -925,7 +929,7 @@ def _commit_attempt_row(
                 _atomic_registry_replace(jobs, lines)
                 return True
         if exclusive_metadata:
-            for entry in rows:
+            for entry in parsed.naming(lines, *exclusive_metadata.values()):
                 if entry is None:
                     continue
                 metadata = entry[1]
@@ -936,7 +940,7 @@ def _commit_attempt_row(
             replacement_attempts = set()
             interrupted_unit_turns = set()
             taken_over = set()
-            for entry in rows:
+            for entry in parsed.naming(lines, *exclusive_live_metadata.values()):
                 if entry is None:
                     continue
                 fields, metadata = entry

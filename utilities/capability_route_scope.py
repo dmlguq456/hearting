@@ -199,61 +199,6 @@ def compose_campaign_summaries(artifact_root):
 CWD_CAMPAIGN_SCAN_ROUTES = 100
 CWD_CAMPAIGN_KEYS_SHOWN = 3
 _CAMPAIGN_ROWS_UNSET = object()
-_ROUTE_FILES_MEMO = {}
-
-
-def _scan_route_files(directory):
-    """Every `rt-*.json` in `directory` as `(mtime, path)`, newest first, capped."""
-    with os.scandir(directory) as entries:
-        found = [(entry.stat().st_mtime, entry.path) for entry in entries
-                 if entry.name.startswith("rt-") and entry.name.endswith(".json")]
-    found.sort(reverse=True)
-    return found[:CWD_CAMPAIGN_SCAN_ROUTES]
-
-
-def _route_files_newest(artifact_root):
-    """An artifact root's route files, newest first (at most `CWD_CAMPAIGN_SCAN_ROUTES`).
-
-    `cwd_campaign_keys` and `prior_failed_work` share this one list within a process, so a
-    compose stats the folder once, not once per reader. The memo is keyed by the routes
-    directory's own stat signature: unchanged directory, same list object; additions merge
-    by statting only the new files (a compose's own route file included); a removal or any
-    other change rescans. The scan rule and the readers' results are unchanged."""
-    directory = canonical_routes_dir(artifact_root)
-    key = str(Path(artifact_root).resolve())
-    try:
-        info = os.stat(directory)
-        signature = (info.st_ino, info.st_mtime_ns, info.st_size)
-    except OSError:
-        signature = None
-    cached = _ROUTE_FILES_MEMO.get(key)
-    if cached is not None and signature is not None and cached[2] == signature:
-        return cached[0]
-    try:
-        with os.scandir(directory) as entries:
-            names = {entry.path for entry in entries
-                     if entry.name.startswith("rt-") and entry.name.endswith(".json")}
-    except OSError:
-        return cached[0] if cached else ()
-    if cached is not None and signature is not None and not (cached[1] - names):
-        merged = list(cached[3])
-        for path in names - cached[1]:
-            try:
-                merged.append((os.stat(path).st_mtime, path))
-            except OSError:
-                continue
-        merged.sort(reverse=True)
-        pairs = tuple(merged[:CWD_CAMPAIGN_SCAN_ROUTES])
-        files = tuple(Path(path) for _, path in pairs)
-        _ROUTE_FILES_MEMO[key] = (files, frozenset(names), signature, pairs)
-        return files
-    try:
-        pairs = tuple(_scan_route_files(directory))
-    except OSError:
-        return cached[0] if cached else ()
-    files = tuple(Path(path) for _, path in pairs)
-    _ROUTE_FILES_MEMO[key] = (files, frozenset(names), signature, pairs)
-    return files
 
 
 def cwd_campaign_keys(artifact_root, cwd, rows=_CAMPAIGN_ROWS_UNSET):
@@ -265,11 +210,17 @@ def cwd_campaign_keys(artifact_root, cwd, rows=_CAMPAIGN_ROWS_UNSET):
     if not active:
         return []
     here, keys = os.path.realpath(str(cwd)), []
-    for path in _route_files_newest(artifact_root):
+    try:
+        with os.scandir(canonical_routes_dir(artifact_root)) as entries:
+            files = sorted((entry for entry in entries if entry.name.startswith("rt-") and entry.name.endswith(".json")),
+                           key=lambda entry: entry.stat().st_mtime, reverse=True)[:CWD_CAMPAIGN_SCAN_ROUTES]
+    except OSError:
+        return []
+    for path in files:
         if len(keys) >= CWD_CAMPAIGN_KEYS_SHOWN:
             break
         try:
-            route = json.loads(path.read_text(encoding="utf-8"))
+            route = json.loads(Path(path.path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         key = route.get("campaign_key") if isinstance(route, dict) else None
@@ -577,8 +528,6 @@ def compose_decision_lines(route, non_git_decision=None, t=None):
         legs = len(RP.frame_legs(route))
         lines = ["  " + t("route.intensity.framed", requested=requested or "default", legs=legs,
                            bootstrap=route["effective_intensity"], source=source)]
-    if source == "shape-default" and shape != "framed" and not unit_route:
-        lines.append("  " + t("route.intensity.hint"))
     capability = basis.get("compose-capability", {})
     if capability.get("source") == "compose-default":
         lines.append("  " + t("route.capability.compose_default", capability=route['capability']))
@@ -646,25 +595,14 @@ def _compose_field_line(route):
     return f"  field {field} ({source})\n" if field else ""
 
 
-def _is_hearting_checkout(path) -> bool:
-    """Whether `path` is a checkout of Hearting itself (a linked worktree included).
-
-    The advice below names Hearting's own protected paths (`core/`, `capabilities/`,
-    `roles/`, a PRD) and its own spec/ship kinds. In another project those names are
-    ordinary directories, and the ship kind is always a sign, so the line was noise
-    there. Three files every Hearting checkout carries decide it; nothing is read from
-    the project's own records."""
-    try:
-        root = Path(path).resolve()
-    except (OSError, TypeError, ValueError):
-        return False
-    return all((root / marker).is_file() for marker in
-               ("utilities/capability-route.py", "core/WORKFLOW.md", "capabilities/README.md"))
-
-
-def _result_path_advice(route):
-    if route.get("capability") not in ("autopilot-design", "autopilot-research"):
-        return []
+def result_path(route) -> str | None:
+    """The first existing project file a design or research request names, for the one line that says how its
+    result can replace that file. The line decides nothing: the route is open either way. `direct`, a framed
+    route, a route made from a proposal and one that carries its own frame legs settle this elsewhere."""
+    if (route.get("capability") not in ("autopilot-design", "autopilot-research")
+            or (route.get("selection") or {}).get("shape") not in ("solo", "staged")
+            or route.get("route_plan") or ROUTE_PLAN.frame_legs(route)):
+        return None
     text = (route.get("work_request") or {}).get("text") or ""
     pattern = r"(?<![\w/.-])[\w.-]+(?:/[\w.-]+)+\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_/])"
     for match in list(re.finditer(pattern, text))[:3]:
@@ -673,132 +611,10 @@ def _result_path_advice(route):
             continue
         try:
             if stat.S_ISREG((Path(route["cwd"]) / path).lstat().st_mode):
-                return [("result-path", path)]
+                return path
         except (OSError, KeyError, TypeError, ValueError):
             continue
-    return []
-
-
-SCREEN_WORDS_KO = ("화면", "레이아웃", "버튼", "목업", "스크린")
-SCREEN_WORDS_EN = {"screen", "layout", "button", "mockup", "wireframe", "ui"}
-
-
-def screen_advice(route) -> bool:
-    """Whether this development route's request plainly changes a screen, for one card line.
-
-    Advice only -- the route opens either way. Narrow on purpose: a screen word in the request
-    text, no chosen mockup arriving with it, and the development kind (`autopilot-code`'s only
-    mode is `dev`). A design route carries its own mockup step, and `--chosen` already settled it."""
-    if not isinstance(route, dict) or route.get("capability") != "autopilot-code" or route.get("chosen"):
-        return False
-    text = (route.get("work_request") or {}).get("text") or ""
-    if any(word in text for word in SCREEN_WORDS_KO):
-        return True
-    return bool(set(re.findall(r"[A-Za-z]+", text.lower())) & SCREEN_WORDS_EN)
-
-
-def _prior_fail_jobs():
-    """The registry compose reads, by the same naming places the receipts use, or None."""
-    try:
-        named = os.environ.get("AGENT_DISPATCH_JOBS")
-        if named:
-            return Path(named)
-        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
-        return resolve_dispatch_state_root(resolve_agent_home(), environ=os.environ) / "jobs.log"
-    except Exception:  # noqa: BLE001 -- unreadable means no advice, never a refused compose
-        return None
-
-
-def prior_failed_work(route):
-    """`(route_id, correction_command)` of the immediately preceding work in this folder when it
-    ended FAIL and was not yet continued, else None. Advice only -- compose proceeds either way.
-
-    Judged only from what compose already reads: the newest route files sealed for this `cwd`
-    in the artifact root (the scan `cwd_campaign_keys` makes) and their registry rows. Anything
-    unreadable, a still-open or passing predecessor, an already-continued one, or a unit route
-    being composed answers None without a line."""
-    try:
-        if not isinstance(route, dict) or route.get("capability") == TOPO.UNIT_CAPABILITY:
-            return None
-        root, cwd, mine = route.get("artifact_root"), route.get("cwd"), route.get("route_id")
-        if not root or not cwd:
-            return None
-        here = os.path.realpath(str(cwd))
-        prior = None
-        for path in _route_files_newest(root):
-            try:
-                candidate = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if (not isinstance(candidate, dict) or candidate.get("route_id") == mine
-                    or candidate.get("capability") == TOPO.UNIT_CAPABILITY
-                    or not isinstance(candidate.get("cwd"), str)
-                    or os.path.realpath(candidate["cwd"]) != here):
-                continue
-            prior = candidate
-            break
-        if prior is None:
-            return None
-        jobs = _prior_fail_jobs()
-        if jobs is None or not Path(jobs).is_file():
-            return None
-        from dispatch_registry_cache import registry_view
-        records = registry_view(Path(jobs)).route_alias_candidates(prior.get("route_id"),
-                                                                   prior.get("route_hash"))
-        latest_by_attempt = {}
-        for record in records:
-            meta = record.completion_metadata()
-            if meta.get("attempt_id"):
-                latest_by_attempt[meta["attempt_id"]] = (record.order, meta)
-        owners = [(order, meta) for order, meta in latest_by_attempt.values()
-                  if meta.get("worker_type") == "owner"
-                  and (meta.get("owner_route_id") or meta.get("route_id")) == prior.get("route_id")]
-        if not owners:
-            return None
-        _, latest = max(owners)
-        attempt = latest["attempt_id"]
-        if latest.get("failure_class") != "fail" and latest.get("note") != "dead-worker-fail":
-            return None
-        continued = any(meta.get(key) == attempt for _, meta in latest_by_attempt.values()
-                        for key in ("continues_attempt_id", "replacement_original_attempt_id",
-                                    "automatic_retry_of"))
-        if continued:
-            return None
-        from parent_next_directive import correction_command
-        return prior["route_id"], correction_command(attempt, jobs, agent_home=ROOT)
-    except Exception:  # noqa: BLE001 -- an unjudged predecessor simply gets no advice line
-        return None
-
-
-def frame_advice(route) -> list:
-    """`[(kind, detail), ...]`: why a directly opened `solo` or `staged` route may be worth a frame first.
-
-    Advice only -- the route opens either way, and nothing reads this to allow or refuse anything.
-    It reuses the signals the frame width already reads (`route_plan.frame_signals`). A part's start
-    approval is not one: the card already shows it and the approval itself stops that step. A framed route, a route made from a proposal (its direction was
-    settled), a route that carries its own frame legs, a unit route and the inline `direct` shape get none.
-    Protected-path and spec/ship signals stay inside a Hearting checkout; an existing
-    result path in a design or research request also receives advice elsewhere."""
-    selection = route.get("selection") or {}
-    if (selection.get("shape") not in ("solo", "staged") or route.get("route_plan")
-            or route.get("capability") in (ROUTE_PLAN.CAPABILITY, TOPO.UNIT_CAPABILITY)
-            or ROUTE_PLAN.frame_legs(route)):    # a preset that carries its own frame settles the direction itself
-        return []
-    result_advice = _result_path_advice(route)
-    if not _is_hearting_checkout(route.get("cwd")):
-        return result_advice
-    text = (route.get("work_request") or {}).get("text") or ""
-    # The path pattern runs to the next space, so a Korean particle ("core/x.md의") rides along; drop it.
-    signals = [(kind, re.sub(r"[가-힣]+$", "", detail) if kind == "protected-path" else detail)
-               for kind, detail in ROUTE_PLAN.frame_signals(text, route.get("capability"))]
-    return signals + result_advice
-
-
-def frame_advice_reason(signals, t=None) -> str:
-    """The one-line reason for `signals`, in the operator's language (`t`) or machine form (no `t`)."""
-    if t is None:
-        return ",".join(f"{kind}:{detail}" for kind, detail in signals)
-    return " · ".join(t("route.advice." + kind, detail=detail) for kind, detail in signals)
+    return None
 
 
 def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
@@ -874,14 +690,9 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
                           origin=observed['confirmation']['origin'])
     for answer in observed["pre_execution_answers"]:
         card += f"\n  {answer['question']}. {answer['name']}: {answer['answer']}"
-    advice = frame_advice(route)
-    if advice:  # advice only: the route is already open, whatever the session does with it
-        card += "\n  " + t("route.card.frame_advice", reason=frame_advice_reason(advice, t))
-    prior_fail = prior_failed_work(route)
-    if prior_fail:  # advice only: continuing that work is offered, composing this one proceeds
-        card += "\n  " + t("route.card.prior_fail", route_id=prior_fail[0], command=prior_fail[1])
-    if screen_advice(route):  # advice only: the opening session still judges the screen change
-        card += "\n  " + t("route.card.screen_advice")
+    replaces = result_path(route)
+    if replaces:
+        card += "\n  " + t("route.advice.result-path", detail=replaces)
     if framed:
         pair = len([n for n in route.get("nodes", []) if _frame_node(n)]) == 2
         card += ("\n  " + t("route.card.frame_proposes")

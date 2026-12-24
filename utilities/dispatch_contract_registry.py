@@ -29,7 +29,7 @@ from dispatch_contract_base import (
     ATTEMPT_CANCELLATION_QUIESCENCE_RECEIPT, ATTEMPT_DESCENDANT_PROOF,
     ATTEMPT_MUTABLE_METADATA, ATTEMPT_TERMINAL_EVIDENCE_KEYS, DispatchContractError,
     FOREGROUND_OUTCOME_KEYS, FOREGROUND_OUTCOME_SOURCE, foreground_review_eligible,
-    GROUP_REAP_PROOF, parse_registry_metadata, QuiescenceProof, ROUTE_IDENTITY_METADATA_KEYS,
+    GROUP_REAP_PROOF, line_may_hold, parse_registry_metadata, QuiescenceProof, ROUTE_IDENTITY_METADATA_KEYS,
     SealedForegroundOutcome,
 )
 
@@ -79,6 +79,13 @@ class _RegistryParse:
                 parsed[line] = entry
             out.append(entry)
         return out
+
+    def naming(self, lines, *values):
+        """``rows(lines)`` for a look that wants rows holding every one of ``values``: a line that
+        cannot hold them keeps its place as None and is not parsed."""
+        for value in values:
+            lines = [line if line_may_hold(line, value) else "" for line in lines]
+        return self.rows(lines)
 
 
 def _immutable_attempt_identity(fields: list[str]) -> tuple[object, ...]:
@@ -411,6 +418,8 @@ def _foreground_row(
 ) -> list[tuple[int, list[str], dict[str, str]]]:
     matches: list[tuple[int, list[str], dict[str, str]]] = []
     for index, line in enumerate(lines):
+        if not line_may_hold(line, attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue

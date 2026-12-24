@@ -3634,8 +3634,10 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
             return 69, refusal
         labels = _unit_memory_labels(path, leg)
         unit_label = next((label for label in labels if label.startswith("unit:")), None)
+        import review_seen
         kept = UC.submit(jobs, route["route_id"], text, request_id,
-                         source_session=route_authority.correction_source_session(), unit=unit_label)
+                         source_session=route_authority.correction_source_session(), unit=unit_label,
+                         seen=review_seen.read_turn(text, route) if leg.get("unit") in review_seen.UNITS else None)
     except DispatchContractError as exc:
         if getattr(exc, "retry_when", None):   # an unreadable seat lineage: the same command, once it reads again
             return 69, {"state": "not-admitted", "reason": exc.reason, "retry_when": exc.retry_when,
@@ -3705,6 +3707,11 @@ def _correction_source(route):
     lineage = verified_route_lineage(route) if route.get("continuation_contract_version") == 1 else [route]
     return next((row for row in lineage if any(
         node.get("id") == CORRECTION_NODE and node.get("dispatch_depth") == 2 for node in row.get("nodes") or [])), None)
+
+
+def takes_correction(route) -> bool:
+    """Whether `correct` gives this work another round once its owner closed it PASS (`correct_owner_route`)."""
+    return follow_up_owner_route(route) or _correction_source(route) is not None
 
 
 def _corrections_of(route) -> list:

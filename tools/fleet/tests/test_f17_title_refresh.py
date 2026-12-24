@@ -62,7 +62,7 @@ class _ConfigHomeMixin:
             "AGENT_MODEL_GOVERNOR_ROOT", "HARNESS_CAPACITY_SCORES",
             "HARNESS_CAPACITY_BIAS", "DISPATCH_DEFAULTS_CONFIG",
             "AGENT_DISPATCH_JOBS", "AGENT_DISPATCH_ATTEMPT_ID",
-            "HEARTING_WORKER_HOME",
+            "FLEET_TITLE_ATTEMPT_ID", "HEARTING_WORKER_HOME",
         )}
         os.environ["AGENT_HOME"] = _REPO_ROOT
         os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(self._tmp.name, "claude")
@@ -758,6 +758,33 @@ class StormGuardTest(_ConfigHomeMixin, unittest.TestCase):
             self.assertTrue(rt.maybe_spawn("claude", "native-session", str(source)))
             self.assertEqual(spawn.call_args.kwargs["attempt_admission"], attempt)
             self.assertEqual(spawn.call_args.kwargs["worker_home"], str(home))
+
+    def test_spawned_helper_env_drops_attempt_tag_and_carries_new_name(self):
+        # The helper is Hearting's own follow-up work, not the finished
+        # attempt's descendant: carrying AGENT_DISPATCH_ATTEMPT_ID made the
+        # closure quiescence check refuse its first attempt while the helper
+        # was alive. The attempt name travels under its own env name instead,
+        # and an inherited tag is dropped even when no admission is carried.
+        os.environ["AGENT_DISPATCH_ATTEMPT_ID"] = "att-inherited-parent"
+        captured = []
+
+        def fake_popen(argv, **kwargs):
+            captured.append(kwargs)
+            return object()
+
+        with mock.patch.object(rt.subprocess, "Popen", side_effect=fake_popen):
+            self.assertTrue(rt._maybe_spawn_unadmitted(
+                "claude", "helper-env-admitted", self.transcript,
+                attempt_admission="att-admitted-helper",
+                worker_home="/tmp/helper-home"))
+            self.assertTrue(rt._maybe_spawn_unadmitted(
+                "claude", "helper-env-unadmitted", self.transcript))
+        self.assertEqual(len(captured), 2)
+        self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID", captured[0]["env"])
+        self.assertEqual(captured[0]["env"].get("FLEET_TITLE_ATTEMPT_ID"),
+                         "att-admitted-helper")
+        self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID", captured[1]["env"])
+        self.assertNotIn("FLEET_TITLE_ATTEMPT_ID", captured[1]["env"])
 
     def test_provider_process_holds_home_admission_until_transcript_read_finishes(self):
         from dispatch_attempt_reference import admission

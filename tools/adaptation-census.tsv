@@ -129,6 +129,7 @@ shared-utility-deferred	recovery_history.py
 shared-utility-deferred	report_verification_projection.py
 shared-utility-deferred	resource_resume.py
 shared-utility-deferred	review_input.py
+shared-utility-deferred	review_seen.py
 shared-utility-deferred	retained_review_completion.py
 shared-utility-deferred	review_watchdog.py
 shared-utility-deferred	session_resume.py
@@ -301,6 +302,7 @@ utility-deferred	dispatch_harvest.test.py
 utility-deferred	dispatch_headless_main.py
 utility-deferred	dispatch_launch_tuple.py
 utility-deferred	dispatch_launch_evidence.py
+utility-deferred	dispatch_launch_row_parse.test.py
 utility-deferred	dispatch_lifecycle.py
 utility-deferred	foreground_activity.py
 utility-deferred	dispatch_lifecycle.test.py

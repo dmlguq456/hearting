@@ -5608,9 +5608,9 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
 def _ordinary_receiver_guidance():
     return notice_text.text(
         "notice.peer.ordinary",
-        "Peer request: do the requested work now; an acknowledgement alone is not completion. "
-        "Reply once with the result (notices need no reply). If part must wait, say so in one line "
-        "and keep working on it in this turn or the registered continuation.")
+        "A message from another session. If it asks for work, do that work and reply once with the "
+        "result; an acknowledgement alone is not completion. If it only informs, go on with your own "
+        "work without replying.")
 
 
 def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):

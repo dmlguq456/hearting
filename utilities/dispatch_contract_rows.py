@@ -33,7 +33,7 @@ from dispatch_contract_base import (
     _cancellation_quiescence_receipt_record, _delivery_intent_values,
     _has_persisted_process_identity, _MODULE_ROOT, _updated_attempt_metadata,
     ATTEMPT_DESCENDANT_PROOF, GROUP_REAP_PROOF, attempt_row_never_started, DispatchContractError, end_with_test,
-    foreground_review_eligible, governance_environment, parse_registry_metadata,
+    foreground_review_eligible, governance_environment, line_may_hold, parse_registry_metadata,
     row_has_attempt, SealedForegroundOutcome,
 )
 
@@ -1361,6 +1361,8 @@ def annotate_attempt_row(jobs: Path, attempt_id: str, values: dict[str, str]) ->
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue

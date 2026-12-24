@@ -458,35 +458,53 @@ def _sha_path(
     except RuntimeError:
         digest.update(b"C\0" + label.encode() + b"\0")
         return
+    kind = "link" if path.is_symlink() else "file" if path.is_file() else "dir" if path.is_dir() else ""
+    _sha_entry(os.fspath(path), resolved_key, kind, digest, label, stack, skip)
+
+
+def _sha_entry(
+    path: str, resolved_key: str, kind: str, digest: "hashlib._Hash", label: str, stack: set, skip,
+) -> None:
+    """One `_sha_path` node whose resolved path and kind are already known.
+
+    A directory entry that is not a link resolves to its parent's resolved path plus its name, and
+    the listing already says its kind, so only links are resolved: a release tree holds thousands of
+    plain files, and resolving each one was most of the digest's time.
+    """
     if resolved_key in stack:
         digest.update(b"C\0" + label.encode() + b"\0")
         return
     stack.add(resolved_key)
-    if path.is_symlink():
+    if kind == "link":
         digest.update(b"L\0" + label.encode() + b"\0" + os.readlink(path).encode())
-        try:
-            target = path.resolve(strict=False)
-        except RuntimeError:
-            digest.update(b"C\0" + label.encode() + b"\0")
-            stack.remove(resolved_key)
-            return
+        target = Path(resolved_key)  # where the link leads: already resolved for the cycle check
         if target.exists():
             _sha_path(target, digest, label + "@target", stack)
-        stack.remove(resolved_key)
-        return
-    if path.is_file():
+    elif kind == "file":
         digest.update(b"F\0" + label.encode() + b"\0")
-        with path.open("rb") as handle:
+        with open(path, "rb") as handle:
             for chunk in iter(lambda: handle.read(65536), b""):
                 digest.update(chunk)
-        stack.remove(resolved_key)
-        return
-    if path.is_dir():
+    elif kind == "dir":
         digest.update(b"D\0" + label.encode() + b"\0")
-        for child in sorted(path.iterdir(), key=lambda item: item.name):
-            if child.name in _IGNORE_NAMES or (skip is not None and skip(child)):
+        with os.scandir(path) as listing:
+            children = sorted(listing, key=lambda item: item.name)
+        for child in children:
+            if child.name in _IGNORE_NAMES or (skip is not None and skip(Path(child.path))):
                 continue
-            _sha_path(child, digest, f"{label}/{child.name}", stack, skip)
+            child_label = f"{label}/{child.name}"
+            if child.is_symlink():
+                child_kind = "link"
+                try:
+                    child_key = str(Path(child.path).resolve(strict=False))
+                except RuntimeError:
+                    digest.update(b"C\0" + child_label.encode() + b"\0")
+                    continue
+            else:
+                child_kind = ("file" if child.is_file(follow_symlinks=False)
+                              else "dir" if child.is_dir(follow_symlinks=False) else "")
+                child_key = os.path.join(resolved_key, child.name)
+            _sha_entry(child.path, child_key, child_kind, digest, child_label, stack, skip)
     stack.remove(resolved_key)
 
 
