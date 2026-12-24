@@ -3775,6 +3775,79 @@ class PastHandOverTests(PastRecords):
         self.set_cairn()
         self.assertEqual((self.verdicts(self.earlier()), self.calls()), ({'now': 'not-sent:being-handed'}, []))
 
+    def handed_meanwhile(self, *, as_folder=False, copying=True) -> dict[str, str]:
+        """The verdicts of a run during whose first call the second listed page is rewritten and handed over as usual.
+
+        That hand-over is still copying to the laptop when the run goes on (`copying`), or done. Whatever the run
+        makes of the page, Cairn must hold the new words once, as that hand-over says them.
+        """
+        self.set_cairn(laptop_copy='keep')
+        self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
+        flags, page = self.base / 'flags', self.page('second')
+        flags.mkdir()
+        self.hand(self.page('first'), 'first')
+        listed = self.hand(page, 'second', page=True)
+
+        def start(*args, code):
+            command = self.start_show(*args, disk='py:' + code)
+            self.addCleanup(command.communicate)
+            self.addCleanup(command.kill)
+            return command
+
+        def until(name):
+            deadline = time.monotonic() + 30
+            while not (flags / name).exists():
+                self.assertLess(time.monotonic(), deadline, name)
+                time.sleep(0.02)
+
+        run = start('--earlier', '--json', code="real = C.call\n"
+                    "def call(*args):\n    touch('sending'); wait_for('go')\n    return real(*args)\nC.call = call")
+        until('sending')
+        self.make_page(page, 'second, rewritten', 'new words')
+        usual = start(str(page if as_folder else page / 'index.html'), code="real = D.copy_to_laptop\n"
+                      "def copy(*args, **kw):\n    touch('copying'); wait_for('release')\n    return real(*args, **kw)\n"
+                      "D.copy_to_laptop = copy")
+        until('copying')
+        if not copying:
+            (flags / 'release').touch()
+            said = usual.communicate(timeout=60)[0]
+        (flags / 'go').touch()
+        out, trouble = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, 0, out + trouble)
+        if copying:
+            (flags / 'release').touch()
+            said = usual.communicate(timeout=60)[0]
+        self.assertIn('  Received by the Cairn server — second, rewritten · v1', said)
+        self.assertEqual(sorted(self.sent()), ['first', 'second, rewritten'])
+        request, bundle = self.sent()['second, rewritten'], max(self.bundles().values(), key=lambda b: b['updated'])
+        self.assertGreater(bundle['updated'], listed['updated'])
+        self.assertEqual((request['handed']['at'], request['handed'].get('earlier'), len(self.calls())),
+                         (C._utc(int(bundle['updated'] * 1000)), None, 2))
+        return self.verdicts(json.loads(out))
+
+    def test_a_page_handed_over_while_others_are_sent_is_left_to_that_command(self):
+        self.assertEqual(self.handed_meanwhile(), {'first': 'send', 'second': 'not-sent:being-handed'})
+
+    def test_a_page_handed_over_as_its_folder_while_others_are_sent_is_left_to_that_command(self):
+        self.assertEqual(self.handed_meanwhile(as_folder=True), {'first': 'send', 'second': 'same'})
+
+    def test_a_page_handed_over_and_registered_while_others_are_sent_does_not_go_again(self):
+        self.assertEqual(self.handed_meanwhile(copying=False), {'first': 'send', 'second': 'registered'})
+
+    def test_a_page_rewritten_while_others_are_sent_says_its_source_changed(self):
+        self.set_cairn()
+        self.hand(self.page('first'), 'first')
+        self.hand(self.page('second'), 'second')
+        entry = self.reports / 'research' / 'second' / 'index.html'
+        rewrite = ("real = C.call\n"
+                   "def call(*args):\n"
+                   f"    open({str(entry)!r}, 'a').write('<p>more')\n"
+                   "    C.call = real\n"
+                   "    return real(*args)\n"
+                   "C.call = call")
+        self.assertEqual(self.verdicts(self.earlier(disk='py:' + rewrite)), {'first': 'send', 'second': 'send-changed'})
+        self.assertIs(self.sent()['second']['handed']['source_changed'], True)
+
     def test_a_refused_one_says_cairns_words_and_goes_again_at_the_next_run(self):
         self.hand(self.page('one'), 'one')
         self.set_cairn()

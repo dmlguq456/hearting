@@ -2409,6 +2409,29 @@ def _earlier_row(bundle: dict, cairn) -> tuple[dict, object]:
             lambda: cairn.hand_over(bundle, root, files, asked, show, sweep=False, earlier=True, source_changed=changed))
 
 
+def _earlier_now(state: Path, token: str, cairn) -> tuple[dict, dict, object]:
+    """One listed page as its records stand at this moment: the record, then as `_earlier_row`.
+
+    Read again for each page right before it goes: sending them all takes
+    minutes, another command may hand one of them over meanwhile, and what Cairn
+    once holds is not corrected. A page handed over as a file and as its folder
+    is two records of one source: the later hand-over stands for both, one going
+    on now too.
+    """
+    bundles = _handed(state, None)
+    place = next((i for i, bundle in enumerate(bundles) if bundle['token'] == token), None)
+    if place is None:
+        raise ShowError(f"{state / 'bundles.json'} cannot be read now; run the same command again")
+    row, send = _earlier_row(bundles[place], cairn)
+    if row['verdict'] in SENDS:
+        for later in bundles[:place:-1]:
+            if _same_page(later) == _same_page(bundles[place]):
+                stands = _earlier_row(later, cairn)[0]
+                if stands['verdict'] != 'not-sent' or stands['reason'] == 'being-handed':
+                    return bundles[place], {**row, 'verdict': 'same', 'same_as': later['id']}, None
+    return bundles[place], row, send
+
+
 def _verdict_text(verdict: str, reason: str | None, t) -> str:
     if verdict != 'not-sent':
         return t('show.earlier.' + verdict)
@@ -2439,28 +2462,21 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
         ('' if cairn.on else t('show.earlier.off', path=cairn.setting['path']))
     if off and not dry:
         raise ShowError(off + ' — ' + t('show.earlier.off_hint'))
-    bundles = _handed(state, ref)
-    plans = [_earlier_row(bundle, cairn) for bundle in bundles]
-    # One page handed over as a file and as its folder is two records of one source: the later one stands for both.
-    last = {}
-    for place, (bundle, (row, _)) in enumerate(zip(bundles, plans)):
-        if row['verdict'] != 'not-sent':
-            last[_same_page(bundle)] = place
+    listed = [bundle['token'] for bundle in _handed(state, ref)]
     rows, left = [], 0
 
     def say(text: str) -> None:
         if not as_json:
             print(text, flush=True)
 
-    if bundles:
-        say(t('show.earlier.head_dry' if dry else 'show.earlier.head', count=len(bundles)))
+    if listed:
+        say(t('show.earlier.head_dry' if dry else 'show.earlier.head', count=len(listed)))
     if off:
         say(off)
-    if not bundles:
+    if not listed:
         say(t('show.none'))
-    for place, (bundle, (row, send)) in enumerate(zip(bundles, plans)):
-        if row['verdict'] in SENDS and last[_same_page(bundle)] != place:
-            row, send = {**row, 'verdict': 'same', 'same_as': bundles[last[_same_page(bundle)]]['id']}, None
+    for token in listed:
+        bundle, row, send = _earlier_now(state, token, cairn)
         rows.append(row)
         if send and not dry:
             if cairn.inbox is not None and cairn.inbox.stalled:     # as for what waits: the next command goes on
@@ -2471,7 +2487,6 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
             placed = cairn.inbox is not None and info.get('reason') in ('inbox-waiting', 'inbox-paused')
             left += info.get('state') != 'accepted' and not placed
         say('  ' + _earlier_line(bundle, row, t))
-    counts = _tally(rows)
     projects = sorted({row['project'] for row in rows}, key=lambda p: (-sum(r['project'] == p for r in rows), p or ''))
     if as_json:
         def plain(rows):

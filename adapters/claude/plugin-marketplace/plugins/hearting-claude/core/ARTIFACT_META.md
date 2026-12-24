@@ -943,8 +943,10 @@ hash only another number of files or another size says so (`true`), and
 otherwise the field is left out. Title, project and what was done are read now by
 the rule of every hand-over; a project that rule does not give stays unknown. A
 page whose source is gone, that is too large or lies under a blocked folder is
-not sent, and its line says why; one another command is handing over at that
-moment is left to it. A page recorded both as a file and as its folder is one
+not sent, and its line says why. Each page is judged from its records as they
+stand right before it goes: one another command is copying to the laptop at that
+moment is left to that command, and one handed over and registered meanwhile
+does not go again. A page recorded both as a file and as its folder is one
 registration, of the later hand-over. Running it again goes on with what is
 left: a page whose last hand-over is registered is not sent again whatever
 became of its source, and a waiting one goes as its first request, word for
