@@ -4238,6 +4238,26 @@
    "en": "Context",
    "ko": "문맥 길이"
   },
+  "fleet.session_panel.goal_finished": {
+   "en": "Finished work {n}",
+   "ko": "끝난 작업 {n}"
+  },
+  "fleet.session_panel.goal_more": {
+   "en": "+{n} more",
+   "ko": "+{n} 더"
+  },
+  "fleet.session_panel.goal_none": {
+   "en": "none",
+   "ko": "없음"
+  },
+  "fleet.session_panel.goal_others": {
+   "en": "goals in other windows",
+   "ko": "다른 창의 목표"
+  },
+  "fleet.session_panel.goal_running": {
+   "en": "{n} running",
+   "ko": "도는 {n}"
+  },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
    "ko": "하단 행"

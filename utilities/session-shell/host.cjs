@@ -866,7 +866,8 @@ let routePopup=null;
 const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
 // 12-22: DISCUSSION, the record of the discussion with the person, is no section of the ←→ cycle, as RESULTS is none: a press on its box
 // opens it. It is read when it opens and again when the record changed (`refreshPopups`).
-const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory',DISCUSSION:'discussion'};
+// 12-24: GOAL is no section of the cycle either: a press on a heading of the work tab opens that goal's document with the work that finished for it.
+const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now',MEM:'memory',DISCUSSION:'discussion',GOAL:'goal'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
 // (12-22: the messages popup too, its entries the panel's own values (`panelView.messagesEntries`), nothing read for it.)
@@ -1076,9 +1077,12 @@ function tableTitle(kind){
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
   if(kind==='RESULTS')return [dim(label('popup_results','Finished results'))];
   if(kind==='SHELL'||kind==='SCHEDULED'||kind==='DISCUSSION')return [dim(kind)];
+  if(kind==='GOAL'){const goal=goalNamed(table?.open);return [dim('GOAL '),{text:String(goal?.end||'')}];}
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
+// The goal a heading's press names, as the panel holds it.
+function goalNamed(id){const g=panelModel.goals||{};return [...(Array.isArray(g.mine)?g.mine:[]),...(Array.isArray(g.others)?g.others:[])].find(x=>x&&x.id===id);}
 // `as read at 14:05 · reading again` (the words are the panel's; no time known: what follows the ` · `).
 function staleWords(stale){
   const failed=stale.failed===true,words=label(failed?'popup_shown_failed':'popup_shown_at',failed?'as read at {time} · could not read again':'as read at {time} · reading again');
@@ -1334,7 +1338,7 @@ function nowRows(t){
 function popupNow(){
   if(!popupShown())return null;
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
-  const names=table&&(table.kind==='RESULTS'||table.kind==='DISCUSSION')?[...sections(),table.kind]:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
+  const names=table&&(table.kind==='RESULTS'||table.kind==='DISCUSSION'||table.kind==='GOAL')?[...sections(),table.kind]:sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
@@ -1453,7 +1457,7 @@ function askTable(){
   const collect=!!t.collect;t.collect=false;
   const reuse=routeTable&&!collect&&t.readKey!==undefined&&t.readKey===(popupKeys.ROUTE??null);
   const ask=extra=>{
-    const asked={kind:POPUP_KIND[t.kind],columns,open:now?t.sel||'':t.open||'',page:!!t.page,rows:room,...(framedAsked?{framed:true}:{}),...(basisAsked?{basis:true,cwd:process.cwd(),basis_columns:width-4}:{}),
+    const asked={kind:POPUP_KIND[t.kind],columns,open:now?t.sel||'':t.open||'',page:!!t.page,rows:room,...(t.kind==='GOAL'?{goal:String(goalNamed(t.open)?.path||'')}:{}),...(framedAsked?{framed:true}:{}),...(basisAsked?{basis:true,cwd:process.cwd(),basis_columns:width-4}:{}),
       ...(status?{cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),own:ownFolder(),...extra}:{}),...(reuse?{reuse:true}:{})};
     if(!(now||routeTable)||t.noWorker)return readAction(asked,'popup',true);
     // The popup's own backend answers. A read it did not answer is made the one-shot way (and the popup reads
@@ -1784,11 +1788,12 @@ function openPopup(name,open='',page=false){
   if(name==='QUESTIONS'){table=null;block.enter(open);queueDisplay();return;}
   if(name==='STEWARD'){if(block.focused)block.leave();table=stewardTable();stewardAsk(table,'read');return;}
   const was=table,pageFirst=name==='ROUTE'&&page===true&&!!open;
+  if(name==='GOAL'&&!open)open=was?.kind===name?was.open:'';      // (its own name on the popup's bottom line)
   // The routes popup opens with the pressed route unfolded, else the most pressing one.
   if(name==='ROUTE'&&!open)open=String((rankedRoutes()[0]||{}).id||'');
   // A routes first screen (`stale`) is not carried over: the reopened popup picks its first screen again, so the
   // rows that are not a reading's own keep saying so. A route's page is not carried either (its rows are not a table's).
-  const carry=was?.kind===name&&!(name==='ROUTE'&&(was.stale||was.page||pageFirst))&&!(listed(name)&&was.listing);
+  const carry=was?.kind===name&&!(name==='GOAL'&&was.open!==open)&&!(name==='ROUTE'&&(was.stale||was.page||pageFirst))&&!(listed(name)&&was.listing);
   table={kind:name,rows:carry?was.rows:[],hits:[],scroll:0,open,follow:!!open&&!pageFirst,page:pageFirst,pageTop:pageFirst,routes:[],loaded:carry&&was.loaded,width:panelView.popupWidth(cols,tableKind(name)),
     ...(name==='NOW'?{sel:'',list:null,read:null,reveal:true,listScroll:0,loaded:false}:{}),
     // 11-21: the status popup's list screen state: the line chosen, the groups and items opened (by their own words).
@@ -2842,7 +2847,7 @@ function panelAction(action){
     const [,name,...rest]=action.split(':');
     // 12-18: RESULTS is no section of the ←→ cycle (the +N button opens it); it stands in the
     // sections line only while its own popup stands (popupNow).
-    if(SECTIONS.includes(name)||name==='RESULTS'||name==='DISCUSSION'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
+    if(SECTIONS.includes(name)||name==='RESULTS'||name==='DISCUSSION'||name==='GOAL'){openPopup(name,rest.join(':'),name==='ROUTE');return;}
   }
   queueDisplay();
 }

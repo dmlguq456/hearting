@@ -2522,6 +2522,8 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if talk:
         panel["directions"] = with_talk(panel["directions"], talk)
         panel["directions_open"] += not talk["done"]
+    if goals := _panel_goals(harness, read_sid, panel, view, values.get("cwd"), request_views):
+        panel["goals"] = goals
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
@@ -2602,6 +2604,28 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                                **({"codex_turn_model_at": values["codex_turn_model_at"]}
                                   if "codex_turn_model_at" in values else {})},
             "panel": panel, "help": ui_text("fleet.session_block.editor_help")}
+
+
+def _panel_goals(harness, sid, panel, view, cwd, request_views):
+    """The work tab's headings (``goal_line.panel_goals``) from what this projection read, or None."""
+    try:
+        import goal_line
+        from fleet.session_tags import assigned_tags
+        root = goal_line.folder_root(cwd) if cwd else ""
+        if root is None:
+            return None
+        # (a closed request's text is not read for the panel: one that closed while this panel stood is still held)
+        received = [(float(request["record"].get("updated") or 0), request["body"]
+                     or _REQUEST_BODIES.get(_current_revision(request["record"]).get("transfer_ref"), ""))
+                    for request in request_views if request["side"] == "in"]
+        own = harness + "\0" + sid
+        running = {str(row.get("id")) for key, rows in (view.get("route_panels") or {}).items() if key != own
+                   for row in rows or () if isinstance(row, dict) and row.get("marker") in ("working", "blocked")}
+        return goal_line.panel_goals(
+            harness, sid, root, panel, others=running, requests=received,
+            tag_of=assigned_tags(), sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
+    except Exception:  # noqa: BLE001 -- the headings are an aid: what the tab lists stands without them
+        return None
 
 
 def peer_groups(entry, own, harness):
@@ -3101,7 +3125,7 @@ def _block_answer(binding, request):
 # 11-15 (popup design B): the routes popup is Fleet's own table, drawn by Fleet's own functions into a
 # grid of the popup's width; nothing here draws a table of its own. (The LAB and sessions popups went
 # with their panel sections, 11-15.)
-POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory", "past", "discussion"})
+POPUP_KINDS = frozenset({"routes", "status", "now", "backlog", "board", "memory", "past", "discussion", "goal"})
 PAST_ROWS = 30       # rows of the MESSAGES popup's past ones read at a time
 POPUP_ROWS = 160     # rows a table popup carries at most (the popup pages them with PgUp/PgDn)
 
@@ -3683,6 +3707,12 @@ def _panel_popup(binding, request):
             return {"ok": False, "reason": "no-discussion"}
         return _drawn_answer(drawn[0], colors, no_color, kind=kind, page=False, hits=drawn[1])
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
+    if kind == "goal":
+        import goal_line
+        drawn = goal_line.popup_rows(request.get("goal") if isinstance(request.get("goal"), str) else "", columns)
+        if drawn is None:
+            return {"ok": False, "reason": "no-goal"}
+        return _drawn_answer(drawn, colors, no_color, kind=kind, page=False)
     held = _HELD_VIEW.get((harness, sid)) if request.get("reuse") is True else None
     if held is None:
         import time
