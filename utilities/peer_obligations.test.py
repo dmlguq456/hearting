@@ -2795,28 +2795,22 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(len(orders[0][0]), 4)   # three plain notices and the current panel notice
         self.assertEqual(orders[1], orders[0])
 
-    def test_answer_for_a_confirmed_ended_recipient_settles_and_unknown_never_does(self):
-        """#1529's "answer with no receiver" stays open unless the native end is confirmed.
-
-        An answer notice completes (answer preserved in the record) only when the
-        recipient's native end is confirmed and its lineage has no successor; any
-        unknown end, or a successor, keeps the duty pending as ``recipient-unavailable``
-        (a lineage that cannot be read as that).
-        The same pass still goes on to the live group behind the settled one.
-        """
+    def test_absent_answer_recipient_does_not_starve_live_notice_and_only_settles_past_grace(self):
+        """The absent group yields to the live group during and after the delivery window."""
         import peer_address
         import peer_steward_native
         import session_notice
         import dispatch_seat_handover as handover
         import human_wait_state as waits
 
-        cases = (("ended", "self", "complete", "recipient-session-ended-answer-preserved"),
-                 ("unknown", "self", "pending", "recipient-unavailable"),
-                 ("ended", "successor", "pending", "recipient-unavailable"),
-                 ("ended", "unresolved", "pending", "recipient-lineage-unavailable"))
-        for lifetime, disposition, state, reason in cases:
-            with self.subTest(lifetime=lifetime, disposition=disposition):
-                case_root = self.root / f"answer-gone-{lifetime}-{disposition}"
+        cases = ((29, "ended", "self", "pending", "recipient-unavailable"),
+                 (31, "ended", "self", "complete", "recipient-session-ended-answer-preserved"),
+                 (31, "unknown", "self", "pending", "recipient-unavailable"),
+                 (31, "ended", "successor", "pending", "recipient-unavailable"),
+                 (31, "ended", "unresolved", "pending", "recipient-lineage-unavailable"))
+        for age, lifetime, disposition, state, reason in cases:
+            with self.subTest(age=age, lifetime=lifetime, disposition=disposition):
+                case_root = self.root / f"answer-gone-{age}-{lifetime}-{disposition}"
                 case_root.mkdir()
                 jobs = case_root / "jobs.log"
                 jobs.touch()
@@ -2879,6 +2873,9 @@ class ObligationStoreTest(unittest.TestCase):
                     answer_id = next(
                         d["id"] for d in store.list(kinds={"run-notice"})
                         if d["intent"]["identity"]["storage_recipient"] == "sid-a-gone")
+                    answer = store.get(answer_id)
+                    answer["accepted_at"] -= age * 86400
+                    store._write_record(store._record_path(answer_id), answer)
                     with mock.patch.object(
                             peer_address, "presence",
                             side_effect=lambda _h, sid, **_k: (
@@ -2906,6 +2903,8 @@ class ObligationStoreTest(unittest.TestCase):
                     self.assertEqual(answer["observation"]["reason"], reason)
                     if state == "complete":
                         self.assertEqual(answer["observation"]["answer_binding"], binding)
+                        self.assertEqual(answer["delivery"], "not-required")
+                        self.assertNotIn(answer_id, {duty["id"] for duty in store.list()})
                     # The group behind the gone one is reached in the same pass.
                     self.assertEqual(sent, [("claude", "sid-z-live")])
 
