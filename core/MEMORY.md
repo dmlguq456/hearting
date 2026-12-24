@@ -87,7 +87,7 @@ Sections §7.1–§7.3 define the semantic/mechanical mutation boundary; §7.4 d
 Manual and handoff cards remain main-authored. Automatic idle cards use the
 existing memory helper's same input/output, with its deep editor role unchanged.
 The external card follows `capabilities/session-tidy.md`'s Card Format, preserving
-its core, selected module, dated user wording and PRD references. Its complete
+its core, selected module and PRD references. Its complete
 previous card and recorded caller conversation are separate from the memory
 worker's unread ranges; memory coverage never describes the whole card. Save the
 card before native compaction so the next input receives it. Existing bounded

@@ -4774,7 +4774,7 @@ class TidyOneCallTest(TidyCase):
     def test_the_automatic_requests_ask_for_one_marked_reply(self):
         self.assertEqual(st.CARD_FIELDS, (
             "원래 목표", "진행 중", "기다리는 결정", "다음 할 일", "관련 세션",
-            "사용자 요구 원문 발췌", "요구사항·PRD 위치",
+            "요구사항·PRD 위치",
         ))
         for origin in ("idle", "compact"):
             text = clear.idle_card_request_text({"nonce": "n1", "origin": origin})
@@ -4785,7 +4785,8 @@ class TidyOneCallTest(TidyCase):
             self.assertNotIn("enqueue", text)
             for field in st.CARD_FIELDS:
                 self.assertIn(field, text)
-            self.assertIn("날짜 있는 사용자 원문 인용을 보존", text)
+            self.assertIn("사용자 말씀은 옮겨 적지 마세요", text)      # the tool shows them (goal_line.card_words)
+            self.assertNotIn("원문 발췌", text)
             self.assertIn("다시 요약하지 말고 이어 붙이세요", text)
             self.assertIn("사용자가 대체한 항목만 제거", text)
             self.assertIn("카드 전체와 PRD를 다시 읽으세요", text)
@@ -4802,19 +4803,11 @@ class CardContractTest(TidyCase):
         positions = [text.index(field) for field in fields]
         self.assertEqual(positions, sorted(positions), text)
 
-    def test_compact_reply_and_receiver_instructions_keep_the_card_contract(self):
+    def test_reply_and_receiver_instructions_keep_the_card_contract(self):
         reply_rules = (
-            "날짜 있는 사용자 원문 인용", "다시 요약하지 말고 이어 붙이세요",
+            "사용자 말씀은 옮겨 적지 마세요", "다시 요약하지 말고 이어 붙이세요",
             "사용자가 대체한 항목만 제거", "다시 읽으세요",
         )
-        compact_rules = (
-            "verbatim", "dated original user quotes", "append", "Remove only items", "reread",
-        )
-        self.assert_fields_in_order(st.COMPACT_CARD_INSTRUCTIONS, st.CARD_FIELDS)
-        for rule in compact_rules:
-            self.assertIn(rule, st.COMPACT_CARD_INSTRUCTIONS)
-        for field in st.CARD_FIXED_FIELDS:
-            self.assertIn(field, st.COMPACT_CARD_INSTRUCTIONS)
         for origin in ("idle", "compact"):
             text = clear.idle_card_request_text({"nonce": "n1", "origin": origin})
             with self.subTest(exposure=text[:48]):
@@ -4848,6 +4841,21 @@ class CardContractTest(TidyCase):
             self.assertLessEqual(len(output.encode("utf-8")), 2400)
             self.assertLess(output.index("원래 목표:"), output.index("진행 중:"))
             self.assertIn("다른 지시를 먼저 주면 요약을 생략", output)
+
+    def test_a_successor_is_given_the_first_words_the_person_said_to_the_session_before(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        from fleet import titles
+        for harness in st.HARNESSES:
+            pane = f"card-words-{harness}"
+            with self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
+                titles.append_timeline("author", {"kind": "prompt", "at": 1_798_000_000.0, "text": "지어낸 첫 부탁",
+                                                  "lines": 1, "paste": False}, harness=harness)
+            self.card("author", "## 원래 목표\n에이전트가 줄인 목표", harness=harness, pane=pane)
+            self.confirmed_handover(harness, "author", "receiver", pane=pane)
+            with self.subTest(harness=harness), self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
+                output = st.run_hook(harness, "start", "receiver", cwd=str(self.cwd))
+                self.assertRegex(output, r"## 원래 목표\n사용자 말씀 \(원문 · [^\n]+\):\n- \([^\n]+\) 「지어낸 첫 부탁」\n"
+                                         r"\(사용자 말씀 끝\)\n에이전트가 줄인 목표\n")
 
     def test_format_uses_confirmed_role_before_route_and_folder(self):
         choose = st.card_format.select_module
@@ -8824,8 +8832,7 @@ class CardExactIdentityTest(TidyCase):
                         self.assertIn("sid=" + (sid if card.get("author") else "-"), text)
                     text.encode("utf-8").decode("utf-8")
 
-    def test_related_session_instructions_reach_compact_and_nonce_card_requests(self):
-        self.assertIn("observed pane and full exact", st.COMPACT_CARD_INSTRUCTIONS)
+    def test_related_session_instructions_reach_nonce_card_requests(self):
         for origin in ("idle", "compact"):
             text = clear.idle_card_request_text({"nonce": "fixture-nonce", "origin": origin})
             self.assertIn("관측 pane·전체 native SID", text)

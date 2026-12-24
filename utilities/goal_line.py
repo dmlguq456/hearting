@@ -4,6 +4,10 @@
 A goal document is a real file named ``GOAL-*.md`` whose path a task's request writes
 (``work_request.text``). It is read from that file every time: nothing is stored, no
 option or label names it, and anything missing or unreadable shows nothing.
+
+``card_words`` gives a handed-on card the person's own words the same way: the document's
+「사용자 말씀」 section or, without one, the first and latest of the prompts the session's
+timeline recorded.
 """
 from __future__ import annotations
 
@@ -20,6 +24,8 @@ if str(HERE) not in sys.path:
 
 MAX_LINE = 160
 MAX_GOALS = 2
+WORDS_BYTES = 2_000              # the person's words under a card's goal line, on top of the card's own limit
+RECENT_WORDS = 3
 CARD_GOALS = 1                  # a saved card carries the latest one: it is injected within 2,400 bytes
 MAX_ROUTES = 30                 # the launches looked back over, newest first
 _MAX_BYTES = 64 * 1024
@@ -29,6 +35,11 @@ _PATH = re.compile(r"[^\s\"'`<>()\[\]{}「」『』,;:|*?=]+\.md(?![A-Za-z0-9_-]
 _NOT_DOING = re.compile(r"^\s*(?:[-*]\s+)?\**(?:안 할 것|하지 않을 것|not doing|non-goals|out of scope)\**\s*[:：]", re.I)
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_WORDS_HEADING = re.compile(r"사용자\s*(?:말씀|원문)|(?:the\s+)?user['’]?s?['’]?\s+(?:own\s+)?words", re.I)
+# Prompts the timeline keeps as the person's although a runtime wrote them (besides the ones
+# ``work_intent.prompt_excerpt`` already leaves out), and the opening tag of a pasted block.
+_NOT_SAID = re.compile(r"<|\[Cross-session idle notice\]|Needs attention: rt-|The owner result remains "
+                       r"|Your claude\.ai usage limit ")
 
 
 def _resolve(token: str, root: Path | None) -> Path | None:
@@ -176,6 +187,109 @@ def written_name(text: str) -> str:
     """The goal document's file name when ``text`` is a line this tool wrote, else ""."""
     found = _WRITTEN.fullmatch(text)
     return found["name"] if found else ""
+
+
+def read_words(path) -> str:
+    """The 「사용자 말씀」 section of one goal document exactly as written, "" without one."""
+    try:
+        with open(path, "rb") as handle:
+            lines = handle.read(_MAX_BYTES).decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        return ""
+    start = level = 0
+    for at, text in enumerate(lines):
+        heading = _HEADING.match(text)
+        if heading and level and len(heading[1]) <= level:
+            return "\n".join(lines[start:at]).strip()
+        if heading and not level and _WORDS_HEADING.match(_plain(heading[2])):
+            start, level = at + 1, len(heading[1])
+    return "\n".join(lines[start:]).strip() if level else ""
+
+
+def document_words(path, shown: str, t) -> list[str]:
+    """The card lines of a goal document's words: from the start, and where it is cut the document's path."""
+    import session_card_format
+    words = read_words(path)
+    if not words:
+        return []
+    kept = (session_card_format.complete_lines(words, WORDS_BYTES)
+            or words.encode("utf-8")[:WORDS_BYTES].decode("utf-8", "ignore"))
+    return [t("goal.words_document"), *kept.split("\n"),
+            t("goal.words_end") if kept == words else t("goal.words_cut", path=shown)]
+
+
+def recorded_words(harness: str, sid: str, t) -> list[str]:
+    """The card lines of a session's first and latest prompts, as its timeline recorded them.
+
+    A pasted block, a runtime's text and a bare go-ahead are not the person's words; the record
+    keeps one line of a prompt, so a longer one ends in ``…``."""
+    import work_intent
+    tools = str(HERE.parent / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet import titles
+    rows = [row for row in titles.read_timeline(sid, harness=harness)
+            if row["kind"] == "prompt" and not row.get("paste")]
+
+    def said(order):
+        for at in order:
+            text = work_intent.prompt_excerpt(rows[at]["text"])
+            if text and not _NOT_SAID.match(text):
+                more = " …" if rows[at].get("lines", 1) != 1 and not text.endswith("…") else ""
+                yield at, f"- ({datetime.fromtimestamp(rows[at]['at']):%m-%d %H:%M}) 「{text}{more}」"
+
+    first = next(said(range(len(rows))), None)
+    if first is None:
+        return []
+    latest: list[str] = []
+    room = WORDS_BYTES - len(first[1].encode("utf-8"))
+    skipped = False
+    for _at, text in said(range(len(rows) - 1, first[0], -1)):
+        room -= len(text.encode("utf-8")) + 1
+        if len(latest) == RECENT_WORDS or room < 0:
+            skipped = True
+            break
+        latest.insert(0, text)
+    return [t("goal.words_record"), first[1], *(["- …"] if skipped else []), *latest, t("goal.words_end")]
+
+
+def card_words(field: str, author: dict, artifact_root, t) -> list[str]:
+    """The person's words for a card that is being handed on, under its goal line.
+
+    ``field`` is the card's original-goal field, the tool's goal line first: its goal document is
+    the source. A card that names none uses the latest one its author's work pointed at, with that
+    document's line. Without a document, or a words section in it, the author's prompt record is."""
+    harness, sid = str(author.get("harness") or ""), str(author.get("sid") or "")
+    named = written_name(field.split("\n", 1)[0])
+    source = [(path, artifact_root, []) for path in goal_paths(field, artifact_root)]
+    source = source or [(goal["path"], root, [] if named else [line(goal, root, t)]) for goal, root in recent_goals([sid])
+                        if named in ("", os.path.basename(goal["path"]))]
+    added: list[str] = []
+    for path, root, added in source[:CARD_GOALS]:
+        words = document_words(path, shown_path(str(path), root), t)
+        if words:
+            return added + words
+    return added + (recorded_words(harness, sid, t) if harness and sid else [])
+
+
+# The first and last line `card_words` puts around the words, in either catalog language.
+_WORDS_OPEN = re.compile(r"사용자 말씀 \(원문 · .+\):|The user's words \(verbatim · .+\):")
+_WORDS_CLOSE = re.compile(r"\(사용자 말씀 끝\)|\(end of the user's words\)"
+                          r"|…\(사용자 말씀이 더 있음 · 목표 글: .+\)|…\(more of the user's words · goal file: .+\)")
+
+
+def drop_words(text: str) -> str:
+    """``text`` without the words ``card_words`` put in a card that a writer copied along."""
+    lines, kept, at = text.split("\n"), [], 0
+    while at < len(lines):
+        if _WORDS_OPEN.fullmatch(lines[at]):
+            close = next((n for n in range(at + 1, len(lines)) if _WORDS_CLOSE.fullmatch(lines[n])), None)
+            if close is not None:
+                at = close + 1
+                continue
+        kept.append(lines[at])
+        at += 1
+    return "\n".join(kept) if len(kept) != len(lines) else text
 
 
 def _rows_naming(jobs: Path, needles: list[bytes]):

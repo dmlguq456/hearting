@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The goal document's one line: read from the path a task writes, shown on the launch card,
-the steward check and the saved card, and nothing at all without such a document."""
+the steward check and the saved card, and nothing at all without such a document. And the
+person's own words under it on a card that is handed on. Every sentence here is made up."""
 from __future__ import annotations
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -8,6 +9,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -275,7 +277,7 @@ def full_card(size):
     return body
 
 
-class SavedCardTest(Base):
+class CardBase(Base):
     def card(self, body, harness="claude", sid=SID):
         cwd = str(self.repo)
         seat = st.session_seat(st.resolve_seat(harness, cwd, env={}, sid=sid), harness, sid)
@@ -290,6 +292,8 @@ class SavedCardTest(Base):
     def on_top(self, body, *lines):
         return body.replace("## 원래 목표\n", "## 원래 목표\n" + "".join(line + "\n" for line in lines), 1)
 
+
+class SavedCardTest(CardBase):
     def test_the_latest_line_goes_first_in_the_original_goal_field_only(self):
         older, path = self.goal("GOAL-OLDER.md"), self.goal()
         for harness in ("claude", "codex", "opencode"):
@@ -398,6 +402,7 @@ class SavedCardTest(Base):
         path = self.goal()
         self.launch(f"목표 글: {path}")
         line = self.expected(path)
+        tool = f"{line}\n사용자 말씀 (원문 · 목표 글):\n- 「그만」\n(사용자 말씀 끝)\n"
         for size in (900, 8_190):                                  # a card that fits the injection, a full one
             written = BODY if size == 900 else full_card(size)
             stored = self.save(written)
@@ -406,12 +411,13 @@ class SavedCardTest(Base):
             for notice in (False, True):
                 for memory in (False, True):
                     case = (size, notice, memory)
-                    main, room = self.injected(without, notice, memory)    # no tool line: main's own text
+                    with mock.patch.object(st, "card_tool_lines", side_effect=lambda card: (card["body"], [])):
+                        main, room = self.injected(without, notice, memory)    # no tool line: main's own text
                     got, got_room = self.injected(stored, notice, memory)
                     self.assertEqual(got_room, room, case)                 # the experiment names lose none
-                    self.assertIn(line, got.split("\n"), case)
-                    self.assertEqual(got.replace(line + "\n", "", 1), main, case)
-                    self.assertEqual(len(got.encode()), len(main.encode()) + len((line + "\n").encode()), case)
+                    self.assertIn(tool, got, case)
+                    self.assertEqual(got.replace(tool, "", 1), main, case)
+                    self.assertEqual(len(got.encode()), len(main.encode()) + len(tool.encode()), case)
                     self.assertEqual("작업 끝: " in got, notice, case)
                     self.assertEqual("[참고할 기억]" in got, memory, case)
                     self.assertLessEqual(len(main.encode()) + 1, st.INJECTION_MAX_BYTES, case)
@@ -423,8 +429,12 @@ class SavedCardTest(Base):
         cwd = str(self.repo)
         stored = self.save(full_card(8_190), "opencode")
         seat = st.session_seat(st.resolve_seat("opencode", cwd, env={}, sid=SID), "opencode", SID)
+        tool = f"{line}\n사용자 말씀 (원문 · 목표 글):\n- 「그만」\n(사용자 말씀 끝)\n"
+        plain = mock.patch.object(st, "card_tool_lines", side_effect=lambda card: (card["body"], []))
         cached = {}
         for label, body in (("main", st.take_goal_lines(stored)[0]), ("got", stored)):
+            if label == "main":
+                plain.start()
             card = st.read_latest_card(seat)
             card["body"] = body
             st.atomic_write_json(st.card_json_path(seat), card)
@@ -438,13 +448,161 @@ class SavedCardTest(Base):
             st._consumed_path(seat).unlink(missing_ok=True)
             st.run_hook("opencode", "prompt", SID, cwd=cwd, env={}, now=2_000_000_000.0)
             cached[label] = st.read_json(st._reread_path("opencode", SID))["text"]
+            if label == "main":
+                plain.stop()
         self.assertGreater(len(cached["main"].encode()), 2 * st.INJECTION_MAX_BYTES - 4)   # it was cut there
-        self.assertEqual(cached["got"].replace(line + "\n", ""), cached["main"])
+        self.assertEqual(cached["got"].replace(tool, ""), cached["main"])
 
     def test_a_field_edit_keeps_every_other_byte(self):
         text = "머리말\n\n```\n## 원래 목표\n```\n## 원래 목표\n값\n\n## 지금 상황\n\n  들여쓰기"
         edited = cards.edit_field(text, "original_goal", lambda lines: lines[:1] + ["새 줄"] + lines[1:])
         self.assertEqual(edited, text.replace("## 원래 목표\n값", "## 원래 목표\n새 줄\n값"))
+
+
+WORDS = ("- (12-24 14:4x) 「창고 문이 저녁마다 다시 열려 있어. 왜 그런지부터 봐줘」\n"
+         "- (12-24 14:5x) 「열쇠를 늘리지는 말고」 · 「한 번에  고쳐」\n\n  - 들여 쓴 줄과 **굵은 글**도 그대로")
+WORDS_DOC = DOC.replace("- 「그만」\n", WORDS + "\n")
+
+
+class HandedOnWordsTest(CardBase):
+    """A card handed on after a compaction carries the person's own words, read then and never stored."""
+
+    HEAD, RECORD = "사용자 말씀 (원문 · 목표 글):", "사용자 말씀 (원문 · 이 세션의 말 기록에서 처음과 최근):"
+    END = "(사용자 말씀 끝)"
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.repo / "state")})     # each test its own cards and record
+        env.start()
+        self.addCleanup(env.stop)
+        producer = mock.patch("human_wait_state._ensure_producer")         # no background refresh outlives a test
+        producer.start()
+        self.addCleanup(producer.stop)
+        self.now = 1_800_000_000.0
+
+    def sid(self, harness):
+        return SID.replace("1111", {"claude": "2222", "codex": "3333", "opencode": "4444"}[harness], 1)
+
+    def say(self, *prompts, harness="claude", sid=SID):
+        """The person's prompts, through the prompt hook that keeps the record."""
+        for number, text in enumerate(prompts):
+            st.run_hook(harness, "prompt", sid, cwd=str(self.repo), env={}, now=1_798_000_000.0 + 60 * number,
+                        prompt_text=text, render_context=False)
+
+    def hand_on(self, harness="claude", sid=SID):
+        """What the compacted session is given, through the one hook function all three adapters run."""
+        cwd = str(self.repo)
+        self.now += 3_600
+        st.run_hook(harness, "start", sid, source="compact", cwd=cwd, env={}, now=self.now, render_context=False)
+        return st.run_hook(harness, "prompt", sid, cwd=cwd, env={}, now=self.now, startup_context={}, deferred=[])
+
+    def stored(self, harness="claude", sid=SID):
+        seat = st.session_seat(st.resolve_seat(harness, str(self.repo), env={}, sid=sid), harness, sid)
+        return st.card_json_path(seat).read_text(encoding="utf-8") + st.card_text_path(seat).read_text(encoding="utf-8")
+
+    def test_the_goal_documents_words_stand_right_under_its_line_on_every_harness(self):
+        path = self.goal(text=WORDS_DOC)
+        for harness in st.HARNESSES:
+            with self.subTest(harness=harness):
+                sid = self.sid(harness)
+                self.launch(f"목표 글: {path}", sid=sid, harness=harness)
+                self.say("말 기록에만 있는 말", harness=harness, sid=sid)
+                self.save(BODY, harness, sid)
+                got = self.hand_on(harness, sid)
+                self.assertIn(f"## 원래 목표\n{self.expected(path)}\n{self.HEAD}\n{WORDS}\n{self.END}\n"
+                              "- 하팅 백로그를 처리한다.\n", got)
+                self.assertNotIn("말 기록에만 있는 말", got)
+                self.assertNotIn("창고 문이", self.stored(harness, sid))      # pointed at, not copied
+                printed = subprocess.run(                                     # and the command form of the same hook
+                    [sys.executable, str(HERE / "session_tidy.py"), "hook", "--harness", harness, "--event", "prompt",
+                     "--session-id", sid, "--cwd", str(self.repo)], stdin=subprocess.DEVNULL, text=True, capture_output=True,
+                    timeout=20).stdout
+                self.assertIn(f"{self.expected(path)}\n{self.HEAD}\n{WORDS}\n{self.END}\n- 하팅 백로그", printed)
+
+    def test_the_words_are_read_when_the_card_is_handed_on(self):
+        path = self.goal(text=WORDS_DOC)
+        self.launch(f"목표 글: {path}")
+        self.save(BODY)
+        self.goal(text=WORDS_DOC.replace("한 번에  고쳐", "문틀까지 봐줘"))
+        self.assertIn("「문틀까지 봐줘」", self.hand_on())
+
+    def test_long_words_are_cut_from_the_end_with_the_documents_path_on_top_of_the_limit(self):
+        long = "\n".join(f"- 「지어낸 긴 말씀 {n:03d} 번째 줄」" for n in range(120))
+        path = self.goal(text=DOC.replace("- 「그만」\n", long + "\n"))
+        self.launch(f"목표 글: {path}")
+        self.save(full_card(8_190))
+        got = self.hand_on()
+        said = got.split(self.HEAD + "\n", 1)[1].split("\n…(사용자 말씀이 더 있음", 1)[0]
+        self.assertTrue(long.startswith(said + "\n"))
+        self.assertTrue(G.WORDS_BYTES - 60 < len(said.encode()) <= G.WORDS_BYTES, len(said.encode()))
+        self.assertIn(said + "\n…(사용자 말씀이 더 있음 · 목표 글: research/topic/inputs/GOAL-SAY-1224.md)\n- 하팅", got)
+        with mock.patch.object(st, "card_tool_lines", side_effect=lambda card: (st.take_goal_lines(card["body"])[0], [])):
+            plain = self.hand_on()                                          # the writer's lines are cut as without the words
+        self.assertLessEqual(len(plain.encode()), st.INJECTION_MAX_BYTES)
+        tool = got[got.index("목표: "):got.index("- 하팅 백로그")]
+        self.assertEqual(got.replace(tool, "", 1), plain)
+        one = self.goal("GOAL-ONE-LINE.md", text=DOC.replace("- 「그만」\n", "가" * 3_000 + "\n"))
+        lines = G.document_words(one, "x/GOAL-ONE-LINE.md", korean())
+        self.assertEqual(lines[1:], ["가" * (G.WORDS_BYTES // 3), "…(사용자 말씀이 더 있음 · 목표 글: x/GOAL-ONE-LINE.md)"])
+
+    def test_without_a_document_the_first_and_latest_recorded_words_on_every_harness(self):
+        prompts = ["처음 부탁: 창고 문을 봐줘", "둘째 말", "셋째 말", "진행해", "넷째 말\n둘째 줄", "다섯째 말",
+                   '<pasted_content id="a1">\n붙여 넣은 글\n</pasted_content id="a1">',
+                   '<pasted_content id="a2">\n붙인 글\n</pasted_content id="a2">\n그리고 이 말',
+                   "<task-notification>\n<summary>끝난 일</summary>\n</task-notification>",
+                   "Your claude.ai usage limit has reset. Continue the task you were working on.",
+                   "Needs attention: rt-0000000000000000/execute attempt att-0 is stopped."]
+        for harness in st.HARNESSES:
+            with self.subTest(harness=harness):
+                sid = self.sid(harness)
+                self.say(*prompts, harness=harness, sid=sid)
+                self.save(BODY, harness, sid)
+                got = self.hand_on(harness, sid)
+                block = got.split("## 원래 목표\n", 1)[1].split("- 하팅 백로그", 1)[0].splitlines()
+                self.assertEqual([block[0], block[-1]], [self.RECORD, self.END])
+                self.assertEqual([line.split(") ", 1)[-1] for line in block[1:-1]],
+                                 ["「처음 부탁: 창고 문을 봐줘」", "- …", "「셋째 말」", "「넷째 말 …」", "「다섯째 말」"])
+                self.assertNotIn("처음 부탁", self.stored(harness, sid))
+
+    def test_a_document_without_words_gives_its_line_and_the_record(self):
+        path = self.goal(text=DOC.replace("## 사용자 말씀 (원문)\n- 「그만」\n", ""))
+        self.launch(f"목표 글: {path}")
+        self.say("처음 부탁")
+        self.save(BODY)
+        got = self.hand_on()
+        self.assertIn(f"{self.expected(path)}\n{self.RECORD}\n- (", got)
+        self.assertNotIn("- …", got)
+
+    def test_a_document_the_card_does_not_name_yet_and_one_the_writer_named(self):
+        path = self.goal(text=WORDS_DOC)
+        self.save(BODY)                                                     # saved before the first launch
+        self.launch(f"목표 글: {path}")
+        self.assertIn(f"## 원래 목표\n{self.expected(path)}\n{self.HEAD}\n{WORDS}\n", self.hand_on())
+        named = BODY.replace("- 하팅", "- 목표 글 `research/topic/inputs/GOAL-SAY-1224.md` — 하팅")
+        self.save(named)
+        self.assertIn(f"## 원래 목표\n{self.HEAD}\n{WORDS}\n{self.END}\n- 목표 글 `research", self.hand_on())
+
+    def test_words_a_writer_copied_are_not_stored_or_shown_twice(self):
+        path = self.goal(text=WORDS_DOC)
+        self.launch(f"목표 글: {path}")
+        self.save(BODY)
+        got = self.hand_on()
+        copied = got[got.index("## 원래 목표"):got.index("1. 시험") + len("1. 시험")]
+        self.assertIn("창고 문이", copied)
+        self.assertEqual(self.save(copied), self.on_top(BODY, self.expected(path)))
+        open_only = self.on_top(BODY, self.HEAD, "- 「끝줄 없이 옮긴 줄」")
+        self.assertEqual(G.drop_words(open_only), open_only)                # an unfinished copy is the writer's text
+        english = G.document_words(path, "x/GOAL-SAY-1224.md", WI._ui_text().translator("en"))
+        self.assertEqual(G.drop_words("앞\n" + "\n".join(english) + "\n뒤"), "앞\n뒤")
+
+    def test_a_card_without_the_field_shows_the_words_above_it_and_no_words_change_nothing(self):
+        self.save("그냥 적은 카드")
+        with mock.patch.object(st, "card_tool_lines", side_effect=lambda card: (card["body"], [])):
+            plain = self.hand_on()
+        self.assertEqual(self.hand_on(), plain)                             # nobody said anything, nothing is shown
+        self.say("처음 부탁")
+        got = self.hand_on()
+        self.assertRegex(got, r"\n사용자 말씀 \(원문 · 이 세션[^\n]+\n- \([^\n]+「처음 부탁」\n\(사용자 말씀 끝\)\n그냥 적은 카드\n")
 
 
 if __name__ == "__main__":
