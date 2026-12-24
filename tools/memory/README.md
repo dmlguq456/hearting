@@ -673,19 +673,21 @@ shared, the record changed since it was listed, is retired, pending, or has unse
 reason in `result.json`. A run that stopped goes on with the same command.
 
 `place` is for a record whose words still hold while the report or folder it points at moved: hiding it would lose them.
-`old_place` is the path as the record writes it, `new_place` the one to write instead: one path each, without a space, both
-ending in `/` or neither. It changes in the text, the title, `artifact_refs` and the `entities` drawn from the text. Type,
-scope, topics, tags, links, dates and strength stay, and the inferred topics and parts stay with the record. The record is
-skipped whole when it does not name the old place (`old-place-missing`), names it inside a longer path as well
-(`old-place-unclear`), or could not hold the new one in `artifact_refs`, 160 characters an item (`new-place-too-long`).
-A replaced text stays in `mem history`.
+`old_place` is the path as the record writes it, `new_place` the one to write instead: one path each, without a space,
+both ending in `/` or neither, and the new one not below the old one. It changes in the text, the title, `artifact_refs`
+and the `entities` drawn from the text. Type, scope, topics, tags, links, dates and strength stay, and the inferred
+topics and parts stay with the record. The record is skipped whole when it does not name the old place
+(`old-place-missing`), also names a path that only begins or ends like it (`old-place-unclear`: `x-2`, `x+v2`, `x.md` or
+`x정리` for `x`, but not `x/a.md`, `x#part` or `x에서`), or could not hold the new one in `artifact_refs`, 160 characters an
+item (`new-place-too-long`). A replaced text stays in `mem history`.
 
 The tidy worker cannot take this way: the runner gives its actions their own `mode` and always an input file, a list with
 an input file is refused, and so is any worker session. In a tidy batch the answer is no ground for a common rule.
-`mem tidy-undo <batch>` takes back the whole list. It never refuses all of it for one later change: labels and marks come
-off whatever else was written on the record since, and a rule or a text that was written again since stays, with their
-number in the last line. A record with unsettled sync variants waits; run the undo again after `mem resolve`. Two machines that change one
-record before they exchange leave such variants, so run `mem sync` right before and after a list.
+`mem tidy-undo <batch>` takes back the whole list. It never refuses all of it for one later change: labels and marks
+come off whatever else was written on the record since, and a rule or a text that was written again since stays, with
+their number in the last line. When two batches changed one record, undo the later one first. A record with unsettled
+sync variants waits; run the undo again after `mem resolve`. Two machines that change one record before they exchange
+leave such variants, so run `mem sync` right before and after a list.
 
 ## Structure: topics, history, links (memory-system D-89–D-93)
 

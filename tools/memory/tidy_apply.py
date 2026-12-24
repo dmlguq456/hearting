@@ -110,6 +110,7 @@ import tidy_decisions as td  # noqa: E402
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import structure  # noqa: E402
+from mem_base import _KO_PARTICLES  # noqa: E402
 
 SCHEMA = 1
 ACTOR = td.DECISION_ACTOR
@@ -149,6 +150,9 @@ LIST_FIELDS = {"add": {"kind", "body", "origin", "said", "topics", "search_only"
                "place": {"kind", "record_id", "basis", "old_place", "new_place"}}
 # One path that names something, never a sentence: a list moves a place, it does not edit a text.
 PLACE_RE = re.compile(r"(?=\S*/)\S*[^\s/.~]\S*")
+# What makes the name before it a longer one, and a particle (``에``, ``에서는``) that only follows a path.
+RUNS_ON = r"[\w+@~=%-]|\.\w"
+PARTICLE = rf"(?:{'|'.join((*_KO_PARTICLES, '이며', '이다'))}){{1,2}}(?!{RUNS_ON}|\S*/)"
 REASON_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 QUESTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{3,127}$")
 REPO_RE = re.compile(r"^repo:\S.*$")
@@ -378,7 +382,7 @@ def _whole_place(place: str):
     """Where ``place`` stands as a whole path: no longer one runs on from it on either side. A Korean
     particle written on to a Latin name is no part of it; a path that ends in ``/`` names what is below too."""
     after = "" if place.endswith("/") else (
-        r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])" if place[-1].isascii() else r"(?![\w-]|\.\w)")
+        rf"(?:(?!{RUNS_ON})|(?={PARTICLE}))" if place[-1].isascii() else rf"(?!{RUNS_ON})")
     return re.compile(r"(?<![\w/.~@-])" + re.escape(place) + after)
 
 
@@ -594,6 +598,8 @@ def _list_item_problem(mem, action) -> str:
             return "old_place and new_place must be two paths"
         if old.endswith("/") != new.endswith("/"):
             return "old_place and new_place must both end in / or neither"
+        if _whole_place(old).search(new):  # a record that names the new place already would name it one deeper
+            return "new_place must not lie below old_place"
         return "" if mem.sanitize(new) == (new, []) else "new_place would not be stored as the user saw it"
     if action.get("type") not in (None, "preference"):
         return "type may only become preference"
