@@ -2434,68 +2434,107 @@ def supervision_names(edges, vertex, *, but=None) -> bool:
     return vertex in look["seats"]
 
 
-def _repositories(look, harness: str, session: str) -> set:
-    """The repositories this session worked in, from its own ledger; empty when none is known."""
-    known = look.setdefault("repositories", {})
-    if (harness, session) in known:
-        return known[(harness, session)]
-    st = _st()
-    name = st._native_session_key(harness, session)
-    raw = st.read_bytes(st.state_root() / "sessions" / f"{name}.jsonl") if name else None
-    folders = {row["cwd"] for row in (st._parse_ledger_lines(raw) if raw else ()) if row.get("cwd")}
-    repository_key = _peer_message()._fleet_steward()._repository_key
-    known[(harness, session)] = {repository for folder in folders if (repository := repository_key(folder))}
+def _own_rows(look, harness: str, session: str) -> list:
+    """The rows of this session's own ledger, read once in a look."""
+    known = look.setdefault("rows", {})
+    if (harness, session) not in known:
+        known[(harness, session)] = _st().session_rows(harness, session)
     return known[(harness, session)]
 
 
-def _supervises(look, relation, seat, leads) -> bool:
+# The reasons a machine that goes down does not give: somebody ended the session.
+_ENDED_BY_HAND = frozenset({"prompt_input_exit", "logout", "resume", "session.deleted"})
+
+
+def _said_it_ended(look, harness: str, session: str) -> bool:
+    """Whether this session is over by its own word, as the supervisor rule means it: its end is on record
+    (``session_tidy.record_session_end``), it was not used since, nobody holds it and no window has it open.
+
+    A process that is gone is no such word: after a reboot every window not opened again yet looks like that, and what
+    waits for it is its own. So does an end of an earlier boot that a machine going down may have caused itself. A
+    window opened again counts before its first turn (``peer_address.presence``: Codex starts its hooks only then)."""
+    known, pair = look.setdefault("ended", {}), (harness, session)
+    if pair not in known:
+        end = _st().recorded_end(_own_rows(look, harness, session))
+        if "boot" not in look:
+            look["boot"] = _peer_message()._steward_process_context()["boot_id"]
+        known[pair] = bool(
+            end and (end.get("boot_id") == look["boot"] or end.get("source") in _ENDED_BY_HAND)
+            and look["liveness"](harness, session) == "ended" and not _window_open(look, harness, session))
+    return known[pair]
+
+
+def _window_open(look, harness: str, session: str) -> bool:
+    """Whether a native window has this session open, or may: from Hearting's records and the processes, in any terminal."""
+    import peer_address
+    peer_address._tools_path()
+    from fleet.collectors import procscan
+    if "windows" not in look:
+        look["windows"] = peer_address.native_sessions()
+    return (peer_address.presence(harness, session, sessions=look["windows"]) != "absent"
+            or any(row["harness"] == harness and not row["sid"] and session in (procscan._read_argv(row["pid"]) or ())
+                   for row in look["windows"]))
+
+
+def _repositories(look, harness: str, session: str) -> Optional[set]:
+    """The repositories this session worked in, by the folders on its ledger that are still there; None when none is."""
+    folders = {row["cwd"] for row in _own_rows(look, harness, session) if row.get("cwd") and os.path.isdir(row["cwd"])}
+    repository_key = _peer_message()._fleet_steward()._repository_key
+    return {repository for folder in folders if (repository := repository_key(folder))} if folders else None
+
+
+def _supervises(look, relation, seat, edges, launched) -> bool:
     """Whether this relation supervises that seat, as Fleet tells supervision from communication
-    (``collectors.steward._role_winners``): a worker that only waits for the supervisor that launched it is not one
-    (``leads``: the seat supervises somebody itself), nor is a session of another known repository."""
+    (``collectors.steward._role_winners``). A session that only watches does; a worker that only waits for the seat that
+    ``launched`` it does not. The supervisor works in a repository of the seat, or the seat in no repository at all:
+    where either is unknown there is no supervision."""
     holder = relation.get("holder") or {}
-    if (holder.get("harness"), holder.get("sid")) in seat or not any(
+    one = (holder.get("harness"), holder.get("sid"))
+    waits_for_its_launcher = bool({one, *seats_before(edges, one)} & launched)
+    if one in seat or not any(
             (str(target.get("harness") or "").lower(), target.get("session_id")) in seat
-            and not (leads and (target.get("source") or target.get("kind")) == "watch" and "start_ts" not in target)
+            and not (waits_for_its_launcher and (target.get("source") or target.get("kind")) == "watch"
+                     and "start_ts" not in target)
             for target in relation.get("targets") or ()):
         return False
-    theirs = _repositories(look, holder["harness"], holder["sid"])
-    ours = set().union(*(_repositories(look, *pair) for pair in seat)) if theirs else set()
-    return not theirs or not ours or bool(theirs & ours)
+    theirs, ours = _repositories(look, *one), [_repositories(look, *pair) for pair in seat]
+    ours = [found for found in ours if found is not None]
+    return bool(theirs and ours and (theirs & set().union(*ours) or not any(ours)))
 
 
-def seat_supervisor(session: str, harness: str, *, writer=None, read_context=None, liveness=None,
-                    fresh=False) -> tuple[str, str]:
+def seat_supervisor(session: str, harness: str, *, writer=None, read_context=None, fresh=False) -> tuple[str, str]:
     """The one open session that supervises this seat, when nobody is left in it: ``(session id, harness)`` (12-24).
 
-    ``("", "")`` while a session of the seat is not proved ended, and while none, or more than one, supervises it: what
-    was kept for it then waits as before. A supervisor that ended is the session its own seat went on to
-    (:func:`session_successor`); one whose end cannot be told still counts, and is sent nothing. ``writer`` is who
-    wrote the item: a supervisor's own words never come back to it, and what the seat wrote to itself goes nowhere.
-    ``fresh`` reads all of it again. What cannot be read names nobody."""
+    ``("", "")`` while a session of the seat has not said it ended (:func:`_said_it_ended`), and while none, or more
+    than one, supervises it: what was kept for it then waits as before. A supervisor whose process is gone is the
+    session its own seat went on to (:func:`session_successor`); one that did not say it ended still counts, and is
+    sent nothing unless it is open. ``writer`` is who wrote the item: a supervisor's own words never come back to it,
+    and what the seat wrote to itself goes nowhere. ``fresh`` reads all of it again. What cannot be read names nobody."""
     from peer_read_context import PeerReadContext
     try:
         look = _supervision(fresh=fresh)
-        names, probe = look["names"], liveness or look["liveness"]
+        names, probe = look["names"], look["liveness"]
         if not session or not names:
             return "", ""
         context = read_context or PeerReadContext(compact_lineage=True)
         with context.pinned_lineage():
-            way = seat_way(session, harness, read_context=context)
-            seat = {*way, *seats_before(_pass_lineage_graph(context).seat_edges, way[-1])} if way else set()
-            if not any(pair in names for pair in seat) or writer in seat or any(
-                    probe(*pair) != "ended" for pair in way if chain_end(*pair, read_context=context)[1] != "successor"):
+            way, edges = seat_way(session, harness, read_context=context), _pass_lineage_graph(context).seat_edges
+            seat = {*way, *seats_before(edges, way[-1])} if way else set()
+            if not any(pair in names for pair in seat) or writer in seat or not all(
+                    _said_it_ended(look, *pair) for pair in way if chain_end(*pair, read_context=context)[1] != "successor"):
                 return "", ""
             relations, found = _open_relations(look), set()
-            leads = any((relation.get("holder") or {}).get("sid") == sid and relation["holder"].get("harness") == name
-                        and any(target.get("session_id") for target in relation.get("targets") or ())
-                        for relation in relations for name, sid in seat)
+            launched = {(str(target.get("harness") or "").lower(), target.get("session_id"))
+                        for relation in relations for target in relation.get("targets") or ()
+                        if ((relation.get("holder") or {}).get("harness"), relation["holder"].get("sid")) in seat
+                        and (target.get("source") == "start" or "start_ts" in target)}
             for relation in relations:
-                if _supervises(look, relation, seat, leads):
+                if _supervises(look, relation, seat, edges, launched):
                     held = relation["holder"]
                     sid, name = session_successor(held["sid"], harness=held["harness"], after_end=True,
                                                   read_context=context, liveness=probe)
                     found.add((name, sid) if sid else (held["harness"], held["sid"]))
-            found = {pair for pair in found if probe(*pair) != "ended"}
+            found = {pair for pair in found if not _said_it_ended(look, *pair)}
             if len(found) != 1 or probe(*(one := found.pop())) != "live" or (
                     writer and one in (seat_way(writer[1], writer[0], read_context=context) or (writer,))):
                 return "", ""
@@ -2504,32 +2543,38 @@ def seat_supervisor(session: str, harness: str, *, writer=None, read_context=Non
         return "", ""
 
 
-def supervised_seats(session: str, harness: str, edges, *, read_context=None) -> list:
-    """The ``(harness, session)`` whose seat nobody is left in and this session alone supervises: what waits there is
-    its own to take (:func:`seat_supervisor`). ``edges``: every recorded move of a seat, as the caller read them."""
-    from peer_read_context import PeerReadContext
+def supervised_seats(session: str, harness: str, edges) -> list:
+    """Where something may wait that is this session's to take as a supervisor: each ``(harness, session)`` its own
+    markers name, or another of that seat, that said it ended. Whose each item found there is, its own question tells
+    (:func:`seat_supervisor`); no role is read for the looking. ``edges``: every recorded move of a seat."""
     try:
         look, me = _supervision(), (harness, session)
         mine = {me, *seats_before(edges, me)}      # a role a /clear moved on stays on the marker of its first holder
-        if not mine & set().union(*look["names"].values()):
-            return []
-        named = {(str(target.get("harness") or "").lower(), target.get("session_id"))
-                 for relation in _open_relations(look) for target in relation.get("targets") or ()
-                 if (relation["holder"].get("harness"), relation["holder"].get("sid")) in mine}
-        onward, pending = dict(edges), [pair for pair in named if pair[1]]
+        named = {pair for pair, owners in look["names"].items() if owners & mine}
+        onward, pending = dict(edges), list(named)
         while pending:
             pair = pending.pop()
             new = {onward.get(pair), *seats_before(edges, pair)} - named - {None}
             named |= new
             pending += new
-        gone = [pair for pair in named - mine
-                if pair[1] and (pair in onward or look["liveness"](*pair) == "ended")]
-        context = read_context or PeerReadContext(compact_lineage=True)
-        with context.pinned_lineage() if gone else contextlib.nullcontext():
-            return sorted(pair for pair in gone
-                          if seat_supervisor(pair[1], pair[0], read_context=context) == (session, harness))
+
+        def last(pair):
+            seen = {pair}
+            while (after := onward.get(pair)) and after not in seen:
+                seen.add(pair := after)
+            return pair
+        return sorted(pair for pair in named - mine if _said_it_ended(look, *last(pair)))
     except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         return []
+
+
+def supervision_owners(sessions) -> set:
+    """Whose markers name one of these sessions, which held a job: who may have been told of its end as a supervisor."""
+    try:
+        names = _supervision()["names"]
+        return set().union(*(names.get(pair, ()) for pair in sessions))
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return set()
 
 
 def session_successor(session: str, *, harness=None, after_end=False, read_context=None,
@@ -2653,10 +2698,43 @@ def completion_recipient(meta: dict, jobs=None, *, status="done", holder=None, r
             record = pending.read(Path(jobs).parent, meta.get("parent_sid", ""), meta["delivery_id"])
         except (OSError, ValueError, TypeError, RuntimeError):
             return sid, harness
+        if record is not None and (handed := _handed_supervisor(record, (harness, sid), jobs, meta)):
+            return handed[1], handed[0]
         if record is not None and not _still_news(record):
             return sid, harness
     one = seat_supervisor(sid, harness, read_context=read_context, fresh=fresh)
     return one if one[0] else (sid, harness)
+
+
+def _handed_supervisor(record: dict, holder: tuple, jobs, meta: Optional[dict] = None) -> Optional[tuple[str, str]]:
+    """The ``(harness, session id)`` whose window the runner already handed this completion to as a supervisor's, while
+    that one did not end: it stays its own, as a letter some window was handed does, whoever is opened again meanwhile.
+    ``holder`` holds the job.
+
+    The fact is the hand-over on the transfer's own row (``peer-message`` ``_stamp_handover``); one still waiting to be
+    handed over goes to whoever it belongs to now."""
+    owner = str(record.get("claim_owner") or "")
+    if record.get("state") != "sent-ambiguous" or not owner.startswith("retained-rewake:") or not _supervision()["names"]:
+        return None
+    try:
+        from peer_obligations import ObligationStore
+        store = ObligationStore(Path(jobs).parent, allow_state_root_creation=False)
+        duty = store.get(owner.removeprefix("retained-rewake:")) or {}
+        ref = (duty.get("observation") or {}).get("transfer_ref")
+        row = (_peer_message()._read_pending(ref) if ref else None) or {}
+        to = row.get("to") or {}
+        one = (to.get("harness"), to.get("session_id"))
+        if row.get("state") not in {"queued", "unverified", "received"} or not one[1] or one == tuple(holder):
+            return None
+        if meta is None:
+            from dispatch_registry_cache import registry_view
+            found = registry_view(Path(jobs)).handover_attempt(record["attempt_ids"][0])
+            meta = found[1] if found else None
+        if meta is None or one in job_sessions(meta, jobs) or _said_it_ended(_supervision(), *one):
+            return None
+        return one
+    except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
+        return None
 
 
 def _still_news(record: dict) -> bool:
@@ -2755,6 +2833,8 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
     if len(targets) != 1:
         return None
     target = next(iter(targets))
+    if handed := _handed_supervisor(record, target, jobs):
+        return handed
     if target != asker and target[1] and _supervision()["names"]:
         from dispatch_session_sweep import is_completion_record
         sid, name = (seat_supervisor(target[1], target[0], read_context=context)
@@ -2847,8 +2927,7 @@ def storage_recipients(session: str, env=None, harness: Optional[str] = None, *,
             observed["edges"] = notice_edges(graph)
             vertex = (harness, session)
             # The jobs of a session that ended with no successor: its completions are its one supervisor's to take.
-            owed = {sid: set() for _name, sid in supervised_seats(
-                session, harness, graph.seat_edges, read_context=context)} if harness else {}
+            owed = {sid: set() for _name, sid in supervised_seats(session, harness, graph.seat_edges)} if harness else {}
             if (harness and not any(target == vertex for _origin, target in graph.seat_edges)
                     and not any((name, target) == vertex for name, _origin, target in graph.edges)
                     and not any((row.get("harness"), row.get("sid")) == vertex

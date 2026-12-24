@@ -1790,7 +1790,7 @@ def _supervised_recipient(row, original, asker, read_context):
             return None
         sid, harness = handover.seat_supervisor(
             original["session_id"], original["harness"], writer=(writer.get("harness"), writer.get("session_id")),
-            read_context=read_context, liveness=liveness)
+            read_context=read_context)
         if (not sid or row.get("ref") and _message_duties().message_delivery_terminal_strict(row)
                 or row.get("request") and _peer_request().in_discussion(row["request"])):
             return None
@@ -3087,6 +3087,8 @@ def _stamp_handover(row):
             return row
         return dict(row, handed_over_at=time.time(),
                     **_handed_to(row, (row.get("rpc_claim") or {}).get("recipient")))
+    if state == "received" and not row.get("handed_to"):   # taken with no hand-over of this row seen before
+        return dict(row, **_handed_to(row, (row.get("exact_receiver_receipt") or {}).get("effective_recipient")))
     if state == "pending" and "handed_over_at" in row:
         return {key: value for key, value in row.items() if key not in ("handed_over_at", "handed_to")}
     return row
@@ -3425,7 +3427,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         from dispatch_seat_handover import seats_before, supervised_seats
         moves, me = _moved_seats()[0], (recipient.get("harness"), recipient["session_id"])
         markers += tuple(sid.encode() for _harness, sid in (
-            *seats_before(moves, me), *supervised_seats(me[1], me[0], moves, read_context=read_context)))
+            *seats_before(moves, me), *supervised_seats(me[1], me[0], moves)))
     asker = recipient or sender or (  # nobody else's rows are told apart below
         dict(zip(("harness", "session_id"), index_seed[0])) if index_seed and index_seed[0] else None)
     wanted_ref = ref  # `ref` is reused below for a quarantine diagnostic
@@ -5458,7 +5460,10 @@ def _received_delivery_text(row, original_text=None):
 
 
 def _ack_registered_delivery(received, *, message_obligation=True):
+    """What every carrier does with a row it has just saved, or finds, as received."""
     registered = False
+    with contextlib.suppress(Exception):    # the receipt already stands
+        _settle_supervisor_receipt(received)
     try:
         from peer_obligations import (acknowledge_registered_delivery,
                                       acknowledge_session_notice_delivery)
@@ -6183,8 +6188,6 @@ def _settle_window_receipt(text, recipient):
             return
         row = _read_pending(ref)
         proof = pending_first_input_process(row)
-        if proof is None:
-            _settle_supervisor_receipt(row)
         if (proof is None or row.get("state") != "received"
                 or not _same_transfer_session(pending_delivery_recipient(row), recipient)):
             return
@@ -7053,8 +7056,6 @@ def cmd_pending(args):
                             exact_receiver_receipt=proof)
             _save_pending(received)
             _ack_registered_delivery(received)
-            with contextlib.suppress(Exception):    # the receipt already stands
-                _settle_supervisor_receipt(received)
             _observe_continue_receipt(recipient, ref)
             retry_receiver_idle(recipient, peer=False)
             return 0
@@ -8103,11 +8104,18 @@ def observe_steward_end(harness, session_id, *, reason):
     """Short lifecycle receipt; the normal check settles watches and duty.
 
     Clear/compact keep their existing seat succession. No census, model call,
-    role scan or watch walk belongs in a ten-second native end hook.
+    role scan or watch walk belongs in a ten-second native end hook. Every session
+    of the three harnesses says its end here: each keeps it in its own ledger, and
+    one that holds a role on its marker too.
     """
     if (harness not in {"claude", "codex", "opencode"} or not usable_session_id(session_id)
             or reason in {"clear", "cleared", "compact", "compaction"}):
         return
+    try:
+        import session_tidy
+        session_tidy.record_session_end(harness, session_id, reason, _steward_process_context()["boot_id"])
+    except Exception:
+        pass  # Unwritten, its end is not known; nothing goes to a supervisor by it.
     try:
         _write_steward_lifetime(harness, session_id, ended=reason,
                                 process=_steward_ending_process(harness, session_id)
