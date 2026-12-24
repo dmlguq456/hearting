@@ -598,7 +598,7 @@ class Bundle:
         self.idle_card_requested = False
         self.idle_card_body: Optional[str] = None
         self.mode = "conversation"
-        self.fill = ""                  # "parts": a structure batch that asks for parts alone
+        self.fill = ""                  # "parts", "titles": a structure batch that asks for that alone
 
 
 def _target_sessions(item: dict, seat) -> list:
@@ -755,7 +755,9 @@ def write_prompt(run_dir: Path, batch: str, bundle: Bundle) -> Path:
     text = (
         "Session-tidy memory worker. Follow the unit instructions (ops/session-tidy-memory).\n"
         + ("mode: structure — classify only (see \"Structure\" in the unit)\n" if bundle.mode == "structure" else "")
-        + ("fill: parts — give each record its `parts` alone, no topics\n" if bundle.fill == "parts" else "")
+        + {"parts": "fill: parts — give each record its `parts` alone, no topics\n",
+           "titles": "fill: titles — give each record its `short_title` alone (see \"Short titles\" in the unit)\n",
+           }.get(bundle.fill, "")
         + "\n"
         f"batch_id: {batch}\n"
         f"input (read only): {where / 'input_v1.json' if bundle.exchange else bundle.path}\n"
