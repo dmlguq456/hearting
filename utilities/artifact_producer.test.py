@@ -8711,18 +8711,20 @@ class OwnerLaunchBindingTest(ProducerTestBase):
         self.assertEqual(history.call_count, 0)
 
     def test_a_live_sibling_legs_cycle_is_joined_without_walking_the_root_again(self):
-        # The second frame leg joins the cycle its live first leg's preparation began and looked
-        # the root over for; only that leg's own preparation reads every folder and record.
+        # The second frame leg joins the cycle its live first leg's preparation judged the places
+        # of and began; only that leg's own preparation judges them. A root with no locator map yet
+        # is looked over once; after that the places hold and it is not walked again.
         self.activate()
         route, route_file = self.route("quick")
-        with mock.patch.object(P, "reconcile_root", wraps=P.reconcile_root) as reconcile, \
+        with mock.patch.object(P, "_start_places_hold", wraps=P._start_places_hold) as judged, \
+                mock.patch.object(P, "reconcile_root", wraps=P.reconcile_root) as reconcile, \
                 patch_split(P, "deliver_pending_history", wraps=P.deliver_pending_history) as history:
             first = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)
-            self.assertEqual((reconcile.call_count, history.call_count), (1, 1))
+            self.assertEqual((judged.call_count, reconcile.call_count, history.call_count), (1, 1, 1))
             second = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs, sibling_looked=True)
-            self.assertEqual((reconcile.call_count, history.call_count), (1, 1))
+            self.assertEqual((judged.call_count, reconcile.call_count, history.call_count), (1, 1, 1))
             again = P.prepare_route_artifact_env(route_file, start=True, jobs=self.jobs)
-            self.assertEqual((reconcile.call_count, history.call_count), (2, 2))
+            self.assertEqual((judged.call_count, reconcile.call_count, history.call_count), (2, 1, 1))
         self.assertEqual(second, first)
         self.assertEqual(again, first)
         self.assertEqual(len(P.list_cycle_records(self.root)), 1)
