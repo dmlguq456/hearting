@@ -2327,6 +2327,7 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
         SUPERVISOR_LEASE_KIND, parse_registry_metadata, quiescence_record_scope,
         supervisor_lease_is_held, unwatched_end_proven,
     )
+    from dispatch_completion_join import completion_retry_over
     from dispatch_registry_cache import open_parent_leg
     from dispatch_terminal_commit import owner_completion_state
 
@@ -2444,6 +2445,9 @@ def _classify_owner_candidates(jobs: Path, view, candidates, context, *, resume_
                     # verdict may only be held while none of them was "not stopped".
                     with quiescence_record_scope() as quiescence:
                         state = owner_completion_state(jobs, fields[1], meta).state
+                    if (state in {"pending", "unknown"}
+                            and completion_retry_over(jobs, fields, meta)):
+                        state = "blocked"  # kept unfinished, and no longer retried
                     if context is not None and state not in {"pending", "unknown"}:
                         context.record_owner_proof()
                     if state == "not-applicable":
