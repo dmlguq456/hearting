@@ -616,6 +616,17 @@ class HandedOnWordsTest(CardBase):
         self.assertEqual([text for text, own in said.items() if own], ["[d7]는 닫아", "[Image #1] 이 그림처럼"])
         self.assertEqual(len(said), len(others) + 3)                        # Fleet's record keeps every row
 
+    def test_a_delivery_its_record_does_not_prove_is_not_the_persons_words(self):
+        mark = "HEARTING_RECEIPT_V1 delivery-" + "a" * 64 + " " + "b" * 64
+        for harness in st.HARNESSES:
+            with self.subTest(harness=harness):
+                sid = self.sid(harness)
+                self.say("창을 연 글", "사람이 친 말", f"compute run: 실행 x1 · 종료 코드 1\n{mark}",
+                         "작업이 끊겼습니다: 하던 일을 이어 가세요. " + "가" * 900 + f"\n{mark}",
+                         "결과가 도착했습니다.\n\n(runtime-from: Hearting runtime ; ref=" + "c" * 32 + ")", harness=harness, sid=sid)
+                self.save(BODY, harness, sid)
+                self.assertEqual(self.words(self.hand_on(harness, sid)), ["사람이 친 말"])
+
     def test_a_row_without_a_verdict_counts_only_when_it_is_surely_the_persons(self):
         from fleet import titles
         old = [(1, "인계 글을 읽고 이어받으세요: x.md", 1), (2, "사람이 친 옛말", 1), (3, "여러 줄의 첫 줄", 3),

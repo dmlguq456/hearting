@@ -222,8 +222,11 @@ def document_words(path, shown: str, t) -> list[str]:
 
 def own_words(text) -> str:
     """``text`` when it reads as the person's own words, else "": a bare go-ahead, a command, a
-    runtime's notice and another session's line are not, and neither is one that cannot be told."""
+    runtime's notice and another session's marked line are not. Unmarked text another agent typed
+    into the window reads like the person's."""
     import work_intent
+    if isinstance(text, str) and ("HEARTING_RECEIPT_V1" in text or "(runtime-from:" in text):
+        return ""                                   # a Hearting delivery, also one its record did not prove
     shown = work_intent.prompt_excerpt(text)
     return "" if _NOT_SAID.match(shown) else shown
 

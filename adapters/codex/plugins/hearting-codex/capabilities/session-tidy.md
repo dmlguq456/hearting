@@ -423,10 +423,12 @@ role authority, or adapter-specific rule is introduced.
 Each time a card is handed on, the tool puts the user's own words right under
 the goal line, read then and never stored in the card: the user's-words section
 (`사용자 말씀`) of the goal document the card or its author's work points at or,
-without one, up to three latest prompts that the author session's own record knows to
-be the person's. The hook that records a prompt judges it whole: a window's opening
-prompt (it may be another agent's launch brief), another session's or a runtime's text,
-commands and pasted blocks are not, and what cannot be told is left out. They take at most 2,000 bytes on
+without one, up to three latest prompts that the author session's own record counts as
+the person's. The hook that records a prompt judges it whole and leaves out a window's
+opening prompt (it may be another agent's launch brief), text that carries another
+session's or a runtime's mark, commands and pasted blocks. Known limit: text another
+agent types straight into the window with no label or trailer has nothing to tell it
+from the person's input, so it counts as the person's. They take at most 2,000 bytes on
 top of the injection limit; a longer section is cut from the end, with the document's
 path there. The writer adds nothing for this.
 
