@@ -36,7 +36,8 @@ output line and never fails the hand-over. With
 on this host's Cairn server, or hands it to Cairn's shared inbox on a host
 without one, instead of copying it to the laptop, or after copying it there
 when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
-that file nothing here changes.
+that file nothing here changes. ``hearting show --earlier`` registers the pages
+handed over before that file was there (``--dry-run``: only says what would go).
 """
 from __future__ import annotations
 
@@ -2298,6 +2299,17 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
     return 0 if not check[1] else 1
 
 
+def _handed(state: Path, ref: str | None) -> list[dict]:
+    """The pages handed over (those `ref` names by id, name or path), the one handed over last at the end."""
+    bundles = [{'token': tok, **b} for tok, b in _registry(state).items()]
+    if ref:
+        real = os.path.realpath(os.path.expanduser(ref))
+        bundles = [b for b in bundles if ref in (b['id'], b['name']) or real in (b['source'], os.path.join(b['source'], b['entry']))]
+        if not bundles:
+            raise ShowError(f'{ref}: no page handed over under that id, name or path')
+    return sorted(bundles, key=lambda b: b.get('updated', 0))
+
+
 def cmd_status(ref: str | None, as_json: bool) -> int:
     t = _translator()
     route = bool(read_config().get('laptop'))
@@ -2310,13 +2322,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
         return 0
     with _locked(state):
         server = ensure_server(state)
-    bundles = [{'token': tok, **b} for tok, b in _registry(state).items()]
-    if ref:
-        real = os.path.realpath(os.path.expanduser(ref))
-        bundles = [b for b in bundles if ref in (b['id'], b['name']) or real in (b['source'], os.path.join(b['source'], b['entry']))]
-        if not bundles:
-            raise ShowError(f'{ref}: no page handed over under that id, name or path')
-    bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
+    bundles = _handed(state, ref)[:-11:-1]
     rows = read_log(state)
     reports = [describe(b, server['port'], rows, t, cairn=cairn, server_url=True, route=route) for b in bundles]
     if as_json:
@@ -2332,6 +2338,180 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
     return 0
 
 
+# ---- `--earlier`: hand-overs of the past, registered on Cairn afterwards
+
+SENDS = ('send', 'send-unhashed', 'send-changed')
+VERDICTS = (*SENDS, 'waiting', 'registered', 'same')        # as the totals list them; then what is not sent, by reason
+EARLIER_REASONS = ('source-gone', 'too-large', 'blocked-folder', 'being-handed')     # said shortly here
+HANDING_SECONDS = 600                                       # a copy still going on is no older than this
+
+
+def _changed_since(bundle: dict, root: Path, files: dict[str, int], sent: str) -> bool | None:
+    """Whether the source is no longer what was handed over; None when nothing tells (no hash was kept).
+
+    Like is compared with like: the laptop was sent the whole handed set, so
+    its hash is compared with that set's now. `sent`, the version Cairn gets,
+    covers only what the page reaches: another hash there says nothing, the same
+    one says that what goes is what the laptop was sent. Without a hash only
+    another number of files or another size tells.
+    """
+    known = _obj(bundle.get('laptop')).get('version_id')
+    if not known:
+        return True if (len(files), sum(files.values())) != (bundle.get('files'), bundle.get('bytes')) else None
+    copied = {rel: size for rel, size in files.items() if '\\' not in rel}      # as `copy_to_laptop` sends it
+    return known != sent and known != content_manifest(root, copied)['version_id']
+
+
+def _earlier_row(bundle: dict, cairn) -> tuple[dict, object]:
+    """What a past hand-over comes to, and the call that registers it (None when nothing goes). Reads only.
+
+    `bundle` gets what a hand-over has today and its record may lack: its place
+    among the page's hand-overs, and title, project and what was done, read now
+    by the rule of every hand-over (`index_page.about`); what that does not tell
+    stays unknown.
+    """
+    source, entry = bundle['source'], bundle['entry']
+    asked, laptop = _obj(bundle.get('asked')), _obj(bundle.get('laptop'))
+    bundle['order'] = int(bundle.get('order') or float(bundle.get('updated') or 0) * 1_000_000)
+    row = {'id': bundle['id'], 'name': bundle['name'], 'handed_at': _utc(bundle['updated']), 'project': None,
+           'temporary': index_page.is_scratch(os.path.join(source, entry)), 'hashed': bool(laptop.get('version_id'))}
+
+    def stays(reason: str, **more):
+        return {**row, 'verdict': 'not-sent', 'reason': reason, **more}, None
+
+    try:
+        bundle['about'] = index_page.about(source, entry, caller=_obj(bundle.get('caller')), summary=asked.get('summary'))
+        row['project'] = bundle['about']['project']
+        record = cairn.standing(bundle)
+        if record and record['state'] == 'accepted':
+            return {**row, 'verdict': 'registered'}, None
+        if record and record['state'] in ('pending', 'fixing') and cairn.store.queued(record['registration_id']):
+            return {**row, 'verdict': 'waiting'}, lambda: cairn.resend(bundle, record)
+        if cairn.store and laptop.get('reason') == 'pending' and time.time() - bundle['updated'] < HANDING_SECONDS:
+            return stays('being-handed')        # its own command registers it, as new
+        if not os.path.isfile(os.path.join(source, entry)):
+            return stays('source-gone')
+        root, show = Path(source), sys.modules[__name__]
+        files = check_bundle(root, entry, from_page=bool(bundle.get('page')))[2]
+        seen = cairn.foresee(bundle, root, files, asked, show)
+        if seen.get('registered'):
+            return {**row, 'verdict': 'registered'}, None
+        if seen.get('reason'):
+            return stays(seen['reason'])
+        changed = _changed_since(bundle, root, files, seen['version_id'])
+    except ShowError:       # more than MAX_FILES files
+        return stays('too-large')
+    except cairn_register.Deferred as exc:
+        return stays('deferred-' + exc.what)
+    except Exception as exc:  # noqa: BLE001 -- one page's trouble never stops the others
+        return stays('unreadable-source', error=type(exc).__name__)
+    return ({**row, 'verdict': 'send-changed' if changed else 'send-unhashed' if changed is None else 'send'},
+            lambda: cairn.hand_over(bundle, root, files, asked, show, sweep=False, earlier=True, source_changed=changed))
+
+
+def _verdict_text(verdict: str, reason: str | None, t) -> str:
+    if verdict != 'not-sent':
+        return t('show.earlier.' + verdict)
+    return t('show.earlier.not-sent', reason=t(('show.earlier.why.' if reason in EARLIER_REASONS else 'show.cairn.why.')
+                                               + reason))
+
+
+def _tally(rows: list[dict]) -> dict[tuple, int]:
+    """How many of each verdict, in the order they are listed."""
+    keys = [(row['verdict'], row.get('reason')) for row in rows]
+    listed = [(v, None) for v in VERDICTS] + [('not-sent', r) for r in EARLIER_REASONS]
+    return {key: keys.count(key) for key in dict.fromkeys(listed + sorted(k for k in keys if k not in listed)) if key in keys}
+
+
+def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
+    """Register the pages handed over before Cairn was set up, oldest first and one after another.
+
+    `dry` says what each would come to and sends and writes nothing, on a host
+    without the setting too. A page whose last hand-over is registered is not
+    sent again whatever became of its source, and one that waits goes as its
+    first request, so running it again goes on with what is left. The laptop,
+    its list and the hand-over records are not touched. Exit code 1 when
+    something that should go has not gone yet.
+    """
+    t, state = _translator(), state_dir()
+    cairn = cairn_register.Turn(state, t, dry=dry)
+    off = cairn_register.setting_line(cairn.setting, t) or \
+        ('' if cairn.on else t('show.earlier.off', path=cairn.setting['path']))
+    if off and not dry:
+        raise ShowError(off + ' — ' + t('show.earlier.off_hint'))
+    bundles = _handed(state, ref)
+    plans = [_earlier_row(bundle, cairn) for bundle in bundles]
+    # One page handed over as a file and as its folder is two records of one source: the later one stands for both.
+    last = {}
+    for place, (bundle, (row, _)) in enumerate(zip(bundles, plans)):
+        if row['verdict'] != 'not-sent':
+            last[_same_page(bundle)] = place
+    rows, left = [], 0
+
+    def say(text: str) -> None:
+        if not as_json:
+            print(text, flush=True)
+
+    if bundles:
+        say(t('show.earlier.head_dry' if dry else 'show.earlier.head', count=len(bundles)))
+    if off:
+        say(off)
+    if not bundles:
+        say(t('show.none'))
+    for place, (bundle, (row, send)) in enumerate(zip(bundles, plans)):
+        if row['verdict'] in SENDS and last[_same_page(bundle)] != place:
+            row, send = {**row, 'verdict': 'same', 'same_as': bundles[last[_same_page(bundle)]]['id']}, None
+        rows.append(row)
+        if send and not dry:
+            if cairn.inbox is not None and cairn.inbox.stalled:     # as for what waits: the next command goes on
+                left += 1
+                continue
+            send()
+            row['result'] = info = cairn.info(bundle) or {}
+            placed = cairn.inbox is not None and info.get('reason') in ('inbox-waiting', 'inbox-paused')
+            left += info.get('state') != 'accepted' and not placed
+        say('  ' + _earlier_line(bundle, row, t))
+    counts = _tally(rows)
+    projects = sorted({row['project'] for row in rows}, key=lambda p: (-sum(r['project'] == p for r in rows), p or ''))
+    if as_json:
+        def plain(rows):
+            return {reason or verdict: count for (verdict, reason), count in _tally(rows).items()}
+        print(json.dumps({'dry_run': dry, 'setting': cairn.setting['state'], 'pages': rows, 'counts': plain(rows), 'left': left,
+                          'projects': [{'project': p, 'counts': plain([r for r in rows if r['project'] == p])}
+                                       for p in projects]}, ensure_ascii=False, indent=1))
+    elif rows:
+        def total(rows):
+            return ' · '.join(f'{_verdict_text(*key, t)} {count}' for key, count in _tally(rows).items())
+        say(t('show.earlier.total', counts=total(rows)))
+        for project in projects:
+            own = [row for row in rows if row['project'] == project]
+            say('  ' + t('show.earlier.project', project=project or t('show.cairn.project.none'), count=len(own),
+                         counts=total(own)))
+        if left:
+            say(t('show.earlier.left', count=left))
+    return 1 if left else 0
+
+
+def _same_page(bundle: dict) -> tuple:
+    """One registration's page and request: the entry page's path and what the person is asked."""
+    return posixpath.join(bundle['source'], bundle['entry']), _obj(bundle.get('asked')).get('ask')
+
+
+def _earlier_line(bundle: dict, row: dict, t) -> str:
+    """One page: when and what was handed over, its project, what it comes to and, once sent, what came of it."""
+    about = [time.strftime('%Y-%m-%d %H:%M', time.localtime(bundle['updated'])) + f" {row['name']} [{row['id']}]",
+             row['project'] or t('show.cairn.project.none')] + ([t('show.earlier.temporary')] if row['temporary'] else [])
+    text = _verdict_text(row['verdict'], row.get('reason'), t)
+    if row['verdict'] == 'send-changed' and not row['hashed']:
+        text += ' · ' + t('show.earlier.unhashed')
+    if row.get('same_as'):
+        text += f" [{row['same_as']}]"
+    if row.get('result'):
+        came = cairn_register.came_of(row['result'], t) or '?'
+        text += ': ' + ', '.join(filter(None, (row['result'].get('label'), came)))
+    return ' · '.join(about) + ' — ' + text
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog='hearting show',
@@ -2340,6 +2520,11 @@ def main(argv=None) -> int:
     parser.add_argument('target', nargs='?', help='the page, or the folder that holds it')
     parser.add_argument('--name', help='English folder name on the laptop and in the address')
     parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
+    parser.add_argument('--earlier', action='store_true',
+                        help='register the pages handed over before Cairn was set up (all, or the one named); '
+                             'run it again to go on with what is left')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='with --earlier: say what each page would come to; nothing is sent or written')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
     parser.add_argument('--ask', choices=cairn_register.ASKS,
                         help='what the person is asked about it (Cairn); a new result to look at when left out')
@@ -2351,11 +2536,15 @@ def main(argv=None) -> int:
     parser.add_argument('--state', help=argparse.SUPPRESS)
     try:
         args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+        if args.dry_run and not args.earlier:
+            parser.error('--dry-run goes with --earlier')
     except SystemExit as exc:
         return int(exc.code or 0)
     if args.serve is not None:
         return serve(args.serve, Path(args.state or state_dir()))
     try:
+        if args.earlier:
+            return cmd_earlier(args.target, args.json, args.dry_run)
         if args.status or not args.target:
             return cmd_status(args.target, args.json)
         reason, summary = (' '.join((text or '').encode('utf-8', 'replace').decode('utf-8').split())
