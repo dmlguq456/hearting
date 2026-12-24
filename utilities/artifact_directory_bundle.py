@@ -279,8 +279,11 @@ def _hash_fd(fd: int, rel: str) -> Tuple[str, int, Tuple[int, int, int, int, int
     return "sha256:" + digest.hexdigest(), size, _identity(before)
 
 
-def scan_tree(cycle_root: Path, directory: str) -> Tree:
-    leaves, dirs = read_tree(cycle_root, directory, named=lambda path: artifact_manifest.validate_locator_path(path).ok)
+def scan_tree(cycle_root: Path, directory: str, *, stop: Callable[[int, bool], bool] | None = None,
+              known: Mapping[str, Sequence[Any]] | None = None, note: Callable[[Leaf], None] | None = None) -> Tree:
+    """The bundle of one tree.  `stop`, `known` and `note` are `read_tree`'s: only a close gives them."""
+    leaves, dirs = read_tree(cycle_root, directory, named=lambda path: artifact_manifest.validate_locator_path(path).ok,
+                             stop=stop, known=known, note=note)
     body = {"schema": SCHEMA, "directory": {"kind": "cycle-relative", "path": directory}, **_totals(leaves)}
     descriptor = canonical_descriptor_bytes(body)
     return Tree(directory, leaves, dirs, body, descriptor,

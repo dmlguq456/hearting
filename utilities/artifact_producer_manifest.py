@@ -15,7 +15,7 @@ import stat
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import artifact_payload
 import artifact_identity
@@ -300,11 +300,14 @@ def _observe_marker_directory(directory: Path, path: Path, marker_observations: 
 def _scan_directory_bundles(directory: Path, *, selected_out: Optional[List[str]] = None,
                             marker_observations: Optional[Dict[str, Any]] = None,
                             excluded_roots: Optional[List[str]] = None,
-                            excluded: Optional[List[str]] = None) -> List[artifact_directory_bundle.Tree]:
+                            excluded: Optional[List[str]] = None,
+                            stop: Optional[Callable[[int, bool], bool]] = None,
+                            kept: Optional["_KeptDigests"] = None) -> List[artifact_directory_bundle.Tree]:
     """Select candidate bundles; ordinary collection records excluded symlinks.
 
     Published descriptor verification uses the bundle reader's strict default
-    selection instead of this candidate policy.
+    selection instead of this candidate policy.  The first close of a cycle gives `kept`, the digests
+    an earlier one read, and a background one `stop`, which ends the read as `BUNDLE_READ_STOPPED`.
     """
     try:
         def prune(path: Path) -> bool:
@@ -319,7 +322,8 @@ def _scan_directory_bundles(directory: Path, *, selected_out: Optional[List[str]
         trees = []
         for rel in selected:
             try:
-                trees.append(artifact_directory_bundle.scan_tree(directory, rel))
+                trees.append(artifact_directory_bundle.scan_tree(directory, rel, stop=stop, **(
+                    kept.below(rel + "/") if kept is not None else {})))
             except artifact_directory_bundle.DirectoryBundleError as exc:
                 if exc.code == "tree-empty":
                     continue
@@ -594,6 +598,48 @@ def _publish_bundle_descriptors(root: Path, cycle_id: str, cycle_directory: Path
 
 BACKGROUND_RAW_DATA_BYTES = 64 * 1024 * 1024
 RAW_DATA_KEEP_SECONDS = 30
+BUNDLE_READ_STOPPED = "directory-bundle-tree-read-stopped"
+
+
+class _KeptDigests:
+    """What a cycle's closes have read so far, in its refresh bookkeeping (path -> `[*kept_row, digest]`).
+
+    `known` is what is there now; what this close reads is added every `RAW_DATA_KEEP_SECONDS` and at the
+    end (`keep`), so a close that was put off, refused or killed reads only what is left.  A `budget`
+    is charged for each file read."""
+
+    def __init__(self, root: Path, cycle_id: str, budget: Optional[Any] = None) -> None:
+        import artifact_producer_refresh as refresh
+        self._refresh, self._root, self._cycle_id = refresh, root, cycle_id
+        self.known: Mapping[str, Sequence[Any]] = refresh._read_refresh_state(root, cycle_id).get("files", {})
+        self.fresh: Dict[str, List[Any]] = {}
+        self._budget, self._kept, self._kept_at = budget, 0, time.monotonic()
+
+    def below(self, prefix: str) -> Dict[str, Any]:
+        """`read_tree`'s `known` and `note` for the tree whose files are kept under `prefix`."""
+        def note(leaf: artifact_directory_bundle.Leaf) -> None:
+            self.fresh[prefix + leaf.path] = [*artifact_directory_bundle.kept_row(leaf.fingerprint), leaf.digest]
+            if self._budget is not None:
+                self._budget.hashed_bytes += leaf.size
+                self._budget.hashed_files += 1
+            if time.monotonic() - self._kept_at >= RAW_DATA_KEEP_SECONDS:
+                self.keep()
+
+        return {"known": {path[len(prefix):]: row for path, row in self.known.items() if path.startswith(prefix)},
+                "note": note}
+
+    def keep(self) -> None:
+        if len(self.fresh) == self._kept:
+            return
+        try:
+            state = self._refresh._read_refresh_state(self._root, self._cycle_id)
+            self._refresh._write_refresh_state(self._root, self._cycle_id, cursor=state.get("cursor"),
+                                               files={**state.get("files", {}), **self.fresh},
+                                               observed_at=state.get("observed_at"))
+            self._kept = len(self.fresh)
+        except (OSError, ProducerError):
+            pass
+        self._kept_at = time.monotonic()
 
 
 def _read_outside_raw_data(root: Path, prescan: Any, *,
@@ -603,10 +649,8 @@ def _read_outside_raw_data(root: Path, prescan: Any, *,
     None when it keeps nothing there or no raw data root is set.  A background close reads at most
     `BACKGROUND_RAW_DATA_BYTES`: past that the record says so and the close goes on.  One that has used
     half of the time its `budget` has left is put off (`prescan.complete`), like a close that ran out of
-    time among the cycle's own files.  Digests are kept beside those of the cycle's own files, under
-    `/<path in the folder>`, every `RAW_DATA_KEEP_SECONDS` and at the end, so a close that was put off,
-    refused or killed reads only what is left; each one reads at least one more file."""
-    import artifact_producer_refresh as refresh
+    time among the cycle's own files.  Digests are kept (`_KeptDigests`) beside those of the cycle's own
+    files, under `/<path in the folder>`; each close reads at least one more file."""
     import artifact_request
     import worker_bootstrap
     if worker_bootstrap.raw_data_dir_resolution(root, "")[1] in ("not-configured", "setting-invalid", "overlap"):
@@ -615,43 +659,24 @@ def _read_outside_raw_data(root: Path, prescan: Any, *,
     folder = worker_bootstrap.cycle_raw_data_dir(project, root, prescan.directory)
     if not folder:
         return None
-    now = kept_at = time.monotonic()
+    now = time.monotonic()
     end = budget.deadline() if budget is not None else None
-    size_read, late, fresh = 0, False, {}
+    size_read, late, kept = 0, False, _KeptDigests(root, prescan.cycle_id)
 
     def stop(size: int, to_read: bool) -> bool:
         nonlocal size_read, late
         size_read += size
         if size_read > BACKGROUND_RAW_DATA_BYTES:
             return True
-        late = (to_read and bool(fresh) and end is not None
+        late = (to_read and bool(kept.fresh) and end is not None
                 and time.monotonic() >= now + max(0.0, end - now) / 2)
         return late
 
-    def keep() -> None:
-        nonlocal kept_at
-        try:
-            state = refresh._read_refresh_state(root, prescan.cycle_id)
-            refresh._write_refresh_state(root, prescan.cycle_id, cursor=state.get("cursor"),
-                                         files={**state.get("files", {}), **fresh},
-                                         observed_at=state.get("observed_at"))
-        except (OSError, ProducerError):
-            pass
-        kept_at = time.monotonic()
-
-    def note(leaf: artifact_directory_bundle.Leaf) -> None:
-        fresh["/" + leaf.path] = [*artifact_directory_bundle.kept_row(leaf.fingerprint), leaf.digest]
-        if time.monotonic() - kept_at >= RAW_DATA_KEEP_SECONDS:
-            keep()
-
-    known = refresh._read_refresh_state(root, prescan.cycle_id).get("files", {})
     outside = artifact_directory_bundle.read_outside(
         project.parent, Path(folder).relative_to(project.parent).as_posix(),
         skip=("/".join(artifact_request.EXECUTIONS),),      # an execution cycle records its own
-        stop=stop if budget is not None else None,
-        known={path[1:]: row for path, row in known.items() if path.startswith("/")}, note=note)
-    if fresh:
-        keep()
+        stop=stop if budget is not None else None, **kept.below("/"))
+    kept.keep()
     if late:
         prescan.complete = False
         return None
