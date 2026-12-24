@@ -34,8 +34,9 @@ another hand-over wrote it meanwhile); a list that cannot be written is one
 output line and never fails the hand-over. With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
 on this host's Cairn server, or hands it to Cairn's shared inbox on a host
-without one, instead of copying it to the laptop (``cairn_register.py``);
-without that file nothing here changes.
+without one, instead of copying it to the laptop, or after copying it there
+when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
+that file nothing here changes.
 """
 from __future__ import annotations
 
@@ -2070,6 +2071,14 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
+def _cairn_alone(cairn) -> bool:
+    """Whether Cairn alone brings files to the laptop: set up, and the laptop copy over ssh not kept.
+
+    On the person's own computer there is no such copy to keep.
+    """
+    return bool(cairn and cairn.on and not (cairn.keep and not viewer.own_computer()))
+
+
 def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None,
              registered: bool = True, server_url: bool = False) -> dict:
     """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
@@ -2084,14 +2093,15 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     With Cairn set up (`cairn`, this command's `cairn_register.Turn`), Cairn
     alone brings files to the laptop: no laptop line or link is given, and the
     registration's state is read from its record (left out while not `registered` yet).
+    With the laptop copy kept beside it, both are given, the laptop's first.
     """
     browser = browser_seen(rows, bundle)
-    on = bool(cairn and cairn.on)
-    laptop = None if on else bundle.get('laptop')
+    on, alone = bool(cairn and cairn.on), _cairn_alone(cairn)
+    laptop = None if alone else bundle.get('laptop')
     if laptop and laptop.get('t', 0) < bundle.get('updated', 0):
         # A copy of earlier content (an older record): this hand-over's copy is unconfirmed.
         laptop = {'state': 'missing', 'reason': 'pending', 't': bundle.get('updated', 0)}
-    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) and not on else None
+    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) and not alone else None
     states = []
     if browser:
         states.append('opened')
@@ -2103,7 +2113,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'url': f'http://localhost:{port}' + _url_path(bundle, bundle['entry']),
         'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
         # absent: the laptop never said; null: it said nothing whole opens there
-        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not on else {}),
+        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not alone else {}),
         **({'cairn': cairn.info(bundle)} if on and registered else {}),
         'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
         'source_present': os.path.isdir(bundle['source']),
@@ -2115,7 +2125,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     else:
         if laptop and laptop.get('url'):
             lines.append('  ' + t('show.link.laptop', url=laptop['url']))
-        elif not on:    # with Cairn set up, its own line says how the page reaches the laptop
+        elif not alone:     # with Cairn alone, its own line says how the page reaches the laptop
             none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
             lines.append('  ' + t(none, reason=_no_link_reason(laptop, t)))
         if server_url:
@@ -2189,7 +2199,7 @@ def _server_line(server: dict, t, *, address: bool = False) -> list[str]:
 def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = None) -> int:
     t = _translator()
     config = read_config()
-    cairn = cairn_register.Turn(state_dir(), t)      # set up (even when unusable): no laptop copy over ssh
+    cairn = cairn_register.Turn(state_dir(), t)
     root, entry, from_page = resolve_target(target)
     if name is not None and not NAME_RE.fullmatch(name):
         raise ShowError(f'--name {name!r}: use English letters, digits, ".", "_" or "-" (up to 64)')
@@ -2201,7 +2211,8 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         return 3
     state = state_dir()
     # On the person's own computer there is nothing to copy to: the preview address opens for them.
-    laptop = None if cairn.on or viewer.own_computer() else config.get('laptop')
+    # With Cairn set up (even when unusable) there is no laptop copy over ssh, unless its setting keeps it.
+    laptop = None if _cairn_alone(cairn) or viewer.own_computer() else config.get('laptop')
     with _locked(state):
         bundle = register(state, root, entry, name, files, from_page, laptop=bool(laptop), asked=asked)
         server = ensure_server(state)
@@ -2244,10 +2255,12 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
-    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched.
-    links_first = cairn.inbox is not None and not as_json
+    # Cairn's inbox is a shared folder that can stall: the page's lines are said before it is touched. So are a kept
+    # laptop copy's, whichever way it registers: a slow or stopped registration never holds its link back.
+    links_first = not as_json and (cairn.inbox is not None or cairn.store is not None and not _cairn_alone(cairn))
     if links_first:
-        report = describe(bundle, server['port'], read_log(state), t, check=check, cairn=cairn, registered=False)
+        report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn,
+                          registered=False)
         print('\n'.join(_server_line(server, t) + report['text']), flush=True)
     cairn.hand_over(bundle, root, files, asked, sys.modules[__name__])
     if not links_first:

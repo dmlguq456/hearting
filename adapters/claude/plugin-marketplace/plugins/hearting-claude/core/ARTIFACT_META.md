@@ -635,7 +635,8 @@ configured, and prints:
 
 - `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived, or one
   line saying there is no link to open on the laptop and why (with Cairn set up,
-  its registration line instead);
+  its registration line instead, or after these when its setting keeps the
+  laptop copy);
 - `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
@@ -889,6 +890,21 @@ after one; records stay, and what still waits is never tidied. Received on
 the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
+**Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
+on a host with a Cairn server or with the inbox below, leaves the laptop copy
+and its one-page list exactly as they are without the file, and each hand-over
+is registered besides. The page is copied first and its link lines are printed
+before Cairn is called; the registration's line follows, in `--status` too. A
+laptop that cannot be reached does not stop the registration, and a refused,
+slow or failed registration does not hold back the copy or its link. The
+refresh worker tries waiting registrations only, never a laptop copy. The line
+counts whenever the file reads as a JSON object, so a file that is unusable for
+another reason still copies to the laptop beside its setting-error line; a file
+that is not JSON says nothing, and any value but `"keep"` is itself a setting
+error. On the person's own computer nothing is copied over ssh, so the line
+changes nothing there. `harness config status` names a wrong value, and with
+`--verbose` says whether the copy is kept. A Hearting release from before this
+line ignores it and stops the copy, so update the host first.
 **On a host without a Cairn server** the same file names a shared folder
 instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
 folder>", "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
