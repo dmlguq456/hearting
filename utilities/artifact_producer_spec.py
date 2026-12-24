@@ -629,6 +629,8 @@ def _merge_spec_publication(root: Path, reference: Mapping[str, Any], base_id: s
         merged, evidence = spec_merge.merge_trees(base, candidate, latest)
     except spec_merge.MergeConflict as exc:
         raise ProducerError("shared-spec-conflict", str(exc)) from exc
+    if _spec_authoring_seed(source_tree):  # an older release must refuse this proof, and still read any other
+        evidence["policy_version"] = "spec-merge-v2"
     source_files = _spec_inventory(source_tree)
     proof = {"schema_version": 1, "base_revision_id": base_id,
              "base_content_digest": base_record["content_digest"],
@@ -669,11 +671,6 @@ def _verify_spec_publication(root: Path, reference: Mapping[str, Any], revision:
                                          proof.get("base_revision_id"))
     merged, expected = _merge_spec_publication(root, reference, recorded_base,
                                               proof.get("latest_revision_id"), source_tree, revision.get("dropped_components", []))
-    # A v1 proof of a whole-tree source was made by these same rules.
-    recorded = proof.get("evidence")
-    if (isinstance(recorded, dict) and recorded.get("policy_version") == "spec-merge-v1"
-            and not _spec_authoring_seed(source_tree)):
-        expected["evidence"]["policy_version"] = "spec-merge-v1"
     output, _ = _verified_shared_spec(root, reference["shared_reference_id"],
                                       revision["shared_reference_revision_id"])
     if proof != expected or output != merged:

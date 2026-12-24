@@ -822,19 +822,17 @@ class CycleLayoutTest(unittest.TestCase):
   self.assertEqual(output,{**expected,"b/prd.md":b"# B\nedited\n",
                            "_internal/shared-base.json":output["_internal/shared-base.json"]})
 
- def test_pending_v1_proof_of_a_whole_tree_copy_still_recovers(self):
-  from unittest import mock
-  import spec_merge
+ def test_whole_tree_copy_keeps_the_proof_an_older_release_recovers(self):
   self._history_base()
-  behind,behind_spec=self._copy("v1-behind",history_free=False); ahead,ahead_spec=self._copy("v1-ahead",history_free=False)
+  behind,behind_spec=self._copy("whole-behind",history_free=False); ahead,ahead_spec=self._copy("whole-ahead",history_free=False)
   (ahead_spec/"a/prd.md").write_text("# A\n\n## Rule\nahead\n"); self._publish_components(*ahead)
   (behind_spec/"b/prd.md").write_text("# B\nbehind\n")
-  with mock.patch.object(spec_merge,"POLICY_VERSION","spec-merge-v1"), \
-       patch_split(self.P,"_commit_shared",side_effect=RuntimeError("post-publish interruption")):
+  with patch_split(self.P,"_commit_shared",side_effect=RuntimeError("post-publish interruption")):
    with self.assertRaises(RuntimeError):self._publish_components(*behind)
   self.assertEqual(self.P._recover_locked(self.artifact)["unresolved"],[])
-  self.assertEqual(self._revision(self._latest())["b/prd.md"],b"# B\nbehind\n")
-
+  latest=self._latest(); _output,record=self.P._verified_shared_spec(self.artifact,latest["shared_reference_id"],latest["shared_reference_revision_id"])
+  self.assertEqual(record["spec_merge"]["evidence"]["policy_version"],"spec-merge-v1")
+  self.assertEqual(self._revision(latest)["b/prd.md"],b"# B\nbehind\n")
 
  def _second_reference(self, key="cairn-spec"):
   route,route_file,begun=self._cycle("older-reference")
