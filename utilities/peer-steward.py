@@ -10387,7 +10387,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     pinned = peer_message.pending_delivery_recipient(row)
     if (pinned is not None and not peer_message._same_transfer_session(pinned, recipient)
             and not (first_input is not None and peer_message.first_input_process_matches(
-                first_input, peer_message.pending_first_input_process(row)))):
+                first_input, peer_message.pending_first_input_process(row)))
+            # The session it names ended or is held elsewhere: it leaves for the one that took it over.
+            and not (peer_message.pending_delivery_binding(row) or {}).get("parked_from")):
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:

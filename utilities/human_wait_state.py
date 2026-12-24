@@ -1278,25 +1278,15 @@ def message_way(question, *, read_context=None):
 
 
 def message_holder(question, *, read_context=None, liveness=None):
-    """``(harness, session id)`` this question belongs to now, or None as ``message_way``.
-
-    The session that asked it until that one is proved ended, then the first its seat went on to that has not
-    ended (12-23): a handover is recorded when its card is accepted, and neither one taken back nor an old
-    window that goes on working moves a question. A conversation a confirmed ``/clear`` replaced
-    has ended, whatever still holds it: Codex keeps the thread its ``/new`` left open for a while, with no window
-    to read an answer in. With all of them ended it is the last, and nobody answers for it."""
-    from dispatch_seat_handover import chain_end
-    from peer_read_context import PeerReadContext
-    context = read_context or PeerReadContext()
-    with context.pinned_lineage():      # the way and what replaced each conversation, from one observation
-        way = message_way(question, read_context=context)
-        if not way or len(way) == 1:
-            return way and way[0]
-        open_ones = [pair for pair in way if chain_end(*pair, read_context=context)[1] != "successor"]
-    if liveness is None:
-        from human_gate_observation import _session_liveness_probe
-        liveness = _session_liveness_probe()
-    return next((pair for pair in open_ones if liveness(*pair) != "ended"), way[-1])
+    """``(harness, session id)`` this question belongs to now, or None as ``message_way``: the session that asked it
+    until that one is proved ended (``dispatch_seat_handover.session_successor``)."""
+    from dispatch_seat_handover import session_successor
+    try:
+        sid, harness = session_successor(question["session_id"], harness=question["harness"], after_end=True,
+                                         read_context=read_context, liveness=liveness)
+    except OSError:
+        return None
+    return (harness, sid) if sid else (question["harness"], question["session_id"])
 
 
 def signals_with_holders(*, now=None, health=None, liveness=None):
