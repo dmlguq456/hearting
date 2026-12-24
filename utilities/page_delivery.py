@@ -2265,15 +2265,17 @@ def _copy_and_keep(state: Path, laptop: dict, bundle: dict, root: Path, files: d
             stored = _obj(record.get('laptop'))
             mine = int(bundle.get('order') or 0)
             newer = int(record.get('order') or 0) > mine        # handed over again since
-            if seconds is not None and result.get('reason') == 'timeout':       # cut off by the catch-up's limit
-                # A try that had the whole limit left no fewer files to send: the page does not fit in it.
-                if stored.get('whole_limit') and stored.get('version_id') == result.get('version_id') \
-                        and result.get('sent', 0) >= stored.get('sent', 0):
-                    result['stuck'] = True
-                elif seconds >= CATCH_UP_SECONDS - CATCH_UP_LEAST:
-                    result['whole_limit'] = True
             _settle_current(record, result)
             same = bool(stored.get('version_id')) and stored.get('version_id') == result.get('version_id')
+            if seconds is not None and result.get('reason') == 'timeout':       # cut off by the catch-up's limit
+                # Two tries that both had the whole limit, the second with no fewer files to send: it does not fit.
+                # What was left of the time proves nothing, so the earlier try stands as it was.
+                before = same and stored.get('whole_limit')
+                if seconds >= CATCH_UP_SECONDS - CATCH_UP_LEAST:
+                    stuck = before and result.get('sent', 0) >= stored.get('sent', 0)
+                    result['stuck' if stuck else 'whole_limit'] = True
+                elif before:
+                    result.update(whole_limit=True, sent=stored.get('sent', 0))
             if same and stored.get('state') == 'arrived' and result.get('state') != 'arrived':
                 pass        # a version that arrived stays arrived: its folder is never written again
             elif not newer or (same and result.get('state') == 'arrived'):
@@ -2346,7 +2348,8 @@ def _catch_up(state: Path, laptop: dict, cairn, current: str, t) -> int:
         if not record or record.get('arrival_refused') and not refused_too:      # refused before: after the rest
             return
         asked.add(bundle['token'])
-        quiet = cairn.arrive(bundle, min(left, cairn_register.ARRIVAL_SECONDS)) in ('waiting', 'refused')
+        said = cairn.arrive(bundle, sys.modules[__name__], min(left, cairn_register.ARRIVAL_SECONDS))
+        quiet = said in ('waiting', 'refused')
 
     handed = _handed(state, None)
     tell(next((b for b in handed if b['token'] == current), None))      # handed again just now: this page first
@@ -2646,7 +2649,7 @@ def cmd_earlier(ref: str | None, as_json: bool, dry: bool) -> int:
             row['result'] = info = cairn.info(bundle) or {}
             placed = cairn.inbox is not None and info.get('reason') in ('inbox-waiting', 'inbox-paused')
             waits = waits or info.get('state') != 'accepted' and not placed
-        told = cairn.arrive(bundle)     # a registration that says the laptop did not get what is there now
+        told = cairn.arrive(bundle, sys.modules[__name__])      # it says the laptop lacks what is there now
         if told == 'due' and not came:
             row['laptop'] = 'tell'
         left += waits or told in ('waiting', 'refused')
