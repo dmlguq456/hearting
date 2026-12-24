@@ -2612,8 +2612,6 @@ def _panel_goals(harness, sid, panel, view, cwd, request_views):
         import goal_line
         from fleet.collectors import project_status
         from fleet.session_tags import assigned_tags
-        talk = next((row for row in panel.get("directions") or () if row.get("kind") == "talk"), None)
-        said = Path(talk["path"]).read_text(encoding="utf-8", errors="replace") if talk and talk.get("path") else ""
         # (a closed request's text is not read for the panel: one that closed while this panel stood is still held)
         received = [(float(request["record"].get("updated") or 0), request["body"]
                      or _REQUEST_BODIES.get(_current_revision(request["record"]).get("transfer_ref"), ""))
@@ -2622,7 +2620,7 @@ def _panel_goals(harness, sid, panel, view, cwd, request_views):
         running = {str(row.get("id")) for key, rows in (view.get("route_panels") or {}).items() if key != own
                    for row in rows or () if isinstance(row, dict) and row.get("marker") in ("working", "blocked")}
         return goal_line.panel_goals(
-            harness, sid, project_status.artifact_root(cwd) if cwd else None, panel, others=running, requests=received, said=said,
+            harness, sid, project_status.artifact_root(cwd) if cwd else None, panel, others=running, requests=received,
             tag_of=assigned_tags(), sessions=[tuple(key.split("\0", 1)) for key in view.get("session_doers") or () if "\0" in key])
     except Exception:  # noqa: BLE001 -- the headings are an aid: what the tab lists stands without them
         return None

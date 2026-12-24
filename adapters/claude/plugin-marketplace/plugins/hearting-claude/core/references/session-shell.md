@@ -608,26 +608,27 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   the rules would go the zones go back into the one `N ROUTE` box. No request stands here (12-02, the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then
   "작업 탭에서 뺌"): the requests live in the requests tab, and `소통 N` on the tab row tells of the ones to answer.
   **Goals are the tab's headings** (12-24, the person: "GOAL별로 그 아래에 배치하는 구조로 가야하는 것 같아. 그러면 GOAL는 박스로 둘게 아니라 일종의 헤더의 역할을
-  해줘야하는거지", then of the drawn ones "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지"): where this window has goals, each is a heading
-  and the boxes of its own items stand under it as they are drawn anywhere (the discussions, the route boxes, `SHELL`, `SCHEDULED`; a box's count is
-  what stands in it, an empty box is not drawn). A heading is `GOAL` (green and bold while something runs under it, dim otherwise), the goal
+  해줘야하는거지", then of the drawn ones "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지", then, on the screen itself, "그러면 SHELL은
+  일단 별도로 두고 라우팅만 GOAL아래에 두도록 개편하자. SHELL은 백로그로 두고"): where this window has goals, each is a heading and the boxes of its own routes
+  (`DIRECT`, `DISPATCH`, and a route's direction check in its line's place) stand under it as they are drawn anywhere (a box's count is what stands
+  in it, an empty box is not drawn). A heading is `GOAL` (green and bold while a route runs under it, dim otherwise), the goal
   document's end state in bold on up to two rows, the supervisor's number its title names (`[74]`) at the right end, and one dim row of the person's
-  words (`「…」`). What belongs to no goal stands under `GOAL 없음` (`GOAL none`), there only with something under it. The tab ends in
+  words (`「…」`). Routes of no goal stand under `GOAL 없음` (`GOAL none`), there only with a route under it. Then comes
   `다른 창의 목표 ───` (`goals in other windows`), a row for each goal the other windows of the same artifact root hold: `GOAL <end state> 도는 3 [cf]`,
-  with no count where nothing runs. A window with no goal keeps its boxes without a heading, with only that last part; with no goal anywhere the tab is
-  exactly what it was.
-  An item stands under the goal its own words point at (a route's request, a command's or a schedule's text, a discussion's record:
-  `goal_line.goal_paths`, the first written); else, where the window pointed at one goal alone, under that; else under none. It is never guessed from
+  with no count where nothing runs. The discussion with the person stands over the headings, and `SHELL` and `SCHEDULED` after them all with an empty
+  row between, one box each as in a window with no goal: which goal a command is for is not known. A window with no goal of its own keeps its route
+  boxes without a heading; with no goal anywhere the tab is exactly what it was.
+  A route stands under the goal its request points at (`goal_line.goal_paths`, the first written); else, where the window pointed at one goal alone, under that; else under none. It is never guessed from
   the turn that started it (measured on the real records: the turn answered for 7 of 110 such routes and was right for 4 at most, and the turns are
   not kept alike by the three runtimes). A window's goals are the ones its launched work and the requests it received pointed at in the last seven
   days (a closed request only while the panel that saw it open stands: its text is not read again for the panel); a document that is gone or cannot be
   read is no goal. Nothing is stored: the panel's process remembers each sealed route's goal and each
   document until it changes, and reads the registry back only to the newest row it knows. A first reading that takes long goes on behind the panel,
   which stands without headings until then.
-  Short of rows the headings give way before any box: the empty rows between them, the person's words, the end state's second row, then the other
+  Short of rows the headings give way before any box: the empty rows between them and before `SHELL`, the person's words, the end state's second row, then the other
   windows' goals on one row (`다른 창의 목표 2 · 도는 3 ──`), which goes before a route does; then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
-  the last, and one whose running work no box shows says how many run (`도는 2`). A press on a heading, or on another window's goal, opens it in a
+  the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading, or on another window's goal, opens it in a
   popup (`GOAL`, no section of the ←→ cycle): the work that finished for it in the last seven days, a row each, and the document whole.
   **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
   a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:

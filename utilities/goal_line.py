@@ -417,13 +417,13 @@ def _goal_id(path: str) -> str:
     return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def panel_goals(harness, sid, root, panel, *, others=(), requests=(), said=None, tag_of=None, sessions=(), jobs=None, now=None):
-    """What the work tab's headings read, ``{"mine": [...], "others": [...]}`` (None where there is no goal), and each work,
-    command, schedule and discussion of ``panel`` marked with its heading (``goal``).
+def panel_goals(harness, sid, root, panel, *, others=(), requests=(), tag_of=None, sessions=(), jobs=None, now=None):
+    """What the work tab's headings read, ``{"mine": [...], "others": [...]}`` (None where there is no goal), and each route and
+    direction check of ``panel`` marked with its heading (``goal``).
 
-    An item stands under the goal its own words point at; else, where this window pointed at one goal alone, under that; else under
+    A route stands under the goal its request points at; else, where this window pointed at one goal alone, under that; else under
     none. ``others`` are the route ids running in other windows, ``requests`` ``(when, text)`` of the ones this window received,
-    ``said`` the text of the discussion with the person, ``tag_of(harness, sid)`` a session's number and ``sessions`` the known ones."""
+    ``tag_of(harness, sid)`` a session's number and ``sessions`` the known ones."""
     now, jobs = time.time() if now is None else now, _jobs_file(jobs)
     root, launched = _real(str(root or "")), week_launches(jobs, now)
     near = {name: row for name, row in launched.items() if row["sid"] == sid or root and _real(row["root"]) == root}
@@ -450,17 +450,12 @@ def panel_goals(harness, sid, root, panel, *, others=(), requests=(), said=None,
         path = _route_goals.get(route_file, ("",))[0]
         return path if path and goal_at(path) else ""
 
-    def in_text(text):
-        return next(filter(goal_at, (os.path.realpath(path) for path in goal_paths(text, root or None))), "")
     marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
-    marks += [(row, in_text("\n".join(str(row.get(key) or "") for key in ("name", "command", "source", "evidence"))))
-              for key in ("shells", "scheduled") for row in panel.get(key) or ()]
-    marks += [(row, in_text(said or "")) for row in panel.get("directions") or () if row.get("kind") == "talk"]
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     mine: dict[str, str] = {path: stamp for _row, path in marks if path}
     rest: dict[str, dict] = {}
     for at, text in requests:
-        path = in_text(text) if now - at <= WINDOW_SECONDS else ""
+        path = next(filter(goal_at, map(os.path.realpath, goal_paths(text, root or None))), "") if now - at <= WINDOW_SECONDS else ""
         if path:
             used = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
             mine[path] = max(mine.get(path, ""), used)
@@ -483,7 +478,7 @@ def panel_goals(harness, sid, root, panel, *, others=(), requests=(), said=None,
     for row, path in marks:
         if path or alone:
             row["goal"] = _goal_id(path or alone)
-            if row.get("state") == "running" or row.get("kind") in ("working", "blocked"):
+            if row.get("kind") in ("working", "blocked"):
                 live.add(path or alone)
     tag_of = tag_of or (lambda _harness, _sid: None)
     keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}

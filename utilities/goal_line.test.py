@@ -449,7 +449,7 @@ class SavedCardTest(Base):
 
 
 class PanelGoalsTest(Base):
-    """The work tab's headings: which goal each thing the window does stands under (12-24)."""
+    """The work tab's headings: which goal each route of the window stands under (12-24)."""
 
     OTHER = "22222222-aaaa-4bbb-8ccc-000000000002"
 
@@ -472,24 +472,24 @@ class PanelGoalsTest(Base):
 
     def test_the_task_s_own_words_come_first(self):
         named, bare, other = self.launch(f"목표 글: {self.one}"), self.launch("이름 없음"), self.launch(f"목표 글: {self.two}")
-        panel = self.panel(named, bare, other, shells=[{"name": "make", "command": f"cat {self.two}", "state": "running"}, {"name": "ls"}],
-                           scheduled=[{"name": "later", "source": "GOAL-ONE.md"}],
-                           directions=[{"id": named["route_id"], "kind": "direction"}, {"id": "talk", "kind": "talk"}])
-        goals = self.read(panel, said=f"목표: {self.two}")
+        panel = self.panel(named, bare, other, shells=[{"name": "make", "command": f"cat {self.two}", "state": "running"}],
+                           scheduled=[{"name": "later", "source": str(self.one)}],
+                           directions=[{"id": named["route_id"], "kind": "direction"}, {"id": "talk", "kind": "talk", "path": str(self.two)}])
+        goals = self.read(panel)
         ids = {Path(goal["path"]).name: goal["id"] for goal in goals["mine"]}
         self.assertEqual(set(ids), {"GOAL-ONE.md", "GOAL-TWO.md"})
         one, two = ids["GOAL-ONE.md"], ids["GOAL-TWO.md"]
         self.assertEqual([row.get("goal") for row in panel["routes"]], [one, None, two])     # two goals: the one that names none is not guessed
-        self.assertEqual([row.get("goal") for row in panel["shells"]], [two, None])
-        self.assertEqual([row.get("goal") for row in panel["scheduled"]], [None])
-        self.assertEqual([row.get("goal") for row in panel["directions"]], [one, two])
+        self.assertEqual([row.get("goal") for row in panel["directions"]], [one, None])
+        self.assertFalse(any("goal" in row for row in [*panel["shells"], *panel["scheduled"]]))      # only routes stand under a goal
+        self.assertIsNone(self.read({**self.panel(), "shells": panel["shells"]}, now=self.now + 8 * 86400))    # nor does a command make one
 
     def test_a_window_s_one_goal_takes_what_names_none(self):
         self.launch(f"목표 글: {self.one}")
-        panel = self.panel(self.launch("이름 없음"), shells=[{"name": "ls", "state": "running"}], scheduled=[{"name": "later"}], directions=[])
+        panel = self.panel(self.launch("이름 없음"), directions=[{"id": "rt-frame", "kind": "direction"}])
         goals = self.read(panel)
         self.assertEqual((self.names(goals, "mine"), goals["others"]), (["GOAL-ONE.md"], []))
-        self.assertEqual({row["goal"] for row in [*panel["routes"], *panel["shells"], *panel["scheduled"]]}, {goals["mine"][0]["id"]})
+        self.assertEqual({row["goal"] for row in [*panel["routes"], *panel["directions"]]}, {goals["mine"][0]["id"]})
 
     def test_a_received_request_s_goal_is_the_window_s_and_a_week_ends_it(self):
         day = 86400
@@ -573,13 +573,13 @@ class PanelGoalsTest(Base):
                 "session_doers": {"claude\0" + self.OTHER: {}}}
         def request(side, body, ref="tr-1"):
             return {"side": side, "body": body, "record": {"updated": time.time(), "revisions": [{"state": "current", "transfer_ref": ref}]}}
-        text, panel = f"목표 글: {self.one}", {"routes": [], "shells": [{"name": "ls", "state": "running"}], "directions": []}
+        text, panel = f"목표 글: {self.one}", self.panel(self.launch("이름 없음"))
         def read(*requests):
             return session_shell._panel_goals("claude", SID, panel, view, str(self.repo), requests)
         with mock.patch.object(G.time, "time", return_value=self.now), mock.patch.object(session_shell, "_REQUEST_BODIES", {"tr-held": text}):
             goals = read(request("in", text), request("out", f"목표 글: {self.two}"))
             self.assertEqual((self.names(goals, "mine"), self.names(goals, "others"), goals["others"][0]["run"]), (["GOAL-ONE.md"], ["GOAL-TWO.md"], 1))
-            self.assertEqual(panel["shells"][0]["goal"], goals["mine"][0]["id"])
+            self.assertEqual(panel["routes"][0]["goal"], goals["mine"][0]["id"])
             self.assertEqual(self.names(read(request("in", "", "tr-held")), "mine"), ["GOAL-ONE.md"])     # closed, its text still held
             self.assertEqual(self.names(read(request("in", "", "tr-gone")), "mine"), [])                  # closed: not read for the panel
         with mock.patch.object(G, "panel_goals", side_effect=RuntimeError):

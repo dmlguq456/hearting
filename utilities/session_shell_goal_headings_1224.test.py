@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """12-24 (the person: "GOAL별로 그 아래에 배치하는 구조로 가야하는 것 같아. 그러면 GOAL는 박스로 둘게 아니라 일종의 헤더의 역할을 해줘야하는거지", then of the two
-drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지"): the work tab's goals are its headings, and the boxes of what the window does
-stand under the goal they belong to.
+drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지"; then, on the screen itself, "그러면 SHELL은 일단 별도로 두고 라우팅만 GOAL아래에
+두도록 개편하자. SHELL은 백로그로 두고"): the work tab's goals are its headings, and the boxes of the window's routes stand under the goal they belong to.
 
-* a heading is `GOAL`, the end state on up to two rows with its supervisor's number, and the person's words; under it that goal's own boxes, whose
-  counts are their own; what belongs to no goal stands under `GOAL 없음`, which is there only with something under it;
-* the other windows' goals end the tab, one row each; a window with no goal of its own has only those, its boxes as they were;
+* a heading is `GOAL`, the end state on up to two rows with its supervisor's number, and the person's words; under it that goal's own route boxes
+  and direction checks, whose counts are their own; routes of no goal stand under `GOAL 없음`, which is there only with a route under it;
+* the other windows' goals follow, one row each; a window with no goal of its own has only those, its route boxes as they were;
+* the discussion with the person stands over the headings, SHELL and SCHEDULED after them all, one box each, an empty row apart;
 * with no goal anywhere the panel is the same bytes as without the value;
 * short of rows: the gaps, the words, the second rows, the others on one row, then the boxes' own ladder; every own goal keeps its row and every
   running route is on screen or counted; at every width nothing passes the frame;
@@ -84,7 +85,7 @@ def outline(view):
     return out
 
 
-FULL = {"routes": [{"goal": "a"}, {"goal": "b"}, {"goal": "a"}, {}], "shells": [{"goal": "a"}, {}, {}], "scheduled": [{"goal": "b"}],
+FULL = {"routes": [{"goal": "a"}, {"goal": "b"}, {"goal": "a"}, {}], "shells": [{}, {}, {}], "scheduled": [{}],
         "goals": {"mine": [A, B], "others": [C, D]}, "height": 90}
 
 
@@ -128,10 +129,11 @@ class HeadingTests(unittest.TestCase):
     def test_each_goal_heads_its_own_boxes_and_the_rest_stand_under_none(self):
         view = render(FULL)[0]
         self.assertEqual(outline(view), [
-            "GOAL Everything the window does stands under  [74]", "2 DISPATCH", "1 SHELL", "",
-            "GOAL Memory reaches                           [cf]", "1 DISPATCH", "1 SCHEDULED", "",
-            "GOAL 없음", "1 DISPATCH", "2 SHELL", "",
-            "다른 창의 목표 " + "─" * 35, "GOAL Say it once                       도는 3 [52]", "GOAL Pages arrive"])
+            "GOAL Everything the window does stands under  [74]", "2 DISPATCH", "",
+            "GOAL Memory reaches                           [cf]", "1 DISPATCH", "",
+            "GOAL 없음", "1 DISPATCH", "",
+            "다른 창의 목표 " + "─" * 35, "GOAL Say it once                       도는 3 [52]", "GOAL Pages arrive", "",
+            "3 SHELL", "1 SCHEDULED"])
         body = tab(view)
         self.assertEqual(body[1:3], ["     the goal the person gave it", "     「Put the goal on the panel」"])
         place = {name: next(i for i, row in enumerate(body) if name in row) for name in ("Route 0", "Route 1", "Route 2", "Route 3", "GOAL Mem", "GOAL 없음")}
@@ -142,9 +144,30 @@ class HeadingTests(unittest.TestCase):
         marks = [next(p for p in row if p["text"].startswith("GOAL")) for row in view["parts"] if any(p["text"].startswith("GOAL") for p in row)]
         self.assertEqual([(m.get("foreground"), bool(m.get("bold")), bool(m.get("dim"))) for m in marks],
                          [(150, True, False), (None, False, True), (150, True, False), (None, False, True)])
-        self.assertNotIn("GOAL 없음", "\n".join(view["rows"]))      # nothing stands under none
-        shell = render({"shells": [{"goal": "a", "state": "done"}], "goals": {"mine": [A], "others": []}})[0]
+        # A command lights no goal and brings no `GOAL 없음`: only routes stand under the headings.
+        shell = render({"shells": [{}], "scheduled": [{}], "goals": {"mine": [A], "others": []}})[0]
         self.assertTrue(next(p for row in shell["parts"] for p in row if p["text"].startswith("GOAL"))["dim"])
+        for each in (view, shell):
+            self.assertNotIn("GOAL 없음", "\n".join(each["rows"]))
+
+    def test_the_boxes_apart_are_the_ones_without_goals(self):
+        """SHELL, SCHEDULED and the discussion: the same boxes, rows and presses as with no goal at all."""
+        talk = {"id": "talk", "kind": "talk", "done": False, "mark": "⇄", "title": "Talk it over", "note": "", "lines": []}
+        given = {**FULL, "shells": [{"lines": ["last line"]}, *[{}] * 6], "directions": [talk]}
+        def boxes(view):
+            rows, out, press = [row[2:-2] for row in view["rows"]], [], {hit["row"]: hit["action"] for hit in view["hits"]}
+            for i, row in enumerate(rows):
+                if re.match(r"╭─ \d (DISCUSSION|SHELL|SCHEDULED) ", row):
+                    end = next(j for j in range(i, len(rows)) if rows[j].startswith("╰"))
+                    out.append([(rows[j], press.get(j)) for j in range(i, end + 1)])
+            return out
+        plain, grouped, others = render({**given, "goals": None}, given, {**given, "goals": {"mine": [], "others": [C]}})
+        self.assertEqual(len(boxes(plain)), 3)
+        self.assertEqual(boxes(grouped), boxes(plain))
+        self.assertEqual(boxes(others), boxes(plain))
+        self.assertEqual(outline(grouped)[:2], ["1 DISCUSSION", "GOAL Everything the window does stands under  [74]"])
+        self.assertEqual(outline(others), ["1 DISCUSSION", "4 DISPATCH", "", "다른 창의 목표 " + "─" * 35,
+                                           "GOAL Say it once                       도는 3 [52]", "", "7 SHELL", "1 SCHEDULED"])
 
     def test_a_direction_check_stands_under_its_route_s_goal(self):
         check = {"id": "rt-0", "kind": "direction", "done": False, "mark": "⇄", "title": "Which way", "note": "", "need": "", "lines": [],
@@ -153,8 +176,10 @@ class HeadingTests(unittest.TestCase):
         view = render({**FULL, "directions": [talk, {**check, "goal": "b"}], "others": []})[0]
         names = outline(view)
         self.assertEqual(names[names.index("GOAL Memory reaches                           [cf]") + 1], "1 DISCUSSION")
-        self.assertEqual(names[names.index("GOAL 없음") + 1], "1 DISCUSSION")
+        self.assertEqual(names[0], "1 DISCUSSION")                   # the discussion with the person, over the headings
         self.assertEqual(names.count("1 DISCUSSION"), 2)
+        loose = outline(render({"directions": [check], "goals": {"mine": [A, B], "others": []}})[0])
+        self.assertEqual(loose[-2:], ["GOAL 없음", "1 DISCUSSION"])    # a check whose goal is not known is a route of no goal
 
     def test_a_goal_keeps_its_own_two_newest_results_and_its_own_fold(self):
         done = {"kind": "done", "state": "done", "outcome": "PASS", "outcome_key": "lvl_g"}
@@ -173,16 +198,17 @@ class HeadingTests(unittest.TestCase):
         for empty in ({"mine": [], "others": []}, None):
             self.assertEqual(render(*cases), render(*[{**case, "goals": empty} for case in cases]))
         bare, others = render(plain, {**plain, "goals": {"mine": [], "others": [C]}})
-        self.assertEqual(tab(others), [*tab(bare), "", "다른 창의 목표 " + "─" * 35, "GOAL Say it once                       도는 3 [52]"])
+        at = next(i for i, row in enumerate(tab(bare)) if "SHELL" in row)
+        self.assertEqual(tab(others), [*tab(bare)[:at], "", "다른 창의 목표 " + "─" * 35, "GOAL Say it once                       도는 3 [52]", "", *tab(bare)[at:]])
 
     def test_the_order_rows_give_way(self):
         seen = []
         for view in render(*[{**FULL, "height": height} for height in range(90, 13, -1)]):
             body = tab(view)
             heads = [i for i, row in enumerate(body) if row.startswith("GOAL")]
-            state = ("" in body[:heads[-1]], any("「" in row for row in body), any("the goal the person" in row for row in body),
+            state = ("" in body, any("「" in row for row in body), any("the goal the person" in row for row in body),
                      sum(row.startswith("GOAL") for row in body[next((i for i, r in enumerate(body) if r.startswith("다른")), len(body)):]) > 0,
-                     sum("─ 2 SHELL" in row or "make x" in row for row in body) >= 3 and "Timer" in "\n".join(body))
+                     "Timer" in "\n".join(body))
             if not seen or seen[-1] != state:
                 seen.append(state)
         self.assertEqual(seen[:6], [tuple(i >= given for i in range(5)) for given in range(6)])

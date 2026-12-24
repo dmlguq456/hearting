@@ -446,13 +446,18 @@ function withoutDirections(model,directions){
     route_label:total>0?label.replace(/^route \d+/,'route '+total):''};
 }
 // 12-24 (the person: "GOAL별로 그 아래에 배치하는 구조로 가야하는 것 같아. 그러면 GOAL는 박스로 둘게 아니라 일종의 헤더의 역할을 해줘야하는거지", then of the
-// two drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지"): the goals the backend words (`goals`, `goal_line.panel_goals`) are the
-// work tab's headings: `mine`, this window's, each with the boxes of its own items under it, and `others`, the other windows', a row each at the bottom.
-// An item names its heading (`goal`); one that names none stands under `GOAL 없음`. With no goal of its own the window has no heading.
+// two drawn, "2번 처럼 상자는 넣어야하고, 다만 헤더에 goal이라는 표시 정도는 앞에 달아야지"; then, on the screen itself, "그러면 SHELL은 일단 별도로 두고 라우팅만 GOAL아래에
+// 두도록 개편하자. SHELL은 백로그로 두고"): the goals the backend words (`goals`, `goal_line.panel_goals`) are the work tab's headings: `mine`, this window's, each with
+// the boxes of its own routes (and their direction checks) under it, and `others`, the other windows', a row each after them. A route names its heading
+// (`goal`); one that names none stands under `GOAL 없음`. With no goal of its own the window has no heading. The discussion with the person stands over
+// the headings, SHELL and SCHEDULED under them, one box each as ever.
 const goalsOf=model=>{const g=model.goals&&typeof model.goals==='object'?model.goals:{};
   const list=v=>(Array.isArray(v)?v:[]).filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&x.id&&typeof x.end==='string'&&x.end.trim());
   return {mine:list(g.mine),others:list(g.others)};};
 const goalAt=(goals,item)=>{const at=goals.mine.findIndex(g=>g.id===(item&&item.goal));return at<0?goals.mine.length:at;};
+// The boxes over the routes in the order they are drawn: the discussion with the person, then each goal's direction checks.
+const checkAt=(goals,d)=>d.kind==='direction'?goalAt(goals,d):-1;
+const goalOrder=(goals,directions)=>goals.mine.length?directions.sort((a,b)=>checkAt(goals,a)-checkAt(goals,b)):directions;
 function tabView(tab,model,on,boxes){
   if(!on)return {model,tabs:false,requestKeep:REQUEST_KEEP,foldAction:'popup:MESSAGES'};
   tab=TABS.includes(tab)?tab:'work';
@@ -464,7 +469,7 @@ function tabView(tab,model,on,boxes){
   // 12-16: `⇄N` on the tab row, the discussions still open (an ended one's box stays a while; it is not counted).
   const discussions=discussionsOf(model),talking=discussions.filter(d=>d.done!==true).length;
   // (and `⇄N` after `작업` the direction checks still open, which wait for the person: every one, `directions_open`, whatever boxes stand.)
-  const goals=goalsOf(model),directions=directionsOf(model).sort((a,b)=>goalAt(goals,a)-goalAt(goals,b)),open=model.directions_open;
+  const goals=goalsOf(model),directions=goalOrder(goals,directionsOf(model)),open=model.directions_open;
   const asking=Number.isInteger(open)&&open>=0?open:directions.filter(d=>d.done!==true).length;
   // (`boxes`: how many of the boxes the layout drew; the routes of the rest stand as route rows.)
   const boxed=Number.isInteger(boxes)?directions.slice(0,Math.max(0,boxes)):directions;
@@ -1329,7 +1334,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // (below), its failed count among the folded.
     const countedRoutes=routes.slice(0,Math.max(0,model.route_count??routes.length));
     const finishedRoutes=routes.slice(countedRoutes.length).filter(r=>r&&r.state==='done'&&r.outcome);
-    // 12-24: where this window has goals, every kind of box stands under each goal with that goal's own items (`goalIn`: an item's place among
+    // 12-24: where this window has goals, the route boxes stand under each goal with that goal's own routes (`goalIn`: a route's place among
     // the headings, the last for one under no goal), so a goal keeps its own newest two results.
     const goals=view.goals||{mine:[],others:[]},grouped=goals.mine.length>0,goalIn=item=>grouped?goalAt(goals,item):0;
     const newestTwo=new Set(goals.mine.concat(null).flatMap((_g,at)=>finishedRoutes.filter(r=>goalIn(r)===at).slice(0,2)));
@@ -2381,36 +2386,33 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // mark (`◷` scheduled, `✓` ran, `✕` failed, `◌` cancelled-suspected/unknown), its elapse, its name and the
     // state word at the right. Short of rows it gives way before SHELL (the ladder below); a press opens the popup.
     const scheduled=view.tab==='work'&&Array.isArray(model.scheduled)?model.scheduled.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
-    // (12-24: a box for each goal that has some, `listsIn`: one list where there are no headings.)
-    const listsIn=list=>grouped?goals.mine.concat(null).map((_g,at)=>list.filter(j=>goalIn(j)===at)).filter(part=>part.length):list.length?[list]:[];
-    const shellLists=listsIn(shells),scheduledLists=listsIn(scheduled);
-    const tailOf=list=>take.SHELL_TAIL>0&&take.SHELL>0&&list[0]?.state==='running'&&Array.isArray(list[0].lines)&&clean(list[0].lines.at(-1)||'').trim()?1:0;
-    const shellTail=()=>shellLists.reduce((n,list)=>n+tailOf(list),0);
+    const shellTail=()=>take.SHELL_TAIL>0&&take.SHELL>0&&shells[0]?.state==='running'&&Array.isArray(shells[0].lines)&&clean(shells[0].lines.at(-1)||'').trim()?1:0;
     const shellSecond=j=>{
       const kind=clean(j.kind).trim(),detail=clean(j.detail).trim(),room=inner-box-2,program=detail.split(/\s+/)[0]||'';
       const lead=kind&&(!detail||measure(kind)+1+measure(program)<=room)?[text(kind,'dim')]:[];
       return [...lead,...(lead.length&&detail?[text(' ','dim')]:[]),...(detail?[text(detail,'dim')]:[])];
     };
     // (`take.SHELL_TWO`: how many of the shown commands' second rows stand, from the first; a command with none is not counted.)
-    const shellTwos=()=>take.SHELL>0?Math.min(take.SHELL_TWO,shellLists.reduce((n,list)=>n+list.slice(0,take.SHELL).filter(j=>shellSecond(j).length).length,0)):0;
-    const shellSize=()=>!kept.SHELL?0:take.SHELL>0?shellLists.reduce((n,list)=>n+2+Math.min(take.SHELL,list.length),0)+shellTail()+shellTwos():shellLists.length;
+    const shellTwos=()=>take.SHELL>0?Math.min(take.SHELL_TWO,shells.slice(0,Math.min(take.SHELL,shells.length)).filter(j=>shellSecond(j).length).length):0;
+    const shellSize=()=>!kept.SHELL?0:take.SHELL>0?2+Math.min(take.SHELL,shells.length)+shellTail()+shellTwos():1;
     const shellLine=j=>{
       const room=inner-box,mark=j.state==='running'?{...text(spinGlyph.text,'g_work'),spin:true}:text(clean(j.mark),j.mark_key||'dim');
       const time=clean(j.time)?[text(' '),text(clean(j.time),'dim')]:[],name=cut([text(clean(j.name),'loc_repo')],Math.max(0,room-size([mark])-1-size(time)));
       return [mark,text(' '),...name,pad(room-size([mark])-1-size(name)-size(time)),...time];
     };
-    const shellBlock=(shells,drawn={twos:0})=>{
+    const shellBlock=()=>{
       const count=String(shells.length),act='popup:SHELL',head=[shells.some(j=>j.state==='running')?pulse(count):text(count,'g_idle'),text(' '),{...text('SHELL','dim'),role:'title'}];
       if(!(take.SHELL>0))return [{parts:sectionHead([head[0]],'SHELL'),action:act}];
       const n=Math.min(take.SHELL,shells.length),hidden=shells.length-n,block=[boxTop(head,'dim',{action:act,arrow:true})];
+      let twos=0;
       shells.slice(0,n).forEach((j,i)=>{block.push(boxRow({parts:shellLine(j),action:act},'dim'));
         const second=shellSecond(j);
-        if(second.length&&drawn.twos++<take.SHELL_TWO)block.push(boxRow({parts:[pad(2),...second],action:act},'dim'));
-        if(!i&&tailOf(shells))block.push(boxRow({parts:cut([text('  └ ','dim'),text(clean(j.lines.at(-1)),'dim')],inner-box),action:act},'dim'));});
+        if(second.length&&twos++<take.SHELL_TWO)block.push(boxRow({parts:[pad(2),...second],action:act},'dim'));
+        if(!i&&shellTail())block.push(boxRow({parts:cut([text('  └ ','dim'),text(clean(j.lines.at(-1)),'dim')],inner-box),action:act},'dim'));});
       block.push(boxBottom('dim',hidden?hiddenNote('↓',hidden):[],act,hidden?hiddenShort('↓',hidden):[]));
       return block;
     };
-    const schedSize=()=>!kept.SCHEDULED?0:take.SCHEDULED>0?scheduledLists.reduce((n,list)=>n+2+Math.min(take.SCHEDULED,list.length),0):scheduledLists.length;
+    const schedSize=()=>!kept.SCHEDULED?0:take.SCHEDULED>0?2+Math.min(take.SCHEDULED,scheduled.length):1;
     const schedLine=j=>{
       const room=inner-box,mark=text(clean(j.mark)||'◌',j.mark_key||'dim');
       const when=clean(j.when)?[text(clean(j.when),'dim'),text(' ')]:[];
@@ -2418,7 +2420,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const name=cut([text(clean(j.name),'loc_repo')],Math.max(0,room-size([mark])-1-size(when)-size(word)));
       return [mark,text(' '),...when,...name,pad(room-size([mark])-1-size(when)-size(name)-size(word)),...word];
     };
-    const scheduledBlock=scheduled=>{
+    const scheduledBlock=()=>{
       const count=String(scheduled.length),act='popup:SCHEDULED',head=[text(count,'g_idle'),text(' '),{...text('SCHEDULED','dim'),role:'title'}];
       if(!(take.SCHEDULED>0))return [{parts:sectionHead([head[0]],'SCHEDULED'),action:act}];
       const n=Math.min(take.SCHEDULED,scheduled.length),hidden=scheduled.length-n,block=[boxTop(head,'dim',{action:act,arrow:true})];
@@ -2553,7 +2555,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const discBoxRows=d=>discRowsOf(d).filter(r=>!discOptional[r.kind]||take[discOptional[r.kind]]);
     const discSize=()=>!kept.DISCUSSION?0:discussions.slice(0,discShown()).reduce((n,d)=>n+2+discBoxRows(d).length,0);
     const discBlock=(at=null)=>{
-      const key=discKey(),n=discShown(),hidden=discussions.length-n,block=[],own=d=>at===null||goalIn(d)===at,first=discussions.findIndex(own);
+      const key=discKey(),n=discShown(),hidden=discussions.length-n,block=[],own=d=>at===null||checkAt(goals,d)===at,first=discussions.findIndex(own);
       discussions.slice(0,n).forEach((d,i)=>{
         if(!own(d))return;
         // (A direction check's box opens its own question or route; a discussion between sessions opens MESSAGES on that discussion,
@@ -2570,17 +2572,17 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return block;
     };
     // 12-24 (the decided look): a goal's heading: `GOAL` (green and bold while something runs under it, dim otherwise), its end state in bold on up
-    // to two rows, the number of the supervisor that holds it at the right end, and under them the person's words on one dim row. What stands
-    // under no goal has the heading `GOAL 없음`. The other windows' goals end the tab, a row each under one rule: `GOAL <end state> 도는 3 [cf]`.
-    // A press on a heading opens that goal (`popup:GOAL:<id>`). Short of rows, before any box gives a row: the empty rows between the headings,
+    // to two rows, the number of the supervisor that holds it at the right end, and under them the person's words on one dim row. Routes
+    // under no goal have the heading `GOAL 없음`. The other windows' goals follow, a row each under one rule: `GOAL <end state> 도는 3 [cf]`; then,
+    // an empty row apart so they do not read as the last goal's, SHELL and SCHEDULED.
+    // A press on a heading opens that goal (`popup:GOAL:<id>`). Short of rows, before any box gives a row: those empty rows,
     // the person's words, the end state's second row, then the other windows' goals on the rule's own row (`다른 창의 목표 2 · 도는 3 ──`). That
     // row goes before a route does. A heading keeps its one row to the last (only where the headings alone are more than the rows does the count
     // of the last ones stand for them); one whose running work no box shows any more says how many run (`도는 2`).
     const GOAL=5,runs=n=>t('goal_running','도는 {n}').replace('{n}',String(n));
-    const itemsIn=at=>[routes,shells,scheduled,discussions].some(list=>list.some(x=>goalIn(x)===at));
-    const heads=!grouped?[]:goals.mine.map((goal,at)=>({goal,at})).concat(itemsIn(goals.mine.length)?[{goal:null,at:goals.mine.length}]:[]);
+    const checksIn=at=>discussions.filter(d=>checkAt(goals,d)===at),loose=goals.mine.length;
+    const heads=!grouped?[]:goals.mine.map((goal,at)=>({goal,at})).concat(routeChecking.length||checksIn(loose).length||shown.some(r=>goalIn(r)===loose)?[{goal:null,at:goals.mine.length}]:[]);
     const runningRoutes=at=>stale?0:countedRoutes.filter(r=>goalIn(r)===at&&(r.kind==='working'||r.kind==='blocked')).length;
-    const runningShells=at=>shells.filter(j=>goalIn(j)===at&&j.state==='running').length;
     const goalMark=on=>on?{...text('GOAL','lvl_g'),bold:true}:text('GOAL','dim');
     const goalNumber=goal=>goal.own&&typeof goal.own==='object'&&clean(goal.own.tag).trim()?[{...text('['+clean(goal.own.tag).trim()+']',goal.own.key||'dim'),...(goal.own.me===true?{bold:true}:{})}]:[];
     // The right end of a heading's first row: the count (where it says one) and the number, the ones that leave the words six cells.
@@ -2598,8 +2600,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const headSize=({goal})=>!goal?1:(take.GOAL_TWO?endOf(goal).length:1)+(take.GOAL_SAID&&saidOf(goal)?1:0);
     const headRows=({goal,at},boxed)=>{
       if(!goal)return [{parts:cut([{...text('GOAL','dim'),bold:true},text(' '),{...text(t('goal_none','없음'),'loc_repo'),bold:true}],inner)}];
-      const run=runningRoutes(at)+runningShells(at)+discussions.filter(d=>goalIn(d)===at&&d.done!==true).length;
-      const unseen=take.GOAL_TWO?0:(boxed?0:runningRoutes(at))+(kept.SHELL?0:runningShells(at)),end=goalEnd(goal,unseen),action='popup:GOAL:'+goal.id;
+      const run=runningRoutes(at)+checksIn(at).filter(d=>d.done!==true).length;
+      const unseen=take.GOAL_TWO||boxed?0:runningRoutes(at),end=goalEnd(goal,unseen),action='popup:GOAL:'+goal.id;
       const rows=take.GOAL_TWO?endOf(goal):[cut([{...text(clean(goal.end).trim(),'loc_repo'),bold:true}],Math.max(1,inner-GOAL-(end.length?size(end)+1:0)))];
       return [...rows.map((words,i)=>({parts:i?[pad(GOAL),...words]:goalLine(goalMark(run>0),words,end),action})),
         ...(take.GOAL_SAID&&saidOf(goal)?[{parts:[pad(GOAL),text('「','dim'),...cut([text(saidOf(goal),'dim')],Math.max(1,inner-GOAL-4)),text('」','dim')],action}]:[])];
@@ -2613,23 +2615,21 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     };
     const goalSize=()=>{
       const shownHeads=heads.slice(0,take.GOAL_HEADS),others=goals.others.length&&take.GOAL_OTHERS>0;
-      const above=grouped||discussions.length||routeTitle||shells.length||scheduled.length;
+      const above=grouped||discussions.length||routeTitle,apart=kept.SHELL||kept.SCHEDULED;
       return shownHeads.reduce((n,h)=>n+headSize(h),0)+(shownHeads.length<heads.length?1:0)+(others?take.GOAL_OTHERS>1?1+goals.others.length:1:0)
-        +(take.GOAL_GAP?Math.max(0,shownHeads.length-1)+(others&&above?1:0):0);
+        +(take.GOAL_GAP?Math.max(0,shownHeads.length-1)+(others&&above?1:0)+(apart&&(shownHeads.length||others)?1:0):0);
     };
     const goalBlock=()=>{
-      const out=[],drawn={twos:0},{blocks,area}=kept.ROUTE&&grouped?routeBlocksByGoal():{blocks:new Map(),area:null},gap=()=>{if(take.GOAL_GAP&&(out.length||content.length>headRowsAt))out.push({parts:[]});};
+      const out=[],{blocks,area}=kept.ROUTE&&grouped?routeBlocksByGoal():{blocks:new Map(),area:null},gap=()=>{if(take.GOAL_GAP&&(out.length||content.length>headRowsAt))out.push({parts:[]});};
       heads.slice(0,take.GOAL_HEADS).forEach((head,i)=>{
-        const own=list=>list.filter(j=>goalIn(j)===head.at),commands=own(shells),booked=own(scheduled);
         if(i)gap();
         out.push(...headRows(head,blocks.has(head.at)));
         if(kept.DISCUSSION)out.push(...discBlock(head.at));
         out.push(...(blocks.get(head.at)||[]).map(row=>({...row,route:true})));
-        if(kept.SHELL&&commands.length)out.push(...shellBlock(commands,drawn));
-        if(kept.SCHEDULED&&booked.length)out.push(...scheduledBlock(booked));
       });
       if(take.GOAL_HEADS<heads.length)out.push({parts:hiddenNote('↓',heads.length-take.GOAL_HEADS)});
       if(goals.others.length&&take.GOAL_OTHERS>0){gap();out.push(...otherRows());}
+      if(out.length&&(kept.SHELL||kept.SCHEDULED))gap();
       return {out,area};
     };
     // The sections in order, each with the most rows it takes and its rows at a given count.
@@ -2640,10 +2640,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         rows:()=>questionRows(),action:'question',groups:model.wait?['wait']:[]},
       {name:'DISCUSSION',on:discussions.length>0,disc:true},
       {name:'ROUTE',on:!!routeTitle,box:true},
-      {name:'SHELL',on:shells.length>0,max:Math.min(shells.length,SHELL_MAX),shell:true},
-      {name:'SCHEDULED',on:scheduled.length>0,max:Math.min(scheduled.length,3)},
       // (its size is the headings' alone: the boxes that stand between them are counted by their own sections above)
       {name:'GOALS',on:grouped||goals.others.length>0,goals:true},
+      {name:'SHELL',on:shells.length>0,max:Math.min(shells.length,SHELL_MAX),shell:true},
+      {name:'SCHEDULED',on:scheduled.length>0,max:Math.min(scheduled.length,3)},
       {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
         rows:()=>[],action:'popup:STATUS'},
       // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board, a head as STATUS's; a press opens its popup.
@@ -2657,7 +2657,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
     // The discussion box count and optional rows give way in the ladder below.
-    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_OTHERS:2,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:grouped?shells.length:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
+    const take={GOAL_GAP:1,GOAL_SAID:1,GOAL_TWO:1,GOAL_OTHERS:2,GOAL_HEADS:heads.length,SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
       DISC_NEXT:1,DISC_DELIVERY:1},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
@@ -3359,7 +3359,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const lower=[];
     for(const s of SECTIONS){
       if(!kept[s.name])continue;
-      if(grouped&&['DISCUSSION','ROUTE','SHELL','SCHEDULED'].includes(s.name))continue;     // (under the headings, `GOALS`)
+      if(grouped&&s.name==='ROUTE')continue;     // (under the headings, `GOALS`)
       if(s.goals){
         const {out,area}=goalBlock();
         out.length=Math.min(out.length,Math.max(0,budget-1-content.length-topSpare-footRule()));
@@ -3370,8 +3370,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
       // QUESTIONS never gives its place to the structural rows above it: those go first (`lastRow`).
       if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+sectionSize(s)+(['MESSAGES','MEM','STATUS','BACKLOG'].includes(s.name)?footRule():0)>budget-1)break;
-      if(s.disc){for(const item of discBlock())add(item.parts,item.action,item.groups);continue;}
-      if(s.shell||s.name==='SCHEDULED'){for(const item of (s.name==='SCHEDULED'?scheduledBlock(scheduled):shellBlock(shells)))add(item.parts,item.action,item.groups);continue;}
+      if(s.disc){for(const item of discBlock(grouped?-1:null))add(item.parts,item.action,item.groups);continue;}
+      if(s.shell||s.name==='SCHEDULED'){for(const item of (s.name==='SCHEDULED'?scheduledBlock():shellBlock()))add(item.parts,item.action,item.groups);continue;}
       if(s.box){
         // The rows the route box takes, for the host's wheel (panel rows, as hits count them).
         const {block,area}=routeBlockOf();
