@@ -70,6 +70,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
 | `topics [topic or part] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). A project with a list of parts shows them first, each with its largest topics; a part's name lists that part's topics and records. See "Parts of a project". |
 | `structure report [--json] \| select \| batches \| graph [--out FILE]` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands; write a new private anonymous relation file for a viewing app (D-95). See "Structure". |
+| `view projects [--folder DIR]… \| list --project KEY \| record --project KEY --id ID [--json]` | Answer an app on this machine that shows a project's memory (`hearting-memory-view/v1`, D-98); read-only. See "Answers for an app on this machine". |
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
 | `restore <id>` | Restore one deleted record. A v2 merge stays in effect. Use `show <id> --include-superseded` to read the retired source. |
@@ -852,6 +853,49 @@ a fresh random permutation on every run, so lists in number order reveal no stor
 not correspond. The command's output says so and adds the limits: the file is local and was not sent, the shape of
 the links can still point to particular records, and an app on another device reads it only from a copy the user
 makes (the inferred classification exists only on this machine).
+
+### Answers for an app on this machine (memory-system D-98)
+
+`mem view` (`view.py`) prints one line of JSON and changes no record: `memory.db`, its `-wal`, access dates, events,
+notices, caches and bytecode stay as they are. While Hearting has the store open, SQLite itself updates its shared
+index file `memory.db-shm` for any reader, this one too; with the store closed no file is touched or added. It reads
+one moment of the store with `mode=ro` and `query_only`, so a writer is not held up. A caller outside a shell uses the fixed path `python3 ~/.local/share/hearting/current/tools/memory/mem.py view …` and does not
+open `memory.db` itself.
+
+```json
+{"schema":"hearting-memory-view/v1","global_total":2,"projects":[{"project_key":"git:…","total":6}],
+ "folders":[{"folder":"/absolute/path","project_key":"git:…"}]}
+{"schema":"hearting-memory-view/v1","project_key":"git:…","total":6,
+ "parts":[{"name":"…","about":"…","count":2}],
+ "records":[{"id":"…","title":"…","short_title":null,"type":"decision","group":"decided","tier":"durable",
+             "created":"2026-12-01","updated":"2026-12-03","parts":["…"]}]}
+{"schema":"hearting-memory-view/v1","project_key":"git:…","record":{"id":"…","…":"as in records","body":"…"}}
+```
+
+- **Records:** scope `project` and exactly this key, inside the current-read fence (`exclusion_case`), without
+  `tidy_apply.FORBIDDEN_TYPES` (compared without case and outer blanks); newest first. A record whose key is empty or
+  `global` belongs to no project and is in no answer. `total` counts the same ones. Records of every project appear only as
+  `global_total`, counted by the same rules.
+- **`folders`:** each `--folder` in the order given, with the key `project_key` gives it. `null` means no such folder,
+  a relative path, or no answer from git within four seconds. The folder alone decides; `GIT_*` of the caller's
+  environment is not followed. A key read back from an app names only itself: records
+  kept under a folder's label before it had an address (D-96) are a project of their own here.
+- **`parts`:** the user's list in its order and present names; a record's part counts only while its text is the one it
+  was filed with. No list gives `[]`.
+- **`group`:** `decided`, `todo`, `learned`, `where` or `other`, from the last word of the type. `short_title` is
+  `null` until something writes short titles.
+- **`masked`:** `true` on a record when a value in its title, type or part names (or, in `record`, its body) looked
+  like a secret and was replaced by `[redacted]`; otherwise the field is absent.
+- **What the mask misses:** it goes by shape, not by meaning. It misses a value of five characters or less
+  (`token=Qw9zz`; not after an upper-case name as in `HOST_TOKEN=`), a short value beside its name without `=` or
+  `:`, a lower-case plain `key=`, a hex run with no name, a value in Korean and a password made of plain words. An
+  `id` starts with the type and the first words of the text in lower case and is given as it is, because the app
+  hands it back: a record whose text starts with a secret keeps it there.
+- **Exit codes:** 0 an answer (a project without memory has `total` 0); 4 this project shows no such record, without
+  saying why; anything else is a failure, with nothing on stdout.
+
+A field keeps its meaning and stays; a new one may be added; a changed meaning is a `v2`. `tests/test_mem_view.py`
+holds the shape.
 
 ## Curator safety invariant (D-18/D-35/D-40)
 
