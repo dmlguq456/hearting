@@ -782,6 +782,16 @@ def _sync_capsule_row(con, rid):
              " ".join(topics_v), " ".join(artifact_refs_v), canonical_id or rid))
 
 
+def _sync_body_row(con, rid, body):
+    """Rebuild one record's body search rows after its text was edited in place."""
+    if _FTS_OK:
+        con.execute("DELETE FROM records_fts WHERE id=?", (rid,))
+        con.execute("INSERT INTO records_fts(id, body) VALUES(?,?)", (rid, body))
+    if _CJK_OK:
+        con.execute("DELETE FROM records_cjk WHERE id=?", (rid,))
+        con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)", (rid, _cjk_shadow_text(body)))
+
+
 def _rebuild_capsules(con):
     con.execute("DELETE FROM record_topics")
     if _CAPSULE_OK:
